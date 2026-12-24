@@ -141,7 +141,7 @@ async fn a_config_backup_runs_on_a_serial_console() {
     let ran = run(&serial_manager(&ports), plan, options, WITHIN).await;
     let result = ran.result("Site/sw1.yaml");
     assert_eq!(result.state, HostState::Done, "{}", result.output);
-    let Some(SaveOutcome::Saved { version }) = &result.backup else {
+    let Some(SaveOutcome::Saved { version, .. }) = &result.backup else {
         panic!("nothing kept: {:?}", result.backup);
     };
     let kept = configs

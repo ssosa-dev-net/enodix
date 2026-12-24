@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { gitOutcomeText, versionTime } from "./jobs";
+import { gitOutcomeText, outcomeText, versionTime } from "./jobs";
 
 // Local time is pinned, so the expected text is a literal.
 vi.stubEnv("TZ", "Europe/Madrid");
@@ -19,6 +19,27 @@ describe("versionTime", () => {
       "2020-01-02 03:04:05 (2)",
     );
     expect(versionTime("odd")).toBe("odd");
+  });
+});
+
+describe("outcomeText", () => {
+  const version = "2026-11-01_05-30-00Z";
+
+  it("says what a backup kept", () => {
+    expect(outcomeText({ kind: "saved", version })).toBe(
+      "Saved as version 2026-11-01 06:30:00",
+    );
+    expect(outcomeText({ kind: "unchanged", version })).toBe(
+      "Unchanged since version 2026-11-01 06:30:00",
+    );
+  });
+
+  it("says that a version is far smaller than the one before (#512)", () => {
+    expect(
+      outcomeText({ kind: "saved", version, shrunk: { from: 412, to: 8 } }),
+    ).toBe(
+      "Saved as version 2026-11-01 06:30:00, far smaller than the version before it: 8 lines, was 412",
+    );
   });
 });
 

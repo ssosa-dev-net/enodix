@@ -69,6 +69,7 @@
 //! time, [`TestSshServer::set_config_stall`] pauses it half way through a
 //! line; [`TestSshServer::set_shell_start`] replaces each shell's first
 //! prompt with pieces sent after pauses (a banner, a log message);
+//! [`TestSshServer::set_answer`] replaces the answer to a command;
 //! [`TestSshServer::ask_password_at_login`] makes every shell ask
 //! [`LOGIN_QUESTION`] in-band before its first prompt.
 //! [`TestSshServer::connections_open`] and
@@ -778,6 +779,9 @@ struct Device {
     config_stall: Arc<Mutex<Option<(String, Duration)>>>,
     /// What every shell shows in place of its first prompt.
     shell_start: Arc<Mutex<Option<Pieces>>>,
+    /// The start of a line typed, and what such a line shows whatever it
+    /// would do; the latest that matches counts.
+    answers: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Output in pieces, each sent after its pause.
@@ -1336,6 +1340,15 @@ impl TestSshServer {
         *device.config_stall.lock().unwrap() = Some((line.to_string(), pause));
     }
 
+    /// From now on, a device-mode server only shows `text` (LF line breaks)
+    /// for every line typed that starts with `command`, and does nothing
+    /// else: a device that refuses it (every line for an empty one).
+    pub fn set_answer(&self, command: &str, text: &str) {
+        let device = self.device.as_ref().expect("a device-mode server");
+        let answer = (command.to_string(), text.replace('\n', "\r\n"));
+        device.answers.lock().unwrap().push(answer);
+    }
+
     /// From now on, every shell of a device-mode server shows `pieces`, each
     /// after its pause, in place of its first prompt (a login banner, a log
     /// message after the prompt): the last piece should end with
@@ -1727,6 +1740,7 @@ impl Device {
             echo_secret: Arc::default(),
             config_stall: Arc::default(),
             shell_start: Arc::default(),
+            answers: Arc::default(),
         }
     }
 
@@ -2065,6 +2079,15 @@ impl ScriptedShell {
         let device = self.device.is_some();
         let state = self.channels.entry(channel).or_default();
         let line = String::from_utf8_lossy(&std::mem::take(&mut state.line)).into_owned();
+        let answer = self.device.as_ref().and_then(|device| {
+            let answers = device.answers.lock().unwrap();
+            let found = answers.iter().rev().find(|(of, _)| line.starts_with(of));
+            found.map(|(_, text)| text.clone())
+        });
+        if let Some(text) = answer {
+            session.data(channel, text.into_bytes())?;
+            return session.data(channel, self.prompt(channel));
+        }
         let mut words = line.split_whitespace();
         match words.next() {
             Some("size") => {

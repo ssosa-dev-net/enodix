@@ -118,6 +118,7 @@ fn events_are_kept_and_numbered_from_one() {
                 host: host("Madrid/r1.yaml"),
                 outcome: SaveOutcome::Saved {
                     version: "2026-11-15_10-00-01".into(),
+                    shrunk: None
                 },
                 retention: None,
             },
@@ -131,7 +132,8 @@ fn events_are_kept_and_numbered_from_one() {
     assert_eq!(
         job.backups[&host("Madrid/r1.yaml")],
         SaveOutcome::Saved {
-            version: "2026-11-15_10-00-01".into()
+            version: "2026-11-15_10-00-01".into(),
+            shrunk: None
         }
     );
     assert!(!job.finished);

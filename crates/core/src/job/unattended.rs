@@ -522,6 +522,12 @@ impl JobPlan {
                     // Which backups count as unchanged, and which lines are
                     // trimmed from the end.
                     ignored_lines: _,
+                    // Which answers are no configuration and keep nothing
+                    // (#512): they send nothing, and an update of the app
+                    // that knows one more refusal is no change to the job.
+                    error_patterns: _,
+                    config_end: _,
+                    config_min_lines: _,
                     // Deleting versions has its own approval.
                     retention: _,
                 } = backup;

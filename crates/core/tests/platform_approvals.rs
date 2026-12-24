@@ -43,7 +43,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
     let base = eos();
     assert_eq!(base.digest(), eos().digest());
     assert_eq!(base.digest().len(), 64);
-    let changes: [fn(&mut PlatformDefinition); 21] = [
+    let changes: [fn(&mut PlatformDefinition); 23] = [
         |d| d.name = "eos2".into(),
         |d| d.other_names.push("mine".into()),
         |d| d.prompt.push('x'),
@@ -64,6 +64,8 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
         |d| d.password_prompt = Some("another".into()),
         |d| d.logout_command = Some("another".into()),
         |d| d.secret_patterns = Some("another".into()),
+        |d| d.config_end = Some("another".into()),
+        |d| d.config_min_lines = Some("another".into()),
         // A value moved from one field to another is another definition.
         |d| {
             d.privilege_command = d.disable_paging.take();
@@ -105,6 +107,8 @@ fn a_definition_s_digest_stays_the_same_from_one_version_to_the_next() {
         password_prompt: None,
         logout_command: None,
         secret_patterns: None,
+        config_end: None,
+        config_min_lines: None,
     };
     assert_eq!(
         bare.digest(),
@@ -132,10 +136,12 @@ fn a_definition_s_digest_stays_the_same_from_one_version_to_the_next() {
         password_prompt: set("password_prompt"),
         logout_command: set("logout_command"),
         secret_patterns: set("secret_patterns"),
+        config_end: set("config_end"),
+        config_min_lines: set("config_min_lines"),
     };
     assert_eq!(
         full.digest(),
-        "a44d45d86c74f7655633864334febe7a87a65db5e4f1cbac81c06147980e93eb"
+        "725be92b0ed701edf643c945b4b88c6925f384675f36cc4cb75edb86a9dacca4"
     );
 }
 

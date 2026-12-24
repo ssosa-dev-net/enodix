@@ -1298,6 +1298,30 @@ struct BackupWork {
     /// The definition's secret patterns, added to the masking rules of
     /// what the git store commits (#346).
     secret_patterns: Option<String>,
+    /// The definition's error patterns: an answer that begins or ends with
+    /// such a line is a refusal, never a configuration (#512).
+    error_patterns: Option<String>,
+    /// The definition's pattern for the last line of a whole configuration.
+    config_end: Option<String>,
+    /// The least number of lines the definition says one has.
+    config_min_lines: Option<usize>,
+}
+
+impl BackupWork {
+    /// The backup by `definition`, whose show-config command is `command`.
+    fn of(definition: &PlatformDefinition, command: String, retention: Retention) -> Self {
+        Self {
+            command,
+            ignored_lines: given(&definition.ignored_lines),
+            retention,
+            secret_patterns: given(&definition.secret_patterns),
+            error_patterns: given(&definition.error_patterns),
+            config_end: given(&definition.config_end),
+            // One that cannot be read makes the definition unusable.
+            config_min_lines: given(&definition.config_min_lines)
+                .and_then(|lines| crate::platform::parse_config_lines(&lines).ok()),
+        }
+    }
 }
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
@@ -2239,14 +2263,17 @@ fn runnable(
         | JobStep::SendFile { .. }
         | JobStep::FetchFile { .. }
         | JobStep::GoneJob { .. } => None,
-        JobStep::ConfigBackup => Some(BackupWork {
-            command: given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
-                platform: definition.name.clone(),
-            })?,
-            ignored_lines: given(&definition.ignored_lines),
-            retention: retention_of(&host.settings),
-            secret_patterns: given(&definition.secret_patterns),
-        }),
+        JobStep::ConfigBackup => {
+            let command =
+                given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
+                    platform: definition.name.clone(),
+                })?;
+            Some(BackupWork::of(
+                definition,
+                command,
+                retention_of(&host.settings),
+            ))
+        }
     };
     let profile = match profiles
         .login_with(id, protocol)
