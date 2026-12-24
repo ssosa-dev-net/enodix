@@ -863,6 +863,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
+        problems.extend(crate::import::netbox::shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -873,7 +874,7 @@ impl Workspace {
         let jobs = load_jobs(&root, &mut problems);
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
-        problems.sort_by(|a, b| a.file.cmp(&b.file));
+        problems.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
         Ok(Self {
             root,
             id,

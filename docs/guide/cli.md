@@ -213,6 +213,14 @@ so two NetBox (or Nautobot) instances synced into one folder still share one
 id namespace for them: give each its own `--folder`. `--status` takes what the system's API takes: the name for
 Nautobot (`Active`), the lowercase value for NetBox (`active`).
 
+A host file copied by hand keeps the `netbox_id` of the original. While two
+or more hosts carry the id of one device, the sync cannot tell which is the
+device's, so it updates none of them: the device is a `fail` that names the
+files, in the preview and in the report of `apply`, with or without
+`--update`. Remove `netbox_id` (and the `netbox_sync` record) from the copy.
+The **Hosts** view lists such files as a [problem](inventory.md#problems-in-files)
+as soon as the workspace is opened, when their records name the same system.
+
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:
 any of them matches) narrow the devices, with the slugs NetBox shows; for
 Nautobot `--site` is its location. `--folder <path>` is the workspace folder

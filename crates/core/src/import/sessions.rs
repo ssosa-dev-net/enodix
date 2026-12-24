@@ -65,6 +65,10 @@ pub struct Session {
     /// finds it by its device id): written in place, whatever its name and
     /// folder are now.
     pub existing: Option<HostId>,
+    /// Set when several hosts of the workspace claim to be this session (a
+    /// host file copied by hand keeps the device id of the original): the
+    /// session fails, and no other session may write one of those hosts.
+    pub ambiguous: Option<Ambiguous>,
     /// What owns `existing`, for the reason another session that lands on
     /// that host is refused (`NetBox device 1`); its row when not set.
     pub owner: Option<String>,
@@ -74,6 +78,15 @@ pub struct Session {
     pub sync: Option<super::SyncMark>,
     /// `existing` takes the session's name (a rename the sync follows).
     pub rename: bool,
+}
+
+/// Hosts that all claim to be one session (see [`Session::ambiguous`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ambiguous {
+    pub hosts: Vec<HostId>,
+    /// Why the session fails, naming the hosts. Shown whole: a reason cut
+    /// short could lose the second host.
+    pub reason: String,
 }
 
 /// An import that cannot run.
@@ -183,9 +196,11 @@ impl SessionImport {
         // each: only that session's row may ever write one of them.
         let mut claimed: HashMap<HostId, Claim> = HashMap::new();
         for (index, session) in self.sessions.iter().enumerate() {
-            if let Some(id) = session
+            let shared = session.ambiguous.iter().flat_map(|found| &found.hosts);
+            for id in session
                 .existing
-                .as_ref()
+                .iter()
+                .chain(shared)
                 .filter(|id| workspace.host(id).is_some())
             {
                 claimed.entry(id.clone()).or_insert_with(|| Claim {
@@ -347,6 +362,15 @@ impl SessionImport {
                 None,
             )
         };
+        if let Some(ambiguous) = &session.ambiguous {
+            return result(
+                PreviewOutcome::Fail {
+                    reason: ambiguous.reason.clone(),
+                },
+                None,
+                None,
+            );
+        }
         if let Some(reason) = &session.unsupported {
             return result(
                 PreviewOutcome::Skip {
