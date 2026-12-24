@@ -24,11 +24,13 @@ use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
+use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
     JumpUse, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
+use crate::steps::JobRun;
 use crate::workspace::HostId;
 
 /// How many hosts run at once when nothing says otherwise.
@@ -609,6 +611,8 @@ struct HostRunner {
     /// variable (#94): the device's echo of it is kept as the line shown
     /// (the answer as [`HIDDEN_SECRET`]). See [`Echo`].
     echo: Option<Echo>,
+    /// The patterns the host is driven by, once it is.
+    driven_by: Option<Arc<Patterns>>,
     /// The prompt line the device last came back to (trimmed): the one the
     /// next line is typed at. `None` before the first prompt.
     at: Option<String>,
@@ -624,6 +628,14 @@ struct HostRunner {
     session: Option<SessionId>,
     /// The line last sent, trimmed: a pager line is never the echo of it.
     last_sent: String,
+    /// Whether the device wrote past its prompt since then (#513).
+    past: PastPrompt,
+    /// Whether Enter was pressed for the last line sent, to see the prompt
+    /// the device wrote past again (#513).
+    pressed_enter: bool,
+    /// A snippet's steps are sending the lines, or stopped with no prompt
+    /// the device wrote past: `past` cannot tell, not knowing their lines.
+    in_steps: bool,
     /// The host logs in by the session's answers to the device's own
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
@@ -1021,11 +1033,15 @@ impl HostRunner {
             backup: None,
             typed_secret: None,
             echo: None,
+            driven_by: None,
             at: None,
             whole_lines: false,
             watch: None,
             session: None,
             last_sent: String::new(),
+            past: PastPrompt::default(),
+            pressed_enter: false,
+            in_steps: false,
             answered_login: false,
             login_secret: None,
             logins_as_of: None,
@@ -1199,6 +1215,11 @@ impl HostRunner {
         let Ok(patterns) = self.patterns(host) else {
             return;
         };
+        // Behind a log message: the prompt is asked for once more (#513).
+        if self.past.prompt(&self.text.current_line()).is_some() && !self.in_steps {
+            let shown = self.wait_for(events, &patterns, false, Expect::Change);
+            let _ = tokio::time::timeout(PAST_PROMPT_SETTLE + LOGOUT_WAIT, shown).await;
+        }
         let line = self.text.current_line();
         let at_prompt = !line.trim().is_empty()
             && !self.pager_shown(&patterns)
@@ -1223,12 +1244,7 @@ impl HostRunner {
             self.note(console_may_be_logged_in(port, &why));
             return;
         }
-        self.last_sent = command.trim().to_string();
-        if self
-            .manager
-            .write(id, format!("{command}\r").into_bytes())
-            .is_err()
-        {
+        if !self.write_line(id, command) {
             return;
         }
         let until = Instant::now() + LOGOUT_WAIT;
@@ -1243,7 +1259,11 @@ impl HostRunner {
                 Ok(Some(_)) => {}
             }
         }
-        let after = self.text.current_line();
+        let mut after = self.text.current_line();
+        // Leaving a configuration mode logs a message after the prompt.
+        if let Some(prompt) = self.past.prompt(&after) {
+            after = prompt.to_string();
+        }
         let after = after.trim();
         let still = !after.is_empty()
             && (login_question(after)
@@ -1306,6 +1326,7 @@ impl HostRunner {
             Ok(patterns) => patterns,
             Err(reason) => return failed(reason),
         };
+        self.driven_by = Some(patterns.clone());
         self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
         if self.answered_login {
             self.login_secret = work
@@ -1478,6 +1499,7 @@ impl HostRunner {
             steps.line_delay,
         );
         tokio::pin!(run);
+        self.in_steps = true;
         let mut closed = None;
         let ended = loop {
             tokio::select! {
@@ -1493,10 +1515,15 @@ impl HostRunner {
                 },
             }
         };
-        let (end, at_the_end) = match ended {
+        let JobRun {
+            end,
+            at_the_end,
+            past_prompt,
+        } = match ended {
             Ok(ended) => ended,
             Err(reason) => return failed(self.hide_step_secrets(reason)),
         };
+        self.in_steps = !past_prompt;
         if matches!(end, crate::steps::RunEnd::SessionEnded { .. }) && at_the_end {
             // How it ended may come just after the run saw it.
             if closed.is_none() {
@@ -1612,6 +1639,13 @@ impl HostRunner {
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
+        // What came after the prompt was no log message it knows, or the
+        // prompt was a line of a configuration that paused there.
+        if self.pressed_enter && config.lines().any(|line| line.trim() == prompt.trim()) {
+            return Err(format!(
+                "the device showed more after the prompt that followed {command:?}, so where the configuration ends is not known; nothing was backed up"
+            ));
+        }
         let answer = Answer::of(&config, ignored.as_ref(), &prompt);
         if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
@@ -1702,7 +1736,7 @@ impl HostRunner {
         match self.send(id, events, command, patterns, Expect::Change).await {
             Ok(Shown::Prompt) => {
                 let after = self.text.current_line().trim().to_string();
-                let said = said_after(&self.output.text[start..], command);
+                let said = said_after(&self.output.text[start..], command, &before);
                 if after != before || said.is_empty() {
                     return Ok(());
                 }
@@ -1745,6 +1779,7 @@ impl HostRunner {
         if !typed.trim().is_empty() {
             self.typed_secret = Some(secret.clone());
         }
+        self.past.sent(&self.text.current_line());
         let shown = if self
             .manager
             .write(id, format!("{typed}\r").into_bytes())
@@ -1781,15 +1816,20 @@ impl HostRunner {
         patterns: &Patterns,
         expect: Expect,
     ) -> Result<Shown, NoPrompt> {
-        self.last_sent = line.trim().to_string();
-        if self
-            .manager
-            .write(id, format!("{line}\r").into_bytes())
-            .is_err()
-        {
+        if !self.write_line(id, line) {
             return Err(NoPrompt::NotSent);
         }
         self.wait_for(events, patterns, true, expect).await
+    }
+
+    /// Sends `line` and Enter; `false` if the session had ended.
+    fn write_line(&mut self, id: SessionId, line: &str) -> bool {
+        self.last_sent = line.trim().to_string();
+        self.pressed_enter = false;
+        self.past.sent(&self.text.current_line());
+        self.manager
+            .write(id, format!("{line}\r").into_bytes())
+            .is_ok()
     }
 
     /// Why the host failed when `what` (a quoted line, or a description
@@ -2011,6 +2051,10 @@ impl HostRunner {
     /// (counted from the last output) or, while output keeps arriving,
     /// once the command limit has passed since it started waiting. A settle
     /// longer than what is left of the command timeout ends with it.
+    ///
+    /// When the device wrote past the prompt (a console's log message) and
+    /// stays quiet for [`PAST_PROMPT_SETTLE`], it presses Enter, once, to
+    /// see the prompt again (#513).
     async fn wait_for(
         &mut self,
         events: &mut SessionEvents,
@@ -2025,6 +2069,7 @@ impl HostRunner {
         // Its login question waits for another host's login (#488): that
         // time is not the device's.
         let mut held_back = false;
+        let mut pressed_enter = false;
         loop {
             let deadline = quiet_until.min(limit);
             let shown = if answered {
@@ -2033,9 +2078,11 @@ impl HostRunner {
                 None
             };
             let pager = answered && shown.is_none() && self.pager_shown(patterns);
+            let past = !pressed_enter && !held_back && shown.is_none() && self.wrote_past(expect);
             let until = match shown {
                 Some((_, settle)) => (Instant::now() + settle).min(deadline),
                 None if pager => (Instant::now() + PAGER_SETTLE).min(deadline),
+                None if past => (Instant::now() + PAST_PROMPT_SETTLE).min(deadline),
                 None => deadline,
             };
             match tokio::time::timeout_at(until, events.next()).await {
@@ -2049,6 +2096,19 @@ impl HostRunner {
                         return Err(NoPrompt::NotSent);
                     }
                     self.text.clear_line();
+                    quiet_until = Instant::now() + self.options.command_timeout;
+                }
+                // At its prompt, which it wrote past.
+                Err(_) if past && Instant::now() < limit => {
+                    pressed_enter = true;
+                    self.pressed_enter = true;
+                    self.past.sent(&self.text.current_line());
+                    if self
+                        .session
+                        .is_none_or(|id| self.manager.write(id, b"\r".to_vec()).is_err())
+                    {
+                        return Err(NoPrompt::NotSent);
+                    }
                     quiet_until = Instant::now() + self.options.command_timeout;
                 }
                 // Quiet at the prompt (even if only just in time).
@@ -2104,6 +2164,14 @@ impl HostRunner {
             pager.is_match(&line)
                 && (self.last_sent.is_empty() || !line.trim().ends_with(&self.last_sent))
         })
+    }
+
+    /// Whether the device wrote past the prompt a wait for `expect` is for
+    /// (#513), so that it may be at it with nothing on its last line.
+    fn wrote_past(&self, expect: Expect) -> bool {
+        self.past
+            .prompt(&self.text.current_line())
+            .is_some_and(|prompt| expect != Expect::Only || self.at.as_deref() == Some(prompt))
     }
 
     /// What `line`, the line being shown, is (the prompt, or the privilege
@@ -2165,6 +2233,17 @@ impl HostRunner {
             let prompt = self.at.as_deref().unwrap_or("");
             watch.lines(&lines, prompt);
         }
+        // The prompt last come back to, or (with a pattern that matches
+        // whole prompt lines) any other.
+        let at = self.at.as_deref();
+        let pattern = self
+            .driven_by
+            .as_ref()
+            .filter(|_| at.is_none() || self.whole_lines);
+        self.past.completed(&lines, |line| {
+            at == Some(line.trim())
+                || pattern.is_some_and(|patterns| patterns.prompt_line.is_match(line))
+        });
         self.add_output(lines);
     }
 
@@ -2357,10 +2436,11 @@ impl Echo {
 
 /// The configuration in `shown`, the plain-text output of `command` typed
 /// at `prompt`: without the echo (the first line, if it is the prompt and
-/// the command), without blank lines at either end, and without the lines
-/// at its end that match the `ignored` lines pattern (the first lines of a
-/// prompt of several, such as SR Linux's `--{ running }--[  ]--`); every
-/// line ends with a line break.
+/// the command), without a prompt that log messages came after and those
+/// ([`cut_past_prompt`]), without blank lines at either end, and without the
+/// lines at its end that match the `ignored` lines pattern (the first lines
+/// of a prompt of several, such as SR Linux's `--{ running }--[  ]--`);
+/// every line ends with a line break.
 fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex>) -> String {
     let mut lines = crate::diff::lines(shown);
     if lines.first().is_some_and(|echo| {
@@ -2369,6 +2449,7 @@ fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex
     }) {
         lines.remove(0);
     }
+    cut_past_prompt(&mut lines, prompt, ignored);
     while lines.first().is_some_and(|line| line.trim().is_empty()) {
         lines.remove(0);
     }
@@ -2380,10 +2461,37 @@ fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
+/// Cuts `lines`, the answer to a command, at a prompt the device wrote past
+/// (#513): the first line that is `prompt` with nothing after it but log
+/// messages, the prompt again, and blank and `ignored` lines. Anything else
+/// after it may still be the answer, which is never cut short.
+fn cut_past_prompt(lines: &mut Vec<&str>, prompt: &str, ignored: Option<&Regex>) {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return;
+    }
+    let answer = lines
+        .iter()
+        .rposition(|line| {
+            !(line.trim().is_empty()
+                || line.trim() == prompt
+                || log_message(line)
+                || ignored.is_some_and(|ignored| ignored.is_match(line)))
+        })
+        .map_or(0, |last| last + 1);
+    if let Some(at) = lines[answer..]
+        .iter()
+        .position(|line| line.trim() == prompt)
+    {
+        lines.truncate(answer + at);
+    }
+}
+
 /// What the device said in `shown`, the plain-text output (complete lines)
-/// after `command` was typed: its lines without the echo (a first line
-/// ending with the command) and without blank ones, joined by spaces.
-fn said_after(shown: &str, command: &str) -> String {
+/// after `command` was typed at `prompt`: its lines without the echo (a
+/// first line ending with the command), without a prompt it wrote past
+/// ([`cut_past_prompt`]) and without blank ones, joined by spaces.
+fn said_after(shown: &str, command: &str, prompt: &str) -> String {
     let mut lines = crate::diff::lines(shown);
     if lines
         .first()
@@ -2391,6 +2499,7 @@ fn said_after(shown: &str, command: &str) -> String {
     {
         lines.remove(0);
     }
+    cut_past_prompt(&mut lines, prompt, None);
     lines
         .iter()
         .map(|line| line.trim())

@@ -18,7 +18,8 @@
 //! when the user stops it, when the user's own input reaches the session
 //! ([`StepRuns::user_input`]: the input that stops it is not sent, nor the
 //! rest of a paste it began), and when the session's connection ends. Nothing
-//! is ever retried.
+//! is ever retried. Enter alone is sent, once in a wait for the prompt, when
+//! the device wrote past its prompt (a console's log message, #513).
 //!
 //! Patterns are plain text, matched as written (case counts); a pattern
 //! between slashes (`/Proceed.*\?/`) is a regular expression. They are
@@ -72,6 +73,7 @@ use crate::activity::ActivityLog;
 use crate::guard::{CommandGuard, GuardHit};
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
+use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
 use crate::paste::{
     confirms_steps, control_characters, named_controls, shown_characters, PasteSafety,
 };
@@ -1660,6 +1662,8 @@ impl StepRuns {
                 watch,
                 called_off,
                 screen: Screen::default(),
+                past: PastPrompt::default(),
+                at: None,
                 line: None,
                 line_delay,
                 encoding,
@@ -1770,6 +1774,18 @@ impl StepRuns {
     }
 }
 
+/// How a job's steps ended on a host ([`run_in_job`]).
+pub(crate) struct JobRun {
+    pub(crate) end: RunEnd,
+    /// Whether the session ended during a step's wait with no step after it
+    /// that would run (each has a condition that does not hold on what the
+    /// device showed): a step that logs out at the end.
+    pub(crate) at_the_end: bool,
+    /// Whether the device wrote past its prompt since the last line was
+    /// sent (#513).
+    pub(crate) past_prompt: bool,
+}
+
 /// Runs `plan` on a job's own session `session` (#162), to its end: the
 /// steps of a snippet a job runs on a host, after the job has logged in,
 /// entered privileged mode and turned paging off. The job's gates were
@@ -1785,17 +1801,13 @@ impl StepRuns {
 ///
 /// The caller goes on taking (and acknowledging) the session's output
 /// while it runs: this only watches it.
-///
-/// With the end, whether the session ended during a step's wait with no
-/// step after it that would run (each has a condition that does not hold
-/// on what the device showed): a step that logs out at the end.
 pub(crate) async fn run_in_job(
     manager: SessionManager,
     session: SessionId,
     plan: StepsPlan,
     guard: CommandGuard,
     line_delay: Duration,
-) -> Result<(RunEnd, bool), String> {
+) -> Result<JobRun, String> {
     let encoding = manager.encoding(session).unwrap_or_default();
     let unencodable = plan.unencodable_shown(encoding);
     if !unencodable.is_empty() {
@@ -1804,13 +1816,14 @@ pub(crate) async fn run_in_job(
         ));
     }
     let Ok(watch) = manager.watch_output(session) else {
-        return Ok((
-            RunEnd::SessionEnded {
+        return Ok(JobRun {
+            end: RunEnd::SessionEnded {
                 step: 0,
                 line: None,
             },
-            false,
-        ));
+            at_the_end: false,
+            past_prompt: false,
+        });
     };
     // Held to the end, so the run is never called off.
     let (_call_off, called_off) = watch::channel(None);
@@ -1822,6 +1835,8 @@ pub(crate) async fn run_in_job(
         watch,
         called_off,
         screen: Screen::default(),
+        past: PastPrompt::default(),
+        at: None,
         line: None,
         line_delay: line_delay.min(Duration::from_millis(u64::from(
             crate::paste::MAX_PASTE_LINE_DELAY_MS,
@@ -1839,7 +1854,12 @@ pub(crate) async fn run_in_job(
         RunEnd::SessionEnded { step, .. } => runner.none_after(*step),
         _ => false,
     };
-    Ok((end, at_the_end))
+    let past_prompt = runner.wrote_past().is_some();
+    Ok(JobRun {
+        end,
+        at_the_end,
+        past_prompt,
+    })
 }
 
 /// What the device showed since a run began, as plain text, and where the
@@ -1865,8 +1885,10 @@ pub(crate) struct Screen {
 }
 
 impl Screen {
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
-        self.done.push_str(&self.text.push(bytes));
+    /// Takes output; the lines it completed.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
+        let lines = self.text.push(bytes);
+        self.done.push_str(&lines);
         self.fresh = true;
         let over = self.done.len().saturating_sub(KEPT_TEXT);
         if over > 0 {
@@ -1878,6 +1900,7 @@ impl Screen {
             self.from = self.from.saturating_sub(cut);
             self.dropped += cut;
         }
+        lines
     }
 
     /// Where the text still to look in starts, counted from the run's start
@@ -1985,6 +2008,11 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     watch: OutputWatch,
     called_off: watch::Receiver<Option<CalledOff>>,
     screen: Screen,
+    /// Whether the device wrote past its prompt since the last line or
+    /// answer was sent (#513).
+    past: PastPrompt,
+    /// The prompt line (trimmed) the last line was typed at.
+    at: Option<String>,
     /// The line last sent by a step.
     line: Option<String>,
     line_delay: Duration,
@@ -2002,6 +2030,14 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     /// The step whose wait the session's end ended, if it did.
     ended_waiting: Option<usize>,
     report: &'a mut R,
+}
+
+/// Whether `line` is a prompt as `prompt_end` ([`prompt_end`]) finds it, and
+/// nothing else.
+fn whole_prompt(prompt_end: &Regex, line: &str) -> bool {
+    prompt_end
+        .find(line)
+        .is_some_and(|prompt| line[..prompt.start()].trim().is_empty())
 }
 
 /// Why a wait did not end as it should.
@@ -2192,10 +2228,30 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
         Ok(())
     }
 
-    fn write(&self, line: &str) -> bool {
+    /// Sends `line` and Enter; `false` if the session had ended.
+    fn write(&mut self, line: &str) -> bool {
+        let current = self.screen.text.current_line();
+        if self.plan.prompt_end.is_match(&current) {
+            self.at = Some(current.trim().to_string());
+        }
+        self.past.sent(&current);
         self.manager
             .write(self.session, format!("{line}\r").into_bytes())
             .is_ok()
+    }
+
+    /// Takes output from the session.
+    fn take(&mut self, bytes: &[u8]) {
+        let lines = self.screen.push(bytes);
+        let at = self.at.as_deref();
+        self.past.completed(&lines, |line| {
+            at == Some(line.trim()) || whole_prompt(&self.plan.prompt_end, line)
+        });
+    }
+
+    /// The prompt the device wrote past, if it did (#513).
+    fn wrote_past(&self) -> Option<&str> {
+        self.past.prompt(&self.screen.text.current_line())
     }
 
     /// Resolves once the run is called off, saying by whom (the runs gone
@@ -2232,6 +2288,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 }
             }
         }
+        let mut pressed_enter = false;
         loop {
             let (window, start) = self.screen.window();
             let all = self.screen.all();
@@ -2295,14 +2352,24 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             let at_prompt = matches!(step.wait, PlannedWait::Prompt)
                 && self.screen.fresh
                 && self.screen.at_prompt(&self.plan.prompt_end);
+            // It wrote past the prompt waited for (a console's log message):
+            // Enter, once, shows it again (#513).
+            let past = !pressed_enter
+                && self.wrote_past().is_some_and(|prompt| match &step.wait {
+                    PlannedWait::Prompt => true,
+                    PlannedWait::For(pattern) => pattern.find(prompt).is_some(),
+                    PlannedWait::Nothing => false,
+                });
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).min(deadline)
+            } else if past {
+                (Instant::now() + PAST_PROMPT_SETTLE).min(deadline)
             } else {
                 deadline
             };
             tokio::select! {
                 output = self.watch.next() => match output {
-                    Some(bytes) => self.screen.push(&bytes),
+                    Some(bytes) => self.take(&bytes),
                     None => return Waited::Ended(RunEnd::SessionEnded {
                         step: index,
                         line: self.line.clone(),
@@ -2313,6 +2380,16 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                         // Quiet at the prompt (even if only just in time).
                         self.screen.consume(self.screen.all().len());
                         return Waited::Done;
+                    }
+                    if past && Instant::now() < deadline {
+                        pressed_enter = true;
+                        if !self.write("") {
+                            return Waited::Ended(RunEnd::SessionEnded {
+                                step: index,
+                                line: self.line.clone(),
+                            });
+                        }
+                        continue;
                     }
                     return Waited::Ended(RunEnd::TimedOut {
                         step: index,

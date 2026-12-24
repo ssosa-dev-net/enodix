@@ -12,10 +12,14 @@
 //! | `show clock`          | prints [`CLOCK`]                               |
 //! | `show running-config` | prints [`CONSOLE_CONFIG`]                      |
 //! | `configure terminal`  | enters configuration mode: `Switch(config)#`, which `exit` or `end` leaves |
+//! | `write memory`        | prints `[OK]`                                  |
 //! | `hang`                | prints `working...` and no prompt              |
 //! | `pause <ms>`          | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `exit`, `logout`      | logs out: prints [`LOGGED_OUT`], then waits for Enter again |
 //! | other                 | prints an IOS error line                       |
+//!
+//! It can show a log message after a prompt, without the prompt again
+//! ([`TestConsole::log_after`], #513).
 //!
 //! Like a real console, closing the port does not log out: the next
 //! session on the port finds it logged in, at its prompt. Logins, logouts,
@@ -31,6 +35,7 @@ use std::time::Duration;
 
 use super::line::read_within;
 use super::serial::VirtualDevice;
+use super::telnet::{AFTER_LOGIN, LOG_DELAY};
 use super::{PASSWORD, USERNAME};
 
 /// The secret the console's `enable` asks for.
@@ -69,6 +74,10 @@ struct Seen {
     /// Each line taken while logged in, with the number of the port's open
     /// it came in on (from 1).
     lines: Vec<(usize, String)>,
+    /// How often Enter alone came while logged in.
+    enters: usize,
+    /// The log messages, each with the line it comes after.
+    logs: Vec<(String, String)>,
 }
 
 /// A console on a virtual serial port, served on a thread of its own.
@@ -90,6 +99,8 @@ impl TestConsole {
             enables: Vec::new(),
             logouts: 0,
             lines: Vec::new(),
+            enters: 0,
+            logs: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
@@ -129,6 +140,19 @@ impl TestConsole {
     /// Whether it is logged in now.
     pub fn logged_in(&self) -> bool {
         matches!(self.seen().stage, Stage::Exec | Stage::EnablePassword)
+    }
+
+    /// From now on, a moment after the prompt that follows `line` (the
+    /// login: [`AFTER_LOGIN`]), the console shows `message` on a line of its
+    /// own, and no prompt after it, as IOS does without `logging
+    /// synchronous`.
+    pub fn log_after(&self, line: &str, message: &str) {
+        self.seen().logs.push((line.into(), message.into()));
+    }
+
+    /// How often Enter alone was pressed while it was logged in.
+    pub fn enters(&self) -> usize {
+        self.seen().enters
     }
 
     /// Every line taken while logged in, with the open it came in on.
@@ -182,9 +206,17 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
                 b'\r' => {
                     let text = String::from_utf8_lossy(&line).into_owned();
                     line.clear();
-                    let mut reply = {
+                    let (mut reply, logged) = {
                         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                        answer(&mut seen, open, &text)
+                        let login = seen.stage == Stage::Password;
+                        let after = if login { AFTER_LOGIN } else { text.trim() };
+                        let logged: Vec<String> = seen
+                            .logs
+                            .iter()
+                            .filter(|(line, _)| line == after)
+                            .map(|(_, message)| format!("\r\n{message}\r\n"))
+                            .collect();
+                        (answer(&mut seen, open, &text), logged)
                     };
                     // The echo at once, the prompt after the pause.
                     if text.trim().starts_with("pause ") {
@@ -202,6 +234,12 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
                     }
                     if stream.write_all(reply.as_bytes()).is_err() {
                         return;
+                    }
+                    for message in logged {
+                        std::thread::sleep(LOG_DELAY);
+                        if stream.write_all(message.as_bytes()).is_err() {
+                            return;
+                        }
                     }
                 }
                 b'\n' | 0 => {}
@@ -256,7 +294,9 @@ fn answer(seen: &mut Seen, open: usize, line: &str) -> String {
         }
         Stage::Exec => {
             let command = line.trim();
-            if !command.is_empty() {
+            if command.is_empty() {
+                seen.enters += 1;
+            } else {
                 seen.lines.push((open, command.to_string()));
             }
             let echo = format!("{line}\r\n");
@@ -277,6 +317,7 @@ fn answer(seen: &mut Seen, open: usize, line: &str) -> String {
                     seen.configuring = false;
                     String::new()
                 }
+                "write memory" => "[OK]\r\n".into(),
                 "hang" => return format!("{echo}working..."),
                 pause if pause.starts_with("pause ") => String::new(),
                 "show clock" => format!("{CLOCK}\r\n"),

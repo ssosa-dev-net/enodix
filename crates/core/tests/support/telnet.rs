@@ -20,10 +20,17 @@
 //! | `flood`     | prints [`FLOOD_LINE`] without end until Ctrl+C           |
 //! | `pause <ms>` | prints nothing for `<ms>` milliseconds, then the prompt |
 //! | `terminal length 0` | prints nothing (paging off, for jobs, #134)      |
+//! | `configure terminal` | once privileged, enters configuration mode, which `end` leaves (#513) |
+//! | `write memory` | prints [`SAVED`] (#513)                               |
 //! | `show running-config` | prints [`TELNET_CONFIG`] (for config backups, #134) |
 //! | `rx`, `sx <n>`, `rb`, `sb <n>`, `rz`, `sz ...` | a file transfer program ([`super::transfer_programs`]) |
 //! | `exit`      | closes the connection                                    |
 //! | other       | prints [`UNKNOWN_COMMAND`] and the line as received      |
+//!
+//! As a console does, it can show a log message after its prompt, without
+//! the prompt again ([`TestTelnetServer::log_after`], #513); every line it
+//! takes in its shell, Enter alone too, is kept
+//! ([`TestTelnetServer::lines`]).
 //!
 //! Ctrl+C prints [`INTERRUPTED`] and a new prompt, stopping a flood.
 //! `DO TIMING-MARK` (the session's probe of a quiet link, #133) is answered
@@ -67,6 +74,10 @@ use super::{CTRL_C, FLOOD_LINE, INTERRUPTED, PASSWORD, USERNAME};
 pub const TELNET_PROMPT: &[u8] = b"test-telnet> ";
 /// The prompt once `enable` was answered with [`ENABLE_SECRET`].
 pub const TELNET_PRIVILEGED_PROMPT: &[u8] = b"test-telnet# ";
+/// The prompt in configuration mode (#513).
+pub const TELNET_CONFIG_PROMPT: &[u8] = b"test-telnet(config)# ";
+/// What `write memory` prints (#513).
+pub const SAVED: &str = "Building configuration...\r\n[OK]\r\n";
 /// The secret the device's `enable` asks for (#131).
 pub const ENABLE_SECRET: &str = "staple battery";
 /// What the device says to a wrong enable secret, before its prompt.
@@ -153,6 +164,7 @@ pub struct TestTelnetServer {
     binary: Arc<Mutex<(bool, bool)>>,
     transfers: Arc<Record>,
     before_breaks: Arc<Mutex<Vec<String>>>,
+    console: Arc<Console>,
 }
 
 impl TestTelnetServer {
@@ -244,6 +256,8 @@ impl TestTelnetServer {
         let files = (binary_mode.clone(), binary.clone(), transfers.clone());
         let before_breaks = Arc::<Mutex<Vec<String>>>::default();
         let broken = before_breaks.clone();
+        let console = Arc::<Console>::default();
+        let logging = console.clone();
         let handshakes = Arc::<AtomicUsize>::default();
         let shaken = handshakes.clone();
         let task = tokio::spawn(async move {
@@ -258,6 +272,7 @@ impl TestTelnetServer {
                     binary: files.1.clone(),
                     transfers: files.2.clone(),
                     before_breaks: broken.clone(),
+                    console: logging.clone(),
                 };
                 let banner = banner.clone();
                 match tls.clone() {
@@ -289,7 +304,29 @@ impl TestTelnetServer {
             binary,
             transfers,
             before_breaks,
+            console,
         }
+    }
+
+    /// From now on, [`LOG_DELAY`] after the prompt that follows `line` (the
+    /// login: [`AFTER_LOGIN`]), the device shows `message` on a line of its
+    /// own, and no prompt after it, as a console does without `logging
+    /// synchronous`.
+    pub fn log_after(&self, line: &str, message: &str) {
+        let mut logs = self.console.logs.lock().unwrap();
+        logs.push((line.to_string(), message.to_string()));
+    }
+
+    /// The same, but `message` comes in one piece with the prompt.
+    pub fn log_with(&self, line: &str, message: &str) {
+        let mut logs = self.console.logs_at_once.lock().unwrap();
+        logs.push((line.to_string(), message.to_string()));
+    }
+
+    /// Every line taken in the shell, on every connection, in order; Enter
+    /// alone is an empty one.
+    pub fn lines(&self) -> Vec<String> {
+        self.console.lines.lock().unwrap().clone()
     }
 
     /// For each `IAC BRK`, on every connection, the last eight bytes of
@@ -440,6 +477,24 @@ struct Device {
     for_program: Vec<u8>,
     /// How much it was given in all.
     given: usize,
+    console: Arc<Console>,
+    /// In configuration mode.
+    configuring: bool,
+}
+
+/// How long after its prompt the device shows a log message (#513).
+pub const LOG_DELAY: Duration = Duration::from_millis(30);
+/// The login, for [`TestTelnetServer::log_after`].
+pub const AFTER_LOGIN: &str = "(login)";
+
+/// The log messages of a server's devices, and the lines they took.
+#[derive(Default)]
+struct Console {
+    /// The line each message comes after, and the message.
+    logs: Mutex<Vec<(String, String)>>,
+    /// The same for those that come in one piece with the prompt.
+    logs_at_once: Mutex<Vec<(String, String)>>,
+    lines: Mutex<Vec<String>>,
 }
 
 /// What the server counts over its connections.
@@ -452,6 +507,7 @@ struct Counters {
     binary: Arc<Mutex<(bool, bool)>>,
     transfers: Arc<Record>,
     before_breaks: Arc<Mutex<Vec<String>>>,
+    console: Arc<Console>,
 }
 
 async fn serve(
@@ -470,6 +526,7 @@ async fn serve(
         binary,
         transfers,
         before_breaks,
+        console,
     } = counters;
     // Agreed for each connection.
     *binary.lock().unwrap() = (false, false);
@@ -506,6 +563,8 @@ async fn serve(
         program: None,
         for_program: Vec::new(),
         given: 0,
+        console,
+        configuring: false,
     };
     let mut greeting = if asks {
         vec![IAC, DO, TTYPE, IAC, DO, NAWS]
@@ -910,6 +969,9 @@ impl Device {
                     self.stage = Stage::Username;
                 }
                 self.send(reply).await?;
+                if accepted {
+                    self.log(AFTER_LOGIN).await?;
+                }
             }
             Stage::Enable => {
                 let mut reply = Vec::new();
@@ -951,15 +1013,29 @@ impl Device {
 
     /// The prompt: privileged once `enable` was answered.
     fn prompt(&self) -> &'static [u8] {
-        if self.privileged {
+        if self.configuring {
+            TELNET_CONFIG_PROMPT
+        } else if self.privileged {
             TELNET_PRIVILEGED_PROMPT
         } else {
             TELNET_PROMPT
         }
     }
 
+    /// Shows the log messages that come after `line`.
+    async fn log(&self, line: &str) -> Result<(), ()> {
+        let logs: Vec<_> = self.console.logs.lock().unwrap().clone();
+        for (_, message) in logs.iter().filter(|(after, _)| after == line) {
+            tokio::time::sleep(LOG_DELAY).await;
+            self.send(format!("\r\n{message}\r\n").into_bytes()).await?;
+        }
+        Ok(())
+    }
+
     /// Runs a shell command; `false` closes the connection.
     async fn run(&mut self, line: &[u8]) -> Result<bool, ()> {
+        let taken = String::from_utf8_lossy(line).into_owned();
+        self.console.lines.lock().unwrap().push(taken.clone());
         if let Some(program) = Program::parse(&String::from_utf8_lossy(line)) {
             self.start_program(program);
             return Ok(true);
@@ -994,12 +1070,27 @@ impl Device {
             }
             b"terminal length 0" => Vec::new(),
             b"show running-config" => TELNET_CONFIG.as_bytes().to_vec(),
+            b"configure terminal" if self.privileged => {
+                self.configuring = true;
+                Vec::new()
+            }
+            b"end" if self.configuring => {
+                self.configuring = false;
+                Vec::new()
+            }
+            b"write memory" => SAVED.as_bytes().to_vec(),
             b"exit" => return Ok(false),
             b"" => Vec::new(),
             other => escape(&[UNKNOWN_COMMAND, other, b"\r\n"].concat()),
         };
         reply.extend_from_slice(self.prompt());
+        for (after, message) in self.console.logs_at_once.lock().unwrap().iter() {
+            if *after == taken {
+                reply.extend_from_slice(format!("\r\n{message}\r\n").as_bytes());
+            }
+        }
         self.send(reply).await?;
+        self.log(&taken).await?;
         Ok(true)
     }
 }
