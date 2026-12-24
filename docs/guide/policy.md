@@ -112,11 +112,11 @@ login keys to rule that out.
 ### Python scripts
 
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
-Paramiko, Netmiko and NAPALM's Netmiko drivers to leave the outdated
-algorithms out, for scripts that use its Nornir inventory and for **Fill in
-from devices**. That keeps an ordinary script to the rule by itself. It does
+Paramiko, Netmiko and the NAPALM drivers that go through Netmiko (`ios`,
+`nxos_ssh`, `iosxr`) to leave the outdated algorithms out, for scripts that use its Nornir inventory and for **Fill in
+from devices** (there for `eos` too). That keeps an ordinary script to the rule by itself. It does
 not stop a script that connects in another way or takes the option out again,
-and it does not cover scrapli, which runs the computer's own `ssh`
+and it does not cover scrapli or NAPALM's other drivers
 ([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
 
 ## Check a file before you roll it out

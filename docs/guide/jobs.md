@@ -628,8 +628,8 @@ output. It needs a Python interpreter chosen in Preferences. How to write
 such a script is in the [Python guide](../../python/README.md).
 
 Pre-flight names the hosts that have **Legacy crypto** on. The Python
-libraries make their own connection and cannot reach a device that needs
-outdated algorithms; a snippet job can
+libraries make their own connection and cannot reach a device that has only
+SHA-1 key exchanges or `ssh-rsa` host keys; a snippet job can
 ([Python scripts](legacy-crypto.md#python-scripts)).
 
 A script job can also drive a session you have open, once you let it:

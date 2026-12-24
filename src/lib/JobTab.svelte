@@ -884,7 +884,8 @@
         <strong data-job-legacy-crypto-hosts
           >{visible(hostsBelowText(legacyHosts))}</strong
         >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
-        over them) cannot reach a device that needs outdated algorithms.
+        over them) cannot reach a device that has only SHA-1 key exchanges or
+        <code>ssh-rsa</code> host keys.
         {#if policyRule("legacy_crypto") === "forbidden"}
           Your organisation does not allow those algorithms, so no other job
           reaches it either.

@@ -412,8 +412,9 @@ that setting says: the library makes its own SSH connection, through a tunnel
 too, and Paramiko 5, which the app installs and Netmiko and NAPALM connect
 with, no longer has the SHA-1 key exchanges and the `ssh-rsa` host keys. No
 option brings them back. The error reads `Incompatible ssh peer (no
-acceptable kex algorithm)`. scrapli runs the computer's own `ssh` instead,
-which does not offer them by default either.
+acceptable kex algorithm)`. scrapli runs the computer's own `ssh` by
+default, which does not offer them by itself either (on Windows scrapli needs
+another transport).
 
 `enodix.settings.legacy_crypto` in the host data says for which hosts the
 setting is on, so `nr.filter(filter_func=lambda host:
@@ -430,16 +431,19 @@ of a script job names them. To reach such a device today:
 
 **Where your organisation forbids outdated algorithms**
 ([policy](../docs/guide/policy.md)), the Nornir plugin and **Fill in from
-devices** have Paramiko, Netmiko and NAPALM's Netmiko drivers leave them out
-too, with the libraries' `disabled_algorithms` option. A script that connects
-without Nornir does it itself; `None` is the libraries' default:
+devices** have Paramiko, Netmiko and the NAPALM drivers that go through
+Netmiko (`ios`, `nxos_ssh`, `iosxr`) leave them out too, with the libraries'
+`disabled_algorithms` option. A script that connects without Nornir, or sets
+connection options of its own on Nornir's groups or defaults, adds it itself;
+`None` is the libraries' default:
 
 ```python
 exported = enodix.inventory(hosts=["Madrid/r1.yaml"])
 ConnectHandler(..., disabled_algorithms=enodix.disabled_algorithms(exported))
 ```
 
-scrapli has no such option and keeps what the computer's `ssh` offers. This
+scrapli has no such option, whatever its transport, and NAPALM's other drivers
+(`junos`, `iosxr_netconf`) are not given one: they offer what they offer. This
 keeps a script to the rule; it cannot hold a script that goes round it.
 
 ## Script jobs

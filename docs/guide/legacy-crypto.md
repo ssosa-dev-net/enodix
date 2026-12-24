@@ -57,8 +57,8 @@ Paramiko version enodix installs no longer has the SHA-1 key exchanges and
 `ssh-rsa` host keys at all. **Fill in from devices** uses the same libraries.
 
 Pre-flight of a script job names the hosts that have Legacy crypto on. Not
-every one of them needs it: a device that also speaks modern algorithms is
-reached. For the others, use a normal job, let the script type into a session
+every one of them is out of reach: a device that also has a modern key exchange
+and host key is reached. For the others, use a normal job, let the script type into a session
 you have open, or use a Python of your own with an older Paramiko
 ([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
 

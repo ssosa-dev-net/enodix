@@ -11,6 +11,7 @@ from unittest import mock
 
 import paramiko
 from nornir import InitNornir
+from nornir.core.inventory import ConnectionOptions
 from nornir_netmiko.tasks import netmiko_send_command
 
 import enodix
@@ -44,7 +45,7 @@ class Forbidden(BridgeTest):
         self.assertIsNone(enodix.disabled_algorithms({"hosts": []}))
         host = EnodixInventory(str(self.workspace.root), hosts=[HOST]).load().hosts[HOST]
         self.assertNotIn("disabled_algorithms", host.connection_options["netmiko"].extras)
-        self.assertNotIn("paramiko", host.connection_options)
+        self.assertEqual(host.defaults.connection_options, {})
 
     def test_paramiko_then_offers_nothing_outdated(self) -> None:
         self.policy("legacy_crypto: forbidden\n")
@@ -73,36 +74,75 @@ class Forbidden(BridgeTest):
         for some in (held.preferred_ciphers, held.preferred_macs, held.preferred_keys, held.preferred_kex):
             self.assertTrue(some)
 
-    def test_nornir_hands_it_to_each_library_with_or_without_the_login(self) -> None:
+    def load(self, *hosts: str, **options: Any) -> Any:
+        return EnodixInventory(str(self.workspace.root), hosts=list(hosts), **options).load()
+
+    def test_nornir_hands_it_to_each_library_and_no_login_with_it(self) -> None:
         self.policy("legacy_crypto: forbidden\n")
         disabled = enodix.disabled_algorithms(self.exported())
-        self.workspace.write(
-            "devices/untrusted.yaml", "address: 127.0.0.1\nport: 1\nplatform: ios\n"
-        )
-        self.workspace.write("devices/t.yaml", "address: 127.0.0.1\nprotocol: telnet\n")
+        untrusted = "devices/untrusted.yaml"
+        self.workspace.write(untrusted, "address: 127.0.0.1\nport: 1\nplatform: ios\n")
+        self.workspace.write("devices/i.yaml", "address: 127.0.0.1\nplatform: ios\n")
         with self.assertLogs("enodix", "WARNING"):
-            hosts = (
-                EnodixInventory(
-                    str(self.workspace.root), hosts=[HOST, "devices/untrusted.yaml", "devices/t.yaml"]
-                )
-                .load()
-                .hosts
-            )
+            hosts = self.load(HOST, untrusted, "devices/i.yaml").hosts
 
         def given(host: str, plugin: str) -> Any:
-            extras = hosts[host].connection_options[plugin].extras
-            return extras.get("optional_args", extras)["disabled_algorithms"]
+            extras = hosts[host].get_connection_parameters(plugin).extras
+            return extras.get("optional_args", extras).get("disabled_algorithms")
 
-        self.assertEqual(given(HOST, "netmiko"), disabled)
-        self.assertEqual(given(HOST, "paramiko"), disabled)
+        for host in (HOST, untrusted):
+            for plugin in ("netmiko", "paramiko"):
+                self.assertEqual(given(host, plugin), disabled, (host, plugin))
+        self.assertEqual(given("devices/i.yaml", "napalm"), disabled)
         for plugin in ("netmiko", "paramiko", "napalm"):
-            self.assertEqual(given("devices/untrusted.yaml", plugin), disabled)
-            # That gives it no login.
-            login = hosts["devices/untrusted.yaml"].get_connection_parameters(plugin)
+            login = hosts[untrusted].get_connection_parameters(plugin)
             self.assertEqual((login.username, login.password), (None, None), plugin)
         self.assertIsNone(hosts[HOST].get_connection_parameters("paramiko").password)
         self.assertEqual(hosts[HOST]["enodix"]["login_plugins"], ["netmiko", "scrapli"])
-        self.assertNotIn("paramiko", hosts["devices/t.yaml"].connection_options)
+        self.assertEqual(sorted(hosts[HOST].connection_options), ["netmiko", "scrapli"])
+        self.assertEqual(hosts[untrusted].connection_options, {})
+
+    def test_the_options_of_a_script_are_not_hidden(self) -> None:
+        """A host's extras would replace a group's or the defaults': a
+        script's own host key check would be gone."""
+        self.policy("legacy_crypto: forbidden\n")
+        untrusted = "devices/untrusted.yaml"
+        self.workspace.write(untrusted, "address: 127.0.0.1\nport: 1\nplatform: ios\n")
+        own = {"ssh_strict": True, "system_host_keys": True}
+        for where in ("group", "defaults"):
+            with self.subTest(where=where):
+                with self.assertLogs("enodix", "WARNING"):
+                    inventory = self.load(untrusted)
+                level = inventory.defaults if where == "defaults" else inventory.groups["devices"]
+                for plugin in ("netmiko", "paramiko", "napalm"):
+                    level.connection_options[plugin] = ConnectionOptions(extras=dict(own))
+                    host = inventory.hosts[untrusted]
+                    self.assertEqual(host.get_connection_parameters(plugin).extras, own, plugin)
+
+    def test_napalm_iosxr_gets_it_and_junos_does_not(self) -> None:
+        self.policy("legacy_crypto: forbidden\n")
+        disabled = enodix.disabled_algorithms(self.exported())
+        for platform, takes in (("iosxr", True), ("junos", False)):
+            self.workspace.write("devices/n.yaml", f"address: 127.0.0.1\nplatform: {platform}\n")
+            with self.assertLogs("enodix", "WARNING"):
+                inventory = self.load(
+                    "devices/n.yaml", allow_unchecked_host_keys={"devices/n.yaml": ["napalm"]}
+                )
+            extras = inventory.hosts["devices/n.yaml"].get_connection_parameters("napalm").extras
+            self.assertEqual(
+                extras["optional_args"].get("disabled_algorithms"), disabled if takes else None, platform
+            )
+
+    def test_a_fortigate_keeps_the_key_exchanges_netmiko_picks_for_it(self) -> None:
+        self.policy("legacy_crypto: forbidden\n")
+        self.workspace.write("devices/f.yaml", "address: 127.0.0.1\nplatform: fortinet\n")
+        extras = self.load("devices/f.yaml").hosts["devices/f.yaml"].connection_options["netmiko"].extras
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        transport = paramiko.Transport(ours, disabled_algorithms=extras["disabled_algorithms"])
+        self.addCleanup(transport.close)
+        self.assertEqual(list(transport.preferred_kex), ["diffie-hellman-group-exchange-sha256"])
+        self.assertNotIn("aes128-cbc", transport.preferred_ciphers)
 
     def test_a_netmiko_task_still_reaches_a_modern_device(self) -> None:
         self.policy("legacy_crypto: forbidden\n")
@@ -123,7 +163,7 @@ class Forbidden(BridgeTest):
         exported = self.exported()
         disabled = enodix.disabled_algorithms(exported)
         [host] = exported["hosts"]
-        for driver, takes in (("ios", True), ("eos", True), ("junos", False)):
+        for driver, takes in (("ios", True), ("eos", True), ("iosxr", True), ("junos", False)):
             arguments = enrich.driver_arguments(host, {"username": "u"}, driver, disabled=disabled)
             self.assertEqual(
                 arguments["optional_args"].get("disabled_algorithms"), disabled if takes else None, driver

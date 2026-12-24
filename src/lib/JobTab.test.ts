@@ -984,7 +984,7 @@ describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () 
   test("pre-flight names them and what reaches them", async () => {
     await preflight("script", SCRIPT, [true, false, true]);
     expect(text()).toContain("2 hosts have Legacy crypto on: r0, r2.");
-    expect(text()).toContain("cannot reach a device that needs outdated");
+    expect(text()).toContain("cannot reach a device that has only SHA-1");
     expect(text()).toContain("A snippet job reaches it");
   });
 

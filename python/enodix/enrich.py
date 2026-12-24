@@ -117,7 +117,7 @@ def driver_arguments(
     checked = tunnel or direct
     if checked and driver in NETMIKO_DRIVERS:
         optional.update(host_key_options(dict(checked))["napalm"])
-    if disabled and driver in NETMIKO_DRIVERS:
+    if disabled and driver in (*NETMIKO_DRIVERS, "iosxr"):
         optional["disabled_algorithms"] = dict(disabled)
     return {
         "hostname": tunnel["address"] if tunnel else host["address"],
