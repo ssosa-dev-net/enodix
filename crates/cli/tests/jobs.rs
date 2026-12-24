@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
@@ -1444,12 +1444,12 @@ fn ctrl_c_ends_the_wait_for_the_record() {
         .spawn()
         .unwrap();
     let ended = || setup.runs().iter().any(|run| run.ended.is_some());
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !ended() {
-        assert!(Instant::now() < deadline, "the job never ended");
+        assert!(std::time::Instant::now() < deadline, "the job never ended");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let since = Instant::now();
+    let since = std::time::Instant::now();
     // More than once: the first ones may come before it waits.
     while program.try_wait().unwrap().is_none() {
         // SAFETY: a signal to the child, which is not waited for yet.
