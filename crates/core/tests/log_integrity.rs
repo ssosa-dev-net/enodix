@@ -32,7 +32,7 @@ use enodix_core::workspace::{HostId, Workspace};
 use log_world::{case_counts, FullWhen, World};
 use rand::RngExt;
 use serde_json::{json, Value};
-use support::{next_state, output_ending_with, TestSshServer, PROMPT};
+use support::{log_begun, next_state, output_ending_with, TestSshServer, PROMPT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -568,6 +568,7 @@ async fn each_day_goes_on_from_the_day_before() {
     let clock = Clock::new(at(1, 23, 59));
     let mut session = open(&server, clock.tell(logs.quick_log("r1"))).await;
     session.run("lines 1").await;
+    log_begun(&logs.quick_log("r1").folder()).await;
     // Past midnight: the log goes on in a new file, and so does the record.
     clock.advance(chrono::Duration::minutes(2));
     session.run("lines 1").await;
@@ -674,6 +675,7 @@ async fn a_log_the_app_did_not_finish_is_listed_as_not_checked() {
     logged(&server, &logs, logs.quick_log("r1")).await;
     let mut session = open(&server, logs.quick_log("r2")).await;
     session.run("lines 1").await;
+    log_begun(&logs.quick_log("r2").folder()).await;
     assert!(wait_until_recorded(temp.path(), LONG));
 
     // Still being written: as after a crash, there is no end of it.
@@ -989,6 +991,7 @@ async fn a_log_that_gave_up_after_its_host_was_renamed_is_not_taken_for_another(
     let log = log.with_sink(move |file| Box::new(FullWhen(file, disk.clone())));
     let mut first = open(&server, log).await;
     first.run("lines 1").await;
+    log_begun(&logs.host_folder(&workspace, &id).unwrap()).await;
 
     let host = fs::read_to_string(lab.join("Lab/r1.yaml")).unwrap();
     let moved = workspace.rename_host(&id, "core-1").unwrap();
@@ -1154,6 +1157,7 @@ async fn a_log_another_copy_of_the_app_moved_while_open_is_found() {
     let id = HostId::new("Lab/r1.yaml");
     let mut session = open(&server, theirs.host_log(&workspace, &id).unwrap()).await;
     session.run("lines 1").await;
+    log_begun(&theirs.host_folder(&workspace, &id).unwrap()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
 
     let configs = ConfigStore::new(temp.path().join("configs"));
@@ -1218,6 +1222,7 @@ async fn a_workspace_opened_in_another_case_moves_and_deletes_its_logs() {
     logged(&server, &logs, logs.host_log(&first, &id).unwrap()).await;
     // One more, open while the host is renamed.
     let mut session = open(&server, logs.host_log(&first, &id).unwrap()).await;
+    support::logs_begun(&logs.host_folder(&first, &id).unwrap(), 2).await;
 
     let mut now = Workspace::open(temp.path().join("net")).unwrap();
     let configs = ConfigStore::new(temp.path().join("configs"));
@@ -1512,6 +1517,7 @@ async fn a_log_that_cannot_be_checked_does_not_vanish_unsaid() {
     let logs = LogFolder::new(temp.path());
     logged(&server, &logs, logs.quick_log("r1")).await;
     let session = open(&server, logs.quick_log("r2")).await;
+    log_begun(&logs.quick_log("r2").folder()).await;
     assert!(wait_until_recorded(logs.root(), LONG));
     let kept = check(temp.path()).last.unwrap().hash;
     let record = &records(temp.path())[0];
@@ -1555,6 +1561,7 @@ async fn a_name_used_again_while_its_log_is_still_written_elsewhere() {
     let id = HostId::new("r1.yaml");
     let mut session = open(&server, theirs.host_log(&workspace, &id).unwrap()).await;
     session.run("lines 3").await;
+    log_begun(&theirs.host_folder(&workspace, &id).unwrap()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
     rename(&temp, &mut workspace, &ours, "r1.yaml", "r9");
     rename(&temp, &mut workspace, &ours, "r2.yaml", "r1");
@@ -1578,6 +1585,7 @@ async fn an_open_log_another_copy_of_the_app_deleted_is_deleted() {
     let ours = LogFolder::new(temp.path().join("logs"));
     let theirs = LogFolder::new(temp.path().join("logs").join("..").join("logs"));
     let session = open(&server, theirs.quick_log("r1")).await;
+    log_begun(&theirs.quick_log("r1").folder()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
     let later = Clock::new(Local::now() + chrono::Duration::days(40));
     let log = later.tell(ours.quick_log("r1")).with_keep_days(Some(30));
