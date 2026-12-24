@@ -400,8 +400,9 @@ fn deleting_a_folder_whose_hosts_could_not_be_read_asks_first() {
         "Branch holds 3 files, 2 of them hosts that could not be read"
     );
 
-    // One of them mended, not yet loaded: a host again.
+    // One of them mended: a host again.
     fs::write(root.join("Branch/r1.yaml"), "address: 10.0.0.1\n").unwrap();
+    workspace.refresh().unwrap();
     assert_eq!(
         delete_refused(&mut workspace, &root, "Branch"),
         "Branch holds 3 files, 1 of them a host, and 1 more that could not be read as a host"
@@ -452,6 +453,7 @@ fn a_folder_of_only_folders_and_their_settings_goes_at_once() {
     fs::create_dir_all(root.join("Empty/Floor1/Room2")).unwrap();
     fs::write(root.join("Empty/_folder.yaml"), "port: 22\n").unwrap();
     fs::write(root.join("Empty/Floor1/_folder.yaml"), "port: 23\n").unwrap();
+    workspace.refresh().unwrap();
 
     workspace.delete_listed_folder("Empty").unwrap();
 
