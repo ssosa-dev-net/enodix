@@ -36,6 +36,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 portable-pty = "0.9.0"
+# The hashes of the logs' record, for a job run of long ago (#495).
+sha2 = "0.11"
 # A bound port that never listens, for the tunnel tests (closed_port).
 socket2 = { version = "0.6.5", features = ["all"] }
 # A jump host for the tunnel tests.

@@ -15,20 +15,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
 
 use chrono::{DateTime, FixedOffset, Local};
 
 use super::super::gated::same_work;
 use super::super::JobStep;
-use super::{held, io_error, is_plain_name, natural, ResultsError, RunStore, StoredRun};
+use super::deleting::Deletion;
+use super::{is_plain_name, natural, ResultsError, RunStore, StoredRun};
 use crate::names::folded;
 use crate::workspace::{SavedJob, Workspace, JOBS_FILE};
-
-/// How the folder of a run being deleted is named first, before its id:
-/// from then on it is no run any more, so a deletion cut short never
-/// leaves half of one, and the next deletion by age finishes it.
-const DELETED: &str = ".deleted-";
 
 /// The saved jobs of a workspace, as deleting its runs by age needs them.
 #[derive(Debug, Clone)]
@@ -75,16 +70,25 @@ impl RunStore {
     /// an earlier deletion could not finish is finished whatever `days` is.
     pub fn delete_older_than(&self, days: u32, open: Option<&KnownJobs>) -> DeletedRuns {
         let mut done = DeletedRuns::default();
+        for aside in self.set_aside_before() {
+            if let Err(error) = self.finish(&aside) {
+                done.failed.push(error.to_string());
+            }
+        }
         for workspace in self.workspaces() {
             for run in self.older_than(&workspace, days, open) {
-                match self.set_aside(&workspace, &run) {
-                    Ok(()) => done.deleted += 1,
+                match self.set_aside(&workspace, &run, Deletion::Age(days)) {
+                    Ok(aside) => {
+                        done.deleted += 1;
+                        if let Err(error) = self.finish(&aside) {
+                            done.failed.push(error.to_string());
+                        }
+                    }
                     // Deleted or started meanwhile.
                     Err(ResultsError::NoSuchRun(_) | ResultsError::Running(_)) => {}
                     Err(error) => done.failed.push(error.to_string()),
                 }
             }
-            self.finish_deleting(&workspace, &mut done.failed);
         }
         done
     }
@@ -133,40 +137,6 @@ impl RunStore {
             .map(|at| runs[at].id.clone())
             .filter(|id| !running.contains(id))
             .collect()
-    }
-
-    /// Makes `run` no run any more: its folder is only left to delete.
-    fn set_aside(&self, workspace: &str, run: &str) -> Result<(), ResultsError> {
-        let folder = self.run_folder(workspace, run)?;
-        let active = held(&self.active);
-        self.refuse_running(&active, workspace, run)?;
-        let aside = folder.with_file_name(format!("{DELETED}{run}"));
-        match fs::rename(&folder, aside) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(ResultsError::NoSuchRun(run.to_string()))
-            }
-            result => result.map_err(io_error(&folder)),
-        }
-    }
-
-    /// Deletes the folders of `workspace` that [`Self::set_aside`] left.
-    /// One that cannot be deleted now is said in `failed` and tried again
-    /// the next time.
-    fn finish_deleting(&self, workspace: &str, failed: &mut Vec<String>) {
-        for entry in fs::read_dir(self.root.join(workspace))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if entry.file_name().to_string_lossy().starts_with(DELETED) {
-                match fs::remove_dir_all(entry.path()) {
-                    // Another process finishes it.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => failed.push(io_error(&entry.path())(error).to_string()),
-                    Ok(()) => {}
-                }
-            }
-        }
     }
 }
 

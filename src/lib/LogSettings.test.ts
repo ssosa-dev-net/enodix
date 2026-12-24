@@ -180,6 +180,15 @@ const CHECKED = {
   deleted: [],
   earlier: [],
   last: { file: "2026-12-22.jsonl", at: null, hash: "ab".repeat(32) },
+  runs: {
+    unchanged: 0,
+    unfinished: [],
+    notWhole: [],
+    deleted: [],
+    elsewhere: [],
+    notRecorded: 0,
+    actions: 0,
+  },
 };
 
 async function runCheck() {
@@ -209,6 +218,63 @@ test("the logs are checked on request, and the last hash is shown to keep", asyn
   expect(text("[data-log-check-last]")).toContain("2026-12-22.jsonl");
   expect(text("[data-log-check-last]")).toContain("ab".repeat(32));
   expect(text("[data-log-check-last]")).toContain("not signed");
+});
+
+test("the job runs of the record are checked with the logs", async () => {
+  await start(BASE);
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    passed: false,
+    findings: [
+      {
+        kind: "changed",
+        file: "jobs/lab/2026-12-22_10-00-00/output/r1.txt",
+        detail:
+          "the job config backup on all hosts: the output is not what was written",
+      },
+    ],
+    runs: {
+      unchanged: 2,
+      unfinished: ["lab/2026-12-22_11-00-00"],
+      notWhole: ["lab/2026-12-22_12-00-00"],
+      deleted: [
+        {
+          run: "lab/1",
+          what: null,
+          at: "2026-12-22",
+          why: "user",
+          changed: true,
+        },
+        {
+          run: "lab/2",
+          what: "config backup",
+          at: "2026-12-22",
+          why: "age",
+          changed: false,
+        },
+      ],
+      elsewhere: [
+        { computer: "NOC-2", folder: "/jobs", runs: 3 },
+        { computer: null, folder: null, runs: 1 },
+      ],
+      notRecorded: 5,
+      actions: 7,
+    },
+  }));
+  await runCheck();
+  expect(text("[data-log-check=differs]")).toContain(
+    "1 thing is not as recorded; 3 logs and 2 job runs unchanged",
+  );
+  expect(text("[data-log-check-finding=changed]")).toContain(
+    "jobs/lab/2026-12-22_10-00-00/output/r1.txt",
+  );
+  const runs = (what: string) => text(`[data-log-check-runs="${what}"]`);
+  expect(runs("unfinished")).toContain("1 job run with no end recorded");
+  expect(runs("not-whole")).toContain("1 job run with a file that could not");
+  expect(runs("deleted")).toContain("2 job runs deleted by hand or by age");
+  expect(runs("deleted")).toContain("1 of them after its description");
+  expect(runs("elsewhere")).toContain("4 job runs kept on another computer");
+  expect(runs("not-recorded")).toContain("5 job runs this record does not");
 });
 
 test("a check of a copy names what was never copied", async () => {

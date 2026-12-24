@@ -48,6 +48,26 @@ pub struct LogRoot {
     pub suggestion: Option<LogFolderSuggestion>,
 }
 
+/// What a workspace suggests: all of it that [`choose`] needs, so that the
+/// folder can be worked out without the workspace at hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Suggested {
+    /// The workspace's id, if it has one.
+    pub(super) workspace: Option<String>,
+    /// The folder, as the workspace wrote it.
+    pub(super) path: String,
+}
+
+impl Suggested {
+    /// `None` when `workspace` suggests none.
+    pub(super) fn by(workspace: &Workspace) -> Option<Self> {
+        Some(Self {
+            path: workspace.suggested_log_folder()?,
+            workspace: workspace.id().map(ToOwned::to_owned),
+        })
+    }
+}
+
 /// Works out the folder logs go to: the user's `preference` (empty: none),
 /// else the folder `workspace` suggests if the user approved it, else
 /// `default`. Only absolute paths are used, so a log never lands relative
@@ -56,6 +76,17 @@ pub fn choose_root(
     default: &Path,
     preference: &str,
     workspace: Option<&Workspace>,
+    approvals: &Approvals,
+) -> LogRoot {
+    let suggested = workspace.and_then(Suggested::by);
+    choose(default, preference, suggested, approvals)
+}
+
+/// [`choose_root`], from what a workspace suggests.
+pub(super) fn choose(
+    default: &Path,
+    preference: &str,
+    suggested: Option<Suggested>,
     approvals: &Approvals,
 ) -> LogRoot {
     let preference = preference.trim();
@@ -73,35 +104,38 @@ pub fn choose_root(
             "the log folder {preference} is not a full path (such as C:\\logs or /var/log/enodix), so the default folder is used"
         ));
     }
-    let suggestion = workspace.and_then(|workspace| {
-        let path = workspace.suggested_log_folder()?;
-        let id = workspace.id();
-        let problem = if let Some(hidden) = hidden_characters(&path) {
-            Some(format!(
-                "it holds characters that cannot be seen ({hidden})"
-            ))
-        } else if let Some(problem) = network_problem(&path) {
-            Some(problem.to_owned())
-        } else if !Path::new(&path).is_absolute() {
-            Some("it is not a full path".to_owned())
-        } else if id.is_none() {
-            Some("the workspace has no id yet".to_owned())
-        } else {
-            None
-        };
-        let approved = problem.is_none()
-            && id.is_some_and(|id| {
-                approvals.log_folder_approved(&LogFolderKey {
-                    workspace: id.to_owned(),
-                    path: path.clone(),
-                })
-            });
-        Some(LogFolderSuggestion {
-            path,
-            approved,
-            problem,
-        })
-    });
+    let suggestion = suggested.map(
+        |Suggested {
+             workspace: id,
+             path,
+         }| {
+            let problem = if let Some(hidden) = hidden_characters(&path) {
+                Some(format!(
+                    "it holds characters that cannot be seen ({hidden})"
+                ))
+            } else if let Some(problem) = network_problem(&path) {
+                Some(problem.to_owned())
+            } else if !Path::new(&path).is_absolute() {
+                Some("it is not a full path".to_owned())
+            } else if id.is_none() {
+                Some("the workspace has no id yet".to_owned())
+            } else {
+                None
+            };
+            let approved = problem.is_none()
+                && id.is_some_and(|workspace| {
+                    approvals.log_folder_approved(&LogFolderKey {
+                        workspace,
+                        path: path.clone(),
+                    })
+                });
+            LogFolderSuggestion {
+                path,
+                approved,
+                problem,
+            }
+        },
+    );
     if let Some(suggestion) = suggestion.as_ref().filter(|s| s.approved) {
         return LogRoot {
             folder: PathBuf::from(&suggestion.path),
