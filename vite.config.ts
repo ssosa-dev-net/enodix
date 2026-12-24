@@ -11,7 +11,7 @@ export default defineConfig(({ mode }) => ({
     strictPort: true,
     watch: { ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**"] },
   },
-  // The interface's tests (`npm run test:ui`, docs/agents/areas/testing.md):
+  // The interface's tests (`npm run test:ui`):
   // the components and modules of `src/` in Node, jsdom for the page,
   // xterm.js itself, and `src/test/shell.ts` for the shell on the other
   // side of the IPC.

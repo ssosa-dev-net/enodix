@@ -507,6 +507,29 @@ fn a_restored_layout_is_newer_than_the_one_it_replaces() {
     );
 }
 
+// A snippet editor whose text was discarded would otherwise show it again in
+// the restored tab that got its id (#538).
+#[test]
+fn a_restored_layout_gives_no_tab_the_id_of_one_it_replaces() {
+    let mut windows = Windows::new();
+    let before: Vec<_> = (0..5)
+        .map(|_| windows.layout_mut(WindowId::MAIN).unwrap().open_tab())
+        .collect();
+
+    let first = windows
+        .restore(WindowId::MAIN, &three_panes().save(), &known)
+        .unwrap();
+    let second = windows
+        .restore(WindowId::MAIN, &three_panes().save(), &known)
+        .unwrap();
+
+    let ids = |restored: &Restored| -> Vec<_> { restored.tabs.iter().map(|t| t.tab).collect() };
+    assert!(ids(&first).iter().all(|tab| !before.contains(tab)));
+    assert!(ids(&second)
+        .iter()
+        .all(|tab| !before.contains(tab) && !ids(&first).contains(tab)));
+}
+
 // The store.
 
 fn store() -> (TempDir, LayoutStore) {

@@ -365,7 +365,10 @@ impl Windows {
             .layouts
             .get_mut(&window)
             .ok_or(LayoutError::NoSuchWindow(window))?;
-        let mut restored = Layout::restore(saved, current.shows_views(), host);
+        // The interface keeps what a tab shows by its id: a tab numbered as
+        // one replaced would show that one's text, discarded or not (#538).
+        let mut restored =
+            Layout::restore_from(saved, current.shows_views(), host, current.next_id);
         // The interface shows a layout only if it is newer than the one it
         // has: this one replaces it, whatever its own count is.
         restored.layout.revision = restored.layout.revision.max(current.revision + 1);

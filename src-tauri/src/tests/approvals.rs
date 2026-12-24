@@ -136,7 +136,7 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
     let definition = json!({ "name": "mine", "otherNames": [], "prompt": "[>#]" });
     let saved = app.call(
         "platform_save",
-        json!({ "opened": null, "definition": definition }),
+        json!({ "opened": null, "shown": null, "definition": definition }),
     );
     assert_eq!(saved["result"], json!({ "approval": "approved" }));
     let (kinds, list) = listed(&app);
@@ -153,7 +153,7 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
     edited["showConfig"] = json!("show version");
     let saved = app.call(
         "platform_save",
-        json!({ "opened": opened, "definition": edited }),
+        json!({ "opened": opened, "shown": opened, "definition": edited }),
     );
     assert_eq!(saved["result"], json!({ "approval": "approved" }));
 
@@ -168,9 +168,18 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
     )
     .unwrap();
     edited["showConfig"] = json!("show clock");
+    // It changed under the form, which is told what it is now (#521).
+    let refused = app
+        .invoke(
+            "platform_save",
+            json!({ "opened": opened, "shown": opened, "definition": edited }),
+        )
+        .expect_err("someone else's is not written over");
+    let theirs = &refused["changedOnDisk"]["now"];
+    assert_eq!(theirs["prompt"], "x", "{refused}");
     let saved = app.call(
         "platform_save",
-        json!({ "opened": opened, "definition": edited }),
+        json!({ "opened": opened, "shown": theirs, "definition": edited }),
     );
     assert_eq!(saved["result"]["approval"], "notApproved", "{saved}");
     // The new one and the edit to it.
@@ -194,7 +203,7 @@ fn an_editor_save_ends_soon_when_another_copy_hangs() {
     let definition = json!({ "name": "mine", "otherNames": [], "prompt": "[>#]" });
     let saved = app.call(
         "platform_save",
-        json!({ "opened": null, "definition": definition }),
+        json!({ "opened": null, "shown": null, "definition": definition }),
     );
     app.workspace_answers();
     let waited = started.elapsed();

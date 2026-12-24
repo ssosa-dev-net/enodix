@@ -1090,8 +1090,8 @@ async fn pump(
                     None => {
                         if let Some(connection) = connection {
                             // `want_reply: false` still queues a pending
-                            // global request in russh 0.65.4 (see
-                            // sessions.md): no public call avoids it.
+                            // global request in russh 0.65.4: no public
+                            // call avoids it.
                             if connection.send_keepalive(false).await.is_err() {
                                 break Ended::There(CloseReason::ConnectionLost);
                             }

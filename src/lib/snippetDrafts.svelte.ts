@@ -1,7 +1,7 @@
 // Unsaved edits in the snippet editor tabs (#10). Unlike a host's, a
 // snippet's edits live in its editor, which keeps them until saved, so this
 // registry only lets the window ask about them before a tab closes, the
-// window quits or another workspace opens, as it does for hosts.
+// window quits, another workspace or a layout opens, as it does for hosts.
 
 import { tick } from "svelte";
 import { question } from "./hostDrafts.svelte";

@@ -732,13 +732,15 @@ async function measureHosts(workspace, size) {
   const saveHostMs = await client.evaluate(`(async () => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const view = await invoke("workspace_current");
-    const host = view.tree.folders[0].hosts[0];
+    let shown = view.tree.folders[0].hosts[0];
     const times = [];
     for (let i = 0; i < 3; i++) {
       await new Promise((resolve) => setTimeout(resolve, 2500));
+      const next = { ...shown, description: "measured " + i };
       const start = performance.now();
-      await invoke("host_save", { workspace: view.root, host: { ...host, description: "measured " + i } });
+      await invoke("host_save", { workspace: view.root, shown, host: next });
       times.push(performance.now() - start);
+      shown = next;
     }
     times.sort((a, b) => a - b);
     return times[1];

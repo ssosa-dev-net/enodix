@@ -256,15 +256,17 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 settings: Default::default(),
             },
         ),
-        "_snippets.yaml" => workspace.save_snippet(
-            None,
-            &Snippet {
-                name: "Clock".into(),
-                group: None,
-                text: "show clock".into(),
-                steps: None,
-            },
-        ),
+        "_snippets.yaml" => workspace
+            .save_snippet(
+                None,
+                &Snippet {
+                    name: "Clock".into(),
+                    group: None,
+                    text: "show clock".into(),
+                    steps: None,
+                },
+            )
+            .map(drop),
         "_highlights.yaml" => workspace.save_highlight_rule(
             None,
             &HighlightRule {

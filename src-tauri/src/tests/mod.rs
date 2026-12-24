@@ -18,6 +18,7 @@ mod syslog;
 mod agent;
 mod app;
 mod approvals;
+mod changed_on_disk;
 mod files;
 mod folder_delete;
 mod forwards;

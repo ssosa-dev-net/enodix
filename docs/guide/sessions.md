@@ -336,8 +336,10 @@ does not stop the next start from offering the old one.
 
 To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
 a name (say "Core routers"), and later choose **Open layout: Core routers**.
-Opening one replaces the tabs, so close the open sessions first. **Delete
-layout** forgets it.
+Opening one replaces the tabs, so close the open sessions first. It asks before
+it closes a host or snippet editor with unsaved changes, or a Files tab with
+unsaved text or a transfer running or waiting; **Cancel** keeps your tabs as
+they are. **Delete layout** forgets it.
 
 **Duplicate** in the session menu opens a second session to the same host.
 Closing a tab with a live session asks first.

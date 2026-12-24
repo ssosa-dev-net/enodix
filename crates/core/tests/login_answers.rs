@@ -1627,15 +1627,15 @@ async fn a_large_question_hides_what_is_typed_once_the_approvals_can_be_read() {
     shown_for(&mut events, Duration::from_secs(2)).await;
     manager.write(id, b"enable\r".to_vec()).unwrap();
     shown_until(&mut events, b"token: ").await;
-    manager.write(id, b"0815\r".to_vec()).unwrap();
+    manager.write(id, b"k0815\r".to_vec()).unwrap();
     let (shown, _) = shown_until(&mut events, b"Switch# ").await;
     let shown = String::from_utf8_lossy(&shown).into_owned();
-    assert!(!shown.contains("0815"), "on screen: {shown:?}");
-    assert!(contains(&device.received(), "0815"), "sent to the device");
+    assert!(!shown.contains("k0815"), "on screen: {shown:?}");
+    assert!(contains(&device.received(), "k0815"), "sent to the device");
     close(&manager, id, &mut events).await;
     let logged = lab.logged();
     assert!(logged.contains("enable"), "{logged:?}");
-    assert!(!logged.contains("0815"), "in the log: {logged:?}");
+    assert!(!logged.contains("k0815"), "in the log: {logged:?}");
 }
 
 /// Of a definition nobody approved, such a pattern stays left out for the
@@ -1677,10 +1677,10 @@ async fn a_large_question_of_a_definition_never_approved_stays_left_out() {
         shown_until(&mut events, b"Switch> ").await;
         manager.write(id, b"enable\r".to_vec()).unwrap();
         shown_until(&mut events, b"token: ").await;
-        manager.write(id, b"0815\r".to_vec()).unwrap();
+        manager.write(id, b"k0815\r".to_vec()).unwrap();
         let (shown, _) = shown_until(&mut events, b"Switch# ").await;
         let shown = String::from_utf8_lossy(&shown).into_owned();
-        assert!(shown.contains("0815"), "{unreadable:?}: {shown:?}");
+        assert!(shown.contains("k0815"), "{unreadable:?}: {shown:?}");
         close(&manager, id, &mut events).await;
     }
 }
