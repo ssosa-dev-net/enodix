@@ -18,7 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -77,6 +77,8 @@ pub(super) struct Flow {
     over: Notify,
     /// Whether the connection has ended, or is being ended.
     ended: watch::Sender<bool>,
+    /// Channels whose session is not done yet, closed or not.
+    sessions: AtomicUsize,
     channels: AtomicU64,
 }
 
@@ -101,6 +103,7 @@ impl Flow {
             }),
             over: Notify::new(),
             ended: watch::channel(false).0,
+            sessions: AtomicUsize::new(0),
             channels: AtomicU64::new(0),
         })
     }
@@ -136,8 +139,14 @@ impl Flow {
         self.over.notify_one();
     }
 
-    /// The connection ends: what its channels hold is dropped, and their
-    /// sessions end once they are done with the request at hand.
+    /// Channels whose session is not done yet: a closed one may still work
+    /// through what was sent before.
+    pub(super) fn sessions(&self) -> usize {
+        self.sessions.load(Ordering::Acquire)
+    }
+
+    /// The server ends the connection: what its channels hold is dropped,
+    /// and their sessions end once they are done with the request at hand.
     pub(super) fn end(&self) {
         self.ended.send_replace(true);
     }
@@ -268,10 +277,16 @@ impl Line {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Bytes of answers that never went, as the channel or its connection
-    /// had ended.
-    pub(super) fn lost(&self) -> u64 {
-        self.lock().lost as u64
+    /// Whether the channel or its connection has ended: what still waits
+    /// can no longer be answered.
+    pub(super) fn gone(&self) -> bool {
+        self.lock().gone
+    }
+
+    /// Bytes of answers that did not go, or not yet.
+    pub(super) fn not_sent(&self) -> u64 {
+        let state = self.lock();
+        (state.lost + state.answers.len() + state.in_hand) as u64
     }
 
     /// Keeps `bytes` for the session, if there is one; whether there was
@@ -283,7 +298,7 @@ impl Line {
         }
         if state.requests.len() + bytes.len() > MAX_WAITING_REQUESTS {
             drop(state);
-            self.end(true);
+            self.drop_all();
             return false;
         }
         state.requests.extend(bytes);
@@ -294,7 +309,8 @@ impl Line {
     }
 
     /// The device sends no more; it still takes answers unless `gone`.
-    /// Then nothing that waits is worth doing either: it hears of none.
+    /// What it sent before is done all the same: a client may close a file
+    /// it sent, and then its session, and wait for no answer.
     fn end(&self, gone: bool) {
         let mut state = self.lock();
         state.ended = true;
@@ -303,30 +319,37 @@ impl Line {
         }
         if gone && !state.gone {
             state.gone = true;
-            state.requests = VecDeque::new();
-            state.lost = state.answers.len() + state.in_hand;
+            state.lost += state.answers.len() + state.in_hand;
+            state.in_hand = 0;
             state.answers = VecDeque::new();
             state.answers_go();
             self.sender.notify_one();
         }
     }
+
+    /// The server ends the connection: nothing that waits is done.
+    fn drop_all(&self) {
+        self.lock().requests = VecDeque::new();
+        self.end(true);
+    }
 }
 
-/// Takes what comes on a channel into its `line`, until the channel ends.
-/// It goes on when the session has ended: answers may still wait for room,
-/// and only here is it heard that they no longer have to.
+/// Takes what comes on a channel into its `line`, until the channel ends
+/// and its session is done. It goes on when only the session has ended:
+/// answers may still wait for room, and only here is it heard that they no
+/// longer have to.
 async fn take_requests(mut channel: ChannelReadHalf, line: Arc<Line>, flow: Arc<Flow>) {
     let mut ended = flow.ended.subscribe();
     loop {
         let room = {
             let state = line.lock();
             if state.closed {
-                return;
+                break;
             }
             state.has_room()
         };
         let message = tokio::select! {
-            _ = ended.wait_for(|ended| *ended) => return line.end(true),
+            _ = ended.wait_for(|ended| *ended) => return line.drop_all(),
             () = line.taker.notified() => continue,
             message = channel.wait(), if room => message,
         };
@@ -337,8 +360,19 @@ async fn take_requests(mut channel: ChannelReadHalf, line: Arc<Line>, flow: Arc<
                 }
             }
             Some(ChannelMsg::Eof) => line.end(false),
-            Some(ChannelMsg::Close) | None => return line.end(true),
+            Some(ChannelMsg::Close) | None => {
+                line.end(true);
+                break;
+            }
             Some(_) => {}
+        }
+    }
+    // The connection does not wait for this channel any more.
+    drop(channel);
+    while !line.lock().left {
+        tokio::select! {
+            _ = ended.wait_for(|ended| *ended) => return line.drop_all(),
+            () = line.taker.notified() => {}
         }
     }
 }
@@ -377,7 +411,10 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
                 match sent {
                     Ok(count) => {
                         sending.drain(..count);
-                        line.lock().in_hand = sending.len();
+                        let mut state = line.lock();
+                        if !state.gone {
+                            state.in_hand = sending.len();
+                        }
                     }
                     Err(_) => line.end(true),
                 }
@@ -397,6 +434,7 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
 /// Dropped, the channel is closed once its answers are sent.
 pub(super) struct Requests {
     line: Arc<Line>,
+    flow: Arc<Flow>,
 }
 
 impl Requests {
@@ -409,8 +447,9 @@ impl Requests {
         });
         let (requests, answers) = channel.split();
         tokio::spawn(take_requests(requests, line.clone(), flow.clone()));
-        tokio::spawn(send_answers(answers, line.clone(), flow));
-        Self { line }
+        tokio::spawn(send_answers(answers, line.clone(), flow.clone()));
+        flow.sessions.fetch_add(1, Ordering::AcqRel);
+        Self { line, flow }
     }
 
     /// Keeps what comes from now on, for the session that is about to
@@ -429,6 +468,7 @@ impl Drop for Requests {
         drop(state);
         self.line.taker.notify_one();
         self.line.sender.notify_one();
+        self.flow.sessions.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

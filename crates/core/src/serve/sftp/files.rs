@@ -159,9 +159,19 @@ impl Files {
             .add(self.peer, operation, path, SftpOutcome::Refused { reason });
     }
 
+    /// Refuses what could only be answered, once no answer can go: a
+    /// device may have asked for a whole file ahead and gone.
+    fn still_there(&self) -> Result<(), StatusReply> {
+        if self.line.gone() {
+            return Err(StatusCode::ConnectionLost.into());
+        }
+        Ok(())
+    }
+
     /// Refuses what a device asks for once its address is no longer
-    /// answered; what it has open it may finish.
+    /// answered (or it is gone); what it has open it may finish.
     fn still_answered(&mut self, operation: SftpOperation, path: &str) -> Result<(), StatusReply> {
+        self.still_there()?;
         if self.shared.door.answers(self.peer.ip()) {
             return Ok(());
         }
@@ -339,7 +349,7 @@ impl Drop for Files {
         // The connection ended: what was open is closed; an upload not
         // closed is removed (by its drop). What was read of a file and
         // never went was not sent.
-        let lost = self.line.lost();
+        let not_sent = self.line.not_sent();
         for (_, open) in self.open.drain() {
             Limits::give_back(&self.limits.handles);
             match open {
@@ -347,12 +357,12 @@ impl Drop for Files {
                     size, sent, log, ..
                 } => self.shared.log.update(
                     log,
-                    if sent >= size && lost == 0 {
+                    if sent >= size && not_sent == 0 {
                         SftpOutcome::Sent { bytes: sent }
                     } else {
                         SftpOutcome::Failed {
                             reason: "the connection ended before the file was read whole".into(),
-                            bytes: sent.saturating_sub(lost),
+                            bytes: sent.saturating_sub(not_sent),
                         }
                     },
                 ),
@@ -460,6 +470,7 @@ impl russh_sftp::server::Handler for Files {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
+        self.still_there()?;
         let Some(Open::Read { file, .. }) = self.open.get(&handle) else {
             return Err(StatusCode::Failure.with_message("not a file open for reading"));
         };
@@ -499,6 +510,11 @@ impl russh_sftp::server::Handler for Files {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
+        if self.shared.life.ending() {
+            // Its device may have gone with megabytes of writes waiting:
+            // the stop does not wait for them.
+            return Err(self.fail_upload(&handle, "the server was stopped".into()));
+        }
         let max_upload = self.shared.max_upload;
         let max_total = self.shared.quota.max_bytes;
         let taken = match self.open.get_mut(&handle) {

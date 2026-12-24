@@ -1055,6 +1055,11 @@ async fn a_session_closed_with_answers_left_does_not_end_the_connection() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     let status = server.status();
     assert_eq!(status.connections, 1, "{:?}", status.log);
+    // Nor was the file sent.
+    assert!(matches!(
+        last_for(&status, SftpOperation::Fetch, "/r1.cfg"),
+        SftpOutcome::Failed { bytes: 0, .. }
+    ));
     assert!(!device.closed_within(Duration::ZERO).await);
 }
 
@@ -1087,43 +1092,83 @@ async fn a_file_whose_answers_did_not_go_is_not_logged_as_sent() {
     }
 }
 
-/// A stop does not wait for the requests a device has waiting, and nothing
-/// of them is done after it.
+/// A script may write a file, close it and then its session, and wait for
+/// no answer (Paramiko does so for a file it was not told to close): the
+/// file is taken.
 #[tokio::test]
-async fn a_stop_drops_the_requests_that_wait() {
+async fn an_upload_closed_just_before_its_session_is_taken_whole() {
+    const PIECES: u32 = 400;
     let folder = folder();
     let mut options = options(&folder, Peers::Any);
     options.allow_write = true;
     let server = start(options).await;
-    let device = device_taking(&server, Takes::OneByte).await;
+    let device = device(&server).await;
     let mut sftp = device.raw_sftp().await;
     let flags = OpenFlags::WRITE | OpenFlags::CREATE;
-    sftp.send(vec![open("/slow.bin", flags)]).await;
-    for first in (0..150_000).step_by(1000) {
-        let writes = (first..first + 1000)
-            .map(|at| {
-                Packet::Write(Write {
-                    id: at,
-                    handle: FIRST_HANDLE.into(),
-                    offset: u64::from(at),
-                    data: vec![1],
-                })
+    let handle = opened(&mut sftp, "/r1.cfg", flags).await;
+    let mut requests: Vec<Packet> = (0..PIECES)
+        .map(|piece| {
+            Packet::Write(Write {
+                id: piece,
+                handle: handle.clone(),
+                offset: u64::from(piece) * 1000,
+                data: vec![piece as u8; 1000],
             })
-            .collect();
-        // Past what the server holds, they wait at the device.
-        let sent = tokio::time::timeout(Duration::from_secs(1), sftp.send(writes));
-        if sent.await.is_err() {
-            break;
+        })
+        .collect();
+    requests.push(Packet::Close(Close { id: 1, handle }));
+    sftp.send(requests).await;
+    sftp.close().await;
+    assert_eq!(
+        settled(&server, SftpOperation::Upload, "/r1.cfg").await,
+        SftpOutcome::Received {
+            bytes: u64::from(PIECES) * 1000,
+            saved_as: "r1.cfg".into()
         }
-    }
+    );
+}
 
-    server.stop().await;
-    let stopped = last_for(&server.status(), SftpOperation::Upload, "/slow.bin");
-    match stopped {
-        SftpOutcome::Failed { bytes, .. } => assert!(bytes < 150_000, "all of it was done"),
-        other => panic!("still going on after the stop: {other:?}"),
+/// A stop does not wait for the requests a device has waiting, even if its
+/// session closed since, and nothing of them is done after it.
+#[tokio::test]
+async fn a_stop_drops_the_requests_that_wait() {
+    for leaves in [false, true] {
+        let folder = folder();
+        let mut options = options(&folder, Peers::Any);
+        options.allow_write = true;
+        let server = start(options).await;
+        let device = device_taking(&server, Takes::OneByte).await;
+        let mut sftp = device.raw_sftp().await;
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        sftp.send(vec![open("/slow.bin", flags)]).await;
+        for first in (0..150_000).step_by(1000) {
+            let writes = (first..first + 1000)
+                .map(|at| {
+                    Packet::Write(Write {
+                        id: at,
+                        handle: FIRST_HANDLE.into(),
+                        offset: u64::from(at),
+                        data: vec![1],
+                    })
+                })
+                .collect();
+            sftp.send(writes).await;
+        }
+        if leaves {
+            sftp.close().await;
+            // Heard, as the session goes on without its answers.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        server.stop().await;
+        match last_for(&server.status(), SftpOperation::Upload, "/slow.bin") {
+            SftpOutcome::Failed { bytes, .. } => {
+                assert!(bytes < 150_000, "all of it was done")
+            }
+            other => panic!("still going on after the stop: {other:?}"),
+        }
+        assert!(names_in(&folder.served).is_empty());
     }
-    assert!(names_in(&folder.served).is_empty());
 }
 
 #[tokio::test]

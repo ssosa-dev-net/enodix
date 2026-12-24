@@ -89,6 +89,10 @@ pub const DEFAULT_PORT: u16 = 22;
 /// Sessions (channels) open at once on one connection.
 pub const MAX_SFTP_SESSIONS: usize = 2;
 
+/// Sessions at once on one connection, counting those closed that still
+/// work through what was sent before.
+const MAX_SESSIONS_WORKING: usize = 2 * MAX_SFTP_SESSIONS;
+
 /// Files and folders open at once on one connection.
 pub const MAX_HANDLES: usize = 16;
 
@@ -581,9 +585,7 @@ impl<'a> OpenConnection<'a> {
 
 impl Drop for OpenConnection<'_> {
     fn drop(&mut self) {
-        if let Some(connection) = self.shared.connections().remove(&self.number) {
-            connection.flow.end();
-        }
+        self.shared.connections().remove(&self.number);
     }
 }
 
@@ -873,7 +875,10 @@ impl russh::server::Handler for Device {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.logged_in.load(Ordering::Acquire) || self.open.len() >= MAX_SFTP_SESSIONS {
+        if !self.logged_in.load(Ordering::Acquire)
+            || self.open.len() >= MAX_SFTP_SESSIONS
+            || self.flow.sessions() >= MAX_SESSIONS_WORKING
+        {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
         }

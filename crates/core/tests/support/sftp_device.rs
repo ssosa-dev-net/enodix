@@ -305,6 +305,11 @@ impl RawSftp {
         self.channel.close().await.unwrap();
     }
 
+    /// Closes the session at once.
+    pub async fn close(self) {
+        self.channel.close().await.unwrap();
+    }
+
     /// The next answer.
     pub async fn answer(&mut self) -> Packet {
         loop {
