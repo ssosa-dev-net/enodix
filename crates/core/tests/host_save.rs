@@ -206,7 +206,7 @@ fn a_host_made_from_another_than_the_one_loaded_is_not_saved_over_it() {
     let file = root.join(id.as_str());
     let pulled = "address: 10.0.0.77\nrole: spine\n";
     fs::write(&file, pulled).unwrap();
-    workspace.reload().unwrap();
+    workspace.refresh().unwrap();
     let error = workspace.save_host(&shown, &host).unwrap_err();
     assert!(matches!(error, EditError::ChangedOutside { .. }), "{error}");
     assert_eq!(fs::read_to_string(&file).unwrap(), pulled);

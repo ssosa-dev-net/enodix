@@ -158,6 +158,6 @@ fn a_host_with_a_forward_that_cannot_be_used_is_saved_as_any_other() {
     app.call("host_save", json!({ "shown": shown, "host": host }));
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
-        format!("address: 10.0.0.1\n{forwards}site: Madrid\n")
+        format!("address: 10.0.0.1\nsite: Madrid\n{forwards}")
     );
 }
