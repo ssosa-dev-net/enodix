@@ -275,6 +275,9 @@ pub(super) struct Line {
     sender: Notify,
 }
 
+/// Told how many bytes of answers went.
+type Settle = Box<dyn FnOnce(u64) + Send>;
+
 #[derive(Default)]
 struct LineState {
     requests: VecDeque<u8>,
@@ -293,6 +296,11 @@ struct LineState {
     in_hand: usize,
     /// Bytes of answers that could not be sent any more.
     lost: usize,
+    /// Bytes of answers the session has given, sent or not.
+    answered: u64,
+    /// No more answers will go ([`Line::settle`]), and who is told then.
+    settled: bool,
+    settle: Option<Settle>,
     /// The session waits for its answers to go.
     session_waits: bool,
     reader: Option<Waker>,
@@ -302,6 +310,10 @@ struct LineState {
 impl LineState {
     fn has_room(&self) -> bool {
         self.requests.len() < SLOW_DOWN || self.session_waits
+    }
+
+    fn went(&self) -> u64 {
+        self.answered - (self.lost + self.answers.len() + self.in_hand) as u64
     }
 
     /// Lets the session write again.
@@ -324,10 +336,39 @@ impl Line {
         self.lock().gone
     }
 
-    /// Bytes of answers that did not go, or not yet.
-    pub(super) fn not_sent(&self) -> u64 {
-        let state = self.lock();
-        (state.lost + state.answers.len() + state.in_hand) as u64
+    /// Bytes of answers the session has given so far, sent or not.
+    pub(super) fn answered(&self) -> u64 {
+        self.lock().answered
+    }
+
+    /// How many of them have gone: they go in order.
+    pub(super) fn went(&self) -> u64 {
+        self.lock().went()
+    }
+
+    /// Calls `settle` with [`Line::went`] once no more answers will go:
+    /// all did, or the channel or its connection has ended.
+    pub(super) fn once_sent(&self, settle: Settle) {
+        let mut state = self.lock();
+        if state.settled || state.gone {
+            let went = state.went();
+            drop(state);
+            settle(went);
+        } else {
+            state.settle = Some(settle);
+        }
+    }
+
+    /// No more answers will go.
+    fn settle(&self) {
+        let mut state = self.lock();
+        state.settled = true;
+        let went = state.went();
+        let settle = state.settle.take();
+        drop(state);
+        if let Some(settle) = settle {
+            settle(went);
+        }
     }
 
     /// Keeps `bytes` for the session, if there is one; whether there was
@@ -419,7 +460,9 @@ async fn take_requests(mut channel: ChannelReadHalf, line: Arc<Line>, flow: Arc<
 }
 
 /// Sends the answers of `line` on its channel, and closes the channel once
-/// the session ended.
+/// the session ended. A device that ended it in order is told that all went
+/// well (exit status 0, as `sftp-server` says): without that, OpenSSH's
+/// `scp` reports a failure.
 async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc<Flow>) {
     // Its number in `flow`.
     let number = flow.channels.fetch_add(1, Ordering::Relaxed);
@@ -466,6 +509,14 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
         }
     }
     flow.answer_went(number);
+    line.settle();
+    let in_order = {
+        let state = line.lock();
+        state.started && state.left && state.ended && !state.gone
+    };
+    if in_order {
+        let _ = channel.exit_status(0).await;
+    }
     let _ = channel.close().await;
     line.lock().closed = true;
     line.taker.notify_one();
@@ -550,6 +601,7 @@ impl AsyncWrite for Requests {
             // No error, which the session would only log: it ends as it
             // reads on.
             state.lost += bytes.len();
+            state.answered += bytes.len() as u64;
             return Poll::Ready(Ok(bytes.len()));
         }
         if state.answers.len() >= MAX_WAITING_ANSWERS {
@@ -559,6 +611,7 @@ impl AsyncWrite for Requests {
             return Poll::Pending;
         }
         state.answers.extend(bytes);
+        state.answered += bytes.len() as u64;
         self.line.sender.notify_one();
         Poll::Ready(Ok(bytes.len()))
     }
