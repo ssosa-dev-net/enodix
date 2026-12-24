@@ -991,6 +991,7 @@ async fn a_log_that_gave_up_after_its_host_was_renamed_is_not_taken_for_another(
     let log = log.with_sink(move |file| Box::new(FullWhen(file, disk.clone())));
     let mut first = open(&server, log).await;
     first.run("lines 1").await;
+    log_begun(&logs.host_folder(&workspace, &id).unwrap()).await;
 
     let host = fs::read_to_string(lab.join("Lab/r1.yaml")).unwrap();
     let moved = workspace.rename_host(&id, "core-1").unwrap();
@@ -1221,6 +1222,7 @@ async fn a_workspace_opened_in_another_case_moves_and_deletes_its_logs() {
     logged(&server, &logs, logs.host_log(&first, &id).unwrap()).await;
     // One more, open while the host is renamed.
     let mut session = open(&server, logs.host_log(&first, &id).unwrap()).await;
+    support::logs_begun(&logs.host_folder(&first, &id).unwrap(), 2).await;
 
     let mut now = Workspace::open(temp.path().join("net")).unwrap();
     let configs = ConfigStore::new(temp.path().join("configs"));
@@ -1583,6 +1585,7 @@ async fn an_open_log_another_copy_of_the_app_deleted_is_deleted() {
     let ours = LogFolder::new(temp.path().join("logs"));
     let theirs = LogFolder::new(temp.path().join("logs").join("..").join("logs"));
     let session = open(&server, theirs.quick_log("r1")).await;
+    log_begun(&theirs.quick_log("r1").folder()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
     let later = Clock::new(Local::now() + chrono::Duration::days(40));
     let log = later.tell(ours.quick_log("r1")).with_keep_days(Some(30));

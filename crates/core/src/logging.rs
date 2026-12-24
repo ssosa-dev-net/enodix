@@ -906,7 +906,8 @@ impl Eq for SessionLog {}
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the session log {} could not be written ({reason}); the rest of this session is not logged", .path.display())]
 pub struct LogFailure {
-    /// The log file, or the folder it was to be in when it was not created.
+    /// The log file, also one that could not be created; its folder when that
+    /// could not be made, or while the file has no name yet.
     pub path: PathBuf,
     pub reason: String,
 }
@@ -1492,9 +1493,11 @@ impl Starting {
         let opened = match open_part(&self.log, &self.details, self.started, 1) {
             Ok(opened) => opened,
             Err(failure) => {
-                // What waited is dropped; the session finds out.
+                // The session finds out, before it can see the log has
+                // stopped and close without waiting for it; what waited is
+                // dropped.
+                self.reporter.report(failure.clone());
                 self.shared.abandon(self.log.now(), &failure.reason, 0);
-                self.reporter.report(failure);
                 self.shared.finished();
                 return;
             }
@@ -1743,9 +1746,10 @@ impl Writer {
             }
         }
         if let Err(failure) = result {
-            // The rest is dropped; the session finds out.
+            // The session finds out (first, as in [`Starting::run`]); the
+            // rest is dropped.
+            self.reporter.report(failure.clone());
             shared.abandon(self.log.now(), &failure.reason, failed);
-            self.reporter.report(failure);
         }
         let rest = device_text(&self.plain.finish());
         let at = self.log.timestamps.then(|| self.log.now());

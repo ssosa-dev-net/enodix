@@ -3783,12 +3783,17 @@ pub fn log_body(log: &str) -> String {
 /// with its header, and the record knows of it. A session does not wait for
 /// that (#492), so its prompt can come first.
 pub async fn log_begun(folder: &std::path::Path) {
+    logs_begun(folder, 1).await;
+}
+
+/// [`log_begun`], for `count` logs in one folder.
+pub async fn logs_begun(folder: &std::path::Path, count: usize) {
     let begun = || {
-        std::fs::read_dir(folder).is_ok_and(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .any(|entry| std::fs::metadata(entry.path()).is_ok_and(|file| file.len() > 0))
-        })
+        let holds_text = |entry: &std::fs::DirEntry| {
+            std::fs::metadata(entry.path()).is_ok_and(|file| file.len() > 0)
+        };
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.filter(holds_text).count() >= count
     };
     tokio::time::timeout(WAIT, async {
         while !begun() {
@@ -3796,7 +3801,7 @@ pub async fn log_begun(folder: &std::path::Path) {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no log was begun in {}", folder.display()));
+    .unwrap_or_else(|_| panic!("{count} logs were not begun in {}", folder.display()));
 }
 
 /// A program in `folder` that does nothing for a minute, whatever it is

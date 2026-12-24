@@ -397,6 +397,7 @@ async fn a_log_another_copy_of_the_app_moved_while_open_is_copied() {
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_ending_with(&mut events, PROMPT).await;
+    log_begun(&setup.logs.workspace_folder(&workspace).join("r1")).await;
     assert!(wait_until_recorded(&setup.root, LONG));
 
     // It does not know of the session.
@@ -443,6 +444,10 @@ async fn a_moved_log_is_not_taken_for_another_that_holds_the_same() {
         assert_eq!(next_state(&mut events).await, SessionState::Connecting);
         assert_eq!(next_state(&mut events).await, SessionState::Connected);
         output_ending_with(&mut events, PROMPT).await;
+        // A whole line, so that the file (without a header) holds something.
+        manager.write(id, b"lines 1\r".to_vec()).unwrap();
+        output_ending_with(&mut events, PROMPT).await;
+        log_begun(&logs.host_folder(&workspace, &HostId::new(host)).unwrap()).await;
         open.push((id, events));
     }
     assert!(wait_until_recorded(&setup.root, LONG));
