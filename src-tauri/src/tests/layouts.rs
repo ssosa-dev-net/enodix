@@ -463,7 +463,15 @@ fn the_closed_tabs_of_a_window_that_stopped_answering_come_to_the_main_window() 
     app.call("layout_save_named", json!({ "name": "Both" }));
     let (_, windows) = restore_with_windows(&app, json!({ "kind": "named", "name": "Both" }));
 
+    let told = app.hears_saying("closed-arrived");
+
     app.call("session_window_take_back", json!({ "target": windows[0] }));
+
+    let told: Value = serde_json::from_str(&told.try_recv().unwrap()).unwrap();
+    let tabs = told["closed"]["tabs"].as_array().unwrap();
+    // The main window's own closed tab is among them.
+    assert_eq!(tabs.len(), 3, "{told}");
+    assert_eq!(told["closed"]["released"], json!([]));
 
     let listed = app.call("session_windows_list", json!({}));
     assert!(

@@ -2,7 +2,7 @@
   // What a restored tab shows (#104): its closed bar. Nothing connected by
   // itself; the one button does, for this tab alone, so a production host
   // is named by the tab that reconnects it.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import type { Environment } from "./workspace";
 
   interface Props {
@@ -41,9 +41,18 @@
 
   // Taken from the terminal's place so that the keys land here, except on a
   // production host: one Enter must not connect it, only a press that names
-  // it.
+  // it. Nor are they taken from a field or a button that has them: a tab may
+  // come here by itself, from a session window that died (#233).
   onMount(() => {
-    if (focused && !production) button.focus();
+    const holder = document.activeElement;
+    const free = holder === null || holder === document.body;
+    if (focused && !production && free) button.focus();
+  });
+
+  // Nor kept by a button that turns into a production host's: the next Enter
+  // was meant for the one before.
+  $effect(() => {
+    if (production) untrack(() => button.blur());
   });
 </script>
 
@@ -116,8 +125,10 @@
   }
 
   .body {
+    min-height: 0;
+    overflow-y: auto;
     display: grid;
-    place-content: center;
+    place-content: safe center;
     justify-items: center;
     gap: var(--space-3);
     padding: var(--space-4);

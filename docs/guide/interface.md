@@ -317,8 +317,8 @@ it, and the terminals in tabs and split panes.
   shows its tabs closed, each with one button to connect it there; closing
   such a tab, or a window of nothing else, asks nothing. A row at the bottom
   of the window says how many are closed, with **Connect all**. Its palette
-  (Ctrl+K) connects a host into that window (Shift+Enter connects too: there is no tree to show it in); a
-  host whose credentials must be typed is connected by the main window,
+  (Ctrl+K) connects a host into that window (Shift+Enter connects too:
+  there is no tree to show it in); a host whose credentials must be typed is connected by the main window,
   which comes forward to ask. A snippet found there with `>` goes to that
   window's active terminal. Switching workspace asks about the sessions
   in session windows as about those of the main window, and keeps or

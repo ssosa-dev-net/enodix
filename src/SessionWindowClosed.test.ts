@@ -214,6 +214,7 @@ test("a host marked production in the main window meanwhile is named before it c
   }));
   const button = '[data-tab="2"] [data-closed-connect]';
   expect(text(button)).toBe("Connect");
+  find(button)!.focus();
 
   await click(button);
 
@@ -224,6 +225,9 @@ test("a host marked production in the main window meanwhile is named before it c
   expect(find('[data-tab="2"] [data-closed-tab]')?.dataset.environment).toBe(
     "production",
   );
+
+  // Nor does the next Enter land on it.
+  expect(document.activeElement).not.toBe(find(button));
 
   // The second press of a double click is not the press of that button.
   shell.answer("layout_connect_restored", () => ({

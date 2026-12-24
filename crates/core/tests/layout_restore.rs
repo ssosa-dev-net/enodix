@@ -1439,3 +1439,19 @@ fn a_view_that_is_never_kept_does_not_come_back_from_an_edited_file() {
         assert_eq!(views, usize::from(main), "main window: {main}");
     }
 }
+
+#[test]
+fn closed_tabs_that_come_to_the_main_window_do_not_take_the_place_of_the_tab_it_shows() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    open_host(&mut windows, WindowId::MAIN, "core/r1", &workspace);
+    let shown = windows.layout(WindowId::MAIN).unwrap().active_tab();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+
+    windows.hand_to_main(window.unwrap()).unwrap();
+
+    let main = windows.layout(WindowId::MAIN).unwrap();
+    assert_eq!(main.closed_tabs(&|_| false).len(), 2);
+    assert_eq!(main.active_tab(), shown);
+}

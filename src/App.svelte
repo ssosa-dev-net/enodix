@@ -1175,8 +1175,12 @@
     }
     losing.settled();
     layoutOffered = null;
+    // A newer layout is shown already if closed tabs arrived meanwhile
+    // (`onClosedArrived`): what it has stays.
+    const newer = layout !== null && layout.revision > restored.layout.revision;
     for (const key of Object.keys(sessions)) {
       const tab = Number(key);
+      if (newer && placement.has(tab)) continue;
       delete sessions[tab];
       delete states[tab];
       delete sizes[tab];
@@ -2460,6 +2464,8 @@
       if (session) sessions[restored.tab] = session;
     }
     adopt(shown);
+    // An older layout than the one shown: some may be gone by now.
+    forgetClosedTabs();
   });
 
   // A session window whose page stopped answering (#120), as the shell

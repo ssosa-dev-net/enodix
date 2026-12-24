@@ -395,3 +395,61 @@ test("the closed tabs of a session window that died come here, still closed", as
   expect(find("[data-connect-all]")).not.toBeNull();
   expect(shell.called("session_open")).toHaveLength(0);
 });
+
+/** The main window's layout and closed tabs once tab 6 came to it too. */
+function arrival(revision: number) {
+  return {
+    closed: {
+      workspace: "/ws",
+      tabs: [...CLOSED.tabs, { ...CLOSED.tabs[0], tab: 6 }],
+      released: [],
+      together: null,
+    },
+    layout: {
+      ...CLOSED.layout,
+      root: { kind: "pane", id: 1, tabs: [5, 6], active: 5 },
+      kinds: { "5": { kind: "session" }, "6": { kind: "session" } },
+      revision,
+    },
+  };
+}
+
+test("closed tabs that arrive before the answer to a restore stay", async () => {
+  await start();
+  shell.answer("layout_restore", async () => {
+    await shell.emit("closed-arrived", arrival(10));
+    return CLOSED;
+  });
+
+  await openLayout();
+  await settled();
+
+  expect(document.querySelectorAll('[role="tab"][data-tab]')).toHaveLength(2);
+  expect(document.querySelectorAll("[data-closed-tab]")).toHaveLength(2);
+  expect(text("[data-closed-tabs]")).toContain("2 tabs are closed");
+});
+
+test("closed tabs that arrive with an older layout are only those still there", async () => {
+  await start();
+  shell.answer("layout_restore", () => CLOSED);
+  await openLayout();
+
+  await shell.emit("closed-arrived", arrival(8));
+  await settled();
+
+  expect(text("[data-closed-tabs]")).toContain("1 tab is closed");
+});
+
+test("closed tabs that arrive leave the keys where they are", async () => {
+  await start();
+  const field = document.createElement("input");
+  document.body.append(field);
+  field.focus();
+
+  await shell.emit("closed-arrived", arrival(10));
+  await settled();
+
+  expect(find("[data-closed-connect]")).not.toBeNull();
+  expect(document.activeElement).toBe(field);
+  field.remove();
+});

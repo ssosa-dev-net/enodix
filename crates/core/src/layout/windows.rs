@@ -1285,15 +1285,20 @@ impl Windows {
     /// new tabs (with the snapshot its page never took, if any), and the
     /// window closes. Returns them, in order. Its restored tabs still closed
     /// (#233) move too, before them, closed as they are: the main window's
-    /// page is given them by [`Windows::take_closed`].
+    /// page is given them by [`Windows::take_closed`]. They do not take the
+    /// place of the tab it shows.
     pub fn hand_to_main(&mut self, window: WindowId) -> Result<Vec<Taken>, LayoutError> {
         if window == WindowId::MAIN {
             return Err(LayoutError::MainWindow);
         }
         let closed = self.existing(window)?.closed_tabs(&|_| false);
         let sessions = self.session_tabs(window);
+        let shown = self.existing(WindowId::MAIN)?.active_tab();
         for RestoredTab { tab, .. } in closed {
             self.move_session(window, tab, WindowId::MAIN)?;
+        }
+        if let (Some(shown), Some(mut main)) = (shown, self.layout_mut(WindowId::MAIN)) {
+            main.activate(shown)?;
         }
         let mut handed = Vec::new();
         for (tab, session) in sessions {

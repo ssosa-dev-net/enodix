@@ -6184,9 +6184,10 @@ fn now_millis() -> u64 {
 /// as it is now (a host marked production since, one that inherits it, one
 /// reached through a production jump host): a production tab is released
 /// only when `restored` is that one tab and `named` is it, the press of its
-/// own button, which named it as production. The others are counted in `leftProduction` and stay closed,
-/// whatever this window sent; a session cannot open in a tab that was not
-/// released (`session_open` asks the core again).
+/// own button, which named it as production. The others are counted in
+/// `leftProduction` and stay closed, whatever this window sent; a session
+/// cannot open in a tab that was not released (`session_open` asks the core
+/// again).
 #[tauri::command]
 fn layout_connect_restored(
     window: WebviewWindow,
