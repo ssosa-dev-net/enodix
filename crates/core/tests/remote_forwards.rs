@@ -22,12 +22,13 @@ use enodix_core::session::{
     TerminalSize, REMOTE_CONNECTIONS_MAX,
 };
 use enodix_core::workspace::HostId;
+use support::forwards::{first_question, is_waiting, listening_port, logged_in, next_question};
 use support::jobs::{host, Lab};
 use support::tcp::TcpService;
 use support::{next_state, output_ending_with, TestSshServer, PROMPT, WAIT};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
@@ -68,41 +69,6 @@ fn open_host(manager: &SessionManager, lab: &Lab) -> (SessionId, SessionEvents) 
     manager.open_host(session, SIZE, options)
 }
 
-/// Waits for the question whether to open a remote forward, asked once
-/// the session starts connecting.
-async fn remote_question(events: &mut SessionEvents) -> RemoteForwardQuestion {
-    assert_eq!(next_state(events).await, SessionState::Connecting);
-    next_question(events).await
-}
-
-async fn next_question(events: &mut SessionEvents) -> RemoteForwardQuestion {
-    match tokio::time::timeout(WAIT, events.next()).await {
-        Ok(Some(SessionEvent::RemoteForward(question))) => question,
-        other => panic!("expected the remote forward question, got {other:?}"),
-    }
-}
-
-/// Waits until the session shows its prompt; the forwards it reported on
-/// the way, if any.
-async fn logged_in(events: &mut SessionEvents) -> Option<Vec<ForwardStatus>> {
-    let forwards = tokio::time::timeout(WAIT, async {
-        let mut forwards = None;
-        loop {
-            match events.next().await {
-                Some(SessionEvent::Forwards(now)) => forwards = Some(now),
-                Some(SessionEvent::State(SessionState::Connected)) => return forwards,
-                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
-                Some(SessionEvent::Algorithms(_)) => {}
-                other => panic!("expected the session to connect, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for the session to connect");
-    output_ending_with(events, PROMPT).await;
-    forwards
-}
-
 async fn closed(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
     manager.close(id).unwrap();
     loop {
@@ -141,7 +107,7 @@ async fn the_question_shows_exactly_where_the_device_listens_and_what_it_reaches
 
     let (id, mut events) = open_host(&manager, &lab);
 
-    let first = remote_question(&mut events).await;
+    let first = first_question(&mut events).await;
     assert_eq!(
         first,
         RemoteForwardQuestion {
@@ -189,7 +155,7 @@ async fn an_approved_remote_forward_carries_bytes_both_ways() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
 
     manager
         .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
@@ -237,7 +203,7 @@ async fn an_unapproved_remote_forward_is_never_requested() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
 
     manager
         .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
@@ -260,7 +226,7 @@ async fn an_unapproved_remote_forward_is_never_requested() {
 
     // Another tab asks again.
     let (_other, mut other) = open_host(&manager, &lab);
-    remote_question(&mut other).await;
+    first_question(&mut other).await;
 }
 
 #[tokio::test]
@@ -287,7 +253,7 @@ async fn an_unexpected_forwarded_channel_is_refused() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
     manager
         .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
         .unwrap();
@@ -321,7 +287,7 @@ async fn remote_forwards_close_with_the_session() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
     manager
         .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
         .unwrap();
@@ -368,7 +334,7 @@ async fn a_name_is_looked_up_once_and_one_that_is_this_computer_says_so() {
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
 
-    let question = remote_question(&mut events).await;
+    let question = first_question(&mut events).await;
     assert_eq!(question.to_host, "localhost");
     // What the name resolved to is shown, and it is this computer.
     assert!(!question.to_addresses.is_empty());
@@ -431,7 +397,7 @@ async fn always_open_is_remembered_for_that_forward_of_that_host() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
 
     manager
         .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
@@ -460,7 +426,7 @@ async fn always_open_is_remembered_for_that_forward_of_that_host() {
     .unwrap();
     lab.reload();
     let (_id, mut events) = open_host(&again, &lab);
-    let question = remote_question(&mut events).await;
+    let question = first_question(&mut events).await;
     assert_eq!(question.to_port, 9999);
 }
 
@@ -492,7 +458,7 @@ async fn always_open_covers_the_folder_it_was_said_in_not_a_copy_of_the_workspac
 
     // Approved always, each in turn, in the first folder.
     let (id, mut events) = open_host(&manager, &lab);
-    let mut asked = vec![remote_question(&mut events).await];
+    let mut asked = vec![first_question(&mut events).await];
     for _ in 1..3 {
         manager
             .decide_remote_forward(id, RemoteForwardDecision::AlwaysOpen)
@@ -514,7 +480,7 @@ async fn always_open_covers_the_folder_it_was_said_in_not_a_copy_of_the_workspac
 
     // The copy asks about each again.
     let (id, mut events) = open_host(&manager, &copy);
-    let mut asked = vec![remote_question(&mut events).await.forward];
+    let mut asked = vec![first_question(&mut events).await.forward];
     for _ in 1..3 {
         manager
             .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen)
@@ -537,7 +503,7 @@ async fn always_open_covers_the_folder_it_was_said_in_not_a_copy_of_the_workspac
     std::fs::write(&file, old).unwrap();
     let again = manager_in(data.path());
     let (_id, mut events) = open_host(&again, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
 }
 
 /// Asserts that nothing more happens for a moment: the session still
@@ -568,7 +534,7 @@ async fn an_answer_counts_only_for_the_question_it_names_and_the_forward_it_show
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
 
-    let first = remote_question(&mut events).await;
+    let first = first_question(&mut events).await;
     manager
         .decide_remote_forward_question(
             id,
@@ -642,12 +608,12 @@ async fn an_answer_to_a_question_from_before_a_reconnect_approves_nothing() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    let before = remote_question(&mut events).await;
+    let before = first_question(&mut events).await;
     closed(&manager, id, &mut events).await;
 
     // Not answered, so asked again, as another question.
     let mut events = manager.reconnect(id, SIZE).unwrap();
-    let now = remote_question(&mut events).await;
+    let now = first_question(&mut events).await;
     assert_eq!(now.spec, before.spec);
     assert_ne!(now.id, before.id);
 
@@ -677,7 +643,7 @@ async fn closing_the_question_closes_the_session_without_connecting() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
 
     manager.close(id).unwrap();
 
@@ -731,7 +697,7 @@ async fn a_remote_forward_carries_at_most_its_limit_of_connections_at_once() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
     manager
         .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
         .unwrap();
@@ -800,7 +766,7 @@ async fn connections_opened_and_ended_fast_are_reported_a_few_times_not_each() {
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
     let (id, mut events) = open_host(&manager, &lab);
-    remote_question(&mut events).await;
+    first_question(&mut events).await;
     manager
         .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
         .unwrap();
@@ -836,4 +802,240 @@ async fn connections_opened_and_ended_fast_are_reported_a_few_times_not_each() {
     .await
     .expect("no connection left");
     closed(&manager, id, &mut events).await;
+}
+
+/// Opens `r1.yaml` and says yes to its `count` forwards.
+async fn open_approved(
+    manager: &SessionManager,
+    lab: &Lab,
+    count: usize,
+) -> (SessionId, SessionEvents) {
+    let (id, mut events) = open_host(manager, lab);
+    for n in 0..count {
+        let asked = if n == 0 {
+            first_question(&mut events).await
+        } else {
+            next_question(&mut events).await
+        };
+        manager
+            .decide_remote_forward_question(
+                id,
+                asked.id,
+                &asked.spec,
+                RemoteForwardDecision::OpenThisSession,
+            )
+            .unwrap();
+    }
+    (id, events)
+}
+
+/// Waits until the session shows its prompt; the forwards it reported by
+/// then, which may wait for the device.
+async fn at_the_prompt(events: &mut SessionEvents) -> Vec<ForwardStatus> {
+    let mut forwards = None;
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match events.next().await {
+                Some(SessionEvent::Forwards(now)) => forwards = Some(now),
+                Some(SessionEvent::State(SessionState::Connected)) => return,
+                Some(SessionEvent::Algorithms(_)) => {}
+                other => panic!("expected the session to connect, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the session to connect");
+    output_ending_with(events, PROMPT).await;
+    forwards.expect("the forwards reported before it connects")
+}
+
+/// Waits for forwards that are as `wanted` says.
+async fn until(
+    manager: &SessionManager,
+    id: SessionId,
+    wanted: impl Fn(&[ForwardStatus]) -> bool,
+) -> Vec<ForwardStatus> {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let now = manager.forwards(id).unwrap();
+            if wanted(&now) {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the forwards stayed {:?}", manager.forwards(id)))
+}
+
+/// Greets the SOCKS5 proxy on `port` and asks for `to` on the loopback
+/// address: the connection, its answer not read yet.
+async fn socks_asked(port: u16, to: u16) -> TcpStream {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut chosen = [0u8; 2];
+    tokio::time::timeout(WAIT, socket.read_exact(&mut chosen))
+        .await
+        .expect("the proxy answers")
+        .unwrap();
+    assert_eq!(chosen, [5, 0]);
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&to.to_be_bytes());
+    socket.write_all(&request).await.unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn a_device_that_does_not_answer_holds_up_neither_the_prompt_nor_the_others() {
+    let server = TestSshServer::start().await;
+    server.never_answer_remote_forwards();
+    let service = TcpService::echo("local service").await;
+    let to = service.port();
+    // The remote ones first: those after them open all the same.
+    let lab = lab_with(
+        &server,
+        &format!("  back: R 8080:{to}\n  more: R 8081:{to}\n  proxy: D 0\n"),
+    );
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_approved(&manager, &lab, 3).await;
+
+    // The prompt, while the device says nothing about either.
+    let forwards = at_the_prompt(&mut events).await;
+    let names: Vec<&str> = forwards.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["back", "more", "proxy"], "in the order written");
+    assert!(
+        is_waiting(&forwards[0]) && is_waiting(&forwards[1]),
+        "{forwards:?}"
+    );
+    assert!(forwards[2].is_listening(), "{forwards:?}");
+    let proxy = listening_port(&manager, id, "proxy").await;
+    let mut through = socks_asked(proxy, to).await;
+    // One that waits is not stopped: it is over by itself soon.
+    assert!(!manager.stop_forward(id, "back").await.unwrap());
+    assert!(is_waiting(&manager.forwards(id).unwrap()[0]));
+
+    // Once the device answers, both listen. (The test server handles
+    // nothing on a connection while it holds an answer back, so what the
+    // proxy asked for comes only now.)
+    server.answer_remote_forwards();
+    let forwards = until(&manager, id, |now| !now.iter().any(is_waiting)).await;
+    assert!(forwards.iter().all(|f| f.is_listening()), "{forwards:?}");
+    assert_eq!(forwards[0].connections, Some(0));
+    let mut stream = server
+        .open_forwarded("localhost", 8081)
+        .await
+        .unwrap()
+        .into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+    let mut reply = [0u8; 10];
+    through.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[..2], [5, 0]);
+    assert_eq!(line(&mut through).await, "local service");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_remote_forwards_for_one_port_the_first_listed_is_asked_for_first() {
+    // So that it gets the port, on every connection.
+    let server = TestSshServer::start().await;
+    let ports = 8101..8105;
+    // The address tells the two apart: the loopback one by name, then all.
+    let forwards: String = ports
+        .clone()
+        .map(|port| format!("  a{port}: R {port}:80\n  b{port}: R *:{port}:81\n"))
+        .collect();
+    let lab = lab_with(&server, &forwards);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_approved(&manager, &lab, 2 * ports.len()).await;
+    for _ in 0..5 {
+        let opened = logged_in(&mut events).await.expect("the forwards reported");
+        assert!(opened.iter().all(|f| f.is_listening()), "{opened:?}");
+        let asked = server.remote_forwards();
+        let asked = &asked[asked.len() - 2 * ports.len()..];
+        for wanted in ports.clone() {
+            let addresses: Vec<&str> = asked
+                .iter()
+                .filter(|(_, port)| *port == wanted)
+                .map(|(address, _)| address.as_str())
+                .collect();
+            assert_eq!(addresses, ["localhost", ""], "{asked:?}");
+        }
+        closed(&manager, id, &mut events).await;
+        events = manager.reconnect(id, SIZE).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_remote_forward_answered_too_late_is_not_open_on_either_side() {
+    let server = TestSshServer::start().await;
+    server.never_answer_remote_forwards();
+    let service = TcpService::echo("local service").await;
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        host(
+            &server,
+            "frr",
+            &format!(
+                "connect_timeout: 3\nforwards:\n  back: R 8080:{}\n",
+                service.port()
+            ),
+        ),
+    )]);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_approved(&manager, &lab, 1).await;
+    at_the_prompt(&mut events).await;
+
+    let forwards = until(&manager, id, |now| !is_waiting(&now[0])).await;
+    assert_eq!(
+        forwards[0].state,
+        ForwardState::Failed {
+            reason: "the device would not listen on 127.0.0.1 port 8080: no answer within 3 s"
+                .into()
+        }
+    );
+
+    // Its answer comes after all: it is told to listen no more.
+    assert_eq!(server.remote_forward_cancels(), 0);
+    server.answer_remote_forwards();
+    tokio::time::timeout(WAIT, async {
+        while server.remote_forward_cancels() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the device was told to listen no more");
+    assert!(server.remote_forwards().is_empty());
+    assert!(server.open_forwarded("localhost", 8080).await.is_err());
+    assert_eq!(service.accepted(), 0);
+    assert!(!manager.forwards(id).unwrap()[0].is_listening());
+}
+
+#[tokio::test]
+async fn a_session_closes_and_reconnects_while_a_remote_forward_waits() {
+    let server = TestSshServer::start().await;
+    server.never_answer_remote_forwards();
+    // A connect timeout longer than the test waits for anything.
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        host(
+            &server,
+            "frr",
+            "connect_timeout: 60\nforwards:\n  back: R 8080:80\n",
+        ),
+    )]);
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_approved(&manager, &lab, 1).await;
+    assert!(is_waiting(&at_the_prompt(&mut events).await[0]));
+
+    tokio::time::timeout(WAIT, closed(&manager, id, &mut events))
+        .await
+        .expect("it closes without the device's answer");
+
+    server.answer_remote_forwards();
+    let mut events = manager.reconnect(id, SIZE).unwrap();
+    let forwards = logged_in(&mut events).await.expect("the forwards reported");
+    assert!(forwards[0].is_listening(), "{forwards:?}");
 }

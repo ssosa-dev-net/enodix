@@ -98,9 +98,10 @@ pub enum ForwardConnectionEvent {
     Waiting { text: Option<String> },
     /// Every forward as it is now, those not open included.
     Forwards { forwards: Vec<ForwardStatus> },
-    /// Logged in, and each forward to open was started (its state says how
-    /// that went). `kept`: the login the user typed got in, and is kept to
-    /// connect again ([`ForwardConnections::again`]).
+    /// Logged in, and each forward to open was started: its state says how
+    /// that went, or that the device has yet to answer (a remote one).
+    /// `kept`: the login the user typed got in, and is kept to connect
+    /// again ([`ForwardConnections::again`]).
     Connected { kept: bool },
     /// It could not be opened (given up included): why. `kept`: the login
     /// the user typed is kept to connect again, as nothing of it was sent;
@@ -474,7 +475,7 @@ impl ForwardConnections {
 fn not_listening(status: ForwardStatus) -> ForwardStatus {
     ForwardStatus {
         state: match status.state {
-            ForwardState::Listening { .. } => ForwardState::Stopped,
+            ForwardState::Listening { .. } | ForwardState::Waiting => ForwardState::Stopped,
             other => other,
         },
         connections: None,
@@ -715,17 +716,17 @@ impl Run {
 
     /// Opens the forward `name` again, asking first unless it is approved.
     async fn start(&mut self, name: &str) {
-        let listening = self
+        let opened = self
             .forwards
             .status()
             .iter()
-            .any(|status| status.name == name && status.is_listening());
+            .any(|status| status.name == name && status.is_opened());
         let gate = self
             .host
             .gates
             .iter()
             .find(|gate| gate.forward.name == name);
-        let Some(gate) = gate.filter(|_| !listening).cloned() else {
+        let Some(gate) = gate.filter(|_| !opened).cloned() else {
             return;
         };
         // Asked for by the user now: a "no" from before does not stand.
