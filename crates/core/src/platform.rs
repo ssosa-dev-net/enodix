@@ -130,6 +130,30 @@ impl PlatformDefinition {
     /// a definition that does not use it as it was.
     pub fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
+        // Every field by name, without `..`: a field added later does not
+        // compile until it is put in below (#504).
+        let Self {
+            name,
+            other_names,
+            prompt,
+            disable_paging,
+            privilege_command,
+            privilege_prompt,
+            show_config,
+            ignored_lines,
+            error_patterns,
+            pager_pattern,
+            quiet_timeout,
+            command_timeout,
+            checksum_command,
+            checksum_algorithm,
+            file_folder,
+            guarded_commands,
+            username_prompt,
+            password_prompt,
+            logout_command,
+            secret_patterns,
+        } = self;
         let mut hash = Sha256::new();
         let mut field = |key: &str, text: &str| {
             for part in [key, text] {
@@ -137,29 +161,29 @@ impl PlatformDefinition {
                 hash.update(part.as_bytes());
             }
         };
-        field("name", &self.name);
-        for other in &self.other_names {
+        field("name", name);
+        for other in other_names {
             field(OTHER_NAMES, other);
         }
-        field(PROMPT, &self.prompt);
+        field(PROMPT, prompt);
         for (key, value) in [
-            (DISABLE_PAGING, &self.disable_paging),
-            (PRIVILEGE_COMMAND, &self.privilege_command),
-            (PRIVILEGE_PROMPT, &self.privilege_prompt),
-            (SHOW_CONFIG, &self.show_config),
-            (IGNORED_LINES, &self.ignored_lines),
-            (FILE_FOLDER, &self.file_folder),
-            (ERROR_PATTERNS, &self.error_patterns),
-            (PAGER_PATTERN, &self.pager_pattern),
-            (QUIET_TIMEOUT, &self.quiet_timeout),
-            (COMMAND_TIMEOUT, &self.command_timeout),
-            (CHECKSUM_COMMAND, &self.checksum_command),
-            (CHECKSUM_ALGORITHM, &self.checksum_algorithm),
-            (GUARDED_COMMANDS, &self.guarded_commands),
-            (USERNAME_PROMPT, &self.username_prompt),
-            (PASSWORD_PROMPT_KEY, &self.password_prompt),
-            (LOGOUT_COMMAND, &self.logout_command),
-            (SECRET_PATTERNS, &self.secret_patterns),
+            (DISABLE_PAGING, disable_paging),
+            (PRIVILEGE_COMMAND, privilege_command),
+            (PRIVILEGE_PROMPT, privilege_prompt),
+            (SHOW_CONFIG, show_config),
+            (IGNORED_LINES, ignored_lines),
+            (FILE_FOLDER, file_folder),
+            (ERROR_PATTERNS, error_patterns),
+            (PAGER_PATTERN, pager_pattern),
+            (QUIET_TIMEOUT, quiet_timeout),
+            (COMMAND_TIMEOUT, command_timeout),
+            (CHECKSUM_COMMAND, checksum_command),
+            (CHECKSUM_ALGORITHM, checksum_algorithm),
+            (GUARDED_COMMANDS, guarded_commands),
+            (USERNAME_PROMPT, username_prompt),
+            (PASSWORD_PROMPT_KEY, password_prompt),
+            (LOGOUT_COMMAND, logout_command),
+            (SECRET_PATTERNS, secret_patterns),
         ] {
             if let Some(value) = value {
                 field(key, value);
