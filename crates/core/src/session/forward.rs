@@ -550,8 +550,9 @@ impl Forwards {
     ///
     /// The local and dynamic ones come first and listen once this returns.
     /// The remote ones are only asked for by then, all at the same time (but
-    /// see [`Self::request`]): each is [`ForwardState::Waiting`] until the device answers, which may
-    /// take it a connect timeout and holds up nothing else (#528).
+    /// see [`Self::request`]): each is [`ForwardState::Waiting`] until the
+    /// device answers, which may take it a connect timeout and holds up
+    /// nothing else (#528).
     ///
     /// Dropped halfway, what listens already is still this one's to end
     /// ([`Self::end`]).
