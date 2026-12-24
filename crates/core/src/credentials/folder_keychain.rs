@@ -365,7 +365,7 @@ impl FolderKeychain {
         };
         if names.folder != written(folder) {
             return Err(StoreError(format!(
-                "the data folder {} was moved or copied from {}, and the app was not started with it since: if it is a copy, the logins it names in the keychain are the other's. Start the app with it once, then try again",
+                "the data folder {} was moved or copied from {}, and the app was not started with it since. If it is a copy or a backup, just delete it: the logins it names in the keychain are the other folder's. If you moved it, start the app with it once, then try again",
                 folder.display(),
                 names.folder
             )));
@@ -583,5 +583,32 @@ impl CredentialStore for FolderKeychain {
     fn others(&self) -> Option<&dyn CredentialStore> {
         let own = self.store().ok()?;
         (own.prefix() != self.shared.prefix()).then_some(&self.shared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the system identifies the computer and the user with: a renamed
+    /// computer still has the same keychain.
+    #[test]
+    fn a_keychain_is_known_by_the_ids_of_the_computer_and_the_user() {
+        let keychain = this_keychain();
+        assert_eq!(keychain, this_keychain());
+        let user = user_id().expect("the system knows who runs this");
+        assert!(keychain.ends_with(&format!(" {user}")), "{keychain}");
+        // Not every Linux container has an id.
+        let computer = computer_id();
+        assert!(computer.is_some() || cfg!(not(windows)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            computer,
+            fs::read_to_string("/etc/machine-id")
+                .or_else(|_| fs::read_to_string("/var/lib/dbus/machine-id"))
+                .ok()
+        );
+        let computer = computer.unwrap_or_default();
+        assert!(keychain.starts_with(computer.trim()), "{keychain}");
     }
 }
