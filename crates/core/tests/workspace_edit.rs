@@ -1,11 +1,14 @@
 //! Editing the inventory: each operation is checked by reading the
 //! workspace files on disk afterwards, the way git or a colleague sees them.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
-use enodix_core::workspace::{CustomField, EditError, FolderDeletion, Host, HostId, Workspace};
+use enodix_core::workspace::{CustomField, EditError, Host, HostId, Workspace};
 use support::workspaces::{files, fixture_copy, read};
 use tempfile::TempDir;
 
@@ -195,7 +198,7 @@ fn creating_or_moving_into_a_folder_outside_the_workspace_is_refused() {
         .unwrap_err();
     assert!(matches!(error, EditError::NotFound(_)), "{error}");
     let error = workspace
-        .delete_host(&HostId::new("../edit/Access/sw1.yaml"))
+        .delete_listed_host(&HostId::new("../edit/Access/sw1.yaml"))
         .unwrap_err();
     assert!(matches!(error, EditError::NotFound(_)), "{error}");
 
@@ -325,13 +328,13 @@ fn deleting_a_host_removes_its_file() {
     let (_temp, root, mut workspace) = edit_workspace();
 
     workspace
-        .delete_host(&HostId::new("Core/core-r2.yml"))
+        .delete_listed_host(&HostId::new("Core/core-r2.yml"))
         .unwrap();
 
     assert!(!root.join("Core/core-r2.yml").exists());
     assert!(workspace.host(&HostId::new("Core/core-r2.yml")).is_none());
     let error = workspace
-        .delete_host(&HostId::new("Core/core-r2.yml"))
+        .delete_listed_host(&HostId::new("Core/core-r2.yml"))
         .unwrap_err();
     assert!(matches!(error, EditError::NotFound(_)), "{error}");
 }
@@ -345,9 +348,7 @@ fn deleting_a_folder_with_hosts_needs_confirmation() {
         .unwrap();
 
     // Hosts in subfolders count too.
-    let error = workspace
-        .delete_folder("Access", FolderDeletion::IfEmpty)
-        .unwrap_err();
+    let error = workspace.delete_listed_folder("Access").unwrap_err();
     assert!(
         matches!(&error, EditError::FolderNotEmpty { contents, .. } if contents.hosts == 2),
         "{error}"
@@ -357,20 +358,18 @@ fn deleting_a_folder_with_hosts_needs_confirmation() {
     assert!(root.join("Access/sw1.yaml").exists());
 
     workspace
-        .delete_folder("Access", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("Access")
         .unwrap();
     assert!(!root.join("Access").exists());
     assert!(workspace.folder("Access").is_none());
 
     // An empty folder goes without asking.
-    workspace
-        .delete_folder("Empty", FolderDeletion::IfEmpty)
-        .unwrap();
+    workspace.delete_listed_folder("Empty").unwrap();
     assert!(!root.join("Empty").exists());
 
     // The workspace itself cannot be deleted from inside.
     let error = workspace
-        .delete_folder("", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("")
         .unwrap_err();
     assert!(matches!(error, EditError::Invalid(_)), "{error}");
     assert!(root.join("Core/core-r1.yaml").exists());
@@ -379,9 +378,7 @@ fn deleting_a_folder_with_hosts_needs_confirmation() {
 /// What refusing to delete the folder unasked says; it must still be there.
 fn delete_refused(workspace: &mut Workspace, root: &std::path::Path, folder: &str) -> String {
     let before = files(root);
-    let error = workspace
-        .delete_folder(folder, FolderDeletion::IfEmpty)
-        .unwrap_err();
+    let error = workspace.delete_listed_folder(folder).unwrap_err();
     assert!(matches!(error, EditError::FolderNotEmpty { .. }), "{error}");
     assert_eq!(files(root), before);
     error.to_string()
@@ -411,7 +408,7 @@ fn deleting_a_folder_whose_hosts_could_not_be_read_asks_first() {
     );
 
     workspace
-        .delete_folder("Branch", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("Branch")
         .unwrap();
     assert!(!root.join("Branch").exists());
 }
@@ -456,9 +453,7 @@ fn a_folder_of_only_folders_and_their_settings_goes_at_once() {
     fs::write(root.join("Empty/_folder.yaml"), "port: 22\n").unwrap();
     fs::write(root.join("Empty/Floor1/_folder.yaml"), "port: 23\n").unwrap();
 
-    workspace
-        .delete_folder("Empty", FolderDeletion::IfEmpty)
-        .unwrap();
+    workspace.delete_listed_folder("Empty").unwrap();
 
     assert!(!root.join("Empty").exists());
     assert!(workspace.folder("Empty").is_none());
@@ -477,13 +472,9 @@ fn a_folder_with_a_name_that_is_not_unicode_in_it_asks_and_goes() {
     fs::write(inner.join("notes.txt"), "").unwrap();
     let mut workspace = Workspace::open(&root).unwrap();
 
-    let error = workspace
-        .delete_folder("odd", FolderDeletion::IfEmpty)
-        .unwrap_err();
+    let error = workspace.delete_listed_folder("odd").unwrap_err();
     assert_eq!(error.to_string(), "odd holds 1 file");
-    workspace
-        .delete_folder("odd", FolderDeletion::WithContents)
-        .unwrap();
+    workspace.delete_listed_folder_with_contents("odd").unwrap();
     assert!(!root.join("odd").exists());
 }
 
@@ -501,7 +492,7 @@ fn a_link_in_a_folder_asks_first_and_what_it_leads_to_stays() {
         "links holds 1 file"
     );
     workspace
-        .delete_folder("links", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("links")
         .unwrap();
     assert!(!root.join("links").exists());
     assert!(root.join("Core/core-r1.yaml").exists());
@@ -817,7 +808,7 @@ fn a_folder_description_is_written_to_its_settings_file() {
 
     // Other settings in the file are kept.
     workspace
-        .set_folder_description("", Some("Acme Corp, all sites"))
+        .describe_folder("", Some("Acme Corp, all sites"))
         .unwrap();
     assert_eq!(
         read(&root, "_folder.yaml"),
@@ -830,7 +821,7 @@ fn a_folder_description_is_written_to_its_settings_file() {
 
     // A folder without a settings file gets one.
     workspace
-        .set_folder_description("Access", Some("Access layer"))
+        .describe_folder("Access", Some("Access layer"))
         .unwrap();
     assert_eq!(
         read(&root, "Access/_folder.yaml"),
@@ -838,13 +829,11 @@ fn a_folder_description_is_written_to_its_settings_file() {
     );
 
     // Clearing the only setting removes the file.
-    workspace.set_folder_description("Core", None).unwrap();
+    workspace.describe_folder("Core", None).unwrap();
     assert!(!root.join("Core/_folder.yaml").exists());
     assert_eq!(workspace.folder("Core").unwrap().description, None);
 
-    let error = workspace
-        .set_folder_description("Nope", Some("x"))
-        .unwrap_err();
+    let error = workspace.describe_folder("Nope", Some("x")).unwrap_err();
     assert!(matches!(error, EditError::NotFound(_)), "{error}");
 }
 

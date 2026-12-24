@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
@@ -18,32 +18,46 @@ fn a_folder_with_files_is_only_deleted_once_confirmed() {
     fs::write(root.join("Branch/notes.txt"), "").unwrap();
     // A smoke run, which deletes for good.
     let app = TestApp::with_launch(|launch| launch.smoke = true);
-    app.open_workspace(&root);
+    let listed = |opened: Value, name: &str| {
+        let folders = opened["tree"]["folders"].as_array().unwrap().clone();
+        let found = folders.into_iter().find(|folder| folder["name"] == name);
+        found.unwrap()
+    };
+    let opened = app.open_workspace(&root);
+    let [branch, empty] = ["Branch", "Empty"].map(|name| listed(opened.clone(), name));
 
     let asked = app.call(
         "folder_delete",
-        json!({ "path": "Branch", "deletion": "ifEmpty" }),
+        json!({ "shown": branch, "deletion": "ifEmpty" }),
     );
     assert_eq!(
         asked,
         json!({
             "kind": "needsConfirmation",
-            "files": 2,
+            "contents": { "files": 2, "hosts": 0, "unreadHosts": 1 },
             "holds": "2 files, 1 of them a host that could not be read",
         })
     );
     assert!(root.join("Branch/r1.yaml").exists());
 
+    // A file that came after the question is asked about too (#596).
+    fs::write(root.join("Branch/pulled.txt"), "").unwrap();
+    let confirmed = json!({ "shown": branch, "deletion": { "withContents": asked["contents"] } });
+    let asked = app.call("folder_delete", confirmed);
+    assert_eq!(asked["kind"], "needsConfirmation");
+    assert_eq!(asked["contents"]["files"], 3);
+    assert!(root.join("Branch/pulled.txt").exists());
+
     let deleted = app.call(
         "folder_delete",
-        json!({ "path": "Branch", "deletion": "withContents" }),
+        json!({ "shown": branch, "deletion": { "withContents": asked["contents"] } }),
     );
     assert_eq!(deleted["kind"], "deleted");
     assert!(!root.join("Branch").exists());
 
     let deleted = app.call(
         "folder_delete",
-        json!({ "path": "Empty", "deletion": "ifEmpty" }),
+        json!({ "shown": empty, "deletion": "ifEmpty" }),
     );
     assert_eq!(deleted["kind"], "deleted");
     assert!(!root.join("Empty").exists());

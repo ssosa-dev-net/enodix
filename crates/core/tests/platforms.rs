@@ -2,8 +2,11 @@
 //! platforms file (editable from the app), changed built-ins and reset,
 //! other names, bad entries, and which definition a host's platform names.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::platform::{PlatformDefinition, PlatformSource, BUILT_IN_PLATFORMS};
@@ -507,7 +510,9 @@ fn changing_a_built_in_writes_only_the_differences_and_reset_removes_them() {
     );
 
     // Reset: the built-in again, and nothing left in the file.
-    workspace.delete_platform("IOS").unwrap();
+    workspace
+        .delete_platform(&workspace.listed_definition("IOS"))
+        .unwrap();
     assert!(!temp.path().join(PLATFORMS_FILE).exists());
     assert_eq!(listed(&workspace, "ios").source, PlatformSource::BuiltIn);
     assert_eq!(listed(&workspace, "ios").definition, built_in("ios"));
@@ -527,21 +532,21 @@ fn deleting_removes_a_workspace_definition_but_not_a_built_in_one() {
     let (temp, mut workspace) =
         workspace_with("mine:\n  prompt: x\neos:\n  show_config: show run\n");
 
-    workspace.delete_platform("MINE").unwrap();
+    workspace
+        .delete_platform(&workspace.listed_definition("MINE"))
+        .unwrap();
     assert_eq!(
         read(temp.path(), PLATFORMS_FILE),
         "eos:\n  show_config: show run\n"
     );
-    workspace.delete_platform("eos").unwrap();
+    workspace
+        .delete_platform(&workspace.listed_definition("eos"))
+        .unwrap();
     assert!(!temp.path().join(PLATFORMS_FILE).exists());
 
     assert!(matches!(
-        workspace.delete_platform("eos"),
+        workspace.delete_platform(&workspace.listed_definition("eos")),
         Err(EditError::Invalid(_))
-    ));
-    assert!(matches!(
-        workspace.delete_platform("nothing"),
-        Err(EditError::NotFound(_))
     ));
 }
 

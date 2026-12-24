@@ -483,11 +483,15 @@ If the recycle bin is there but does not take a file, for example because anothe
 
 The app watches the workspace folder. Edit a file in your editor, run `git pull`, or copy in a hundred new hosts, and the tree updates a moment after the changes settle.
 
-A file can also change while you have it open for editing. What the pull brought is not undone when you save:
+A file can also change while you have it open for editing, or just before the window shows the new version. What the pull brought is not undone when you save or delete:
 
 - **In the host editor** a change from outside shows at once, beside your unsaved edits. Lists are compared entry by entry: each custom field, tag, web link, port forward and pinned button on its own. So your edit to one custom field and a colleague's to another are both saved.
 - If both of you changed the **same** field or entry, the editor shows your value and the one on disk, with **Keep mine** and **Take theirs** for each. **Save** saves nothing until you have chosen.
 - **A snippet, a platform or a highlight rule** is compared as a whole. If it changed on disk since you opened it, the editor shows what differs, with the same two buttons, and saves nothing until you choose. After **Keep mine**, **Save** writes your version over the one on disk. If you had not edited anything, the editor just shows the new version.
+- **A folder's description** is saved as you leave its box. If it changed on disk meanwhile, the details show both versions, and **Keep mine** saves yours at once.
+- **A folder's settings and tags** are saved one by one, so a change to the port leaves a colleague's new jump host as it is. If both of you changed the same setting, yours is not saved and the app says so: look at the new value, then change it again.
+- **A saved job** you rename keeps what changed in it on disk. **A saved filter** you save under the name of another replaces it; if that one changed on disk since you opened the dialog, the app says so and replaces it only when you choose **Save** again.
+- **Nothing is deleted that is not as you last saw it.** If a host, a folder, a snippet, a saved job, a filter, a platform or a highlight rule changed on disk before you said yes to its delete, it stays and the app says why. Look at it as it is now, then delete it again if you still want to. A folder that holds other files than the question said asks again with the new numbers.
 - If a snippet, platform or rule you are editing is no longer on disk, **Keep mine** lets you save it as a new one, and **Take theirs** drops it. A host that is gone from the disk is gone from the editor too.
 
 Because the files are the only source of truth, a workspace fits git well:

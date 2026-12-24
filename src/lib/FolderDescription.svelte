@@ -1,0 +1,120 @@
+<script lang="ts">
+  // A folder's description, in its details: saved as the box is left. One
+  // that changed on disk (a git pull) while the user typed here is shown
+  // beside theirs, for them to choose (#596). Mounted per folder.
+  import { onDestroy } from "svelte";
+  import ChangedOnDisk from "./ChangedOnDisk.svelte";
+  import CopyButton from "./CopyButton.svelte";
+  import { inventory, setFolderDescription } from "./inventory.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
+  import type { WorkspaceRoot } from "./madeFor";
+  import { ChangedOnDisk as Changed } from "./workspace";
+
+  interface Props {
+    /** The workspace the details were opened in (#518). */
+    workspace: WorkspaceRoot;
+    path: string;
+    description: string | null;
+  }
+
+  let { workspace, path, description }: Props = $props();
+
+  /** A folder without a description has a blank one here, never none. */
+  const entry = (text: string | null) => ({ name: path, text: text ?? "" });
+
+  // svelte-ignore state_referenced_locally
+  let shown = $state.raw(entry(description));
+  // svelte-ignore state_referenced_locally
+  let text = $state(description ?? "");
+  let saving = $state(false);
+  let closed = false;
+  onDestroy(() => (closed = true));
+
+  const disk = followOnDisk({
+    shown: () => shown,
+    listed: () => entry(description),
+    mine: () => entry(text),
+    edited: () => text !== shown.text,
+    saving: () => saving,
+    take: (now) => {
+      shown = entry(now?.text ?? null);
+      text = shown.text;
+    },
+    keep: (now) => (shown = entry(now?.text ?? null)),
+  });
+
+  async function save() {
+    // The user chooses first; what is typed during a save goes after it.
+    if (saving || disk.other) return;
+    while (text !== shown.text) {
+      saving = true;
+      const sent = text;
+      const changed = await setFolderDescription(
+        workspace,
+        path,
+        shown.text,
+        sent,
+      );
+      // Another item may be shown by now, or none: nowhere left to choose.
+      if (closed) {
+        if (changed) inventory.editError = String(changed);
+        return;
+      }
+      saving = false;
+      if (changed) {
+        const now = entry(changed.now as string | null);
+        disk.refused(new Changed(changed.why, now));
+        return;
+      }
+      // What the file holds: the old one if the edit was refused.
+      shown = entry(description);
+      if (text === sent) text = shown.text;
+    }
+  }
+</script>
+
+{#if disk.other}
+  <ChangedOnDisk
+    title="This description changed on disk while you edited it here. Yours is not saved."
+    changes={[
+      {
+        id: "description",
+        label: null,
+        values: [
+          { label: null, mine: text, theirs: disk.other.now?.text ?? "" },
+        ],
+      },
+    ]}
+    keepTitle="Save what you typed over the version on disk"
+    onchoose={(_, keep) => {
+      disk.choose(keep);
+      void save();
+    }}
+  />
+{/if}
+<span class="row">
+  <textarea
+    name="folder-description"
+    aria-label="Description"
+    rows="4"
+    bind:value={text}
+    onchange={(event) => {
+      text = event.currentTarget.value;
+      void save();
+    }}></textarea>
+  <CopyButton value={shown.text} what="description" />
+</span>
+
+<style>
+  .row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  textarea {
+    flex: 1;
+    width: 100%;
+    resize: vertical;
+  }
+</style>

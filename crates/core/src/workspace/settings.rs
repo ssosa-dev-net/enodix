@@ -15,9 +15,10 @@
 //! port is already used when connecting.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use serde_norway::{Mapping, Value};
 
 use super::{detail_text, normalize, optional_text, plain, EditError};
@@ -1790,6 +1791,37 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         },
         ..edit.clone()
     })
+}
+
+/// Whether `edit` changes a setting of `shown` that `now` has changed too, to
+/// another value: the one written would undo the other (#596). Fails if `edit`
+/// cannot be saved.
+pub(super) fn both_changed(
+    shown: &Settings,
+    edit: &Settings,
+    now: &Settings,
+) -> Result<bool, EditError> {
+    fn apart<T: PartialEq>(shown: &T, edit: &T, now: &T) -> bool {
+        edit != shown && now != shown && now != edit
+    }
+    /// Setting by setting; the serial line's parameters each by themselves.
+    fn any_apart(shown: &Json, edit: &Json, now: &Json) -> bool {
+        let (Json::Object(fields), Json::Object(edited)) = (shown, edit) else {
+            return apart(shown, edit, now);
+        };
+        let keys: BTreeSet<&String> = fields.keys().chain(edited.keys()).collect();
+        keys.into_iter()
+            .any(|key| any_apart(&shown[key], &edit[key], &now[key]))
+    }
+    let edit = checked(edit)?;
+    let told = |settings: &Settings| {
+        serde_json::to_value(settings).map_err(|error| EditError::Invalid(error.to_string()))
+    };
+    // One file sets a proxy or a proxy command, never both, so the two count
+    // as one setting.
+    let way = |settings: &Settings| (settings.proxy.clone(), settings.proxy_command.clone());
+    Ok(any_apart(&told(shown)?, &told(&edit)?, &told(now)?)
+        || apart(&way(shown), &way(&edit), &way(now)))
 }
 
 /// Applies `edit`'s settings to `document`, which holds `current`; only

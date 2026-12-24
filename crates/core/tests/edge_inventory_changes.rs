@@ -9,8 +9,11 @@
 //! no edit of a path that went away writes anything; nothing is lost
 //! silently. Windows and Linux alike unless a test says otherwise.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -229,9 +232,7 @@ fn a_folder_renamed_outside_is_followed_and_no_edit_of_its_old_path_recreates_it
     fs::rename(root.join("site4"), root.join("site4-moved")).unwrap();
     // Before the reload: every edit of the old path is refused.
     assert!(workspace.write_host(&host).is_err());
-    assert!(workspace
-        .set_folder_description("site4", Some("x"))
-        .is_err());
+    assert!(workspace.describe_folder("site4", Some("x")).is_err());
     assert!(workspace.create_host("site4", "new", "10.9.9.9").is_err());
     assert!(workspace.create_folder("site4", "below").is_err());
     assert!(workspace.rename_host(&id, "renamed").is_err());
@@ -262,16 +263,19 @@ fn every_edit_is_refused(workspace: &mut Workspace, host: &enodix_core::workspac
         ),
         (
             "set_folder_description",
-            workspace.set_folder_description("site1", Some("gone")),
+            workspace.describe_folder("site1", Some("gone")),
         ),
         (
             "save_filter",
-            workspace.save_filter(&SavedFilter {
-                name: "Gone".into(),
-                conditions: vec![Condition::new("tag", "gen")],
-            }),
+            workspace.save_filter(
+                None,
+                &SavedFilter {
+                    name: "Gone".into(),
+                    conditions: vec![Condition::new("tag", "gen")],
+                },
+            ),
         ),
-        ("delete_host", workspace.delete_host(&host.id)),
+        ("delete_host", workspace.delete_listed_host(&host.id)),
     ];
     for (edit, result) in results {
         assert!(result.is_err(), "{edit} went through");

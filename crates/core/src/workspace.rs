@@ -40,9 +40,9 @@ use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
 use crate::guard::CommandGuard;
-use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
+use crate::highlight::{HighlightRule, Highlighter, ListedRule};
 use crate::names;
-use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
+use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use crate::session::{
     AntiIdle, AntiIdleText, BreakSequence, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute,
     ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
@@ -347,7 +347,7 @@ impl Places {
 }
 
 /// A directory of the workspace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     /// The directory's name.
     pub name: String,
@@ -789,13 +789,14 @@ pub enum EditError {
     /// The file was changed, broken or removed outside the app since the
     /// workspace was loaded: writing would undo that change, so nothing is
     /// written. Once the workspace is reloaded the edit can be made again.
-    #[error("{file} {how} outside the app since it was loaded, so the edit was not saved over it; it shows as it is now once reloaded")]
+    #[error("{file} {how} outside the app since it was loaded, so nothing was done to it; it shows as it is now once reloaded")]
     ChangedOutside { file: String, how: &'static str },
-    /// The snippet, highlight rule or platform definition is no longer as the
-    /// form that saves it was shown it (#521): someone else changed or
-    /// removed it in the file, and that is not written over. `now` is what the
-    /// file holds, `None` if it is gone. Shown that, the user can save again.
-    #[error("the {what} {how} outside the app since it was shown here, so nothing was saved over it", how = if .now.is_some() { "was changed" } else { "was removed" })]
+    /// The entry of a workspace-wide file, or the description of a folder, is
+    /// no longer as the user who saves or deletes it was shown it (#521,
+    /// #596): someone else changed or removed it in the file, and that is not
+    /// undone. `now` is what the file holds, `None` if it is gone. Shown that,
+    /// the user can make the edit again.
+    #[error("the {what} {how} outside the app since it was shown here, so nothing was written", how = if .now.is_some() { "was changed" } else { "was removed" })]
     ChangedSinceShown {
         what: String,
         now: Option<Box<EntryNow>>,
@@ -820,7 +821,8 @@ pub enum EditError {
     },
 }
 
-/// An entry of a workspace-wide file, as the file holds it now.
+/// An entry of a workspace-wide file, or a folder's description, as the file
+/// holds it now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 // Its size does not matter: an error holds it in a box.
@@ -829,9 +831,12 @@ pub enum EntryNow {
     Snippet(Snippet),
     HighlightRule(HighlightRule),
     Platform(PlatformDefinition),
+    Filter(SavedFilter),
+    Job(SavedJob),
+    Description(String),
 }
 
-/// Refuses to save over an entry that is not `shown` any more, the version
+/// Refuses to save over or delete an entry that is not `shown` any more, the version
 /// the user was shown (#521). `now`: the entry as the file has it, `Err` if
 /// it has one that cannot be read, which nobody can be shown.
 fn still_as_shown<T: PartialEq>(
@@ -847,8 +852,87 @@ fn still_as_shown<T: PartialEq>(
             now: now.map(|now| Box::new(entry(now))),
         }),
         Err(()) => Err(EditError::Invalid(format!(
-            "the {what} was changed outside the app and cannot be read any more, so nothing was saved over it: correct it in the file first"
+            "the {what} was changed outside the app and cannot be read any more, so nothing was written: correct it in the file first"
         ))),
+    }
+}
+
+/// [`still_as_shown`] for the snippet `shown` in the snippets file's
+/// `document`.
+fn snippet_as_shown(document: &Mapping, shown: &Snippet) -> Result<(), EditError> {
+    still_as_shown(
+        format!("snippet {}", shown.name.trim()),
+        shown,
+        snippets::find(document, &shown.name),
+        EntryNow::Snippet,
+    )
+}
+
+/// [`still_as_shown`] for a saved filter.
+fn filter_as_shown(document: &Mapping, shown: &SavedFilter) -> Result<(), EditError> {
+    still_as_shown(
+        format!("filter {}", shown.name.trim()),
+        shown,
+        filters::find(document, &shown.name),
+        EntryNow::Filter,
+    )
+}
+
+/// [`still_as_shown`] for a saved job.
+fn job_as_shown(document: &Mapping, shown: &SavedJob) -> Result<(), EditError> {
+    still_as_shown(
+        format!("saved job {}", shown.name.trim()),
+        shown,
+        jobs::find(document, &shown.name),
+        EntryNow::Job,
+    )
+}
+
+/// [`still_as_shown`] for a highlight rule; `rules` are those of `document`.
+fn rule_as_shown(
+    document: &Mapping,
+    rules: &[ListedRule],
+    shown: &HighlightRule,
+) -> Result<(), EditError> {
+    still_as_shown(
+        format!("highlight rule {}", shown.name.trim()),
+        shown,
+        highlights::find(document, rules, &shown.name).map(|now| now.map(|now| now.rule.clone())),
+        EntryNow::HighlightRule,
+    )
+}
+
+/// [`still_as_shown`] for a platform; `listed` are those of `document`.
+fn platform_as_shown(
+    document: &Mapping,
+    listed: &[ListedPlatform],
+    shown: &PlatformDefinition,
+) -> Result<(), EditError> {
+    still_as_shown(
+        format!("platform {}", shown.name.trim()),
+        shown,
+        platforms::find(document, listed, &shown.name)
+            .map(|now| now.map(|now| now.definition.clone())),
+        EntryNow::Platform,
+    )
+}
+
+/// Whether the window is told the same of both. A host and a folder hold more
+/// that never leaves the core (a host's whole file, the forwards that cannot
+/// be used).
+fn told_alike<T: Serialize>(a: &T, b: &T) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The folder at `path` in a message.
+fn folder_named(path: &str) -> &str {
+    if path.is_empty() {
+        "the workspace folder"
+    } else {
+        path
     }
 }
 
@@ -895,14 +979,16 @@ pub(crate) struct PlatformSave {
 }
 
 /// Whether deleting a folder may delete the files inside it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderDeletion {
     /// Refuse with [`EditError::FolderNotEmpty`] if it holds any file but
     /// folder settings (and the empty `.gitkeep` that keeps a folder in git).
     IfEmpty,
-    /// The user confirmed: delete it with everything in it.
-    WithContents,
+    /// The user confirmed: delete it with everything in it, which is what
+    /// [`EditError::FolderNotEmpty`] told them. Refused with that again if it
+    /// holds something else by now.
+    WithContents(FolderContents),
 }
 
 /// Refuses a workspace root that is not there, is a file or cannot be
@@ -1146,28 +1232,37 @@ impl Workspace {
         self.index.apply(filter)
     }
 
-    /// Saves `filter` to the filters file: in place of the filter of the
-    /// same name (ignoring case), else after the others. Names and values
-    /// are trimmed; a filter without a name, without conditions, with a
-    /// blank value, an unknown field or a field other than `tag` given
-    /// twice is refused.
-    pub fn save_filter(&mut self, filter: &SavedFilter) -> Result<(), EditError> {
+    /// Saves `filter` to the filters file, in place of `shown`, the filter as
+    /// the user was shown it, or as a new one after the others when `shown` is
+    /// `None`. Names and values are trimmed; a filter without a name, without
+    /// conditions, with a blank value, an unknown field or a field other than
+    /// `tag` given twice is refused, and so is one with the name of another
+    /// or one that is not as shown in the file any more
+    /// ([`EditError::ChangedSinceShown`]).
+    pub fn save_filter(
+        &mut self,
+        shown: Option<&SavedFilter>,
+        filter: &SavedFilter,
+    ) -> Result<(), EditError> {
         let filter = filters::clean(filter).map_err(EditError::Invalid)?;
         self.edit_file(FILTERS_FILE.into(), |document| {
-            filters::upsert(document, &filter);
-            Ok(())
+            if let Some(shown) = shown {
+                filter_as_shown(document, shown)?;
+            }
+            let previous = shown.map(|shown| shown.name.as_str());
+            filters::write(document, previous, &filter)
+                .map_err(|name| EditError::AlreadyExists(format!("filter {name}")))
         })
     }
 
-    /// Deletes the filter called `name` (ignoring case) from the filters
-    /// file; the file goes when no filter is left.
-    pub fn delete_filter(&mut self, name: &str) -> Result<(), EditError> {
+    /// Deletes the filter `shown` from the filters file, unless it is not as
+    /// shown there any more ([`EditError::ChangedSinceShown`]); the file goes
+    /// when no filter is left.
+    pub fn delete_filter(&mut self, shown: &SavedFilter) -> Result<(), EditError> {
         self.edit_file(FILTERS_FILE.into(), |document| {
-            if filters::remove(document, name) {
-                Ok(())
-            } else {
-                Err(EditError::NotFound(format!("filter {}", name.trim())))
-            }
+            filter_as_shown(document, shown)?;
+            filters::remove(document, &shown.name);
+            Ok(())
         })
     }
 
@@ -1204,13 +1299,7 @@ impl Workspace {
             let (rules, _) = highlights::load(document);
             let mut previous = rule.name.clone();
             if let Some(shown) = shown {
-                let now = highlights::find(document, &rules, &shown.name);
-                still_as_shown(
-                    format!("highlight rule {}", shown.name.trim()),
-                    shown,
-                    now.map(|now| now.map(|now| now.rule.clone())),
-                    EntryNow::HighlightRule,
-                )?;
+                rule_as_shown(document, &rules, shown)?;
                 previous = shown.name.clone();
                 if crate::highlight::built_in(&previous).is_some()
                     && !highlights::same(&previous, &rule.name)
@@ -1232,30 +1321,22 @@ impl Workspace {
         })
     }
 
-    /// Deletes the workspace's highlight rule called `name` (ignoring
-    /// case), or for a built-in rule the workspace changes, its changes. A
-    /// built-in rule as built in cannot be deleted (it can be turned off).
-    pub fn delete_highlight_rule(&mut self, name: &str) -> Result<(), EditError> {
-        let listed = self
-            .highlight_rule(name)
-            .ok_or_else(|| EditError::NotFound(format!("highlight rule {}", name.trim())))?;
-        if listed.source == HighlightSource::BuiltIn {
-            return Err(EditError::Invalid(format!(
-                "the highlight rule {} is built in: turn it off instead",
-                listed.rule.name
-            )));
-        }
-        let name = listed.rule.name.clone();
+    /// Deletes the workspace's highlight rule `shown`, or for a built-in rule
+    /// the workspace changes, its changes. A built-in rule as built in cannot
+    /// be deleted (it can be turned off), nor one that is not as shown in the
+    /// file any more ([`EditError::ChangedSinceShown`]).
+    pub fn delete_highlight_rule(&mut self, shown: &HighlightRule) -> Result<(), EditError> {
         self.edit_file(HIGHLIGHTS_FILE.into(), |document| {
-            highlights::remove(document, &name);
+            let (rules, _) = highlights::load(document);
+            rule_as_shown(document, &rules, shown)?;
+            if !highlights::remove(document, &shown.name) {
+                return Err(EditError::Invalid(format!(
+                    "the highlight rule {} is built in: turn it off instead",
+                    shown.name.trim()
+                )));
+            }
             Ok(())
         })
-    }
-
-    fn highlight_rule(&self, name: &str) -> Option<&ListedRule> {
-        self.highlights
-            .iter()
-            .find(|listed| highlights::same(&listed.rule.name, name))
     }
 
     /// The platform definitions: the built-in ones (as the workspace changes
@@ -1378,13 +1459,7 @@ impl Workspace {
             let (listed, _) = platforms::load(document);
             let mut previous = definition.name.clone();
             if let Some(shown) = shown {
-                let now = platforms::find(document, &listed, &shown.name);
-                still_as_shown(
-                    format!("platform {}", shown.name.trim()),
-                    shown,
-                    now.map(|now| now.map(|now| now.definition.clone())),
-                    EntryNow::Platform,
-                )?;
+                platform_as_shown(document, &listed, shown)?;
                 previous = shown.name.clone();
                 if crate::platform::built_in_platform(&previous).is_some()
                     && !definition.is_named(&previous)
@@ -1435,31 +1510,22 @@ impl Workspace {
         })
     }
 
-    /// Deletes the workspace's platform definition called `name` (ignoring
-    /// case), or for a built-in definition the workspace changes, its
-    /// changes (a reset). A built-in definition as built in cannot be
-    /// deleted.
-    pub fn delete_platform(&mut self, name: &str) -> Result<(), EditError> {
-        let listed = self
-            .listed_platform(name)
-            .ok_or_else(|| EditError::NotFound(format!("platform {}", name.trim())))?;
-        if listed.source == PlatformSource::BuiltIn {
-            return Err(EditError::Invalid(format!(
-                "the platform {} is built in and unchanged",
-                listed.definition.name
-            )));
-        }
-        let name = listed.definition.name.clone();
+    /// Deletes the workspace's platform definition `shown`, or for a built-in
+    /// definition the workspace changes, its changes (a reset). A built-in
+    /// definition as built in cannot be deleted, nor one that is not as shown
+    /// in the file any more ([`EditError::ChangedSinceShown`]).
+    pub fn delete_platform(&mut self, shown: &PlatformDefinition) -> Result<(), EditError> {
         self.edit_file(PLATFORMS_FILE.into(), |document| {
-            platforms::remove(document, &name);
+            let (listed, _) = platforms::load(document);
+            platform_as_shown(document, &listed, shown)?;
+            if !platforms::remove(document, &shown.name) {
+                return Err(EditError::Invalid(format!(
+                    "the platform {} is built in and unchanged",
+                    shown.name.trim()
+                )));
+            }
             Ok(())
         })
-    }
-
-    fn listed_platform(&self, name: &str) -> Option<&ListedPlatform> {
-        self.platforms
-            .iter()
-            .find(|listed| listed.definition.is_named(name))
     }
 
     /// The snippets, in the order of the snippets file.
@@ -1505,12 +1571,7 @@ impl Workspace {
         let mut saved = None;
         self.edit_file(SNIPPETS_FILE.into(), |document| {
             if let Some(shown) = shown {
-                still_as_shown(
-                    format!("snippet {}", shown.name.trim()),
-                    shown,
-                    snippets::find(document, &shown.name),
-                    EntryNow::Snippet,
-                )?;
+                snippet_as_shown(document, shown)?;
             }
             let previous = shown.map(|shown| shown.name.as_str());
             snippets::write(document, previous, &snippet)
@@ -1521,15 +1582,14 @@ impl Workspace {
         Ok(saved.unwrap_or(snippet))
     }
 
-    /// Deletes the snippet called `name` (ignoring case); the file goes when
-    /// no snippet is left.
-    pub fn delete_snippet(&mut self, name: &str) -> Result<(), EditError> {
+    /// Deletes the snippet `shown`, unless it is not as shown in the file any
+    /// more ([`EditError::ChangedSinceShown`]); the file goes when no snippet
+    /// is left.
+    pub fn delete_snippet(&mut self, shown: &Snippet) -> Result<(), EditError> {
         self.edit_file(SNIPPETS_FILE.into(), |document| {
-            if snippets::remove(document, name) {
-                Ok(())
-            } else {
-                Err(EditError::NotFound(format!("snippet {}", name.trim())))
-            }
+            snippet_as_shown(document, shown)?;
+            snippets::remove(document, &shown.name);
+            Ok(())
         })
     }
 
@@ -1543,49 +1603,35 @@ impl Workspace {
         self.jobs.iter().find(|job| jobs::same(&job.name, name))
     }
 
-    /// Saves `job` to the jobs file, in place of the saved job called
-    /// `previous` (ignoring case; a rename keeps its place), or as a new one
-    /// after the others when `previous` is `None`. Names, the snippet name,
-    /// the script path and the target are trimmed. A job without a name,
-    /// with the name of another, a config backup, or a list of hosts (rather
-    /// than a folder, a saved filter or one host) is refused. What it names
-    /// need not exist (see [`crate::job::saved_job_problem`]).
-    pub fn save_job(&mut self, previous: Option<&str>, job: &SavedJob) -> Result<(), EditError> {
+    /// Saves `job` to the jobs file, in place of `shown`, the saved job as the
+    /// user was shown it (a rename keeps its place), or as a new one after the
+    /// others when `shown` is `None`. Names, the snippet name, the script path
+    /// and the target are trimmed. A job without a name, with the name of
+    /// another, a config backup, or a list of hosts (rather than a folder, a
+    /// saved filter or one host) is refused, and so is one that is not as
+    /// shown in the file any more ([`EditError::ChangedSinceShown`]). What it
+    /// names need not exist (see [`crate::job::saved_job_problem`]).
+    pub fn save_job(&mut self, shown: Option<&SavedJob>, job: &SavedJob) -> Result<(), EditError> {
         let job = jobs::clean(job)
             .map_err(|message| EditError::Invalid(format!("the job cannot be saved: {message}")))?;
-        let replaced = match previous {
-            Some(previous) => Some(
-                self.saved_job(previous)
-                    .ok_or_else(|| EditError::NotFound(format!("saved job {}", previous.trim())))?
-                    .name
-                    .clone(),
-            ),
-            None => None,
-        };
-        let clash = self.jobs.iter().any(|other| {
-            jobs::same(&other.name, &job.name)
-                && replaced
-                    .as_deref()
-                    .is_none_or(|old| !jobs::same(old, &other.name))
-        });
-        if clash {
-            return Err(EditError::AlreadyExists(format!("saved job {}", job.name)));
-        }
         self.edit_file(JOBS_FILE.into(), |document| {
-            jobs::write(document, replaced.as_deref(), &job)
+            if let Some(shown) = shown {
+                job_as_shown(document, shown)?;
+            }
+            let previous = shown.map(|shown| shown.name.as_str());
+            jobs::write(document, previous, &job)
                 .map_err(|name| EditError::AlreadyExists(format!("saved job {name}")))
         })
     }
 
-    /// Deletes the saved job called `name` (ignoring case); the file goes
-    /// when no saved job is left.
-    pub fn delete_job(&mut self, name: &str) -> Result<(), EditError> {
+    /// Deletes the saved job `shown`, unless it is not as shown in the file
+    /// any more ([`EditError::ChangedSinceShown`]); the file goes when no
+    /// saved job is left.
+    pub fn delete_job(&mut self, shown: &SavedJob) -> Result<(), EditError> {
         self.edit_file(JOBS_FILE.into(), |document| {
-            if jobs::remove(document, name) {
-                Ok(())
-            } else {
-                Err(EditError::NotFound(format!("saved job {}", name.trim())))
-            }
+            job_as_shown(document, shown)?;
+            jobs::remove(document, &shown.name);
+            Ok(())
         })
     }
 
@@ -1842,16 +1888,34 @@ impl Workspace {
     /// settings is only deleted with [`FolderDeletion::WithContents`]: hosts
     /// that could not be read, or a folder of scripts, are not in the tree
     /// (#516).
-    pub fn delete_folder(&mut self, path: &str, deletion: FolderDeletion) -> Result<(), EditError> {
-        self.existing_subfolder(path, "deleted")?;
-        if deletion == FolderDeletion::IfEmpty {
-            let contents = self.folder_contents(path)?;
-            if !contents.nothing_to_lose {
-                return Err(EditError::FolderNotEmpty {
-                    folder: path.to_string(),
-                    contents,
-                });
-            }
+    ///
+    /// `shown` is the folder as the user was shown it. If its hosts, folders
+    /// or settings are others on disk by now, nothing is deleted
+    /// ([`EditError::ChangedOutside`], #596).
+    pub fn delete_folder(
+        &mut self,
+        shown: &Folder,
+        deletion: FolderDeletion,
+    ) -> Result<(), EditError> {
+        let path = shown.path.as_str();
+        let name = self.existing_subfolder(path, "deleted")?.name.clone();
+        let contents = self.folder_contents(path)?;
+        let now = load_folder(&self.root.join(path), name, path.into(), &mut Vec::new());
+        if !told_alike(&now, shown) {
+            return Err(EditError::ChangedOutside {
+                file: path.to_string(),
+                how: "was changed",
+            });
+        }
+        let may_go = match deletion {
+            FolderDeletion::IfEmpty => false,
+            FolderDeletion::WithContents(told) => contents.told_as(&told),
+        };
+        if !contents.nothing_to_lose && !may_go {
+            return Err(EditError::FolderNotEmpty {
+                folder: path.to_string(),
+                contents,
+            });
         }
         self.discard_one(path)?;
         self.reload()
@@ -1859,18 +1923,28 @@ impl Workspace {
 
     /// Sets (or with `None` or blank text, removes) the description of the
     /// folder at `path`, keeping its other settings. A settings file left
-    /// empty is removed.
+    /// empty is removed. `shown` is the description the user was shown:
+    /// another one in the file by now is not written over
+    /// ([`EditError::ChangedSinceShown`]).
     pub fn set_folder_description(
         &mut self,
         path: &str,
+        shown: Option<&str>,
         description: Option<&str>,
     ) -> Result<(), EditError> {
-        let current = self.existing_folder(path)?.description.clone();
         let description = normalize(description);
-        if description == current {
-            return Ok(());
-        }
         self.edit_folder_file(path, |document| {
+            // As the folder is loaded: one that cannot be used is none.
+            let now = optional_text(document, DESCRIPTION).unwrap_or_default();
+            if now == description {
+                return Ok(());
+            }
+            if now != normalize(shown) {
+                return Err(EditError::ChangedSinceShown {
+                    what: format!("description of {}", folder_named(path)),
+                    now: now.map(|now| Box::new(EntryNow::Description(now))),
+                });
+            }
             match description {
                 Some(text) => set_folder_key(document, DESCRIPTION, text.into()),
                 None => {
@@ -1882,28 +1956,67 @@ impl Workspace {
     }
 
     /// Sets the tags of the folder at `path`, which every host below it
-    /// carries too. Blank and repeated tags are dropped.
-    pub fn set_folder_tags(&mut self, path: &str, tags: &[String]) -> Result<(), EditError> {
-        let current = self.existing_folder(path)?.tags.clone();
-        let tags = clean_tags(tags);
-        if tags == current {
-            return Ok(());
-        }
+    /// carries too. Blank and repeated tags are dropped. `shown` are the tags
+    /// the user was shown: what `tags` adds to them and leaves out of them is
+    /// done to those in the file, so that others added or removed there
+    /// meanwhile stay so (#596).
+    pub fn set_folder_tags(
+        &mut self,
+        path: &str,
+        shown: &[String],
+        tags: &[String],
+    ) -> Result<(), EditError> {
         self.edit_folder_file(path, |document| {
-            write_tags(document, tags, set_folder_key);
+            let now = read_tags(document).unwrap_or_default();
+            if shown == tags {
+                return Ok(());
+            }
+            let wanted = if now == shown {
+                clean_tags(tags)
+            } else {
+                let stays = |tag: &&String| tags.contains(tag) || !shown.contains(tag);
+                let added = tags.iter().filter(|tag| !shown.contains(tag));
+                let merged: Vec<String> = now.iter().filter(stays).chain(added).cloned().collect();
+                clean_tags(&merged)
+            };
+            if wanted != now {
+                write_tags(document, wanted, set_folder_key);
+            }
             Ok(())
         })
     }
 
     /// Saves the settings the folder at `path` sets for everything below it
     /// (`None` and empty lists clear them), keeping the rest of its settings
-    /// file. Text is trimmed and blank text clears a setting; only changed
-    /// settings are touched.
-    pub fn write_folder_settings(&mut self, path: &str, edit: &Settings) -> Result<(), EditError> {
-        let current = self.existing_folder(path)?.settings.clone();
+    /// file. Text is trimmed and blank text clears a setting.
+    ///
+    /// `shown` are the settings the user was shown. Only those that differ in
+    /// `edit` are written, so that one changed in the file meanwhile stays; if
+    /// one of them was changed there too, nothing is written
+    /// ([`EditError::ChangedOutside`], #596).
+    pub fn save_folder_settings(
+        &mut self,
+        path: &str,
+        shown: &Settings,
+        edit: &Settings,
+    ) -> Result<(), EditError> {
         self.edit_folder_file(path, |document| {
-            apply_settings(document, &current, edit, set_folder_key)
+            let (now, _) = folder_settings_read(document);
+            if settings::both_changed(shown, edit, &now)? {
+                return Err(EditError::ChangedOutside {
+                    file: join(path, FOLDER_SETTINGS_FILE),
+                    how: "was changed",
+                });
+            }
+            apply_settings(document, shown, edit, set_folder_key)
         })
+    }
+
+    /// [`Self::save_folder_settings`] of an `edit` made from the settings as
+    /// they are loaded now.
+    pub fn write_folder_settings(&mut self, path: &str, edit: &Settings) -> Result<(), EditError> {
+        let shown = self.existing_folder(path)?.settings.clone();
+        self.save_folder_settings(path, &shown, edit)
     }
 
     /// Changes the settings file of the folder at `path` (see
@@ -2132,11 +2245,12 @@ impl Workspace {
         moved
     }
 
-    /// Deletes the host `id`'s file, to the recycle bin if so set
-    /// ([`Self::set_recycle_bin`]).
-    pub fn delete_host(&mut self, id: &HostId) -> Result<(), EditError> {
-        self.existing_host(id)?;
-        self.discard_one(id.as_str())?;
+    /// Deletes the file of the host `shown`, to the recycle bin if so set
+    /// ([`Self::set_recycle_bin`]), unless the host is not as shown any more
+    /// ([`EditError::ChangedOutside`], #596).
+    pub fn delete_host(&mut self, shown: &Host) -> Result<(), EditError> {
+        self.unchanged_since_shown(shown)?;
+        self.discard_one(shown.id.as_str())?;
         self.reload()
     }
 
@@ -2145,17 +2259,25 @@ impl Workspace {
     /// whoever edited it had not heard of yet would be undone
     /// ([`EditError::ChangedOutside`], #521).
     pub fn save_host(&mut self, shown: &Host, host: &Host) -> Result<(), EditError> {
-        let current = self.existing_host(&host.id)?;
-        // By what is told of a host: it holds more that never leaves the core
-        // (its whole file, the forwards that cannot be used).
-        let told = |host: &Host| serde_json::to_value(host).ok();
-        if told(shown) != told(current) {
+        self.loaded_as_shown(&host.id, shown)?;
+        self.write_host(host)
+    }
+
+    /// The host `id`, if it is loaded as `shown`.
+    fn loaded_as_shown(&self, id: &HostId, shown: &Host) -> Result<&Host, EditError> {
+        let current = self.existing_host(id)?;
+        if !told_alike(shown, current) {
             return Err(EditError::ChangedOutside {
-                file: host.id.to_string(),
+                file: id.to_string(),
                 how: "was changed",
             });
         }
-        self.write_host(host)
+        Ok(current)
+    }
+
+    /// Fails if the host is not `shown` any more, loaded or in its file.
+    fn unchanged_since_shown(&self, shown: &Host) -> Result<(), EditError> {
+        self.unchanged_on_disk(self.loaded_as_shown(&shown.id, shown)?)
     }
 
     /// Saves `host`'s fields to its file (to rename or move it, see

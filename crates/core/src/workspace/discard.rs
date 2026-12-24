@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     host_from_document, io_error, join, read_mapping, yaml_stem, EditError, HostId, Workspace,
@@ -18,7 +18,8 @@ const EMPTY_FOLDER_MARKER: &str = ".gitkeep";
 
 /// What deleting a folder would take with it, counted on disk in it and
 /// every folder below it: files the app does not show are in it too.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FolderContents {
     /// Every file, the folders' settings and the hosts included. A link
     /// counts as one file: what it leads to is not deleted.
@@ -31,6 +32,13 @@ pub struct FolderContents {
     /// settings and the empty files that keep a folder in git.
     #[serde(skip)]
     pub(super) nothing_to_lose: bool,
+}
+
+impl FolderContents {
+    /// Whether `told`, what the user was told, says what this says.
+    pub(super) fn told_as(&self, told: &Self) -> bool {
+        self.to_string() == told.to_string()
+    }
 }
 
 /// `12 files, 8 of them hosts that could not be read`.
