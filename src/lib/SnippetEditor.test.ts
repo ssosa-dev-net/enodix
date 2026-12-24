@@ -2,15 +2,20 @@
 // they are typed, refused on save while a problem remains, and counted
 // among the unsaved changes.
 
+import { invoke } from "@tauri-apps/api/core";
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import SnippetEditor from "./SnippetEditor.svelte";
+import { question as unsavedQuestion } from "./hostDrafts.svelte";
 import { inventory } from "./inventory.svelte";
 import { addRecorded, recordedOf } from "./recordedSnippets";
-import { snippetsWithUnsaved } from "./snippetDrafts.svelte";
+import {
+  snippetsWithUnsaved,
+  settleUnsavedSnippets,
+} from "./snippetDrafts.svelte";
 import type { StepProblem } from "./steps";
 import type { WorkspaceView } from "./workspace";
-import { fakeShell, type FakeShell } from "../test/shell";
+import { fakeShell, settle, type FakeShell } from "../test/shell";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
@@ -48,9 +53,9 @@ beforeEach(() => {
   shell = fakeShell();
   shell.answer("steps_check", () => []);
   inventory.workspace = { snippets: [SNIPPET] } as unknown as WorkspaceView;
-  shell.answer("snippet_save", () => ({
+  shell.answer("snippet_save", ({ snippet }) => ({
     workspace: { root: "r", revision: 1, tree: [], snippets: [] },
-    result: null,
+    result: snippet,
   }));
 });
 
@@ -152,10 +157,10 @@ describe("the steps of a snippet", () => {
       expect(shell.called("snippet_save")).toHaveLength(1),
     );
     const sent = shell.called("snippet_save")[0].args as {
-      previous: string;
+      shown: typeof SNIPPET;
       snippet: { text: string; steps: { steps: { send: string }[] } };
     };
-    expect(sent.previous).toBe("Save");
+    expect(sent.shown).toEqual(SNIPPET);
     expect(sent.snippet.text).toBe("");
     expect(sent.snippet.steps.steps.map((step) => step.send)).toEqual([
       "copy running-config startup-config",
@@ -318,10 +323,10 @@ describe("a recording's steps", () => {
       expect(shell.called("snippet_save")).toHaveLength(1),
     );
     const sent = shell.called("snippet_save")[0].args as {
-      previous: string | null;
+      shown: unknown;
       snippet: { name: string; text: string; steps: unknown };
     };
-    expect(sent.previous).toBeNull();
+    expect(sent.shown).toBeNull();
     expect(sent.snippet.name).toBe("Recorded");
     expect(sent.snippet.text).toBe("");
     expect(sent.snippet.steps).toEqual(RECORDED);
@@ -357,5 +362,228 @@ describe("a recording's steps", () => {
     expect(key).not.toBe("recorded:999");
     show("recorded:999", 25);
     expect(recordedOf(key)).not.toBeNull();
+  });
+});
+
+// A git pull while the tab is open (#521): what it brought is never written
+// over without a question.
+describe("a snippet that changes on disk", () => {
+  const NTP = { name: "NTP", group: null, text: "ntp server 10.0.0.1\n" };
+  const PULLED = { ...NTP, text: `${NTP.text}ntp server 10.0.0.2\n` };
+  let revision = 1;
+  const onclose = vi.fn();
+
+  const holding = (snippets: unknown[]) =>
+    ({
+      root: "/w",
+      revision: ++revision,
+      tree: { path: "", folders: [], hosts: [] },
+      snippets,
+    }) as unknown as WorkspaceView;
+
+  /** The workspace is read again, now with `snippets`. */
+  async function reload(...snippets: unknown[]) {
+    inventory.workspace = holding(snippets);
+    await settle();
+  }
+
+  beforeEach(async () => {
+    onclose.mockClear();
+    inventory.workspace = holding([NTP]);
+    // The core's part: it saves over what the editor was shown, or refuses.
+    let onDisk: unknown = NTP;
+    shell.answer("pulled", ({ snippet }) => {
+      onDisk = snippet;
+    });
+    shell.answer("snippet_save", ({ shown, snippet }) => {
+      if (JSON.stringify(shown) !== JSON.stringify(onDisk))
+        throw { changedOnDisk: { why: "it changed", now: onDisk } };
+      onDisk = snippet;
+      return { workspace: holding([snippet]), result: snippet };
+    });
+    component = mount(SnippetEditor, {
+      target: document.body,
+      props: { tab: 30, subject: "NTP", onclose },
+    });
+    await settle();
+  });
+
+  /** A pull the window has not heard of yet. */
+  const pull = (snippet: unknown) => invoke("pulled", { snippet });
+
+  const text = () =>
+    document.querySelector<HTMLTextAreaElement>("#snippet-text")!;
+  const group = () =>
+    document.querySelector<HTMLInputElement>("#snippet-group")!;
+  const question = () => document.querySelector("[data-changed-on-disk]");
+  async function save() {
+    click("[data-snippet-save]");
+    await settle();
+  }
+  async function keep(which: "mine" | "theirs") {
+    click(`[data-changed-keep=${which}]`);
+    await settle();
+  }
+
+  test("is not saved over: the save asks and shows both, and keeps yours if told to", async () => {
+    type(group(), "Time");
+    await pull(PULLED);
+    await save();
+    expect(question()?.textContent).toContain("changed on disk");
+    expect(question()?.textContent).toContain("ntp server 10.0.0.2");
+    expect(group().value).toBe("Time");
+    expect(document.querySelector("[data-snippet-error]")).toBeNull();
+
+    await keep("mine");
+    expect(question()).toBeNull();
+    expect(shell.called("snippet_save")).toHaveLength(1);
+    await save();
+    expect(shell.called("snippet_save")[1].args).toMatchObject({
+      shown: PULLED,
+      snippet: { ...NTP, group: "Time" },
+    });
+    expect(question()).toBeNull();
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("is asked about as soon as it changes, and taken if told to", async () => {
+    type(group(), "Time");
+    await reload(PULLED);
+    expect(question()).not.toBeNull();
+
+    await keep("theirs");
+    expect(question()).toBeNull();
+    expect(text().value).toBe(PULLED.text);
+    expect(group().value).toBe("");
+    expect(snippetsWithUnsaved()).not.toContain(30);
+
+    // Edits go on from there.
+    await pull(PULLED);
+    type(group(), "Time");
+    await save();
+    expect(shell.called("snippet_save")).toHaveLength(1);
+    expect(question()).toBeNull();
+  });
+
+  test("shows as it is now while nothing is edited", async () => {
+    await reload(PULLED);
+    expect(question()).toBeNull();
+    expect(text().value).toBe(PULLED.text);
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("asks nothing when both made the same change, or another one changed", async () => {
+    type(text(), PULLED.text);
+    await reload(PULLED);
+    expect(question()).toBeNull();
+    expect(snippetsWithUnsaved()).not.toContain(30);
+
+    type(group(), "Time");
+    await reload(PULLED, { name: "Clock", group: null, text: "show clock" });
+    expect(question()).toBeNull();
+    expect(group().value).toBe("Time");
+  });
+
+  test("removed there can be saved as a new one, in the same tab", async () => {
+    type(group(), "Time");
+    await reload();
+    expect(question()?.textContent).toContain("no longer on disk");
+    await keep("mine");
+    await pull(null);
+    await save();
+    expect(shell.called("snippet_save")[0].args.shown).toBeNull();
+    expect(onclose).not.toHaveBeenCalled();
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("back there as it was once yours was kept, is saved over", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    await reload(NTP);
+    expect(question()).toBeNull();
+    expect(group().value).toBe("Time");
+    await save();
+    expect(shell.called("snippet_save")[0].args.shown).toEqual(NTP);
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("back there as another version once yours was kept, is asked about", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    // Names are the same ignoring case.
+    await reload({ ...PULLED, name: "ntp" });
+    expect(question()?.textContent).toContain("ntp changed on disk");
+    expect(question()?.textContent).toContain("ntp server 10.0.0.2");
+    await keep("theirs");
+    expect(text().value).toBe(PULLED.text);
+  });
+
+  test("back there does not matter once yours has another name", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    type(document.querySelector("#snippet-name")!, "NTP mine");
+    await reload(PULLED);
+    expect(question()).toBeNull();
+    await save();
+    expect(shell.called("snippet_save")[0].args.shown).toBeNull();
+  });
+
+  test("back there does not take the keyboard", async () => {
+    await reload();
+    const terminal = document.body.appendChild(
+      document.createElement("textarea"),
+    );
+    terminal.focus();
+    await reload(NTP);
+    expect(text().value).toBe(NTP.text);
+    expect(document.activeElement).toBe(terminal);
+  });
+
+  test("in its line breaks only says so", async () => {
+    type(text(), `${NTP.text}\nshow ntp`);
+    await reload({ ...NTP, text: `${NTP.text}\r\nshow ntp\r\n` });
+    expect(
+      document.querySelector("[data-changed-unmarked]")?.textContent,
+    ).toContain("line breaks");
+  });
+
+  test("removed there closes the tab when theirs is taken", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("theirs");
+    expect(onclose).toHaveBeenCalledOnce();
+  });
+
+  test("removed there says so when nothing was edited, until it is back", async () => {
+    await reload();
+    expect(document.body.textContent).toContain("no longer in the workspace");
+    await reload(PULLED);
+    expect(text().value).toBe(PULLED.text);
+  });
+
+  test("is not told apart from the editor's own saves", async () => {
+    type(group(), "Time");
+    await save();
+    type(group(), "Clocks");
+    await save();
+    expect(shell.called("snippet_save")).toHaveLength(2);
+    expect(question()).toBeNull();
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("keeps the tab open when it is saved on closing", async () => {
+    type(group(), "Time");
+    await pull(PULLED);
+    const go = settleUnsavedSnippets([30], "closing the tab");
+    unsavedQuestion.current!.answer("save");
+    await vi.waitFor(() =>
+      expect(unsavedQuestion.current?.error).toContain("changed on disk"),
+    );
+    unsavedQuestion.current!.answer("cancel");
+    expect(await go).toBe(false);
+    expect(question()).not.toBeNull();
   });
 });

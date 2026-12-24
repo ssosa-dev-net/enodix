@@ -794,7 +794,9 @@ fn a_snippet_saved_leaves_the_others_as_they_are() {
     let mut snippet = workspace.snippet("Restart").unwrap().clone();
     snippet.name = "Reload".into();
     snippet.text = "# not a comment\nreload in 5\n".into();
-    workspace.save_snippet(Some("Restart"), &snippet).unwrap();
+    workspace
+        .save_snippet(workspace.snippet("Restart").cloned().as_ref(), &snippet)
+        .unwrap();
     assert_eq!(
         read(temp.path(), file),
         SNIPPETS
@@ -852,7 +854,9 @@ Reload:
     let mut snippet = workspace.snippet("Reload").unwrap().clone();
     let steps = snippet.steps.as_mut().unwrap();
     steps.answers.swap(0, 1);
-    workspace.save_snippet(Some("Reload"), &snippet).unwrap();
+    workspace
+        .save_snippet(workspace.snippet("Reload").cloned().as_ref(), &snippet)
+        .unwrap();
     let swapped = "\
 Reload:
   steps:
@@ -869,7 +873,9 @@ Reload:
     let steps = snippet.steps.as_mut().unwrap();
     steps.answers.rotate_left(1);
     steps.steps.push(Step::send("show clock"));
-    workspace.save_snippet(Some("Reload"), &snippet).unwrap();
+    workspace
+        .save_snippet(workspace.snippet("Reload").cloned().as_ref(), &snippet)
+        .unwrap();
     assert_eq!(workspace.snippet("Reload"), Some(&snippet));
     assert_eq!(
         read(temp.path(), file),

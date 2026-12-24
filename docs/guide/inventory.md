@@ -483,6 +483,13 @@ If the recycle bin is there but does not take a file, for example because anothe
 
 The app watches the workspace folder. Edit a file in your editor, run `git pull`, or copy in a hundred new hosts, and the tree updates a moment after the changes settle.
 
+A file can also change while you have it open for editing. What the pull brought is not undone when you save:
+
+- **In the host editor** a change from outside shows at once, beside your unsaved edits. Lists are compared entry by entry: each custom field, tag, web link, port forward and pinned button on its own. So your edit to one custom field and a colleague's to another are both saved.
+- If both of you changed the **same** field or entry, the editor shows your value and the one on disk, with **Keep mine** and **Take theirs** for each. **Save** saves nothing until you have chosen.
+- **A snippet, a platform or a highlight rule** is compared as a whole. If it changed on disk since you opened it, the editor shows what differs, with the same two buttons, and saves nothing until you choose. After **Keep mine**, **Save** writes your version over the one on disk. If you had not edited anything, the editor just shows the new version.
+- If a snippet, platform or rule you are editing is no longer on disk, **Keep mine** lets you save it as a new one, and **Take theirs** drops it. A host that is gone from the disk is gone from the editor too.
+
 Because the files are the only source of truth, a workspace fits git well:
 
 - commit the whole folder, `_workspace.yaml` included;

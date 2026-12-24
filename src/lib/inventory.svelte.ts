@@ -918,13 +918,13 @@ export function removeFilter(name: string) {
   };
 }
 
-/** Saves a highlight rule (in place of `previous`); rejects with why not. */
+/** Saves a highlight rule (in place of `shown`); rejects with why not. */
 export async function saveHighlightRule(
   workspace: WorkspaceRoot,
-  previous: string | null,
+  shown: api.HighlightRule | null,
   rule: api.HighlightRule,
 ) {
-  apply(await api.saveHighlightRule(workspace, previous, rule));
+  apply(await api.saveHighlightRule(workspace, shown, rule));
 }
 
 /** Deletes a workspace highlight rule, or resets a built-in one. */
@@ -936,15 +936,17 @@ export async function deleteHighlightRule(
 }
 
 /**
- * Saves a platform definition (in place of `opened`, the one the form was
- * opened on); rejects with why not. The result: whether that approved it on this computer (#212).
+ * Saves a platform definition (in place of `shown`; `opened` is the one the
+ * form was filled from); rejects with why not. The result: whether that
+ * approved it on this computer (#212).
  */
 export async function savePlatform(
   workspace: WorkspaceRoot,
   opened: api.PlatformDefinition | null,
+  shown: api.PlatformDefinition | null,
   definition: api.PlatformDefinition,
 ): Promise<api.SavedPlatform> {
-  const edited = await api.savePlatform(workspace, opened, definition);
+  const edited = await api.savePlatform(workspace, opened, shown, definition);
   apply(edited);
   return edited.result;
 }
@@ -966,13 +968,14 @@ export function platformDefinition(
   return names[text.trim().toLowerCase()] ?? null;
 }
 
-/** Saves a snippet (in place of `previous`); rejects with why not. */
+/** Saves a snippet (in place of `shown`) and returns it as the file holds it;
+ * rejects with why not. */
 export async function saveSnippet(
   workspace: WorkspaceRoot,
-  previous: string | null,
+  shown: api.Snippet | null,
   snippet: api.Snippet,
-) {
-  apply(await api.saveSnippet(workspace, previous, snippet));
+): Promise<api.Snippet> {
+  return apply(await api.saveSnippet(workspace, shown, snippet));
 }
 
 /** Asks before deleting the snippet `name` from the workspace. */
@@ -1646,7 +1649,7 @@ export function saveHost(
       const current = $state.snapshot(found);
       const changed =
         typeof changes === "function" ? changes(current) : changes;
-      apply(await api.saveHost(workspace, { ...current, ...changed }));
+      apply(await api.saveHost(workspace, current, { ...current, ...changed }));
     }),
   );
   return saving;
@@ -1655,12 +1658,13 @@ export function saveHost(
 /**
  * Saves some fields of the host `id` as `saveHost` does, queued with the
  * other saves, but answers why it failed (or null) instead of showing it
- * in the Hosts view: the host editor's Save shows it by its fields.
+ * in the Hosts view: the host editor's Save shows it by its fields. Nothing
+ * is saved if `changes` gives null, or throws why not.
  */
 export function saveHostOrSay(
   workspace: WorkspaceRoot,
   id: string,
-  changes: (current: Host) => Partial<Host>,
+  changes: (current: Host) => Partial<Host> | null,
 ): Promise<string | null> {
   let failure: string | null = null;
   saving = saving.then(async () => {
@@ -1668,7 +1672,11 @@ export function saveHostOrSay(
       const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
       const current = $state.snapshot(found);
-      apply(await api.saveHost(workspace, { ...current, ...changes(current) }));
+      const changed = changes(current);
+      if (changed)
+        apply(
+          await api.saveHost(workspace, current, { ...current, ...changed }),
+        );
     } catch (error) {
       failure = String(error);
     }

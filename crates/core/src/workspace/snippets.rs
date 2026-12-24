@@ -547,6 +547,19 @@ fn write_steps(definition: &mut Mapping, steps: &Steps) {
     definition.insert(STEPS.into(), Value::Sequence(items));
 }
 
+/// The snippet called `name` in the snippets file's `document`, as [`load`]
+/// lists it; `Err` if its entry cannot be read as one.
+pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<Snippet>, ()> {
+    let snippet = load(document)
+        .0
+        .into_iter()
+        .find(|snippet| same(&snippet.name, name));
+    match snippet {
+        None if document.keys().any(|key| same_key(key, name)) => Err(()),
+        found => Ok(found),
+    }
+}
+
 /// Removes the entry called `name` (ignoring case); false if there is none.
 pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
     let key = document.keys().find(|key| same_key(key, name)).cloned();

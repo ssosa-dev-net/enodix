@@ -172,7 +172,13 @@ fn saved_steps_read_back_the_same() {
         ..snippet.clone()
     };
     workspace
-        .save_snippet(Some("Save the configuration"), &renamed)
+        .save_snippet(
+            workspace
+                .snippet("Save the configuration")
+                .cloned()
+                .as_ref(),
+            &renamed,
+        )
         .unwrap();
     let reopened = Workspace::open(temp.path()).unwrap();
     assert_eq!(reopened.snippet("Save it").unwrap().steps, snippet.steps);

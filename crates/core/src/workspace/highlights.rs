@@ -247,6 +247,28 @@ pub(super) fn write(document: &mut Mapping, previous: &str, rule: &HighlightRule
         .collect();
 }
 
+/// The rule called `name` among `rules`, what [`load`] lists of `document`;
+/// `Err` if the file has an entry for it that cannot be read as one.
+pub(super) fn find<'a>(
+    document: &Mapping,
+    rules: &'a [ListedRule],
+    name: &str,
+) -> Result<Option<&'a ListedRule>, ()> {
+    let listed = rules.iter().find(|listed| same(&listed.rule.name, name));
+    let read = listed.is_some_and(|listed| listed.source != HighlightSource::BuiltIn);
+    if !read && document.keys().any(|key| same_key(key, name)) {
+        return Err(());
+    }
+    Ok(listed)
+}
+
+/// Whether `name` is that of one of `rules`, what [`load`] lists of
+/// `document`, or of an entry that cannot be read as a rule.
+pub(super) fn taken(document: &Mapping, rules: &[ListedRule], name: &str) -> bool {
+    rules.iter().any(|listed| same(&listed.rule.name, name))
+        || document.keys().any(|key| same_key(key, name))
+}
+
 /// Removes the entry called `name` (ignoring case); false if there is none.
 pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
     let key = document.keys().find(|key| same_key(key, name)).cloned();
