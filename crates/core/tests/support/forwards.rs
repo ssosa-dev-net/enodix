@@ -11,7 +11,7 @@ use enodix_core::session::{
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use super::{next_state, output_ending_with, PROMPT, WAIT};
+use super::{next_state, PROMPT, WAIT};
 
 /// Waits for the first question, asked once the session starts connecting.
 pub async fn first_question(events: &mut SessionEvents) -> RemoteForwardQuestion {
@@ -27,26 +27,41 @@ pub async fn next_question(events: &mut SessionEvents) -> RemoteForwardQuestion 
     }
 }
 
-/// Waits until the session shows its prompt, failing on any question on
-/// the way; the forwards it reported, if any.
+/// Waits until the session shows its prompt and the device has answered for
+/// each remote forward, failing on any question on the way; the forwards it
+/// reported last, if any.
 pub async fn logged_in(events: &mut SessionEvents) -> Option<Vec<ForwardStatus>> {
-    let forwards = tokio::time::timeout(WAIT, async {
-        let mut forwards = None;
-        loop {
+    let mut forwards: Option<Vec<ForwardStatus>> = None;
+    let mut connected = false;
+    let mut output = Vec::new();
+    let waited = tokio::time::timeout(WAIT, async {
+        while !connected || !output.ends_with(PROMPT) || forwards.iter().flatten().any(is_waiting) {
             match events.next().await {
                 Some(SessionEvent::Forwards(now)) => forwards = Some(now),
-                Some(SessionEvent::State(SessionState::Connected)) => return forwards,
+                Some(SessionEvent::State(SessionState::Connected)) => connected = true,
                 Some(SessionEvent::State(SessionState::Connecting)) => {}
-                Some(SessionEvent::Output(bytes)) => events.acknowledge(bytes.len()),
+                Some(SessionEvent::Output(bytes)) => {
+                    events.acknowledge(bytes.len());
+                    output.extend_from_slice(&bytes);
+                }
                 Some(SessionEvent::Algorithms(_)) => {}
                 other => panic!("expected the session to connect, got {other:?}"),
             }
         }
     })
-    .await
-    .expect("timed out waiting for the session to connect");
-    output_ending_with(events, PROMPT).await;
+    .await;
+    assert!(
+        waited.is_ok(),
+        "timed out waiting for the session to connect (connected: {connected}, forwards: \
+         {forwards:?}, output: {:?})",
+        String::from_utf8_lossy(&output)
+    );
     forwards
+}
+
+/// Whether the device has yet to answer for this remote forward.
+pub fn is_waiting(status: &ForwardStatus) -> bool {
+    status.state == ForwardState::Waiting
 }
 
 /// The port the forward `name` of session `id` listens on, waiting for it.
