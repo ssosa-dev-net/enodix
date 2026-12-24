@@ -217,13 +217,14 @@ export async function watchConnections({ ports = [], intervalMs = 50 } = {}) {
     // port): the app's end is the one connected to, and the client's row can
     // be gone from the table before this sample reads it, so its owner cannot
     // be told (#73; seen after a window crashed, when the test opened and
-    // closed a DevTools connection of its own). An outbound connection never
+    // closed a DevTools connection of its own), and the FTP server's ports,
+    // where both ends close at once. An outbound connection never
     // has one of these as its local port.
     if (allowed.has(event.localPort)) return null;
     const owner = event.remotePid
       ? `${event.remoteName} (pid ${event.remotePid})`
       : "nobody the test knows";
-    return `${who} connected to ${event.remote} on this computer, owned by ${owner} (${event.state})`;
+    return `${who} connected from its port ${event.localPort} to ${event.remote} on this computer, owned by ${owner} (${event.state})`;
   };
 
   const lines = createInterface({ input: watcher.stdout });
