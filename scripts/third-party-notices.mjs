@@ -9,7 +9,9 @@
 // normal dependencies, followed through Cargo's resolved graph (build and
 // dev dependencies, and procedural macros, run only while building and ship
 // nothing), plus the Rust standard library. The interface side is the npm
-// packages that are not development-only in package-lock.json. A component's
+// packages that are not development-only in package-lock.json. The Python
+// side is the wheel of pyeapi shipped beside the app's own
+// (scripts/pyeapi-wheel.mjs), which must be built before. A component's
 // own licence files are used; one that ships none gets the standard text of
 // its licence from the Rust toolchain's copies, under its authors' names.
 // The release script runs this for each platform it builds
@@ -27,6 +29,8 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { buildPyeapiWheel, pyeapiNotice } from "./pyeapi-wheel.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 export const NOTICES_FILE = "THIRD-PARTY-NOTICES.txt";
@@ -275,6 +279,7 @@ export function thirdPartyNotices({
   const components = [
     ...rustComponents(target, standard),
     ...npmComponents(standard),
+    pyeapiNotice(),
   ];
   components.sort(
     (a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name),
@@ -357,6 +362,7 @@ if (
     return at === -1 ? undefined : process.argv[at + 1];
   };
   try {
+    await buildPyeapiWheel();
     const { out, count } = writeThirdPartyNotices({
       target: arg("--target"),
       out: arg("--out"),

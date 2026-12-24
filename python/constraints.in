@@ -23,5 +23,6 @@ scrapli>=2023,<2026.2.21
 lxml!=6.2.1
 
 # Windows on ARM (#172): 50.x has no win_arm64 wheel; 51 has them for
-# CPython 3.11 and newer (abi3).
+# CPython 3.11 and newer (abi3). PyYAML has them for 3.12 and newer, which is
+# the oldest Python the setup takes there (`setup_minimum`).
 cryptography>=51

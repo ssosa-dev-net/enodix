@@ -663,6 +663,9 @@ offer it (port 992 unless the host sets one). How the device is checked:
 - TLS 1.2 or 1.3 only, through rustls with the same `ring` provider as the
   update check. A device that offers only TLS 1.1 or older is refused, with
   that reason. There is no setting to allow older versions.
+- A certificate with an RSA key under 2048 bits is refused before you are
+  asked anything, also one you trusted before: its signatures cannot be
+  checked.
 - The device's certificate must lead to a certificate authority this
   computer trusts (the system's store: the Windows certificate store, or on
   Linux the system's CA bundle) and be for the host's address as written in
@@ -786,6 +789,12 @@ The app, not the script, decides what the agent gives out:
 - A job's process that asks without its token (a script can drop the
   variable) gets the same as with it, never more: the app recognises the
   job's processes by the job object or process group, not by the token.
+- On Linux and macOS a script runs for a moment before the app knows its
+  processes. Any program that asks in that moment waits until the app knows
+  them, for at most 5 seconds, unless it belongs to a job that was running
+  already. If they are still not known then, the request is refused, even
+  with an earlier yes of yours, and you are not asked about it. On Windows
+  the app knows a script's processes before they run.
 - A program that asks without a token from outside every job, such as
   `enodix-cli` or a Nornir script you run from a terminal, gets nothing
   until you say yes. The app asks first, in a card at the top right of
@@ -1884,9 +1893,16 @@ app, installed with `pip --no-index` (no network). Only the libraries you
 tick (Nornir, Netmiko, scrapli, NAPALM), with Nornir's plugin for each and
 what they need, come from the package index, through `pip` with your `pip`
 configuration (its index, its proxy). They are installed at the versions
-the app was tested with (`python/constraints.txt`, shipped with it), from
-ready-made packages only, except pyeapi (NAPALM's), which pip builds from
-its source package. Choosing your own interpreter installs nothing.
+the app was tested with (`python/constraints.txt`, built into it), which
+lists the SHA-256 of each file: `pip` refuses a file with another one, so
+an index or mirror that serves something else under a listed version makes
+the setup fail. Setting the environment up again installs and checks again
+the libraries you tick and what they need; others already there stay as
+they are. Only ready-made packages are installed, so no package's
+build code runs on your computer. pyeapi (NAPALM's) is published as a
+source package only: the app ships a ready-made package of it, made in the
+release build from the published source, and `pip` checks its SHA-256 the
+same way. Choosing your own interpreter installs nothing.
 
 The check of an interpreter and every step of the setup run in a new,
 empty folder of their own, made inside the temp folder with a random name

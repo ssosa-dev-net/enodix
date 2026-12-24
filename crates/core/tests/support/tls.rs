@@ -7,8 +7,10 @@
 //! [`TestTelnetServer::start_tls`](super::telnet::TestTelnetServer::start_tls)
 //! serves the scripted telnet device over TLS with an [`Identity`].
 //! [`StalledDevice`] is a TLS device that stops taking input (#539).
-//! [`tls_1_1_server_hello`] is what a device that speaks nothing newer than
-//! TLS 1.1 answers a client hello with, for a
+//! [`RsaDevice`] has a certificate as `openssl req -x509` makes it, with an
+//! RSA key of any size (#498). [`tls_1_1_server_hello`] and
+//! [`handshake_failure_alert`] are what a device that speaks nothing newer than
+//! TLS 1.1, or only RSA key exchange, answers a client hello with, for a
 //! [`RawDevice`](super::raw::RawDevice) to send.
 
 use std::path::Path;
@@ -69,6 +71,24 @@ impl Authority {
     /// 2020-01-01.
     pub fn device_expired(&self, names: &[&str]) -> Identity {
         self.device_until(names, &[], true)
+    }
+
+    /// As [`Self::device`], a certificate that also names an email address,
+    /// as some private authorities add.
+    pub fn device_with_email(&self, names: &[&str], email: &str) -> Identity {
+        let key = key();
+        let mut params = CertificateParams::new(owned(names)).expect("the device's names");
+        params.subject_alt_names.insert(
+            0,
+            rcgen::SanType::Rfc822Name(email.try_into().expect("an email address")),
+        );
+        let certificate = params
+            .signed_by(&key, &self.issuer)
+            .expect("the device's certificate");
+        Identity {
+            certificates: vec![certificate.der().clone()],
+            key,
+        }
     }
 
     fn device_until(&self, names: &[&str], chain: &[&Authority], expired: bool) -> Identity {
@@ -319,4 +339,109 @@ pub fn tls_1_1_server_hello() -> Vec<u8> {
     hello.extend_from_slice(&[0x5a; 32]); // random
     hello.extend_from_slice(&[0x00, 0x00, 0x2f, 0x00]); // no session id, cipher, no compression
     hello
+}
+
+/// What a device that offers only RSA key exchange (or another old setting
+/// the client does not) answers a client hello with: the fatal alert
+/// `handshake_failure`, as `openssl s_server -tls1_2 -cipher AES128-SHA`
+/// sends it.
+pub fn handshake_failure_alert() -> Vec<u8> {
+    vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
+}
+
+/// A device with a self-signed RSA certificate marked as an authority's
+/// own, as `openssl req -x509` makes them. Its key may be of a size the
+/// `ring` provider refuses, so `rsa` makes the signatures.
+#[derive(Debug, Clone)]
+pub struct RsaDevice {
+    key: rsa::pkcs1v15::SigningKey<sha2::Sha256>,
+    public: Vec<u8>,
+    certificate: CertificateDer<'static>,
+}
+
+impl RsaDevice {
+    /// A device certificate for `names` with a new key of `bits`.
+    pub fn new(bits: usize, names: &[&str]) -> Self {
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        let key = rsa::PrivateKey::new(&mut rand::rng(), bits).expect("an RSA key");
+        let public = key.to_public_key().to_pkcs1_der().expect("its public key");
+        let mut device = Self {
+            key: rsa::pkcs1v15::SigningKey::new(key),
+            public: public.as_bytes().to_vec(),
+            certificate: CertificateDer::from(Vec::new()),
+        };
+        let mut params = authority_params("old console server");
+        params.subject_alt_names = CertificateParams::new(owned(names))
+            .expect("the device's names")
+            .subject_alt_names;
+        let certificate = params.self_signed(&device).expect("the certificate");
+        device.certificate = certificate.der().clone();
+        device
+    }
+
+    /// A TLS 1.2 server with this certificate (1.3 has no signatures of the
+    /// kind this key makes).
+    pub fn acceptor(&self) -> TlsAcceptor {
+        let certified =
+            rustls::sign::CertifiedKey::new(vec![self.certificate.clone()], Arc::new(self.clone()));
+        let resolver = rustls::sign::SingleCertAndKey::from(certified);
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("the protocol versions")
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        TlsAcceptor::from(Arc::new(config))
+    }
+
+    /// Its certificate's SHA-256 fingerprint as the app shows it.
+    pub fn fingerprint(&self) -> String {
+        enodix_core::known_hosts::CertificateFingerprint::of(&self.certificate).to_string()
+    }
+
+    fn signature(&self, message: &[u8]) -> Vec<u8> {
+        use rsa::signature::{SignatureEncoding, Signer};
+        self.key.sign(message).to_vec()
+    }
+}
+
+impl rcgen::PublicKeyData for RsaDevice {
+    fn der_bytes(&self) -> &[u8] {
+        &self.public
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_RSA_SHA256
+    }
+}
+
+impl rcgen::SigningKey for RsaDevice {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        Ok(self.signature(message))
+    }
+}
+
+impl rustls::sign::SigningKey for RsaDevice {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        offered
+            .contains(&rustls::SignatureScheme::RSA_PKCS1_SHA256)
+            .then(|| Box::new(self.clone()) as Box<dyn rustls::sign::Signer>)
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        rustls::SignatureAlgorithm::RSA
+    }
+}
+
+impl rustls::sign::Signer for RsaDevice {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        Ok(self.signature(message))
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        rustls::SignatureScheme::RSA_PKCS1_SHA256
+    }
 }

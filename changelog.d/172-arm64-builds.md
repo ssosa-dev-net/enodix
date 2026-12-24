@@ -15,6 +15,7 @@ Changed
 
 - The Python environment the app sets up pins `cryptography` 51.0.1
   (was 50.0.2), the first version since 46 with wheels for Windows on ARM,
-  so the setup works there too, with Python 3.11 or newer: from a Windows
-  ARM64 Python 3.10 the setup now says it needs 3.11 before it installs
-  anything, instead of failing in pip [172].
+  so the setup works there too, with Python 3.12 or newer (PyYAML has no
+  builds for older ones there): from an older Windows ARM64 Python the setup
+  now says what it needs before it installs anything, instead of failing in
+  pip [172] [501].
