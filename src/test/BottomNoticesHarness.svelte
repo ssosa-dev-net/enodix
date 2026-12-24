@@ -21,7 +21,7 @@
       aria-label="Dismiss">x</button
     >
   </JobNotice>
-  <VaultNotice unlocks={0} onlocked={() => {}} />
+  <VaultNotice onlocked={() => {}} />
   <RestoreBar
     offer={{ tabs: 3, panes: 2, names: ["r1", "r2", "r3"] }}
     closed={0}

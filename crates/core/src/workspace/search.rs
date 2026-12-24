@@ -16,7 +16,7 @@
 //! Saved filters ([`SavedFilter`]) are applied over the same index.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::Serialize;
 
@@ -91,16 +91,24 @@ struct Field {
     weight: u32,
 }
 
-impl Entry {
+/// The fields of an entry while it is built: each key and value once.
+#[derive(Default)]
+struct Fields {
+    fields: Vec<Field>,
+    /// What `fields` holds, by key and value in lower case. Comparing with
+    /// every field instead takes quadratic time, and one file with 100,000
+    /// custom fields held up the opening for half a minute (#502).
+    seen: HashSet<(Cow<'static, str>, String)>,
+}
+
+impl Fields {
     fn push(&mut self, key: impl Into<Cow<'static, str>>, value: &str, weight: u32) {
-        let lower = names::folded(value);
+        if value.is_empty() {
+            return;
+        }
         let key = key.into();
-        if value.is_empty()
-            || self
-                .fields
-                .iter()
-                .any(|field| field.key == key && field.lower == lower)
-        {
+        let lower = names::folded(value);
+        if !self.seen.insert((key.clone(), lower.clone())) {
             return;
         }
         self.fields.push(Field {
@@ -110,7 +118,9 @@ impl Entry {
             weight,
         });
     }
+}
 
+impl Entry {
     /// The best field `term` (in lower case) is part of: its score and index.
     fn best(&self, term: &str) -> Option<(u32, usize)> {
         self.fields
@@ -253,8 +263,10 @@ fn passed_down<'a>(
 ) -> (Vec<String>, Option<&'a str>) {
     let platform = folder.settings.platform.as_deref().or(inherited_platform);
     let mut tags = inherited.to_vec();
+    // A set, as for the fields of an entry (#502).
+    let mut seen: HashSet<&str> = inherited.iter().map(String::as_str).collect();
     for tag in &folder.tags {
-        if !tags.contains(tag) {
+        if seen.insert(tag) {
             tags.push(tag.clone());
         }
     }
@@ -268,40 +280,40 @@ fn entry_of(
     platform: Option<&str>,
     role_name: &impl Fn(&str) -> Option<String>,
 ) -> Entry {
-    let mut entry = Entry {
-        id: host.id.clone(),
-        name: host.name.clone(),
-        address: host.address.clone(),
-        sort_key: host.name.to_lowercase(),
-        fields: Vec::new(),
-    };
-    entry.push(NAME, &host.name, NAME_WEIGHT);
-    entry.push(ADDRESS, &host.address, ADDRESS_WEIGHT);
+    let mut fields = Fields::default();
+    fields.push(NAME, &host.name, NAME_WEIGHT);
+    fields.push(ADDRESS, &host.address, ADDRESS_WEIGHT);
     for tag in host.tags.iter().chain(tags) {
-        entry.push(TAG, tag, TAG_WEIGHT);
+        fields.push(TAG, tag, TAG_WEIGHT);
     }
     // The role's name before its id, so that a word matching both shows
     // the name.
     if let Some(name) = host.role.as_deref().and_then(role_name) {
-        entry.push(super::ROLE, &name, FIELD_WEIGHT);
+        fields.push(super::ROLE, &name, FIELD_WEIGHT);
     }
     // The platform that applies: the host's own, else its folders'.
     if let Some(platform) = host.settings.platform.as_deref().or(platform) {
-        entry.push(PLATFORM, platform, FIELD_WEIGHT);
+        fields.push(PLATFORM, platform, FIELD_WEIGHT);
     }
     for (key, value) in host.text_fields() {
         if let Some(value) = value {
-            entry.push(key, value, FIELD_WEIGHT);
+            fields.push(key, value, FIELD_WEIGHT);
         }
     }
     for field in &host.custom {
-        entry.push(
+        fields.push(
             format!("{CUSTOM_PREFIX}{}", field.key),
             &field.value,
             FIELD_WEIGHT,
         );
     }
-    entry
+    Entry {
+        id: host.id.clone(),
+        name: host.name.clone(),
+        address: host.address.clone(),
+        sort_key: host.name.to_lowercase(),
+        fields: fields.fields,
+    }
 }
 
 impl SearchIndex {

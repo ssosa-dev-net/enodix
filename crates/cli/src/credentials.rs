@@ -754,7 +754,9 @@ pub(crate) fn refuse_while_the_app_runs() -> Result<(), Failure> {
 fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>, Failure> {
     let vault = vault_file(data);
     if Vault::exists(&vault) {
-        return Ok(Box::new(unlock(&vault, app_locked)?));
+        let opened = unlock(&vault, app_locked)?;
+        compare_with_the_keychain(&opened, data);
+        return Ok(Box::new(opened));
     }
     // The vault was on and its file is gone (#98): the keychain is not
     // read in its place.
@@ -768,6 +770,30 @@ fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>
         )));
     }
     Ok(Box::new(keychain(data)))
+}
+
+/// A login that the vault and the keychain both have, with different
+/// values, is not given out (#520): which one is right is chosen in the app.
+/// Nor is any, where the keychain may have newer ones and cannot be read.
+fn compare_with_the_keychain(vault: &Vault, data: &Path) {
+    let Ok(local) = local_folder() else {
+        return;
+    };
+    let record = vault_record_file(&local);
+    let compared = match KeychainStore::unavailable() {
+        Some(reason) => vault.compare_with(Err(reason), &record),
+        None => {
+            let keychain = keychain(data);
+            // Else what it reads is the installed app's.
+            if !keychain.is_the_folders() {
+                return;
+            }
+            vault.compare_with(Ok(&keychain), &record)
+        }
+    };
+    if let Err(error) = compared {
+        eprintln!("the vault's logins could not be compared with those the keychain may still hold: {error}");
+    }
 }
 
 /// Why nothing is read while the vault's file is missing.

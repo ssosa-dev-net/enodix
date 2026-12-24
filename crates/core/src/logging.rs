@@ -42,6 +42,8 @@ use tokio::sync::oneshot;
 mod actions;
 mod check;
 mod copies;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 mod integrity;
 mod ledger;
 mod machine;

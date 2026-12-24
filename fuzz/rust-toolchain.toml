@@ -1,0 +1,9 @@
+# The Rust that the fuzz targets are built with, and nothing else: the
+# sanitizer and the coverage that `cargo fuzz` needs are in nightly builds
+# only. A fixed day, so that a night's failure is a fault found and not a new
+# compiler; move it to a newer day when the app's Rust moves
+# (../rust-toolchain.toml).
+[toolchain]
+channel = "nightly-2026-12-24"
+components = ["rust-src"]
+profile = "minimal"

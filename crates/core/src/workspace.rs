@@ -31,7 +31,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1963,7 +1963,7 @@ impl Workspace {
 
     /// The text `file` gets to hold `document`; `None` if it is not there.
     fn rewritten(&self, file: &str, document: &Mapping) -> Result<Option<NewText>, EditError> {
-        let text = match fs::read_to_string(self.root.join(file)) {
+        let text = match read_text(&self.root.join(file)) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(io_error(file)(error)),
@@ -1971,6 +1971,8 @@ impl Workspace {
         let new = in_place::rewrite(&text, document).map_err(|message| {
             EditError::Invalid(format!("{file} cannot be updated: {message}"))
         })?;
+        // Here too, so that an edit of several files is refused whole.
+        check_size(file, &new.text)?;
         Ok(Some(NewText {
             has_comments: new.has_comments(),
             text: new.text,
@@ -2865,7 +2867,21 @@ fn write_text(root: &Path, file: &str, text: &str) -> Result<(), EditError> {
     put_text(root, file, text, Put::Replace)
 }
 
+/// Refuses `text` as the content of `file` if it is more than would be read
+/// back ([`MAX_FILE_BYTES`]).
+fn check_size(file: &str, text: &str) -> Result<(), EditError> {
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(EditError::Invalid(format!(
+            "{file} would be larger than {} MB, the most a workspace file may have, so it was \
+             not saved",
+            MAX_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditError> {
+    check_size(file, text)?;
     let path = root.join(file);
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = path.with_file_name(format!(".{file_name}.tmp"));
@@ -3236,11 +3252,43 @@ fn yaml_stem(file_name: &str) -> Option<&str> {
     (is_yaml && !stem.is_empty()).then_some(stem)
 }
 
+/// The largest workspace file that is read or written. Nobody writes one
+/// near it by hand: a larger one is a broken export, and reading it whole
+/// would hold up everyone who opens the workspace (#502).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Reads a YAML file whose top level must be a mapping (see
 /// [`parse_mapping`]).
 fn read_mapping(path: &Path) -> Result<Mapping, String> {
-    let text = fs::read_to_string(path).map_err(|error| format!("cannot read file: {error}"))?;
+    let text = read_text(path).map_err(|error| match error.kind() {
+        io::ErrorKind::FileTooLarge => error.to_string(),
+        _ => format!("cannot read file: {error}"),
+    })?;
     parse_mapping(&text)
+}
+
+/// The text of a workspace file. One above [`MAX_FILE_BYTES`] fails with
+/// [`io::ErrorKind::FileTooLarge`], and no more than that is read of it.
+fn read_text(path: &Path) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!(
+                "it is larger than {} MB, more than any workspace file needs, so it is not read",
+                MAX_FILE_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
 }
 
 /// Reads YAML text whose top level must be a mapping, keeping how its

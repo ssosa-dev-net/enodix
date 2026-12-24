@@ -51,6 +51,13 @@ mod telnet;
 mod tls;
 mod unread;
 
+/// What a fuzzer drives here ([`crate::fuzzing`]).
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed {
+    pub(crate) use super::modem::fuzzed::{xymodem, zmodem};
+    pub(crate) use super::telnet::fuzzed::telnet;
+}
+
 use std::collections::HashMap;
 use std::fmt;
 use std::io;

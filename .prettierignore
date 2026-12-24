@@ -11,3 +11,8 @@ package-lock.json
 /src/test/paste-plans.json
 # Written by scripts/measure.mjs --save
 /scripts/measure-baseline.json
+# Inputs of the fuzz targets, and what a fuzz run leaves behind
+/fuzz/seeds/
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
