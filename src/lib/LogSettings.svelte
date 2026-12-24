@@ -2,6 +2,7 @@
   // The Preferences view's session log section (#151): the folder logs go
   // to and how each file is named, both per computer. A workspace may
   // suggest a folder; logs go there only after this user's yes.
+  import { NO_WORKSPACE } from "./madeFor";
   import { approvalChanges, approvalsChanged } from "./approvals.svelte";
   import { inventory, workspaceHere } from "./inventory.svelte";
   import LogCopies from "./LogCopies.svelte";
@@ -22,7 +23,7 @@
 
   let settings = $state<LogSettings | null>(null);
   /** The workspace whose suggestion `settings` holds (#518). */
-  let suggestedBy = "";
+  let suggestedBy = NO_WORKSPACE;
   let failed = $state<string | null>(null);
   let template = $state(preferences.current.logFileName);
   let preview = $state<LogNamePreview | null>(null);

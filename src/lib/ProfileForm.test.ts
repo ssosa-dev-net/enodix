@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import ProfileForm from "./ProfileForm.svelte";
 import type { AgentKey, ProfileSummary } from "./credentials";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 const KEY_A = "SHA256:aaaa";
 const KEY_B = "SHA256:bbbb";
@@ -67,7 +68,7 @@ async function open(profile: ProfileSummary) {
   shown = mount(ProfileForm, {
     target,
     props: {
-      workspace: "/ws",
+      workspace: rootAt("/ws"),
       profile,
       confirm: "Save",
       onsaved: () => {},

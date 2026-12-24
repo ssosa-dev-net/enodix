@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { WorkspaceRoot } from "./madeFor";
   import { onMount, untrack } from "svelte";
   import { effectiveSettings } from "./inventory.svelte";
   import ProfileForm from "./ProfileForm.svelte";
@@ -6,7 +7,7 @@
 
   interface Props {
     /** The workspace the host is in, by its root. */
-    workspace: string;
+    workspace: WorkspaceRoot;
     host: Host;
     /**
      * The credential profile the host uses that is not set up on this

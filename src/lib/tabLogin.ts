@@ -11,17 +11,19 @@ import {
   type AddressChanges,
 } from "./credentials";
 import type { LoginPrompt } from "./session";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A login typed in the tab. */
 export type TypedLogin = { username: string; password: string };
 
-/** Why a tab must ask for the login of `host` over SSH (`why`: null when
- * the host simply has no profile), or null when its stored profile logs
- * in. */
+/** Why a tab must ask for the login of the workspace's `host` over SSH
+ * (`why`: null when the host simply has no profile), or null when its stored
+ * profile logs in. */
 export async function loginToType(
+  workspace: WorkspaceRoot,
   host: string,
 ): Promise<{ why: string | null } | null> {
-  const login = await hostLogin(host, "ssh");
+  const login = await hostLogin(workspace, host, "ssh");
   switch (login.kind) {
     case "profile":
       return null;
@@ -63,7 +65,10 @@ export const typedLogin = ([username, password]: string[]): TypedLogin => ({
  * typed login. The yes to the typed one is for this connection only (it is
  * given to it as `confirmed`); a jump host's stored one is kept, as from a
  * terminal. */
-export async function acceptForTab(workspace: string, asked: AddressChanges) {
+export async function acceptForTab(
+  workspace: WorkspaceRoot,
+  asked: AddressChanges,
+) {
   if (asked.changes.some((change) => change.profile))
     await acceptLoginAddress(workspace, asked);
 }

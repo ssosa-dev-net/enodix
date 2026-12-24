@@ -8,10 +8,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import ForwardsTab from "./ForwardsTab.svelte";
 import type { ForwardConnectionEvent } from "./forwardConnections";
 import type { ForwardStatus } from "./forwards.svelte";
+import { inventory } from "./inventory.svelte";
 import { profiles } from "./profiles.svelte";
 import type { RemoteForwardQuestion } from "./session";
 import { setViewOpener } from "./views";
 import { fakeShell, pastCardHold, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let target: HTMLElement;
 let shown: ReturnType<typeof mount> | null = null;
@@ -298,6 +300,23 @@ test("a host not reached over SSH is refused before a login is asked", async () 
     "raw TCP, and port forwards go over SSH",
   );
   expect(shell.called("host_login")).toHaveLength(0);
+});
+
+test("what it asks for the host says the workspace it was opened in", async () => {
+  inventory.workspace = workspaceView("/ws", [{ id: "r1" }]);
+  try {
+    await show();
+  } finally {
+    inventory.workspace = null;
+  }
+  const asked = { workspace: "/ws", host: "r1" };
+  expect(shell.called("host_forwards_planned")[0]!.args).toEqual(asked);
+  expect(shell.called("host_login")[0]!.args).toEqual({
+    workspace: "/ws",
+    id: "r1",
+    protocol: "ssh",
+  });
+  expect(shell.called("host_forwards_open")[0]!.args).toMatchObject(asked);
 });
 
 test("a lock offers Unlock and drops the login typed in the tab", async () => {

@@ -4,6 +4,7 @@
 import type { HostLogin } from "./credentials";
 import type { ConnectTarget } from "./session";
 import type { Host } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A host that connects at once: its target, its header's title, and
  * the username of the credential profile it logs in with (null: none). */
@@ -20,7 +21,7 @@ export interface HostConnection {
  * (or its profile set up), which only the main window does.
  */
 export function hostConnection(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: Host,
   login: HostLogin,
 ): HostConnection | null {

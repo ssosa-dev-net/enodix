@@ -74,7 +74,7 @@
     type Host,
   } from "./lib/workspace";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
-  import { belongsElsewhere } from "./lib/madeFor";
+  import { belongsElsewhere, type WorkspaceRoot } from "./lib/madeFor";
   import { hostLogin } from "./lib/credentials";
   import {
     hostRole,
@@ -168,7 +168,7 @@
     names: string[];
     group: boolean;
     /** The workspace whose snippet it is, by its root (#518). */
-    workspace: string;
+    workspace: WorkspaceRoot;
   } | null>(null);
   /** A production tab waiting for the user's yes before joining (#87). */
   let joining = $state<{
@@ -761,7 +761,7 @@
    * (#518).
    */
   async function sendSnippet(
-    workspace: string,
+    workspace: WorkspaceRoot,
     tab: TabId,
     name: string,
     answers: Record<string, string> = {},
@@ -813,7 +813,7 @@
    * pane. Then it takes the group's paste path.
    */
   async function sendSnippetToGroup(
-    workspace: string,
+    workspace: WorkspaceRoot,
     name: string,
     answers: Record<string, string>,
     tab: TabId,

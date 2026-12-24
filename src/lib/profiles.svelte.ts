@@ -8,6 +8,7 @@ import * as api from "./credentials";
 import type { ProfileDraft, ProfilesView } from "./credentials";
 import type { ManagedSecrets } from "./secretManagers";
 import { onVaultChanged, vaultStatus, type VaultStatus } from "./vault";
+import type { WorkspaceRoot } from "./madeFor";
 
 const NONE: ProfilesView = {
   profiles: [],
@@ -87,7 +88,7 @@ async function refreshVault() {
 
 /** Resolves to an error to show, or null once saved. */
 export function saveProfile(
-  workspace: string,
+  workspace: WorkspaceRoot,
   previous: string | null,
   draft: ProfileDraft,
   managed: ManagedSecrets,
@@ -96,13 +97,13 @@ export function saveProfile(
 }
 
 /** Resolves to an error to show, or null once deleted. */
-export function deleteProfile(workspace: string, name: string) {
+export function deleteProfile(workspace: WorkspaceRoot, name: string) {
   return adopt(api.deleteProfile(workspace, name));
 }
 
 /** Resolves to an error to show, or null once saved. */
 export function saveSecret(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
   value: string,
   replace: boolean,
@@ -113,7 +114,7 @@ export function saveSecret(
 
 /** Resolves to an error to show, or null once marked or unmarked. */
 export function markProxyLogin(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
   proxyLogin: boolean,
 ) {
@@ -121,7 +122,7 @@ export function markProxyLogin(
 }
 
 /** Resolves to an error to show, or null once deleted. */
-export function deleteSecret(workspace: string, name: string) {
+export function deleteSecret(workspace: WorkspaceRoot, name: string) {
   return adopt(api.deleteSecret(workspace, name));
 }
 

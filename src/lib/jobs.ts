@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** Which hosts a job runs on. */
 export type JobTarget =
@@ -503,7 +504,7 @@ export interface ShownPlan extends JobPlan {
 
 /** Works out the pre-flight list (connects to nothing). */
 export function planJob(
-  workspace: string,
+  workspace: WorkspaceRoot,
   target: JobTarget,
   step: JobStep,
   settings: JobSettings = {},
@@ -635,22 +636,22 @@ export function listRuns() {
   return invoke<RunList>("job_runs");
 }
 
-export function readRun(workspace: string, run: string) {
+export function readRun(workspace: WorkspaceRoot, run: string) {
   return invoke<StoredRun>("job_run", { workspace, run });
 }
 
-export function runOutput(workspace: string, output: OutputRef) {
+export function runOutput(workspace: WorkspaceRoot, output: OutputRef) {
   return invoke<string>("job_run_output", { workspace, output });
 }
 
 /** The hosts of a run whose output holds `text`, ignoring case. */
-export function searchRun(workspace: string, run: string, text: string) {
+export function searchRun(workspace: WorkspaceRoot, run: string, text: string) {
   return invoke<SearchHit[]>("job_run_search", { workspace, run, text });
 }
 
 /** A line diff of two hosts' output, `old` first. */
 export function compareOutputs(
-  workspace: string,
+  workspace: WorkspaceRoot,
   old: OutputRef,
   new_: OutputRef,
 ) {
@@ -658,17 +659,21 @@ export function compareOutputs(
 }
 
 /** Copies a run into `folder`; the copy's path. */
-export function exportRun(workspace: string, run: string, folder: string) {
+export function exportRun(
+  workspace: WorkspaceRoot,
+  run: string,
+  folder: string,
+) {
   return invoke<string>("job_run_export", { workspace, run, folder });
 }
 
 /** Deletes a run from disk (refused while it runs). */
-export function deleteRun(workspace: string, run: string) {
+export function deleteRun(workspace: WorkspaceRoot, run: string) {
   return invoke<void>("job_run_delete", { workspace, run });
 }
 
 /** Plans a kept run again on its target, as the workspace is now. */
-export function planAgain(workspace: string, run: string) {
+export function planAgain(workspace: WorkspaceRoot, run: string) {
   return invoke<{ target: JobTarget; plan: ShownPlan }>("job_run_again", {
     workspace,
     run,
@@ -706,12 +711,12 @@ export function backedUpHosts() {
 }
 
 /** The kept versions of a host's configuration, newest first. */
-export function configVersions(workspace: string, host: string) {
+export function configVersions(workspace: WorkspaceRoot, host: string) {
   return invoke<ConfigVersion[]>("config_versions", { workspace, host });
 }
 
 export function configVersion(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: string,
   version: string,
 ) {
@@ -720,7 +725,7 @@ export function configVersion(
 
 /** A line diff of two versions of a host's configuration, `old` first. */
 export function diffConfigs(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: string,
   old: string,
   new_: string,
@@ -759,7 +764,10 @@ export interface ConfigSearchResults {
 }
 
 /** Searches the newest version of every host's configuration. */
-export function searchConfigs(workspace: string, search: ConfigSearchQuery) {
+export function searchConfigs(
+  workspace: WorkspaceRoot,
+  search: ConfigSearchQuery,
+) {
   return invoke<ConfigSearchResults>("config_search", {
     workspace,
     search: { ...search, context: 2 },
@@ -775,7 +783,7 @@ export interface HostComparison {
 
 /** A line diff of the newest configurations of two hosts, `first` old. */
 export function compareHostConfigs(
-  workspace: string,
+  workspace: WorkspaceRoot,
   first: string,
   second: string,
 ) {
@@ -791,7 +799,7 @@ export function compareHostConfigs(
  * secrets masked when the preference "mask secrets in copies" is on.
  */
 export function configTextForExport(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: string,
   version: string,
 ) {
@@ -800,7 +808,7 @@ export function configTextForExport(
 
 /** Copies a version into `folder`; the copy's path (masked per the preference). */
 export function exportConfig(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: string,
   version: string,
   folder: string,
@@ -856,7 +864,7 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */
-export function planSavedJob(workspace: string, name: string) {
+export function planSavedJob(workspace: WorkspaceRoot, name: string) {
   return invoke<{ target: JobTarget; plan: ShownPlan }>("saved_job_plan", {
     workspace,
     name,

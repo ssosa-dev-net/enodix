@@ -1,11 +1,12 @@
 <script lang="ts">
+  import type { WorkspaceRoot } from "./madeFor";
   import { untrack } from "svelte";
   import { saveSecret } from "./profiles.svelte";
 
   interface Props {
     /** The workspace the secret is of, by its root: the one open when the
      * form was opened. */
-    workspace: string;
+    workspace: WorkspaceRoot;
     /** The secret whose value is replaced; null adds one. */
     replacing: string | null;
     onsaved: () => void;

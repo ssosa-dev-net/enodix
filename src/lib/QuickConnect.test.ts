@@ -6,6 +6,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
 import QuickConnect from "./QuickConnect.svelte";
 import type { QuickConnectTarget } from "./session";
+import { rootAt } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 
@@ -22,7 +23,7 @@ function open(jumpHosts: { id: string; name: string }[] = []) {
     props: {
       name: "enodix",
       jumpHosts,
-      workspace: jumpHosts.length > 0 ? "/a" : null,
+      workspace: jumpHosts.length > 0 ? rootAt("/a") : null,
       onconnect,
       onserial: () => {},
       onlocal: () => {},

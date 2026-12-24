@@ -5,6 +5,7 @@
 // (LeftBehindNotice.svelte). The core refuses what slips through.
 
 import { onDestroy } from "svelte";
+import type { WorkspaceRoot } from "./madeFor";
 
 type Words = () => string | null;
 
@@ -29,8 +30,8 @@ export const leftBehind = $state<{
   /** What the last switch closed, until it is dismissed; null: nothing. */
   current: {
     /** The workspaces left and opened, by their roots. */
-    left: string;
-    opened: string;
+    left: WorkspaceRoot;
+    opened: WorkspaceRoot;
     /** What closed, each as the notice names it. */
     closed: string[];
   } | null;

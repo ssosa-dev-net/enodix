@@ -26,6 +26,7 @@ import {
   type SessionChannels,
 } from "../test/shell";
 import { CARD_HOLD_MS } from "./cardHold.svelte";
+import { rootAt } from "../test/workspace";
 
 const PLANS = plans as {
   text: string;
@@ -186,7 +187,7 @@ async function openTab(
         kind: "target",
         target: {
           kind: "host",
-          workspace: "/ws",
+          workspace: rootAt("/ws"),
           id: "edge-1",
           credentials: null,
         },
@@ -194,7 +195,7 @@ async function openTab(
         title: "admin@edge-1",
       },
       tab: 1,
-      workspace: "/ws",
+      workspace: rootAt("/ws"),
       groupSize: props.groupSize ?? null,
       ongrouppaste: props.ongrouppaste ?? (() => {}),
       onpasswordlogin: props.onpasswordlogin,

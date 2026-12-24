@@ -11,6 +11,7 @@ import {
   type JobTarget,
   type ShownPlan,
 } from "./jobs";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** What a job tab runs. */
 export type JobKind =
@@ -21,7 +22,7 @@ export interface JobDraft {
   kind: JobKind;
   /** The workspace it was asked for in, by its root (#518): its hosts and
    * its step are that one's. */
-  workspace: string;
+  workspace: WorkspaceRoot;
   /** The hosts to run on. */
   target: JobTarget;
   /** What the target is called (a folder, a saved filter, a host). */

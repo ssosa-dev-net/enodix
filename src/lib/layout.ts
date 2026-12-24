@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { HostMove } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 export type TabId = number;
 export type PaneId = number;
@@ -142,7 +143,7 @@ export interface ReleasedTabs {
  * cannot open a session.
  */
 export function connectRestored(
-  workspace: string,
+  workspace: WorkspaceRoot,
   restored: TabId[],
   named: TabId | null,
 ): Promise<ReleasedTabs> {
@@ -167,7 +168,7 @@ export function dismissLayoutOffer(): Promise<void> {
 
 /** Replaces the window's layout with a kept one, its tabs closed. */
 export function restoreLayout(
-  workspace: string,
+  workspace: WorkspaceRoot,
   source: LayoutSource,
 ): Promise<RestoredLayout> {
   return invoke<RestoredLayout>("layout_restore", { workspace, source });
@@ -179,14 +180,14 @@ export function layoutNames(): Promise<string[]> {
 }
 
 export function saveLayoutNamed(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
 ): Promise<void> {
   return invoke<void>("layout_save_named", { workspace, name });
 }
 
 export function deleteLayoutNamed(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
 ): Promise<void> {
   return invoke<void>("layout_delete_named", { workspace, name });
@@ -197,14 +198,14 @@ export type LayoutEdit =
    * for a session that cannot be kept (a quick connection, #104).
    * `workspace`: the root of the one its host is in (null: no host), so
    * that a layout kept for another one leaves the tab out (#518). */
-  | { kind: "openTab"; saved?: SavedTab; workspace: string | null }
+  | { kind: "openTab"; saved?: SavedTab; workspace: WorkspaceRoot | null }
   /** Shows the view's tab if it is open, else opens one. `workspace`: the
    * root of the one its subject is in, as for `openTab`. */
   | {
       kind: "openView";
       view: ViewName;
       subject: string | null;
-      workspace: string | null;
+      workspace: WorkspaceRoot | null;
     }
   /** The view about `from` is about `to` now (its host moved, #99). */
   | { kind: "retargetView"; view: ViewName; from: string; to: string }

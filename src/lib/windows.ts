@@ -12,6 +12,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Layout, TabId } from "./layout";
 import type { SessionRecord } from "./session";
 import type { HostMove, WorkspaceView } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 const RUN_WINDOW_PREFIX = "run-";
 const CONFIG_WINDOW_PREFIX = "config-";
@@ -57,13 +58,13 @@ export function detachedView(): DetachedView | null {
 }
 
 /** Shows the run `run` in a window of its own (its window if open). */
-export function detachRun(workspace: string, run: string) {
+export function detachRun(workspace: WorkspaceRoot, run: string) {
   return invoke<void>("window_detach_run", { workspace, run });
 }
 
 /** Shows the host `host`'s config history in a window of its own (its
  * window if open). */
-export function detachConfigs(workspace: string, host: string) {
+export function detachConfigs(workspace: WorkspaceRoot, host: string) {
   return invoke<void>("window_detach_configs", { workspace, host });
 }
 
@@ -311,7 +312,7 @@ export function onSnippetTarget(
 /** Sends the snippet `name` to the terminal `target` in a session window,
  * which fills it in, asks what it must over that pane and comes forward. */
 export function sendSnippetTo(
-  workspace: string,
+  workspace: WorkspaceRoot,
   target: SnippetTarget,
   name: string,
 ) {
@@ -328,7 +329,7 @@ export function sendSnippetTo(
  * that name in the workspace at `workspace`. */
 export interface SentSnippet {
   tab: TabId;
-  workspace: string;
+  workspace: WorkspaceRoot;
   name: string;
 }
 
@@ -364,7 +365,7 @@ export function askMainWindow(tab: TabId, request: MainRequest) {
  * open when it was asked. */
 export type MainRequested = MainRequest & {
   record: SessionRecord | null;
-  workspace: string;
+  workspace: WorkspaceRoot;
   host: string;
 };
 
@@ -381,7 +382,7 @@ export function onMainWindowRequest(
 /** Asks the main window to connect the host `host`, asking its
  * credentials there (#88: from a session window's palette, for a host
  * without a profile); it comes forward. */
-export function connectFromMain(workspace: string, host: string) {
+export function connectFromMain(workspace: WorkspaceRoot, host: string) {
   return invoke<void>("main_window_connect", { workspace, host });
 }
 
@@ -389,7 +390,7 @@ export function connectFromMain(workspace: string, host: string) {
  * to hosts of the workspace at `workspace` when given; 0 if it cannot be
  * told (then only the main window's own are asked about). */
 export async function liveInSessionWindows(
-  workspace: string | null = null,
+  workspace: WorkspaceRoot | null = null,
 ): Promise<number> {
   try {
     return await invoke<number>("session_windows_live", { workspace });
@@ -437,7 +438,7 @@ export function inSessionWindows(live: number, elsewhere: number): string {
 
 /** Closes, in every session window, the sessions to hosts of the
  * workspace at `workspace` (#88: switched away from, closing them). */
-export function closeWorkspaceSessionsElsewhere(workspace: string) {
+export function closeWorkspaceSessionsElsewhere(workspace: WorkspaceRoot) {
   return invoke<void>("session_windows_close_workspace", { workspace });
 }
 

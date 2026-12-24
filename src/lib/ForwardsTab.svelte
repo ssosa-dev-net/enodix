@@ -156,7 +156,7 @@
         return;
       }
       if (kept) return void open(null);
-      const asked = await loginToType(host);
+      const asked = await loginToType(workspace, host);
       if (mine !== generation) return;
       if (asked) phase = { kind: "credentials", why: asked.why };
       else void open(null);

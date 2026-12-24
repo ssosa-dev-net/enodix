@@ -4,6 +4,7 @@
   // another workspace declaring the same identifier). Until the user says
   // yes, its hosts ask for the login as if no profile were stored. A card in
   // the corner that never takes focus and never blocks the window.
+  import type { WorkspaceRoot } from "./madeFor";
   import {
     approveFolder,
     folderAccess,
@@ -17,7 +18,7 @@
     onapproved,
   }: {
     /** The open workspace's folder; null: none is open. */
-    root: string | null;
+    root: WorkspaceRoot | null;
     /** Its revision: a reload may have changed its identifier. */
     revision: number | null;
     /** The folder may use the stored profiles now. */
@@ -25,7 +26,9 @@
   } = $props();
 
   /** What the core said of the folder `root`, the open one then. */
-  let answer = $state<{ root: string; access: FolderAccess } | null>(null);
+  let answer = $state<{ root: WorkspaceRoot; access: FolderAccess } | null>(
+    null,
+  );
   const access = $derived(answer?.root === root ? answer.access : null);
   /** The folder and identifier the user said "not now" to. */
   let dismissed = $state<string | null>(null);

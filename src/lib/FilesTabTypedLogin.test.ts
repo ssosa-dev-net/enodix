@@ -132,6 +132,17 @@ const connected = () =>
 const lost = (kept = true) => send({ kind: "lost", reason: "no answer", kept });
 const reconnect = "[data-files-action=reconnect]";
 
+test("what it asks for the host says the workspace it was opened in", async () => {
+  await open();
+
+  expect(shell.called("host_login")[0]!.args).toEqual({
+    workspace: "/ws",
+    id: "r1",
+    protocol: "ssh",
+  });
+  expect(calls()[0]).toMatchObject({ workspace: "/ws", host: "r1" });
+});
+
 test("Reconnect names the browser before and sends no password", async () => {
   await open();
   await lost();

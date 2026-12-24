@@ -8,7 +8,7 @@ import { setActiveTransfers } from "./lib/fileTransfers.svelte";
 import { renameTo, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { fakeShell, settle, type FakeShell } from "./test/shell";
-import { workspaceView } from "./test/workspace";
+import { rootAt, workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
 Element.prototype.scrollIntoView = () => {};
@@ -117,7 +117,7 @@ async function renameToTheDeletedOne() {
     layout: layout(3, { 2: "r2" }),
     created: null,
   }));
-  await renameTo("/ws", { kind: "host", id: "r1" }, "old");
+  await renameTo(rootAt("/ws"), { kind: "host", id: "r1" }, "old");
   await settle();
   flushSync();
   const edits = shell.called("layout_edit").map((call) => call.args.edit);

@@ -11,6 +11,7 @@ import Dialog from "./Dialog.svelte";
 import { inventory, setWorkspace } from "./inventory.svelte";
 import { fakeShell, type FakeShell } from "../test/shell";
 import type { Folder, Host, WorkspaceView } from "./workspace";
+import { rootAt } from "../test/workspace";
 
 const SETTINGS = {} as Folder["settings"];
 
@@ -210,7 +211,7 @@ describe("connecting to a selection", () => {
 
   test("stops where another workspace opens, and says so", async () => {
     shell.answer("hosts_connect_plan", () => PLAN);
-    show(() => setWorkspace({ ...view(TREE), root: "C:/lab" }));
+    show(() => setWorkspace({ ...view(TREE), root: rootAt("C:/lab") }));
     selectSeveral(["Madrid/r2.yaml", "Madrid/r1.yaml"]);
     rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
     choose("connect-all");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { WorkspaceRoot } from "./madeFor";
   import { untrack } from "svelte";
   import {
     listAgentKeys,
@@ -15,7 +16,7 @@
   interface Props {
     /** The workspace the profile is of, by its root: the one open when the
      * form was opened. */
-    workspace: string;
+    workspace: WorkspaceRoot;
     /** The profile being changed; null creates one. */
     profile: ProfileSummary | null;
     /** A name to create the profile under, which cannot be changed. */

@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { ManagedSecrets } from "./secretManagers";
 import { visible } from "./visible";
 import type { Protocol } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A stored profile, without its secrets. */
 export interface ProfileSummary {
@@ -211,7 +212,10 @@ export function addressChangeText(change: AddressChange): string {
 /** The user confirmed the new addresses they were shown, of the open
  * workspace's host `asked.host` and its jump hosts: their stored logins go
  * there from now on (#93). Refused if the workspace moved one since. */
-export function acceptLoginAddress(workspace: string, asked: AddressChanges) {
+export function acceptLoginAddress(
+  workspace: WorkspaceRoot,
+  asked: AddressChanges,
+) {
   return invoke<void>("login_address_accept", {
     workspace,
     id: asked.host,
@@ -228,7 +232,10 @@ export function loginsWaiting() {
 
 /** The user said yes to the waiting logins `changes` they were shown:
  * each still as shown goes there from now on. Returns those still waiting. */
-export function acceptLogins(workspace: string, changes: AddressChange[]) {
+export function acceptLogins(
+  workspace: WorkspaceRoot,
+  changes: AddressChange[],
+) {
   return invoke<AddressChange[]>("logins_accept", { workspace, changes });
 }
 
@@ -242,7 +249,7 @@ export function folderAccess() {
 }
 
 /** The user said yes: the open workspace's folder may use them (#93). */
-export function approveFolder(workspace: string) {
+export function approveFolder(workspace: WorkspaceRoot) {
   return invoke<void>("workspace_folder_approve", { workspace });
 }
 
@@ -252,7 +259,7 @@ export function listProfiles() {
 
 /** Creates a profile, or changes the one called `previous`. */
 export function saveProfile(
-  workspace: string,
+  workspace: WorkspaceRoot,
   previous: string | null,
   draft: ProfileDraft,
   managed: ManagedSecrets,
@@ -265,7 +272,7 @@ export function saveProfile(
   });
 }
 
-export function deleteProfile(workspace: string, name: string) {
+export function deleteProfile(workspace: WorkspaceRoot, name: string) {
   return invoke<ProfilesView>("profile_delete", { workspace, name });
 }
 
@@ -274,7 +281,7 @@ export function deleteProfile(workspace: string, name: string) {
  * value. The value goes to the core and is never sent back.
  */
 export function saveSecret(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
   value: string,
   replace: boolean,
@@ -294,7 +301,7 @@ export function saveSecret(
  * marked secret is sent to the proxy a host's `proxy_login` names it for.
  */
 export function markProxyLogin(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
   proxyLogin: boolean,
 ) {
@@ -305,7 +312,7 @@ export function markProxyLogin(
   });
 }
 
-export function deleteSecret(workspace: string, name: string) {
+export function deleteSecret(workspace: WorkspaceRoot, name: string) {
   return invoke<ProfilesView>("secret_delete", { workspace, name });
 }
 
@@ -314,7 +321,7 @@ export function deleteSecret(workspace: string, name: string) {
  * if none is given.
  */
 export function hostLogin(
-  workspace: string,
+  workspace: WorkspaceRoot,
   id: string,
   protocol: Protocol | null = null,
 ) {

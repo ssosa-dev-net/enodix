@@ -9,6 +9,7 @@ import LoginsWaitingNotice from "./LoginsWaitingNotice.svelte";
 import { addressChangeText, type AddressChange } from "./credentials";
 import { profiles } from "./profiles.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 let shell: FakeShell;
 let target: HTMLElement;
@@ -79,7 +80,7 @@ async function show(waiting: AddressChange[]) {
   });
   shown = mount(LoginsWaitingNotice, {
     target,
-    props: { root: "C:\\work\\lab", revision: 1 },
+    props: { root: rootAt("C:\\work\\lab"), revision: 1 },
   });
   flushSync();
   await settle();

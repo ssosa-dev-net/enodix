@@ -6,6 +6,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { GuardHit } from "./paste";
 import type { Recorded } from "./recordedSnippets";
 import type { Environment, SnippetSteps } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** What the steps of a snippet will do on a session, or what to ask. */
 export type StepsPreview =
@@ -69,7 +70,7 @@ export type RunEvent =
 /** What the steps of the snippet `name` of the workspace `workspace` (by its
  * root) will do on the session `id`; refused once another one is open. */
 export function stepsPreview(
-  workspace: string,
+  workspace: WorkspaceRoot,
   id: number,
   name: string,
   answers: Record<string, string>,
@@ -89,7 +90,7 @@ export function stepsPreview(
  * otherwise where the preview asks). `workspace` as for the preview.
  */
 export function startSteps(
-  workspace: string,
+  workspace: WorkspaceRoot,
   id: number,
   name: string,
   answers: Record<string, string>,

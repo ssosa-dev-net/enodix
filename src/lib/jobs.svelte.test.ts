@@ -3,11 +3,12 @@
 
 import { expect, test } from "vitest";
 import { apply, type LiveJob } from "./jobs.svelte";
+import { rootAt } from "../test/workspace";
 
 function job(): LiveJob {
   return {
     id: 1,
-    workspace: "",
+    workspace: rootAt(""),
     run: "r",
     label: "Site",
     target: { kind: "folder", path: "Site" },

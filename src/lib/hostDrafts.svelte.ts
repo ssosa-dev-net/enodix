@@ -17,10 +17,11 @@ import {
   workspaceHere,
 } from "./inventory.svelte";
 import { findHost, type Host, type Settings } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 interface Draft {
   /** The workspace the host is in: the one shown at the first edit. */
-  workspace: string;
+  workspace: WorkspaceRoot;
   /** The host as saved when the first edit was made. */
   base: Host;
   /** The host with the edits. */

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { WorkspaceRoot } from "./madeFor";
   import Search from "@lucide/svelte/icons/search";
   import SerialPortList from "./SerialPortList.svelte";
   import { pickKeyFile } from "./credentials";
@@ -22,7 +23,7 @@
      * without a workspace, which hides the choice (#132). */
     jumpHosts?: { id: string; name: string }[];
     /** The open workspace, which has them, by its root; null: none. */
-    workspace?: string | null;
+    workspace?: WorkspaceRoot | null;
     onconnect: (target: QuickConnectTarget) => void;
     /** Opens a serial session on `port`, without an inventory host. */
     onserial: (port: string, parameters: SerialParameters) => void;
@@ -72,7 +73,7 @@
   /** The jump host picked, with the workspace it is a host of: not picked
    * any more once another is open, whose host of that id is another device
    * (#518). */
-  let picked = $state<{ workspace: string; id: string } | null>(null);
+  let picked = $state<{ workspace: WorkspaceRoot; id: string } | null>(null);
   const jumpHost = $derived(
     picked !== null && picked.workspace === workspace ? picked.id : "",
   );

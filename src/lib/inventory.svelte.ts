@@ -16,7 +16,7 @@ import {
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
-import { belongsElsewhere } from "./madeFor";
+import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -126,8 +126,8 @@ export const inventory = $state({
  * made (a component's setup), never as its button is pressed. Empty with no
  * workspace open, which the core refuses too.
  */
-export function workspaceHere(): string {
-  return untrack(() => inventory.workspace?.root ?? "");
+export function workspaceHere(): WorkspaceRoot {
+  return untrack(() => inventory.workspace?.root ?? NO_WORKSPACE);
 }
 
 /** What a rename or move of `item` (its new path) could not bring along. */
@@ -137,7 +137,7 @@ export interface MoveReport {
   notRewritten: api.Problem[];
 }
 
-type HostsMovedListener = (moves: api.HostMove[], root: string) => void;
+type HostsMovedListener = (moves: api.HostMove[], root: WorkspaceRoot) => void;
 const hostsMovedListeners = new Set<HostsMovedListener>();
 
 /**
@@ -159,7 +159,7 @@ export function openJob(
   target: JobTarget,
   label: string,
   planned: ShownPlan | null = null,
-  workspace: string = workspaceHere(),
+  workspace: WorkspaceRoot = workspaceHere(),
 ) {
   openJobTab({
     kind: planned ? kindOf(planned) : "snippet",
@@ -224,7 +224,7 @@ export function jobTargetLabel(target: JobTarget): string {
  * see `renameJob`); rejects with why not.
  */
 export async function saveJobAs(
-  workspace: string,
+  workspace: WorkspaceRoot,
   name: string,
   step: JobStep,
   target: JobTarget,
@@ -311,7 +311,7 @@ export function openCsvImport(folder: string) {
  * reloaded workspace; returns the report. Errors propagate.
  */
 export async function runCsvImport(
-  workspace: string,
+  workspace: WorkspaceRoot,
   mapping: api.ColumnTarget[],
   target: string,
   splitPort: boolean,
@@ -336,7 +336,7 @@ export async function runCsvImport(
  * the report. Errors propagate.
  */
 export async function applyEnrich(
-  workspace: string,
+  workspace: WorkspaceRoot,
   run: string,
   replace: string[],
 ): Promise<api.EnrichReport> {
@@ -372,7 +372,7 @@ export function openSessionImport(tool: SessionTool, folder: string) {
  * and shows the reloaded workspace; returns the report. Errors propagate.
  */
 export async function runSessionImport(
-  workspace: string,
+  workspace: WorkspaceRoot,
   target: string,
   profiles: api.ProfileChoice[],
   replace: string[],
@@ -386,7 +386,7 @@ export async function runSessionImport(
  * report. Errors propagate.
  */
 export async function runSshConfigImport(
-  workspace: string,
+  workspace: WorkspaceRoot,
   profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
@@ -399,7 +399,7 @@ export async function runSshConfigImport(
  * Errors propagate.
  */
 export async function runNornirImport(
-  workspace: string,
+  workspace: WorkspaceRoot,
   replace: string[],
 ): Promise<api.ImportReport> {
   return apply(await api.importNornir(workspace, replace));
@@ -728,7 +728,7 @@ export function trackFilterView() {
       expandedBeforeFilter ??= { ...inventory.expanded };
     });
     const shown = `${filter?.name ?? ""}|${words}`;
-    const workspace = inventory.workspace?.root ?? "";
+    const workspace = inventory.workspace?.root ?? NO_WORKSPACE;
     let stale = false;
     const match = () => {
       matching = true;
@@ -900,7 +900,7 @@ export function removeFilter(name: string) {
 
 /** Saves a highlight rule (in place of `previous`); rejects with why not. */
 export async function saveHighlightRule(
-  workspace: string,
+  workspace: WorkspaceRoot,
   previous: string | null,
   rule: api.HighlightRule,
 ) {
@@ -908,7 +908,10 @@ export async function saveHighlightRule(
 }
 
 /** Deletes a workspace highlight rule, or resets a built-in one. */
-export async function deleteHighlightRule(workspace: string, name: string) {
+export async function deleteHighlightRule(
+  workspace: WorkspaceRoot,
+  name: string,
+) {
   apply(await api.deleteHighlightRule(workspace, name));
 }
 
@@ -917,7 +920,7 @@ export async function deleteHighlightRule(workspace: string, name: string) {
  * opened on); rejects with why not. The result: whether that approved it on this computer (#212).
  */
 export async function savePlatform(
-  workspace: string,
+  workspace: WorkspaceRoot,
   opened: api.PlatformDefinition | null,
   definition: api.PlatformDefinition,
 ): Promise<api.SavedPlatform> {
@@ -927,7 +930,7 @@ export async function savePlatform(
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
-export async function deletePlatform(workspace: string, name: string) {
+export async function deletePlatform(workspace: WorkspaceRoot, name: string) {
   apply(await api.deletePlatform(workspace, name));
 }
 
@@ -945,7 +948,7 @@ export function platformDefinition(
 
 /** Saves a snippet (in place of `previous`); rejects with why not. */
 export async function saveSnippet(
-  workspace: string,
+  workspace: WorkspaceRoot,
   previous: string | null,
   snippet: api.Snippet,
 ) {
@@ -1126,7 +1129,7 @@ export function saveQuickHost(
   folder: string,
   suggested: string,
   quick: Parameters<typeof api.saveQuickHost>[3],
-  through: string | null,
+  through: WorkspaceRoot | null,
 ) {
   const workspace = through ?? workspaceHere();
   inventory.dialog = {
@@ -1177,7 +1180,7 @@ function relocated(from: string, relocation: api.Relocated<string>) {
       : null;
 }
 
-async function renameItem(workspace: string, item: Item, name: string) {
+async function renameItem(workspace: WorkspaceRoot, item: Item, name: string) {
   relocated(
     itemPath(item),
     item.kind === "host"
@@ -1186,7 +1189,7 @@ async function renameItem(workspace: string, item: Item, name: string) {
   );
 }
 
-async function moveItem(workspace: string, item: Item, folder: string) {
+async function moveItem(workspace: WorkspaceRoot, item: Item, folder: string) {
   relocated(
     itemPath(item),
     item.kind === "host"
@@ -1196,7 +1199,7 @@ async function moveItem(workspace: string, item: Item, folder: string) {
 }
 
 /** Renames without a dialog (from the side panel). */
-export function renameTo(workspace: string, item: Item, name: string) {
+export function renameTo(workspace: WorkspaceRoot, item: Item, name: string) {
   return attempt(() => renameItem(workspace, item, name));
 }
 
@@ -1595,7 +1598,7 @@ let saving: Promise<void> = Promise.resolve();
 
 /** The tree of the workspace at `workspace`, to save `what` of it: throws
  * while another is open, whose host of that id is another device (#518). */
-function treeOf(workspace: string, what: string): Folder {
+function treeOf(workspace: WorkspaceRoot, what: string): Folder {
   const shown = inventory.workspace;
   if (shown?.root !== workspace)
     throw new Error(belongsElsewhere(what, workspace, shown?.root ?? null));
@@ -1607,7 +1610,7 @@ function treeOf(workspace: string, what: string): Folder {
  * the host as last saved; resolves once saved (or failed).
  */
 export function saveHost(
-  workspace: string,
+  workspace: WorkspaceRoot,
   id: string,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
@@ -1630,7 +1633,7 @@ export function saveHost(
  * in the Hosts view: the host editor's Save shows it by its fields.
  */
 export function saveHostOrSay(
-  workspace: string,
+  workspace: WorkspaceRoot,
   id: string,
   changes: (current: Host) => Partial<Host>,
 ): Promise<string | null> {
@@ -1649,7 +1652,11 @@ export function saveHostOrSay(
 }
 
 /** Renames the host `id`, answering why it failed (or null). */
-export function renameHostOrSay(workspace: string, id: string, name: string) {
+export function renameHostOrSay(
+  workspace: WorkspaceRoot,
+  id: string,
+  name: string,
+) {
   // Queued with the saves, so that none writes the host's old path.
   const run = saving.then(() =>
     inDialog(() => renameItem(workspace, { kind: "host", id }, name)),
@@ -1659,7 +1666,7 @@ export function renameHostOrSay(workspace: string, id: string, name: string) {
 }
 
 export function setFolderDescription(
-  workspace: string,
+  workspace: WorkspaceRoot,
   path: string,
   description: string,
 ) {
@@ -1673,7 +1680,7 @@ export function setFolderDescription(
  * sets as last saved; queued with the host saves.
  */
 export function saveFolderSettings(
-  workspace: string,
+  workspace: WorkspaceRoot,
   path: string,
   change: (current: Settings) => Settings,
 ) {
@@ -1695,7 +1702,7 @@ export function saveFolderSettings(
 
 /** Saves the tags of the folder at `path`, as a function of its last tags. */
 export function setFolderTags(
-  workspace: string,
+  workspace: WorkspaceRoot,
   path: string,
   change: (current: string[]) => string[],
 ) {
@@ -1720,12 +1727,15 @@ export function setFolderTags(
  * changes; null until the core has answered. Call during component setup.
  * `of`: the workspace the item is in, when it is not the one shown.
  */
-export function effectiveSettings(item: () => Item, of: string | null = null) {
+export function effectiveSettings(
+  item: () => Item,
+  of: WorkspaceRoot | null = null,
+) {
   const state = $state({ current: null as EffectiveSettings | null });
   $effect(() => {
     const target = item();
     // Any edit can change what is inherited.
-    const workspace = of ?? inventory.workspace?.root ?? "";
+    const workspace = of ?? inventory.workspace?.root ?? NO_WORKSPACE;
     void inventory.workspace;
     let stale = false;
     api

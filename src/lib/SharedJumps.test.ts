@@ -26,6 +26,7 @@ import {
   type FakeShell,
 } from "../test/shell";
 import type { Channel } from "@tauri-apps/api/core";
+import { rootAt } from "../test/workspace";
 
 const BASTION: SharedJump = {
   id: 3,
@@ -204,7 +205,7 @@ describe("a job behind a jump host that asks", () => {
 
   function openTab(planned: ShownPlan) {
     const subject = addDraft({
-      workspace: "/ws",
+      workspace: rootAt("/ws"),
       kind: "snippet",
       target: { kind: "folder", path: "" },
       label: "lab",

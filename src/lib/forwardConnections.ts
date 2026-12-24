@@ -15,6 +15,7 @@ import type {
   RemoteForwardQuestion,
 } from "./session";
 import type { TypedLogin } from "./tabLogin";
+import type { WorkspaceRoot } from "./madeFor";
 
 export type ForwardConnectionEvent =
   /** Whether to open one of the forwards (`decideHostForward`). */
@@ -38,7 +39,7 @@ export type ForwardConnectionEvent =
 
 /** The forwards a connection to `host` would open, none open yet: the
  * workspace's and the user's own. Empty when it has none. */
-export const plannedForwards = (workspace: string, host: string) =>
+export const plannedForwards = (workspace: WorkspaceRoot, host: string) =>
   invoke<ForwardStatus[]>("host_forwards_planned", { workspace, host });
 
 /** Connects to `host` and opens its forwards, in place of the tab's
@@ -47,7 +48,7 @@ export const plannedForwards = (workspace: string, host: string) =>
  * Refused as a terminal's reconnect is (`reconnectFailure`): kept ones go
  * to a new address only once it is among `confirmed`. */
 export function openHostForwards(
-  workspace: string,
+  workspace: WorkspaceRoot,
   host: string,
   credentials: TypedLogin | null,
   before: number | null,

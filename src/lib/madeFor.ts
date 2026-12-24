@@ -5,6 +5,18 @@
 // Here are the words for what the interface refuses itself, before it asks
 // the core.
 
+declare const isRoot: unique symbol;
+
+/**
+ * The root of a workspace, by which it is told apart. A type of its own, so
+ * that a host's id or a name is never passed in its place: `WorkspaceView`,
+ * a session's record and `workspaceHere` have it.
+ */
+export type WorkspaceRoot = string & { readonly [isRoot]: true };
+
+/** The root while no workspace is open: the core refuses it. */
+export const NO_WORKSPACE = "" as WorkspaceRoot;
+
 /** The folder's own name, as a workspace is called on screen. */
 function workspaceName(root: string): string {
   const name = root
@@ -17,7 +29,10 @@ function workspaceName(root: string): string {
 /** Two workspaces, given by their roots, as they are called on screen: by
  * their folders' names, or by their paths when those are the same but for
  * their case. */
-export function tellApart(one: string, other: string): [string, string] {
+export function tellApart(
+  one: WorkspaceRoot,
+  other: WorkspaceRoot,
+): [string, string] {
   const names: [string, string] = [workspaceName(one), workspaceName(other)];
   return names[0].toLowerCase() === names[1].toLowerCase()
     ? [one, other]
@@ -31,8 +46,8 @@ export function tellApart(one: string, other: string): [string, string] {
  */
 export function belongsElsewhere(
   what: string,
-  workspace: string,
-  open: string | null,
+  workspace: WorkspaceRoot,
+  open: WorkspaceRoot | null,
   where = "",
 ): string {
   const [wanted, now] =

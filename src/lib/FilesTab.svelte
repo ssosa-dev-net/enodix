@@ -418,7 +418,7 @@
     }
     let asked;
     try {
-      asked = await loginToType(host);
+      asked = await loginToType(workspace, host);
     } catch (reason) {
       phase = { kind: "failed", reason: String(reason) };
       return;

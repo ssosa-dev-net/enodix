@@ -21,6 +21,7 @@ import type {
   Role,
   TerminalType,
 } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** How a quick SSH connection logs in (#132): the password typed, a private
  * key file (its passphrase is asked for while connecting), or the keys the
@@ -41,7 +42,7 @@ export type QuickConnectTarget =
       username: string;
       login: QuickLogin;
       jumpHost: string | null;
-      workspace: string | null;
+      workspace: WorkspaceRoot | null;
       legacyCrypto: boolean;
       terminalType: TerminalType;
     }
@@ -50,7 +51,7 @@ export type QuickConnectTarget =
       host: string;
       port: number;
       jumpHost: string | null;
-      workspace: string | null;
+      workspace: WorkspaceRoot | null;
       terminalType: TerminalType;
     };
 
@@ -120,18 +121,18 @@ export type ConnectTarget =
     })
   | {
       kind: "host";
-      workspace: string;
+      workspace: WorkspaceRoot;
       /** The host's id in that workspace. */
       id: string;
       /** What the user typed; null logs in with the host's profile. */
       credentials: { username: string; password: string } | null;
     }
   /** A host by telnet, whatever its protocol. */
-  | { kind: "telnet"; workspace: string; id: string }
+  | { kind: "telnet"; workspace: WorkspaceRoot; id: string }
   /** A host over raw TCP, whatever its protocol. */
-  | { kind: "raw"; workspace: string; id: string }
+  | { kind: "raw"; workspace: WorkspaceRoot; id: string }
   /** A host on its serial console. */
-  | { kind: "serial"; workspace: string; id: string }
+  | { kind: "serial"; workspace: WorkspaceRoot; id: string }
   /** Any serial port, without an inventory host. */
   | { kind: "quickSerial"; port: string; parameters: SerialParameters }
   /** A shell on this computer: `shell` is one of `localShells`' ids, null
@@ -140,7 +141,7 @@ export type ConnectTarget =
   /** A host through the system's ssh client in a
    * local shell: for a device the app's own SSH cannot negotiate with.
    * Marked insecure in the header. */
-  | { kind: "systemSsh"; workspace: string; id: string };
+  | { kind: "systemSsh"; workspace: WorkspaceRoot; id: string };
 
 export interface TerminalSize {
   cols: number;
@@ -620,7 +621,7 @@ export interface SessionRecord {
    * it; null: none. */
   proxy?: string | null;
   host: string | null;
-  workspace: string | null;
+  workspace: WorkspaceRoot | null;
   safety: PasteSafety;
   role: Role | null;
   /** Why the session is not safe, when it is the system's ssh client with

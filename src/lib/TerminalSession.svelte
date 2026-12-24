@@ -69,6 +69,7 @@
 </script>
 
 <script lang="ts">
+  import { NO_WORKSPACE, type WorkspaceRoot } from "./madeFor";
   import {
     askToCloseJumps,
     followSessionJumps,
@@ -244,7 +245,7 @@
     /** The jump host the session goes through; null: none. */
     jumpHost: string | null;
     /** The workspace its host is in, by its root; null: not a host of one. */
-    workspace: string | null;
+    workspace: WorkspaceRoot | null;
     /** Told the terminal's columns and rows whenever they change. */
     onsize?: (size: { cols: number; rows: number }) => void;
     /** The role of the session's host, if it has one. */
@@ -590,7 +591,7 @@
    * one whose snippet it is, by its root (#518).
    */
   export async function runSteps(
-    workspace: string,
+    workspace: WorkspaceRoot,
     snippet: string,
     answers: Record<string, string>,
   ): Promise<string | null> {
@@ -1101,7 +1102,7 @@
   /** The user said yes to the address changes `asked` (#93): kept, then
    * a reconnect that names them. */
   function confirmAddress(asked: AddressChanges) {
-    void acceptLoginAddress(workspace ?? "", asked).then(
+    void acceptLoginAddress(workspace ?? NO_WORKSPACE, asked).then(
       () => {
         addressQuestion = null;
         reconnect(false, asked.changes);

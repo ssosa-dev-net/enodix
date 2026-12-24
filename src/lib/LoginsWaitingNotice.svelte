@@ -8,6 +8,7 @@
   // arrives later is not taken with it). A card in the corner that never takes
   // focus and never blocks the window; connecting to one host still asks
   // in its pane, and jobs leave such hosts out until the yes.
+  import type { WorkspaceRoot } from "./madeFor";
   import {
     acceptLogins,
     addressChangeText,
@@ -22,7 +23,7 @@
     revision,
   }: {
     /** The open workspace's folder; null: none is open. */
-    root: string | null;
+    root: WorkspaceRoot | null;
     /** Its revision: a reload may have added or changed hosts. */
     revision: number | null;
   } = $props();

@@ -25,12 +25,13 @@ import {
   type SentFile,
   type ShownPlan,
 } from "./jobs";
+import { NO_WORKSPACE, type WorkspaceRoot } from "./madeFor";
 
 /** A job started in this app run, and what it has reported so far. */
 export interface LiveJob {
   id: number;
   /** The root of the workspace it runs in (run ids are per workspace). */
-  workspace: string;
+  workspace: WorkspaceRoot;
   /** Its kept run. */
   run: string;
   /** What it runs on, for the user. */
@@ -84,9 +85,9 @@ export function noteBackup() {
   liveJobs.configs += 1;
 }
 
-/** The open workspace's root, or "" with none. */
-function openRoot(): string {
-  return inventory.workspace?.root ?? "";
+/** The open workspace's root, or `NO_WORKSPACE` with none. */
+function openRoot(): WorkspaceRoot {
+  return inventory.workspace?.root ?? NO_WORKSPACE;
 }
 
 /**

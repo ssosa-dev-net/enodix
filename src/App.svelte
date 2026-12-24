@@ -176,7 +176,11 @@
     type AddressChange,
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
-  import { belongsElsewhere } from "./lib/madeFor";
+  import {
+    NO_WORKSPACE,
+    belongsElsewhere,
+    type WorkspaceRoot,
+  } from "./lib/madeFor";
   import { leftBehind, openForms } from "./lib/leftBehind.svelte";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
@@ -285,7 +289,7 @@
     | {
         kind: "prompt";
         /** The workspace the host is in, by its root (#518). */
-        workspace: string;
+        workspace: WorkspaceRoot;
         host: Host;
         /** The protocol the user chose; null: the host's own. */
         protocol: Protocol | null;
@@ -297,7 +301,7 @@
         /** Its stored password would go to a new address (#93): asked
          * in the pane before anything is sent. */
         kind: "moved";
-        workspace: string;
+        workspace: WorkspaceRoot;
         host: Host;
         protocol: Protocol | null;
         changes: AddressChange[];
@@ -321,7 +325,7 @@
      * Host ids only mean something in their own workspace, so a session
      * kept open after switching to another uses what it opened with.
      */
-    workspace: string | null;
+    workspace: WorkspaceRoot | null;
     /**
      * The host's environment and paste line delay when the session was
      * opened; kept for when the host is no longer in the open workspace.
@@ -337,7 +341,7 @@
      * production is the core's word. `workspace`: the one whose layout it
      * is of, by its root.
      */
-    restored?: { production: boolean; workspace: string };
+    restored?: { production: boolean; workspace: WorkspaceRoot };
   }
 
   let name = $state("");
@@ -416,7 +420,7 @@
     names: string[];
     group: boolean;
     /** The workspace whose snippet it is, by its root (#518). */
-    workspace: string;
+    workspace: WorkspaceRoot;
   } | null>(null);
   /** Tabs waiting for the user's yes before joining the group (#36). */
   let joining = $state<{
@@ -985,7 +989,7 @@
   let savedLayouts = $state<string[]>([]);
   /** The workspace the layout being named is saved for, by its root; null:
    * none is. */
-  let savingLayout = $state<string | null>(null);
+  let savingLayout = $state<WorkspaceRoot | null>(null);
   let saveLayoutError = $state<string | null>(null);
 
   // The offer is the open workspace's: asked again when it changes.
@@ -1032,7 +1036,7 @@
    */
   async function connectClosed(tabs: TabId[], named: TabId | null) {
     // The core releases none whose workspace is not open any more (#518).
-    const workspace = sessions[tabs[0]]?.restored?.workspace ?? "";
+    const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
     try {
       result = await connectRestored(workspace, tabs, named);
@@ -1061,7 +1065,7 @@
       const { target } = session.source;
       if (throughJumpHost(target)) {
         const hostId = session.hostId;
-        resolveSettings(session.workspace ?? "", {
+        resolveSettings(session.workspace ?? NO_WORKSPACE, {
           kind: "host",
           id: hostId,
         }).then(
@@ -1080,7 +1084,7 @@
    * layout it is of, by its root. */
   function closedSession(
     restored: RestoredTab,
-    workspace: string,
+    workspace: WorkspaceRoot,
   ): OpenSession | null {
     const saved = restored.saved;
     if (saved.kind === "host") {
@@ -1178,7 +1182,7 @@
     void dismissLayoutOffer().catch(() => {});
   }
 
-  async function saveLayoutAs(workspace: string, name: string) {
+  async function saveLayoutAs(workspace: WorkspaceRoot, name: string) {
     try {
       await saveLayoutNamed(workspace, name);
     } catch (error) {
@@ -2480,7 +2484,7 @@
     host: Host,
     protocol: Protocol | null = null,
     quiet = false,
-    workspace: string = workspaceHere(),
+    workspace: WorkspaceRoot = workspaceHere(),
   ): Promise<boolean> {
     if (!quiet) select({ kind: "host", id: host.id });
     const mark = keyMark();
@@ -2534,7 +2538,7 @@
 
   /** Whether another workspace than `workspace` is open, where `what` is
    * another device or none (#518); it is said then. */
-  function leftMeanwhile(workspace: string, what: string): boolean {
+  function leftMeanwhile(workspace: WorkspaceRoot, what: string): boolean {
     const shown = inventory.workspace?.root ?? null;
     if (shown === workspace) return false;
     inventory.editError = belongsElsewhere(what, workspace, shown);
@@ -2688,7 +2692,7 @@
     answers: Record<string, string> = {},
     tab: TabId | null = snippetTab,
     group: boolean = tab !== null && inGroup(tab),
-    workspace: string = workspaceHere(),
+    workspace: WorkspaceRoot = workspaceHere(),
   ) {
     const session = tab === null ? undefined : sessions[tab];
     if (tab === null || !session || states[tab] !== "connected") {
@@ -2750,7 +2754,7 @@
    * through the group's paste path.
    */
   async function sendSnippetToGroup(
-    workspace: string,
+    workspace: WorkspaceRoot,
     name: string,
     answers: Record<string, string>,
     tab: TabId,
@@ -3566,7 +3570,7 @@
   <SaveLayout
     taken={savedLayouts}
     error={saveLayoutError}
-    onsave={(name) => void saveLayoutAs(savingLayout ?? "", name)}
+    onsave={(name) => void saveLayoutAs(savingLayout ?? NO_WORKSPACE, name)}
     oncancel={() => {
       savingLayout = null;
       requestKeys();
