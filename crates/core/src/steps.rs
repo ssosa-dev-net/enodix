@@ -1877,6 +1877,11 @@ pub(crate) struct Screen {
     pub(crate) fresh: bool,
     /// The line last sent: its echo is not looked in.
     echo: Option<String>,
+    /// The line shown when it was sent.
+    typed_on: String,
+    /// Whether the device completed the line the echo is on (#614): what is
+    /// shown now is not the echo.
+    echoed: bool,
     /// How much was dropped from the start of `done`: a place counted from
     /// the run's start ([`Self::mark`]) is that much more than in `done`.
     dropped: usize,
@@ -1890,6 +1895,11 @@ impl Screen {
         let lines = self.text.push(bytes);
         self.done.push_str(&lines);
         self.fresh = true;
+        if let Some(echo) = self.echo.as_deref().filter(|_| !self.echoed) {
+            self.echoed = lines
+                .lines()
+                .any(|line| line.trim_end().ends_with(echo.trim_end()) && !self.untouched(line));
+        }
         let over = self.done.len().saturating_sub(KEPT_TEXT);
         if over > 0 {
             let mut cut = over;
@@ -1973,6 +1983,8 @@ impl Screen {
     pub(crate) fn sent(&mut self, echo: Option<&str>) {
         self.from = self.all().len();
         self.fresh = false;
+        self.typed_on = self.text.current_line();
+        self.echoed = false;
         self.echo = echo
             .filter(|line| !line.trim().is_empty())
             .map(str::to_string);
@@ -1981,18 +1993,29 @@ impl Screen {
     /// The line just sent (after [`Self::sent`]) was `echo`: its echo is not
     /// looked in.
     pub(crate) fn echoes(&mut self, echo: &str) {
+        self.echoed = false;
         self.echo = Some(echo.to_string()).filter(|line| !line.trim().is_empty());
+    }
+
+    /// Whether `line` is the one the last line was typed on, with nothing
+    /// typed on it: the prompt it was typed at, not its echo.
+    fn untouched(&self, line: &str) -> bool {
+        !line.trim().is_empty() && line.trim_end() == self.typed_on.trim_end()
     }
 
     /// Whether the current line is a prompt as `prompt_end` finds it: not
     /// the echo of the line sent (set by [`Self::echoes`]), which can end in
-    /// `#`, `>` or `$` as a prompt does.
+    /// `#`, `>` or `$` as a prompt does. A prompt can end with the line sent
+    /// as well, if that is only `#` (#614): the current line is the echo
+    /// only until the device completed the line it is on, and never when it
+    /// is the prompt the line was typed at.
     pub(crate) fn at_prompt(&self, prompt_end: &Regex) -> bool {
         let line = self.text.current_line();
-        if let Some(echo) = &self.echo {
-            if line.trim_end().ends_with(echo.trim_end()) {
-                return false;
-            }
+        let echo = self.echo.as_deref().filter(|_| !self.echoed);
+        if echo.is_some_and(|echo| line.trim_end().ends_with(echo.trim_end()))
+            && !self.untouched(&line)
+        {
+            return false;
         }
         prompt_end.is_match(&line)
     }

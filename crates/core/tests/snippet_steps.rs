@@ -824,6 +824,17 @@ async fn the_session_ending_ends_the_run() {
     assert_eq!(refused.unwrap_err(), StartError::NotConnected);
 }
 
+/// The prompt `r1# ` ends with the line sent, but is not its echo (#614).
+#[tokio::test]
+async fn a_step_that_sends_only_the_prompts_last_character_goes_on() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let steps = ["#", "#", "echo after"].map(Step::send).to_vec();
+    let mut run = start(&runs, &manager, id, plan(Steps::new(steps)));
+    let end = ended(&mut run).await.1;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+}
+
 /// A log message after the prompt (#513): Enter, once, shows the prompt
 /// again. On a host with no platform any word that ends in `>` may be a
 /// prompt, so output that only looks like one (`----->`) never gets Enter: it
