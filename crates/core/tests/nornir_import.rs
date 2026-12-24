@@ -1935,3 +1935,75 @@ r2:
     assert!(reasons[1].contains("65000.10"), "{reasons:?}");
     assert!(!reasons[1].contains("as written"), "{reasons:?}");
 }
+
+#[test]
+fn a_group_named_like_a_number_makes_the_folder_it_is_written_as() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "r1:\n  hostname: 10.0.0.1\n  groups: [2.10]\n";
+    let report = with_folders(
+        hosts,
+        "2.10:\n  port: 0x16\n",
+        "Empty",
+        Some(GroupFolder::First),
+    )
+    .run(&mut ws, &[])
+    .unwrap();
+    assert_eq!(created(&report), ["Empty/2.10/r1.yaml"]);
+    let resolved = ws.resolve_host(&id("Empty/2.10/r1.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+}
+
+#[test]
+fn secrets_beside_values_as_written_are_still_removed() {
+    let (_temp, root, mut ws) = workspace();
+    let inventory = "\
+all:
+  hosts:
+    r1:
+      ansible_host: 10.0.0.1
+      asn: 65000.10
+      password: 7000.10
+      motd: !vault |
+        $ANSIBLE_VAULT;1.1;AES256
+        6162636465
+      peers:
+        - asn: 65000.20
+          secret: 8000.10
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(inventory).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let report = import.run(&mut ws, &[]).unwrap();
+    assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [
+            ("asn".to_string(), "65000.10".to_string()),
+            ("peers".to_string(), r#"[{"asn":"65000.20"}]"#.to_string()),
+        ]
+    );
+    let text = all_text(&root);
+    for secret in ["7000.1", "8000.1", "ANSIBLE_VAULT"] {
+        assert!(!text.contains(secret), "{secret} was written");
+    }
+}
+
+#[test]
+fn importing_again_and_replacing_corrects_a_shortened_value() {
+    let (_temp, _root, mut ws) = workspace();
+    let run = |ws: &mut Workspace, asn: &str, replace: &[HostId]| {
+        let hosts = format!("r1:\n  hostname: 10.0.0.1\n  data:\n    asn: {asn}\n");
+        import(&hosts, None, None, "Empty")
+            .run(ws, replace)
+            .unwrap()
+    };
+    run(&mut ws, "'65000.1'", &[]);
+    let report = run(&mut ws, "65000.10", &[id("Empty/r1.yaml")]);
+    assert_eq!(names(&report.updated), ["r1"]);
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [("asn".to_string(), "65000.10".to_string())]
+    );
+}
