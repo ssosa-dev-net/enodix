@@ -347,6 +347,17 @@ impl TestApp {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))
     }
 
+    /// Whether what is deleted from the open workspace goes to the system's
+    /// recycle bin (#516).
+    pub fn uses_recycle_bin(&self) -> bool {
+        let shell = self._app.state::<crate::Shell>();
+        let workspace = shell.workspace();
+        workspace
+            .as_ref()
+            .expect("a workspace is open")
+            .uses_recycle_bin()
+    }
+
     /// Opens a tab in the main window and returns its id.
     pub fn open_tab(&self) -> u64 {
         let changed = self.call("layout_edit", json!({ "edit": { "kind": "openTab" } }));

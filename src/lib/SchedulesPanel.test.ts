@@ -208,6 +208,9 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
       .querySelector("[data-schedule-plan]")
       ?.getAttribute("data-schedule-plan"),
   ).toBe("1");
+  expect(document.querySelector("[data-schedule-plan]")?.textContent).toContain(
+    "10 at a time",
+  );
   expect(
     document.querySelector("[data-schedule-plan-production]")?.textContent,
   ).toContain("core");

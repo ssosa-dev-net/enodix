@@ -897,7 +897,9 @@ export interface Relocated<T> extends Edited<T> {
 
 export type FolderDeleted =
   | { kind: "deleted"; workspace: WorkspaceView }
-  | { kind: "needsConfirmation"; hosts: number };
+  /** Nothing was deleted; `holds` says what is in it ("12 files, 8 of them
+   * hosts that could not be read"). */
+  | { kind: "needsConfirmation"; files: number; holds: string };
 
 /** Asks the user for a folder (titled `title`); null if they cancel. */
 export async function pickWorkspaceFolder(
@@ -1127,18 +1129,18 @@ export function moveFolder(
 }
 
 /**
- * Deletes a folder. Unless `includingHosts`, a folder holding hosts is not
- * deleted, and the answer says how many hosts it holds.
+ * Deletes a folder. Unless `withContents`, a folder holding any file but
+ * folder settings is not deleted, and the answer says what it holds (#516).
  */
 export function deleteFolder(
   workspace: WorkspaceRoot,
   path: string,
-  includingHosts: boolean,
+  withContents: boolean,
 ) {
   return invoke<FolderDeleted>("folder_delete", {
     workspace,
     path,
-    deletion: includingHosts ? "includingHosts" : "ifNoHosts",
+    deletion: withContents ? "withContents" : "ifEmpty",
   });
 }
 

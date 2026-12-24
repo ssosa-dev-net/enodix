@@ -24368,7 +24368,7 @@ async function editInventory({
   await until("the move dialog closed", dialogClosed);
   step("a folder was moved from its context menu");
 
-  // A folder without hosts is deleted at once; one with hosts asks first.
+  // An empty folder is deleted at once; one with files in it asks first.
   await until("the moved folder in the tree", () =>
     evaluate(
       `!!document.querySelector(${JSON.stringify(folderRow("Lab/Edge"))})`,
@@ -24380,13 +24380,19 @@ async function editInventory({
   await openMenu(folderRow("Lab"));
   await click("Delete");
   await until("the delete confirmation", async () =>
-    (await text("[role=dialog]")).includes("contains 2 hosts"),
+    /Lab holds \d+ files, 2 of them hosts\./.test(await text("[role=dialog]")),
   );
   await screenshot("delete-confirmation");
   if (!existsSync(file("Lab/smoke-r1.yaml"))) {
     fail("the folder was deleted before the confirmation");
   }
-  await click("Delete 2 hosts");
+  const deleteFiles = () =>
+    evaluate(
+      `document.querySelector("[role=dialog] button[type=submit]").textContent.trim()`,
+    );
+  if (!/^Delete \d+ files$/.test(await deleteFiles()))
+    fail(`the delete button says "${await deleteFiles()}"`);
+  await clickOn("[role=dialog] button[type=submit]");
   await until("the folder with hosts deleted", () => !existsSync(file("Lab")));
   // The files go before the dialog does: the next part clicks the tabs.
   await until(
@@ -24394,6 +24400,33 @@ async function editInventory({
     async () => !(await evaluate(`!!document.querySelector("[role=dialog]")`)),
   );
   step("deleting a folder with hosts asked for confirmation first");
+
+  // One that shows no host, since its only one has a merge conflict in it,
+  // asks too (#516).
+  mkdirSync(file("Conflict"));
+  writeFileSync(
+    file("Conflict/r1.yaml"),
+    "<<<<<<< HEAD\naddress: 192.0.2.1\n=======\naddress: 192.0.2.2\n>>>>>>> theirs\n",
+  );
+  await until("the folder with a merge conflict in the tree", () =>
+    exists(folderRow("Conflict")),
+  );
+  await openMenu(folderRow("Conflict"));
+  await click("Delete");
+  await until("the question about the unread host", async () =>
+    (await text("[role=dialog]")).includes(
+      "Conflict holds 1 file, a host that could not be read.",
+    ),
+  );
+  await screenshot("delete-unread-hosts");
+  if (!existsSync(file("Conflict/r1.yaml")))
+    fail("the unread host was deleted before the confirmation");
+  if ((await deleteFiles()) !== "Delete 1 file")
+    fail(`the delete button says "${await deleteFiles()}"`);
+  await clickOn("[role=dialog] button[type=submit]");
+  await until("the folder deleted", () => !existsSync(file("Conflict")));
+  await until("the question closed", dialogClosed);
+  step("deleting a folder whose host could not be read asked first");
 }
 
 /** Sessions in tabs, split panes, WebGL on visible terminals only, hidden
