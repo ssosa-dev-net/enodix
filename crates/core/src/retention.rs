@@ -208,7 +208,7 @@ fn question(kind: RetentionKind, value: u32, would_delete: usize) -> String {
             count(would_delete, "version", "versions"),
         ),
         RetentionKind::BackupDays => (
-            format!("keep this host's configuration versions only {days}"),
+            format!("keep this host's configuration versions only {days} after a newer one replaces them"),
             count(would_delete, "version", "versions"),
         ),
         RetentionKind::LogDays => (
