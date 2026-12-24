@@ -32,16 +32,20 @@ use std::future::Future;
 
 use crate::configs::GitOutcome;
 use crate::credentials::{Profiles, SecretReference};
-use crate::guard;
+use crate::guard::{self, GuardSource};
 use crate::inventory::{self, ExportError, Limit};
-use crate::session::{JumpHost, Keepalive, Proxy, SessionManager, SshAgent, SshAuth, SshTarget};
+use crate::session::{
+    AgentKeyChoice, JumpHost, Keepalive, LineOptions, ManagedAuth, Proxy, SerialParameters,
+    SerialTarget, SessionManager, SshAgent, SshAuth, SshTarget, TelnetTarget, TelnetTls,
+};
 use crate::workspace::{Environment, HostId, SavedJob, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
-    check, plan, saved_job_problem, start, target_hosts, Console, ConsoleTarget, JobEvent,
-    JobOptions, JobPlan, JobReport, JobSettings, JobStep, JobTarget, PlanError, SkipReason,
-    SkippedHost, StartError,
+    check, plan, saved_job_problem, start, target_hosts, BackupWork, Console, ConsoleTarget,
+    HostTimeouts, HostWork, JobEvent, JobOptions, JobPlan, JobReport, JobSettings, JobStep,
+    JobSteps, JobTarget, KeyPlace, Pace, PlanError, PlannedFile, PlannedHost, PlannedLine,
+    SkipReason, SkippedHost, StartError,
 };
 
 /// Why a run stopped by the user (Ctrl+C) was cancelled, as its kept run
@@ -283,18 +287,19 @@ impl JobPlan {
 
     /// What identifies what the run would do, the same in every process
     /// (unlike [`Self::digest`], which is keyed per process): the step
-    /// (without secret-looking answers), and for each host that runs, in
-    /// order, its id and address, every line as pre-flight shows it
-    /// (secrets hidden), where a file goes or comes from and how an upload
-    /// is checked (the command, the path in place), its transport, TLS or
-    /// clear, serial port and line parameters, credential profile and
-    /// username, every leg of its way (#362: the device's address and port
-    /// for SSH and telnet alike, each jump host's address, port, login
-    /// kind and timeout, the proxy or proxy command), the kind of login
-    /// (password, key file, agent; never the secret), legacy algorithms,
-    /// agent forwarding, the connect, keepalive, quiet and longest-command
-    /// timeouts, the patterns a telnet or serial login is answered at,
-    /// its error patterns and pager pattern; for a file job the
+    /// (without secret-looking answers), how many hosts run at once, and
+    /// for each host that runs, in order, its id and address, every line as
+    /// pre-flight shows it (secrets hidden), where a file goes or comes
+    /// from and how an upload is checked (the command, the path in place),
+    /// its transport, TLS or clear, serial port and line parameters,
+    /// credential profile and username, every leg of its way (#362: the
+    /// device's address and port for SSH and telnet alike, each jump host's
+    /// address, port, login kind and timeout, the proxy or proxy command),
+    /// the kind of login (password, key file, agent; never the secret),
+    /// legacy algorithms, agent forwarding, the connect, keepalive, quiet
+    /// and longest-command timeouts, the patterns a telnet or serial login
+    /// is answered at, its prompt, privilege question, error and pager
+    /// patterns, the delay between a snippet's steps; for a file job the
     /// file's name, size, modification time and pinned SHA-256
     /// ([`Self::pin_file`]). A SHA-256, in hex.
     /// A teammate's change to the snippet, the saved job, a host's
@@ -307,84 +312,237 @@ impl JobPlan {
             hash.update((text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         };
+        // The plan, its hosts and how each is reached are taken apart by
+        // name, without `..`: a field added later does not compile until
+        // somebody decided whether it goes in (#504). One left out says why.
+        // Not so the login answers and the proxy, some of whose fields are
+        // private to them.
+        let Self {
+            step,
+            hosts,
+            default_parallel,
+            settings,
+            file,
+            // Not run, so not part of what the run does.
+            skipped: _,
+            // Of `hosts`, those marked production: `Unattended` decided.
+            production: _,
+            // Such a plan does not start.
+            missing_variables: _,
+            // Where the results are kept.
+            workspace: _,
+            // The command line runs no script step.
+            script: _,
+            // Not approved here: the start is refused.
+            unapproved_platforms: _,
+            // Shown only: each host's own way is below.
+            routes: _,
+            folder_problems: _,
+            // Connections already open that may be shared.
+            jumps: _,
+        } = self;
+        // What the settings come to is below: the number of hosts at once,
+        // and each host's own timeouts.
+        let JobSettings {
+            quiet_timeout: _,
+            command_timeout: _,
+            parallel: _,
+        } = settings;
         // 2 (#362): every leg of the way, TLS, the serial line, the proxy and
-        // the timeouts; an approval of a version 1 digest no longer matches.
-        field("enodix review digest 2");
-        let step = crate::workspace::without_secret_answers(&self.step);
+        // the timeouts. 3 (#504): the hosts at once, the prompt and privilege
+        // question patterns, the delay between steps. An approval of an
+        // earlier version's digest no longer matches.
+        field("enodix review digest 3");
+        let step = crate::workspace::without_secret_answers(step);
         field(&serde_json::to_string(&step).expect("a step serialises"));
-        if let Some(file) = &self.file {
-            field(&file.name);
-            field(&file.size.to_string());
-            let modified = file
-                .modified
+        field("\0parallel");
+        field(&default_parallel.to_string());
+        if let Some(file) = file {
+            let PlannedFile {
+                name,
+                size,
+                modified,
+                sha256,
+                // In the step.
+                path: _,
+            } = file;
+            field(name);
+            field(&size.to_string());
+            let modified = modified
                 .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or_else(|| "\0none".to_string(), |at| at.as_nanos().to_string());
             field(&modified);
-            field(file.sha256.as_deref().unwrap_or("\0not pinned"));
+            field(sha256.as_deref().unwrap_or("\0not pinned"));
         }
-        for host in &self.hosts {
+        for host in hosts {
+            let PlannedHost {
+                id,
+                address,
+                protocol,
+                tls,
+                serial_port,
+                destination,
+                fetch_from,
+                fetch_into,
+                verification,
+                timeouts,
+                lines,
+                work,
+                // Shown only: the id names the host.
+                name: _,
+                // In the console, below.
+                logout: _,
+                guard,
+                platform,
+                // Decides which hosts run, before this.
+                environment: _,
+                guarded: _,
+                // What it makes the run do is below.
+                platform_in_use: _,
+                // The step and the error patterns say it.
+                on_error: _,
+                // Advice, and how the lines are shown.
+                platform_warning: _,
+                host_keys: _,
+                differs: _,
+            } = host;
+            let HostWork {
+                target,
+                profile,
+                enable_secret,
+                prompt,
+                privilege_prompt,
+                steps,
+                error_patterns,
+                pace,
+                keys,
+                console,
+                backup,
+                // In `lines`, secrets hidden.
+                privilege_command: _,
+                disable_paging: _,
+                lines: _,
+                shown_lines: _,
+                // For a script step only.
+                napalm_driver: _,
+                // `destination`, `fetch_from` and `fetch_into`.
+                remote: _,
+                fetch: _,
+                // For the hint after a fall back to SCP.
+                definition: _,
+                // `verification`.
+                upload_check: _,
+                // For approvals, which the run asks itself. What a definition
+                // changes must be hashed even so: one taken away leaves the
+                // built-in one, which needs no approval.
+                listed: _,
+                platform: _,
+            } = work;
+            let Pace {
+                pager,
+                // In `timeouts`.
+                quiet: _,
+                longest: _,
+            } = pace;
             field("\0host");
-            field(&host.id.to_string());
-            field(&host.address);
-            for line in &host.lines {
-                field(line.kind.tag());
-                field(&line.text);
+            field(&id.to_string());
+            field(address);
+            for PlannedLine { kind, text } in lines {
+                field(kind.tag());
+                field(text);
             }
             // Where a file goes or comes from, and how an upload is
             // checked: a file job sends no lines, and a host variable
             // changes these.
-            field(host.destination.as_deref().unwrap_or("\0none"));
-            field(host.fetch_from.as_deref().unwrap_or("\0none"));
-            field(host.fetch_into.as_deref().unwrap_or("\0none"));
-            field(&serde_json::to_string(&host.verification).expect("it serialises"));
+            field(destination.as_deref().unwrap_or("\0none"));
+            field(fetch_from.as_deref().unwrap_or("\0none"));
+            field(fetch_into.as_deref().unwrap_or("\0none"));
+            field(&serde_json::to_string(verification).expect("it serialises"));
             // How it is reached and logged in to.
-            field(&format!("{:?}", host.protocol));
-            field(if host.tls { "tls" } else { "clear" });
-            field(host.serial_port.as_deref().unwrap_or("\0none"));
-            field(host.work.profile.as_deref().unwrap_or("\0none"));
-            let username = host
-                .work
-                .target
-                .as_ref()
-                .map(|target| target.username.as_str());
+            field(&format!("{protocol:?}"));
+            field(if *tls { "tls" } else { "clear" });
+            field(serial_port.as_deref().unwrap_or("\0none"));
+            field(profile.as_deref().unwrap_or("\0none"));
+            let username = target.as_ref().map(|target| target.username.as_str());
             field(username.unwrap_or("\0none"));
-            if let Some(super::EnableSecret::Managed(managed)) = &host.work.enable_secret {
+            if let Some(super::EnableSecret::Managed(managed)) = enable_secret {
                 field("\0managed enable secret");
                 field(&reference_text(managed.reference()));
             }
-            for place in &host.work.keys {
+            for KeyPlace {
+                jump_host,
+                host,
+                port,
+            } in keys
+            {
                 field("\0place");
-                field(place.jump_host.as_deref().unwrap_or("\0device"));
-                field(&place.host);
-                field(&place.port.to_string());
+                field(jump_host.as_deref().unwrap_or("\0device"));
+                field(host);
+                field(&port.to_string());
             }
             // Every leg of the way exactly as the session opens it (#362):
             // the device's port and TLS for telnet, the serial line, the
             // proxy, the logins (never their secrets) and the timeouts.
-            match &host.work.target {
+            match target {
                 Some(target) => ssh_target_fields(target, &mut field),
                 None => field("\0no ssh"),
             }
-            match &host.work.console {
+            match console {
                 Some(console) => console_fields(console, &mut field),
                 None => field("\0no console"),
             }
-            match &host.timeouts {
-                Some(timeouts) => {
+            match timeouts {
+                Some(HostTimeouts { quiet, longest }) => {
                     field("\0timeouts");
-                    field(&timeouts.quiet.seconds.to_string());
-                    field(&timeouts.longest.seconds.to_string());
+                    field(&quiet.seconds.to_string());
+                    field(&longest.seconds.to_string());
                 }
                 None => field("\0no timeouts"),
             }
-            field(host.work.error_patterns.as_deref().unwrap_or("\0none"));
-            field(host.work.pace.pager.as_deref().unwrap_or("\0none"));
+            field(prompt);
+            field(privilege_prompt.as_deref().unwrap_or("\0none"));
+            field(error_patterns.as_deref().unwrap_or("\0none"));
+            field(pager.as_deref().unwrap_or("\0none"));
+            if let Some(backup) = backup {
+                let BackupWork {
+                    // What the git store commits masked (#346).
+                    secret_patterns,
+                    // In `lines`.
+                    command: _,
+                    // Which backups count as unchanged, and which lines are
+                    // trimmed from the end.
+                    ignored_lines: _,
+                    // Deleting versions has its own approval.
+                    retention: _,
+                } = backup;
+                field("\0backup");
+                field(secret_patterns.as_deref().unwrap_or("\0none"));
+            }
             // A snippet's steps exactly as filled (#162): every wait,
             // timeout, condition and kept value, and the prompt they wait
             // for, the answers to secret-looking variables hidden.
-            if let Some(steps) = &host.work.steps {
+            if let Some(steps) = steps {
                 field("\0steps");
-                field(&steps.shown.digest());
+                let JobSteps {
+                    shown,
+                    line_delay,
+                    // The same steps with the secret answers in place.
+                    plan: _,
+                    secrets: _,
+                } = steps;
+                field(&shown.digest());
+                field(&line_delay.as_millis().to_string());
+                // The run checks a line made with a value kept from the
+                // device against the guard: the platform's commands, by its
+                // name (an update of the app that adds one is no change to
+                // the job), and those the workspace adds.
+                field(platform);
+                for command in guard.commands() {
+                    if command.source == GuardSource::Workspace {
+                        field("\0guarded");
+                        field(&command.command);
+                    }
+                }
             }
         }
         hash.finalize()
@@ -397,63 +555,108 @@ impl JobPlan {
 /// What [`JobPlan::review_digest`] takes of an SSH target: where the
 /// device is and every jump host and the proxy on the way, how each logs
 /// in (the kind of login, the key file or agent, never a secret), the
-/// legacy algorithms, agent forwarding and the timeouts.
+/// legacy algorithms, agent forwarding, the timeouts and the terminal type.
 fn ssh_target_fields(target: &SshTarget, field: &mut impl FnMut(&str)) {
+    let SshTarget {
+        host,
+        port,
+        username,
+        auth,
+        jump_hosts,
+        legacy_crypto,
+        agent_forwarding,
+        connect_timeout,
+        keepalive,
+        keepalive_max,
+        proxy,
+        terminal_type,
+        // A job never sends it.
+        anti_idle: _,
+    } = target;
     field("\0ssh");
-    field(&target.host);
-    field(&target.port.to_string());
-    field(&target.username);
-    auth_fields(&target.auth, field);
-    field(bool_text(target.legacy_crypto));
-    field(bool_text(target.agent_forwarding));
-    field(&target.connect_timeout.as_millis().to_string());
-    field(&match target.keepalive {
+    field(host);
+    field(&port.to_string());
+    field(username);
+    auth_fields(auth, field);
+    field(bool_text(*legacy_crypto));
+    field(bool_text(*agent_forwarding));
+    field(&connect_timeout.as_millis().to_string());
+    field(&match keepalive {
         Keepalive::PerConnectTimeout => "per connect timeout".to_string(),
         Keepalive::Off => "off".to_string(),
         Keepalive::Every(every) => every.as_millis().to_string(),
     });
-    field(&target.keepalive_max.to_string());
-    jump_host_fields(&target.jump_hosts, field);
-    proxy_fields(target.proxy.as_ref(), field);
+    field(&keepalive_max.to_string());
+    field(&format!("{terminal_type:?}"));
+    jump_host_fields(jump_hosts, field);
+    proxy_fields(proxy.as_ref(), field);
 }
 
 /// What [`JobPlan::review_digest`] takes of a telnet or serial console:
 /// the telnet device's address, port, TLS (and the authorities it
-/// trusts), line options, jump hosts and proxy, or the serial port and its
+/// trusts), line options, terminal type, jump hosts and proxy, or the serial port and its
 /// line parameters; the login it answers (profile, username, the patterns
 /// it answers at, never the password) and the line that logs out.
 fn console_fields(console: &Console, field: &mut impl FnMut(&str)) {
-    match &console.target {
+    let Console {
+        target,
+        origin,
+        logout,
+    } = console;
+    match target {
         ConsoleTarget::Telnet(telnet) => {
+            let TelnetTarget {
+                host,
+                port,
+                connect_timeout,
+                jump_hosts,
+                line:
+                    LineOptions {
+                        enter_sends,
+                        local_echo,
+                    },
+                tls,
+                proxy,
+                terminal_type,
+                // A job never sends it.
+                anti_idle: _,
+            } = &**telnet;
             field("\0telnet");
-            field(&telnet.host);
-            field(&telnet.port.to_string());
-            field(&telnet.connect_timeout.as_millis().to_string());
-            match &telnet.tls {
-                Some(tls) => {
+            field(host);
+            field(&port.to_string());
+            field(&connect_timeout.as_millis().to_string());
+            match tls {
+                Some(TelnetTls { ca_file }) => {
                     field("tls");
-                    let ca = tls.ca_file.as_ref().map(|path| path.to_string_lossy());
+                    let ca = ca_file.as_ref().map(|path| path.to_string_lossy());
                     field(ca.as_deref().unwrap_or("\0system authorities"));
                 }
                 None => field("clear"),
             }
-            field(&format!("{:?}", telnet.line.enter_sends));
-            field(&format!("{:?}", telnet.line.local_echo));
-            jump_host_fields(&telnet.jump_hosts, field);
-            proxy_fields(telnet.proxy.as_ref(), field);
+            field(&format!("{enter_sends:?}"));
+            field(&format!("{local_echo:?}"));
+            field(&format!("{terminal_type:?}"));
+            jump_host_fields(jump_hosts, field);
+            proxy_fields(proxy.as_ref(), field);
         }
-        ConsoleTarget::Serial(serial) => {
-            let line = &serial.parameters;
+        ConsoleTarget::Serial(SerialTarget { port, parameters }) => {
+            let SerialParameters {
+                baud_rate,
+                data_bits,
+                parity,
+                stop_bits,
+                flow_control,
+            } = parameters;
             field("\0serial");
-            field(&serial.port);
-            field(&line.baud_rate.to_string());
-            field(&line.data_bits.to_string());
-            field(&format!("{:?}", line.parity));
-            field(&line.stop_bits.to_string());
-            field(&format!("{:?}", line.flow_control));
+            field(port);
+            field(&baud_rate.to_string());
+            field(&data_bits.to_string());
+            field(&format!("{parity:?}"));
+            field(&stop_bits.to_string());
+            field(&format!("{flow_control:?}"));
         }
     }
-    match console.origin.login_answers() {
+    match origin.login_answers() {
         Some(answers) => {
             field("\0answers");
             field(&answers.profile);
@@ -471,19 +674,30 @@ fn console_fields(console: &Console, field: &mut impl FnMut(&str)) {
         }
         None => field("\0no answers"),
     }
-    field(console.logout.as_deref().unwrap_or("\0none"));
+    field(logout.as_deref().unwrap_or("\0none"));
 }
 
 fn jump_host_fields(jump_hosts: &[JumpHost], field: &mut impl FnMut(&str)) {
     for jump in jump_hosts {
+        let JumpHost {
+            name,
+            host,
+            port,
+            username,
+            auth,
+            legacy_crypto,
+            connect_timeout,
+            // Only which open connections it may share.
+            owner: _,
+        } = jump;
         field("\0jump");
-        field(&jump.name);
-        field(&jump.host);
-        field(&jump.port.to_string());
-        field(&jump.username);
-        auth_fields(&jump.auth, field);
-        field(bool_text(jump.legacy_crypto));
-        field(&jump.connect_timeout.as_millis().to_string());
+        field(name);
+        field(host);
+        field(&port.to_string());
+        field(username);
+        auth_fields(auth, field);
+        field(bool_text(*legacy_crypto));
+        field(&connect_timeout.as_millis().to_string());
     }
     field("\0jumps end");
 }
@@ -504,7 +718,12 @@ fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
     };
     match auth {
         SshAuth::Password(_) => field("password"),
-        SshAuth::PrivateKey { key_file, .. } => {
+        SshAuth::PrivateKey {
+            key_file,
+            // A secret, and where one typed would be saved.
+            passphrase: _,
+            owner: _,
+        } => {
             field("key");
             field(&key_file.to_string_lossy());
         }
@@ -512,19 +731,20 @@ fn auth_fields(auth: &SshAuth, field: &mut impl FnMut(&str)) {
             field("agent");
             field(&agent_text(agent));
         }
-        SshAuth::AgentKey(agent, choice) => {
+        SshAuth::AgentKey(agent, AgentKeyChoice { key, only }) => {
             field("agent key");
             field(&agent_text(agent));
-            field(&choice.key);
-            field(bool_text(choice.only));
+            field(key);
+            field(bool_text(*only));
         }
         SshAuth::Prompt => field("prompt"),
         SshAuth::Managed(managed) => {
+            let ManagedAuth { secret, key_file } = &**managed;
             field("managed");
-            if let Some(key_file) = &managed.key_file {
+            if let Some(key_file) = key_file {
                 field(&key_file.to_string_lossy());
             }
-            field(&reference_text(managed.secret.reference()));
+            field(&reference_text(secret.reference()));
         }
     }
 }

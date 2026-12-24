@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use enodix_core::credentials::SecretValue;
-use enodix_core::import::netbox::{Flavor, NetBoxError, NetBoxFilters, NetBoxQuery, NetBoxSync};
+use enodix_core::import::netbox::{
+    Flavor, NetBoxApply, NetBoxError, NetBoxFilters, NetBoxQuery, NetBoxSync,
+};
 use enodix_core::import::PreviewOutcome;
 use enodix_core::workspace::Workspace;
 use serde_json::{json, Value};
@@ -1047,7 +1049,6 @@ async fn a_text_field_the_user_set_that_the_sync_never_wrote_is_kept() {
 
 #[tokio::test]
 async fn a_renamed_device_is_reported_and_followed_only_when_asked() {
-    use enodix_core::import::netbox::NetBoxApply;
     let (_temp, root) = workspace();
     let mut workspace = Workspace::open(&root).unwrap();
     NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
@@ -1104,7 +1105,6 @@ async fn a_renamed_device_is_reported_and_followed_only_when_asked() {
 
 #[tokio::test]
 async fn a_rename_to_the_name_of_another_host_here_is_refused_and_said() {
-    use enodix_core::import::netbox::NetBoxApply;
     let (_temp, root) = workspace();
     let mut workspace = Workspace::open(&root).unwrap();
     NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
@@ -1138,7 +1138,7 @@ async fn a_rename_to_the_name_of_another_host_here_is_refused_and_said() {
 
 #[tokio::test]
 async fn apply_is_bound_to_the_previewed_digest() {
-    use enodix_core::import::netbox::{NetBoxApply, NetBoxApplyError};
+    use enodix_core::import::netbox::NetBoxApplyError;
     let (_temp, root) = workspace();
     let mut workspace = Workspace::open(&root).unwrap();
     NetBoxSync::from_devices(Flavor::NetBox, &[device(1, "r1", "Site A", "10.0.0.1")], "")
@@ -1343,7 +1343,7 @@ async fn a_tag_the_user_had_before_the_system_gave_it_stays_the_users() {
 
 #[tokio::test]
 async fn the_preview_says_what_an_update_would_clear_and_an_edit_since_changes_the_digest() {
-    use enodix_core::import::netbox::{NetBoxApply, NetBoxApplyError};
+    use enodix_core::import::netbox::NetBoxApplyError;
     let mut first = device(1, "r1", "Site A", "10.0.0.1");
     first["tags"] = json!([{ "slug": "core" }, { "slug": "hold" }]);
     let (_temp, root) = workspace();
@@ -1488,4 +1488,209 @@ async fn a_value_screened_out_keeps_the_value_here_and_says_so() {
     let host = host_of(&root, "Site A/r1.yaml");
     assert_eq!(host.serial_number, None);
     assert!(!host.custom.iter().any(|field| field.key == "owner"));
+}
+
+/// `Site B/r1.yaml` as synced from [`A`], and a copy of it by hand at `copy`
+/// with an address of its own.
+fn synced_and_copied(root: &Path, flavor: Flavor, copy: &str) {
+    let mut workspace = Workspace::open(root).unwrap();
+    NetBoxSync::from_devices(flavor, &[site_b_device(flavor, 1, "10.0.0.1")], "")
+        .with_source(A)
+        .run(&mut workspace, false)
+        .unwrap();
+    let copied = read(root, "Site B/r1.yaml").replace("10.0.0.1", "10.9.9.9");
+    let copy = root.join(copy);
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    fs::write(copy, copied).unwrap();
+}
+
+/// A device called r1 at Site B, as `flavor` gives it.
+fn site_b_device(flavor: Flavor, id: u32, ip: &str) -> Value {
+    let mut device = device(id, "r1", "Site B", ip);
+    if flavor == Flavor::Nautobot {
+        let site = device.as_object_mut().unwrap().remove("site").unwrap();
+        device["location"] = site;
+    }
+    device
+}
+
+fn failure(outcome: &PreviewOutcome) -> &str {
+    match outcome {
+        PreviewOutcome::Fail { reason } => reason,
+        other => panic!("not a failure: {other:?}"),
+    }
+}
+
+#[test]
+fn two_hosts_with_one_device_id_are_both_named_and_neither_is_updated() {
+    for (flavor, marker) in [
+        (Flavor::NetBox, "netbox_id"),
+        (Flavor::Nautobot, "nautobot_id"),
+    ] {
+        let (_temp, root) = workspace();
+        synced_and_copied(&root, flavor, "Branch/b1.yaml");
+        let before = snapshot(&root);
+        let expected = format!(
+            "`{marker}` 1 is in `Branch/b1.yaml` and `Site B/r1.yaml`: remove it from one of them"
+        );
+
+        let mut workspace = Workspace::open(&root).unwrap();
+        let problems = workspace.problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].file, "Branch/b1.yaml");
+        assert_eq!(problems[0].message, expected);
+
+        let sync = NetBoxSync::from_devices(flavor, &[site_b_device(flavor, 1, "10.0.0.2")], "")
+            .with_source(A);
+        let preview = sync.preview(&workspace).unwrap();
+        assert_eq!(failure(&preview.hosts[0].outcome), expected);
+        assert!(!preview.hosts[0].synced);
+        assert!(preview.hosts[0].rename.is_none());
+        assert!(preview.no_longer_in_netbox.is_empty(), "{preview:?}");
+
+        for options in [
+            NetBoxApply::default(),
+            NetBoxApply {
+                update: true,
+                rename: true,
+                expect_digest: Some(preview.digest.clone()),
+            },
+        ] {
+            let report = sync.apply(&mut workspace, &options).unwrap();
+            assert!(report.created.is_empty() && report.updated.is_empty());
+            assert_eq!(report.failed.len(), 1, "{report:?}");
+            assert_eq!(report.failed[0].reason.as_deref(), Some(&*expected));
+            assert_eq!(snapshot(&root), before);
+        }
+
+        // Without the id in the copy, the original is the device's again.
+        let copy = root.join("Branch/b1.yaml");
+        let text = fs::read_to_string(&copy).unwrap();
+        let without: Vec<&str> = text.lines().filter(|line| !line.contains(marker)).collect();
+        fs::write(&copy, without.join("\n")).unwrap();
+        let mut workspace = Workspace::open(&root).unwrap();
+        assert!(
+            workspace.problems().is_empty(),
+            "{:?}",
+            workspace.problems()
+        );
+        let report = sync.run(&mut workspace, true).unwrap();
+        assert_eq!(report.updated.len(), 1, "{report:?}");
+        assert!(read(&root, "Site B/r1.yaml").contains("address: 10.0.0.2\n"));
+        assert!(read(&root, "Branch/b1.yaml").contains("address: 10.9.9.9\n"));
+    }
+}
+
+#[test]
+fn another_device_with_the_name_of_a_shared_ids_host_is_refused() {
+    let (_temp, root) = workspace();
+    synced_and_copied(&root, Flavor::NetBox, "Branch/b1.yaml");
+    let before = snapshot(&root);
+    let devices = [
+        site_b_device(Flavor::NetBox, 2, "10.0.0.7"),
+        device(1, "r1-new", "Site B", "10.0.0.2"),
+    ];
+    let mut workspace = Workspace::open(&root).unwrap();
+    let report = NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+        .with_source(A)
+        .run(&mut workspace, true)
+        .unwrap();
+    assert_eq!(report.failed.len(), 2, "{report:?}");
+    assert!(report
+        .failed
+        .iter()
+        .any(|entry| entry.reason.as_deref().is_some_and(|reason| {
+            reason.contains("Site B/r1.yaml") && reason.contains("belongs to NetBox device 1")
+        })));
+    assert_eq!(snapshot(&root), before);
+}
+
+#[test]
+fn a_copy_outside_the_target_folder_counts_and_long_paths_are_named_whole() {
+    let (_temp, root) = workspace();
+    let long = format!("{}/{}/b1.yaml", "a".repeat(180), "b".repeat(180));
+    synced_and_copied(&root, Flavor::NetBox, &long);
+    let workspace = Workspace::open(&root).unwrap();
+    let devices = [site_b_device(Flavor::NetBox, 1, "10.0.0.2")];
+    let preview = NetBoxSync::from_devices(Flavor::NetBox, &devices, "Site B")
+        .with_source(A)
+        .preview(&workspace)
+        .unwrap();
+    let reason = failure(&preview.hosts[0].outcome);
+    assert!(reason.contains(&format!("`{long}`")), "{reason}");
+    assert!(reason.contains("`Site B/r1.yaml`"), "{reason}");
+}
+
+#[test]
+fn equal_ids_of_two_systems_are_no_problem() {
+    let (_temp, root) = workspace();
+    for (folder, source) in [("One", A), ("Two", "https://netbox-b.example.com")] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        let mut workspace = Workspace::open(&root).unwrap();
+        NetBoxSync::from_devices(
+            Flavor::NetBox,
+            &[device(1, "r1", "Site", "10.0.0.1")],
+            folder,
+        )
+        .with_source(source)
+        .run(&mut workspace, false)
+        .unwrap();
+    }
+    // Nor are ids without a record: they may be two systems'.
+    for name in ["x", "y"] {
+        fs::write(
+            root.join(format!("{name}.yaml")),
+            "address: 10.0.0.9\ncustom:\n  netbox_id: 7\n",
+        )
+        .unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+}
+
+#[test]
+fn many_copies_are_counted_after_the_first_five() {
+    let (_temp, root) = workspace();
+    synced_and_copied(&root, Flavor::NetBox, "Copy/c0.yaml");
+    let text = read(&root, "Copy/c0.yaml");
+    for n in 1..7 {
+        fs::write(root.join(format!("Copy/c{n}.yaml")), &text).unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    assert_eq!(
+        workspace.problems()[0].message,
+        "`netbox_id` 1 is in `Copy/c0.yaml`, `Copy/c1.yaml`, `Copy/c2.yaml`, `Copy/c3.yaml`, \
+         `Copy/c4.yaml` and 3 more: remove it from all but one of them"
+    );
+}
+
+#[test]
+fn hosts_without_a_record_that_share_an_id_are_refused_by_the_sync() {
+    // One of them, then both, as an earlier version wrote them.
+    for without in [
+        vec!["Branch/b1.yaml"],
+        vec!["Branch/b1.yaml", "Site B/r1.yaml"],
+    ] {
+        let (_temp, root) = workspace();
+        synced_and_copied(&root, Flavor::NetBox, "Branch/b1.yaml");
+        for file in without {
+            let text = read(&root, file);
+            let (kept, _) = text.split_once("netbox_sync:").unwrap();
+            assert!(kept.contains("netbox_id"), "{text}");
+            fs::write(root.join(file), kept).unwrap();
+        }
+        let before = snapshot(&root);
+        let mut workspace = Workspace::open(&root).unwrap();
+        let devices = [site_b_device(Flavor::NetBox, 1, "10.0.0.2")];
+        let report = NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+            .with_source(A)
+            .run(&mut workspace, true)
+            .unwrap();
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(snapshot(&root), before);
+    }
 }

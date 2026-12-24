@@ -53,6 +53,7 @@ use crate::template::{MissingVariables, Variables};
 mod bulk;
 mod buttons;
 pub(crate) mod depth;
+mod discard;
 mod filters;
 mod highlights;
 mod identity;
@@ -80,6 +81,7 @@ pub use bulk::{
     SettingWritten, CONNECT_ASK_ABOVE,
 };
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
+pub use discard::FolderContents;
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
 pub(crate) use identity::read_workspace_id;
@@ -297,6 +299,8 @@ pub struct Workspace {
     outside_pending: bool,
     /// See [`Workspace::set_unwatched`].
     unwatched: bool,
+    /// See [`Workspace::set_recycle_bin`].
+    recycle_bin: bool,
 }
 
 /// Where each folder and host sits in the tree, so that finding one by its
@@ -782,9 +786,13 @@ pub enum EditError {
     /// written. Once the workspace is reloaded the edit can be made again.
     #[error("{file} {how} outside the app since it was loaded, so the edit was not saved over it; it shows as it is now once reloaded")]
     ChangedOutside { file: String, how: &'static str },
-    /// Deleting the folder would delete hosts, and that was not confirmed.
-    #[error("{folder} contains {hosts} {}", if *.hosts == 1 { "host" } else { "hosts" })]
-    FolderHasHosts { folder: String, hosts: usize },
+    /// Deleting the folder would delete the files in it, and that was not
+    /// confirmed.
+    #[error("{folder} holds {contents}")]
+    FolderNotEmpty {
+        folder: String,
+        contents: FolderContents,
+    },
     /// The file system refused.
     #[error("cannot write {file}: {source}")]
     Io {
@@ -816,14 +824,15 @@ pub(crate) struct PlatformSave {
     pub(crate) replaced: Vec<Option<ListedPlatform>>,
 }
 
-/// Whether deleting a folder may delete the hosts inside it.
+/// Whether deleting a folder may delete the files inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderDeletion {
-    /// Refuse with [`EditError::FolderHasHosts`] if it holds any host.
-    IfNoHosts,
+    /// Refuse with [`EditError::FolderNotEmpty`] if it holds any file but
+    /// folder settings (and the empty `.gitkeep` that keeps a folder in git).
+    IfEmpty,
     /// The user confirmed: delete it with everything in it.
-    IncludingHosts,
+    WithContents,
 }
 
 /// Refuses a workspace root that is not there, is a file or cannot be
@@ -863,6 +872,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
+        problems.extend(crate::import::netbox::shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -893,6 +903,7 @@ impl Workspace {
             unavailable: None,
             outside_pending: false,
             unwatched: false,
+            recycle_bin: false,
         })
     }
 
@@ -1607,7 +1618,8 @@ impl Workspace {
         Err(ExpandError::Missing(MissingVariables { names }))
     }
 
-    /// Files that could not be loaded, or not whole, ordered by path.
+    /// Files that could not be loaded, or not whole, and hosts that carry the
+    /// device id of another (#534), ordered by path.
     pub fn problems(&self) -> &[Problem] {
         &self.problems
     }
@@ -1747,17 +1759,23 @@ impl Workspace {
     }
 
     /// Deletes the folder at `path` and everything in it, files the app does
-    /// not show included. A folder holding hosts is only deleted with
-    /// [`FolderDeletion::IncludingHosts`].
+    /// not show included, to the recycle bin if so set
+    /// ([`Self::set_recycle_bin`]). A folder holding any file but folder
+    /// settings is only deleted with [`FolderDeletion::WithContents`]: hosts
+    /// that could not be read, or a folder of scripts, are not in the tree
+    /// (#516).
     pub fn delete_folder(&mut self, path: &str, deletion: FolderDeletion) -> Result<(), EditError> {
-        let hosts = self.existing_subfolder(path, "deleted")?.host_count();
-        if hosts > 0 && deletion == FolderDeletion::IfNoHosts {
-            return Err(EditError::FolderHasHosts {
-                folder: path.to_string(),
-                hosts,
-            });
+        self.existing_subfolder(path, "deleted")?;
+        if deletion == FolderDeletion::IfEmpty {
+            let contents = self.folder_contents(path)?;
+            if !contents.nothing_to_lose {
+                return Err(EditError::FolderNotEmpty {
+                    folder: path.to_string(),
+                    contents,
+                });
+            }
         }
-        fs::remove_dir_all(self.root.join(path)).map_err(io_error(path))?;
+        self.discard_one(path)?;
         self.reload()
     }
 
@@ -1962,10 +1980,11 @@ impl Workspace {
         moved
     }
 
-    /// Deletes the host `id`'s file.
+    /// Deletes the host `id`'s file, to the recycle bin if so set
+    /// ([`Self::set_recycle_bin`]).
     pub fn delete_host(&mut self, id: &HostId) -> Result<(), EditError> {
         self.existing_host(id)?;
-        fs::remove_file(self.root.join(id.as_str())).map_err(io_error(id.as_str()))?;
+        self.discard_one(id.as_str())?;
         self.reload()
     }
 
@@ -2207,9 +2226,11 @@ impl Workspace {
     fn replace_with(&mut self, fresh: Self) {
         let revision = self.revision + 1;
         let unwatched = self.unwatched;
+        let recycle_bin = self.recycle_bin;
         *self = Self {
             revision,
             unwatched,
+            recycle_bin,
             ..fresh
         };
     }
