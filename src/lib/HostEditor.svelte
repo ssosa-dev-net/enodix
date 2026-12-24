@@ -12,8 +12,11 @@
   import Pin from "@lucide/svelte/icons/pin";
   import PinOff from "@lucide/svelte/icons/pin-off";
   import Button from "./Button.svelte";
+  import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import HostDetails from "./HostDetails.svelte";
   import {
+    choose,
+    clashes,
     edit,
     following,
     revert,
@@ -90,6 +93,8 @@
 
   const count = $derived(saved ? unsaved(saved.id) : 0);
   const error = $derived(saved ? saveError(saved.id) : null);
+  /** What changed on disk and here, each to another value (#521). */
+  const bothChanged = $derived(saved ? clashes(saved.id) : []);
   let saving = $state(false);
 
   async function saveEdits() {
@@ -188,6 +193,18 @@
   </div>
   {#if error}
     <p class="error" role="alert" data-host-save-error>Not saved: {error}</p>
+  {/if}
+  {#if saved && bothChanged.length > 0}
+    {@const id = saved.id}
+    <ChangedOnDisk
+      title="This host changed on disk while you were editing it. Choose for what both of you changed; the rest is merged already."
+      changes={bothChanged.map(({ id, label, mine, theirs }) => ({
+        id,
+        label,
+        values: [{ label: null, mine, theirs }],
+      }))}
+      onchoose={(clash, keep) => choose(id, clash, keep)}
+    />
   {/if}
   <div class="body">
     {#if saved}

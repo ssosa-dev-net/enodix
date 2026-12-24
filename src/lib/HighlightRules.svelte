@@ -8,7 +8,9 @@
     saveHighlightRule,
     workspaceHere,
   } from "./inventory.svelte";
+  import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
+  import { followOnDisk, sameName } from "./onDisk.svelte";
   import {
     changePreferences,
     highlightColor,
@@ -33,9 +35,10 @@
   const rules = $derived(currentRules());
   const editable = $derived(inventory.workspace !== null);
 
-  /** The rule being edited (`previous`: its name; null for a new one). */
+  /** The rule being edited (`shown`: as the form was last shown it, which it
+   * is saved over; null for a new one). */
   let editing = $state<{
-    previous: string | null;
+    shown: HighlightRule | null;
     builtIn: boolean;
     rule: HighlightRule;
   } | null>(null);
@@ -43,12 +46,42 @@
     editing === null
       ? null
       : `the form for ${
-          editing.previous === null
+          editing.shown === null
             ? "a new highlight rule"
-            : `the highlight rule ${editing.previous}`
+            : `the highlight rule ${editing.shown.name}`
         }`,
   );
   let error = $state<string | null>(null);
+  let saving = $state(false);
+
+  const disk = followOnDisk<HighlightRule>({
+    shown: () => editing?.shown ?? null,
+    listed: (name) =>
+      rules.find(({ rule }) => sameName(rule.name, name))?.rule ?? null,
+    mine: () => editing?.rule ?? null,
+    edited: () =>
+      !!editing?.shown &&
+      VALUES.some(({ of }) => of(editing!.rule) !== of(editing!.shown!)),
+    saving: () => saving,
+    keep(now) {
+      if (editing) editing.shown = now;
+      error = null;
+    },
+    take(now) {
+      if (!editing) return;
+      error = null;
+      if (now === null) editing = null;
+      else Object.assign(editing, { shown: now, rule: { ...now } });
+    },
+  });
+  /** The rule on disk while the user is to choose (#521). */
+  const other = $derived(editing ? disk.other : null);
+  const VALUES = [
+    { label: "Name", of: (rule: HighlightRule) => rule.name },
+    { label: "Pattern", of: (rule: HighlightRule) => rule.pattern },
+    { label: "Colour", of: (rule: HighlightRule) => rule.color },
+    { label: "On", of: (rule: HighlightRule) => (rule.enabled ? "yes" : "no") },
+  ];
   /** The custom colour field shows when the colour is not a palette name. */
   const custom = $derived(
     editing !== null &&
@@ -67,37 +100,50 @@
     return highlightColor(color, isDark());
   }
 
-  async function run(change: () => Promise<void>): Promise<boolean> {
+  /** `form`: the form that `change` saves, if it saves one. */
+  async function run(
+    change: () => Promise<void>,
+    form: typeof editing = null,
+  ): Promise<boolean> {
     try {
       await change();
       error = null;
       return true;
     } catch (failure) {
-      error = String(failure);
+      // Without its form (left meanwhile) there is nothing to choose
+      // between: said in words.
+      error =
+        form !== null && form === editing
+          ? disk.refused(failure)
+          : String(failure);
       return false;
     }
   }
 
-  function toggle(listed: ListedRule, enabled: boolean) {
-    void run(() =>
-      saveHighlightRule(workspace, listed.rule.name, {
-        ...listed.rule,
-        enabled,
-      }),
-    );
+  async function toggle(listed: ListedRule, box: HTMLInputElement) {
+    const changed = { ...listed.rule, enabled: box.checked };
+    if (!(await run(() => saveHighlightRule(workspace, listed.rule, changed))))
+      box.checked = listed.rule.enabled;
   }
 
   async function save() {
-    if (!editing) return;
-    const { previous, rule } = editing;
-    if (await run(() => saveHighlightRule(workspace, previous, rule)))
-      editing = null;
+    if (!editing || saving) return;
+    const form = editing;
+    const { shown, rule } = form;
+    saving = true;
+    const done = await run(
+      () => saveHighlightRule(workspace, shown, rule),
+      form,
+    );
+    saving = false;
+    if (done && form === editing) editing = null;
   }
 
   function edit(listed: ListedRule) {
     error = null;
+    disk.forget();
     editing = {
-      previous: listed.rule.name,
+      shown: $state.snapshot(listed.rule),
       builtIn: listed.source !== "workspace",
       rule: { ...listed.rule },
     };
@@ -105,8 +151,9 @@
 
   function add() {
     error = null;
+    disk.forget();
     editing = {
-      previous: null,
+      shown: null,
       builtIn: false,
       rule: { name: "", pattern: "", color: "yellow", enabled: true },
     };
@@ -142,6 +189,26 @@
     </p>
     {#if error}
       <p class="error" role="alert" data-rule-error-message>{error}</p>
+    {/if}
+
+    {#if editing && other}
+      <ChangedOnDisk
+        title={other.now === null
+          ? `The highlight rule ${editing.shown?.name} is no longer on disk, or cannot be read there. Keep yours to save it as a new one, or take theirs to drop it.`
+          : `The highlight rule ${editing.shown?.name ?? other.now.name} changed on disk since the form was opened. Nothing is saved until you choose.`}
+        changes={[
+          {
+            id: "rule",
+            label: null,
+            values: VALUES.map(({ label, of }) => ({
+              label,
+              mine: of(editing!.rule),
+              theirs: other.now ? of(other.now) : "",
+            })).filter(({ mine, theirs }) => other.now && mine !== theirs),
+          },
+        ]}
+        onchoose={(_, keep) => disk.choose(keep)}
+      />
     {/if}
 
     {#if editing}
@@ -234,7 +301,7 @@
               aria-label={`Highlight ${listed.rule.name}`}
               checked={listed.rule.enabled}
               disabled={!editable}
-              onchange={(event) => toggle(listed, event.currentTarget.checked)}
+              onchange={(event) => void toggle(listed, event.currentTarget)}
             />
             <span class="swatch" style:background={swatch(listed.rule.color)}
             ></span>

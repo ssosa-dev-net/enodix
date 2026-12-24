@@ -3,11 +3,13 @@
 // Save, rather than writing the file on every change; Revert drops them.
 //
 // A draft keeps the host as it was when editing began (`base`) beside the
-// edited copy. Save writes only the fields that differ from `base`, over
-// the host as it is saved by then, so a change that arrived meanwhile from
-// outside the app (a git pull) to another field is kept. The name is not
-// a field of the file but its file name, so it is renamed after the rest
-// is saved.
+// edited copy. What is shown and saved is what differs between the two put
+// on top of the host as it is saved by now (`rebase`), so a change that
+// arrived meanwhile from outside the app (a git pull) shows at once and is
+// kept, entry by entry in the lists (#521). Where both changed the same, the
+// editor shows both, and Save waits for the user's choice (`clashes`). The
+// name is not a field of the file but its file name, so it is renamed after
+// the rest is saved.
 
 import {
   inventory,
@@ -16,6 +18,13 @@ import {
   saveHostOrSay,
   workspaceHere,
 } from "./inventory.svelte";
+import {
+  rebase,
+  same,
+  settleClash,
+  type HostClash,
+  type Rebased,
+} from "./hostMerge";
 import { findHost, type Host, type Settings } from "./workspace";
 import type { WorkspaceRoot } from "./madeFor";
 
@@ -28,6 +37,8 @@ interface Draft {
   edited: Host;
   /** Why the last Save failed, if it did. */
   error: string | null;
+  /** Whether the last Save waits for the user's choice between clashes. */
+  waits: boolean;
 }
 
 /** The drafts by host id. Only the host editor makes them. */
@@ -36,12 +47,6 @@ const drafts = $state<Record<string, Draft>>({});
 /** The host the editor tab that follows the selection shows, so that the
  * window can ask about its edits when that tab closes. */
 export const following = $state<{ host: string | null }>({ host: null });
-
-/** Empty text and null mean the same to a host's file. */
-function same(a: unknown, b: unknown): boolean {
-  const plain = (value: unknown) => (value === "" ? null : value);
-  return JSON.stringify(plain(a)) === JSON.stringify(plain(b));
-}
 
 type HostField = Exclude<keyof Host, "id" | "settings">;
 const HOST_FIELDS = (h: Host) =>
@@ -66,24 +71,22 @@ function differing(a: Host, b: Host): string[] {
 }
 
 /** The fields the draft changes. */
-function changedFields(draft: Draft): string[] {
+function changedFields(draft: Pick<Draft, "base" | "edited">): string[] {
   return differing(draft.base, draft.edited);
 }
 
-/** `target` with the `fields` (as `differing` names them) of `source`. */
-function withFields(target: Host, source: Host, fields: string[]): Host {
-  const result: Host = { ...target, settings: { ...target.settings } };
-  for (const field of fields) {
-    if (field.startsWith("settings.")) {
-      const key = field.slice("settings.".length) as keyof Settings;
-      (result.settings as unknown as Record<string, unknown>)[key] =
-        source.settings[key];
-    } else {
-      (result as unknown as Record<string, unknown>)[field] =
-        source[field as HostField];
-    }
-  }
-  return result;
+/** The edits of `draft` on top of `saved`, the host as it is by now. */
+function onTopOf(draft: Draft, saved: Host): Rebased {
+  const { base, edited } = $state.snapshot(draft) as Draft;
+  return rebase(base, edited, saved);
+}
+
+/** The same for the draft of the host `id`; null if it has none, or the
+ * host is gone. */
+function draftNow(id: string): Rebased | null {
+  const draft = drafts[id];
+  const saved = draft ? savedHost(id) : null;
+  return draft && saved ? onTopOf(draft, saved) : null;
 }
 
 function savedHost(id: string): Host | null {
@@ -119,6 +122,7 @@ function followMoves() {
         base: { ...copy.base, id: to, ...(name ? { name } : {}) },
         edited: { ...copy.edited, id: to, ...(name ? { name } : {}) },
         error: copy.error,
+        waits: copy.waits,
       };
     }
   });
@@ -134,28 +138,41 @@ function current(id: string): string {
   return id;
 }
 
-/** The host `id` as the editor shows it: its draft, else as saved. */
+/** `host`, as it is saved, as the editor shows it: with its draft's edits. */
 export function shown(host: Host): Host {
-  return drafts[host.id]?.edited ?? host;
+  const draft = drafts[host.id];
+  return draft ? onTopOf(draft, $state.snapshot(host) as Host).edited : host;
 }
 
-/** Whether the host `id` is in the workspace. */
-function exists(id: string): boolean {
-  const tree = inventory.workspace?.tree;
-  return !!tree && !!findHost(tree, id);
+/** What the draft of the host `id` and the host on disk both changed, for
+ * the user to choose from before it is saved (#521). */
+export function clashes(id: string): HostClash[] {
+  return draftNow(id)?.clashes ?? [];
+}
+
+/** The user chose between the two sides of a clash of the host `id`. */
+export function choose(id: string, clash: string, keep: "mine" | "theirs") {
+  const draft = drafts[id];
+  const saved = savedHost(id);
+  if (!draft || !saved) return;
+  const { base, edited } = $state.snapshot(draft) as Draft;
+  Object.assign(draft, settleClash(base, edited, saved, clash, keep));
+  draft.error = null;
+  draft.waits = false;
+  if (changedFields(draft).length === 0) delete drafts[id];
 }
 
 /** How many fields of the host `id` are edited and not saved. Edits to a
  * host that is gone (deleted, or removed by a git pull) count as none:
  * there is nothing left to save them to, so nothing asks about them. */
 export function unsaved(id: string | null): number {
-  const draft = id ? drafts[id] : undefined;
-  return draft && exists(id!) ? changedFields(draft).length : 0;
+  const draft = id ? draftNow(id) : null;
+  return draft ? changedFields(draft).length : 0;
 }
 
 /** Whether the setting `key` of the host `id` is edited and not saved. */
 export function settingEdited(id: string, key: keyof Settings): boolean {
-  const draft = drafts[id];
+  const draft = draftNow(id);
   return !!draft && !same(draft.base.settings[key], draft.edited.settings[key]);
 }
 
@@ -166,7 +183,11 @@ export function hostsWithUnsaved(): string[] {
 
 /** Why the last Save of the host `id` failed, if it did. */
 export function saveError(id: string): string | null {
-  return drafts[id]?.error ?? null;
+  const draft = drafts[id];
+  if (!draft?.waits) return draft?.error ?? null;
+  // Another pull may have settled them.
+  const waiting = clashes(id);
+  return waiting.length > 0 ? bothChanged(waiting) : null;
 }
 
 /** Edits the host in its draft (made from `host` if there is none). */
@@ -180,13 +201,19 @@ export function edit(
     base: $state.snapshot(host) as Host,
     edited: $state.snapshot(host) as Host,
     error: null,
+    waits: false,
   };
   // Read back through the state, so that changes to it are seen.
   const draft = drafts[host.id];
-  const current = $state.snapshot(draft.edited) as Host;
+  const { base, edited: current } = onTopOf(
+    draft,
+    $state.snapshot(host) as Host,
+  );
   const changed = typeof changes === "function" ? changes(current) : changes;
+  draft.base = base;
   draft.edited = { ...current, ...changed, id: host.id };
   draft.error = null;
+  draft.waits = false;
   // Edited back to what is saved: nothing is left to save.
   if (changedFields(draft).length === 0) delete drafts[host.id];
 }
@@ -217,11 +244,16 @@ function settle(id: string, written: Host) {
     return;
   }
   const edited = $state.snapshot(draft.edited) as Host;
-  const since = differing({ ...written, id }, { ...edited, id });
   draft.base = saved;
-  draft.edited = withFields(saved, edited, since);
+  draft.edited = rebase(written, edited, saved).edited;
   draft.error = null;
   if (changedFields(draft).length === 0) delete drafts[id];
+}
+
+/** Why a host is not saved while `clashes` wait for the user's choice. */
+function bothChanged(clashes: HostClash[]): string {
+  const what = clashes.map(({ label }) => label).join(", ");
+  return `changed on disk too: ${what}. Choose in the host's editor which to keep.`;
 }
 
 /**
@@ -230,24 +262,31 @@ function settle(id: string, written: Host) {
  * Edits made while it saves stay in the draft, unsaved.
  */
 export async function save(id: string): Promise<boolean> {
-  const draft = drafts[id];
-  if (!draft) return true;
-  const fields = changedFields(draft);
-  const written = $state.snapshot(draft.edited) as Host;
-  const nameChanged = fields.includes("name");
-  const others = fields.filter((field) => field !== "name");
-  if (others.length > 0) {
-    const error = await saveHostOrSay(draft.workspace, id, (saved) => {
-      const changes = withFields(saved, written, others);
-      return { ...changes, name: saved.name, id: saved.id };
-    });
-    if (error) {
-      if (drafts[id]) drafts[id].error = error;
-      return false;
-    }
+  if (!drafts[id]) return true;
+  const { workspace } = drafts[id];
+  let written = $state.snapshot(drafts[id].edited) as Host;
+  let nameChanged = false;
+  const error = await saveHostOrSay(workspace, id, (saved) => {
+    // The edits and the host as they are when their turn to be saved comes.
+    const draft = drafts[id];
+    if (!draft) return null;
+    const now = onTopOf(draft, saved);
+    draft.waits = now.clashes.length > 0;
+    if (draft.waits) return null;
+    draft.base = now.base;
+    draft.edited = written = now.edited;
+    const fields = changedFields(now);
+    nameChanged = fields.includes("name");
+    if (fields.every((field) => field === "name")) return null;
+    return { ...written, name: saved.name, id: saved.id };
+  });
+  if (error) {
+    if (drafts[id]) Object.assign(drafts[id], { error, waits: false });
+    return false;
   }
+  if (drafts[id]?.waits) return false;
   if (nameChanged) {
-    const error = await renameHostOrSay(draft.workspace, id, written.name);
+    const error = await renameHostOrSay(workspace, id, written.name);
     if (error) {
       // The other fields are saved: what is left is the name, and any
       // edits made meanwhile.

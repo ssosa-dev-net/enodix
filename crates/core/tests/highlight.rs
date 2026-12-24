@@ -8,7 +8,7 @@ use std::fs;
 use std::time::Instant;
 
 use enodix_core::highlight::{HighlightRule, HighlightSource, Highlighter, Span, BUILT_IN_RULES};
-use enodix_core::workspace::{EditError, Workspace, HIGHLIGHTS_FILE};
+use enodix_core::workspace::{EditError, EntryNow, Workspace, HIGHLIGHTS_FILE};
 use support::workspaces::read;
 use tempfile::TempDir;
 
@@ -401,6 +401,17 @@ fn an_unreadable_highlights_file_keeps_the_built_in_rules() {
     assert_eq!(texts(workspace.highlighter(), "down"), ["down"]);
 }
 
+/// The rule called `name` as the workspace lists it.
+fn listed_rule(workspace: &Workspace, name: &str) -> HighlightRule {
+    workspace
+        .highlight_rules()
+        .iter()
+        .map(|listed| &listed.rule)
+        .find(|rule| rule.name.eq_ignore_ascii_case(name))
+        .unwrap_or_else(|| panic!("{name} is not listed"))
+        .clone()
+}
+
 #[test]
 fn a_rule_added_in_the_app_is_written_to_the_highlights_file() {
     let temp = TempDir::new().unwrap();
@@ -430,7 +441,7 @@ fn a_rule_edited_in_the_app_keeps_its_place_and_can_be_renamed() {
     let mut changed = rule("renamed", "uno", "green");
     changed.enabled = false;
     workspace
-        .save_highlight_rule(Some("FIRST"), &changed)
+        .save_highlight_rule(Some(&listed_rule(&workspace, "FIRST")), &changed)
         .unwrap();
 
     assert_eq!(
@@ -453,7 +464,9 @@ fn editing_a_built_in_rule_writes_only_what_differs() {
         .clone();
 
     ipv6.enabled = false;
-    workspace.save_highlight_rule(Some("ipv6"), &ipv6).unwrap();
+    workspace
+        .save_highlight_rule(Some(&listed_rule(&workspace, "ipv6")), &ipv6)
+        .unwrap();
     assert_eq!(
         read(temp.path(), HIGHLIGHTS_FILE),
         "ipv6:\n  enabled: false\n"
@@ -462,7 +475,9 @@ fn editing_a_built_in_rule_writes_only_what_differs() {
 
     // Back as built in: nothing left to write.
     ipv6.enabled = true;
-    workspace.save_highlight_rule(Some("ipv6"), &ipv6).unwrap();
+    workspace
+        .save_highlight_rule(Some(&listed_rule(&workspace, "ipv6")), &ipv6)
+        .unwrap();
     assert!(!temp.path().join(HIGHLIGHTS_FILE).exists());
     assert_eq!(
         workspace
@@ -515,10 +530,10 @@ fn rules_that_cannot_work_are_refused_without_touching_the_file() {
         (None, rule("ipv4", "y", "red")),
         (Some("mine"), rule("Interface", "y", "red")),
         (Some("ipv4"), rule("my-ipv4", "y", "red")),
-        (Some("missing"), rule("missing", "y", "red")),
     ];
     for (previous, refused) in refusals {
-        let result = workspace.save_highlight_rule(previous, &refused);
+        let shown = previous.map(|name| listed_rule(&workspace, name));
+        let result = workspace.save_highlight_rule(shown.as_ref(), &refused);
         assert!(result.is_err(), "{previous:?} {refused:?} was saved");
     }
     assert!(matches!(
@@ -540,7 +555,7 @@ fn a_rule_with_a_broken_pattern_can_be_turned_off_in_the_app() {
 
     broken.enabled = false;
     workspace
-        .save_highlight_rule(Some("broken"), &broken)
+        .save_highlight_rule(Some(&listed_rule(&workspace, "broken")), &broken)
         .unwrap();
 
     assert_eq!(
@@ -554,7 +569,7 @@ fn a_rule_with_a_broken_pattern_can_be_turned_off_in_the_app() {
     // Turning it back on is refused until the pattern is fixed.
     broken.enabled = true;
     assert!(matches!(
-        workspace.save_highlight_rule(Some("broken"), &broken),
+        workspace.save_highlight_rule(Some(&listed_rule(&workspace, "broken")), &broken),
         Err(EditError::Invalid(_))
     ));
 }
@@ -608,4 +623,60 @@ fn lines_are_matched_quickly() {
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs_f64() < 2.0, "{elapsed:?} for a 90 KB line");
     eprintln!("a 90 KB line in {elapsed:?}");
+}
+
+/// A git pull changes a rule while its form is open (#521): the save writes
+/// nothing and says what the file holds by now.
+#[test]
+fn a_rule_changed_outside_since_it_was_shown_is_not_saved_over() {
+    for (loaded, pulled) in [
+        (
+            "mine:\n  pattern: x\n  color: red\n",
+            "mine:\n  pattern: y\n  color: red\n",
+        ),
+        // A built-in one, as built in until the pull changed it.
+        (
+            "{}\n",
+            "mine:\n  pattern: x\n  color: red\nipv6:\n  color: green\n",
+        ),
+    ] {
+        let (temp, mut workspace) = workspace_with(loaded);
+        let name = if loaded == "{}\n" { "ipv6" } else { "mine" };
+        let shown = listed_rule(&workspace, name);
+        let mine = HighlightRule {
+            enabled: false,
+            ..shown.clone()
+        };
+        fs::write(temp.path().join(HIGHLIGHTS_FILE), pulled).unwrap();
+
+        let error = workspace
+            .save_highlight_rule(Some(&shown), &mine)
+            .unwrap_err();
+        let EditError::ChangedSinceShown { now: Some(now), .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(read(temp.path(), HIGHLIGHTS_FILE), pulled);
+        workspace.refresh().unwrap();
+        let theirs = listed_rule(&workspace, name);
+        assert_eq!(*now, EntryNow::HighlightRule(theirs.clone()));
+
+        workspace.save_highlight_rule(Some(&theirs), &mine).unwrap();
+        assert_eq!(listed_rule(&workspace, name), mine);
+    }
+}
+
+#[test]
+fn a_rule_that_cannot_be_read_is_not_saved_over() {
+    for broken in ["mine: 7\n", "ipv6: 7\n"] {
+        let (temp, mut workspace) = workspace_with("mine:\n  pattern: x\n  color: red\n");
+        let name = broken.split(':').next().unwrap();
+        let shown = listed_rule(&workspace, name);
+        fs::write(temp.path().join(HIGHLIGHTS_FILE), broken).unwrap();
+        for shown in [Some(&shown), None] {
+            assert!(workspace
+                .save_highlight_rule(shown, &rule(name, "y", "red"))
+                .is_err());
+            assert_eq!(read(temp.path(), HIGHLIGHTS_FILE), broken);
+        }
+    }
 }
