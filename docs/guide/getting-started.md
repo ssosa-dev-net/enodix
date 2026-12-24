@@ -57,6 +57,20 @@ profile**. Give it a **Profile name** (`core-login`), a **Username**, and
 choose **Password**, **Private key** or **SSH agent** under **Log in with**.
 Click **Save**.
 
+The first time you save a password, the app asks where your logins should be
+kept:
+
+- **This computer's keychain** (Windows Credential Manager, or the Secret
+  Service on Linux). There is nothing to type when the app starts, but every
+  program that runs as you can read it.
+- **The vault…**: one encrypted file. You choose a master password, and type it
+  when the app starts and after the vault locks. If you forget it, nobody can
+  recover what is in the vault.
+
+It asks once. To change your mind later, open **Preferences** (Ctrl+,) and turn
+the vault on or off under **Security**; your logins move with it. On a Linux
+computer without a keychain the vault is the only choice.
+
 Then tell the host to use it: in its details, set **Credential profile** to
 `core-login`. Set it on a folder to cover every host in it.
 
