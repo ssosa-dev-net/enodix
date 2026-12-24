@@ -92,10 +92,11 @@
 {#if undecided.withheld !== null}
   <div class="undecided" data-undecided-withheld>
     <p>
-      The vault's file was not in use on this computer before, so the system's
-      keychain may have newer logins, and it cannot be read: {undecided.withheld}.
-      None of the vault's logins is used until the two are compared, or until
-      you choose to use them as they are. Nothing is deleted.
+      The vault's file came back to this computer or is new here (a restored
+      backup, a synced folder), so the system's keychain may have newer logins,
+      and it cannot be read: {undecided.withheld}. None of the vault's logins is
+      used until the two are compared, or until you choose to use them as they
+      are. Nothing is deleted.
     </p>
     <div class="actions">
       {@render later()}

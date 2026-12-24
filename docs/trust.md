@@ -301,7 +301,8 @@ a login is needed (at most every 30 seconds) or when you press **Look again**.
 asked about once it can be read. A vault that has been on on this computer all
 the while has the newest logins, and needs no Credential Manager. On a system
 without a keychain nothing can be compared, so the vault's logins are used; a
-keyring that starts later is compared before the next login.
+keyring that starts later is compared before the next login, and if it cannot be
+read then, the vault's logins are not used from there on either.
 
 The app keeps a small record of the vault, `<local folder>\vault-record`,
 apart from the vault, which roams with your settings. It holds whether the

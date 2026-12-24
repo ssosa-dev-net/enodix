@@ -134,12 +134,40 @@ struct Record {
     /// nothing of the keychain, so it is always safe to leave out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     turning_on: bool,
-    /// The keychain here may have newer logins than this vault (#520): its
-    /// file came when no vault was on here, and the two were not compared yet
-    /// or differ in what the user has yet to choose. A record without it is of
-    /// a vault that has been on here ever since.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    to_compare: bool,
+    /// Whether the keychain here may have newer logins than this vault.
+    #[serde(default, skip_serializing_if = "Compared::is_done")]
+    compared: Compared,
+}
+
+/// Whether a vault was compared with the keychain (#520), which may have
+/// newer logins if the vault's file came when no vault was on here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Compared {
+    /// It was, and there is nothing left to choose; or the vault has been on
+    /// here ever since it was turned on.
+    #[default]
+    Done,
+    /// Not yet, or the two differ in what the user has yet to choose.
+    Owed,
+    /// Not yet, as there was no keychain. The vault's logins are used until
+    /// there is one.
+    NoKeychain,
+}
+
+impl Compared {
+    fn is_done(&self) -> bool {
+        *self == Self::Done
+    }
+
+    /// Once the two were compared, and there is something `to_choose` or not.
+    fn leaving(to_choose: bool) -> Self {
+        if to_choose {
+            Self::Owed
+        } else {
+            Self::Done
+        }
+    }
 }
 
 /// The record as found.
@@ -193,7 +221,7 @@ fn record_save(path: &Path, vault: &str, generation: u64) {
             vault: vault.to_owned(),
             generation,
             turning_on: before.as_ref().is_some_and(|record| record.turning_on),
-            to_compare: before.is_some_and(|record| record.to_compare),
+            compared: before.map_or(Compared::Done, |record| record.compared),
         },
     );
 }
@@ -945,6 +973,16 @@ impl Vault {
             .is_some_and(|record| record.generation <= fresh.generation)
     }
 
+    /// [`take_in`](Self::take_in) of what was read under the lock. The record
+    /// then says that it was saved, or an older file put back later would pass
+    /// for one that the user accepted ([`is_accepted`](Self::is_accepted)).
+    fn take_in_under(&self, _lock: &WriteLock, fresh: Body) {
+        let generation = fresh.generation;
+        if self.take_in(fresh) {
+            self.note(|record| record.generation = record.generation.max(generation));
+        }
+    }
+
     /// Notes what the keychain has beside this vault's, for the user to
     /// choose.
     fn set_undecided(&self, undecided: Wiping) {
@@ -1081,7 +1119,12 @@ impl Vault {
         known: Option<&Record>,
     ) -> Result<Option<Wiping>, StoreError> {
         let newer_there = match known {
-            Some(record) => record.to_compare && !record.turning_on,
+            Some(record) if record.turning_on => false,
+            Some(record) => match record.compared {
+                Compared::Done => false,
+                Compared::Owed => true,
+                Compared::NoKeychain => keychain.is_ok(),
+            },
             // Not on here before, as far as this computer knows: there is
             // something to compare it with if there is a keychain.
             None => keychain.is_ok(),
@@ -1255,12 +1298,17 @@ impl Vault {
     /// it never says that a vault is on which is turned off meanwhile.
     fn note_seen(&self, generation: u64) {
         let behind = |record: Record| record.generation < generation;
-        if !self.recorded_here().is_some_and(behind) {
-            return;
+        if self.recorded_here().is_some_and(behind) {
+            self.note_beside(|record| record.generation = record.generation.max(generation));
         }
+    }
+
+    /// [`note`](Self::note) by whoever does not hold the lock: takes it, and
+    /// changes nothing once the file is gone.
+    fn note_beside(&self, change: impl FnOnce(&mut Record)) {
         if let Ok(_lock) = WriteLock::take(&self.path) {
             if present(&self.path) {
-                self.note(|record| record.generation = record.generation.max(generation));
+                self.note(change);
             }
         }
     }
@@ -1278,7 +1326,7 @@ impl Vault {
             vault: body.vault.clone().unwrap_or_default(),
             generation: body.generation,
             turning_on: false,
-            to_compare: false,
+            compared: Compared::Done,
         }
     }
 }
@@ -1906,7 +1954,7 @@ impl CredentialStore for Vault {
         work(&copy)?;
         let mut after = Wiping(copy.contents()?);
         if after.0 == before.0 {
-            self.take_in(fresh);
+            self.take_in_under(&lock, fresh);
             return Ok(());
         }
         let mut changed = Body::from_contents(std::mem::take(&mut after.0));
@@ -2388,10 +2436,9 @@ impl ActiveStore {
         self.follow_vault_file()?;
         let state = self.state();
         let vault = unlocked_vault(&state)?;
-        if let Some(record) = &self.record {
-            let file = vault.recorded_as();
-            record_save(record, &file.vault, file.generation);
-        }
+        let _lock = WriteLock::take(&self.vault_file).ok();
+        let file = vault.recorded_as();
+        vault.note(|record| record.generation = file.generation);
         Ok(())
     }
 
@@ -2414,16 +2461,28 @@ impl ActiveStore {
     /// After an unlock: the record follows the file unless the file is
     /// older than it (then it stays, and [`older_vault_file`] says so). Of a
     /// vault it said nothing of it says that the keychain (if there is one)
-    /// may have newer logins, until the two were compared (#520).
+    /// may have newer logins, until the two were compared (#520). Under the
+    /// lock and beside the file: another copy may have turned the vault off
+    /// while the key was derived, and a record written then would say that
+    /// the vault is missing.
     ///
     /// [`older_vault_file`]: Self::older_vault_file
     fn follow_record(&self, vault: &Vault, keychain: bool) {
+        // Where no lock file can be made the vault cannot be turned off.
+        let _lock = WriteLock::take(&self.vault_file).ok();
+        if !present(&self.vault_file) {
+            return;
+        }
         let file = vault.recorded_as();
         if vault.recorded_here().is_some() {
             vault.note(|record| record.generation = record.generation.max(file.generation));
         } else if let Some(path) = self.record.as_ref().filter(|_| !file.vault.is_empty()) {
-            let to_compare = keychain;
-            write_record(path, &Record { to_compare, ..file });
+            let compared = if keychain {
+                Compared::Owed
+            } else {
+                Compared::NoKeychain
+            };
+            write_record(path, &Record { compared, ..file });
         }
     }
 
@@ -2622,6 +2681,9 @@ impl ActiveStore {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),
             State::Unlocked(_) | State::Locked => {
+                if let State::Unlocked(before) = &*state {
+                    before.close();
+                }
                 *state = State::Unlocked(vault);
                 // Under the state's lock, as a lock holds it (#355).
                 crate::session::resume_remembering();
@@ -2691,6 +2753,10 @@ impl ActiveStore {
         }
         let compared = if real {
             *tried = Some(Instant::now());
+            let appeared = |record: Record| record.compared == Compared::NoKeychain;
+            if vault.recorded_here().is_some_and(appeared) {
+                vault.note_beside(|record| record.compared = Compared::Owed);
+            }
             Self::take_back_keychain_copies(vault, keychain)
         } else {
             let known = vault.recorded_here();
@@ -2712,6 +2778,9 @@ impl ActiveStore {
         vault: &Vault,
         keychain: &dyn CredentialStore,
     ) -> Result<(), StoreError> {
+        // Read without the lock first: a keychain that does not answer holds
+        // up no other copy then.
+        vault.read_beside(Ok(keychain), vault.recorded_here().as_ref())?;
         let lock = WriteLock::take(&vault.path);
         let known = vault.recorded_here();
         let Some(copies) = vault.read_beside(Ok(keychain), known.as_ref())? else {
@@ -2721,7 +2790,11 @@ impl ActiveStore {
         // its key was made.
         let lock = lock.and_then(|lock| {
             if !copies.0.is_empty() {
-                vault.take_in(vault.reread(Some(&lock))?);
+                let fresh = vault.reread(Some(&lock))?;
+                // An older one put back lacks what is held here: the
+                // keychain's copy of it may then be the only one saved.
+                vault.refuse_older(&fresh)?;
+                vault.take_in_under(&lock, fresh);
             }
             Ok(lock)
         });
@@ -2733,10 +2806,10 @@ impl ActiveStore {
         } = Found::between(&vault.body(), &copies.0, older);
         let to_choose = !differing.0.is_empty();
         // First, so that whatever fails below, none of them is used. Without
-        // the lock nothing is changed, here or there.
+        // the lock, or the file, nothing is changed, here or there.
         vault.compared(differing);
         let lock = lock.map_err(store_error)?;
-        vault.note(|record| record.to_compare = to_choose);
+        vault.note(|record| record.compared = Compared::leaving(to_choose));
         if !lacking.0.is_empty() {
             vault.change_under(&lock, |body| body.take_lacking(&lacking.0))?;
         }
@@ -2777,7 +2850,7 @@ impl ActiveStore {
         self.follow_vault_file()?;
         let state = self.state();
         let vault = unlocked_vault(&state)?;
-        vault.note(|record| record.to_compare = false);
+        vault.note_beside(|record| record.compared = Compared::Done);
         *vault.comparison.withheld() = None;
         Ok(())
     }
@@ -2833,7 +2906,7 @@ impl ActiveStore {
         let taken = chosen(KeptLogin::Keychain);
         let given_up = chosen(KeptLogin::Vault);
         if taken.0.is_empty() {
-            vault.take_in(fresh);
+            vault.take_in_under(&lock, fresh);
         } else {
             fresh.replace(&taken.0);
             vault.save(&lock, fresh)?;
@@ -2842,7 +2915,7 @@ impl ActiveStore {
         let left = without(&left.0, &given_up.0);
         let to_choose = !left.0.is_empty();
         vault.set_undecided(left);
-        vault.note(|record| record.to_compare = to_choose);
+        vault.note(|record| record.compared = Compared::leaving(to_choose));
         for settled in [&taken, &given_up] {
             Self::take_out(keychain, &settled.0).map_err(|error| {
                 VaultError::Store(StoreError(format!(
@@ -3173,6 +3246,9 @@ impl ActiveStore {
             vault.comparison.is_owed(),
             vault.comparison.withheld().clone(),
         );
+        // Whoever still reads from it goes on with the other
+        // ([`with`](Self::with)): a lock would close that one only.
+        vault.close();
         *state = State::Unlocked(Arc::new(renewed));
         Ok(())
     }
@@ -3216,11 +3292,9 @@ impl ActiveStore {
         if !vault.is_turning_on() {
             let differing = file.differing(&before.0);
             if !differing.0.is_empty() {
-                let mut held = vault.body();
-                Vault::adopt(&mut held, file);
-                held.undecided = differing;
-                drop(held);
-                vault.note(|record| record.to_compare = true);
+                vault.take_in_under(&lock, file);
+                vault.set_undecided(differing);
+                vault.note(|record| record.compared = Compared::Owed);
                 return Err(VaultError::Invalid(CHOOSE_FIRST.into()));
             }
         }
@@ -3378,10 +3452,14 @@ impl ActiveStore {
         self.settle_keychain(&vault, keychain, real, false);
         let given = use_store(&*vault);
         if given.is_err() {
-            if let Err(gone) = vault.refresh() {
-                self.vault_is_gone(&vault, &gone)?;
+            let gone = vault.refresh();
+            if let Err(gone) = &gone {
+                self.vault_is_gone(&vault, gone)?;
+            }
+            if gone.is_err() || vault.is_closed() {
                 // Turned off by another copy: the keychain has the logins.
-                // Or this copy just changed the master password.
+                // Or this copy just locked the vault, unlocked it again or
+                // changed the master password.
                 if let Some(given) = unless_unlocked(&self.state()) {
                     return given;
                 }

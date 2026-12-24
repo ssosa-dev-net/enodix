@@ -2087,6 +2087,8 @@ async fn vault_undecided(app: AppHandle, again: bool) -> Result<UndecidedLogins,
     off_app(app, move |app| {
         let shell = app.state::<Shell>();
         if again {
+            // A keyring that has started since counts at once.
+            KeychainStore::look_again();
             shell.credentials.compare_again();
             let _ = app.emit(PROFILES_CHANGED_EVENT, ());
         }

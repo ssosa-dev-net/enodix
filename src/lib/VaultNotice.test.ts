@@ -172,6 +172,7 @@ test("a choice that could not be carried out in full is said until closed", asyn
     .click();
   await settle();
   expect(card()?.textContent).toContain("some are still in the keychain");
+  expect(card()?.textContent).toContain("Your choice could not be finished");
   press("close");
   await settle();
   expect(card()).toBeNull();

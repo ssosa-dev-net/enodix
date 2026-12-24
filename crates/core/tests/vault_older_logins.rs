@@ -63,6 +63,23 @@ impl Computer {
         store
     }
 
+    /// A copy of the app that looks for its keychain when it needs it. With
+    /// `meanwhile` run then: in an unlock, after the vault's file was read.
+    fn looking_for_a_keychain(
+        &self,
+        there: &Arc<AtomicBool>,
+        meanwhile: impl Fn() + Send + Sync + 'static,
+    ) -> ActiveStore {
+        let (there, keychain) = (there.clone(), self.keychain.clone());
+        let decide = move || {
+            meanwhile();
+            there
+                .load(Ordering::SeqCst)
+                .then(|| Box::new(keychain.clone()) as Box<dyn CredentialStore>)
+        };
+        ActiveStore::deciding(decide, &self.vault).with_record(&self.record)
+    }
+
     /// What the vault's file holds.
     fn file(&self) -> Vault {
         Vault::unlock(&self.vault, MASTER).unwrap()
@@ -747,16 +764,7 @@ fn a_vault_in_use_here_all_the_while_needs_no_keychain() {
 fn a_keychain_that_appears_after_the_unlock_is_compared_with_the_vault() {
     let computer = Computer::with_a_vault_that_came_back();
     let started = Arc::new(AtomicBool::new(false));
-    let (there, keychain) = (started.clone(), computer.keychain.clone());
-    let store = ActiveStore::deciding(
-        move || {
-            there
-                .load(Ordering::SeqCst)
-                .then(|| Box::new(keychain.clone()) as Box<dyn CredentialStore>)
-        },
-        &computer.vault,
-    )
-    .with_record(&computer.record);
+    let store = computer.looking_for_a_keychain(&started, || {});
     let noticed = noticed_by(&store);
     store.unlock(MASTER).unwrap();
     // A system without a keychain has nothing to compare the vault with.
@@ -774,6 +782,33 @@ fn a_keychain_that_appears_after_the_unlock_is_compared_with_the_vault() {
         .compare_with(Err("no keyring".into()), &computer.record)
         .unwrap();
     assert!(vault.get(SCOPE, "core").is_err());
+}
+
+/// The keyring starts after the app, still locked: that there was none at the
+/// unlock does not say that it has nothing newer.
+#[test]
+fn a_keychain_that_appears_and_cannot_be_read_holds_the_vaults_logins_back() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let started = Arc::new(AtomicBool::new(false));
+    let store = computer.looking_for_a_keychain(&started, || {});
+    store.unlock(MASTER).unwrap();
+    assert_eq!(password(&store, "core").as_deref(), Some("old"));
+
+    computer.keychain.refuse_reads(true);
+    let vault = computer.file();
+    let there: &dyn CredentialStore = &computer.keychain;
+    vault.compare_with(Ok(there), &computer.record).unwrap_err();
+    assert!(vault.get(SCOPE, "core").is_err(), "without the app");
+    started.store(true, Ordering::SeqCst);
+    let next = computer.unlocked();
+    for store in [&store, &next] {
+        assert!(store.get(SCOPE, "core").is_err());
+        assert!(store.withheld().unwrap().contains(READ_REFUSED));
+    }
+
+    computer.keychain.refuse_reads(false);
+    store.compare_again();
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
 }
 
 /// The headless binary with a keychain it cannot read.
@@ -976,6 +1011,96 @@ fn a_file_seen_from_another_computer_is_newer_than_the_ones_before_it() {
     assert_eq!(password(&store, "core").as_deref(), Some("newest"));
     fs::write(&computer.vault, backup).unwrap();
     assert_eq!(password(&store, "core").as_deref(), Some("newest"));
+}
+
+/// The same where the newer file is first read by something else than a
+/// login: a profile saved as it was, a turn off that is refused, or the
+/// comparison with the keychain at the unlock.
+#[test]
+fn whatever_reads_a_newer_file_first_it_counts_as_seen() {
+    type Look = fn(&Computer, &ActiveStore);
+    let saved_as_it_was: Look = |_, store| {
+        store
+            .as_one_change(&mut |store| store.get(SCOPE, "core").map(drop))
+            .unwrap();
+    };
+    let not_turned_off: Look = |computer, store| {
+        let other = profile("edge", "other");
+        computer.keychain.put(SCOPE, &other).unwrap();
+        store.turn_off(MASTER).unwrap_err();
+    };
+    for look in [saved_as_it_was, not_turned_off] {
+        let computer = Computer::new();
+        let store = computer.started();
+        store.put(SCOPE, &profile("edge", "e")).unwrap();
+        store.put(SCOPE, &profile("core", "old")).unwrap();
+        store.turn_on(MASTER, MASTER).unwrap();
+        let backup = fs::read(&computer.vault).unwrap();
+        let elsewhere = computer.file();
+        elsewhere.put(SCOPE, &profile("core", "new")).unwrap();
+        look(&computer, &store);
+        fs::write(&computer.vault, backup).unwrap();
+        assert_eq!(password(&store, "core").as_deref(), Some("new"));
+        store.put(SCOPE, &profile("late", "l")).unwrap_err();
+    }
+
+    let computer = Computer::new();
+    let store = computer.started();
+    store.put(SCOPE, &profile("core", "old")).unwrap();
+    store.turn_on(MASTER, MASTER).unwrap();
+    drop(store);
+    computer.keychain.put(SCOPE, &profile("own", "o")).unwrap();
+    let backup = fs::read(&computer.vault).unwrap();
+    let elsewhere = computer.file();
+    let there = Arc::new(AtomicBool::new(true));
+    let store = computer.looking_for_a_keychain(&there, move || {
+        elsewhere.put(SCOPE, &profile("core", "new")).unwrap();
+    });
+    store.unlock(MASTER).unwrap();
+    fs::write(&computer.vault, backup).unwrap();
+    assert_eq!(password(&store, "core").as_deref(), Some("new"));
+}
+
+/// An older file put back before the keychain could be read: the copy it has
+/// of a login that the file lacks may be the only one that is saved.
+#[test]
+fn a_late_comparison_with_an_older_file_put_back_loses_no_login() {
+    let computer = Computer::new();
+    let store = computer.started();
+    store.turn_on(MASTER, MASTER).unwrap();
+    let backup = fs::read(&computer.vault).unwrap();
+    store.put(SCOPE, &profile("late", "l")).unwrap();
+    drop(store);
+    computer.keychain.put(SCOPE, &profile("late", "l")).unwrap();
+    computer.keychain.refuse_reads(true);
+    let store = computer.unlocked();
+    assert_eq!(password(&store, "late").as_deref(), Some("l"));
+    fs::write(&computer.vault, backup).unwrap();
+    computer.keychain.refuse_reads(false);
+    store.compare_again();
+    assert_eq!(password(&computer.keychain, "late").as_deref(), Some("l"));
+    assert_eq!(password(&computer.unlocked(), "late").as_deref(), Some("l"));
+}
+
+/// Another copy turns the vault off while this one unlocks it: nothing says
+/// afterwards that a vault is on.
+#[test]
+fn a_vault_turned_off_during_an_unlock_is_not_said_to_be_missing() {
+    let computer = Computer::new();
+    let first = computer.started();
+    first.put(SCOPE, &profile("core", "pw")).unwrap();
+    first.turn_on(MASTER, MASTER).unwrap();
+    let there = Arc::new(AtomicBool::new(true));
+    let second = computer.looking_for_a_keychain(&there, move || {
+        first.turn_off(MASTER).unwrap();
+        first.put(SCOPE, &profile("core", "new")).unwrap();
+    });
+    second.unlock(MASTER).unwrap();
+    assert!(!vault_missing(&computer.vault, &computer.record));
+    for store in [&second, &computer.started()] {
+        assert_eq!(password(store, "core").as_deref(), Some("new"));
+        assert_eq!(store.status(), VaultStatus::Off);
+    }
 }
 
 /// Two saves that leave the file looking the same, as on a file system that
