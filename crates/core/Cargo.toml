@@ -163,6 +163,9 @@ signature = "3"
 # The certificates of the in-process TLS telnet device (#133), made at run
 # time: a test authority, device certificates it signs, self-signed ones.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The RSA keys of its old certificates, of a size `ring` neither makes nor
+# signs with (#498). Already in the tree through russh.
+rsa = "0.10"
 
 # Items written by another program, or before the app's attribute, in the
 # keychain tests (#97): the same crate the store uses.

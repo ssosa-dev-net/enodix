@@ -33,9 +33,14 @@
 //! is removed from the file. A certificate that a trusted authority did
 //! sign but that is wrong (another name, expired, revoked) is refused:
 //! there is no switch to ignore certificate errors.
+//!
+//! A certificate whose RSA key rustls cannot use (under 2048 bits, #498) is
+//! refused before any question, a remembered one too: the handshake would
+//! fail whatever the user answers.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -365,6 +370,65 @@ fn name_text(mut name: &[u8]) -> String {
     }
 }
 
+/// The RSA keys `ring` takes signatures of, in bits. It rounds the length up
+/// to whole bytes, so a key of 2047 bits passes.
+const RSA_BITS: std::ops::RangeInclusive<usize> = 2048..=8192;
+
+/// The length in bits of a certificate's RSA key, or `None` if its key is
+/// of another kind or cannot be read.
+fn rsa_key_bits(certificate: &[u8]) -> Option<usize> {
+    const INTEGER: u8 = 0x02;
+    const BIT_STRING: u8 = 0x03;
+    const OID: u8 = 0x06;
+    const SEQUENCE: u8 = 0x30;
+    /// The version, which a version 1 certificate leaves out.
+    const VERSION: u8 = 0xa0;
+    const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    let expect = |wanted: u8, input| {
+        element(input).and_then(|(tag, inner, rest)| (tag == wanted).then_some((inner, rest)))
+    };
+    let (certificate, _) = expect(SEQUENCE, certificate)?;
+    let (mut fields, _) = expect(SEQUENCE, certificate)?;
+    if let Some((_, rest)) = expect(VERSION, fields) {
+        fields = rest;
+    }
+    // The serial number, signature algorithm, issuer, validity and subject.
+    for _ in 0..5 {
+        (_, _, fields) = element(fields)?;
+    }
+    let (key_info, _) = expect(SEQUENCE, fields)?;
+    let (algorithm, key) = expect(SEQUENCE, key_info)?;
+    let (oid, _) = expect(OID, algorithm)?;
+    if oid != RSA_ENCRYPTION {
+        return None;
+    }
+    let (key, _) = expect(BIT_STRING, key)?;
+    // The first byte counts the unused bits: none.
+    let (key, _) = expect(SEQUENCE, key.strip_prefix(&[0])?)?;
+    let (modulus, _) = expect(INTEGER, key)?;
+    let zeros = modulus.iter().take_while(|byte| **byte == 0).count();
+    let modulus = &modulus[zeros..];
+    let first = modulus.first()?;
+    Some(modulus.len() * 8 - first.leading_zeros() as usize)
+}
+
+/// What to tell the user about a certificate whose RSA key cannot be used,
+/// whoever vouches for it; `None` if its key is no obstacle.
+fn unusable_key(certificate: &[u8]) -> Option<String> {
+    let bits = rsa_key_bits(certificate)?;
+    let needed = if bits.next_multiple_of(8) < *RSA_BITS.start() {
+        "needs 2048 bits or more"
+    } else if bits > *RSA_BITS.end() {
+        "takes 8192 bits at most"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "this device's certificate has a {bits}-bit RSA key, and the app {needed}. \
+         Give the device a new certificate, or use its SSH port if it has one"
+    ))
+}
+
 /// What the device presented, and why it was refused.
 #[derive(Debug, Clone)]
 struct Refused {
@@ -382,6 +446,9 @@ struct Verifier {
     provider: Arc<CryptoProvider>,
     accepted: Vec<CertificateFingerprint>,
     refused: Arc<Mutex<Option<Refused>>>,
+    /// Set once a certificate was accepted: what fails after that is not
+    /// about finding TLS settings in common.
+    passed: Arc<AtomicBool>,
 }
 
 impl ServerCertVerifier for Verifier {
@@ -404,16 +471,21 @@ impl ServerCertVerifier for Verifier {
             // No authority at all: none vouches for it.
             None => Err(CertificateError::UnknownIssuer.into()),
         };
-        let error = match checked {
-            Ok(verified) => return Ok(verified),
-            Err(error) => error,
-        };
-        if self
+        let accepted = self
             .accepted
-            .contains(&CertificateFingerprint::of(end_entity))
-        {
-            return Ok(ServerCertVerified::assertion());
-        }
+            .contains(&CertificateFingerprint::of(end_entity));
+        let error = match checked {
+            Err(error) if !accepted => error,
+            // The handshake would fail on the key: refused here, with the
+            // certificate at hand to say why.
+            _ if unusable_key(end_entity).is_some() => {
+                CertificateError::ApplicationVerificationFailure.into()
+            }
+            checked => {
+                self.passed.store(true, Ordering::Relaxed);
+                return Ok(checked.unwrap_or_else(|_| ServerCertVerified::assertion()));
+            }
+        };
         *self
             .refused
             .lock()
@@ -490,7 +562,7 @@ pub(super) async fn handshake(
 ) -> Result<TlsStream, Failure> {
     let name = ServerName::try_from(host.trim().to_owned()).map_err(|_| {
         OpenError::Tls(format!(
-            "{host:?} is not a host name or address a certificate can be checked against"
+            "\"{host}\" is not a host name or address a certificate can be checked against"
         ))
     })?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -506,11 +578,13 @@ pub(super) async fn handshake(
         )
     };
     let refused = Arc::new(Mutex::new(None));
+    let passed = Arc::new(AtomicBool::new(false));
     let verifier = Verifier {
         chains,
         provider: provider.clone(),
         accepted: trust.remembered.iter().chain(once).cloned().collect(),
         refused: refused.clone(),
+        passed: passed.clone(),
     };
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -535,7 +609,10 @@ pub(super) async fn handshake(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     let Some(refused) = refused else {
-        return Err(Failure::Failed(OpenError::Tls(handshake_failure(&error))));
+        let passed = passed.load(Ordering::Relaxed);
+        return Err(Failure::Failed(OpenError::Tls(handshake_failure(
+            &error, passed,
+        ))));
     };
     Err(judge(refused, host, port, trust))
 }
@@ -543,8 +620,7 @@ pub(super) async fn handshake(
 /// What to do about a certificate the verifier refused.
 fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
     let presented = CertificateFingerprint::of(&refused.certificate);
-    let reason = certificate_problem(&refused.error);
-    if let Some(stored) = &trust.remembered {
+    if let Some(stored) = trust.remembered.as_ref().filter(|s| **s != presented) {
         return Failure::Failed(OpenError::CertificateChanged {
             host: host.to_owned(),
             port,
@@ -552,6 +628,10 @@ fn judge(refused: Refused, host: &str, port: u16, trust: &Trust) -> Failure {
             presented: presented.to_string(),
         });
     }
+    if let Some(problem) = unusable_key(&refused.certificate) {
+        return Failure::Failed(OpenError::Tls(problem));
+    }
+    let reason = certificate_problem(&refused.error);
     if let Some(file) = &trust.ca_file {
         return Failure::Failed(OpenError::Tls(format!(
             "the device's certificate is not valid ({reason}), checked against the CA file {}",
@@ -619,10 +699,14 @@ fn leads_to_authority(refused: &Refused, roots: &RootCertStore) -> bool {
         })
 }
 
+/// What is said of a certificate refused for a reason with no words here:
+/// never the library's name for it (#498).
+const UNKNOWN_PROBLEM: &str = "it did not pass one of the checks made on certificates";
+
 /// What is wrong with a certificate, for the user.
 fn certificate_problem(error: &rustls::Error) -> String {
     let rustls::Error::InvalidCertificate(error) = error else {
-        return error.to_string();
+        return UNKNOWN_PROBLEM.into();
     };
     match error {
         CertificateError::UnknownIssuer => {
@@ -643,32 +727,61 @@ fn certificate_problem(error: &rustls::Error) -> String {
             expected,
             presented,
         } => {
-            let names = if presented.is_empty() {
+            let names: Vec<String> = presented
+                .iter()
+                .filter_map(|name| plain_name(name))
+                // The device's words, shown in the app's sentence (#345).
+                .map(|name| super::device_text(name, super::MAX_DEVICE_NAME, false))
+                .collect();
+            let names = if names.is_empty() {
                 "no name or address".to_owned()
             } else {
-                presented
-                    .iter()
-                    // The device's words, shown in the app's sentence (#345).
-                    .map(|name| super::device_text(plain_name(name), super::MAX_DEVICE_NAME, false))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                names.join(", ")
             };
             format!("it is for {names}, not {}", expected.to_str())
         }
         CertificateError::Revoked => "it has been revoked".into(),
-        CertificateError::BadSignature => "its signature is not valid".into(),
+        // `ring` refuses a signature by a key that is too small the same way.
+        CertificateError::BadSignature => "its signature is not valid, or the authority that \
+            signed it has an RSA key under 2048 bits"
+            .into(),
+        #[allow(deprecated)]
+        CertificateError::UnsupportedSignatureAlgorithm
+        | CertificateError::UnsupportedSignatureAlgorithmContext { .. }
+        | CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+            "it is signed in a way the app does not accept, such as with SHA-1 or MD5".into()
+        }
+        CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
+            "it is not meant for a server".into()
+        }
+        CertificateError::UnhandledCriticalExtension => {
+            "it has a critical extension the app does not know".into()
+        }
         CertificateError::BadEncoding => "it cannot be read".into(),
-        other => format!("{other:?}"),
+        CertificateError::Other(other) => match other.0.downcast_ref::<webpki::Error>() {
+            Some(webpki::Error::CaUsedAsEndEntity) => {
+                "it is marked as a certificate authority's own certificate".into()
+            }
+            Some(webpki::Error::UnsupportedCertVersion) => {
+                "it is not an X.509 version 3 certificate, the only kind the app can check: give \
+                 the device a new certificate, or use its SSH port if it has one"
+                    .into()
+            }
+            _ => UNKNOWN_PROBLEM.into(),
+        },
+        _ => UNKNOWN_PROBLEM.into(),
     }
 }
 
 /// A name a certificate is for, as webpki writes it (`DnsName("r1.lab")`,
 /// `IpAddress(192.0.2.1)`), the way the user would: `r1.lab`, `192.0.2.1`.
-fn plain_name(written: &str) -> &str {
+/// `None` for the kinds no device is reached by, which webpki writes as
+/// `Unsupported(0x01)` (an email address) or `DirectoryName`.
+fn plain_name(written: &str) -> Option<&str> {
     ["DnsName(", "IpAddress(", "UniformResourceIdentifier("]
         .iter()
         .find_map(|kind| written.strip_prefix(kind)?.strip_suffix(')'))
-        .map_or(written, |inner| inner.trim_matches('"'))
+        .map(|inner| inner.trim_matches('"'))
 }
 
 /// A day as the user reads it, in UTC.
@@ -682,32 +795,67 @@ fn date(time: UnixTime) -> String {
         )
 }
 
-/// Why a handshake failed that never got as far as the certificate.
-fn handshake_failure(error: &std::io::Error) -> String {
-    use rustls::{AlertDescription, PeerIncompatible};
-    let tls = error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>());
-    match tls {
-        Some(
-            rustls::Error::PeerIncompatible(
-                PeerIncompatible::ServerDoesNotSupportTls12Or13
-                | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
-            )
-            | rustls::Error::AlertReceived(AlertDescription::ProtocolVersion),
-        ) => "the device does not offer TLS 1.2 or newer, and older versions are refused".into(),
-        Some(rustls::Error::InvalidMessage(_)) => format!(
-            "the device does not answer in TLS (a plain telnet port?): {}",
-            tls.map(ToString::to_string).unwrap_or_default()
-        ),
-        Some(error) => format!("the TLS handshake failed: {error}"),
-        None => match error.kind() {
+/// Why a handshake failed other than on the certificate itself, for the
+/// user: never in the library's own names for it (#498). `passed`: the
+/// device's certificate had been accepted by then.
+fn handshake_failure(error: &std::io::Error, passed: bool) -> String {
+    use rustls::{AlertDescription, Error, PeerIncompatible};
+    let Some(tls) = error.get_ref().and_then(|e| e.downcast_ref::<Error>()) else {
+        return match error.kind() {
             std::io::ErrorKind::UnexpectedEof
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::ConnectionAborted => {
                 "the device closed the connection during the TLS handshake".into()
             }
             _ => format!("the TLS handshake failed: {error}"),
-        },
+        };
+    };
+    match tls {
+        Error::PeerIncompatible(
+            PeerIncompatible::ServerDoesNotSupportTls12Or13
+            | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+        )
+        | Error::AlertReceived(AlertDescription::ProtocolVersion) => {
+            "the device does not offer TLS 1.2 or newer, and older versions are refused. \
+             Update the device or its TLS settings, or use its SSH port if it has one"
+                .into()
+        }
+        Error::AlertReceived(
+            AlertDescription::HandshakeFailure
+            | AlertDescription::CertificateRequired
+            | AlertDescription::BadCertificate,
+        ) if passed => "the device refused the connection after its certificate was accepted. \
+            It may ask for a certificate from this computer, which the app cannot give"
+            .into(),
+        Error::AlertReceived(
+            AlertDescription::HandshakeFailure | AlertDescription::InsufficientSecurity,
+        )
+        | Error::PeerIncompatible(_) => {
+            "the device and the app have no TLS settings in common. The device may offer only \
+             old ones (RSA key exchange, TLS 1.0 or 1.1), or have a kind of certificate key the \
+             app cannot use. Update the device or its TLS settings, or use its SSH port if it has one"
+                .into()
+        }
+        Error::AlertReceived(alert) => format!(
+            "the device refused the connection during the TLS handshake (TLS alert {})",
+            u8::from(*alert)
+        ),
+        Error::InvalidMessage(_) => {
+            "the device does not answer in TLS (a plain telnet port?)".into()
+        }
+        Error::InvalidCertificate(_) => "the device's signature in the TLS handshake could not \
+            be checked against the certificate it showed. Give the device a new certificate, or \
+            use its SSH port if it has one"
+            .into(),
+        Error::PeerMisbehaved(_)
+        | Error::InappropriateMessage { .. }
+        | Error::InappropriateHandshakeMessage { .. } => {
+            "the device's answers in the TLS handshake do not follow the protocol".into()
+        }
+        // The library's sentences, which hold no names of its own.
+        Error::DecryptError | Error::NoCertificatesPresented | Error::PeerSentOversizedRecord => {
+            format!("the TLS handshake failed: {tls}")
+        }
+        _ => "the TLS handshake failed".into(),
     }
 }

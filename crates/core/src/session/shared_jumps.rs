@@ -59,6 +59,7 @@ use tokio::sync::{mpsc, watch};
 use super::hop_channel::HopCut;
 use super::proxy_command::{CommandGuard, ProxyCommandKey};
 use super::ssh::{self, Client};
+use super::unread::UnreadLimits;
 use super::{
     agent, JumpHost, NegotiatedAlgorithms, OpenError, Prompter, Proxy, SecurityKeyFailure,
     SessionEvent, SshAgent, SshAuth,
@@ -135,32 +136,6 @@ impl JumpSharing {
 impl Default for JumpSharing {
     fn default() -> Self {
         Self::for_minutes(DEFAULT_JUMP_GRACE_MINUTES)
-    }
-}
-
-/// How much output of one connection through a shared jump host may wait
-/// unread (telnet and raw TCP have no window of their own that would stop
-/// the device, and a queue that is full would stop every other session of
-/// the jump host's connection).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnreadLimits {
-    /// Past this, a connection nothing was read from for `stalled` ends.
-    pub limit: usize,
-    pub stalled: Duration,
-    /// Past this it ends, however it is read.
-    pub most: usize,
-    /// Past this over all connections, one past `limit` ends.
-    pub total: usize,
-}
-
-impl Default for UnreadLimits {
-    fn default() -> Self {
-        Self {
-            limit: 32 * 1024 * 1024,
-            stalled: Duration::from_secs(60),
-            most: 256 * 1024 * 1024,
-            total: 512 * 1024 * 1024,
-        }
     }
 }
 

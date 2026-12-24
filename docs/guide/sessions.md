@@ -1415,6 +1415,15 @@ hosts, with no second login), and closes them when it ends.
   (or the host the forward names, as this computer reaches it). Use it to
   let a device fetch a file from a web server on your computer.
 
+A program may read more slowly than the device sends: what it has not read
+yet waits in the app, and it gets all of it. The app cannot slow the device
+down meanwhile, so there is a limit. A connection ends when more than 32 MiB
+wait (8 MiB for a remote forward) and the program reads nothing for a minute,
+or when more than 256 MiB wait, however it reads. When more than 512 MiB wait
+over all of the session's forwards, those past their first limit end too. The
+program then sees a connection reset, never an ordinary end, and the list
+under **Forwarding n** says why.
+
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
 connection through it failed if one did ("the device could not reach
@@ -1960,7 +1969,7 @@ The device's certificate is checked before anything is sent:
 
 - It must be signed by a certificate authority this computer trusts and be
   for the host's address as the workspace writes it (a name, or an IP
-  address the certificate lists). Only TLS 1.2 and 1.3 are used.
+  address the certificate lists).
 - **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
   authorities, for console servers whose certificates a private authority
   signs: only those authorities are trusted for the host then. A relative
@@ -1984,6 +1993,44 @@ The device's certificate is checked before anything is sent:
 - Anything else wrong with a certificate an authority signed (another name,
   expired) refuses the connection with the reason. There is no switch to
   ignore certificate errors. See [Trust](../trust.md#telnet-over-tls).
+
+Old console servers may not get that far. The app refuses these, says so,
+and has no setting to allow them:
+
+- A certificate with an RSA key under 2048 bits. It is refused without a
+  question, also when you trusted it before.
+- A certificate that is not X.509 version 3, as very old tools made them.
+- A device with only TLS 1.1 or older, or with TLS 1.2 and only RSA key
+  exchange (`AES128-SHA` and the like): TLS 1.2 needs ECDHE.
+
+Give the device a new certificate, or update it. If it has an SSH port, use
+that instead.
+
+If you can do neither, a [proxy command](#proxy-commands) can speak TLS in
+the app's place, with OpenSSL on this computer. Turn **Telnet over TLS** off
+for the host, set its **Port** to the device's TLS port, and set **Proxy
+command** to:
+
+    openssl s_client -quiet -verify_quiet -connect %h:%p
+
+Write `[%h]:%p` for an IPv6 address.
+
+**This does not check the certificate**: anyone on the path to the device
+could stand in for it and read the password you type. To accept only the
+device's own self-signed certificate:
+
+1. Save the certificate to a PEM file and compare its fingerprint with the
+   device's.
+2. Put `-verify 1 -verify_return_error -CAfile` and the file's full path
+   before `-connect`.
+
+This check also refuses a certificate that has expired. If the certificate
+has an RSA key under 2048 bits, or the device stops at TLS 1.0 or 1.1, also
+add `-cipher DEFAULT@SECLEVEL=0`, which lets weak encryption through.
+
+The header says **Unencrypted**, as the app cannot see the TLS. This was
+tried with OpenSSL 3.0 on Linux, against OpenSSL's own test server and not a
+real console server.
 
 ## Old equipment
 

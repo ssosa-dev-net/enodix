@@ -1,11 +1,11 @@
 <script lang="ts">
   // Setting up the app's own Python environment: the Python found and where
   // the environment goes, the libraries to tick, then a confirmation listing
-  // the packages asked for (and saying that what they need comes with them
-  // from the package index, unlisted and unpinned, and pip with the
-  // environment); nothing is installed before "Install". The setup's output streams in while it runs. A tab of its
-  // own (#73; one at a time); closing the tab while the setup runs cancels
-  // it.
+  // the packages asked for (and saying that what they need comes with them,
+  // at the versions the app was tested with and checked by hash, and pip
+  // with the environment); nothing is installed before "Install". The
+  // setup's output streams in while it runs. A tab of its own (#73; one at a
+  // time); closing the tab while the setup runs cancels it.
   import { onDestroy } from "svelte";
   import {
     cancelSetup,
@@ -186,9 +186,10 @@
       </ul>
       <p class="hint" data-python-install-note>
         {#if plan.installs.some((planned) => planned.source.kind === "index")}
-          These are the packages asked for. pip also installs, from the package
-          index, the packages each of them needs (for NAPALM, dozens), which are
-          not listed here, all at their newest versions: nothing is pinned.
+          These are the packages asked for. pip also installs the packages each
+          of them needs (for NAPALM, dozens), which are not listed here. All of
+          them are installed at the versions this app was tested with, and pip
+          refuses a file that is not the listed one.
         {/if}
         The environment also gets pip itself, as every new Python environment does.
       </p>

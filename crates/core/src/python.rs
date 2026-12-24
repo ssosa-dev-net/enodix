@@ -7,7 +7,7 @@
 //!
 //! - **The app's own environment** ([`Setup::Managed`]): [`SetupOffer::find`]
 //!   looks for a Python 3.10 or newer on the system ([`system_candidates`];
-//!   3.11 or newer for a Windows ARM64 Python, [`setup_minimum`]),
+//!   3.12 or newer for a Windows ARM64 Python, [`setup_minimum`]),
 //!   the user ticks the libraries wanted ([`Library`]), and
 //!   [`SetupOffer::plan`] lists everything that will be installed
 //!   ([`SetupPlan::installs`]): the app's own package from the wheel shipped
@@ -152,16 +152,18 @@ pub const WINDOWS_ARM64: &str = "win-arm64";
 
 /// The oldest Python the app's own environment can be made from, for an
 /// interpreter of `platform` (`sysconfig.get_platform()`, `None` when the
-/// check did not say): [`MIN_VERSION`], except 3.11 for a Windows ARM64
-/// Python. The setup installs only wheels, and the cryptography wheels for
+/// check did not say): [`MIN_VERSION`], except 3.12 for a Windows ARM64
+/// Python. The setup installs only wheels, and the PyYAML wheels for
 /// Windows ARM64 (the version `python/constraints.txt` pins, which
-/// Netmiko and NAPALM need) start at CPython 3.11 (#172); with 3.10, pip
-/// would fail late with a resolver error.
+/// Netmiko and NAPALM need) start at CPython 3.12 (#501; cryptography's at
+/// 3.11, #172); with an older one, pip would fail late with a resolver
+/// error. `npm run python:pins` checks that every version from here on has
+/// its wheels.
 pub fn setup_minimum(platform: Option<&str>) -> PythonVersion {
     if platform == Some(WINDOWS_ARM64) {
         PythonVersion {
             major: 3,
-            minor: 11,
+            minor: 12,
             patch: 0,
         }
     } else {
@@ -431,12 +433,12 @@ pub enum FindError {
 
 const MIN_VERSION_SHORT: &str = "3.10";
 
-/// Why a Windows ARM64 Python needs 3.11, in the setup's messages.
-const WINDOWS_ARM64_REASON: &str = "the cryptography package that Netmiko and NAPALM need has \
-     Windows ARM64 builds only for Python 3.11 and newer";
+/// Why a Windows ARM64 Python needs 3.12, in the setup's messages.
+const WINDOWS_ARM64_REASON: &str = "the PyYAML package that Netmiko and NAPALM need has \
+     Windows ARM64 builds only for Python 3.12 and newer";
 
 /// The first candidate that is new enough for the app's own environment:
-/// Python 3.10 or newer, 3.11 or newer for a Windows ARM64 Python
+/// Python 3.10 or newer, 3.12 or newer for a Windows ARM64 Python
 /// ([`setup_minimum`]).
 pub fn find_python(candidates: &[Candidate]) -> Result<Interpreter, FindError> {
     let mut too_old: Vec<String> = Vec::new();
@@ -760,8 +762,9 @@ pub enum InstallSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlannedInstall {
-    /// The package, as pip is given it (`nornir>=3.3,<4`, `netmiko`, or
-    /// the wheel's file name).
+    /// The package as asked for (`nornir>=3.3,<4`, `netmiko`), or the
+    /// wheel's file name. A library is installed at the version and with
+    /// the hash [`CONSTRAINTS`] lists, and so is what it needs.
     pub name: String,
     pub source: InstallSource,
 }
@@ -797,7 +800,7 @@ pub struct SetupOffer {
 
 impl SetupOffer {
     /// Finds a Python new enough for the environment among `candidates`
-    /// ([`find_python`]: 3.10 or newer, 3.11 for Windows ARM64) and the wheel of
+    /// ([`find_python`]: 3.10 or newer, 3.12 for Windows ARM64) and the wheel of
     /// `app_version` in `wheel_folder`, for an environment in the folder
     /// `environment` (the app's: `DataFolders::python_environment`, since
     /// #128 in the local data folder). Installs nothing.
@@ -985,6 +988,9 @@ pub enum SetupError {
 /// app's package from the wheel (never the index) and the libraries from the
 /// index, checks the result and stores it as the choice in `data_folder`.
 /// `progress` hears each step and every output line.
+///
+/// pip refuses a library, or anything a library needs, whose file is not one
+/// [`CONSTRAINTS`] lists the hash of (#501).
 pub fn create_environment(
     plan: &SetupPlan,
     data_folder: &Path,
@@ -1002,7 +1008,16 @@ pub fn create_environment(
         all.extend(args.iter().map(|arg| arg.to_os_string()));
         all
     };
-    // The third part says whether pip installs from the index, pinned.
+    let from_index: Vec<&str> = plan
+        .installs
+        .iter()
+        .filter(|install| install.source == InstallSource::Index)
+        .map(|install| install.name.as_str())
+        .collect();
+    // Before anything is made: a wheel the app should have shipped.
+    let pinned = Pinned::for_libraries(&from_index);
+    let shipped = shipped_wheels(plan, &pinned)?;
+    // The last part says whether pip installs the pinned libraries.
     let mut steps: Vec<(String, &OsStr, Vec<OsString>, bool)> = vec![(
         format!(
             "{} the environment in {} with Python {}",
@@ -1034,26 +1049,29 @@ pub fn create_environment(
             InstallSource::Index => {}
         }
     }
-    let from_index: Vec<OsString> = plan
-        .installs
-        .iter()
-        .filter(|install| install.source == InstallSource::Index)
-        .map(|install| OsString::from(&install.name))
-        .collect();
     if !from_index.is_empty() {
-        let names: Vec<String> = from_index
-            .iter()
-            .map(|name| name.to_string_lossy().into_owned())
-            .collect();
-        let args: Vec<&OsStr> = from_index.iter().map(OsString::as_os_str).collect();
         steps.push((
-            format!("installing {} from the package index", names.join(", ")),
+            format!(
+                "installing {} from the package index",
+                from_index.join(", ")
+            ),
             interpreter,
-            pip(&args),
+            // Only what the list names, only the files it has the hash of,
+            // and only from wheels: a release without wheels for this
+            // Python fails at once instead of being built. What an
+            // environment has already is installed again: pip checks no
+            // hash of it (an older app version may have put it there).
+            pip(&[
+                OsStr::new("--force-reinstall"),
+                OsStr::new("--require-hashes"),
+                OsStr::new("--only-binary=:all:"),
+                OsStr::new("--requirement"),
+                OsStr::new(REQUIREMENTS_FILE),
+            ]),
             true,
         ));
     }
-    for (step, program, mut args, pinned) in steps {
+    for (step, program, args, libraries) in steps {
         progress(SetupProgress::Step {
             description: capitalised(&step),
         });
@@ -1061,23 +1079,15 @@ pub fn create_environment(
             step: step.clone(),
             reason: format!("no private folder to run it in could be made: {error}"),
         })?;
-        if pinned {
-            // Every library and what it needs at the version of
-            // `python/constraints.txt` (#98), and only from wheels: a
-            // release without wheels for this Python fails at once instead
-            // of being compiled. pyeapi (NAPALM's) has never had a wheel and
-            // is pure Python.
-            let constraints = folder.path().join("constraints.txt");
-            fs::write(&constraints, CONSTRAINTS).map_err(|error| SetupError::Failed {
-                step: step.clone(),
-                reason: format!("the library versions could not be written: {error}"),
-            })?;
-            args.extend([
-                OsString::from("--constraint"),
-                constraints.into_os_string(),
-                OsString::from("--only-binary=:all:"),
-                OsString::from("--no-binary=pyeapi"),
-            ]);
+        if libraries {
+            // pip runs in this folder, so the list names the wheels in it
+            // by their file names alone.
+            pinned
+                .write(folder.path(), &shipped)
+                .map_err(|error| SetupError::Failed {
+                    step: step.clone(),
+                    reason: format!("the list of library versions could not be written: {error}"),
+                })?;
         }
         let mut command = quiet_command(program, folder.path());
         command.args(&args).env("PIP_NO_INPUT", "1");
@@ -1120,6 +1130,159 @@ pub fn create_environment(
         .save(data_folder)
         .map_err(|error| SetupError::NotSaved(error.to_string()))?;
     Ok(checked)
+}
+
+/// The exact version of every library the setup installs, and of what they
+/// need, with the SHA-256 of each file of that version and, after `# via`,
+/// what needs it (`python/constraints.txt`, made by `npm run python:pins`;
+/// #98, #501). The Python bridge's tests install with the same file.
+pub const CONSTRAINTS: &str = include_str!("../../../python/constraints.txt");
+
+/// The list pip installs the libraries from, in the step's own folder.
+const REQUIREMENTS_FILE: &str = "requirements.txt";
+
+/// Packages of [`CONSTRAINTS`] that the app ships a wheel of, beside its
+/// own, because the index has none and pip would run their build code:
+/// NAPALM's pyeapi (`scripts/pyeapi-wheel.mjs`). Their hash is the shipped
+/// wheel's.
+const SHIPPED: [&str; 1] = ["pyeapi"];
+
+/// The entries of [`CONSTRAINTS`] that some libraries need.
+struct Pinned(Vec<Pin>);
+
+/// An entry of [`CONSTRAINTS`]. A package can have two, for different
+/// Python versions.
+struct Pin {
+    name: &'static str,
+    version: &'static str,
+    /// Its lines as they are: version, condition and hashes.
+    text: &'static str,
+    /// The packages that need it.
+    via: Vec<&'static str>,
+}
+
+impl Pin {
+    /// The file name of the wheel the app ships, for a [`SHIPPED`] package.
+    fn shipped_wheel(&self) -> Option<String> {
+        SHIPPED
+            .contains(&self.name)
+            .then(|| format!("{}-{}-py3-none-any.whl", self.name, self.version))
+    }
+}
+
+/// Every entry of [`CONSTRAINTS`].
+fn pins() -> Vec<Pin> {
+    // An entry begins at a line that is neither indented nor a comment.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in CONSTRAINTS.split_inclusive('\n') {
+        if line.starts_with(|first: char| first.is_ascii_alphanumeric()) {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    let ends = starts.iter().skip(1).copied().chain([at]);
+    starts
+        .iter()
+        .zip(ends)
+        .filter_map(|(&start, end)| {
+            let text = &CONSTRAINTS[start..end];
+            let (name, rest) = text.split_once("==")?;
+            let version = rest.split([' ', ';', '\\', '\r', '\n']).next()?;
+            let via = text
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix('#'))
+                // `# via one`, or `# via` and one on each line after it.
+                .map(|note| note.trim().trim_start_matches("via ").trim())
+                .filter(|needed_by| !matches!(*needed_by, "" | "via"))
+                .collect();
+            Some(Pin {
+                name,
+                version,
+                text,
+                via,
+            })
+        })
+        .collect()
+}
+
+impl Pinned {
+    /// What `libraries` (as [`Library::requirement`] writes them) and
+    /// everything they need are installed at.
+    fn for_libraries(libraries: &[&str]) -> Self {
+        let mut wanted: Vec<&str> = libraries
+            .iter()
+            .filter_map(|library| library.split(['>', '<', '=', '!', '~']).next())
+            .map(str::trim)
+            .collect();
+        let mut left = pins();
+        let mut needed = Vec::new();
+        loop {
+            let (found, others): (Vec<Pin>, Vec<Pin>) = left.into_iter().partition(|pin| {
+                wanted.contains(&pin.name) || pin.via.iter().any(|name| wanted.contains(name))
+            });
+            left = others;
+            if found.is_empty() {
+                return Self(needed);
+            }
+            wanted.extend(found.iter().map(|pin| pin.name));
+            needed.extend(found);
+        }
+    }
+
+    /// Writes pip's list into `folder`, with a copy of each of the
+    /// `shipped` wheels it names.
+    fn write(&self, folder: &Path, shipped: &[PathBuf]) -> io::Result<()> {
+        for wheel in shipped {
+            if let Some(name) = wheel.file_name() {
+                fs::copy(wheel, folder.join(name))?;
+            }
+        }
+        let mut list = String::new();
+        for pin in &self.0 {
+            match pin.shipped_wheel() {
+                // The wheel's path in place of `name==version`; pip checks
+                // its hash like any other file's.
+                Some(wheel) => {
+                    let requirement = format!("{}=={}", pin.name, pin.version);
+                    list.push_str(&pin.text.replacen(&requirement, &format!("./{wheel}"), 1));
+                }
+                None => list.push_str(pin.text),
+            }
+        }
+        fs::write(folder.join(REQUIREMENTS_FILE), list)
+    }
+}
+
+/// Where the wheels of [`SHIPPED`] packages that `pinned` has are: in the
+/// folder of the app's own.
+fn shipped_wheels(plan: &SetupPlan, pinned: &Pinned) -> Result<Vec<PathBuf>, SetupError> {
+    let folder = plan
+        .installs
+        .iter()
+        .find_map(|install| match &install.source {
+            InstallSource::Wheel { path } => path.parent(),
+            InstallSource::Index => None,
+        })
+        .unwrap_or(Path::new(""));
+    let mut wheels = Vec::new();
+    for pin in &pinned.0 {
+        let Some(name) = pin.shipped_wheel() else {
+            continue;
+        };
+        let wheel = folder.join(&name);
+        if !wheel.is_file() {
+            return Err(SetupError::Failed {
+                step: format!("looking for the app's copy of {}", pin.name),
+                reason: format!(
+                    "{name} is not in {}, where the app ships it. Reinstall the app",
+                    folder.display()
+                ),
+            });
+        }
+        wheels.push(wheel);
+    }
+    Ok(wheels)
 }
 
 fn capitalised(text: &str) -> String {
@@ -1182,11 +1345,6 @@ pub(crate) fn leave_the_bundle(command: &mut Command) {
 /// if the name is taken, so it is never a folder someone else made; on
 /// Unix it is made for its owner alone (0700). On Windows the temp folder
 /// is the user's own, and the new folder inherits its access.
-/// The exact version of every library the setup installs, and of what
-/// they need (`python/constraints.txt`, made by `npm run python:pins`;
-/// #98). The tests install with the same file.
-pub const CONSTRAINTS: &str = include_str!("../../../python/constraints.txt");
-
 pub(crate) struct RunFolder(PathBuf);
 
 impl RunFolder {

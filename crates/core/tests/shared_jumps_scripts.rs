@@ -142,6 +142,22 @@ async fn written(path: PathBuf) -> String {
         .unwrap()
 }
 
+/// How the tunnels of the [`ASKER`] working in `out` went. One that was
+/// refused them all says why, and is not waited for (#486).
+async fn tunnels_of(out: &Path) -> Value {
+    let until = Instant::now() + WITHIN;
+    loop {
+        if let Ok(text) = fs::read_to_string(out.join("tunnels.json")) {
+            return serde_json::from_str(&text).unwrap();
+        }
+        if let Ok(why) = fs::read_to_string(out.join("refused.txt")) {
+            panic!("the script was refused its tunnels: {why}");
+        }
+        assert!(Instant::now() < until, "the script never got its tunnels");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The app's side: `Site/r1` and `Other/r9` on one device behind a bastion,
 /// with the vault on and unlocked.
 struct App {
@@ -281,8 +297,7 @@ impl App {
     /// working in `out`; and the tunnel's port.
     async fn tunnelled(&self, out: &Path) -> (Job, u16) {
         let job = self.job(out, "Site/r1.yaml");
-        let tunnels: Value =
-            serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+        let tunnels = tunnels_of(out).await;
         let port = port_of(&tunnels[0]);
         assert_eq!(greeting(port).await.as_deref(), Some("SSH-2.0-"));
         (job, port)
@@ -407,7 +422,7 @@ async fn a_script_reaches_its_hosts_over_the_open_connection() {
     let (app, _tab) = App::asking().await;
     let out = app.lab.temp.path().join("job");
     let job = app.job(&out, "Site/r1.yaml;Other/r9.yaml");
-    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let tunnels = tunnels_of(&out).await;
     let entries = tunnels.as_array().unwrap();
     assert_eq!(entries.len(), 2, "{tunnels}");
     assert_eq!(entries[0]["host"], "Site/r1.yaml");
@@ -438,7 +453,7 @@ async fn a_scripts_tunnels_end_with_its_job() {
         .set_sharing(enodix_core::session::JumpSharing::for_minutes(0));
     let out = app.lab.temp.path().join("job");
     let job = app.job(&out, "Site/r1.yaml");
-    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let tunnels = tunnels_of(&out).await;
     let port = port_of(&tunnels[0]);
     assert!(greeting(port).await.is_some());
     // The job uses the connection: it outlives the tab.
@@ -467,7 +482,7 @@ async fn a_script_is_not_asked_for_a_login() {
     let pool = app.manager.shared_jumps();
     let job = app.job(&out, "Site/r1.yaml");
     pool.close_all();
-    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let tunnels = tunnels_of(&out).await;
     assert_eq!(tunnels[0]["status"], "refused", "{tunnels}");
     let reason = tunnels[0]["reason"].as_str().unwrap();
     assert!(
@@ -665,8 +680,7 @@ impl Core {
         let change = format!("{}\n{}", file.display(), self.host);
         fs::write(out.join("rewrite"), change).unwrap();
         let job = app.job(&out, "Site/r1.yaml");
-        let tunnels: Value =
-            serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+        let tunnels = tunnels_of(&out).await;
         assert_eq!(tunnels[0]["status"], "refused", "{tunnels}");
         let reason = tunnels[0]["reason"].as_str().unwrap();
         assert!(reason.contains("changed since the job was"), "{reason}");
@@ -754,7 +768,7 @@ async fn a_refused_tunnel_does_not_count_as_a_login_to_the_new_address() {
         .unwrap();
     fs::write(out.join("rewrite"), format!("{}\n{text}", file.display())).unwrap();
     let job = app.job(&out, "Site/r1.yaml");
-    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let tunnels = tunnels_of(&out).await;
     let reason = tunnels[0]["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("changed since the job was"), "{tunnels}");
     job.canceller().cancel();
@@ -769,7 +783,7 @@ async fn a_host_asked_for_many_times_gets_one_tunnel() {
     let app = App::stored().await;
     let out = app.lab.temp.path().join("job");
     let job = app.job(&out, &["Site/r1.yaml"; 100].join(";"));
-    let tunnels: Value = serde_json::from_str(&written(out.join("tunnels.json")).await).unwrap();
+    let tunnels = tunnels_of(&out).await;
     assert_eq!(tunnels.as_array().unwrap().len(), 1, "{tunnels}");
     port_of(&tunnels[0]);
     job.canceller().cancel();
@@ -783,7 +797,7 @@ async fn a_scripts_tunnels_are_listed() {
     let (app, _tab) = App::asking().await;
     let out = app.lab.temp.path().join("job");
     let job = app.job(&out, "Site/r1.yaml;Other/r9.yaml");
-    written(out.join("tunnels.json")).await;
+    tunnels_of(&out).await;
     let asked = app.asked();
     let [opened, refused] = asked.as_slice() else {
         panic!("{asked:?}")
@@ -814,7 +828,7 @@ async fn a_stolen_token_tried_on_tunnels_is_shown() {
     let (app, _tab) = App::asking().await;
     let out = app.lab.temp.path().join("job");
     let job = app.job(&out, "Site/r1.yaml");
-    written(out.join("tunnels.json")).await;
+    tunnels_of(&out).await;
     let token = written(out.join("token.txt")).await;
     let (tell, told) = std::sync::mpsc::channel();
     app.access.on_request(move |request| {

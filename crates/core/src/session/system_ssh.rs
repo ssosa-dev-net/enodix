@@ -38,6 +38,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use russh::keys::PublicKey;
@@ -47,7 +48,7 @@ use super::local;
 use super::ssh::{open_jump_chain, JumpConnections};
 use super::{
     AgentKeyChoice, CloseReason, HostKeyDecision, HostKeyQuestion, JumpHost, Link, LocalTarget,
-    OpenError, QuestionId,
+    OpenError, QuestionId, Unread, UnreadLimits,
 };
 use crate::known_hosts::{HostKey, KnownHosts};
 
@@ -998,7 +999,7 @@ impl Route {
         let (shared, used_again) = chain.shared();
         link.goes_through(shared, used_again);
         Ok(Self {
-            chain: std::sync::Arc::new(chain),
+            chain: Arc::new(chain),
             host: target.host.host.clone(),
             port: target.host.port,
             timeout: jumps.connect_timeout,
@@ -1054,8 +1055,8 @@ impl OneConnection {
             // One connection: nothing more is accepted, but the port is
             // held until it ends (anything else connecting waits in the
             // backlog and is reset then).
-            let limit = crate::tunnel::DEFAULT_BUFFER_LIMIT;
-            let _ = crate::tunnel::pump_until(socket, channel, limit, dropped).await;
+            let unread = Unread::new(UnreadLimits::default(), Arc::default());
+            let _ = crate::tunnel::pump_until(socket, channel, unread, dropped).await;
             drop(listener);
         });
         Ok(Self {
