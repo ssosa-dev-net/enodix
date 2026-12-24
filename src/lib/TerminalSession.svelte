@@ -185,7 +185,6 @@
     openSession,
     newPasteId,
     reconnectFailure,
-    enableAutoReconnect,
     followLoginAnswers,
     restartAutoReconnect,
     stopAutoReconnect,
@@ -255,11 +254,6 @@
     role: Role | null;
     /** Its host's environment (the border colour) and paste line delay. */
     safety: PasteSafety;
-    /**
-     * Whether the session's host tries again by itself when the connection
-     * drops (its `auto_reconnect` setting, #24).
-     */
-    autoReconnect?: boolean;
     /** The session's name, as its tab shows it (for the paste question). */
     name: string;
     /** Whether this session is on screen (the tab its pane shows). */
@@ -344,7 +338,6 @@
     onsize,
     role,
     safety,
-    autoReconnect = false,
     name,
     shown,
     focused,
@@ -1003,7 +996,8 @@
       if (!retry) return;
       if (retry.seconds > 1) {
         retry = { ...retry, seconds: retry.seconds - 1 };
-      } else {
+      } else if (!movePending && !moved) {
+        // While it moves, the window it goes to counts on (#537).
         stopCountdown();
         // The automatic one follows no change of the host's address (#93).
         reconnect(true);
@@ -1019,11 +1013,6 @@
     } else {
       untrack(stopCountdown);
     }
-  });
-
-  /** Whether the session's host reconnects by itself, told to the core. */
-  $effect(() => {
-    if (session) void enableAutoReconnect(session.id, autoReconnect);
   });
 
   /** For reconnecting at the terminal's current size. */

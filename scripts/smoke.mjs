@@ -4314,6 +4314,8 @@ async function main() {
 
   await closingSessionWindows({ evaluate, screenshot, step });
 
+  await reconnectInSessionWindow({ evaluate, step });
+
   await crashedSessionWindow({ evaluate, devtools, step });
 
   await hungSessionWindow({ evaluate, devtools, step });
@@ -10530,6 +10532,79 @@ async function closingSessionWindows({ evaluate, screenshot, step }) {
   });
   if (live !== 0) fail(`after Close them, ${live} live in session windows`);
   step("Close them closed the session window and ended its session");
+}
+
+/**
+ * A session in a window of its own reconnects by itself (#537), though that
+ * window never read the workspace: after closingSessionWindows (lab-r9
+ * connected in the main window). lab-r9 gets `auto_reconnect` for the time
+ * of this step, moves out, loses its connection there and is docked back
+ * connected. (Not done beside the countdown's own steps: those run before
+ * `sessionWindows`, which counts on opening session-1.)
+ */
+async function reconnectInSessionWindow({ evaluate, step }) {
+  const file = join(workspace, "lab-r9.yaml");
+  const saved = readFileSync(file, "utf8");
+  const { root } = await invokeIn(evaluate, "workspace_current");
+  const setTo = (value) =>
+    until(`auto_reconnect ${value} on lab-r9`, async () => {
+      const settings = await invokeIn(evaluate, "settings_resolve", {
+        workspace: root,
+        item: { kind: "host", id: "lab-r9.yaml" },
+      });
+      return settings.auto_reconnect.value === value;
+    });
+  writeFileSync(file, `${saved.trimEnd()}\nauto_reconnect: true\n`);
+  try {
+    await setTo(true);
+    const window = await moveToNewWindow(evaluate, "lab-r9");
+    const there = window.evaluate;
+    await there(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
+    );
+    for (const char of "drop\r") {
+      const key =
+        char === "\r"
+          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+          : { key: char };
+      await window.devtools.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: char,
+        ...key,
+      });
+      await window.devtools.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        ...key,
+      });
+    }
+    await until("the countdown in the session window", () =>
+      there(
+        `!!document.querySelector(${JSON.stringify(`${SHOWN_SESSION} [data-auto-reconnect]`)})`,
+      ),
+    );
+    await until("lab-r9 reconnected by itself in its window", async () =>
+      (await tabsIn(there)).some(
+        (each) => each.name === "lab-r9" && each.state === "connected",
+      ),
+    );
+    await sessionAction(there, "dock", SHOWN_SESSION);
+    window.devtools.close();
+    await until("lab-r9 docked back, connected", async () =>
+      (await tabsIn(evaluate)).some(
+        (each) => each.name === "lab-r9" && each.state === "connected",
+      ),
+    );
+    await until(
+      "the session window closed",
+      async () => !(await windowOpen(window.label)),
+    );
+  } finally {
+    writeFileSync(file, saved);
+  }
+  await setTo(false);
+  step(
+    "a session moved to a window of its own reconnected there by itself after a lost connection",
+  );
 }
 
 /**
