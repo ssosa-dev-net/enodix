@@ -373,7 +373,7 @@ the line the device printed.
 ## Results
 
 Every run is kept on this computer, outside the workspace, until you delete
-it. Open a running job's **Open run**, or choose a past run under **Past
+it or it is older than [the days you chose](#deleting-old-runs). Open a running job's **Open run**, or choose a past run under **Past
 runs** in the **Jobs** view. Each device shows as done, failed (with the
 reason), not tried (after another one refused the password, see
 [A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
@@ -407,10 +407,40 @@ From a run you can:
 - **Delete…**: remove the run from disk.
 
 Output can contain whatever the device printed, passwords and keys included.
-Nothing is encrypted and nothing is deleted for you. Runs kept by versions
+Nothing is encrypted, and nothing is deleted for you unless you ask for it
+(below). Runs kept by versions
 before this one held your answers to secret-looking variables in their
 description file; the first start of this version removes them from those
 files (and says how many) and touches nothing else.
+
+### Deleting old runs
+
+What devices printed is safer gone than lying on the disk for years, and a
+schedule adds a run each time. In **Preferences**, under **Job runs**, set
+**Delete job runs after** to a number of days. It is 0 as it starts, which
+deletes nothing. If the number you type would delete runs at once, the app
+says how many and asks first.
+
+From then on, runs that ended more than that many days ago are deleted, with
+their output, when a workspace is opened, when a job ends in the app, and
+when `enodix-cli run` or `backup` runs (a schedule does). It counts for the
+runs of every workspace on this computer. It is a preference of this
+computer: a workspace cannot set it.
+
+These stay, whatever their age:
+
+- The newest run of each saved job, and of each schedule. If the newest did
+  not run at all, the newest that did stays as well.
+- In a workspace that is not the open one, the newest run of each thing that
+  was run on each target: the app does not know which jobs are saved there.
+  The same goes while the open workspace's `_jobs.yaml` has an error.
+- A run in which a password was refused, until a later run logs in with that
+  credential profile: a [schedule](#schedules) is held by it.
+- A run that is still going, and one whose description cannot be read.
+
+A run is matched to a saved job by its snippet or script, its target and its
+answers, so a job you have since changed to do something else no longer keeps
+its old runs. To keep a run for good, use **Save to…**.
 
 ## Saved jobs
 
@@ -791,7 +821,8 @@ Two things to know about the folders:
 - A device that stays silent for 60 seconds without showing its prompt fails;
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
-- Kept runs are not encrypted and are never pruned.
+- Kept runs are not encrypted, and are deleted by age only if you
+  [ask for it](#deleting-old-runs).
 - A saved job takes a snippet or a script, never a config backup, a file
   send or a file fetch.
 - A schedule runs a saved job that runs a snippet, or the config backup;

@@ -149,6 +149,8 @@ it, and the terminals in tabs and split panes.
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
+  **Job runs** there says after how many days job runs are deleted
+  ([Deleting old runs](jobs.md#deleting-old-runs)).
   Preferences also holds **Approvals on this computer**: what you allowed
   for good, each with **Take back**, and **Take all back…**
   ([Taking an approval back](sessions.md#taking-an-approval-back)).

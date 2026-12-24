@@ -97,6 +97,9 @@ export interface Preferences {
   configGitMaskSecrets: boolean;
   /** A configuration saved or copied out of the history is masked (#163). */
   configExportMaskSecrets: boolean;
+  /** Days a job run is kept after its end (#510); 0: until it is deleted by
+   * hand. */
+  runKeepDays: number;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
   /** What a terminal's bell does: nothing, mark a tab that is not shown, or
@@ -118,6 +121,7 @@ export interface Preferences {
 /** The core's limits (`enodix_core::preferences`), for the form. */
 export const FONT_SIZES = { min: 8, max: 36 } as const;
 export const MAX_SCROLLBACK = 100_000;
+export const MAX_RUN_KEEP_DAYS = 3650;
 export const PANEL_WIDTHS = {
   min: 200,
   max: 800,
@@ -173,6 +177,7 @@ export const preferences = $state({
     logSyslog: "",
     configGitMaskSecrets: true,
     configExportMaskSecrets: false,
+    runKeepDays: 0,
     colorScheme: "default",
     bell: "mark",
     customColors: {},

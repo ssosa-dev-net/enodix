@@ -425,6 +425,10 @@ not tried, and it exits with 1. It goes on once the profile is changed in the
 app, or once you run the job without `--scheduled` (or from the app) and a
 host accepts the password.
 
+If the app's **Delete job runs after** is set, `run` and `backup` also delete
+the kept runs older than that, except with `--plan`
+([Deleting old runs](jobs.md#deleting-old-runs)).
+
 A login kept in a secret manager is asked for when the run connects, with
 nobody there to unlock the manager or touch a key: its client has 30
 seconds, and a host whose login it does not give fails, saying why. Use a

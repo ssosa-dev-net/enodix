@@ -179,12 +179,13 @@ impl Policy {
             // Decided by a policy.
             check_for_updates,
             // To be decided by one in a later step of #176: how long the
-            // vault stays open, and where logs go.
+            // vault stays open, where logs go, and how long runs are kept.
             vault_lock_minutes: _,
             vault_lock_with_computer: _,
             log_folder: _,
             log_copy_folder: _,
             log_syslog: _,
+            run_keep_days: _,
             // No policy: how the program looks and is used.
             theme: _,
             font_family: _,
