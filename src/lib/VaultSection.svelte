@@ -7,6 +7,8 @@
   import { refreshProfiles } from "./profiles.svelte";
   import { changePreferences, preferences } from "./preferences.svelte";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
+  import { followUndecided, refreshUndecided } from "./undecided.svelte";
+  import UndecidedLogins from "./UndecidedLogins.svelte";
   import {
     changeVaultPassword,
     computerWatchStatus,
@@ -62,6 +64,7 @@
     const stop = onVaultChanged((value) => (status = value));
     return () => void stop.then((unlisten) => unlisten());
   });
+  $effect(followUndecided);
   vaultKeychain().then(
     (value) => (keychain = value),
     (failure) => (error = String(failure)),
@@ -142,6 +145,8 @@
         reason.kind === "wrongPassword"
           ? "That is not the master password."
           : reason.message;
+      // Refused perhaps as there are logins to choose, found only now.
+      void refreshUndecided();
     } finally {
       busy = false;
     }
@@ -269,6 +274,7 @@
       sessions stay connected, and a reconnect that needs a stored login asks
       for the master password first. The status line's Lock locks it now.
     </p>
+    <UndecidedLogins />
     {#if !mode && status === "unlocked"}
       <div class="buttons">
         <button type="button" data-vault="change" onclick={() => open("change")}

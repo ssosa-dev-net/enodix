@@ -154,6 +154,7 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
             "sftp_start",
             "tftp_start",
             "vault_change_password",
+            "vault_keep_logins",
             "vault_turn_off",
             "vault_turn_on",
             "vault_unlock",

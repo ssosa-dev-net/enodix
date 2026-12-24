@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, OtherLogins, ProfileAuth, ProfileDraft, ProfileError, Profiles,
-    ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AuthDraft, CredentialProfile,
+    CredentialStore, KdfParams, MemoryStore, OtherLogins, ProfileAuth, ProfileDraft, ProfileError,
+    Profiles, ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError,
     VaultStatus, VAULT_FILE, VAULT_LOCK_FILE,
 };
 use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::{HostId, Workspace};
-use support::credentials::{FailingStore, Failures, Gate, TOO_LARGE};
+use support::credentials::{cut_the_turn_on_short, FailingStore, Failures, Gate, TOO_LARGE};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
 use tempfile::TempDir;
 
@@ -649,6 +649,34 @@ fn crashed_while_turning_on(
     }
 }
 
+/// The same on the computer it happened on, whose record says so: what is in
+/// `keychain`, everything, is known to be the older copy. The folder has the
+/// record.
+fn turn_on_cut_short(
+    data: &DataFolder,
+    keychain: &FailingStore,
+    everything: &StoreContents,
+) -> TempDir {
+    let local = TempDir::new().unwrap();
+    let record = vault_record_file(local.path());
+    let before = MemoryStore::new();
+    filled_keychain(&before);
+    ActiveStore::new(Box::new(before), data.vault())
+        .with_record(&record)
+        .turn_on(MASTER, MASTER)
+        .unwrap();
+    cut_the_turn_on_short(&record);
+    for entry in &everything.profiles {
+        keychain.put(&entry.scope, &entry.profile).unwrap();
+    }
+    for entry in &everything.secrets {
+        keychain
+            .put_secret(&entry.scope, &entry.name, &entry.value)
+            .unwrap();
+    }
+    local
+}
+
 fn cheap() -> KdfParams {
     KdfParams {
         memory_kib: 8 * 1024,
@@ -678,13 +706,13 @@ fn copies_a_crash_left_in_the_keychain_are_removed_when_the_vault_is_next_unlock
 }
 
 #[test]
-fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
+fn a_keychain_entry_the_vault_lacks_is_moved_into_it() {
     let data = DataFolder::new();
     let keychain = FailingStore::new(Failures::default());
     let vault = StoreContents {
         profiles: vec![ScopedProfile {
             scope: SCOPE_A.into(),
-            profile: password_profile("core", "changed in the vault"),
+            profile: password_profile("Core", "pw"),
         }],
         secrets: Vec::new(),
     };
@@ -692,7 +720,7 @@ fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
         profiles: vec![
             ScopedProfile {
                 scope: SCOPE_A.into(),
-                profile: password_profile("core", "the old copy"),
+                profile: password_profile("core", "pw"),
             },
             ScopedProfile {
                 scope: SCOPE_B.into(),
@@ -713,7 +741,7 @@ fn a_keychain_entry_the_vault_lacks_is_moved_into_it_and_the_vaults_own_kept() {
     let reopened = unlocked(&data.vault());
     assert_eq!(
         reopened.get(SCOPE_A, "core").unwrap(),
-        Some(password_profile("core", "changed in the vault"))
+        Some(password_profile("Core", "pw"))
     );
     assert!(reopened.get(SCOPE_B, "only-here").unwrap().is_some());
     assert_eq!(value(&reopened, SCOPE_B, "token").as_deref(), Some("t"));
@@ -739,15 +767,17 @@ fn starting_over_removes_what_the_keychain_still_holds() {
     let data = DataFolder::new();
     let keychain = FailingStore::new(Failures::default());
     let everything = filled_keychain(&MemoryStore::new());
-    crashed_while_turning_on(&data, everything.clone(), &keychain, &everything);
+    let local = turn_on_cut_short(&data, &keychain, &everything);
+    let record = vault_record_file(local.path());
 
-    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault()).with_record(&record);
     store.start_over().unwrap();
     assert_eq!(store.status(), VaultStatus::Off);
     // The warning said every profile and secret goes: none comes back.
     assert!(keychain.held().is_empty(), "{:?}", keychain.held());
     assert!(store.contents().unwrap().is_empty());
     assert_eq!(data.files(), [LOCK_FILE]);
+    assert!(!record.exists());
 }
 
 #[test]
@@ -758,9 +788,10 @@ fn starting_over_keeps_the_vault_when_the_keychain_cannot_be_emptied() {
         ..Failures::default()
     });
     let everything = filled_keychain(&MemoryStore::new());
-    crashed_while_turning_on(&data, everything.clone(), &keychain, &everything);
+    let local = turn_on_cut_short(&data, &keychain, &everything);
+    let record = vault_record_file(local.path());
 
-    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault()).with_record(record);
     let error = store.start_over().unwrap_err();
     assert!(error.to_string().contains("keychain"), "{error}");
     assert_eq!(store.status(), VaultStatus::Locked);
@@ -1510,10 +1541,10 @@ fn a_keychain_failing_while_turning_off_keeps_the_vault_and_the_keychain_as_they
                 ..Failures::default()
             },
         );
-        // A profile the keychain has of its own, under a name the vault
-        // also has: it is put back as it was.
+        // A profile the keychain has of its own, the same as the vault's
+        // but for the spelling of its name: it is put back as it was.
         keychain
-            .put(SCOPE_A, &password_profile("Core", "the keychain's own"))
+            .put(SCOPE_A, &password_profile("Core", "pw-a"))
             .unwrap();
         let before = keychain.held();
 
@@ -1542,7 +1573,7 @@ fn a_keychain_that_cannot_take_back_its_own_entries_still_keeps_the_vault() {
             ..Failures::default()
         },
     );
-    keychain.put(SCOPE_A, &key_profile("automation")).unwrap();
+    keychain.put(SCOPE_A, &key_profile("Automation")).unwrap();
 
     let error = store.turn_off(MASTER).unwrap_err();
     assert!(

@@ -42,15 +42,37 @@
 //! holding the lock and looks again before it concludes anything, since
 //! Windows can leave the name missing, or the old file refusing to open,
 //! for a moment (tens of milliseconds, measured) while it is replaced.
+//!
+//! **No older login wins over a newer one without a word** (#520):
+//!
+//! - An unlocked vault looks at its file before each login it gives out, and
+//!   reads it again when another copy saved it since ([`Vault`]). A change is
+//!   made to what the file holds then, under the lock, and to an entry as the
+//!   file has it ([`CredentialStore::as_one_change`]). A file older than what
+//!   is in memory (a backup put back meanwhile) is neither read from nor
+//!   written to, until the user took it as the current one.
+//! - With the vault on, the keychain should hold nothing of this copy's. What
+//!   it still has is known to be the older copy only while a turn on that was
+//!   cut short is under way (the record says so). In every other case (a vault
+//!   file that came back, from a backup or another computer) the two may each
+//!   be the newer one: a login that both have, with another value, stays in
+//!   both, and is given to nobody until the user chose
+//!   ([`ActiveStore::keep_logins`]).
+//! - Where that comparison is still to be made because the keychain cannot be
+//!   read, no login of such a vault is given out either
+//!   ([`ActiveStore::withheld`]).
+//!
+//! A lock takes effect at once: a login is read from the file without holding
+//! the store, as a share that stopped answering may keep that read waiting.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
@@ -60,8 +82,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{
-    key, CredentialProfile, CredentialStore, ProfileSummary, ScopedProfile, ScopedSecret,
-    SecretValue, StoreContents, StoreError,
+    key, CredentialProfile, CredentialStore, MemoryStore, OneChange, ProfileAuth, ProfileSummary,
+    ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
 };
 
 /// The vault's file name in the data folder.
@@ -106,6 +128,46 @@ pub(super) fn is_on(vault: &Path, record: &Path) -> bool {
 struct Record {
     vault: String,
     generation: u64,
+    /// This vault holds everything the keychain had when it was turned on,
+    /// and the keychain is not emptied yet (#520): what it still has is the
+    /// older copy. Gone once the keychain is empty. A record without it says
+    /// nothing of the keychain, so it is always safe to leave out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    turning_on: bool,
+    /// Whether the keychain here may have newer logins than this vault.
+    #[serde(default, skip_serializing_if = "Compared::is_done")]
+    compared: Compared,
+}
+
+/// Whether a vault was compared with the keychain (#520), which may have
+/// newer logins if the vault's file came when no vault was on here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Compared {
+    /// It was, and there is nothing left to choose; or the vault has been on
+    /// here ever since it was turned on.
+    #[default]
+    Done,
+    /// Not yet, or the two differ in what the user has yet to choose.
+    Owed,
+    /// Not yet, as there was no keychain. The vault's logins are used until
+    /// there is one.
+    NoKeychain,
+}
+
+impl Compared {
+    fn is_done(&self) -> bool {
+        *self == Self::Done
+    }
+
+    /// Once the two were compared, and there is something `to_choose` or not.
+    fn leaving(to_choose: bool) -> Self {
+        if to_choose {
+            Self::Owed
+        } else {
+            Self::Done
+        }
+    }
 }
 
 /// The record as found.
@@ -141,15 +203,42 @@ fn write_record(path: &Path, record: &Record) {
     }
 }
 
-fn remove_record(path: &Path) {
+/// The record at `path`, if it is of the vault with the id `vault`.
+fn record_of(path: &Path, vault: &str) -> Option<Record> {
+    match read_record(path) {
+        Recorded::Found(record) if record.vault == vault => Some(record),
+        _ => None,
+    }
+}
+
+/// Writes at `path` that the vault with the id `vault` was saved for the
+/// `generation`th time. What else its record says still holds.
+fn record_save(path: &Path, vault: &str, generation: u64) {
+    let before = record_of(path, vault);
+    write_record(
+        path,
+        &Record {
+            vault: vault.to_owned(),
+            generation,
+            turning_on: before.as_ref().is_some_and(|record| record.turning_on),
+            compared: before.map_or(Compared::Done, |record| record.compared),
+        },
+    );
+}
+
+/// Removes the record. One that cannot be removed is emptied, which says as
+/// little ([`Recorded::Unreadable`]).
+fn remove_record(path: &Path) -> Result<(), StoreError> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!(
-                "the vault's record ({}) could not be removed: {error}",
-                path.display()
-            );
+            fs::write(path, b"").map_err(|_| {
+                StoreError(format!(
+                    "cannot remove the vault's record ({}): {error}",
+                    path.display()
+                ))
+            })
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -203,11 +292,30 @@ const MIN_PASSWORD_CHARS: usize = 8;
 /// stopped (a power cut, a crash): no write takes that long.
 const LEFTOVER_AGE: Duration = Duration::from_secs(60);
 
+/// A temporary file and a write take no longer than this to look different
+/// from the file before them: some file systems keep times to two seconds.
+const FILE_TIMES_TELL: Duration = Duration::from_secs(3);
+/// A keychain that could not be read is asked again for the comparison with
+/// the vault (#520) after this long, by whoever needs a login then.
+const COMPARE_AGAIN: Duration = Duration::from_secs(30);
+
 /// Why a change to an unlocked vault whose file was sealed again under
 /// another key was refused.
 const REPLACED: &str = "the vault's master password was changed (perhaps by another copy of the app) since it was unlocked here: this change was not saved; unlock it again with the master password it has now";
+/// Why nothing is read from it either (#520): the file may hold newer logins
+/// than were read here.
+const LOCKED_AGAIN: &str = "the vault is locked: its master password was changed (perhaps by another copy of the app) since it was unlocked here; unlock it with the master password it has now";
 /// Why a change to an unlocked vault whose file is gone was refused.
-const TURNED_OFF: &str = "the vault was turned off (perhaps by another copy of the app) since it was unlocked here, and its profiles and secrets moved to the keychain: this change was not saved; restart the app to use the keychain";
+const TURNED_OFF: &str = "the vault was turned off (perhaps by another copy of the app) since it was unlocked here, and its profiles and secrets moved to the keychain: this change was not saved; save it again to keep it in the keychain";
+/// Why a change to an unlocked vault whose file cannot be reached was refused.
+const OUT_OF_REACH: &str = "the vault file cannot be found now (a drive or a share that is not there?): this change was not saved; make it again once the file is back";
+/// Why nothing is read from an unlocked vault whose file is gone.
+const TURNED_OFF_SINCE: &str = "the vault was turned off (perhaps by another copy of the app) since it was unlocked here, and its profiles and secrets moved to the keychain";
+/// Why a change to an unlocked vault whose file is older than what was read
+/// from it was refused (#520).
+const PUT_BACK_OLDER: &str = "the vault file was replaced by an older one since it was unlocked here (a backup put back, or a copy that has not caught up): this change was not saved, as it would lose what was saved in between; lock the vault and unlock it to go on with the older file, or put the newer one back";
+/// Why the vault is not turned off while there are logins to choose (#520).
+const CHOOSE_FIRST: &str = "the vault and the system's keychain have different values for some logins: choose which to keep first; nothing was moved, and the vault stays on";
 /// Why an app using the keychain refuses once a vault file appeared.
 const TURNED_ON: &str = "the vault is locked: it was turned on (perhaps by another copy of the app) since this one started, and the keychain's profiles and secrets moved into it; unlock it to use them";
 
@@ -324,6 +432,90 @@ struct Body {
     vault: Option<String>,
     /// How many times the vault was saved (0 before #98).
     generation: u64,
+    /// The file this was read from, if it is still that one as long as it
+    /// looks the same ([`Seen::settled`]).
+    seen: Option<Seen>,
+    /// What the keychain has under a name of `profiles` or `secrets` with
+    /// another value, until the user chose between the two (#520).
+    undecided: Wiping,
+    /// What the turn on of this vault moved into it. Of use while the
+    /// keychain is not emptied ([`Record::turning_on`]): what it still has of
+    /// these is the older copy, also of one deleted or renamed here since.
+    moved: Names,
+}
+
+/// Names of profiles and secrets, as the contents' keys have them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Names {
+    profiles: BTreeSet<(String, String)>,
+    secrets: BTreeSet<(String, String)>,
+}
+
+impl Names {
+    fn of(contents: &StoreContents) -> Self {
+        Self {
+            profiles: contents
+                .profiles
+                .iter()
+                .map(|entry| key(&entry.scope, &entry.profile.name))
+                .collect(),
+            secrets: contents
+                .secrets
+                .iter()
+                .map(|entry| key(&entry.scope, &entry.name))
+                .collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.profiles.is_empty() && self.secrets.is_empty()
+    }
+
+    /// Those of `contents` with one of these names.
+    fn among(&self, contents: &StoreContents) -> Wiping {
+        Wiping(StoreContents {
+            profiles: contents
+                .profiles
+                .iter()
+                .filter(|entry| {
+                    self.profiles
+                        .contains(&key(&entry.scope, &entry.profile.name))
+                })
+                .cloned()
+                .collect(),
+            secrets: contents
+                .secrets
+                .iter()
+                .filter(|entry| self.secrets.contains(&key(&entry.scope, &entry.name)))
+                .cloned()
+                .collect(),
+        })
+    }
+}
+
+/// How the vault's file looked when it was read: while it still looks so,
+/// nobody has saved it since, and it need not be read again (#520).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    modified: SystemTime,
+    len: u64,
+}
+
+impl Seen {
+    fn of(metadata: &fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+
+    /// None if the file was written so shortly before `now` that a later
+    /// write could leave it looking the same: it is read again each time
+    /// until it is old enough.
+    fn settled(self, now: SystemTime) -> Option<Self> {
+        let age = now.duration_since(self.modified).ok()?;
+        (age > FILE_TIMES_TELL).then_some(self)
+    }
 }
 
 /// The sealed body as written: the contents, the vault's id and counter.
@@ -331,6 +523,8 @@ struct Body {
 struct PlainOut<'a> {
     vault: &'a str,
     generation: u64,
+    #[serde(skip_serializing_if = "Names::is_empty")]
+    moved: &'a Names,
     #[serde(flatten)]
     contents: &'a StoreContents,
 }
@@ -342,6 +536,8 @@ struct PlainIn {
     vault: Option<String>,
     #[serde(default)]
     generation: u64,
+    #[serde(default)]
+    moved: Names,
     #[serde(flatten)]
     contents: StoreContents,
 }
@@ -365,6 +561,8 @@ impl Body {
     /// none.
     fn advance(&mut self) {
         self.generation += 1;
+        // The file it was read from is replaced by the save.
+        self.seen = None;
         if self.vault.is_none() {
             self.vault = Some(new_vault_id());
         }
@@ -381,6 +579,72 @@ impl Body {
             body.secrets.insert(key(&scope, &name), (name, value));
         }
         body
+    }
+
+    /// Puts each of `contents` in, in the place of the one of its name.
+    fn replace(&mut self, contents: &StoreContents) {
+        for entry in &contents.profiles {
+            self.profiles.insert(
+                key(&entry.scope, &entry.profile.name),
+                entry.profile.clone(),
+            );
+        }
+        for entry in &contents.secrets {
+            self.secrets.insert(
+                key(&entry.scope, &entry.name),
+                (entry.name.clone(), entry.value.clone()),
+            );
+        }
+    }
+
+    /// Those of `contents` that this has under the same name with another
+    /// value: two logins of which one is the right one.
+    fn differing(&self, contents: &StoreContents) -> Wiping {
+        Wiping(StoreContents {
+            profiles: contents
+                .profiles
+                .iter()
+                .filter(|entry| {
+                    self.profiles
+                        .get(&key(&entry.scope, &entry.profile.name))
+                        .is_some_and(|here| !same_login(here, &entry.profile))
+                })
+                .cloned()
+                .collect(),
+            secrets: contents
+                .secrets
+                .iter()
+                .filter(|entry| {
+                    self.secrets
+                        .get(&key(&entry.scope, &entry.name))
+                        .is_some_and(|(_, here)| *here != entry.value)
+                })
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// Refuses the profile or secret `name` while the user has yet to choose
+    /// between the vault's and the keychain's.
+    fn decided(&self, kind: LoginKind, scope: &str, name: &str) -> Result<(), StoreError> {
+        let wanted = key(scope, name);
+        let undecided = &self.undecided.0;
+        let waits = match kind {
+            LoginKind::Profile => undecided
+                .profiles
+                .iter()
+                .any(|entry| key(&entry.scope, &entry.profile.name) == wanted),
+            LoginKind::Secret => undecided
+                .secrets
+                .iter()
+                .any(|entry| key(&entry.scope, &entry.name) == wanted),
+        };
+        if waits {
+            return Err(StoreError(format!(
+                "the {kind} {name} is in the vault and in the system's keychain with different values, and which one is right was not chosen yet: choose in the app (Preferences, Security)"
+            )));
+        }
+        Ok(())
     }
 
     fn contents(&self) -> StoreContents {
@@ -422,14 +686,60 @@ impl Drop for Body {
 /// Every change takes the lock between copies, reads the file again (so a
 /// change written by another handle on the same file, in this process or
 /// another, is kept), applies itself and writes the whole file.
+///
+/// What is read is what the file holds (#520): before each read the file is
+/// looked at, and read again if another handle saved it since. Its counter
+/// tells: a file with a lower one (a backup put back) is not taken in, and a
+/// change is refused rather than made to it, unless the user took that file
+/// as the current one in another copy of the app (the record says so). A file
+/// that cannot be read now, or is damaged, tells of nothing newer: what was
+/// read before still counts.
+/// A vault that was turned off, or sealed under another master password, ends
+/// the reading: what it held last is out of sight.
+///
+/// The lock is taken before the contents' mutex, never while holding it.
 pub struct Vault {
     path: PathBuf,
-    key: Zeroizing<[u8; 32]>,
+    /// None once it is closed ([`Vault::close`]).
+    key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     kdf: KdfParams,
     salt: Vec<u8>,
     body: Mutex<Body>,
     /// Where its record is written at each save, if anywhere (#98).
     record: Option<PathBuf>,
+    comparison: Comparison,
+}
+
+/// The comparison of an unlocked vault with what the keychain still has
+/// (#520), as far as it is still to be made.
+#[derive(Default)]
+struct Comparison {
+    owed: AtomicBool,
+    /// When it was last tried in vain. Held by whoever makes it, so that a
+    /// login asked for meanwhile waits for the outcome.
+    tried: Mutex<Option<Instant>>,
+    /// Why no login is given out until it was made, if so.
+    withheld: Mutex<Option<String>>,
+}
+
+impl Comparison {
+    fn tried(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.tried.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn withheld(&self) -> MutexGuard<'_, Option<String>> {
+        self.withheld.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_owed(&self) -> bool {
+        self.owed.load(Ordering::SeqCst)
+    }
+
+    /// Made, or not (with why, if no login is to be given out).
+    fn note(&self, owed: bool, withheld: Option<String>) {
+        self.owed.store(owed, Ordering::SeqCst);
+        *self.withheld() = withheld;
+    }
 }
 
 impl fmt::Debug for Vault {
@@ -510,11 +820,12 @@ impl Vault {
         let key = derive_key(password, &kdf, &salt)?;
         Ok(Self {
             path: path.to_path_buf(),
-            key,
+            key: Mutex::new(Some(key)),
             kdf,
             salt,
             body: Mutex::new(Body::default()),
             record: None,
+            comparison: Comparison::default(),
         })
     }
 
@@ -533,17 +844,18 @@ impl Vault {
     /// Opens the vault at `path` with `password`.
     pub fn unlock(path: &Path, password: &str) -> Result<Self, VaultError> {
         private::tighten(path);
-        let (sealed, salt) = read_sealed(path, None)?;
-        let kdf = sealed.kdf.params;
-        let key = derive_key(password, &kdf, &salt)?;
-        let body = open(&sealed, &key)?;
+        let file = read_sealed(path, None)?;
+        let kdf = file.sealed.kdf.params;
+        let key = derive_key(password, &kdf, &file.salt)?;
+        let body = open(&file, &key)?;
         Ok(Self {
             path: path.to_path_buf(),
-            key,
+            key: Mutex::new(Some(key)),
             kdf,
-            salt,
+            salt: file.salt,
             body: Mutex::new(body),
             record: None,
+            comparison: Comparison::default(),
         })
     }
 
@@ -556,47 +868,338 @@ impl Vault {
         self.body.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn held_key(&self) -> MutexGuard<'_, Option<Zeroizing<[u8; 32]>>> {
+        self.key.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A copy of the key, wiped when dropped. [`VaultError::Locked`] once
+    /// this vault is closed.
+    fn key(&self) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+        self.held_key().clone().ok_or(VaultError::Locked)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.held_key().is_none()
+    }
+
+    /// Wipes the key and all that was read, now, whoever may still be using
+    /// this vault (waiting for its file, say): from here on it gives out
+    /// nothing and saves nothing.
+    fn close(&self) {
+        // The key first: whoever puts contents in looks at it while holding
+        // them, so none come in after they were wiped.
+        *self.held_key() = None;
+        *self.body() = Body::default();
+    }
+
+    /// The contents, with what another copy of the app saved since taken in:
+    /// what every read is made on (#520).
+    fn current(&self) -> Result<MutexGuard<'_, Body>, StoreError> {
+        self.refresh().map_err(|error| match error {
+            VaultError::NoVault => StoreError(TURNED_OFF_SINCE.into()),
+            _ => StoreError(LOCKED_AGAIN.into()),
+        })?;
+        let body = self.body();
+        if self.is_closed() {
+            return Err(store_error(VaultError::Locked));
+        }
+        Ok(body)
+    }
+
+    /// Reads the file again if it is not as it was when last read, and takes
+    /// its contents in unless they are older. An error only where the vault
+    /// is not the one unlocked any more: turned off ([`VaultError::NoVault`]),
+    /// or sealed under another master password ([`VaultError::Invalid`]).
+    fn refresh(&self) -> Result<(), VaultError> {
+        let seen = self.body().seen;
+        let now = fs::metadata(&self.path).ok().as_ref().and_then(Seen::of);
+        if seen.is_some() && seen == now {
+            return Ok(());
+        }
+        // Without the contents' mutex: a file missing for a moment waits for
+        // its writer, which may be another thread of this one.
+        match self.reread(None) {
+            Ok(fresh) => {
+                let generation = fresh.generation;
+                if self.take_in(fresh) {
+                    self.note_seen(generation);
+                }
+                Ok(())
+            }
+            Err(VaultError::NoVault) if self.recorded_on() => Ok(()),
+            Err(gone @ (VaultError::NoVault | VaultError::Invalid(_))) => Err(gone),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether the record says that a vault is on. With the file gone it was
+    /// not turned off on this computer then, which takes the record away
+    /// too: a drive that is not there now, say.
+    fn recorded_on(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|record| matches!(read_record(record), Recorded::Found(_)))
+    }
+
+    /// Takes in `fresh`, read from the file, unless what is held is newer:
+    /// saved here since it was read, or the file is an older one. Whether it
+    /// is one saved since what was held.
+    fn take_in(&self, fresh: Body) -> bool {
+        let held = self.body().generation;
+        let accepted = held > fresh.generation && self.is_accepted(&fresh);
+        let mut held = self.body();
+        if self.is_closed() {
+            return false;
+        }
+        let newer = fresh.generation > held.generation;
+        if accepted || fresh.generation >= held.generation {
+            Self::adopt(&mut held, fresh);
+        } else {
+            // Looked at: not read again until it is another one.
+            held.seen = fresh.seen;
+        }
+        newer
+    }
+
+    /// Whether `fresh`, an older state of this vault than the one held here,
+    /// is the current one all the same: the record says that nothing newer
+    /// was saved, so the user took the older file as it is, in another copy
+    /// of the app ([`ActiveStore::accept_vault_file`]).
+    fn is_accepted(&self, fresh: &Body) -> bool {
+        let vault = fresh.vault.as_deref().unwrap_or_default();
+        self.record
+            .as_ref()
+            .and_then(|record| record_of(record, vault))
+            .is_some_and(|record| record.generation <= fresh.generation)
+    }
+
+    /// [`take_in`](Self::take_in) of what was read under the lock. The record
+    /// then says that it was saved, or an older file put back later would pass
+    /// for one that the user accepted ([`is_accepted`](Self::is_accepted)).
+    fn take_in_under(&self, _lock: &WriteLock, fresh: Body) {
+        let generation = fresh.generation;
+        if self.take_in(fresh) {
+            self.note(|record| record.generation = record.generation.max(generation));
+        }
+    }
+
+    /// Notes what the keychain has beside this vault's, for the user to
+    /// choose.
+    fn set_undecided(&self, undecided: Wiping) {
+        let mut held = self.body();
+        if !self.is_closed() {
+            held.undecided = undecided;
+        }
+    }
+
+    /// `fresh` in the place of `held`. What the user has yet to choose is
+    /// kept as long as the two still differ: another copy of the app may have
+    /// asked first.
+    fn adopt(held: &mut Body, mut fresh: Body) {
+        fresh.undecided = fresh.differing(&held.undecided.0);
+        *held = fresh;
+    }
+
     /// The file's contents as they are now, opened with this vault's key. A
     /// file sealed under another key (its master password changed, perhaps
     /// by another copy of the app) is [`VaultError::Invalid`] with
     /// [`REPLACED`], not damage: it opens with its own password.
-    /// Read under `lock`, so that no write of another copy comes between
-    /// this and the write that follows it.
-    fn reread(&self, lock: &WriteLock) -> Result<Body, VaultError> {
-        let (sealed, salt) = read_sealed(&self.path, Some(lock))?;
-        if salt != self.salt || sealed.kdf.params != self.kdf {
+    /// Read under `held` (the lock) by a change, so that no write of another
+    /// copy comes between this and the write that follows it.
+    fn reread(&self, held: Option<&WriteLock>) -> Result<Body, VaultError> {
+        let file = read_sealed(&self.path, held)?;
+        if file.salt != self.salt || file.sealed.kdf.params != self.kdf {
             return Err(VaultError::Invalid(REPLACED.into()));
         }
-        open(&sealed, &self.key).map_err(|error| match error {
+        open(&file, &*self.key()?).map_err(|error| match error {
             VaultError::WrongPassword => VaultError::Invalid(REPLACED.into()),
             other => other,
         })
     }
 
+    /// The file's contents under `lock`, to make a change to: refused if they
+    /// are older than what is held here, as the change would then lose what
+    /// was saved in between.
+    fn reread_to_change(&self, lock: &WriteLock) -> Result<Body, StoreError> {
+        let fresh = self.reread(Some(lock)).map_err(|error| match error {
+            VaultError::NoVault if self.recorded_on() => StoreError(OUT_OF_REACH.into()),
+            VaultError::NoVault => StoreError(TURNED_OFF.into()),
+            other => store_error(other),
+        })?;
+        self.refuse_older(&fresh).map_err(store_error)?;
+        Ok(fresh)
+    }
+
+    /// Refuses `fresh`, read from the file under the lock, if it is an older
+    /// state of this vault than the one held here.
+    fn refuse_older(&self, fresh: &Body) -> Result<(), VaultError> {
+        let older = {
+            let held = self.body();
+            fresh.vault == held.vault && fresh.generation < held.generation
+        };
+        if older && !self.is_accepted(fresh) {
+            return Err(VaultError::Invalid(PUT_BACK_OLDER.into()));
+        }
+        Ok(())
+    }
+
     /// Applies `edit` to the file's current contents and writes them,
     /// holding the lock between copies from the read to the write.
     fn change<T>(&self, edit: impl FnOnce(&mut Body) -> T) -> Result<T, StoreError> {
-        let mut held = self.body();
         let lock = WriteLock::take(&self.path).map_err(store_error)?;
-        let fresh = self.change_under(&lock, edit)?;
-        *held = fresh.1;
-        Ok(fresh.0)
+        self.change_under(&lock, edit)
     }
 
-    /// [`change`](Self::change) under a lock already taken; the new body.
+    /// [`change`](Self::change) under a lock already taken.
     fn change_under<T>(
         &self,
         lock: &WriteLock,
         edit: impl FnOnce(&mut Body) -> T,
-    ) -> Result<(T, Body), StoreError> {
-        let mut fresh = self.reread(lock).map_err(|error| match error {
-            VaultError::NoVault => StoreError(TURNED_OFF.into()),
-            other => store_error(other),
-        })?;
+    ) -> Result<T, StoreError> {
+        let mut fresh = self.reread_to_change(lock)?;
         let result = edit(&mut fresh);
+        self.save(lock, fresh)?;
+        Ok(result)
+    }
+
+    /// Writes `fresh`, the file's contents with a change made to them, and
+    /// holds them from now on.
+    fn save(&self, lock: &WriteLock, mut fresh: Body) -> Result<(), StoreError> {
+        if !fresh.moved.is_empty() && !self.is_turning_on() {
+            fresh.moved = Names::default();
+        }
         fresh.advance();
         self.write(lock, &fresh).map_err(store_error)?;
-        Ok((result, fresh))
+        let mut held = self.body();
+        if !self.is_closed() {
+            Self::adopt(&mut held, fresh);
+        }
+        Ok(())
+    }
+
+    /// Compares this vault with what `keychain` still has of the same copy
+    /// of the app (#520), without changing either: a login that both have,
+    /// with another value, is given to nobody until the user chose between
+    /// the two in the app, unless the vault's record at `record` says that
+    /// the keychain's is the older one. No login at all is given out where
+    /// the keychain may have newer ones and cannot be read, or, as `keychain`
+    /// says why, is not there now. For `enodix-cli`, which opens the vault
+    /// itself while the app is closed; the app's own [`ActiveStore::unlock`]
+    /// does it too.
+    pub fn compare_with(
+        &self,
+        keychain: Result<&dyn CredentialStore, String>,
+        record: &Path,
+    ) -> Result<(), StoreError> {
+        let known = record_of(record, self.body().vault.as_deref().unwrap_or_default());
+        let read = self.read_beside(keychain, known.as_ref())?;
+        if let Some(there) = read {
+            let older = known.is_some_and(|record| record.turning_on);
+            let found = Found::between(&self.body(), &there.0, older);
+            self.compared(found.differing);
+        }
+        Ok(())
+    }
+
+    /// The comparison is made, and the user has to choose between this
+    /// vault's logins and `undecided`.
+    fn compared(&self, undecided: Wiping) {
+        // First, so that none of them is given out in between.
+        self.set_undecided(undecided);
+        self.comparison.note(false, None);
+    }
+
+    /// What `keychain` has, to be compared with this vault, of which the
+    /// record says `known`; None without one. Where it cannot be read, the
+    /// comparison is owed, and no login is given out until it was made if the
+    /// keychain may have newer ones.
+    fn read_beside(
+        &self,
+        keychain: Result<&dyn CredentialStore, String>,
+        known: Option<&Record>,
+    ) -> Result<Option<Wiping>, StoreError> {
+        let newer_there = match known {
+            Some(record) if record.turning_on => false,
+            Some(record) => match record.compared {
+                Compared::Done => false,
+                Compared::Owed => true,
+                Compared::NoKeychain => keychain.is_ok(),
+            },
+            // Not on here before, as far as this computer knows: there is
+            // something to compare it with if there is a keychain.
+            None => keychain.is_ok(),
+        };
+        let withheld = |why: String| newer_there.then_some(why);
+        match keychain.map(CredentialStore::contents) {
+            Ok(Ok(there)) => Ok(Some(Wiping(there))),
+            Ok(Err(error)) => {
+                self.comparison.note(true, withheld(error.to_string()));
+                Err(error)
+            }
+            Err(why) => {
+                self.comparison.note(true, withheld(why));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Refuses the profile or secret `name` of `held` while the user has yet
+    /// to choose between the vault's and the keychain's, and every one while
+    /// it is not known whether there is something to choose.
+    fn decided(
+        &self,
+        held: &Body,
+        kind: LoginKind,
+        scope: &str,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        self.not_withheld()?;
+        held.decided(kind, scope, name)
+    }
+
+    fn not_withheld(&self) -> Result<(), StoreError> {
+        match &*self.comparison.withheld() {
+            None => Ok(()),
+            Some(why) => Err(StoreError(format!(
+                "no login of the vault is used yet: the vault's file came back, the system's keychain may have newer ones, and it cannot be read ({why}); look again, or use the vault's, in the app (Preferences, Security)"
+            ))),
+        }
+    }
+
+    /// The logins the user has yet to choose, by scope and name.
+    fn undecided(&self) -> Vec<UndecidedLogin> {
+        let held = self.body();
+        let profiles = held.undecided.0.profiles.iter().filter_map(|entry| {
+            let here = held.profiles.get(&key(&entry.scope, &entry.profile.name))?;
+            Some(UndecidedLogin {
+                scope: entry.scope.clone(),
+                name: here.name.clone(),
+                kind: LoginKind::Profile,
+                vault_username: Some(here.username.clone()),
+                keychain_username: Some(entry.profile.username.clone()),
+                differs: differences(here, &entry.profile),
+            })
+        });
+        let secrets = held.undecided.0.secrets.iter().filter_map(|entry| {
+            let (name, _) = held.secrets.get(&key(&entry.scope, &entry.name))?;
+            Some(UndecidedLogin {
+                scope: entry.scope.clone(),
+                name: name.clone(),
+                kind: LoginKind::Secret,
+                vault_username: None,
+                keychain_username: None,
+                differs: vec!["value"],
+            })
+        });
+        let mut undecided: Vec<_> = profiles.chain(secrets).collect();
+        undecided.sort_by_cached_key(|login| {
+            (
+                login.scope.clone(),
+                login.kind == LoginKind::Secret,
+                login.name.to_lowercase(),
+            )
+        });
+        undecided
     }
 
     /// Seals `body` and replaces the file with it. Only under the lock.
@@ -606,6 +1209,7 @@ impl Vault {
         let plain = super::encoded_exactly(&PlainOut {
             vault,
             generation: body.generation,
+            moved: &body.moved,
             contents: &contents.0,
         })
         .map_err(|error| VaultError::Io(format!("cannot encode the contents: {error}")))?;
@@ -623,7 +1227,7 @@ impl Vault {
             checksum: String::new(),
         };
         let header = sealed.header();
-        let cipher = cipher(&self.key);
+        let cipher = cipher(&*self.key()?);
         let seal = |nonce: &XNonce, message: &[u8], purpose: &[u8]| {
             let aad = [&header[..], purpose].concat();
             cipher
@@ -656,15 +1260,57 @@ impl Vault {
         }
         write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))?;
         if let Some(record) = &self.record {
-            write_record(
-                record,
-                &Record {
-                    vault: vault.to_owned(),
-                    generation: body.generation,
-                },
-            );
+            record_save(record, vault, body.generation);
         }
         Ok(())
+    }
+
+    /// This vault's record, if it has one here.
+    fn recorded_here(&self) -> Option<Record> {
+        let vault = self.body().vault.clone().unwrap_or_default();
+        record_of(self.record.as_ref()?, &vault)
+    }
+
+    /// Whether what the keychain still has is the older copy, left by a turn
+    /// on of this vault that was cut short ([`Record::turning_on`]).
+    fn is_turning_on(&self) -> bool {
+        self.recorded_here().is_some_and(|record| record.turning_on)
+    }
+
+    /// Makes `change` to the record, and to nothing else of it: the counter
+    /// stays the one last saved here, also with an older file in use. None is
+    /// made where there is none: the vault may just have been turned off.
+    /// Where it cannot be written nothing is lost: what differs is asked
+    /// about.
+    fn note(&self, change: impl FnOnce(&mut Record)) {
+        let (Some(path), Some(before)) = (&self.record, self.recorded_here()) else {
+            return;
+        };
+        let mut record = before.clone();
+        change(&mut record);
+        if record != before {
+            write_record(path, &record);
+        }
+    }
+
+    /// Raises the record to `generation`, as read from the file: saved on
+    /// another computer, or it would say so already. Under the lock, so that
+    /// it never says that a vault is on which is turned off meanwhile.
+    fn note_seen(&self, generation: u64) {
+        let behind = |record: Record| record.generation < generation;
+        if self.recorded_here().is_some_and(behind) {
+            self.note_beside(|record| record.generation = record.generation.max(generation));
+        }
+    }
+
+    /// [`note`](Self::note) by whoever does not hold the lock: takes it, and
+    /// changes nothing once the file is gone.
+    fn note_beside(&self, change: impl FnOnce(&mut Record)) {
+        if let Ok(_lock) = WriteLock::take(&self.path) {
+            if present(&self.path) {
+                self.note(change);
+            }
+        }
     }
 
     /// This vault, keeping its record at `record` (written at every save).
@@ -679,6 +1325,8 @@ impl Vault {
         Record {
             vault: body.vault.clone().unwrap_or_default(),
             generation: body.generation,
+            turning_on: false,
+            compared: Compared::Done,
         }
     }
 }
@@ -699,8 +1347,38 @@ impl Drop for Wiping {
     }
 }
 
+/// What the keychain still has beside a vault that is on (#520).
+struct Found {
+    /// What the vault has none of.
+    lacking: Wiping,
+    /// What the vault has with another value: for the user to choose.
+    differing: Wiping,
+    /// What the vault has too, or is known to be the older copy: to be
+    /// removed. Those lacking too, once the vault has them.
+    settled: Wiping,
+}
+
+impl Found {
+    /// `there` beside `held`. With `older`, what the turn on of the vault
+    /// moved into it is known to be the older copy, whatever the vault has
+    /// now: it may have been changed, renamed or deleted since.
+    fn between(held: &Body, there: &StoreContents, older: bool) -> Self {
+        let left = if older {
+            without(there, &held.moved.among(there).0)
+        } else {
+            Wiping(there.clone())
+        };
+        let differing = held.differing(&left.0);
+        Self {
+            lacking: missing_from(&Wiping(held.contents()).0, &left.0),
+            settled: without(there, &differing.0),
+            differing,
+        }
+    }
+}
+
 /// The vault in `state`, if it is unlocked.
-fn unlocked_vault(state: &State) -> Result<&Vault, VaultError> {
+fn unlocked_vault(state: &State) -> Result<&Arc<Vault>, VaultError> {
     match state {
         State::Off | State::Missing => Err(VaultError::NoVault),
         State::Locked => Err(VaultError::Locked),
@@ -796,16 +1474,20 @@ fn within_limits(kdf: &KdfParams) -> Result<(), &'static str> {
 
 /// The file at `path`, read whole if it is no larger than
 /// [`MAX_FILE_BYTES`]; `None` if it is larger (looked at before reading,
-/// and read no further than one byte past the bound, should it grow).
-fn read_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+/// and read no further than one byte past the bound, should it grow). With
+/// how the file looked, once that tells it from a later one.
+fn read_bounded(path: &Path) -> std::io::Result<Option<(Vec<u8>, Option<Seen>)>> {
     use std::io::Read;
+    let now = SystemTime::now();
     let file = fs::File::open(path)?;
-    if file.metadata()?.len() > MAX_FILE_BYTES {
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_FILE_BYTES {
         return Ok(None);
     }
+    let seen = Seen::of(&metadata).and_then(|seen| seen.settled(now));
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some(bytes))
+    Ok((bytes.len() as u64 <= MAX_FILE_BYTES).then_some((bytes, seen)))
 }
 
 fn derive_key(
@@ -924,10 +1606,17 @@ fn wait_for_writer(vault: &Path) {
     }
 }
 
+/// The vault's file as read, still sealed.
+struct SealedFile {
+    sealed: Sealed,
+    salt: Vec<u8>,
+    seen: Option<Seen>,
+}
+
 /// Reads and checks the file at `path`: everything but what needs the key.
 /// Under `held` (the lock), what is there is what is read; else a file
 /// found missing (or refused) is read again once a writer is done.
-fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<(Sealed, Vec<u8>), VaultError> {
+fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<SealedFile, VaultError> {
     use std::io::ErrorKind::{NotFound, PermissionDenied};
     let bytes = match (read_bounded(path), held) {
         // Windows, while another copy renames over the file: the name
@@ -939,7 +1628,7 @@ fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<(Sealed, Vec<u8>
         }
         (read, _) => read,
     };
-    let bytes = bytes
+    let (bytes, seen) = bytes
         .map_err(|error| match error.kind() {
             NotFound => VaultError::NoVault,
             _ => VaultError::Io(error.to_string()),
@@ -980,11 +1669,12 @@ fn read_sealed(path: &Path, held: Option<&WriteLock>) -> Result<(Sealed, Vec<u8>
     }
     let salt = unhex(&sealed.salt).filter(|salt| salt.len() >= MIN_SALT_LEN);
     let salt = salt.ok_or_else(|| VaultError::Damaged("its salt is invalid".into()))?;
-    Ok((sealed, salt))
+    Ok(SealedFile { sealed, salt, seen })
 }
 
 /// Opens the check (a wrong key fails here) and then the body.
-fn open(sealed: &Sealed, key: &[u8; 32]) -> Result<Body, VaultError> {
+fn open(file: &SealedFile, key: &[u8; 32]) -> Result<Body, VaultError> {
+    let sealed = &file.sealed;
     let damaged = |what: &str| VaultError::Damaged(what.into());
     let check = unhex(&sealed.check)
         .filter(|check| check.len() == NONCE_LEN + TAG_LEN)
@@ -1016,6 +1706,8 @@ fn open(sealed: &Sealed, key: &[u8; 32]) -> Result<Body, VaultError> {
     let mut body = Body::from_contents(read.contents);
     body.vault = read.vault;
     body.generation = read.generation;
+    body.moved = read.moved;
+    body.seen = file.seen;
     Ok(body)
 }
 
@@ -1151,7 +1843,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 impl CredentialStore for Vault {
     fn list(&self, scope: &str) -> Result<Vec<CredentialProfile>, StoreError> {
         Ok(self
-            .body()
+            .current()?
             .profiles
             .iter()
             .filter(|((s, _), _)| s == scope)
@@ -1160,12 +1852,14 @@ impl CredentialStore for Vault {
     }
 
     fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError> {
-        Ok(self.body().profiles.get(&key(scope, name)).cloned())
+        let body = self.current()?;
+        self.decided(&body, LoginKind::Profile, scope, name)?;
+        Ok(body.profiles.get(&key(scope, name)).cloned())
     }
 
     fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
         Ok(self
-            .body()
+            .current()?
             .profiles
             .iter()
             .filter(|((s, _), _)| s == scope)
@@ -1175,13 +1869,14 @@ impl CredentialStore for Vault {
 
     fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
         Ok(self
-            .body()
+            .current()?
             .profiles
             .get(&key(scope, name))
             .map(ProfileSummary::from))
     }
 
     fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
+        self.decided(&self.body(), LoginKind::Profile, scope, &profile.name)?;
         self.change(|body| {
             if let Some(mut old) = body
                 .profiles
@@ -1193,6 +1888,7 @@ impl CredentialStore for Vault {
     }
 
     fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.decided(&self.body(), LoginKind::Profile, scope, name)?;
         self.change(|body| match body.profiles.remove(&key(scope, name)) {
             Some(mut old) => {
                 old.wipe();
@@ -1204,7 +1900,7 @@ impl CredentialStore for Vault {
 
     fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
         Ok(self
-            .body()
+            .current()?
             .secrets
             .iter()
             .filter(|((s, _), _)| s == scope)
@@ -1213,14 +1909,16 @@ impl CredentialStore for Vault {
     }
 
     fn get_secret(&self, scope: &str, name: &str) -> Result<Option<SecretValue>, StoreError> {
-        Ok(self
-            .body()
+        let body = self.current()?;
+        self.decided(&body, LoginKind::Secret, scope, name)?;
+        Ok(body
             .secrets
             .get(&key(scope, name))
             .map(|(_, value)| value.clone()))
     }
 
     fn put_secret(&self, scope: &str, name: &str, value: &SecretValue) -> Result<(), StoreError> {
+        self.decided(&self.body(), LoginKind::Secret, scope, name)?;
         self.change(|body| {
             if let Some((_, mut old)) = body
                 .secrets
@@ -1232,6 +1930,7 @@ impl CredentialStore for Vault {
     }
 
     fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.decided(&self.body(), LoginKind::Secret, scope, name)?;
         self.change(|body| match body.secrets.remove(&key(scope, name)) {
             Some((_, mut old)) => {
                 old.wipe();
@@ -1242,11 +1941,54 @@ impl CredentialStore for Vault {
     }
 
     fn contents(&self) -> Result<StoreContents, StoreError> {
-        Ok(self.body().contents())
+        Ok(self.current()?.contents())
+    }
+
+    /// The file is read, changed in memory and written once, all under the
+    /// lock between copies; not at all if `work` fails or changes nothing.
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        let lock = WriteLock::take(&self.path).map_err(store_error)?;
+        let fresh = self.reread_to_change(&lock)?;
+        let before = Wiping(fresh.contents());
+        let copy = MemoryStore::holding(&before.0);
+        work(&copy)?;
+        let mut after = Wiping(copy.contents()?);
+        if after.0 == before.0 {
+            self.take_in_under(&lock, fresh);
+            return Ok(());
+        }
+        let mut changed = Body::from_contents(std::mem::take(&mut after.0));
+        changed.vault = fresh.vault.clone();
+        changed.generation = fresh.generation;
+        changed.moved = fresh.moved.clone();
+        self.refuse_undecided(&fresh, &changed)?;
+        self.save(&lock, changed)
     }
 
     fn vault_status(&self) -> VaultStatus {
         VaultStatus::Unlocked
+    }
+}
+
+impl Vault {
+    /// Refuses `changed` if it changes a login of `before` that the user has
+    /// yet to choose.
+    fn refuse_undecided(&self, before: &Body, changed: &Body) -> Result<(), StoreError> {
+        self.not_withheld()?;
+        let held = self.body();
+        for entry in &held.undecided.0.profiles {
+            let key = key(&entry.scope, &entry.profile.name);
+            if before.profiles.get(&key) != changed.profiles.get(&key) {
+                held.decided(LoginKind::Profile, &entry.scope, &entry.profile.name)?;
+            }
+        }
+        for entry in &held.undecided.0.secrets {
+            let key = key(&entry.scope, &entry.name);
+            if before.secrets.get(&key) != changed.secrets.get(&key) {
+                held.decided(LoginKind::Secret, &entry.scope, &entry.name)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1279,6 +2021,107 @@ impl OtherLogins {
             secrets: contents.secrets.len(),
         }
     }
+}
+
+/// What of the two kinds of entries a store keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginKind {
+    /// A credential profile.
+    Profile,
+    /// A named secret.
+    Secret,
+}
+
+impl fmt::Display for LoginKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Profile => "profile",
+            Self::Secret => "secret",
+        })
+    }
+}
+
+/// A profile or secret that the unlocked vault and the keychain both have,
+/// with another value (#520): which one is right only the user can tell.
+/// Holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndecidedLogin {
+    pub scope: String,
+    /// As the vault has it.
+    pub name: String,
+    pub kind: LoginKind,
+    /// The username each has, for a profile.
+    pub vault_username: Option<String>,
+    pub keychain_username: Option<String>,
+    /// In what the two differ, in words ("password").
+    pub differs: Vec<&'static str>,
+}
+
+/// The user's choice for one [`UndecidedLogin`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginChoice {
+    pub scope: String,
+    pub name: String,
+    pub kind: LoginKind,
+    pub keep: KeptLogin,
+}
+
+/// Which of the two logins stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeptLogin {
+    Vault,
+    Keychain,
+}
+
+/// Whether two profiles log in alike, however their names are written.
+fn same_login(a: &CredentialProfile, b: &CredentialProfile) -> bool {
+    a.username == b.username && a.auth == b.auth && a.enable_secret == b.enable_secret
+}
+
+/// In what two profiles that do not log in alike differ, in words.
+fn differences(a: &CredentialProfile, b: &CredentialProfile) -> Vec<&'static str> {
+    let mut differs = Vec::new();
+    let mut note = |what, here| {
+        if here {
+            differs.push(what);
+        }
+    };
+    note("username", a.username != b.username);
+    match (a.auth.kind(), b.auth.kind()) {
+        (ProfileAuth::Password { password }, ProfileAuth::Password { password: other }) => {
+            note("password", password != other);
+        }
+        (
+            ProfileAuth::PrivateKey {
+                key_file,
+                passphrase,
+            },
+            ProfileAuth::PrivateKey {
+                key_file: other_file,
+                passphrase: other,
+            },
+        ) => {
+            note("key file", key_file != other_file);
+            note("passphrase", passphrase != other);
+        }
+        (ProfileAuth::Agent { .. }, ProfileAuth::Agent { .. }) => {
+            note("key of the SSH agent", a.auth.kind() != b.auth.kind());
+        }
+        _ => note("way to log in", true),
+    }
+    let managed = |profile: &CredentialProfile| {
+        profile
+            .auth
+            .managed()
+            .map(|login| (login.secret.clone(), login.enable_secret.clone()))
+    };
+    note("secret manager", managed(a) != managed(b));
+    note("enable secret", a.enable_secret != b.enable_secret);
+    differs
 }
 
 /// How emptying the keychain went.
@@ -1345,13 +2188,30 @@ fn missing_from(there: &StoreContents, contents: &StoreContents) -> Wiping {
     })
 }
 
-// One per store, kept in place behind its lock: the unlocked vault's size
-// costs nothing.
-#[allow(clippy::large_enum_variant)]
+/// Those of `contents` that are not among `these`.
+fn without(contents: &StoreContents, these: &StoreContents) -> Wiping {
+    Wiping(StoreContents {
+        profiles: contents
+            .profiles
+            .iter()
+            .filter(|entry| !these.profiles.contains(entry))
+            .cloned()
+            .collect(),
+        secrets: contents
+            .secrets
+            .iter()
+            .filter(|entry| !these.secrets.contains(entry))
+            .cloned()
+            .collect(),
+    })
+}
+
 enum State {
     Off,
     Locked,
-    Unlocked(Vault),
+    /// Shared with whoever is reading from it: they do not hold the state
+    /// while they wait for the file ([`ActiveStore::with`]).
+    Unlocked(Arc<Vault>),
     /// The record says on, the file is gone.
     Missing,
 }
@@ -1447,6 +2307,10 @@ impl CredentialStore for NoKeychain {
     fn contents(&self) -> Result<StoreContents, StoreError> {
         Ok(StoreContents::default())
     }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
+    }
 }
 
 /// The credential store the app uses: the keychain it is given while there
@@ -1466,7 +2330,13 @@ pub struct ActiveStore {
     /// How many times [`ActiveStore::lock`] was called: an unlock that a
     /// lock came in the middle of does not stand (#355).
     locks: AtomicU64,
+    /// Told when the vault is not what it was because of another copy of the
+    /// app ([`ActiveStore::on_noticed`]).
+    noticed: OnceLock<Noticed>,
 }
+
+/// What [`ActiveStore::on_noticed`] calls.
+type Noticed = Box<dyn Fn(VaultStatus) + Send + Sync>;
 
 impl fmt::Debug for ActiveStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1496,6 +2366,7 @@ impl ActiveStore {
             state: RwLock::new(state),
             record: None,
             locks: AtomicU64::new(0),
+            noticed: OnceLock::new(),
         }
     }
 
@@ -1514,6 +2385,23 @@ impl ActiveStore {
         self
     }
 
+    /// Calls `tell` with what the vault is now, whenever it is found that
+    /// another copy of the app turned it on or off, or changed its master
+    /// password (#520); with [`VaultStatus::Unlocked`] when the vault could be
+    /// compared with the keychain only some time after the unlock, so that
+    /// there may be logins to choose now. The call that found it is still
+    /// under way: `tell` must not wait for this store. The first one given
+    /// counts.
+    pub fn on_noticed(&self, tell: impl Fn(VaultStatus) + Send + Sync + 'static) {
+        let _ = self.noticed.set(Box::new(tell));
+    }
+
+    fn tell_noticed(&self, now: VaultStatus) {
+        if let Some(tell) = self.noticed.get() {
+            tell(now);
+        }
+    }
+
     /// The unlocked vault's file, if it is older than the one last saved on
     /// this computer (the record names the same vault with a higher
     /// counter): it is in use as it is, and the user is told (#98). A file
@@ -1521,6 +2409,8 @@ impl ActiveStore {
     /// vault is not older.
     pub fn older_vault_file(&self) -> Option<OlderVaultFile> {
         let record = self.record.as_ref()?;
+        // Another copy's save raised the record and the file alike.
+        self.follow_vault_file().ok()?;
         let state = self.state();
         let State::Unlocked(vault) = &*state else {
             return None;
@@ -1543,11 +2433,12 @@ impl ActiveStore {
     /// is set to it, so that it is no longer called older. Saving a change
     /// to the vault does the same.
     pub fn accept_vault_file(&self) -> Result<(), VaultError> {
+        self.follow_vault_file()?;
         let state = self.state();
         let vault = unlocked_vault(&state)?;
-        if let Some(record) = &self.record {
-            write_record(record, &vault.recorded_as());
-        }
+        let _lock = WriteLock::take(&self.vault_file).ok();
+        let file = vault.recorded_as();
+        vault.note(|record| record.generation = file.generation);
         Ok(())
     }
 
@@ -1561,28 +2452,37 @@ impl ActiveStore {
             return Err(VaultError::Invalid("the vault file is not missing".into()));
         }
         if let Some(record) = &self.record {
-            remove_record(record);
+            remove_record(record)?;
         }
         *state = State::Off;
         Ok(())
     }
 
     /// After an unlock: the record follows the file unless the file is
-    /// older than it (then it stays, and [`older_vault_file`] says so).
+    /// older than it (then it stays, and [`older_vault_file`] says so). Of a
+    /// vault it said nothing of it says that the keychain (if there is one)
+    /// may have newer logins, until the two were compared (#520). Under the
+    /// lock and beside the file: another copy may have turned the vault off
+    /// while the key was derived, and a record written then would say that
+    /// the vault is missing.
     ///
     /// [`older_vault_file`]: Self::older_vault_file
-    fn follow_record(&self, vault: &Vault) {
-        let Some(record) = &self.record else {
+    fn follow_record(&self, vault: &Vault, keychain: bool) {
+        // Where no lock file can be made the vault cannot be turned off.
+        let _lock = WriteLock::take(&self.vault_file).ok();
+        if !present(&self.vault_file) {
             return;
-        };
-        let file = vault.recorded_as();
-        if let Recorded::Found(here) = read_record(record) {
-            if here.vault == file.vault && here.generation > file.generation {
-                return;
-            }
         }
-        if !file.vault.is_empty() {
-            write_record(record, &file);
+        let file = vault.recorded_as();
+        if vault.recorded_here().is_some() {
+            vault.note(|record| record.generation = record.generation.max(file.generation));
+        } else if let Some(path) = self.record.as_ref().filter(|_| !file.vault.is_empty()) {
+            let compared = if keychain {
+                Compared::Owed
+            } else {
+                Compared::NoKeychain
+            };
+            write_record(path, &Record { compared, ..file });
         }
     }
 
@@ -1680,7 +2580,59 @@ impl ActiveStore {
             return false;
         }
         *state = State::Locked;
+        drop(state);
+        self.tell_noticed(VaultStatus::Locked);
         true
+    }
+
+    /// While unlocked: takes in what another copy of the app saved to the
+    /// vault since (#520), so that what is read next is what the file holds.
+    /// A vault that is no longer the one unlocked here gives out nothing
+    /// more, as what it held last may be out of date: turned off by the other
+    /// copy, it is off here too (the keychain has the logins); sealed under
+    /// another master password, it is locked, an error.
+    fn follow_vault_file(&self) -> Result<(), StoreError> {
+        // Without holding the state: the file may be on a share that does
+        // not answer, and a lock must not wait for it.
+        match self.open_vault() {
+            Some(vault) => match vault.refresh() {
+                Ok(()) => Ok(()),
+                Err(gone) => self.vault_is_gone(&vault, &gone),
+            },
+            None => Ok(()),
+        }
+    }
+
+    /// The vault, if it is unlocked.
+    fn open_vault(&self) -> Option<Arc<Vault>> {
+        unlocked_vault(&self.state()).ok().cloned()
+    }
+
+    /// `vault`, found not to be the one on the disk any more
+    /// ([`Vault::refresh`] gave `gone`), is no longer the one unlocked here.
+    fn vault_is_gone(&self, vault: &Arc<Vault>, gone: &VaultError) -> Result<(), StoreError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if !unlocked_vault(&state).is_ok_and(|now| Arc::ptr_eq(now, vault)) {
+            // Another thread's call, or this copy's own change of the master
+            // password, came first.
+            return Ok(());
+        }
+        let now = if matches!(gone, VaultError::NoVault) {
+            *state = State::Off;
+            VaultStatus::Off
+        } else {
+            self.locks.fetch_add(1, Ordering::SeqCst);
+            crate::session::hold_remembering();
+            vault.close();
+            *state = State::Locked;
+            VaultStatus::Locked
+        };
+        drop(state);
+        self.tell_noticed(now);
+        if now == VaultStatus::Locked {
+            return Err(StoreError(LOCKED_AGAIN.into()));
+        }
+        Ok(())
     }
 
     /// Unlocks the vault with `password`; it stays unlocked as long as this
@@ -1688,12 +2640,18 @@ impl ActiveStore {
     /// the file opened again with it (after another copy of the app changed
     /// the master password, the new one unlocks it here too).
     ///
-    /// Then puts right what a turn on cut short left in the keychain (see
-    /// [`ActiveStore::turn_on`]): with the vault on, the keychain holds
-    /// nothing of this copy's. An entry the vault has too is the vault's
-    /// (the copy is the older); one it lacks is moved into it. Only what the
-    /// keychain could not give up stays there (said on the standard error;
-    /// the unlock stands), to be tried again at the next unlock.
+    /// Then puts right what the keychain still holds of this copy's: with the
+    /// vault on, nothing. An entry the vault lacks is moved into it, and one
+    /// it has with the same value is removed. One it has with another value
+    /// is removed too if a turn on that was cut short left it (see
+    /// [`ActiveStore::turn_on`]): then it is the older copy. In every other
+    /// case, a vault file that came back from a backup or another computer,
+    /// either may be the newer one (#520): both stay where they are, neither
+    /// is given out, and the user is asked ([`ActiveStore::undecided`]). With
+    /// the keychain not to be read just then, they are compared once it can
+    /// be ([`ActiveStore::withheld`]). What it could not give up stays there
+    /// (said on the standard error; the unlock stands), to be tried again at
+    /// the next unlock.
     ///
     /// The key is derived, and the keychain's copies taken back, before the
     /// store's state is held (#355): [`Self::status`] and every other call
@@ -1703,11 +2661,12 @@ impl ActiveStore {
         self.notice_vault_turned_on();
         let locks = self.locks.load(Ordering::SeqCst);
         self.vault_to_open()?;
-        let vault = Vault::unlock(&self.vault_file, password)?.recorded(self.record.clone());
-        self.follow_record(&vault);
-        if let Err(error) = self.take_back_keychain_copies(&vault) {
-            eprintln!("the vault is unlocked, but the keychain still holds copies of profiles or secrets: {error}");
-        }
+        let vault =
+            Arc::new(Vault::unlock(&self.vault_file, password)?.recorded(self.record.clone()));
+        let (keychain, real) = self.keychain();
+        self.follow_record(&vault, real);
+        vault.comparison.note(true, None);
+        self.settle_keychain(&vault, keychain, real, true);
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         // Looked at again: the vault may have been turned off, or locked,
         // while the key was derived.
@@ -1722,6 +2681,9 @@ impl ActiveStore {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),
             State::Unlocked(_) | State::Locked => {
+                if let State::Unlocked(before) = &*state {
+                    before.close();
+                }
                 *state = State::Unlocked(vault);
                 // Under the state's lock, as a lock holds it (#355).
                 crate::session::resume_remembering();
@@ -1759,30 +2721,209 @@ impl ActiveStore {
             State::Off => Err(VaultError::NoVault),
             State::Missing => Err(self.missing()),
             State::Locked => Ok(false),
-            State::Unlocked(_) => {
-                // The vault (key and body) is wiped as it is dropped here.
+            State::Unlocked(ref vault) => {
+                // Key and contents, whoever is waiting for the file with it.
+                vault.close();
                 *state = State::Locked;
                 Ok(true)
             }
         }
     }
 
-    /// Moves into `vault` whatever the keychain holds that it lacks, and
-    /// empties the keychain: all under the lock, so that no other copy
-    /// turns the vault off (filling the keychain) in between.
-    fn take_back_keychain_copies(&self, vault: &Vault) -> Result<(), StoreError> {
+    /// Compares `vault` with what the keychain still holds, if that is still
+    /// to be done: at once, or not sooner than [`COMPARE_AGAIN`] after it
+    /// could not be read. A keychain that is there only now (a keyring that
+    /// started after the app) is compared with at the next login. Never
+    /// called with the state held: the keychain may take seconds.
+    fn settle_keychain(
+        &self,
+        vault: &Vault,
+        keychain: &dyn CredentialStore,
+        real: bool,
+        at_once: bool,
+    ) {
+        if !vault.comparison.is_owed() || !(real || at_once) {
+            return;
+        }
+        let mut tried = vault.comparison.tried();
+        let waits = !at_once && tried.is_some_and(|tried| tried.elapsed() < COMPARE_AGAIN);
+        // Another thread may have made it while this one waited.
+        if waits || !vault.comparison.is_owed() {
+            return;
+        }
+        let compared = if real {
+            *tried = Some(Instant::now());
+            let appeared = |record: Record| record.compared == Compared::NoKeychain;
+            if vault.recorded_here().is_some_and(appeared) {
+                vault.note_beside(|record| record.compared = Compared::Owed);
+            }
+            Self::take_back_keychain_copies(vault, keychain)
+        } else {
+            let known = vault.recorded_here();
+            let none = Err("there is no keychain now that the app can use".into());
+            vault.read_beside(none, known.as_ref()).map(drop)
+        };
+        if let Err(error) = compared {
+            eprintln!("the vault is unlocked, but the keychain may still hold copies of its profiles or secrets: {error}");
+        }
+        if !at_once && !vault.comparison.is_owed() {
+            self.tell_noticed(VaultStatus::Unlocked);
+        }
+    }
+
+    /// Puts right what the keychain still holds ([`unlock`](Self::unlock)):
+    /// all under the lock, so that no other copy turns the vault off (filling
+    /// the keychain) in between.
+    fn take_back_keychain_copies(
+        vault: &Vault,
+        keychain: &dyn CredentialStore,
+    ) -> Result<(), StoreError> {
+        // Read without the lock first: a keychain that does not answer holds
+        // up no other copy then.
+        vault.read_beside(Ok(keychain), vault.recorded_here().as_ref())?;
+        let lock = WriteLock::take(&vault.path);
+        let known = vault.recorded_here();
+        let Some(copies) = vault.read_beside(Ok(keychain), known.as_ref())? else {
+            return Ok(());
+        };
+        // As the file is now: another copy of the app may have saved it while
+        // its key was made.
+        let lock = lock.and_then(|lock| {
+            if !copies.0.is_empty() {
+                let fresh = vault.reread(Some(&lock))?;
+                // An older one put back lacks what is held here: the
+                // keychain's copy of it may then be the only one saved.
+                vault.refuse_older(&fresh)?;
+                vault.take_in_under(&lock, fresh);
+            }
+            Ok(lock)
+        });
+        let older = known.is_some_and(|record| record.turning_on);
+        let Found {
+            lacking,
+            differing,
+            settled,
+        } = Found::between(&vault.body(), &copies.0, older);
+        let to_choose = !differing.0.is_empty();
+        // First, so that whatever fails below, none of them is used. Without
+        // the lock, or the file, nothing is changed, here or there.
+        vault.compared(differing);
+        let lock = lock.map_err(store_error)?;
+        vault.note(|record| record.compared = Compared::leaving(to_choose));
+        if !lacking.0.is_empty() {
+            vault.change_under(&lock, |body| body.take_lacking(&lacking.0))?;
+        }
+        Self::take_out(keychain, &settled.0)?;
+        vault.note(|record| record.turning_on = false);
+        Ok(())
+    }
+
+    /// The logins that the unlocked vault and the keychain both have, with
+    /// another value (#520): found at the unlock, and given to nobody until
+    /// the user chose with [`keep_logins`](Self::keep_logins). None while the
+    /// vault is not unlocked.
+    pub fn undecided(&self) -> Vec<UndecidedLogin> {
+        self.compared(false)
+            .map_or_else(Vec::new, |vault| vault.undecided())
+    }
+
+    /// Why no login of the unlocked vault is given out at all, if so (#520):
+    /// its file came when no vault was on here, so the keychain may have
+    /// newer logins, and it cannot be read. Until it can be
+    /// ([`compare_again`](Self::compare_again)), or the user takes the
+    /// vault's ([`use_without_comparing`](Self::use_without_comparing)).
+    pub fn withheld(&self) -> Option<String> {
+        self.compared(false)?.comparison.withheld().clone()
+    }
+
+    /// Reads the keychain again, if the vault is still to be compared with
+    /// what it has.
+    pub fn compare_again(&self) {
+        self.compared(true);
+    }
+
+    /// Gives out the vault's logins without knowing what the keychain has:
+    /// the user's choice while it cannot be read ([`withheld`](Self::withheld)).
+    /// Nothing is deleted: once the keychain can be read, what differs is
+    /// asked about.
+    pub fn use_without_comparing(&self) -> Result<(), VaultError> {
+        self.follow_vault_file()?;
+        let state = self.state();
+        let vault = unlocked_vault(&state)?;
+        vault.note_beside(|record| record.compared = Compared::Done);
+        *vault.comparison.withheld() = None;
+        Ok(())
+    }
+
+    /// The unlocked vault as its file is now, compared with the keychain
+    /// where that is still to be done.
+    fn compared(&self, at_once: bool) -> Option<Arc<Vault>> {
+        let _ = self.follow_vault_file();
+        let vault = self.open_vault()?;
         let (keychain, real) = self.keychain();
-        if !real {
-            return Ok(());
+        self.settle_keychain(&vault, keychain, real, at_once);
+        Some(vault)
+    }
+
+    /// Settles each of `choices` as the user chose: the vault's file holds the
+    /// login kept, and only then is the other removed from the keychain. What
+    /// another copy of the app settled meanwhile (the keychain has it no
+    /// more, or with another value than the one the user was asked about) is
+    /// left as it is. Returns what is still to be chosen.
+    ///
+    /// On a failure to remove, the vault holds what was chosen; what is still
+    /// in the keychain is asked about again at the next unlock, unless it is
+    /// the same.
+    pub fn keep_logins(&self, choices: &[LoginChoice]) -> Result<Vec<UndecidedLogin>, VaultError> {
+        self.follow_vault_file()?;
+        let (keychain, _) = self.keychain();
+        let vault = Arc::clone(unlocked_vault(&self.state())?);
+        let lock = WriteLock::take(&self.vault_file)?;
+        // Read again for a login of the vault's too: with its file out of
+        // reach, the keychain's may be the only one that is still saved.
+        let mut fresh = vault.reread_to_change(&lock)?;
+        let there = Wiping(keychain.contents()?);
+        let asked = held_by(&there.0, &vault.body().undecided.0);
+        let chosen = |keep: KeptLogin| {
+            let chose = |kind: LoginKind, scope: &str, name: &str| {
+                choices.iter().any(|choice| {
+                    choice.keep == keep
+                        && choice.kind == kind
+                        && key(&choice.scope, &choice.name) == key(scope, name)
+                })
+            };
+            let mut chosen = Wiping(asked.0.clone());
+            chosen
+                .0
+                .profiles
+                .retain(|entry| chose(LoginKind::Profile, &entry.scope, &entry.profile.name));
+            chosen
+                .0
+                .secrets
+                .retain(|entry| chose(LoginKind::Secret, &entry.scope, &entry.name));
+            chosen
+        };
+        let taken = chosen(KeptLogin::Keychain);
+        let given_up = chosen(KeptLogin::Vault);
+        if taken.0.is_empty() {
+            vault.take_in_under(&lock, fresh);
+        } else {
+            fresh.replace(&taken.0);
+            vault.save(&lock, fresh)?;
         }
-        let lock = WriteLock::take(&self.vault_file).map_err(store_error)?;
-        let copies = Wiping(keychain.contents()?);
-        if copies.0.is_empty() {
-            return Ok(());
+        let left = vault.body().differing(&there.0);
+        let left = without(&left.0, &given_up.0);
+        let to_choose = !left.0.is_empty();
+        vault.set_undecided(left);
+        vault.note(|record| record.compared = Compared::leaving(to_choose));
+        for settled in [&taken, &given_up] {
+            Self::take_out(keychain, &settled.0).map_err(|error| {
+                VaultError::Store(StoreError(format!(
+                    "the vault holds the logins as you chose, but some of the others are still in the keychain: {error}"
+                )))
+            })?;
         }
-        let ((), fresh) = vault.change_under(&lock, |body| body.take_lacking(&copies.0))?;
-        *vault.body() = fresh;
-        Self::remove_moved(keychain, &copies.0)
+        Ok(vault.undecided())
     }
 
     /// What the keychain holds that is not this copy's, where that is known
@@ -1812,20 +2953,18 @@ impl ActiveStore {
         let Some(others) = keychain.others() else {
             return Ok(OtherLogins::default());
         };
-        let state = self.state();
-        let vault = unlocked_vault(&state)?;
+        let vault = Arc::clone(unlocked_vault(&self.state())?);
         let lock = WriteLock::take(&self.vault_file)?;
         let there = Wiping(others.contents()?);
         if there.0.is_empty() {
             return Ok(OtherLogins::default());
         }
-        let (held, fresh) = vault.change_under(&lock, |body| {
+        let held = vault.change_under(&lock, |body| {
             body.take_lacking(&there.0);
             Wiping(body.contents())
         })?;
-        *vault.body() = fresh;
         let moved = held_by(&held.0, &there.0);
-        Self::remove_from_others(others, &moved.0).map_err(|error| {
+        Self::take_out(others, &moved.0).map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "the vault holds the other profiles and secrets of the keychain too, but some of them are still in the keychain: {error}"
             )))
@@ -1837,25 +2976,25 @@ impl ActiveStore {
         })
     }
 
-    /// Removes each of `moved` from `others`, and again if it comes back
+    /// Removes each of `entries` from `store`, and again if it comes back
     /// ([`remove_moved`](Self::remove_moved)). Anything else there is left
     /// alone: one of the same name with another value was saved meanwhile.
-    fn remove_from_others(
-        others: &dyn CredentialStore,
-        moved: &StoreContents,
-    ) -> Result<(), StoreError> {
-        let mut removal = super::Removal::from(others);
+    fn take_out(store: &dyn CredentialStore, entries: &StoreContents) -> Result<(), StoreError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut removal = super::Removal::from(store);
         let mut refused = None;
         loop {
-            let there = Wiping(others.contents()?);
-            let left = held_by(&there.0, moved);
+            let there = Wiping(store.contents()?);
+            let left = held_by(&there.0, entries);
             if left.0.is_empty() {
                 return Ok(());
             }
             if !removal.again(left.0.profiles.len() + left.0.secrets.len()) {
                 return refused.map_or_else(|| super::left_over(&left.0), Err);
             }
-            refused = Self::remove_unchanged(others, &left.0).err();
+            refused = Self::remove_unchanged(store, &left.0).err();
             if let (Some(error), false) = (&refused, removal.retries()) {
                 return Err(error.clone());
             }
@@ -1863,23 +3002,23 @@ impl ActiveStore {
         }
     }
 
-    /// Removes each of `entries` from `others` that is still as it was
+    /// Removes each of `entries` from `store` that is still as it was
     /// listed: another copy of the app may save there at any time, and what
     /// it saves is nowhere else.
     fn remove_unchanged(
-        others: &dyn CredentialStore,
+        store: &dyn CredentialStore,
         entries: &StoreContents,
     ) -> Result<(), StoreError> {
         for entry in &entries.profiles {
-            let there = others.get(&entry.scope, &entry.profile.name)?;
+            let there = store.get(&entry.scope, &entry.profile.name)?;
             if there.as_ref() == Some(&entry.profile) {
-                others.delete(&entry.scope, &entry.profile.name)?;
+                store.delete(&entry.scope, &entry.profile.name)?;
             }
         }
         for entry in &entries.secrets {
-            let there = others.get_secret(&entry.scope, &entry.name)?;
+            let there = store.get_secret(&entry.scope, &entry.name)?;
             if there.as_ref() == Some(&entry.value) {
-                others.delete_secret(&entry.scope, &entry.name)?;
+                store.delete_secret(&entry.scope, &entry.name)?;
             }
         }
         Ok(())
@@ -1947,7 +3086,10 @@ impl ActiveStore {
     /// temporary file, removed at a later start); after it, the vault with
     /// everything and copies still in the keychain, which the next unlock
     /// takes back ([`ActiveStore::unlock`]). The keychain is never emptied
-    /// before the vault holding its entries is on the disk.
+    /// before the vault holding its entries is on the disk. The record says
+    /// that the turn on is under way from before the first removal until the
+    /// keychain is empty: until then what is there is the older copy, even if
+    /// the vault is changed meanwhile (#520).
     ///
     /// Two copies turning it on at once make one vault: the second is
     /// refused with [`VaultError::AlreadyExists`] (and is locked).
@@ -1966,13 +3108,17 @@ impl ActiveStore {
             return Err(VaultError::AlreadyExists);
         }
         let contents = Wiping(keychain.contents()?.sorted());
-        *vault.body() = Body::from_contents(contents.0.clone());
+        let mut body = Body::from_contents(contents.0.clone());
+        body.moved = Names::of(&contents.0);
+        *vault.body() = body;
+        let vault = Arc::new(vault);
         vault.write_new(&lock)?;
-        let undo = |error: VaultError| {
-            let _ = fs::remove_file(&self.vault_file);
-            error
+        vault.note(|record| record.turning_on = true);
+        let undo = |error: VaultError| match self.remove_vault() {
+            Ok(()) => error,
+            Err(still) => VaultError::Store(StoreError(format!("{error}; {still}"))),
         };
-        let read_back = Wiping(vault.reread(&lock).map_err(undo)?.contents().sorted());
+        let read_back = Wiping(vault.reread(Some(&lock)).map_err(undo)?.contents().sorted());
         if read_back.0 != contents.0 {
             return Err(undo(VaultError::Io(
                 "what was read back from the vault differs from what was written".into(),
@@ -1981,9 +3127,16 @@ impl ActiveStore {
         match Self::empty_keychain(keychain, &contents.0) {
             Emptied::All => {}
             Emptied::Restored(error) => {
-                return Err(undo(VaultError::Store(StoreError(format!(
+                let refused = format!(
                     "cannot remove the profiles and secrets from the keychain, so they stay there: {error}"
-                )))))
+                );
+                if let Err(still) = self.remove_vault() {
+                    *state = State::Unlocked(vault);
+                    return Err(VaultError::Store(StoreError(format!(
+                        "{refused}; {still}, so the vault, which holds them too, is kept and in use"
+                    ))));
+                }
+                return Err(VaultError::Store(StoreError(refused)));
             }
             Emptied::NotRestored(error) => {
                 *state = State::Unlocked(vault);
@@ -1992,8 +3145,30 @@ impl ActiveStore {
                 ))));
             }
         }
+        vault.note(|record| record.turning_on = false);
         *state = State::Unlocked(vault);
         Ok(())
+    }
+
+    /// Removes the vault: its record first, and then its file. The other way
+    /// round, whatever stops the app in between would leave a record without
+    /// a file, which says at the next start that the vault is on and missing,
+    /// and refuses every login (#520); a file without a record is a vault like
+    /// any other. On a failure both stay.
+    fn remove_vault(&self) -> Result<(), StoreError> {
+        let before = self.record.as_ref().map(|path| (path, read_record(path)));
+        if let Some((path, _)) = &before {
+            remove_record(path)?;
+        }
+        match fs::remove_file(&self.vault_file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                if let Some((path, Recorded::Found(record))) = &before {
+                    write_record(path, record);
+                }
+                Err(StoreError(format!("cannot remove the vault file: {error}")))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Removes `contents` from `keychain` ([`remove_moved`](Self::remove_moved)).
@@ -2051,19 +3226,30 @@ impl ActiveStore {
     ) -> Result<(), VaultError> {
         check_new_password(password, repeated)?;
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let kdf = unlocked_vault(&state)?.kdf();
+        let vault = unlocked_vault(&state)?;
+        let kdf = vault.kdf();
         // The keys first (the slow part), then the lock: what is sealed
         // again is the file as it is then, other copies' changes included.
         let opened = Vault::unlock(&self.vault_file, current)?;
         let renewed = Vault::keyed(&self.vault_file, password, kdf)?;
         let lock = WriteLock::take(&self.vault_file)?;
-        let mut fresh = opened.reread(&lock)?;
+        let mut fresh = opened.reread(Some(&lock))?;
+        vault.refuse_older(&fresh)?;
         fresh.advance();
         let renewed = renewed.recorded(self.record.clone());
         renewed.write(&lock, &fresh)?;
         drop(lock);
-        *renewed.body() = fresh;
-        *state = State::Unlocked(renewed);
+        // What the user has yet to choose is still to be chosen.
+        renewed.body().undecided = std::mem::take(&mut vault.body().undecided);
+        Vault::adopt(&mut renewed.body(), fresh);
+        renewed.comparison.note(
+            vault.comparison.is_owed(),
+            vault.comparison.withheld().clone(),
+        );
+        // Whoever still reads from it goes on with the other
+        // ([`with`](Self::with)): a lock would close that one only.
+        vault.close();
+        *state = State::Unlocked(Arc::new(renewed));
         Ok(())
     }
 
@@ -2075,7 +3261,9 @@ impl ActiveStore {
     /// is put back as it was (what it had of its own under the same names
     /// included); the error says if that could not be done in full. An
     /// entry the keychain cannot hold (a Windows credential holds 2,560
-    /// bytes) is named before anything is moved.
+    /// bytes) is named before anything is moved. Refused while the keychain
+    /// has another value under a name of the vault's: the move would write
+    /// over it, and the user has not chosen between the two (#520).
     ///
     /// The order, and what a crash at each point leaves: the keychain is
     /// filled and read back, then the vault file removed. A crash before
@@ -2091,31 +3279,37 @@ impl ActiveStore {
         }
         let opened = Vault::unlock(&self.vault_file, password)?;
         let lock = WriteLock::take(&self.vault_file)?;
-        let contents = Wiping(opened.reread(&lock)?.contents());
+        let file = opened.reread(Some(&lock))?;
+        let vault = unlocked_vault(&state)?;
+        vault.refuse_older(&file)?;
+        let contents = Wiping(file.contents());
         keychain.check_fits(&contents.0).map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "{error}; nothing was moved, and the vault stays on"
             )))
         })?;
         let before = Wiping(keychain.contents()?);
+        if !vault.is_turning_on() {
+            let differing = file.differing(&before.0);
+            if !differing.0.is_empty() {
+                vault.take_in_under(&lock, file);
+                vault.set_undecided(differing);
+                vault.note(|record| record.compared = Compared::Owed);
+                return Err(VaultError::Invalid(CHOOSE_FIRST.into()));
+            }
+        }
         let mut undo = Wiping::default();
         let mut added = Wiping::default();
         let moved =
             Self::fill_keychain(keychain, &contents.0, &before.0, &mut undo.0, &mut added.0);
         let result = match moved {
-            Ok(()) => match fs::remove_file(&self.vault_file) {
-                Ok(()) => Ok(()),
-                Err(error) => Err(format!("cannot remove the vault file: {error}")),
-            },
+            Ok(()) => self.remove_vault().map_err(|error| error.to_string()),
             Err(error) => Err(format!(
                 "cannot move the profiles and secrets back to the keychain: {error}"
             )),
         };
         let result = match result {
             Ok(()) => {
-                if let Some(record) = &self.record {
-                    remove_record(record);
-                }
                 *state = State::Off;
                 Ok(())
             }
@@ -2193,10 +3387,12 @@ impl ActiveStore {
     /// Starts over after a forgotten master password: deletes the locked
     /// vault, with every profile and secret in it, and goes back to the
     /// keychain. Refused while the vault is unlocked (turning it off keeps
-    /// what it holds). Whatever the keychain still holds (copies a turn on
-    /// cut short left) goes first, so that none comes back after a start
-    /// over whose warning calls them all gone; if it cannot all go, the
-    /// vault is not deleted either.
+    /// what it holds). Copies that a turn on cut short left in the keychain
+    /// (the record says so) go first, so that none comes back after a start
+    /// over whose warning calls them all gone; if they cannot all go, the
+    /// vault is not deleted either. In every other case what the keychain
+    /// holds is not the vault's: a vault file came back beside it, and it
+    /// stays, to be used from then on (#520).
     pub fn start_over(&self) -> Result<(), VaultError> {
         let (keychain, _) = self.keychain();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
@@ -2210,38 +3406,69 @@ impl ActiveStore {
             State::Locked => {}
         }
         let _lock = WriteLock::take(&self.vault_file)?;
-        keychain.remove_everything().map_err(|error| {
-            VaultError::Store(StoreError(format!(
-                "cannot remove the copies of profiles and secrets the keychain still holds ({error}), so the vault was not deleted"
-            )))
-        })?;
-        match fs::remove_file(&self.vault_file) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(VaultError::Io(error.to_string())),
+        // Which vault it says that of cannot be told while this one is locked.
+        let copies = self.record.as_ref().is_some_and(
+            |record| matches!(read_record(record), Recorded::Found(found) if found.turning_on),
+        );
+        if copies {
+            keychain.remove_everything().map_err(|error| {
+                VaultError::Store(StoreError(format!(
+                    "cannot remove the copies of profiles and secrets the keychain still holds ({error}), so the vault was not deleted"
+                )))
+            })?;
         }
-        if let Some(record) = &self.record {
-            remove_record(record);
-        }
+        self.remove_vault()?;
         *state = State::Off;
         Ok(())
     }
 
+    /// What `use_store` gives with the store in use now. The unlocked vault
+    /// is read from without holding the state, as its file may be on a share
+    /// that does not answer: a [`lock`](Self::lock) meanwhile takes effect at
+    /// once, and this gives nothing then.
     fn with<T>(
         &self,
-        use_store: impl FnOnce(&dyn CredentialStore) -> Result<T, StoreError>,
+        use_store: impl Fn(&dyn CredentialStore) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         if self.notice_vault_turned_on() {
             return Err(StoreError(TURNED_ON.into()));
         }
         // Before the state is held: deciding may take seconds (#356).
-        let (keychain, _) = self.keychain();
-        match &*self.state() {
-            State::Off => use_store(keychain),
-            State::Locked => Err(StoreError(VaultError::Locked.to_string())),
-            State::Unlocked(vault) => use_store(vault),
-            State::Missing => Err(StoreError(self.missing().to_string())),
+        let (keychain, real) = self.keychain();
+        let unless_unlocked = |state: &State| match state {
+            State::Off => Some(use_store(keychain)),
+            State::Locked => Some(Err(store_error(VaultError::Locked))),
+            State::Missing => Some(Err(store_error(self.missing()))),
+            State::Unlocked(_) => None,
+        };
+        if let Some(given) = unless_unlocked(&self.state()) {
+            return given;
         }
+        let Some(vault) = self.open_vault() else {
+            // Locked or turned off in between.
+            return unless_unlocked(&self.state())
+                .unwrap_or_else(|| Err(store_error(VaultError::Locked)));
+        };
+        self.settle_keychain(&vault, keychain, real, false);
+        let given = use_store(&*vault);
+        if given.is_err() {
+            let gone = vault.refresh();
+            if let Err(gone) = &gone {
+                self.vault_is_gone(&vault, gone)?;
+            }
+            if gone.is_err() || vault.is_closed() {
+                // Turned off by another copy: the keychain has the logins.
+                // Or this copy just locked the vault, unlocked it again or
+                // changed the master password.
+                if let Some(given) = unless_unlocked(&self.state()) {
+                    return given;
+                }
+                if let Some(vault) = self.open_vault() {
+                    return use_store(&*vault);
+                }
+            }
+        }
+        given
     }
 
     /// [`with`](Self::with) for a change. While off, the keychain is
@@ -2249,7 +3476,10 @@ impl ActiveStore {
     /// first: another copy turning the vault on holds the lock from listing
     /// the keychain to emptying it, so a save in between would be left out
     /// of its move. (Where no lock file can be made, no vault can be
-    /// written either, and the save goes ahead.)
+    /// written either, and the save goes ahead.) While unlocked, the vault
+    /// makes the change to its file as it is then, and refuses it, saying
+    /// why, if the file is not the one unlocked here any more: from then on
+    /// this store goes by that ([`follow_vault_file`](Self::follow_vault_file)).
     fn with_change<T>(
         &self,
         change: impl FnOnce(&dyn CredentialStore) -> Result<T, StoreError>,
@@ -2261,19 +3491,26 @@ impl ActiveStore {
         // and a keychain that appeared in between must not be written
         // without the lock (#356).
         let (keychain, real) = self.keychain();
-        match &*self.state() {
+        if let Some(vault) = self.open_vault() {
+            self.settle_keychain(&vault, keychain, real, false);
+        }
+        let changed = match &*self.state() {
             State::Off if real => {
                 let _lock = WriteLock::take(&self.vault_file).ok();
                 if present(&self.vault_file) {
                     return Err(StoreError(TURNED_ON.into()));
                 }
-                change(keychain)
+                return change(keychain);
             }
-            State::Off => change(keychain),
-            State::Locked => Err(StoreError(VaultError::Locked.to_string())),
-            State::Unlocked(vault) => change(vault),
-            State::Missing => Err(StoreError(self.missing().to_string())),
+            State::Off => return change(keychain),
+            State::Locked => return Err(StoreError(VaultError::Locked.to_string())),
+            State::Missing => return Err(StoreError(self.missing().to_string())),
+            State::Unlocked(vault) => change(&**vault),
+        };
+        if changed.is_err() {
+            let _ = self.follow_vault_file();
         }
+        changed
     }
 }
 
@@ -2320,6 +3557,12 @@ impl CredentialStore for ActiveStore {
 
     fn contents(&self) -> Result<StoreContents, StoreError> {
         self.with(|store| store.contents())
+    }
+
+    /// With the keychain in use, other copies of the app wait meanwhile, as
+    /// for any change to it.
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        self.with_change(|store| store.as_one_change(work))
     }
 
     fn vault_status(&self) -> VaultStatus {

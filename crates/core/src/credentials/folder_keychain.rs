@@ -46,8 +46,8 @@ use sha2::{Digest, Sha256};
 
 use super::places::LoginPlaces;
 use super::{
-    vault, CopiedEntries, CredentialProfile, CredentialStore, KeychainStore, ProfileSummary,
-    SecretValue, StoreContents, StoreError,
+    vault, CopiedEntries, CredentialProfile, CredentialStore, KeychainStore, OneChange,
+    ProfileSummary, SecretValue, StoreContents, StoreError,
 };
 use crate::app_state::{resolved_path, same_folder, AppState};
 use crate::workspace::workspace_id_at;
@@ -292,6 +292,8 @@ pub struct FolderKeychain {
     folder: PathBuf,
     /// Which keychain it is ([`this_keychain`]).
     keychain: String,
+    /// Whether the folder is the installed app's own.
+    installed: bool,
     /// Whether a folder without names of its own is given some.
     gives: bool,
     /// The names in use, once settled: they stay for the run.
@@ -312,13 +314,15 @@ impl FolderKeychain {
     ) -> Self {
         let (shared, folder) = (KeychainStore::new(prefix), folder.into());
         let settled = OnceLock::new();
-        if installed.iter().any(|one| same_folder(one, &folder)) {
+        let installed = installed.iter().any(|one| same_folder(one, &folder));
+        if installed {
             let _ = settled.set(shared.clone());
         }
         Self {
             shared,
             folder,
             keychain: this_keychain(),
+            installed,
             gives: false,
             settled,
         }
@@ -352,6 +356,16 @@ impl FolderKeychain {
             }
         }
         self
+    }
+
+    /// Whether the entries are those of this folder's copy of the app: not
+    /// where they are the installed app's only because the folder has no
+    /// names of its own yet.
+    pub fn is_the_folders(&self) -> bool {
+        self.installed
+            || self
+                .store()
+                .is_ok_and(|store| store.prefix() != self.shared.prefix())
     }
 
     /// The names `folder` has of its own (one the app has begun to give
@@ -566,6 +580,10 @@ impl CredentialStore for FolderKeychain {
 
     fn contents(&self) -> Result<StoreContents, StoreError> {
         self.store()?.contents()
+    }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        self.store()?.as_one_change(work)
     }
 
     fn check_fits(&self, contents: &StoreContents) -> Result<(), StoreError> {

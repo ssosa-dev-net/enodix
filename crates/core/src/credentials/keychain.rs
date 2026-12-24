@@ -37,8 +37,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::{
-    CredentialProfile, CredentialStore, ScopedProfile, ScopedSecret, SecretValue, StoreContents,
-    StoreError,
+    CredentialProfile, CredentialStore, OneChange, ScopedProfile, ScopedSecret, SecretValue,
+    StoreContents, StoreError,
 };
 
 /// Profiles in the OS keychain, under names starting with a prefix.
@@ -598,6 +598,12 @@ impl CredentialStore for KeychainStore {
             .collect::<Result<_, _>>()
             .map_err(|_| unreadable("secret"))?;
         Ok(StoreContents { profiles, secrets })
+    }
+
+    /// Other copies of the app are kept out only by what goes round this
+    /// store ([`ActiveStore`](super::ActiveStore)).
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
     }
 
     /// Each entry as it would be written, against what a Windows
