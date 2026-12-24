@@ -1622,6 +1622,7 @@ impl HostRunner {
             &host.platform,
             patterns.config_end.as_ref(),
             backup.config_min_lines,
+            &super::masking_of(&host.work),
         ) {
             return Err(format!("{command:?} {why}; nothing was backed up"));
         }
@@ -2403,7 +2404,11 @@ fn said_after(shown: &str, command: &str) -> String {
 /// ones (the time and load some devices put above every answer), and without
 /// the log messages a device showed after it (a console logs to itself, and
 /// holds a message back until the output ends) with the prompt drawn again.
-struct Answer<'a>(Vec<&'a str>);
+struct Answer<'a> {
+    lines: Vec<&'a str>,
+    /// With those log messages: every line is a `%` message.
+    all_messages: Option<String>,
+}
 
 impl<'a> Answer<'a> {
     /// An answer of at most this many lines and bytes is quoted in the
@@ -2418,13 +2423,19 @@ impl<'a> Answer<'a> {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect();
+        let said = || lines.iter().filter(|line| !is_marker(line)).copied();
+        let all_messages = (said().next().is_some() && said().all(|line| line.starts_with('%')))
+            .then(|| said().collect::<Vec<_>>().join(" "));
         while lines
             .last()
             .is_some_and(|line| *line == prompt.trim() || log_message(line))
         {
             lines.pop();
         }
-        Self(lines)
+        Self {
+            lines,
+            all_messages,
+        }
     }
 
     /// The device's error, when the answer is one: every line a `%`
@@ -2433,17 +2444,12 @@ impl<'a> Answer<'a> {
     /// (`errors`) match. A line further in is never taken for an error: a
     /// banner may hold any text.
     fn refusal(&self, errors: Option<&Regex>) -> Option<String> {
-        let said: Vec<&str> = self
-            .0
-            .iter()
-            .copied()
-            .filter(|line| !line.chars().all(|c| c == '^'))
-            .collect();
-        let (first, last) = (*said.first()?, *said.last()?);
-        if said.iter().all(|line| line.starts_with('%')) {
-            return Some(said.join(" "));
+        if let Some(messages) = &self.all_messages {
+            return Some(messages.clone());
         }
-        [first, last]
+        let mut said = self.lines.iter().filter(|line| !is_marker(line));
+        let first = said.next()?;
+        [first, said.next_back().unwrap_or(first)]
             .into_iter()
             .find(|line| errors.is_some_and(|errors| errors.is_match(line)))
             .map(|line| line.to_string())
@@ -2457,22 +2463,23 @@ impl<'a> Answer<'a> {
         platform: &str,
         end: Option<&Regex>,
         least: Option<usize>,
+        masking: &MaskRules,
     ) -> Option<String> {
-        let count = self.0.len();
-        let text = self.0.join("\n");
+        let count = self.lines.len();
+        let text = self.lines.join("\n");
         let showed = match count {
-            0 => "showed no line of a configuration".to_string(),
+            0 => return Some("showed no line of a configuration".to_string()),
             1 => "showed 1 line".to_string(),
             _ => format!("showed {count} lines"),
         };
-        let showed = if count > 0 && count <= Self::QUOTED.0 && text.len() <= Self::QUOTED.1 {
-            let masked = crate::configs::mask_secrets(&text);
+        let showed = if count <= Self::QUOTED.0 && text.len() <= Self::QUOTED.1 {
+            let masked = crate::configs::mask_config(&text, masking).text;
             format!("showed only {:?}", masked.trim().replace('\n', " "))
         } else {
             showed
         };
         if let Some(end) = end {
-            if !self.0.last().is_some_and(|last| end.is_match(last)) {
+            if !self.lines.last().is_some_and(|last| end.is_match(last)) {
                 return Some(format!(
                     "{showed} and stopped before the end of the configuration: the last line of one matches {:?} (config_end of the platform {platform})",
                     end.as_str()
@@ -2486,6 +2493,11 @@ impl<'a> Answer<'a> {
         }
         None
     }
+}
+
+/// Whether `line` is the `^` marker that points at a refused word.
+fn is_marker(line: &str) -> bool {
+    line.chars().all(|c| c == '^')
 }
 
 /// Whether `line` is a log message as Cisco's and Arista's devices show it

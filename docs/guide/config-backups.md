@@ -49,7 +49,9 @@ If your devices end their configurations otherwise (an ASA that uses the `ios`
 platform ends with `: end`), or your show-config command prints something else
 (`show running-config | json`), say so under **Platform definitions** in the
 Hosts view (**End of a configuration** and **Least configuration lines**), or
-in `_platforms.yaml`. An empty value turns a built-in check off:
+in `_platforms.yaml`. An empty value turns a built-in check off. A definition
+counts for every host that uses it: if IOS devices and an ASA share `ios`, give
+the ASA a platform of its own, or take both with `^(: )?end$`.
 
 ```yaml
 huawei:

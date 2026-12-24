@@ -714,6 +714,48 @@ async fn a_log_message_after_the_configuration_does_not_hide_its_end() {
     outcome(&report, "Site/r1.yaml");
 }
 
+/// Log messages alone are no configuration, also where the platform says
+/// nothing of what one looks like; a secret the platform names is masked in
+/// the reason too.
+#[tokio::test]
+async fn log_messages_alone_are_no_configuration() {
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device_on(&temp, &server, "ios", "ios:\n  config_end: ''\n");
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    let message = "%LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up";
+    server.set_answer("show running-config", &format!("{message}\n"));
+    let reason = refused_backup(&workspace, &store, &configs).await;
+    assert!(
+        reason.ends_with(&format!("not a configuration: {message:?}")),
+        "{reason}"
+    );
+    server.set_answer(
+        "show running-config",
+        &format!("*Dec 23 10:00:00.123: {message}\n"),
+    );
+    let reason = refused_backup(&workspace, &store, &configs).await;
+    assert!(
+        reason.contains("showed no line of a configuration"),
+        "{reason}"
+    );
+
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device_on(
+        &temp,
+        &server,
+        "ios",
+        "ios:\n  secret_patterns: 'auth-token (\\S+)'\n",
+    );
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    server.set_answer("show running-config", "auth-token abc123\n");
+    let reason = refused_backup(&workspace, &store, &configs).await;
+    assert!(
+        reason.contains("showed only \"auth-token <masked>\""),
+        "{reason}"
+    );
+}
+
 /// NX-OS ends its configurations with no line of their own: only too few
 /// lines say that an answer is none.
 #[tokio::test]

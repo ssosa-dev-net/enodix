@@ -14,7 +14,8 @@ Fixed
   that use one of these platforms and end their configuration otherwise now
   fail: another kind of device (an ASA on `ios` ends with `: end`), or a
   show-config command your workspace changed to one that prints something
-  else. Set or clear `config_end` for them [512].
+  else. Give them a platform of their own, or change `config_end`
+  (`^(: )?end$` takes both) [512].
 - A snippet job stops at the first line when the login may not run it
   (`Command authorization failed.`, `% Authorization failed.`,
   `% Permission denied for the role`, `Error: AAA authorization failed`).
@@ -26,6 +27,7 @@ Changed
   one before says so in the job, in the run and in `enodix-cli` [512].
 - A workspace that changes the built-in `ios`, `eos`, `frr` or `nxos`
   definition is asked to approve it once more, because these definitions
-  gained patterns: until you do, jobs, backups on login and scheduled runs
-  leave its hosts out. A scheduled snippet on `ios`, `eos` or `nxos` hosts
-  asks to have its new digest reviewed too [512].
+  gained patterns: until you do, a job with one of its hosts does not start,
+  a scheduled one included, and backup on login asks again. A scheduled snippet
+  on `ios`, `eos` or `nxos` hosts asks to have its new digest reviewed too
+  [512].
