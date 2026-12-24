@@ -935,23 +935,32 @@ async fn a_device_that_does_not_answer_holds_up_neither_the_prompt_nor_the_other
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_device_is_asked_for_remote_forwards_in_the_order_written() {
-    // Of two for one port of the device, the first gets it, every time.
+async fn of_two_remote_forwards_for_one_port_the_first_listed_is_asked_for_first() {
+    // So that it gets the port, on every connection.
     let server = TestSshServer::start().await;
-    let ports: Vec<u32> = (8101..8113).collect();
+    let ports = 8101..8105;
+    // The address tells the two apart: the loopback one by name, then all.
     let forwards: String = ports
-        .iter()
-        .map(|port| format!("  f{port}: R {port}:80\n"))
+        .clone()
+        .map(|port| format!("  a{port}: R {port}:80\n  b{port}: R *:{port}:81\n"))
         .collect();
     let lab = lab_with(&server, &forwards);
     let data = TempDir::new().unwrap();
     let manager = manager_in(data.path());
-    let (id, mut events) = open_approved(&manager, &lab, ports.len()).await;
+    let (id, mut events) = open_approved(&manager, &lab, 2 * ports.len()).await;
     for _ in 0..5 {
         let opened = logged_in(&mut events).await.expect("the forwards reported");
         assert!(opened.iter().all(|f| f.is_listening()), "{opened:?}");
-        let asked: Vec<u32> = server.remote_forwards().iter().map(|(_, p)| *p).collect();
-        assert_eq!(asked[asked.len() - ports.len()..], ports);
+        let asked = server.remote_forwards();
+        let asked = &asked[asked.len() - 2 * ports.len()..];
+        for wanted in ports.clone() {
+            let addresses: Vec<&str> = asked
+                .iter()
+                .filter(|(_, port)| *port == wanted)
+                .map(|(address, _)| address.as_str())
+                .collect();
+            assert_eq!(addresses, ["localhost", ""], "{asked:?}");
+        }
         closed(&manager, id, &mut events).await;
         events = manager.reconnect(id, SIZE).unwrap();
     }
