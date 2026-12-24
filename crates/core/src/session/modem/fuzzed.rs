@@ -105,6 +105,11 @@ impl<'a> Driven<'a> {
         }
         assert!(self.ended() || self.transfer.wants_input(), "it reads on");
         let _ = self.transfer.take_status();
+        let taken = self.transfer.status.bytes;
+        assert!(
+            self.allowed_more || taken <= LIMITS.bytes,
+            "{taken} bytes taken"
+        );
         assert!(self.transfer.take_leftover().len() <= bytes.len());
         assert!(
             self.transfer.held() <= 2 * zmodem::MAX_SUBPACKET + 1024,

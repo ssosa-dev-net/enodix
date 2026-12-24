@@ -13,7 +13,9 @@
 //!
 //! Every input in `fuzz/seeds/<target>/` is run by the tests below, on the
 //! pinned Rust and on every system. That is where an input that once broke a
-//! rule is kept, so that it is an ordinary test from then on.
+//! rule is kept, so that it is an ordinary test from then on. The fuzzer's
+//! limits on memory do not hold there, and one that only took too long is
+//! noticed there after a minute.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -64,7 +66,8 @@ pub(crate) struct Script<'a> {
 
 /// In a [`Script::chunk`]'s length: a few bytes, repeated.
 const REPEATED: u16 = 0x8000;
-/// The longest of those. Every bound on what is kept is below it.
+/// The longest of those. The bounds on one line, name, option or packet are
+/// below it; a total takes several.
 const LONGEST_REPEATED: u16 = 0x3fff;
 
 impl<'a> Script<'a> {
@@ -114,8 +117,13 @@ impl<'a> Script<'a> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// The longest that one seed may take: they take milliseconds, and this
+    /// is far more than a busy machine makes of that.
+    const SLOWEST: Duration = Duration::from_secs(60);
 
     /// Runs every seed of `target`, and every start of a short one: a device
     /// can stop at any byte.
@@ -133,7 +141,10 @@ mod tests {
             // A broken rule says which seed broke it.
             eprintln!("{}", seed.display());
             let data = fs::read(&seed).unwrap();
+            let started = Instant::now();
             run(&data);
+            let took = started.elapsed();
+            assert!(took < SLOWEST, "{took:?}");
             for end in (0..data.len()).take(64) {
                 run(&data[..end]);
             }

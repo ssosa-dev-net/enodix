@@ -77,7 +77,7 @@ jobs:
       # the last one stopped. Only the inputs: the build is not cached, as it
       # would take the room of CI's caches.
       - name: Inputs of earlier nights
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
@@ -85,6 +85,14 @@ jobs:
 
       - name: Fuzz
         run: npm run fuzz -- --seconds "$SECONDS_EACH"
+
+      # Also after a night that failed: the other targets go on from here.
+      - name: Keep the inputs for the next night
+        if: ${{ !cancelled() && hashFiles('fuzz/corpus/**') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Keep the inputs that failed
         if: failure()

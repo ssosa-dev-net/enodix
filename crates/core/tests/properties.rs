@@ -105,13 +105,18 @@ fn secret() -> impl Strategy<Value = String> {
 
 /// A line that holds `secret`, indented and spaced as a configuration may
 /// be, and with its words in capitals or not.
-fn line_with(line: &str, secret: &str, indent: usize, blanks: &str) -> String {
+fn line_with(line: &str, secret: &str, indent: usize, blanks: &str, capitals: bool) -> String {
     let body = line.trim_start();
     let own = &line[..line.len() - body.len()];
     let spaced = if body.contains('"') || body.contains(" = ") {
         body.to_string()
     } else {
         body.split(' ').collect::<Vec<_>>().join(blanks)
+    };
+    let spaced = if capitals {
+        spaced.to_ascii_uppercase()
+    } else {
+        spaced
     };
     format!(
         "{}{own}{}",
@@ -129,11 +134,12 @@ proptest! {
         secret in secret(),
         indent in 0usize..5,
         blanks in select(&[" ", "  ", "\t"][..]),
+        capitals in any::<bool>(),
         before in prop::collection::vec(select(OTHER_LINES), 0..4),
         after in prop::collection::vec(select(OTHER_LINES), 0..4),
         line_end in select(&["\n", "\r\n"][..]),
     ) {
-        let holds = line_with(line, &secret, indent, blanks);
+        let holds = line_with(line, &secret, indent, blanks, capitals);
         let mut lines = before;
         lines.push(&holds);
         lines.extend(after);
