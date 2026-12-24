@@ -64,7 +64,6 @@ function view(tree: Folder, revision = 1): WorkspaceView {
     tree,
     roles: [],
     host_roles: {},
-    reconnecting_hosts: [],
     host_safety: {},
     filters: [],
     problems: [],
