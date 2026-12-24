@@ -38,6 +38,9 @@ pub const GIT_FILE_EXTENSION: &str = "cfg";
 /// How long one `git` call may take before it is killed.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How many characters of what git says of a failure are given.
+const MAX_SAID: usize = 2000;
+
 /// What [`ConfigStore::commit_run`] did. Kept with the run (#532).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -608,9 +611,19 @@ impl Git<'_> {
             said.to_string()
         };
         Err(format!(
-            "git {} failed: {said}",
-            args.first().unwrap_or(&"")
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            start_of(&said)
         ))
+    }
+}
+
+/// The start of what git or a hook `said`: the run keeps it (#532), and a
+/// hook can print without end.
+fn start_of(said: &str) -> String {
+    match said.char_indices().nth(MAX_SAID) {
+        None => said.to_string(),
+        Some((end, _)) => format!("{} (and more)", said[..end].trim_end()),
     }
 }
 

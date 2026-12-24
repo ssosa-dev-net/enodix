@@ -1558,9 +1558,12 @@ pub enum SkipReason {
     /// Its private key is encrypted, no passphrase is stored and none was
     /// given in this run of the app (#121): a job cannot ask for one.
     /// Opening the host in a terminal asks, and can remember the answer.
-    #[error("{}", key_needs_passphrase(.key_file, *.unattended))]
+    #[error("{}", key_needs_passphrase(.key_file, .jump_host, *.unattended))]
     KeyNeedsPassphrase {
         key_file: String,
+        /// The jump host whose login it is; `None`: the host's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        jump_host: Option<String>,
         /// The run is one with nobody to ask (#159, #532): only a stored
         /// passphrase counts, not one given in this run of the app. Not
         /// serialised: the message says it.
@@ -1634,10 +1637,15 @@ fn quoted(lines: &[String]) -> String {
 
 impl SkipReason {
     /// The key file `key_file` is encrypted and `known` has no passphrase
-    /// for it.
-    fn key_needs_passphrase(key_file: &std::path::Path, known: Passphrases) -> Self {
+    /// for it: the host's own login, or `jump_host`'s.
+    fn key_needs_passphrase(
+        key_file: &std::path::Path,
+        jump_host: Option<String>,
+        known: Passphrases,
+    ) -> Self {
         Self::KeyNeedsPassphrase {
             key_file: key_file.display().to_string(),
+            jump_host,
             unattended: known == Passphrases::StoredOnly,
         }
     }
@@ -1678,14 +1686,22 @@ fn no_destination(platform: &Option<String>) -> String {
     }
 }
 
-fn key_needs_passphrase(key_file: &str, unattended: bool) -> String {
+fn key_needs_passphrase(key_file: &str, jump_host: &Option<String>, unattended: bool) -> String {
+    let key = match jump_host {
+        None => format!("its private key {key_file}"),
+        Some(jump_host) => format!("the private key {key_file} of its jump host {jump_host}"),
+    };
     if unattended {
+        let profile = match jump_host {
+            None => "its credential profile",
+            Some(_) => "that host's credential profile",
+        };
         format!(
-            "the private key {key_file} is encrypted and its passphrase is not saved in the credential profile: save it there, as nobody is there to type it when the job runs (one given in the app until it closes does not count)"
+            "{key} is encrypted and the passphrase is not saved in {profile}: save it there, as nobody is there to type it when the job runs (one given in the app until it closes does not count)"
         )
     } else {
         format!(
-            "its private key {key_file} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one"
+            "{key} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one"
         )
     }
 }
@@ -2778,7 +2794,7 @@ fn no_person_needed(auth: &SshAuth, known: Passphrases) -> Result<(), SkipReason
             key_file: key_file.display().to_string(),
             jump_host: None,
         },
-        KeyNeeds::Passphrase => SkipReason::key_needs_passphrase(&key_file, known),
+        KeyNeeds::Passphrase => SkipReason::key_needs_passphrase(&key_file, None, known),
     })
 }
 

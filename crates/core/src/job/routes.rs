@@ -67,8 +67,13 @@ pub(super) enum WouldAsk {
         jump_host: String,
         key_file: std::path::PathBuf,
     },
-    /// The passphrase of this key file, looked for among those known.
-    Passphrase(std::path::PathBuf, Passphrases),
+    /// The passphrase of the key file of `jump_host`, looked for among
+    /// those `known`.
+    Passphrase {
+        jump_host: String,
+        key_file: std::path::PathBuf,
+        known: Passphrases,
+    },
 }
 
 impl Routes {
@@ -166,7 +171,11 @@ fn would_ask(jump_hosts: &[JumpHost], known: Passphrases) -> Option<WouldAsk> {
                 })
             }
             Some((key_file, KeyNeeds::Passphrase)) => {
-                passphrase.get_or_insert(WouldAsk::Passphrase(key_file, known));
+                passphrase.get_or_insert_with(|| WouldAsk::Passphrase {
+                    jump_host: jump.name.clone(),
+                    key_file,
+                    known,
+                });
             }
             None => {}
         }
@@ -191,7 +200,11 @@ impl From<WouldAsk> for SkipReason {
                 key_file: key_file.display().to_string(),
                 jump_host: Some(jump_host),
             },
-            WouldAsk::Passphrase(key_file, known) => Self::key_needs_passphrase(&key_file, known),
+            WouldAsk::Passphrase {
+                jump_host,
+                key_file,
+                known,
+            } => Self::key_needs_passphrase(&key_file, Some(jump_host), known),
         }
     }
 }

@@ -1497,7 +1497,7 @@ fn a_passphrase_typed_in_the_app_does_not_change_the_plan_reviewed_for_a_schedul
     assert!(
         skipped
             .message
-            .contains("not saved in the credential profile: save it there"),
+            .contains("not saved in its credential profile: save it there"),
         "{}",
         skipped.message
     );

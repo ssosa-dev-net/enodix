@@ -692,6 +692,7 @@ async fn jobs_leave_out_a_host_behind_a_jump_host_whose_key_needs_a_passphrase()
     };
     let expected = SkipReason::KeyNeedsPassphrase {
         key_file: key.display().to_string(),
+        jump_host: Some("bastion.yaml".into()),
         unattended: false,
     };
 
@@ -729,9 +730,12 @@ async fn jobs_leave_out_a_host_behind_a_jump_host_whose_key_needs_a_passphrase()
         plan.skipped[0].reason,
         SkipReason::KeyNeedsPassphrase {
             key_file: key.display().to_string(),
+            jump_host: Some("bastion.yaml".into()),
             unattended: true,
         }
     );
+    let said = &plan.skipped[0].message;
+    assert!(said.contains("of its jump host bastion.yaml"), "{said}");
 }
 
 #[tokio::test]
@@ -766,6 +770,7 @@ async fn jobs_leave_the_host_out_until_the_passphrase_is_given_in_this_run_of_th
         skipped.reason,
         SkipReason::KeyNeedsPassphrase {
             key_file: key.display().to_string(),
+            jump_host: None,
             unattended: false,
         }
     );

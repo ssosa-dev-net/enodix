@@ -700,6 +700,32 @@ fn a_refused_commit_leaves_nothing_staged() {
     assert!(!status.contains("A  Site"), "{status}");
 }
 
+/// The reason is kept with the run (#532), so what a hook prints is cut.
+#[test]
+fn what_a_noisy_hook_prints_is_cut() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(
+        &repo,
+        "i=0\nwhile [ $i -lt 500 ]; do echo \"line $i é is refused\" >&2; i=$((i+1)); done\nexit 1",
+    );
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("line 0 é is refused"), "{reason}");
+            assert!(reason.ends_with("(and more)"), "{reason}");
+            assert!(reason.chars().count() < 2100, "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// #346: what the git store commits is masked with the host platform's own
 /// patterns too, and a line the check had to mask is reported with the
 /// commit.
