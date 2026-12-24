@@ -19725,7 +19725,10 @@ async function credentialProfiles({
   await clickOn(`${profilesDialog} [data-secret-action=delete]`);
   await until(
     "the proxy login gone",
-    async () => !(await exists(secretRow("smoke-proxy"))),
+    // Back in the list: it is not drawn while the question is shown.
+    async () =>
+      (await exists(`${profilesDialog} [data-secrets]`)) &&
+      !(await exists(secretRow("smoke-proxy"))),
   );
   await screenshot("secrets");
   await clickOn(`${secretRow("lab-login")} [data-secret-delete]`);
