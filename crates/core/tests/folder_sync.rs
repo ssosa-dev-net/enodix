@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use enodix_core::files::{
-    BrowseError, BrowserEvent, BrowserId, FileBrowsers, FolderRunId, FolderSummary, Side, SyncMode,
-    SyncPlan, SyncReason,
+    BrowseError, BrowserEvent, BrowserId, FileBrowsers, FolderRunId, FolderSummary, Outcome, Side,
+    SyncMode, SyncPlan, SyncReason,
 };
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -1049,4 +1049,102 @@ async fn a_listing_with_fewer_attributes_than_a_stat_still_copies() {
         fs::read(remote.path().join("a.txt")).unwrap(),
         b"the new local a"
     );
+}
+
+/// Synchronises two files, changes one digit of the copy of `run.cfg` before
+/// the run is summed up, and compares again (#523).
+async fn an_edit_right_after_the_copy_shows(mode: SyncMode) {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let (from, to) = match mode {
+        SyncMode::Up => (local.path(), remote.path()),
+        _ => (remote.path(), local.path()),
+    };
+    write_aged(&from.join("big.bin"), &[7; 300_000], 5000);
+    write_aged(&from.join("run.cfg"), b"ip 10.0.0.1", 5000);
+    let (_server, browsers, id) = connected(remote.path()).await;
+
+    let before = plan(&browsers, id, local.path(), mode, false).await;
+    let (started, watches) = browsers
+        .start_sync(before.id, false, false, false)
+        .await
+        .unwrap();
+    for watch in watches {
+        let outcome = tokio::time::timeout(WAIT, watch.outcome()).await.unwrap();
+        assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+    }
+    fs::write(to.join("run.cfg"), b"ip 10.0.0.2").unwrap();
+    let summary = finish(&browsers, started.run).await;
+    assert_eq!(summary.done, 2, "{summary:?}");
+
+    let after = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    let (edited, other) = match mode {
+        SyncMode::Up => (&after.down, &after.up),
+        _ => (&after.up, &after.down),
+    };
+    assert_eq!(names(edited), ["run.cfg"], "{after:?}");
+    assert!(other.is_empty(), "{after:?}");
+    assert_eq!(after.same, 1, "{after:?}");
+}
+
+#[tokio::test]
+async fn a_device_file_edited_after_its_upload_shows_in_the_next_comparison() {
+    an_edit_right_after_the_copy_shows(SyncMode::Up).await;
+}
+
+#[tokio::test]
+async fn a_local_file_edited_after_its_download_shows_in_the_next_comparison() {
+    an_edit_right_after_the_copy_shows(SyncMode::Down).await;
+}
+
+/// A source edited while it is copied is newer than its copy, also when the
+/// edit leaves its size as it was (#523).
+#[tokio::test]
+async fn a_source_edited_while_it_is_copied_shows_in_the_next_comparison() {
+    for mode in [SyncMode::Up, SyncMode::Down] {
+        let local = TempDir::new().unwrap();
+        let remote = TempDir::new().unwrap();
+        let from = match mode {
+            SyncMode::Up => local.path(),
+            _ => remote.path(),
+        };
+        write_aged(&from.join("run.cfg"), b"ip 10.0.0.1", 5000);
+        let (server, browsers, id) = connected(remote.path()).await;
+        let before = plan(&browsers, id, local.path(), mode, false).await;
+        server.sftp_quirks().hold_from(0);
+        let (started, _) = browsers
+            .start_sync(before.id, false, false, false)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fs::write(from.join("run.cfg"), b"ip 10.0.0.2").unwrap();
+        server.sftp_quirks().release();
+        assert_eq!(finish(&browsers, started.run).await.done, 1);
+
+        let after = plan(&browsers, id, local.path(), mode, false).await;
+        assert_eq!(after.same, 0, "{after:?}");
+        assert_eq!(after.up_count + after.down_count, 1, "{after:?}");
+    }
+}
+
+/// The tab's choice to leave times alone is not for a synchronisation: its
+/// next comparison would copy everything again.
+#[tokio::test]
+async fn copies_keep_their_times_when_the_tab_does_not() {
+    let local = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    write_aged(&local.path().join("up.txt"), b"up", 5000);
+    write_aged(&remote.path().join("down.txt"), b"down", 5000);
+    let (_server, browsers, id) = connected(remote.path()).await;
+    browsers.set_keep_times(id, false);
+
+    let before = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    let (started, _) = browsers
+        .start_sync(before.id, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(finish(&browsers, started.run).await.done, 2);
+
+    let after = plan(&browsers, id, local.path(), SyncMode::Both, false).await;
+    assert_eq!((after.up_count, after.down_count, after.same), (0, 0, 2));
 }

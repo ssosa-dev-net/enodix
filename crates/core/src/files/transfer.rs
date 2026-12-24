@@ -2310,19 +2310,6 @@ async fn run(
         }
     };
     let outcome = transferring.await;
-    // Over SFTP the time is set once the file is in place; over SCP the
-    // protocol carried it (an upload) or it is set from what came (a
-    // download), inside the functions above.
-    let outcome = match (outcome, &link.inner) {
-        (Outcome::Done(mut done), LinkInner::Sftp { sftp, .. }) if transfer.keep_time => {
-            done.time = match transfer.direction {
-                Direction::Upload => keep_time_up(sftp, local, remote).await,
-                Direction::Download => keep_time_down(sftp, remote, done.placed.at(local)).await,
-            };
-            Outcome::Done(done)
-        }
-        (outcome, _) => outcome,
-    };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
             let asked = matches!(transfer.check, UploadCheck::Command(_));
@@ -2446,20 +2433,17 @@ async fn target_as_expected(
     }
 }
 
-/// Gives the uploaded `remote` the modification time of `local` (setstat).
-async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
-    let time = match tokio::fs::metadata(local)
-        .await
-        .and_then(|metadata| metadata.modified())
-    {
-        Ok(time) => time,
-        Err(error) => {
-            return TimeKept::NotKept {
-                reason: format!("the local file's time could not be read ({error})"),
-            }
-        }
+/// Gives the whole copy of an SFTP upload the time its source had when the
+/// copy began ([`Progress::source_time`]). `copy` is its name on the device
+/// now: the time is set before the copy gets its own name, so that an edit
+/// made there afterwards keeps the time of the edit (#523).
+async fn keep_time_up(sftp: &Sftp, copy: &str, time: Option<std::time::SystemTime>) -> TimeKept {
+    let Some(time) = time else {
+        return TimeKept::NotKept {
+            reason: "the local file's time could not be read".into(),
+        };
     };
-    match device_step(sftp, sftp.set_modified(remote, time)).await {
+    match device_step(sftp, sftp.set_modified(copy, time)).await {
         Ok(()) => TimeKept::Kept,
         Err(error) => TimeKept::NotKept {
             reason: format!("the device refused it ({error})"),
@@ -2467,18 +2451,10 @@ async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
     }
 }
 
-/// Gives the downloaded `local` the modification time `remote` has.
-async fn keep_time_down(sftp: &Sftp, remote: &str, local: &Path) -> TimeKept {
-    let time = match device_step(sftp, sftp.stat(remote)).await {
-        Ok(entry) => entry.modified,
-        Err(error) => {
-            return TimeKept::NotKept {
-                reason: format!("the device's answer was an error ({error})"),
-            }
-        }
-    };
+/// The same for a download, whose whole copy is the local file `copy`.
+async fn keep_time_down(copy: &Path, time: Option<std::time::SystemTime>) -> TimeKept {
     match time {
-        Some(time) => set_local_time(local, time).await,
+        Some(time) => set_local_time(copy, time).await,
         None => TimeKept::NotKept {
             reason: "the device did not say the file's time".into(),
         },
@@ -2521,6 +2497,12 @@ impl Progress<'_> {
     /// Records what the source was when the part was started.
     fn saw(&self, seen: Seen) {
         *self.seen.lock().unwrap() = Some(seen);
+    }
+
+    /// The source's time as [`Self::saw`] recorded it: a source edited while
+    /// it was copied is newer than its copy, and a comparison shows it.
+    fn source_time(&self) -> Option<std::time::SystemTime> {
+        self.seen.lock().unwrap().and_then(|seen| seen.modified)
     }
 
     /// Whether a stop now keeps the partial file.
@@ -3463,6 +3445,11 @@ async fn sftp_upload(
         },
         found => {
             let hashes = hasher.finish();
+            let time = if options.keep_time {
+                Box::pin(keep_time_up(sftp, &temp, progress.source_time())).await
+            } else {
+                TimeKept::NotAsked
+            };
             // Checked before it gets its name (#522): a copy that did not
             // arrive as it was sent never replaces anything. What stays
             // `Off` here is checked at its name (`run`).
@@ -3529,7 +3516,7 @@ async fn sftp_upload(
                     },
                     placed,
                     verification,
-                    time: TimeKept::NotAsked,
+                    time,
                     restarted,
                 }),
             }
@@ -3738,6 +3725,10 @@ async fn sftp_download(
             }
         }
     }
+    let time = match &copied {
+        Some(Ok(_)) if options.keep_time => keep_time_down(&part, progress.source_time()).await,
+        _ => TimeKept::NotAsked,
+    };
     // The local file is looked at again before the part replaces it.
     let mut changed = None;
     if let Some(Ok(_)) = &copied {
@@ -3774,6 +3765,7 @@ async fn sftp_download(
     match outcome {
         Outcome::Done(mut done) => {
             done.verification = verification;
+            done.time = time;
             done.restarted = restarted;
             Outcome::Done(done)
         }

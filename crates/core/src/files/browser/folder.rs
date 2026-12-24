@@ -788,7 +788,7 @@ impl FileBrowsers {
             deletes_held: None,
         };
         let mut changed = 0;
-        for (index, (path, watch)) in watches.into_iter().enumerate() {
+        for (path, watch) in watches {
             match watch.outcome().await {
                 Outcome::Done(done) => {
                     summary.done += 1;
@@ -800,9 +800,6 @@ impl FileBrowsers {
                         if summary.renamed.len() < SHOWN_MAX {
                             summary.renamed.push(Skipped { path, reason });
                         }
-                    }
-                    if let Some(sync) = &sync {
-                        self.stamp(sync, index).await;
                     }
                 }
                 // A synchronisation's copy whose target changed since the
