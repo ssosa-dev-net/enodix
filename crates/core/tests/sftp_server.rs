@@ -50,6 +50,13 @@ fn folder() -> Folder {
     }
 }
 
+/// Puts `image.bin`, `len` bytes of zeros, in the folder. It is closed
+/// again: on Windows the server does not open a file open for writing.
+fn image_of(folder: &Folder, len: u64) {
+    let image = fs::File::create(folder.served.join("image.bin")).unwrap();
+    image.set_len(len).unwrap();
+}
+
 fn options(folder: &Folder, peers: Peers) -> SftpOptions {
     SftpOptions::new(&folder.served, LOOPBACK.parse().unwrap(), peers)
 }
@@ -963,8 +970,7 @@ async fn a_whole_file_may_be_asked_for_before_the_first_answer_is_read() {
 async fn a_device_that_takes_no_answers_loses_its_place() {
     for takes in [Takes::OneByte, Takes::NothingUnread] {
         let folder = folder();
-        let image = fs::File::create(folder.served.join("image.bin")).unwrap();
-        image.set_len(64 * 1024 * 1024).unwrap();
+        image_of(&folder, 64 * 1024 * 1024);
         let mut options = options(&folder, Peers::Any);
         options.answer_wait = Duration::from_secs(2);
         let server = start(options).await;
@@ -1006,8 +1012,7 @@ async fn a_device_idle_between_two_files_is_not_closed_for_it() {
 #[tokio::test]
 async fn a_device_that_asked_ahead_and_went_leaves_its_place() {
     let folder = folder();
-    let image = fs::File::create(folder.served.join("image.bin")).unwrap();
-    image.set_len(64 * 1024 * 1024).unwrap();
+    image_of(&folder, 64 * 1024 * 1024);
     let server = start(options(&folder, Peers::Any)).await;
     let device = device_taking(&server, Takes::OneByte).await;
     let mut sftp = device.raw_sftp().await;
@@ -1174,8 +1179,7 @@ async fn a_stop_drops_the_requests_that_wait() {
 #[tokio::test]
 async fn a_device_that_asks_for_too_much_ahead_is_closed() {
     let folder = folder();
-    let image = fs::File::create(folder.served.join("image.bin")).unwrap();
-    image.set_len(64 * 1024 * 1024).unwrap();
+    image_of(&folder, 64 * 1024 * 1024);
     let server = start(options(&folder, Peers::Any)).await;
     let device = device_taking(&server, Takes::OneByte).await;
     let mut sftp = device.raw_sftp().await;
