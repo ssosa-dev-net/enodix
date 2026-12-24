@@ -94,8 +94,8 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
-    ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BREAK_SEQUENCE, BUTTONS,
+    apply_settings, folder_settings_read, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN,
+    ANTI_IDLE, ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BREAK_SEQUENCE, BUTTONS,
     CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS,
     ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING,
     LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY,
@@ -732,7 +732,8 @@ impl ResolvedHost {
     }
 }
 
-/// A file that could not be loaded, and why.
+/// A file that could not be loaded, or something in it that could not be
+/// used, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     /// The file (or directory) relative to the workspace root, `/`-separated.
@@ -1604,9 +1605,20 @@ impl Workspace {
         Err(ExpandError::Missing(MissingVariables { names }))
     }
 
-    /// Files that could not be loaded, ordered by path.
+    /// Files that could not be loaded, or not whole, ordered by path.
     pub fn problems(&self) -> &[Problem] {
         &self.problems
+    }
+
+    /// The [`Self::problems`] of folder settings files, each with the path
+    /// of its folder: what they should set for the hosts below is not, or
+    /// not all, in effect (#514).
+    pub(crate) fn folder_problems(&self) -> impl Iterator<Item = (&str, &Problem)> {
+        self.problems.iter().filter_map(|problem| {
+            let (folder, file_name) = split_path(&problem.file);
+            (file_name == FOLDER_SETTINGS_FILE || is_misnamed_folder_file(file_name))
+                .then_some((folder, problem))
+        })
     }
 
     /// The host with this id, if the workspace has it.
@@ -2877,23 +2889,17 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             let child = load_folder(&entry.path(), entry_name, entry_path, problems);
             folder.folders.push(child);
         } else if entry_name == FOLDER_SETTINGS_FILE {
-            match read_mapping(&entry.path()).and_then(|document| {
-                Ok((
-                    optional_text(&document, DESCRIPTION)?,
-                    read_tags(&document)?,
-                    settings_read(&document)?,
-                ))
-            }) {
-                Ok((description, tags, (settings, dropped))) => {
-                    folder.description = description;
-                    folder.tags = tags;
-                    folder.settings = settings;
-                    for message in dropped {
-                        problems.push(problem(&entry_path, message));
-                    }
-                }
-                Err(message) => problems.push(problem(&entry_path, message)),
+            for message in read_folder_file(&entry.path(), &mut folder) {
+                problems.push(problem(&entry_path, message));
             }
+        } else if is_misnamed_folder_file(&entry_name) {
+            problems.push(problem(
+                &entry_path,
+                format!(
+                    "a folder's settings are only read from `{FOLDER_SETTINGS_FILE}`: nothing in \
+                     this file counts until it has that name"
+                ),
+            ));
         } else if entry_name.starts_with('_') {
             // Reserved for workspace-wide definitions.
         } else if let Some(stem) = yaml_stem(&entry_name) {
@@ -2917,6 +2923,43 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
         .sort_by(|a, b| by_name(&a.name, &b.name).then_with(|| a.id.cmp(&b.id)));
     two_forms_of_one_name(&folder, problems);
     folder
+}
+
+/// Reads the folder settings file at `path` into `folder`; returns what is
+/// wrong with it. Each key counts by itself: one that cannot be used is
+/// left out alone (#514). A file that cannot be read at all may have said
+/// anything, so the hosts below count as production.
+fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
+    let document = match read_mapping(path) {
+        Ok(document) => document,
+        Err(message) => {
+            folder.settings.unusable_environment = true;
+            return vec![format!(
+                "{message}; none of its settings count, and {}",
+                settings::COUNTS_AS_PRODUCTION
+            )];
+        }
+    };
+    let mut problems = Vec::new();
+    folder.description = optional_text(&document, DESCRIPTION).unwrap_or_else(|message| {
+        problems.push(settings::left_out(&message));
+        None
+    });
+    folder.tags = read_tags(&document).unwrap_or_else(|message| {
+        problems.push(settings::left_out(&message));
+        Vec::new()
+    });
+    let (settings, unusable) = folder_settings_read(&document);
+    folder.settings = settings;
+    problems.extend(unusable);
+    problems
+}
+
+/// Whether `file_name` was meant as a folder settings file but is not read
+/// as one: `_folder.yml`, or another case.
+fn is_misnamed_folder_file(file_name: &str) -> bool {
+    file_name != FOLDER_SETTINGS_FILE
+        && yaml_stem(file_name).is_some_and(|stem| stem.eq_ignore_ascii_case("_folder"))
 }
 
 /// Adds a problem for each host file and folder of `folder` whose name is
