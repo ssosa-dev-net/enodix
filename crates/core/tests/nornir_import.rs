@@ -1775,3 +1775,163 @@ fn a_letter_range_needs_two_letters_of_one_case_and_fqcn_transports_are_read() {
         Some("ssh")
     );
 }
+
+// --- Values without quotes ---------------------------------------------------
+
+#[test]
+fn values_without_quotes_are_imported_as_they_are_written() {
+    let (_temp, root, mut ws) = workspace();
+    let written = [
+        "65000.10",
+        "17.10",
+        "30E102",
+        "+34911234567",
+        "0x1A2B",
+        "1e3",
+        "-0",
+        "123456789012345678.10",
+        "True",
+    ];
+    let mut hosts = String::from("r1:\n  hostname: 10.0.0.1\n  data:\n");
+    for (index, value) in written.iter().enumerate() {
+        hosts.push_str(&format!("    v{index}: {value}\n"));
+    }
+    import(&hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+
+    let expected: Vec<(String, String)> = written
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (format!("v{index}"), value.to_string()))
+        .collect();
+    assert_eq!(custom(&ws, "Empty/r1.yaml"), expected);
+    // And so they stay once the file is read again.
+    let ws = Workspace::open(&root).unwrap();
+    assert_eq!(custom(&ws, "Empty/r1.yaml"), expected);
+}
+
+#[test]
+fn values_as_written_come_through_groups_lists_keys_and_yaml_merges() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "\
+1.10:
+  hostname: 10.0.0.1
+  port: 0x16
+  platform: 7.10
+  groups: [65000.10]
+  data:
+    peers: [65000.10, 65000.20]
+    nested:
+      3.10: 4.20
+    routes:
+      - asn: 65000.10
+        metric: 20
+        active: True
+    tagged: !asn 65000.30
+";
+    let groups = "\
+common: &common
+  data:
+    version: 17.10
+65000.10:
+  <<: *common
+";
+    let defaults = "data:\n  phone: +34911234567\n";
+    let report = import(hosts, Some(groups), Some(defaults), "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+
+    assert_eq!(created(&report), ["Empty/1.10.yaml"]);
+    assert_eq!(entries(&report.created)[0].0, Some(1));
+    // The group is found by its name, so nothing says that it is missing.
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(tags(&ws, "Empty/1.10.yaml"), ["65000.10"]);
+    let resolved = ws.resolve_host(&id("Empty/1.10.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+    assert_eq!(
+        ws.host(&id("Empty/1.10.yaml"))
+            .unwrap()
+            .settings
+            .platform
+            .as_deref(),
+        Some("7.10")
+    );
+    let field = |key: &str, value: &str| (key.to_string(), value.to_string());
+    assert_eq!(
+        custom(&ws, "Empty/1.10.yaml"),
+        [
+            field("peers", "65000.10, 65000.20"),
+            field("nested.3.10", "4.20"),
+            // JSON has no way to write `True`, and whoever reads a JSON
+            // number shortens it again.
+            field(
+                "routes",
+                r#"[{"asn":"65000.10","metric":20,"active":true}]"#
+            ),
+            field("tagged", "65000.30"),
+            field("version", "17.10"),
+            field("phone", "+34911234567"),
+        ]
+    );
+}
+
+#[test]
+fn an_ansible_yaml_inventory_keeps_values_as_written() {
+    let (_temp, _root, mut ws) = workspace();
+    let inventory = "\
+all:
+  vars:
+    version: 17.10
+  children:
+    2.10:
+      vars:
+        asn: 65000.10
+      hosts:
+        r1:
+          ansible_host: 10.0.0.1
+          ansible_port: 0x16
+          contact: +34911234567
+";
+    let import = NornirImport {
+        inventory: NornirInventory::parse_ansible(inventory).unwrap(),
+        target: "Empty".into(),
+        group_folders: None,
+    };
+    let report = import.run(&mut ws, &[]).unwrap();
+
+    assert_eq!(created(&report), ["Empty/r1.yaml"]);
+    assert_eq!(tags(&ws, "Empty/r1.yaml"), ["2.10"]);
+    let resolved = ws.resolve_host(&id("Empty/r1.yaml")).unwrap();
+    assert_eq!(resolved.settings.port.unwrap().value, 22);
+    let field = |key: &str, value: &str| (key.to_string(), value.to_string());
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [
+            field("contact", "+34911234567"),
+            field("asn", "65000.10"),
+            field("version", "17.10"),
+        ]
+    );
+}
+
+#[test]
+fn a_reason_shows_the_value_as_it_is_written() {
+    let (_temp, _root, ws) = workspace();
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  port: 22.10
+r2:
+  hostname: [65000.10]
+";
+    let preview = import(hosts, None, None, "Empty").preview(&ws).unwrap();
+    let reasons: Vec<String> = preview
+        .hosts
+        .iter()
+        .map(|host| format!("{:?}", host.outcome))
+        .collect();
+    assert!(reasons[0].contains("port 22.10 is not"), "{reasons:?}");
+    assert!(reasons[1].contains("65000.10"), "{reasons:?}");
+    assert!(!reasons[1].contains("as written"), "{reasons:?}");
+}
