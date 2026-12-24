@@ -617,7 +617,12 @@ async fn a_transfer_waits_as_long_as_the_device_takes_no_input() {
     for kind in HELD_LINES {
         let mut lab = Lab::open(kind).await;
         let line = lab.line().unwrap();
-        lab.type_in(vec![b'x'; MORE_THAN_THE_LINE_HOLDS]);
+        // In pieces: Windows may take one write whole, however large, while
+        // its buffer has any room.
+        const PIECE: usize = 1024 * 1024;
+        for _ in 0..MORE_THAN_THE_LINE_HOLDS / PIECE {
+            lab.type_in(vec![b'x'; PIECE]);
+        }
         let to = lab.folder.path().join("late.bin");
         let start = Duration::from_millis(500);
         let short = TransferTimeouts {
@@ -656,7 +661,12 @@ async fn a_transfer_waits_as_long_as_the_device_takes_no_input() {
         )
         .await;
         let typed = asked.iter().take_while(|byte| **byte == b'x').count();
-        assert_eq!(typed, MORE_THAN_THE_LINE_HOLDS, "{kind:?}");
+        match kind {
+            // The virtual port's writes time out, and Windows does not say how
+            // much of such a write went.
+            Kind::Serial => assert!(typed > PIECE, "{typed}"),
+            _ => assert_eq!(typed, MORE_THAN_THE_LINE_HOLDS, "{kind:?}"),
+        }
         let (status, _) = lab.ended().await;
         assert!(
             matches!(status.state, TransferState::Failed { .. }),
@@ -702,13 +712,19 @@ async fn a_device_that_reads_nothing_is_not_read_without_end() {
             // The rest of the header.
             while let Ok(Some(1..)) = read_within(&line, &mut buffer, Duration::from_millis(200)) {}
             say(&hex_header(ZRPOS, [0; 4]));
-            for position in (0..=SIZE).step_by(WINDOW).skip(1) {
-                say(&hex_header(ZACK, position.to_le_bytes()));
+            // From here on the session may stop reading at any time.
+            line.set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let all_taken: Vec<u8> = (0..=SIZE)
+                .step_by(WINDOW)
+                .skip(1)
+                .flat_map(|position| hex_header(ZACK, position.to_le_bytes()))
+                .collect();
+            if std::io::Write::write_all(&mut &line, &all_taken).is_err() {
+                return (line, 0);
             }
             // Until the session takes no more of it, or far more than the
             // sockets hold.
-            line.set_write_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
             let more = hex_header(ZACK, [0; 4]).repeat(1000);
             let mut taken = 0;
             while taken < SIZE as usize {
