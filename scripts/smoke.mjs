@@ -12622,11 +12622,11 @@ async function jobs({
     );
     await clickOn(`${dialog} [data-job=anyway]`);
     await until("Go on anyway's pre-flight", () => atStep("preflight"));
-    const again = await evaluate(
+    const plannedAgain = await evaluate(
       `[...document.querySelectorAll("${dialog} [data-job-host]")].map((r) => r.dataset.jobHost)`,
     );
-    if (json(again) !== json([notTried.id]))
-      fail(`Go on anyway would run on ${json(again)}`);
+    if (json(plannedAgain) !== json([notTried.id]))
+      fail(`Go on anyway would run on ${json(plannedAgain)}`);
     step("Go on anyway plans the job again for the host that was not tried");
     await clickOn(`${dialog} [data-job=dismiss]`);
     await until("the refused job's results again", () =>
