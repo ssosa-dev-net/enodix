@@ -657,19 +657,6 @@ impl Sftp {
         self.shared.renames.store(true, Ordering::Relaxed);
     }
 
-    /// The permission bits of `path` (what a link points to): `Ok(None)`
-    /// when the device does not say them.
-    pub(crate) async fn mode(&self, path: &str) -> Result<Option<u32>, FileError> {
-        let shared = &self.shared;
-        let metadata = shared
-            .guard(shared.session.metadata(path))
-            .await
-            .map_err(|error| {
-                shared.failed(error, path, || format!("read the details of {path}"))
-            })?;
-        Ok(metadata.permissions.map(|mode| mode & 0o7777))
-    }
-
     /// The bytes free to this login in the file system of `path`, where the
     /// device says (the OpenSSH statvfs extension).
     pub(crate) async fn free_bytes(&self, path: &str) -> Result<Option<u64>, FileError> {

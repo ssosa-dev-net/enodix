@@ -14348,10 +14348,31 @@ async function fileTransfers({
       (await paneNames()).includes("up2.cfg"),
     );
     await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+
+    // A file sent to the name of a folder fails, and the folder stays (#524).
+    mkdirSync(remote("xfer/logs"), { recursive: true });
+    writeFileSync(remote("xfer/logs/today.txt"), "log\n");
+    writeFileSync(join(paneDown, "logs"), "not a folder\n");
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("logs listed", async () =>
+      (await paneNames()).includes("logs"),
+    );
+    await clickOn(`${pane} [data-local-select="logs"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the question over the name logs", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    const overFolder = await ended(r1, count, "failed");
+    if (!/a folder with that name is there/.test(overFolder.text))
+      fail(`the upload over a folder says ${overFolder.text}`);
+    if (readFileSync(remote("xfer/logs/today.txt"), "utf8") !== "log\n")
+      fail("the upload moved the folder logs away");
+    rmSync(remote("xfer/logs"), { recursive: true });
+
     await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
     await until("the local pane gone", async () => !(await exists(pane)));
     step(
-      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
+      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog; a file sent to a folder's name fails and the folder stays",
     );
 
     // The editor (#167): Edit opens a text file in place of the panes, Save
@@ -14849,6 +14870,37 @@ async function fileTransfers({
     );
     step(
       "a running transfer shows progress and speed, the next waits in order (the At once box at 1) and Remove takes it off the list; it goes on to the end while another tab is shown",
+    );
+
+    // Two downloads on their way to one local name (#524): the second gets
+    // a numbered name, and both files are there at the end.
+    const twice = join(userData, "transfers-twice");
+    mkdirSync(twice, { recursive: true });
+    await terminal("hold sftp 1048576", "sftp held from 1048576");
+    await showTab(r1Tab);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    count = (await transfers(r1)).length;
+    for (const more of [1, 2]) {
+      await answerDialogs([twice]);
+      await clickOn(`${tabOf(r1)} [data-files-action=download]`);
+      await until(
+        `download ${more} of big.bin listed`,
+        async () => (await transfers(r1)).length === count + more,
+      );
+    }
+    const numbered = await transferAt(r1, count + 1)();
+    if (!/ as big \(2\)\.bin/.test(numbered.text))
+      fail(`the second download's row says ${numbered.text}`);
+    await terminal("release sftp", "sftp released");
+    await showTab(r1Tab);
+    await ended(r1, count, "done");
+    await ended(r1, count + 1, "done");
+    for (const each of ["big.bin", "big (2).bin"])
+      if (readFileSync(join(twice, each)).length !== big.length)
+        fail(`${each} did not arrive whole`);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    step(
+      "a second download to the same local name, while the first is on its way, is saved beside it under a numbered name",
     );
 
     // Cancel a running upload: its partial file is kept, and Resume goes on

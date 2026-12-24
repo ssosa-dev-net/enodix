@@ -10,11 +10,10 @@ use std::time::Duration;
 
 use enodix_core::credentials::AddressChange;
 use enodix_core::files::{
-    existing_locally, follow, list_local, local_roots, local_start, Added, BrowseSettings,
-    BrowserEvent, BrowserId, EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion,
-    FolderPlan, FolderRunId, FolderStarted, FolderSummary, Listing, LocalListing, Permissions,
-    PlanId, ResumeOffer, SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId,
-    TransferState, TransferWatch,
+    follow, list_local, local_roots, local_start, Added, BrowseSettings, BrowserEvent, BrowserId,
+    EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
+    FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId, ResumeOffer,
+    SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
@@ -203,7 +202,8 @@ pub(super) async fn files_upload(
     Ok(forward(added, on_update))
 }
 
-/// Downloads the files `names` in `folder` into the local folder `into`.
+/// Downloads the files `names` in `folder` into the local folder `into`,
+/// replacing only the files `replace` (#524).
 #[tauri::command]
 pub(super) async fn files_download(
     files: State<'_, FileTabs>,
@@ -211,11 +211,12 @@ pub(super) async fn files_download(
     folder: String,
     names: Vec<String>,
     into: PathBuf,
+    replace: Vec<String>,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Vec<Added>, String> {
     let added = files
         .browsers
-        .download(id, &folder, names, &into)
+        .download(id, &folder, names, &into, &replace)
         .map_err(|error| error.to_string())?;
     Ok(forward(added, on_update))
 }
@@ -437,18 +438,20 @@ pub(super) async fn files_edit_save(
         .map_err(|error| error.to_string())
 }
 
-/// Fetches the device path `remote` into the local folder `into`.
+/// Fetches the device path `remote` into the local folder `into`, replacing
+/// a file there only when `replace` (#524).
 #[tauri::command]
 pub(super) async fn files_fetch(
     files: State<'_, FileTabs>,
     id: BrowserId,
     remote: String,
     into: PathBuf,
+    replace: bool,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Added, String> {
     let added = files
         .browsers
-        .fetch(id, &remote, &into)
+        .fetch(id, &remote, &into, replace)
         .map_err(|error| error.to_string())?;
     Ok(forward(vec![added], on_update).remove(0))
 }
@@ -468,10 +471,14 @@ pub(super) async fn files_present(
         .map_err(|error| error.to_string())
 }
 
-/// Which of `names` are already in the local folder `folder`.
+/// Which of `names` a download into the local folder `folder` would replace.
 #[tauri::command]
-pub(super) fn files_existing_locally(folder: PathBuf, names: Vec<String>) -> Vec<String> {
-    existing_locally(&folder, &names)
+pub(super) async fn files_existing_locally(
+    files: State<'_, FileTabs>,
+    folder: PathBuf,
+    names: Vec<String>,
+) -> Result<Vec<String>, String> {
+    Ok(files.browsers.existing_locally(&folder, &names))
 }
 
 /// The local pane's folder `path`, typed while `folder` was shown ("" =
