@@ -1,0 +1,68 @@
+# The fuzz targets (`npm run fuzz`, #500). A workspace of its own: they need
+# a nightly Rust (rust-toolchain.toml here), and the app's build stays on the
+# pinned one. What a target runs is `enodix_core::fuzzing`.
+[package]
+name = "enodix-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+enodix-core = { path = "../crates/core" }
+libfuzzer-sys = "0.4"
+tempfile = "3"
+# The clock that jumps to the next deadline, which the drivers use.
+tokio = { version = "1", features = ["test-util"] }
+
+# As in the app's own workspace, a debug build's checks (overflow, debug
+# assertions) stay on: cargo-fuzz turns them on in its release build.
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "telnet"
+path = "fuzz_targets/telnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "xymodem"
+path = "fuzz_targets/xymodem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zmodem"
+path = "fuzz_targets/zmodem.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scp"
+path = "fuzz_targets/scp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sftp"
+path = "fuzz_targets/sftp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_text"
+path = "fuzz_targets/log_text.rs"
+test = false
+doc = false
+bench = false

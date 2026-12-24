@@ -17,6 +17,9 @@
 //! up in the session's output only makes an offer ([`OfferWatch`]): no file
 //! is written until the user starts the receive.
 
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
+
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -365,7 +368,7 @@ impl Decoder {
     }
 
     /// The bytes held now (for the tests: bounded whatever comes).
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     fn held(&self) -> usize {
         self.header.capacity() + self.data.capacity() + self.check.capacity()
     }
@@ -817,7 +820,7 @@ impl Sender {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(super) fn held(&self) -> usize {
         self.decoder.held()
     }
@@ -1364,7 +1367,7 @@ impl Receiver {
         self.allowance.limits
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(super) fn held(&self) -> usize {
         self.decoder.held()
     }

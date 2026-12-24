@@ -1,2 +1,4 @@
 # LF everywhere, so format checks agree on every machine.
 * text=auto eol=lf
+# The inputs of the fuzz targets are bytes, line ends and all.
+fuzz/seeds/** -text

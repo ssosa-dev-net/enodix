@@ -1,0 +1,121 @@
+# Looks every night for inputs that break the parsers of what a device sends
+# (#500): the fuzz targets in fuzz/, five minutes each, and the property
+# tests (crates/core/tests/properties.rs) on many more inputs than a pull
+# request tries. It is no check that a pull request must pass: what it finds
+# may be as old as the parser. A pull request that changes the fuzzing itself
+# runs it for a short time, to see that it works.
+#
+# A failed night: the job's log names the input and prints it in base64, and
+# it is among the run's artifacts. CONTRIBUTING.md ("Fuzzing") says how to run
+# it again and make it a test.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long each fuzz target runs, in seconds
+        default: "300"
+        type: string
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - crates/core/src/fuzzing.rs
+      - crates/core/src/**/fuzzed.rs
+      - crates/core/tests/properties.rs
+      - fuzz/**
+      - scripts/fuzz.mjs
+
+# Read-only: it only reads the code.
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fuzz:
+    name: Fuzz the parsers
+    runs-on: ubuntu-24.04
+    # The build alone takes about twenty minutes.
+    timeout-minutes: 90
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+      SECONDS_EACH: ${{ inputs.seconds || (github.event_name == 'pull_request' && '30' || '300') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux packages (libudev for serial ports)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      # The nightly Rust of a fixed day.
+      - name: Rust (fuzz/rust-toolchain.toml)
+        working-directory: fuzz
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      # What earlier nights found worth keeping, so that a night goes on where
+      # the last one stopped. Only the inputs: the build is not cached, as it
+      # would take the room of CI's caches.
+      - name: Inputs of earlier nights
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-
+
+      - name: Fuzz
+        run: npm run fuzz -- --seconds "$SECONDS_EACH"
+
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failures
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+
+  properties:
+    name: Property tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      PROPTEST_CASES: ${{ github.event_name == 'pull_request' && '10000' || '200000' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux packages (libudev for serial ports)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libudev-dev
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+
+      - name: Property tests
+        run: cargo test -p enodix-core --test properties

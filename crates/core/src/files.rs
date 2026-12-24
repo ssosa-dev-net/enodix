@@ -43,6 +43,13 @@ mod sftp;
 mod transfer;
 mod verify;
 
+/// What a fuzzer drives here ([`crate::fuzzing`]).
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed {
+    pub(crate) use super::scp::fuzzed::scp;
+    pub(crate) use super::sftp::fuzzed::sftp;
+}
+
 pub use crate::session::connection::{
     ConnectError, FileConnection, Lost, Opening, OpeningEvent, VAULT_LOCKED_LOGIN,
 };
