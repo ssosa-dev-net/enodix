@@ -163,6 +163,16 @@ impl Place {
         recorder.id().to_owned()
     }
 
+    /// Logs go to another folder from now on, which has a record too.
+    fn log_elsewhere(&self) -> PathBuf {
+        let other = self.temp.path().join("other logs");
+        self.record.set_preference(&other.to_string_lossy());
+        let activity = ActivityLog::new(self.runs.clone()).with_record(self.record.clone());
+        activity.steps_started("Upgrade", 7, "r1").unwrap();
+        assert!(wait_until_recorded(&other, LONG));
+        other
+    }
+
     /// The folder of the run `run`.
     fn folder(&self, run: &str) -> PathBuf {
         self.runs.root().join(self.id()).join(run)
@@ -550,8 +560,7 @@ fn what_is_left_of_a_run_deleted_where_it_is_is_no_run() {
     let place = site();
     let run = place.run("version 1\n");
     let away = place.temp.path().join("away");
-    let other = place.temp.path().join("other logs");
-    place.record.set_preference(&other.to_string_lossy());
+    let other = place.log_elsewhere();
     fs::rename(&place.logs, &away).unwrap();
     place.runs.delete(place.id(), &run).unwrap();
     place.settle();
@@ -631,6 +640,54 @@ fn a_run_deleted_after_the_log_folder_was_moved_is_no_finding() {
     }
     let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+/// A place for a share that is not there is an empty folder: whether the record
+/// on it tells of the run cannot be said, so it is asked again.
+#[test]
+fn a_moved_log_folder_that_is_away_is_told_later_that_a_run_was_deleted() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let [share, mount] = ["share", "mount"].map(|name| place.temp.path().join(name));
+    fs::rename(&place.logs, &share).unwrap();
+    fs::create_dir(&mount).unwrap();
+    place.record.set_preference(&mount.to_string_lossy());
+    place.runs.delete(place.id(), &run).unwrap();
+    assert!(wait_until_recorded(&mount, LONG));
+    assert_eq!(fs::read_dir(&mount).unwrap().count(), 0);
+    fs::remove_dir(&mount).unwrap();
+    fs::rename(&share, &mount).unwrap();
+    place.runs.tell_deleted();
+    assert!(wait_until_recorded(&mount, LONG));
+    let check = check_logs_and_runs(&mount, None, false, &place.runs).unwrap();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+}
+
+/// A file of the record from the days of the deleted run cannot be read. Its
+/// line waits for another time, and keeps no other from being written.
+#[test]
+fn an_unreadable_day_of_the_record_holds_no_other_line_up() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let other = place.log_elsewhere();
+    let old = place.folder(&run).with_file_name("2004-01-01_10-00-00");
+    fs::rename(place.folder(&run), &old).unwrap();
+    let unreadable = other.join("integrity/2004-01-01.jsonl");
+    fs::create_dir(&unreadable).unwrap();
+    place
+        .runs
+        .delete(place.id(), "2004-01-01_10-00-00")
+        .unwrap();
+    place.run("version 1\n");
+    assert!(wait_until_recorded(&other, LONG));
+    fs::remove_dir(&unreadable).unwrap();
+    assert_eq!(lines_of(&other, "jobEnded").len(), 1);
+    assert!(old.with_file_name(".deleted-2004-01-01_10-00-00").exists());
+    // It is a record that does not know the run.
+    place.runs.tell_deleted();
+    assert!(wait_until_recorded(&other, LONG));
+    assert!(!old.with_file_name(".deleted-2004-01-01_10-00-00").exists());
 }
 
 /// A run can be a link to a folder on another disk. Deleting it takes the link
@@ -713,8 +770,7 @@ fn runs_that_several_delete_at_once_are_all_recorded() {
 fn a_record_that_was_away_is_told_later_that_a_run_was_deleted() {
     let place = site();
     let (one, two) = (place.run("version 1\n"), place.run("version 1\n"));
-    let other = place.temp.path().join("other logs");
-    place.record.set_preference(&other.to_string_lossy());
+    place.log_elsewhere();
     let away = place.temp.path().join("away");
     fs::rename(&place.logs, &away).unwrap();
     for run in [&one, &two] {

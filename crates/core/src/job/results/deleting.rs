@@ -46,8 +46,8 @@ const DELETED: &str = ".deleted-";
 /// What the record is still to be told, in the folder of a deleted run.
 const NOTE_FILE: &str = "deleted.json";
 
-/// How long a note waits for a log folder that is away, once the record of now
-/// was told. A note is a small file, but there is one for every deleted run.
+/// How long a note waits for a log folder that is away. A note is a small file,
+/// but there is one for every deleted run.
 const GIVEN_UP_AFTER: chrono::Duration = chrono::Duration::days(365);
 
 /// Held while a note is told, changed or removed: the thread of a record and
@@ -204,7 +204,7 @@ impl RunStore {
         let is_told = |chain: &Chain| note.told.iter().any(|told| told == chain.folder());
         let records = note.records(&now);
         let all: Vec<PathBuf> = records.iter().map(|c| c.folder().to_path_buf()).collect();
-        let given_up = is_told(&now) && Local::now() - when > GIVEN_UP_AFTER;
+        let given_up = Local::now() - when > GIVEN_UP_AFTER;
         let left: Vec<Chain> = records.into_iter().filter(|c| !is_told(c)).collect();
         // One that is there again was put back.
         if left.is_empty() || given_up || self.is_still_there(&note) {

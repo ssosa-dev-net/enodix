@@ -846,7 +846,8 @@ impl Recorder {
                 to.copies
                     .recorded(&self.root, &to.app, &progress.written, of_now);
             }
-            for (_, event) in events.iter().take(progress.done.events) {
+            let done = events.iter().take(progress.done.events).enumerate();
+            for (_, (_, event)) in done.filter(|(n, _)| !progress.unknown.contains(n)) {
                 if let Some(note) = event.note() {
                     note.recorded(&self.root);
                 }
@@ -903,8 +904,17 @@ impl Recorder {
                     ..
                 } => {
                     let is_there = |note: &NoteFile| fs::symlink_metadata(&note.file).is_ok();
-                    let is_there = note.as_ref().is_none_or(is_there);
-                    if is_there && (!if_known || known.tells_of(&self.root, entry)?) {
+                    if !note.as_ref().is_none_or(is_there) {
+                        continue;
+                    }
+                    let tells = !if_known || {
+                        let tells = known.tells_of(&self.root, entry);
+                        if tells.is_none() {
+                            progress.unknown.insert(n);
+                        }
+                        tells == Some(true)
+                    };
+                    if tells {
                         entries.push((*at, entry.clone(), when_in));
                     }
                 }
@@ -1009,38 +1019,44 @@ impl Recorder {
 #[derive(Default)]
 struct KnownRuns {
     files: Option<Vec<String>>,
-    ids: BTreeMap<String, BTreeSet<String>>,
+    /// `None` of a file that cannot be read.
+    ids: BTreeMap<String, Option<BTreeSet<String>>>,
 }
 
 impl KnownRuns {
     /// Whether the record of the log folder `root` tells of the run that
-    /// `entry` says was deleted. An error if `root` is away. Only the files of
-    /// the day the run began, which its name says, and of the next one are
-    /// read: it can have begun at midnight.
-    fn tells_of(&mut self, root: &Path, entry: &Entry) -> io::Result<bool> {
+    /// `entry` says was deleted. `None` if that cannot be said: there is no
+    /// record, as in a place where a share is not there now, or a file of it
+    /// cannot be read; that must not keep other lines from being written. Only
+    /// the files of the day the run began, which its name says, and of the next
+    /// one are read: it can have begun at midnight.
+    fn tells_of(&mut self, root: &Path, entry: &Entry) -> Option<bool> {
         let Entry::RunDeleted { id, run, .. } = entry else {
-            return Ok(true);
+            return Some(true);
         };
         let (Some(id), Some((_, run))) = (id, run.split_once('/')) else {
-            return Ok(false);
+            return Some(false);
         };
         let folder = root.join(RECORD_FOLDER);
-        if self.files.is_none() {
-            crate::private::make_folders(root)?;
-            self.files = Some(record_files(&folder)?);
+        let files = self
+            .files
+            .get_or_insert_with(|| record_files(&folder).unwrap_or_default());
+        if files.is_empty() {
+            return None;
         }
         let day = run.get(..10).unwrap_or_default();
-        let files = self.files.iter().flatten();
+        let files = files.iter();
         let files = files.filter(|name| day_of_record(name).is_some_and(|of| of >= day));
+        let mut all_read = true;
         for name in files.take(2) {
-            if !self.ids.contains_key(name) {
-                self.ids.insert(name.clone(), runs_in(&folder.join(name))?);
-            }
-            if self.ids[name].contains(id) {
-                return Ok(true);
+            let ids = self.ids.entry(name.clone());
+            match ids.or_insert_with(|| runs_in(&folder.join(name)).ok()) {
+                Some(ids) if ids.contains(id) => return Some(true),
+                Some(_) => {}
+                None => all_read = false,
             }
         }
-        Ok(false)
+        all_read.then_some(false)
     }
 }
 
@@ -1076,6 +1092,9 @@ struct Done {
 #[derive(Default)]
 struct Progress {
     done: Done,
+    /// The places of the events of which it cannot be said now whether they are
+    /// to be in the record: their notes hold them for another time.
+    unknown: BTreeSet<usize>,
     /// The lines, for the copies.
     written: Vec<Written>,
 }

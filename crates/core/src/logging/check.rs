@@ -315,7 +315,11 @@ fn check_once(
             ..since(then, &record.ledger)
         }
     });
-    let later = || Some(read_record(folder, None).ok()?.runs);
+    let later = || {
+        // The line of a deletion comes a moment after it.
+        std::thread::sleep(SETTLED_AFTER);
+        Some(read_record(folder, None).ok()?.runs)
+    };
     let (runs, run_gone) = runs::compare(&record.runs, kept_runs.as_ref(), &later, &mut findings);
     let mut check = LogCheck {
         folder: folder.to_path_buf(),
