@@ -431,7 +431,8 @@ struct Body {
     /// The vault's id (none in a vault written before #98: one is made at
     /// its next save).
     vault: Option<String>,
-    /// How many times the vault was saved (0 before #98).
+    /// How many times the vault was saved (0 before #98), without what was
+    /// moved into an older file unasked ([`Vault::change_unasked`]).
     generation: u64,
     /// The file this was read from, if it is still that one as long as it
     /// looks the same ([`Seen::settled`]).
@@ -955,10 +956,9 @@ impl Vault {
         let newer = fresh.generation > held.generation;
         if accepted || fresh.generation >= held.generation {
             Self::adopt(&mut held, fresh);
-        } else {
-            // Looked at: not read again until it is another one.
-            held.seen = fresh.seen;
         }
+        // An older one is read again each time: the user may take it as the
+        // current one in another copy, which changes only the record (#591).
         newer
     }
 

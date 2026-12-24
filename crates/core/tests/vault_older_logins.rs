@@ -1137,6 +1137,8 @@ fn a_login_taken_from_the_keychain_does_not_make_another_copy_follow_an_older_fi
 
     let unlocked = computer.unlocked();
     assert_eq!(password(&unlocked, "own").as_deref(), Some("o"));
+    // Accepting changes only the record, not how the file looks.
+    saved_a_while_ago(&computer.vault);
     assert_eq!(password(&open, "core").as_deref(), Some("new"));
     open.put(SCOPE, &profile("edge", "e")).unwrap_err();
 
