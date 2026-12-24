@@ -153,17 +153,26 @@ export interface ReleasedTabs {
   leftProduction: number;
 }
 
+/** The press of a closed tab's own button; `production`: whether the button
+ * named its host as production. If the host became so since and the button
+ * did not say, the core leaves the tab closed. */
+export interface OwnButton {
+  tab: TabId;
+  production: boolean;
+}
+
 /**
  * Asks the core to let restored tabs connect. It decides from the workspace
  * as it is now: a production host (its own setting, its folder's, or a
  * production jump host) is released only when `restored` is that one tab
- * and `named` is it, the press of its own button. A tab not released here
- * cannot open a session.
+ * and `named` is it, the press of its own button, which said that it is
+ * production: `named.production`. A tab not released here cannot open a
+ * session.
  */
 export function connectRestored(
   workspace: WorkspaceRoot,
   restored: TabId[],
-  named: TabId | null,
+  named: OwnButton | null,
 ): Promise<ReleasedTabs> {
   return invoke<ReleasedTabs>("layout_connect_restored", {
     workspace,

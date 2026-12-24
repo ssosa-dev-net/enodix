@@ -337,7 +337,7 @@ does not stop the next start from offering the old one.
 [Session windows](#a-terminal-in-its-own-window) are kept too, each with its
 tabs, panes and sizes and where it was on the screen, and the card says how
 many there are. They come back with the main window, every tab closed under
-the same rules: each window has its own card with **Connect all**, which
+the same rules: each window has its own **Connect all**, which
 connects that window's hosts and leaves the production ones to their own
 buttons. A window comes back maximized if it was, and one that was on a
 screen you no longer have opens on a screen you do. A Files tab or a

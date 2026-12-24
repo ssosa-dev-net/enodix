@@ -11,15 +11,33 @@
     /** The host's address, shown beside the name; null: none. */
     address: string | null;
     environment: Environment | null;
+    /** Whether the core counts the host as production: its environment, or
+     * that of a jump host it is reached through. */
+    production: boolean;
     /** Whether it holds the keys now: its button then has the focus. */
     focused: boolean;
-    onconnect: () => void;
+    /** Its button was pressed; `production`: whether it said so. */
+    onconnect: (production: boolean) => void;
   }
 
-  let { name, address, environment, focused, onconnect }: Props = $props();
+  let {
+    name,
+    address,
+    environment,
+    production: held,
+    focused,
+    onconnect,
+  }: Props = $props();
 
   let button: HTMLButtonElement;
-  const production = $derived(environment === "production");
+  const production = $derived(held || environment === "production");
+
+  /** The second press of a double click never connects a production host:
+   * the first may have been of a button that did not name it yet. */
+  function press(event: MouseEvent) {
+    if (production && event.detail > 1) return;
+    onconnect(production);
+  }
 
   // Taken from the terminal's place so that the keys land here, except on a
   // production host: one Enter must not connect it, only a press that names
@@ -44,11 +62,7 @@
         ? ", and a production host only here"
         : ""}.
     </p>
-    <button
-      type="button"
-      data-closed-connect
-      bind:this={button}
-      onclick={onconnect}
+    <button type="button" data-closed-connect bind:this={button} onclick={press}
       >{production ? `Connect ${name} (production)` : "Connect"}</button
     >
   </div>

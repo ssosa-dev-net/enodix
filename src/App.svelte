@@ -91,6 +91,7 @@
     onDockRun,
     MAIN_WINDOW_ID,
     onMainWindowRequest,
+    onClosedArrived,
     onSessionArrived,
     onSessionWindowAnswering,
     onSnippetTarget,
@@ -245,6 +246,7 @@
     type LayoutSource,
     type OfferedLayout,
     type PaneId,
+    type OwnButton,
     type RestoredTab,
     type SavedTab,
     type TabId,
@@ -1030,10 +1032,11 @@
   /**
    * Asks the core to connect the closed tabs `tabs` (#104): `named` is the
    * one whose own button was pressed. The core decides from the workspace as
-   * it is now and refuses a production host unless it is named alone; a tab
-   * it left closed shows as production from then on.
+   * it is now and refuses a production host unless it is named alone, by a
+   * button that said it is one; a tab it left closed shows as production
+   * from then on.
    */
-  async function connectClosed(tabs: TabId[], named: TabId | null) {
+  async function connectClosed(tabs: TabId[], named: OwnButton | null) {
     // The core releases none whose workspace is not open any more (#518).
     const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
@@ -2448,6 +2451,17 @@
     requestKeys();
   });
 
+  // The closed tabs of a session window that died, or that could not be
+  // opened (#233), come here as they were.
+  void onClosedArrived(({ closed, layout: shown }) => {
+    for (const restored of closed.tabs) {
+      if (sessions[restored.tab]) continue;
+      const session = closedSession(restored, closed.workspace);
+      if (session) sessions[restored.tab] = session;
+    }
+    adopt(shown);
+  });
+
   // A session window whose page stopped answering (#120), as the shell
   // tells it: offered to bring its sessions here, until it answers again,
   // is closed, or the user chooses to wait.
@@ -3160,8 +3174,10 @@
                 name={session.name}
                 address={session.address}
                 environment={safetyOf(session).environment}
+                production={session.restored.production}
                 {focused}
-                onconnect={() => void connectClosed([tab], tab)}
+                onconnect={(production) =>
+                  void connectClosed([tab], { tab, production })}
               />
             {:else}
               <TerminalSession

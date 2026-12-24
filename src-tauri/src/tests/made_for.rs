@@ -599,7 +599,7 @@ fn a_closed_tab_of_another_workspace_is_neither_connected_nor_kept_for_this_one(
     app.open_workspace(Path::new(&twins.open));
 
     // "Connect all", and the tab's own button.
-    for named in [Value::Null, tab.clone()] {
+    for named in [Value::Null, json!({ "tab": tab, "production": true })] {
         twins.refuses(
             "layout_connect_restored",
             json!({ "restored": [tab], "named": named }),

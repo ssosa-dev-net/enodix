@@ -48,8 +48,8 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
-    TabId, View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, Offered, OwnButton, PaneId, Released, RestoredTab,
+    SavedTab, Split, TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
     approve_suggestion, check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings,
@@ -6183,8 +6183,8 @@ fn now_millis() -> u64 {
 /// Lets restored tabs connect (#104). The core decides, from the workspace
 /// as it is now (a host marked production since, one that inherits it, one
 /// reached through a production jump host): a production tab is released
-/// only when `tabs` is that one tab and `named` is it, the press of its own
-/// button. The others are counted in `leftProduction` and stay closed,
+/// only when `restored` is that one tab and `named` is it, the press of its
+/// own button, which named it as production. The others are counted in `leftProduction` and stay closed,
 /// whatever this window sent; a session cannot open in a tab that was not
 /// released (`session_open` asks the core again).
 #[tauri::command]
@@ -6194,7 +6194,7 @@ fn layout_connect_restored(
     tabs: State<'_, Tabs>,
     workspace: MadeFor,
     restored: Vec<TabId>,
-    named: Option<TabId>,
+    named: Option<OwnButton>,
 ) -> Result<Released, String> {
     let window = calling_window(&window)?;
     // The workspace first, then the windows (as everywhere else).

@@ -148,6 +148,16 @@ pub struct ClosedTabs {
     pub together: Option<u64>,
 }
 
+/// The press of a closed tab's own button (#104): the one thing that lets a
+/// production host connect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct OwnButton {
+    pub tab: TabId,
+    /// Whether the button named its host as production. A page may not know
+    /// yet that it became so (#233).
+    pub production: bool,
+}
+
 /// What Files tabs have that closing them would lose (#167): transfers
 /// running or waiting, and tabs holding text edited and not saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -563,7 +573,8 @@ impl Windows {
     /// host is production **now**: the caller reads the workspace as it is,
     /// not as it was when the layout was saved or restored. A production
     /// tab is released only for the press of its own button: `tabs` is that
-    /// one tab and `named` is it. Every other production tab is counted in
+    /// one tab, `named` is it, and the button said that it is production (if
+    /// not, its page is to say so first). Every other production tab is counted in
     /// [`Released::left_production`] and stays closed, whatever the window
     /// sent. Tabs that are not waiting (already released, closed, never
     /// restored) are ignored.
@@ -571,7 +582,7 @@ impl Windows {
         &mut self,
         window: WindowId,
         tabs: &[TabId],
-        named: Option<TabId>,
+        named: Option<OwnButton>,
         production: &dyn Fn(&HostId) -> bool,
     ) -> Result<Released, LayoutError> {
         let layout = self
@@ -588,7 +599,8 @@ impl Windows {
                 Some(SavedTab::Host { host, .. }) => production(host),
                 _ => false,
             };
-            let own_button = named == Some(tab) && tabs == [tab];
+            let own_button =
+                named.is_some_and(|named| named.tab == tab && named.production) && tabs == [tab];
             if is_production && !own_button {
                 left_production += 1;
                 continue;
@@ -1271,14 +1283,20 @@ impl Windows {
     /// The session window `window` went away without docking back (#84):
     /// each of its sessions moves to the main window, which shows them in
     /// new tabs (with the snapshot its page never took, if any), and the
-    /// window closes. Returns them, in order.
+    /// window closes. Returns them, in order. Its restored tabs still closed
+    /// (#233) move too, before them, closed as they are: the main window's
+    /// page is given them by [`Windows::take_closed`].
     pub fn hand_to_main(&mut self, window: WindowId) -> Result<Vec<Taken>, LayoutError> {
         if window == WindowId::MAIN {
             return Err(LayoutError::MainWindow);
         }
-        self.existing(window)?;
+        let closed = self.existing(window)?.closed_tabs(&|_| false);
+        let sessions = self.session_tabs(window);
+        for RestoredTab { tab, .. } in closed {
+            self.move_session(window, tab, WindowId::MAIN)?;
+        }
         let mut handed = Vec::new();
-        for (tab, session) in self.session_tabs(window) {
+        for (tab, session) in sessions {
             let snapshot = self.snapshots.remove(&Member { window, tab });
             let tab = self.move_session(window, tab, WindowId::MAIN)?;
             handed.push(Taken {

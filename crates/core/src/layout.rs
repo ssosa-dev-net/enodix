@@ -51,7 +51,7 @@ pub use saved::{
 };
 pub use windows::{
     ClosedTabs, FilesActivity, GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut,
-    Member, Released, Taken, Used, WindowId, WindowView, Windows,
+    Member, OwnButton, Released, Taken, Used, WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].

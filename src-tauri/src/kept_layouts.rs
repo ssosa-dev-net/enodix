@@ -48,6 +48,11 @@ impl Keeping {
         self.ended.store(true, Ordering::SeqCst);
     }
 
+    /// Whether the app closes: no window is opened any more.
+    pub(super) fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     fn moving(&self) -> std::sync::MutexGuard<'_, Moving> {
         self.moving.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -67,7 +72,7 @@ pub(super) fn keep(app: &AppHandle) {
         };
         let windows = tabs.lock();
         // Read under the windows' lock: they are closed after it is set.
-        if keeping.ended.load(Ordering::SeqCst) {
+        if keeping.has_ended() {
             return;
         }
         let made_for = MadeFor::new(workspace);

@@ -485,7 +485,10 @@ impl Layout {
                     let (kind, production) = match tab {
                         SavedTab::View { view, subject } => {
                             let view = View::new(view.clone(), subject.clone());
-                            if !self.allows_view(&view) {
+                            // Only what is kept comes back, whatever the file
+                            // says: a Files tab would connect as it opens.
+                            if !KEPT_VIEWS.contains(&view.view.as_str()) || !self.allows_view(&view)
+                            {
                                 continue;
                             }
                             (TabKind::View(view), false)

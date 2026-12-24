@@ -377,3 +377,21 @@ test("a closed tab connects to its host by the id it was renamed to", async () =
     name: "core",
   });
 });
+
+test("the closed tabs of a session window that died come here, still closed", async () => {
+  await start();
+  await shell.emit("closed-arrived", {
+    closed: {
+      workspace: "/ws",
+      tabs: CLOSED.tabs,
+      released: [],
+      together: null,
+    },
+    layout: CLOSED.layout,
+  });
+  await settled();
+
+  expect(find("[data-closed-tab]")).not.toBeNull();
+  expect(find("[data-connect-all]")).not.toBeNull();
+  expect(shell.called("session_open")).toHaveLength(0);
+});

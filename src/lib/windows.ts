@@ -270,6 +270,18 @@ export interface ArrivedSession {
   layout: Layout;
 }
 
+/** Calls `handler` in the main window when it is given the restored tabs,
+ * still closed, of a session window that died or could not be opened
+ * (#233): `closed` is every closed tab it has then. */
+export function onClosedArrived(
+  handler: (arrived: { closed: ClosedTabs; layout: Layout }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ closed: ClosedTabs; layout: Layout }>(
+    "closed-arrived",
+    (event) => handler(event.payload),
+  );
+}
+
 /** Calls `handler` with each session the main window is given. */
 export function onSessionArrived(
   handler: (arrived: ArrivedSession) => void,

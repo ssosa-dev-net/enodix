@@ -116,14 +116,14 @@ fn connect_all_releases_every_tab_but_the_production_one_and_says_how_many_it_le
     // A window that names the production tab among others gets nothing.
     let result = app.call(
         "layout_connect_restored",
-        json!({ "restored": [production, plain], "named": production }),
+        json!({ "restored": [production, plain], "named": { "tab": production, "production": true } }),
     );
     assert_eq!(result["released"], json!([]));
     assert!(app.try_open_session_in(local(), production).is_err());
     // Its own button, alone, releases it.
     let result = app.call(
         "layout_connect_restored",
-        json!({ "restored": [production], "named": production }),
+        json!({ "restored": [production], "named": { "tab": production, "production": true } }),
     );
     assert_eq!(
         result,
@@ -452,4 +452,50 @@ fn only_the_main_window_opens_a_layout() {
         json!({ "windows": [windows[0], 99, 0] }),
     );
     assert!(app.session_window(99).is_none());
+}
+
+#[test]
+fn the_closed_tabs_of_a_window_that_stopped_answering_come_to_the_main_window() {
+    let data = TempDir::new().unwrap();
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    let (app, _) = with_session_window(&data, &root);
+    app.call("layout_save_named", json!({ "name": "Both" }));
+    let (_, windows) = restore_with_windows(&app, json!({ "kind": "named", "name": "Both" }));
+
+    app.call("session_window_take_back", json!({ "target": windows[0] }));
+
+    let listed = app.call("session_windows_list", json!({}));
+    assert!(
+        !listed
+            .to_string()
+            .contains(&format!("\"window\":{}", windows[0])),
+        "{listed}"
+    );
+    // Kept as the main window's from now on, beside its own.
+    let kept = fs::read_to_string(data.path().join("layouts.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    let last = kept["last"].as_object().unwrap().values().next().unwrap();
+    let main = last["root"]["tabs"].to_string();
+    assert!(
+        main.contains("r1.yaml") && main.contains("r2.yaml"),
+        "{main}"
+    );
+}
+
+#[test]
+fn no_session_window_opens_once_the_main_window_has_closed() {
+    let data = TempDir::new().unwrap();
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    let (app, _) = with_session_window(&data, &root);
+    app.call("layout_save_named", json!({ "name": "Both" }));
+    let source = json!({ "kind": "named", "name": "Both" });
+    let restored = app.call("layout_restore", json!({ "source": source }));
+    let window = restored["windows"][0].as_u64().unwrap();
+
+    app.main_window_goes();
+    app.call("layout_open_windows", json!({ "windows": [window] }));
+
+    assert!(app.session_window(window).is_none());
 }

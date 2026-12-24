@@ -176,7 +176,9 @@ test("a production host connects from its own button, named alone", async () => 
 
   expect(
     shell.called("layout_connect_restored").map(({ args }) => args),
-  ).toEqual([{ workspace: "/ws", restored: [3], named: 3 }]);
+  ).toEqual([
+    { workspace: "/ws", restored: [3], named: { tab: 3, production: true } },
+  ]);
   expect(opens()).toMatchObject([
     { tab: 3, id: "r2.yaml", restored: true, together: null },
   ]);
@@ -198,6 +200,51 @@ test("a tab the core did not release stays closed and shows as production", asyn
   expect(opens()).toEqual([]);
   expect(find("[data-connect-all]")).toBeNull();
   expect(text("[data-closed-tabs]")).toContain("2 production hosts connect");
+});
+
+test("a host marked production in the main window meanwhile is named before it connects", async () => {
+  await show();
+  // An edit made in the app is not told to this window.
+  const edited = workspace();
+  edited.host_safety["r1.yaml"] = edited.host_safety["r2.yaml"];
+  shell.answer("workspace_current", () => edited);
+  shell.answer("layout_connect_restored", () => ({
+    released: [],
+    leftProduction: 1,
+  }));
+  const button = '[data-tab="2"] [data-closed-connect]';
+  expect(text(button)).toBe("Connect");
+
+  await click(button);
+
+  const calls = () => shell.called("layout_connect_restored");
+  expect(calls()[0].args.named).toEqual({ tab: 2, production: false });
+  expect(opens()).toEqual([]);
+  expect(text(button)).toBe("Connect r1 (production)");
+  expect(find('[data-tab="2"] [data-closed-tab]')?.dataset.environment).toBe(
+    "production",
+  );
+
+  // The second press of a double click is not the press of that button.
+  shell.answer("layout_connect_restored", () => ({
+    released: [2],
+    leftProduction: 0,
+  }));
+  find(button)!.dispatchEvent(
+    new MouseEvent("click", { bubbles: true, detail: 2 }),
+  );
+  await settled();
+  expect(calls()).toHaveLength(1);
+  await click(button);
+  expect(calls()[1].args.named).toEqual({ tab: 2, production: true });
+  expect(opens()).toMatchObject([{ tab: 2, id: "r1.yaml" }]);
+});
+
+test("the closed tabs are said in a row of the window, not over the panes", async () => {
+  await show();
+  const row = find("[data-closed-tabs]")!;
+  expect(row.closest("[data-bottom-notices]")).toBeNull();
+  expect(row.classList.contains("row")).toBe(true);
 });
 
 test("the tabs that connect at once are those the core released", async () => {

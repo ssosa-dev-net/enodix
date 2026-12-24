@@ -19,6 +19,8 @@
     onrestore?: () => void;
     ondismiss?: () => void;
     onconnectall: () => void;
+    /** Laid out as a row of the window, not as a card over it. */
+    row?: boolean;
   }
 
   let {
@@ -28,6 +30,7 @@
     onrestore,
     ondismiss,
     onconnectall,
+    row = false,
   }: Props = $props();
 
   const names = $derived(
@@ -61,7 +64,13 @@
     </div>
   </div>
 {:else if closed > 0}
-  <div class="card" role="region" aria-label="Closed tabs" data-closed-tabs>
+  <div
+    class="card"
+    class:row
+    role="region"
+    aria-label="Closed tabs"
+    data-closed-tabs
+  >
     <p>
       {closed}
       {closed === 1 ? "tab is" : "tabs are"} closed.
@@ -96,6 +105,19 @@
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow);
     font-size: var(--text-sm);
+  }
+
+  .card.row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    box-shadow: none;
   }
 
   p {

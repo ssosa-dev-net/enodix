@@ -27,7 +27,6 @@
   import { VIEWS } from "./lib/views";
   import { activeTransfers, unsavedEdit } from "./lib/fileTransfers.svelte";
   import { followProfiles, refreshProfiles } from "./lib/profiles.svelte";
-  import BottomNotices from "./lib/BottomNotices.svelte";
   import ClosedTab from "./lib/ClosedTab.svelte";
   import { closedTarget, movedTab, savedOf } from "./lib/closedTabs";
   import RestoreBar from "./lib/RestoreBar.svelte";
@@ -59,6 +58,7 @@
     type ClosedTabs,
     type Layout,
     type LayoutEdit,
+    type OwnButton,
     type SavedTab,
     type TabId,
   } from "./lib/layout";
@@ -348,15 +348,25 @@
   /** Shows the tabs of a kept layout, closed (#233), with what the workspace
    * the app has open says of their hosts. */
   async function receiveClosed({ workspace, tabs }: ClosedTabs) {
-    try {
-      const open = await currentWorkspace();
-      if (open?.root === workspace) setWorkspace(open);
-    } catch {
-      // Shown by the names they were kept with.
-    }
+    await readHosts(workspace);
     for (const { tab, saved, production } of tabs) {
       const session = closedSession({ saved, workspace, production });
       if (session) sessions[tab] = session;
+    }
+  }
+
+  /** Reads the workspace the app has open, if it is `workspace` (that of
+   * the closed tabs), and shows their hosts by it. */
+  async function readHosts(
+    workspace = sessions[closedTabs[0]]?.restored?.workspace,
+  ) {
+    try {
+      const open = await currentWorkspace();
+      if (open?.root !== workspace) return;
+      setWorkspace(open);
+      refreshClosed();
+    } catch {
+      // Shown as they were known.
     }
   }
 
@@ -378,7 +388,7 @@
   /** Asks the core to connect the closed tabs `tabs` (#104), as the main
    * window does: `named` is the one whose own button was pressed. A
    * production host it left closed shows as one from then on. */
-  async function connectClosed(tabs: TabId[], named: TabId | null) {
+  async function connectClosed(tabs: TabId[], named: OwnButton | null) {
     const workspace = sessions[tabs[0]]?.restored?.workspace;
     if (!workspace) return;
     let result;
@@ -394,6 +404,9 @@
       if (restored && !result.released.includes(tab))
         restored.production = true;
     }
+    // It may have become production since this window read the workspace: an
+    // edit made in the main window is not told here.
+    if (named && !result.released.includes(named.tab)) await readHosts();
   }
 
   /** Opens the sessions of the closed tabs `tabs`, which the core released.
@@ -631,6 +644,7 @@
       }
       if (open.root !== inventory.workspace?.root) setWorkspace(open);
       else inventory.workspace = open;
+      refreshClosed();
     } catch (reason) {
       error = `Cannot read the workspace: ${reason}`;
       return;
@@ -1089,6 +1103,7 @@
       if (open === null || open.root !== inventory.workspace?.root)
         setWorkspace(open);
       else inventory.workspace = open;
+      refreshClosed();
     } catch (reason) {
       error = `Cannot read the workspace: ${reason}`;
       return;
@@ -1185,7 +1200,9 @@
               id: "dock-all",
               label: "Dock all back",
               title:
-                "Return every session of this window to the main window, and close it",
+                closedTabs.length > 0
+                  ? "Return every session of this window to the main window. Its closed tabs stay here"
+                  : "Return every session of this window to the main window, and close it",
               refusal: dockAllRefusal,
               run: () => void dockEvery(false),
             },
@@ -1390,8 +1407,10 @@
               name={record.name}
               address={record.address}
               environment={record.safety.environment}
+              production={session.restored.production}
               {focused}
-              onconnect={() => void connectClosed([tab], tab)}
+              onconnect={(production) =>
+                void connectClosed([tab], { tab, production })}
             />
           {:else}
             <TerminalSession
@@ -1605,6 +1624,17 @@
       <p class="note" role="alert" data-session-window-error>{error}</p>
     {/if}
   </div>
+  <!-- A row of its own, not over the panes: in a small window it would cover
+       the button of a closed tab. -->
+  <RestoreBar
+    row
+    offer={null}
+    closed={closedTabs.length}
+    reconnectable={closedTabs.filter(
+      (tab) => !sessions[tab]?.restored?.production,
+    ).length}
+    onconnectall={() => void connectClosed(closedTabs, null)}
+  />
   <ButtonBar
     source={buttonSession === null ? null : { session: buttonSession }}
     hidden={barHidden}
@@ -1644,17 +1674,6 @@
     }}
   />
 {/if}
-
-<BottomNotices>
-  <RestoreBar
-    offer={null}
-    closed={closedTabs.length}
-    reconnectable={closedTabs.filter(
-      (tab) => !sessions[tab]?.restored?.production,
-    ).length}
-    onconnectall={() => void connectClosed(closedTabs, null)}
-  />
-</BottomNotices>
 
 <ConfirmCloseJumps ondone={() => requestKeys()} />
 

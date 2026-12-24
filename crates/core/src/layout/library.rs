@@ -238,13 +238,20 @@ impl LayoutStore {
         {
             return;
         }
-        let layout = self.load().last.get(workspace).and_then(read_windows);
+        // One whose tabs cannot be read is nothing to offer.
+        let layout = self
+            .load()
+            .last
+            .get(workspace)
+            .and_then(read_windows)
+            .filter(|windows| windows.tab_count() > 0);
         held.offer = Some((workspace.to_string(), layout));
     }
 
     /// What this run's windows are now, kept for the next start. Without a
-    /// tab in any of them they are not kept: that would replace a layout worth offering with
-    /// nothing. The offer of this launch is read first (see the module).
+    /// tab in any of them they are not kept: that would replace a layout
+    /// worth offering with nothing. The offer of this launch is read first
+    /// (see the module).
     pub fn remember(&self, workspace: &str, windows: impl Into<SavedWindows>) -> io::Result<()> {
         let saved = windows.into();
         let mut held = self.lock();

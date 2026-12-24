@@ -65,6 +65,9 @@ const SESSION_WINDOW_PREFIX: &str = "session-";
 /// The main window is given a session: docked back, or from a window that
 /// died.
 const SESSION_ARRIVED_EVENT: &str = "session-arrived";
+/// The main window is given the restored tabs, still closed, of a session
+/// window that died or could not be opened (#233).
+const CLOSED_ARRIVED_EVENT: &str = "closed-arrived";
 /// An open session window is given a tab (#85); only it listens.
 const SESSION_TAB_ARRIVED_EVENT: &str = "session-tab-arrived";
 /// An open session window is told that hosts were renamed or moved (#463).
@@ -635,9 +638,10 @@ fn build(
 /// Opens a real window for each of the session windows `windows`, which
 /// `layout_restore` made (#233): where it was, or, when no monitor there is
 /// shows that place, beside the main window (each next one beside the last
-/// such). The main window keeps the focus. One that cannot be opened is
-/// closed in the core, and why is returned once the others are open. Main
-/// only; async, since a window is not built on the app's own thread.
+/// such). The main window keeps the focus. The tabs of one that cannot be
+/// opened go to the main window, closed, and why is returned once the others
+/// are open. Main only; async, since a window is not built on the app's own
+/// thread.
 #[tauri::command]
 pub(super) async fn layout_open_windows(
     app: AppHandle,
@@ -662,7 +666,12 @@ pub(super) async fn layout_open_windows(
         .collect();
     let mut beside = Beside::of(&window);
     let mut failure = None;
+    let keeping = app.state::<kept_layouts::Keeping>();
     for opening in windows {
+        // The main window closed meanwhile, and every window with it.
+        if keeping.has_ended() {
+            return Ok(());
+        }
         let label = label_of(opening);
         let (place, name) = {
             let windows = tabs.lock();
@@ -686,9 +695,10 @@ pub(super) async fn layout_open_windows(
             |frame| there(frame).unwrap_or_else(|| beside.place(size, frame)),
         );
         match built {
-            // Closed meanwhile: another layout was opened, or the workspace
-            // was left.
-            Ok(built) if tabs.lock().layout(opening).is_none() => {
+            // Closed meanwhile: another layout was opened, the workspace was
+            // left, or the app closes (one built after the others went is
+            // destroyed here).
+            Ok(built) if keeping.has_ended() || tabs.lock().layout(opening).is_none() => {
                 let _ = built.destroy();
             }
             Ok(built) => {
@@ -697,14 +707,16 @@ pub(super) async fn layout_open_windows(
                 }
             }
             Err(error) => {
-                let _ = tabs.lock().close_window(opening);
+                hand_over(&app, opening);
                 failure.get_or_insert(error);
             }
         }
     }
-    let _ = window.set_focus();
-    kept_layouts::note_places(&app);
-    announce(&app, &tabs, &records);
+    if !keeping.has_ended() {
+        let _ = window.set_focus();
+        kept_layouts::note_places(&app);
+        announce(&app, &tabs, &records);
+    }
     failure.map_or(Ok(()), Err)
 }
 
@@ -962,6 +974,16 @@ struct Arrival {
     snapshot: Option<String>,
     record: Option<SessionRecord>,
     /// The main window's layout, with the tab.
+    layout: WindowView,
+}
+
+/// Every restored tab the main window has still closed (#233), those it is
+/// given among them.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosedArrival {
+    closed: ClosedTabs,
+    /// The main window's layout, with the tabs.
     layout: WindowView,
 }
 
@@ -1489,23 +1511,39 @@ pub(super) fn session_window_take_back(
 /// Takes the session window `window`'s sessions away from it (the core's
 /// `take_over_dead_window`: moved to the main window, whoever held them let
 /// go of) and tells the main window of each (`session-arrived`, with the
-/// snapshot its page never took, or none: its output so far is lost).
+/// snapshot its page never took, or none: its output so far is lost), and
+/// of the restored tabs still closed that came with them (`closed-arrived`,
+/// #233).
 /// Nothing if it is gone already (docked back, closed, or taken over).
 fn hand_over(app: &AppHandle, window: WindowId) {
     let tabs = app.state::<Tabs>();
     let relays = app.state::<SessionRelays>();
     let records = app.state::<SessionRecords>();
-    let (handed, layout) = {
+    let (handed, closed, layout) = {
+        // The workspace first, then the windows (as everywhere else).
+        let shell = app.state::<Shell>();
+        let workspace = shell.workspace();
         let mut windows = tabs.lock();
         let Ok(handed) = take_over_dead_window(&mut windows, &relays, window) else {
             return;
         };
-        (handed, windows.view(WindowId::MAIN))
+        let closed = windows.take_closed(WindowId::MAIN, workspace.as_ref());
+        (handed, closed, windows.view(WindowId::MAIN))
     };
     announce(app, &tabs, &records);
     let (Some(main), Some(layout)) = (app.get_webview_window(MAIN_WINDOW), layout) else {
         return;
     };
+    if let Some(closed) = closed {
+        let _ = main.emit_to(
+            MAIN_WINDOW,
+            CLOSED_ARRIVED_EVENT,
+            ClosedArrival {
+                closed,
+                layout: layout.clone(),
+            },
+        );
+    }
     for taken in handed {
         let _ = main.emit_to(
             MAIN_WINDOW,

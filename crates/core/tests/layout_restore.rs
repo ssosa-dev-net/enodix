@@ -4,8 +4,8 @@
 //! itself.
 
 use enodix_core::layout::{
-    Layout, LayoutError, LayoutStore, Node, Restored, SavedLayout, SavedNode, SavedPane,
-    SavedProtocol, SavedTab, SavedWindow, Split, View, WindowId, WindowPlace, Windows,
+    Layout, LayoutError, LayoutStore, Node, OwnButton, Restored, SavedLayout, SavedNode, SavedPane,
+    SavedProtocol, SavedTab, SavedWindow, Split, TabId, View, WindowId, WindowPlace, Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::SessionId;
@@ -37,6 +37,14 @@ fn three_panes() -> Layout {
     layout.set_divider(first, Split::Right, Some(0.3)).unwrap();
     layout.activate(a).unwrap();
     layout
+}
+
+/// The press of `tab`'s own button, which names its host as production.
+fn own(tab: TabId) -> Option<OwnButton> {
+    Some(OwnButton {
+        tab,
+        production: true,
+    })
 }
 
 /// Every host is known, none is production.
@@ -233,18 +241,13 @@ fn a_production_host_is_never_released_without_being_named() {
     // Naming it among others is not naming it.
     let several = [production, every[0]];
     let released = windows
-        .release_restored(WindowId::MAIN, &several, Some(production), &is_production)
+        .release_restored(WindowId::MAIN, &several, own(production), &is_production)
         .unwrap();
     assert!(released.released.is_empty());
     assert_eq!(released.left_production, 1);
     // Pressing another tab's button does not name it either.
     let released = windows
-        .release_restored(
-            WindowId::MAIN,
-            &[production],
-            Some(every[0]),
-            &is_production,
-        )
+        .release_restored(WindowId::MAIN, &[production], own(every[0]), &is_production)
         .unwrap();
     assert!(released.released.is_empty());
     assert_eq!(
@@ -257,7 +260,7 @@ fn a_production_host_is_never_released_without_being_named() {
         .release_restored(
             WindowId::MAIN,
             &[production],
-            Some(production),
+            own(production),
             &is_production,
         )
         .unwrap();
@@ -319,7 +322,7 @@ fn a_restored_layout_restores_no_multi_send_group_and_its_tabs_join_only_with_a_
     // Once the production tab is released by its own button and a session
     // opens in it, it still joins the group only after its question.
     windows
-        .release_restored(WindowId::MAIN, &[production], Some(production), &|_| true)
+        .release_restored(WindowId::MAIN, &[production], own(production), &|_| true)
         .unwrap();
     windows
         .attach_session(WindowId::MAIN, production, SessionId(7))
@@ -1039,7 +1042,7 @@ fn a_restored_session_window_has_closed_tabs_held_back_by_the_same_rule() {
     assert_eq!(left, vec![tabs[0].clone()]);
     // Its own button.
     windows
-        .release_restored(window, &every[..1], Some(every[0]), &production)
+        .release_restored(window, &every[..1], own(every[0]), &production)
         .unwrap();
     assert_eq!(windows.check_open(window, every[0]), Ok(()));
     // Kept again, it is the same window.
@@ -1071,7 +1074,7 @@ fn opening_a_layout_again_replaces_only_the_session_windows_nobody_connected() {
     let connected = open(&mut windows);
     let tab = windows.layout(connected).unwrap().active_tab().unwrap();
     windows
-        .release_restored(connected, &[tab], Some(tab), &|_| false)
+        .release_restored(connected, &[tab], own(tab), &|_| false)
         .unwrap();
     let own = windows.open_session_window();
     open_host(&mut windows, own, "core/r1", &workspace);
@@ -1109,7 +1112,7 @@ fn leaving_a_workspace_closes_its_closed_tabs_in_the_session_windows() {
     let mixed = open(&mut windows);
     let tab = windows.layout(mixed).unwrap().active_tab().unwrap();
     windows
-        .release_restored(mixed, &[tab], Some(tab), &|_| false)
+        .release_restored(mixed, &[tab], own(tab), &|_| false)
         .unwrap();
     windows.attach_session(mixed, tab, SessionId(4)).unwrap();
 
@@ -1198,7 +1201,7 @@ fn a_window_of_closed_tabs_goes_by_the_name_of_the_tab_it_shows() {
         .unwrap();
     assert_eq!(windows.closed_tab_name(window).as_deref(), Some("uplink"));
     windows
-        .release_restored(window, &[tab], Some(tab), &|_| false)
+        .release_restored(window, &[tab], own(tab), &|_| false)
         .unwrap();
     assert_eq!(windows.closed_tab_name(window), None, "it is connecting");
 }
@@ -1331,4 +1334,108 @@ fn a_session_window_connects_nothing_at_once_in_another_workspace() {
     assert_eq!(closed.tabs.len(), 2);
     assert!(closed.released.is_empty());
     assert!(windows.check_open(window, closed.tabs[1].tab).is_err());
+}
+
+#[test]
+fn a_button_that_did_not_name_its_host_as_production_does_not_connect_it() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+    let window = window.unwrap();
+    let tab = windows.layout(window).unwrap().active_tab().unwrap();
+    let plain = Some(OwnButton {
+        tab,
+        production: false,
+    });
+
+    // Marked production since the window's page read the workspace.
+    let released = windows
+        .release_restored(window, &[tab], plain, &|_| true)
+        .unwrap();
+    assert!(released.released.is_empty());
+    assert_eq!(released.left_production, 1);
+    assert_eq!(
+        windows.check_open(window, tab),
+        Err(LayoutError::NotReleased(tab))
+    );
+
+    // One that is not production connects from that button.
+    let released = windows
+        .release_restored(window, &[tab], plain, &|_| false)
+        .unwrap();
+    assert_eq!(released.released, vec![tab]);
+}
+
+#[test]
+fn the_closed_tabs_of_a_window_that_died_go_to_the_main_window_still_closed() {
+    let (_temp, workspace, _) = two_workspaces();
+    let kept = with_session_windows(&workspace).kept_for(&workspace);
+    let mut windows = Windows::new();
+    let (window, _) = windows.open_restored_window(&kept.windows[0], &workspace, &known);
+    let window = window.unwrap();
+    let tabs = windows
+        .layout(window)
+        .unwrap()
+        .closed_tabs(&|_| false)
+        .into_iter()
+        .map(|tab| tab.tab)
+        .collect::<Vec<_>>();
+    windows
+        .release_restored(window, &tabs[1..], own(tabs[1]), &|_| false)
+        .unwrap();
+    windows
+        .attach_session(window, tabs[1], SessionId(4))
+        .unwrap();
+
+    let handed = windows.hand_to_main(window).unwrap();
+
+    assert_eq!(windows.windows(), vec![WindowId::MAIN]);
+    assert_eq!(handed.len(), 1);
+    assert_eq!(handed[0].session, SessionId(4));
+    let main = windows.layout(WindowId::MAIN).unwrap();
+    assert_eq!(main.active_tab(), Some(handed[0].tab));
+    let closed = main.closed_tabs(&|_| false);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].saved, host_tab("core/r2"));
+    assert_eq!(
+        windows.check_open(WindowId::MAIN, closed[0].tab),
+        Err(LayoutError::NotReleased(closed[0].tab))
+    );
+    // Its page is given them, none released; and they are kept.
+    let given = windows.take_closed(WindowId::MAIN, None).unwrap();
+    assert_eq!(given.tabs, closed);
+    assert!(given.released.is_empty());
+    assert_eq!(windows.kept_for(&workspace).names(), ["r2", "sw1"]);
+}
+
+#[test]
+fn a_layout_none_of_whose_tabs_can_be_read_is_not_offered() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(
+        folder.path().join("layouts.json"),
+        r#"{"version":1,"named":{},"last":{"ws":{"active_pane":0,
+            "root":{"kind":"pane","tabs":[],"active":null},"windows":[{"root":7}]}}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(LayoutStore::new(folder.path()).offer("ws"), None);
+}
+
+#[test]
+fn a_view_that_is_never_kept_does_not_come_back_from_an_edited_file() {
+    let saved: SavedLayout = serde_json::from_value(serde_json::json!({
+        "active_pane": 0,
+        "root": { "kind": "pane", "active": 0, "tabs": [
+            { "kind": "view", "view": "files", "subject": "core/r1.yaml" },
+            { "kind": "view", "view": "preferences", "subject": null },
+        ] },
+    }))
+    .unwrap();
+
+    for main in [true, false] {
+        let restored = Layout::restore(&saved, main, &known);
+        let views = restored.layout.save().tab_count();
+        assert_eq!(views, usize::from(main), "main window: {main}");
+    }
 }
