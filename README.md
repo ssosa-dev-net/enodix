@@ -203,6 +203,12 @@ is reached with the [Legacy crypto](docs/guide/legacy-crypto.md) setting.
 - [What changed in each release](CHANGELOG.md) and
   [what comes next](ROADMAP.md)
 
+## Built with AI assistance
+
+enodix is developed with the help of AI tools, mainly Claude. Every change goes
+through a pull request, and the automated checks and tests run on Windows and
+Linux before it is merged.
+
 ## Contributing
 
 Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)
