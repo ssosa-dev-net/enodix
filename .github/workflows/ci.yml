@@ -179,6 +179,21 @@ jobs:
         env:
           ENODIX_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
 
+      # Opt in (#[ignore]), as it downloads them: every library the app's
+      # Python setup offers is installed for real, each file checked against
+      # the hashes of python/constraints.txt (#501), and imported.
+      - name: The app's Python setup with every library
+        shell: bash
+        env:
+          ENODIX_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          node scripts/build-wheel.mjs target/shipped-wheels
+          node scripts/pyeapi-wheel.mjs target/shipped-wheels
+          ENODIX_TEST_SHIPPED=$(node -p 'path.resolve("target/shipped-wheels")')
+          export ENODIX_TEST_SHIPPED
+          cargo test -p enodix-core --test python_env -- --ignored | tee python-setup.log
+          grep -q "test result: ok. 1 passed; 0 failed; 0 ignored" python-setup.log
+
   # The end-to-end smoke test (scripts/smoke.mjs, docs/agents/areas/testing.md):
   # builds the app and drives its real windows through WebView2's DevTools
   # port. A job of its own, so that its name is a stable status check and the

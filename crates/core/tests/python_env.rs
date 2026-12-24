@@ -253,7 +253,7 @@ fn finding_no_python_or_only_old_ones_says_which() {
 #[test]
 fn the_setup_names_the_oldest_python_it_takes_on_this_computer() {
     let expected = if cfg!(all(windows, target_arch = "aarch64")) {
-        "3.11"
+        "3.12"
     } else {
         "3.10"
     };
@@ -268,27 +268,27 @@ fn the_setup_names_the_oldest_python_it_takes_on_this_computer() {
     );
 }
 
-/// On Windows ARM64 the setup needs Python 3.11 (#172): the cryptography
+/// On Windows ARM64 the setup needs Python 3.12 (#172, #501): the PyYAML
 /// wheels for that platform start there, and the setup installs only
 /// wheels. The rule follows the interpreter's own platform: an x64 Python
 /// on the same computer installs x64 wheels and keeps 3.10.
 #[test]
-fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
+fn a_windows_arm64_python_needs_3_12_for_the_apps_environment() {
     let folder = TempDir::new().unwrap();
-    let arm_310 =
-        FakePython::answering_on(folder.path(), "arm310", "3.10.11", None, Some("win-arm64"));
-    let error = find_python(&[arm_310.candidate()]).unwrap_err();
+    let arm_old =
+        FakePython::answering_on(folder.path(), "armold", "3.11.9", None, Some("win-arm64"));
+    let error = find_python(&[arm_old.candidate()]).unwrap_err();
     assert!(matches!(error, FindError::TooOld { .. }), "{error:?}");
     let message = error.to_string();
-    assert!(message.contains("Only Python 3.10.11"), "{message}");
+    assert!(message.contains("Only Python 3.11.9"), "{message}");
     assert!(message.contains("Windows ARM64"), "{message}");
-    assert!(message.contains("3.11 or newer"), "{message}");
-    assert!(message.contains("cryptography"), "{message}");
+    assert!(message.contains("3.12 or newer"), "{message}");
+    assert!(message.contains("PyYAML"), "{message}");
     assert!(!message.contains("3.10 or newer"), "{message}");
 
     // Reached through the offer too, before the wheel is looked for.
     let error = SetupOffer::find(
-        &[arm_310.candidate()],
+        &[arm_old.candidate()],
         &folder.path().join("env"),
         &folder.path().join("no-wheel-here"),
         EXPECTED,
@@ -300,16 +300,16 @@ fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
     );
 
     // An x64 Python 3.10 (on any computer) is still enough, and so is an
-    // ARM64 3.11, and the first new enough one is taken.
+    // ARM64 3.12, and the first new enough one is taken.
     let x64_310 =
         FakePython::answering_on(folder.path(), "x64310", "3.10.11", None, Some("win-amd64"));
-    let found = find_python(&[arm_310.candidate(), x64_310.candidate()]).unwrap();
+    let found = find_python(&[arm_old.candidate(), x64_310.candidate()]).unwrap();
     assert_eq!(found.executable, x64_310.path);
     assert_eq!(found.platform.as_deref(), Some("win-amd64"));
-    let arm_311 =
-        FakePython::answering_on(folder.path(), "arm311", "3.11.9", None, Some("win-arm64"));
-    let found = find_python(&[arm_310.candidate(), arm_311.candidate()]).unwrap();
-    assert_eq!(found.executable, arm_311.path);
+    let arm_312 =
+        FakePython::answering_on(folder.path(), "arm312", "3.12.4", None, Some("win-arm64"));
+    let found = find_python(&[arm_old.candidate(), arm_312.candidate()]).unwrap();
+    assert_eq!(found.executable, arm_312.path);
     assert_eq!(found.platform.as_deref(), Some("win-arm64"));
     // Linux on ARM64 keeps 3.10.
     let linux_arm = FakePython::answering_on(
@@ -323,14 +323,14 @@ fn a_windows_arm64_python_needs_3_11_for_the_apps_environment() {
 
     // With an old x64 Python as well, the message gives both rules.
     let old = FakePython::answering(folder.path(), "old", "3.9.1", None);
-    let message = find_python(&[old.candidate(), arm_310.candidate()])
+    let message = find_python(&[old.candidate(), arm_old.candidate()])
         .unwrap_err()
         .to_string();
     assert!(message.contains("3.9.1"), "{message}");
-    assert!(message.contains("3.10.11"), "{message}");
+    assert!(message.contains("3.11.9"), "{message}");
     assert!(message.contains("3.10 or newer is needed"), "{message}");
     assert!(
-        message.contains("3.11 or newer for a Windows ARM64"),
+        message.contains("3.12 or newer for a Windows ARM64"),
         "{message}"
     );
 
@@ -691,13 +691,17 @@ fn the_app_environment_is_created_from_a_real_python() {
 
 /// The setup installs from pinned versions (#98): every library it offers,
 /// its Nornir plugins and lxml (NAPALM's) have an exact version in the
-/// constraints it installs with.
+/// constraints it installs with, and every version has the hashes of its
+/// files (#501).
 #[test]
 fn every_library_the_setup_offers_is_pinned() {
-    let pinned: Vec<&str> = enodix_core::python::CONSTRAINTS
-        .lines()
-        .filter_map(|line| line.split_once("=="))
-        .map(|(name, _)| name.trim())
+    let entries = pinned_entries(python::CONSTRAINTS);
+    let pinned: Vec<(&str, usize)> = entries
+        .iter()
+        .map(|entry| {
+            let name = entry.split_once("==").expect("an exact version").0;
+            (name, entry.matches("--hash=sha256:").count())
+        })
         .collect();
     for name in [
         "nornir",
@@ -710,7 +714,320 @@ fn every_library_the_setup_offers_is_pinned() {
         "ncclient",
         "lxml",
     ] {
-        assert!(pinned.contains(&name), "{name} is not pinned: {pinned:?}");
+        assert!(
+            pinned.iter().any(|(pinned, _)| *pinned == name),
+            "{name} is not pinned: {pinned:?}"
+        );
     }
-    assert!(!enodix_core::python::CONSTRAINTS.contains("lxml==6.2.1"));
+    let without: Vec<_> = pinned.iter().filter(|(_, hashes)| *hashes == 0).collect();
+    assert!(without.is_empty(), "no hash: {without:?}");
+    assert!(!python::CONSTRAINTS.contains("lxml==6.2.1"));
+}
+
+/// The entries of a list for pip: a package's line and the indented lines
+/// after it.
+fn pinned_entries(list: &str) -> Vec<String> {
+    let mut entries: Vec<String> = Vec::new();
+    for line in list.lines().filter(|line| !line.starts_with('#')) {
+        match entries.last_mut() {
+            Some(entry) if line.starts_with(' ') => {
+                entry.push('\n');
+                entry.push_str(line);
+            }
+            _ => entries.push(line.into()),
+        }
+    }
+    entries
+}
+
+/// The name of the wheel of pyeapi the app ships beside its own.
+fn pyeapi_wheel() -> String {
+    let version = python::CONSTRAINTS
+        .lines()
+        .find_map(|line| line.strip_prefix("pyeapi=="))
+        .and_then(|rest| rest.split(' ').next())
+        .expect("pyeapi is pinned");
+    format!("pyeapi-{version}-py3-none-any.whl")
+}
+
+/// An offer in `folder` whose environment has a stand-in for its Python,
+/// which keeps what pip was asked for in `folder/asked` and the list it was
+/// given in `folder/list`.
+fn recording_plan(folder: &std::path::Path, libraries: &[Library]) -> python::SetupPlan {
+    fs::write(folder.join(wheel_name(EXPECTED)), "x").unwrap();
+    let good = FakePython::answering(folder, "good", "3.12.4", None);
+    let offer = SetupOffer::find(
+        &[good.candidate()],
+        &environment_folder(&folder.join("data")),
+        folder,
+        EXPECTED,
+    )
+    .unwrap();
+    let mut plan = offer.plan(libraries);
+    let answer = serde_json::json!({
+        "probe": 1, "version": [3, 12, 4], "executable": "python", "package": EXPECTED,
+    });
+    let (asked, list) = (folder.join("asked"), folder.join("list"));
+    let (asked, list) = (asked.display(), list.display());
+    plan.interpreter = FakePython::running(
+        folder,
+        "environment",
+        &format!(
+            "if exist requirements.txt echo %*>\"{asked}\"\r\n\
+             if exist requirements.txt copy /y requirements.txt \"{list}\" >nul\r\n\
+             echo {answer}"
+        ),
+        &format!(
+            "if [ -f requirements.txt ]; then\n\
+             echo \"$@\" > '{asked}'\ncp requirements.txt '{list}'\nfi\necho '{answer}'"
+        ),
+    )
+    .path;
+    plan
+}
+
+/// pip gets a list of exactly what the ticked libraries need, and is told to
+/// take nothing else, no file without a listed hash and no source package
+/// (#501).
+#[test]
+fn the_setup_installs_only_listed_files_of_what_the_libraries_need() {
+    let installed = |libraries: &[Library]| {
+        let folder = TempDir::new().unwrap();
+        fs::write(folder.path().join(pyeapi_wheel()), "x").unwrap();
+        let plan = recording_plan(folder.path(), libraries);
+        create_environment(
+            &plan,
+            &folder.path().join("data"),
+            EXPECTED,
+            &SetupCanceller::new(),
+            &mut |_| {},
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        let asked = fs::read_to_string(folder.path().join("asked")).unwrap();
+        for option in [
+            "--require-hashes",
+            "--only-binary=:all:",
+            // pip checks no hash of what the environment has already.
+            "--force-reinstall",
+        ] {
+            assert!(asked.contains(option), "{asked}");
+        }
+        assert!(!asked.contains("--no-binary"), "{asked}");
+        let entries = pinned_entries(&fs::read_to_string(folder.path().join("list")).unwrap());
+        for entry in &entries {
+            assert!(entry.contains("--hash=sha256:"), "{entry}");
+        }
+        // Everything asked for is in the list.
+        for asked in &plan.installs[1..] {
+            let name = asked.name.split(['>', '<']).next().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.starts_with(&format!("{name}=="))),
+                "{name} is not in the list"
+            );
+        }
+        entries
+            .iter()
+            .map(|entry| entry.split(['=', ' ']).next().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let has = |list: &[String], names: &[&str]| {
+        for name in names {
+            assert!(list.iter().any(|one| one == name), "no {name}: {list:?}");
+        }
+    };
+    let lacks = |list: &[String], names: &[&str]| {
+        for name in names {
+            assert!(!list.iter().any(|one| one == name), "{name}: {list:?}");
+        }
+    };
+
+    // scrapli needs nothing else.
+    assert_eq!(installed(&[Library::Scrapli]), ["scrapli"]);
+
+    // What Netmiko needs, and what that needs in turn.
+    let netmiko = installed(&[Library::Netmiko]);
+    has(&netmiko, &["netmiko", "paramiko", "cryptography", "cffi"]);
+    lacks(&netmiko, &["nornir", "nornir-netmiko", "scrapli", "napalm"]);
+
+    // With Nornir its plugin, in the version for each Python.
+    let nornir = installed(&[Library::Nornir, Library::Netmiko]);
+    has(&nornir, &["nornir", "ruamel-yaml", "nornir-netmiko"]);
+    let plugins = nornir.iter().filter(|name| *name == "nornir-netmiko");
+    assert_eq!(plugins.count(), 2, "{nornir:?}");
+    lacks(&nornir, &["scrapli", "napalm"]);
+
+    // NAPALM's pyeapi is the wheel the app ships, never the index's.
+    let napalm = installed(&[Library::Napalm]);
+    has(&napalm, &["napalm", "lxml", "netaddr"]);
+    has(&napalm, &[format!("./{}", pyeapi_wheel()).as_str()]);
+    lacks(&napalm, &["pyeapi", "nornir"]);
+
+    // Everything the setup offers.
+    installed(&Library::ALL);
+}
+
+/// Without the pyeapi wheel the app ships, NAPALM cannot be installed: said
+/// before anything is made.
+#[test]
+fn napalm_needs_the_pyeapi_wheel_shipped_with_the_app() {
+    let folder = TempDir::new().unwrap();
+    let data = folder.path().join("data");
+    let plan = recording_plan(folder.path(), &[Library::Napalm]);
+    let mut heard = Vec::new();
+    let error = create_environment(
+        &plan,
+        &data,
+        EXPECTED,
+        &SetupCanceller::new(),
+        &mut |progress| heard.push(progress),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains(&pyeapi_wheel()), "{error}");
+    assert!(error.contains("Reinstall the app"), "{error}");
+    assert!(heard.is_empty(), "{heard:?}");
+    assert_eq!(PythonChoice::load(&data), None);
+}
+
+/// Runs only with Python 3.10+ and Node (no network): a package index that
+/// serves another file under a listed version (a mirror that was changed),
+/// and a changed pyeapi wheel beside the app's. pip refuses both (#501).
+#[test]
+fn the_setup_refuses_a_library_whose_hash_is_not_the_listed_one() {
+    let Some(base) = real_python() else {
+        println!("changed libraries SKIPPED: no Python 3.10 or newer found");
+        return;
+    };
+    let folder = TempDir::new().unwrap();
+    let Some(wheel) = build_wheel(&folder.path().join("wheel")) else {
+        println!("changed libraries SKIPPED: Node cannot build the wheel");
+        return;
+    };
+    let shipped = wheel.parent().unwrap();
+    fs::write(shipped.join(pyeapi_wheel()), "not the listed wheel").unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+
+    // The index: a folder with a page for scrapli and its changed wheel.
+    let scrapli = python::CONSTRAINTS
+        .lines()
+        .find_map(|line| line.strip_prefix("scrapli=="))
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap();
+    let file = format!("scrapli-{scrapli}-py3-none-any.whl");
+    let index = folder.path().join("index");
+    let page = index.join("scrapli");
+    fs::create_dir_all(&page).unwrap();
+    fs::write(page.join(&file), "not the listed wheel").unwrap();
+    fs::write(
+        page.join("index.html"),
+        format!("<!DOCTYPE html><a href=\"{file}\">{file}</a>"),
+    )
+    .unwrap();
+
+    for (library, changed) in [(Library::Scrapli, "scrapli"), (Library::Napalm, "pyeapi")] {
+        let data = folder.path().join(format!("data-{changed}"));
+        // The environment's own pip settings name the index, as a user's
+        // would.
+        let environment = environment_folder(&data);
+        fs::create_dir_all(&environment).unwrap();
+        let settings = if cfg!(windows) { "pip.ini" } else { "pip.conf" };
+        let address = index.display().to_string().replace('\\', "/");
+        fs::write(
+            environment.join(settings),
+            format!(
+                "[global]\nindex-url = file:///{}\n",
+                address.trim_start_matches('/')
+            ),
+        )
+        .unwrap();
+        let offer = SetupOffer::find(
+            &[Candidate::new(&base.executable)],
+            &environment,
+            shipped,
+            version,
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        let error = create_environment(
+            &offer.plan(&[library]),
+            &data,
+            &package_version(version),
+            &SetupCanceller::new(),
+            &mut |progress| {
+                if let SetupProgress::Output { line } = progress {
+                    output.push(line);
+                }
+            },
+        )
+        .unwrap_err();
+        let SetupError::Failed { step, .. } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(step.contains("from the package index"), "{step}");
+        let output = output.join("\n");
+        assert!(output.contains("DO NOT MATCH THE HASHES"), "{output}");
+        assert!(output.contains(changed), "{output}");
+        assert_eq!(PythonChoice::load(&data), None);
+    }
+}
+
+/// Opt in (it downloads every library): each library the setup offers is
+/// installed for real, each file with a listed hash, and can be imported.
+/// `ENODIX_TEST_SHIPPED` is the folder of the wheels the app ships:
+///
+///   node scripts/build-wheel.mjs <folder>; node scripts/pyeapi-wheel.mjs <folder>
+///   ENODIX_TEST_SHIPPED=<folder> cargo test -p enodix-core --test python_env -- --ignored
+#[test]
+#[ignore = "installs from the package index"]
+fn the_setup_installs_every_library_for_real() {
+    let base = real_python().expect("a Python 3.10 or newer");
+    let shipped = std::path::PathBuf::from(
+        std::env::var_os("ENODIX_TEST_SHIPPED").expect("ENODIX_TEST_SHIPPED is set"),
+    );
+    let version = env!("CARGO_PKG_VERSION");
+    let folder = TempDir::new().unwrap();
+    let data = folder.path().join("data");
+    let offer = SetupOffer::find(
+        &[Candidate::new(&base.executable)],
+        &environment_folder(&data),
+        &shipped,
+        version,
+    )
+    .unwrap();
+    let plan = offer.plan(&Library::ALL);
+    let mut output = Vec::new();
+    create_environment(
+        &plan,
+        &data,
+        &package_version(version),
+        &SetupCanceller::new(),
+        &mut |progress| {
+            if let SetupProgress::Output { line } = progress {
+                output.push(line);
+            }
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}\n{}", output.join("\n")));
+    for args in [
+        vec!["-m", "pip", "check"],
+        vec![
+            "-c",
+            "import nornir, netmiko, scrapli, napalm, pyeapi, nornir_netmiko, nornir_scrapli, \
+             nornir_napalm",
+        ],
+    ] {
+        let done = std::process::Command::new(&plan.interpreter)
+            .args(&args)
+            .current_dir(folder.path())
+            .output()
+            .unwrap();
+        assert!(
+            done.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&done.stdout),
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
 }
