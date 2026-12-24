@@ -9082,8 +9082,13 @@ async function ftpServer({ evaluate, screenshot, step }) {
     exists(`[data-status-line] [data-status-ftp="${address}"]`),
   );
 
-  const fetched = await ftpGet(FTP_PORT, login, "smoke.cfg");
   const [first, last] = login.ports.split("-").map(Number);
+  // The server closes a connection as it answers QUIT, or once the file is
+  // sent, and the device below closes its end on reading that. The app's
+  // end can then be seen (CLOSING) with the device's already gone.
+  connections.allow(FTP_PORT);
+  for (let port = first; port <= last; port++) connections.allow(port);
+  const fetched = await ftpGet(FTP_PORT, login, "smoke.cfg");
   if (
     fetched.data !== SMOKE_CONFIG ||
     fetched.transferPort < first ||
