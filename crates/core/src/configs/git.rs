@@ -241,13 +241,12 @@ impl ConfigStore {
         hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Result<GitOutcome, String> {
-        let mut git = Git {
+        let git = Git {
             repository,
             timeout: *self
                 .git_timeout
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
-            locks: None,
         };
         let root = check_repository(&git)?;
         let git_folder = git.folder("--absolute-git-dir")?;
@@ -258,7 +257,7 @@ impl ConfigStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         claim_repository(repository, &git_folder, workspace)?;
-        git.locks = Some(Locks::of(&git, &git_folder)?);
+        let locks = Locks::of(&git, &git_folder)?;
 
         let masked = self.git_masking();
         let mut paths = Vec::new();
@@ -313,8 +312,8 @@ impl ConfigStore {
             return Ok(GitOutcome::Unchanged { hosts: 0, refused });
         }
         let own = nul_separated(&paths);
-        git.run(&["add", FROM_STDIN, NUL], Some(&own))?;
-        match self.commit_added(&git, &paths, hosts, &own, label) {
+        git.change(&locks, &["add", FROM_STDIN, NUL], &own)?;
+        match self.commit_added(&git, &locks, &paths, hosts, &own, label) {
             Ok(Some((commit, files))) => {
                 // Only what this commit changed: the rest was reported
                 // when it was committed.
@@ -333,7 +332,7 @@ impl ConfigStore {
             }),
             Err(error) => {
                 // Nothing of ours is left staged in the user's index.
-                let _ = git.run(&["reset", "-q", FROM_STDIN, NUL], Some(&own));
+                let _ = git.change(&locks, &["reset", "-q", FROM_STDIN, NUL], &own);
                 Err(error)
             }
         }
@@ -344,6 +343,7 @@ impl ConfigStore {
     fn commit_added(
         &self,
         git: &Git,
+        locks: &Locks,
         paths: &[String],
         count: usize,
         own: &[u8],
@@ -379,9 +379,10 @@ impl ConfigStore {
         if changed.len() > MESSAGE_FILES {
             body.push_str(&format!("\n... and {} more", changed.len() - MESSAGE_FILES));
         }
-        git.run(
+        git.change(
+            locks,
             &["commit", "-m", &subject, "-m", &body, FROM_STDIN, NUL],
-            Some(own),
+            own,
         )?;
         let id = git
             .run(&["rev-parse", "--short", "HEAD"], None)?
@@ -568,18 +569,22 @@ fn claim_repository(repository: &Path, git_folder: &Path, workspace: &str) -> Re
 /// killed leaves its own behind, and every later one, the user's too, stops
 /// at them (#531).
 struct Locks {
+    /// Git's own folder of the work tree.
+    folder: PathBuf,
     index: PathBuf,
     index_lock: PathBuf,
     /// Of what a commit moves: `HEAD` and its branch.
     ref_locks: Vec<PathBuf>,
 }
 
-/// The [`Locks`] as they were before a `git` call.
+/// The [`Locks`] as they were before a `git` call that changes something.
 struct LocksBefore<'a> {
     locks: &'a Locks,
     /// The index's time and length: another one once a call has written it.
     index: Option<(SystemTime, u64)>,
     index_locked: bool,
+    /// The indexes of commits of some paths that were there.
+    commit_indexes: HashSet<PathBuf>,
     /// The locks on what a commit moves that were not there.
     free: Vec<&'a Path>,
 }
@@ -594,6 +599,7 @@ impl Locks {
             ref_locks.push(lock(&common, branch.trim_end_matches(['\r', '\n'])));
         }
         Ok(Self {
+            folder: git_folder.to_path_buf(),
             index: git_folder.join("index"),
             index_lock: lock(git_folder, "index"),
             ref_locks,
@@ -605,11 +611,29 @@ impl Locks {
         Some((about.modified().ok()?, about.len()))
     }
 
+    /// The files `next-index-<process>.lock`: beside the index's lock, a
+    /// commit of some paths only (ours) has an index of its own.
+    fn commit_indexes(&self) -> HashSet<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return HashSet::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("next-index-") && name.ends_with(".lock")
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
     fn before(&self) -> LocksBefore<'_> {
         LocksBefore {
             locks: self,
             index: self.index_now(),
             index_locked: is_there(&self.index_lock),
+            commit_indexes: self.commit_indexes(),
             free: self
                 .ref_locks
                 .iter()
@@ -621,17 +645,36 @@ impl Locks {
 }
 
 impl LocksBefore<'_> {
-    /// Removes the locks that the call, killed since, held. They are its
-    /// own when the index was not locked before it and is as it was: a
-    /// call that finds a lock ends at once rather than wait, and one that
-    /// has let its lock go has written the index, so that a lock there now
-    /// is somebody else's.
-    fn remove_left(&self) {
+    /// Removes the locks that the call, `committing` or not, held when it
+    /// was killed. Somebody else's are left:
+    ///
+    /// - one that was there before the call;
+    /// - one that came after the call let its own go, by when it has
+    ///   written the index;
+    /// - one that came before the call had its own. `git add` and `git
+    ///   reset` lock first of all; a commit may run a file system monitor
+    ///   before, and only one that holds the lock has its second index.
+    fn remove_left(&self, committing: bool) {
         let locks = self.locks;
-        if self.index_locked || !is_there(&locks.index_lock) || self.index != locks.index_now() {
+        let commit_indexes: Vec<PathBuf> = locks
+            .commit_indexes()
+            .into_iter()
+            .filter(|index| !self.commit_indexes.contains(index))
+            .collect();
+        if self.index_locked
+            || !is_there(&locks.index_lock)
+            || self.index != locks.index_now()
+            || (committing && commit_indexes.is_empty())
+        {
             return;
         }
-        for lock in self.free.iter().copied().chain([&*locks.index_lock]) {
+        // The index's own last: until then no other git can start.
+        let left = commit_indexes
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(self.free.iter().copied())
+            .chain([&*locks.index_lock]);
+        for lock in left {
             // Windows may take a moment to let go of a killed program's
             // files.
             let until = Instant::now() + Duration::from_secs(2);
@@ -683,9 +726,6 @@ fn nul_separated(paths: &[String]) -> Vec<u8> {
 struct Git<'a> {
     repository: &'a Path,
     timeout: Duration,
-    /// What a call that has to be killed may leave behind; `None` for the
-    /// calls that only ask.
-    locks: Option<Locks>,
 }
 
 impl Git<'_> {
@@ -696,12 +736,27 @@ impl Git<'_> {
         Ok(self.repository.join(answer.trim_end_matches(['\r', '\n'])))
     }
 
+    /// [`Git::run`] for a call that changes the repository, and so holds
+    /// `locks`: none of its own is left if it has to be killed.
+    fn change(&self, locks: &Locks, args: &[&str], stdin: &[u8]) -> Result<String, String> {
+        self.run_holding(Some(locks), args, Some(stdin))
+    }
+
     /// Runs `git` in the repository with the user's own configuration; its
     /// output, or what it said when it failed. Pathspecs are literal (a host
     /// called `r[1]` is not a pattern); `stdin` is what git reads (pathspecs,
     /// NUL separated), never a terminal; a call that outlives the timeout is
-    /// stopped ([`stop`]) and leaves no lock of its own.
+    /// stopped ([`stop`]).
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+        self.run_holding(None, args, stdin)
+    }
+
+    fn run_holding(
+        &self,
+        locks: Option<&Locks>,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String, String> {
         let mut command = Command::new("git");
         command
             .arg("--literal-pathspecs")
@@ -726,7 +781,7 @@ impl Git<'_> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(crate::process::NO_WINDOW);
         }
-        let before = self.locks.as_ref().map(Locks::before);
+        let before = locks.map(Locks::before);
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 "git is not installed (or is not on the PATH)".to_string()
@@ -752,7 +807,7 @@ impl Git<'_> {
                     // there now is not its own.
                     let cleaned_up = stop(&mut child);
                     if let (false, Some(before)) = (cleaned_up, before) {
-                        before.remove_left();
+                        before.remove_left(args.first() == Some(&"commit"));
                     }
                     return Err(format!(
                         "git did not finish within {} s (a hook or a signing prompt?)",
@@ -784,9 +839,10 @@ impl Git<'_> {
 }
 
 /// Ends a `git` that took too long: asks it to stop, so that it removes its
-/// locks and stops its hook, and kills it if it has not a few seconds later.
+/// locks, and kills it if it has not a few seconds later. A hook it waited for
+/// may go on by itself.
 /// Windows has no way to ask, so there it is killed at once, with the
-/// programs it started (the `git` on the `PATH` may only be a small one that
+/// programs it started, a hook too (the `git` on the `PATH` may only be a small one that
 /// started the real one). Returns whether it ended by itself.
 fn stop(child: &mut Child) -> bool {
     #[cfg(unix)]

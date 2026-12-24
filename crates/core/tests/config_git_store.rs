@@ -680,8 +680,15 @@ const HANGS_ONCE: &str = "[ -e .git/hung ] && exit 0\ntouch .git/hung\nsleep 30"
 /// #531: git's own locks are gone, nothing of a run that failed is staged,
 /// and the user can go on.
 fn the_repository_is_free(repo: &Path) {
-    for lock in ["index.lock", "HEAD.lock"] {
-        assert!(!repo.join(".git").join(lock).exists(), "{lock}");
+    let mut folders = vec![repo.join(".git")];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path.extension().is_none_or(|e| e != "lock"), "{path:?}");
+            if path.is_dir() {
+                folders.push(path);
+            }
+        }
     }
     let staged = git(repo, &["diff", "--cached", "--name-only"]);
     assert_eq!(staged, "");
@@ -743,6 +750,7 @@ fn the_lock_of_another_git_is_never_removed() {
     assert!(lock.exists());
     fs::remove_file(&lock).unwrap();
 
+    store.set_git_timeout(std::time::Duration::from_secs(6));
     // The commit is made by the time this hook runs: the user's git, which
     // it stands for, can lock the index again.
     let stopped = if cfg!(unix) { "kill -STOP $PPID\n" } else { "" };
@@ -754,6 +762,34 @@ fn the_lock_of_another_git_is_never_removed() {
     let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
     assert!(reason.contains("did not finish"), "{reason}");
     assert_eq!(commits(&repo), 1);
+    assert!(lock.exists());
+}
+
+/// #531: nor is one that came before the app's git had its own. A file
+/// system monitor is asked first: here it hangs, and the user's git locks
+/// the index meanwhile.
+#[cfg(unix)]
+#[test]
+fn the_lock_of_another_git_that_was_first_is_never_removed() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    let lock = repo.join(".git").join("index.lock");
+    hook(
+        &repo,
+        "monitor",
+        "[ -e .git/index.lock ] && exit 1\ntouch .git/index.lock\nkill -STOP $PPID\nsleep 30",
+    );
+    git(&repo, &["config", "core.fsmonitor", ".git/hooks/monitor"]);
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    store.set_git_timeout(std::time::Duration::from_secs(1));
+    kept(&store, "r1", "hostname r1\n");
+
+    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    assert!(reason.contains("did not finish"), "{reason}");
     assert!(lock.exists());
 }
 
