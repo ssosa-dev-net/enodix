@@ -8127,8 +8127,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .with_approvals(
                     Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
                 );
-            // Anti-idle strings are never sent to a multi-send member (#111).
             app.manage(kept_layouts::Keeping::default());
+            // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());
             // Locking the vault drops the logins the sessions keep (#96).

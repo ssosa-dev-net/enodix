@@ -750,8 +750,9 @@ pub(super) struct Taken {
 
 /// The calling session window's sessions, once one was moved there (the
 /// page may load first: it waits a little), as `Windows::take_sessions`
-/// gives them, and its closed tabs, as `Windows::take_closed` does (#233). Without a snapshot (the page reloaded), whoever held a
-/// session (the page before) is let go of.
+/// gives them, and its closed tabs, as `Windows::take_closed` does (#233).
+/// Without a snapshot (the page reloaded), whoever held a session (the page
+/// before) is let go of.
 #[tauri::command]
 pub(super) async fn session_window_take(
     window: WebviewWindow,
@@ -1177,8 +1178,8 @@ pub(super) fn session_windows_close_workspace(
 /// The main window switched workspace, whatever was chosen about the
 /// sessions (#167): a Files tab names a host of the workspace left, and so
 /// does a restored tab still closed (#233), so every session window's close
-/// (the core's `session_windows_leave_workspace`); a window left without a tab is destroyed,
-/// the others told their layout. Main only.
+/// (the core's `session_windows_leave_workspace`); a window left without a
+/// tab is destroyed, the others told their layout. Main only.
 #[tauri::command]
 pub(super) fn session_windows_close_files(
     app: AppHandle,
@@ -1226,8 +1227,9 @@ struct HostsMoved<'a> {
 /// `move_session_window_files`), and each page is told; a window left
 /// without a tab is destroyed. The main page asked for the move and follows
 /// it by itself. What is kept of every window's tabs, and the restored
-/// ones still closed, go by the new ids too (#233). Returns whether a window closed or its tabs changed: the
-/// windows are then to be told of the session windows (`announce`).
+/// ones still closed, go by the new ids too (#233). Returns whether a window
+/// closed or its tabs changed: the windows are then to be told of the
+/// session windows (`announce`).
 pub(super) fn hosts_moved(
     app: &AppHandle,
     tabs: &Tabs,
