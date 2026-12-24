@@ -8,12 +8,14 @@
   // snippet's name, so a tab is never about a name that is gone.
   import { onDestroy, untrack } from "svelte";
   import Button from "./Button.svelte";
+  import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { inventory, saveSnippet, workspaceHere } from "./inventory.svelte";
   import {
     NEW_SNIPPET,
     registerSnippet,
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
+  import { followOnDisk, sameName } from "./onDisk.svelte";
   import { variablesOf } from "./snippets.svelte";
   import {
     forgetRecorded,
@@ -21,10 +23,11 @@
     looksRecorded,
     recordedOf,
   } from "./recordedSnippets";
-  import { checkSteps, type StepProblem } from "./steps";
+  import { checkSteps, stepsText, type StepProblem } from "./steps";
   import StepsEditor from "./StepsEditor.svelte";
   import { fromText, toDraft, toSteps, type DraftSteps } from "./stepsDraft";
   import { openView } from "./views";
+  import type { Snippet, SnippetSteps } from "./workspace";
 
   interface Props {
     /** The tab that shows this editor, to be asked about when it closes. */
@@ -42,20 +45,30 @@
   const recordKey = untrack(() => (isRecorded(subject) ? subject : null));
   /** What a recording made, for a new snippet. */
   const recorded = recordKey === null ? null : recordedOf(recordKey);
-  const original = untrack(() =>
-    subject === null || recorded !== null
-      ? null
-      : ((inventory.workspace?.snippets ?? []).find(
-          (s) => s.name === subject,
-        ) ?? null),
+  /** The snippet called `name` as the workspace lists it. */
+  const listed = (name: string) =>
+    (inventory.workspace?.snippets ?? []).find((s) => sameName(s.name, name)) ??
+    null;
+  /** The snippet as this tab was last shown it; null: a new one. */
+  let shown = $state.raw(
+    untrack(() =>
+      subject === null || recorded !== null
+        ? null
+        : ($state.snapshot(listed(subject)) as Snippet | null),
+    ),
   );
+  const original = untrack(() => shown);
+
+  const fields = (snippet: Snippet | null) => ({
+    name: snippet?.name ?? "",
+    group: snippet?.group ?? "",
+    text: snippet?.text ?? "",
+  });
+  const stepsOf = (snippet: Snippet | null) =>
+    snippet?.steps ? JSON.stringify(toSteps(toDraft(snippet.steps))) : "";
 
   // Edited here; the tab starts from the snippet as it was when opened.
-  const draft = $state({
-    name: original?.name ?? "",
-    group: original?.group ?? "",
-    text: original?.text ?? "",
-  });
+  const draft = $state(fields(original));
   /** A snippet's steps (#23, written here: #162); null: it has a text. */
   let stepsDraft = $state<DraftSteps | null>(
     untrack(() => {
@@ -66,31 +79,97 @@
   const stepsNow = $derived(stepsDraft ? toSteps(stepsDraft) : null);
   const stepsJson = $derived(stepsNow ? JSON.stringify(stepsNow) : "");
   /** The steps as last saved (or opened). */
-  let savedSteps = $state(
-    untrack(() =>
-      original?.steps ? JSON.stringify(toSteps(toDraft(original.steps))) : "",
-    ),
-  );
+  let savedSteps = $state(stepsOf(original));
   /** What the core finds wrong with the steps as written. */
   let problems = $state<StepProblem[]>([]);
   let checks = 0;
   /** What was last saved, to tell whether there is anything to save. */
   let savedAs = $state({ ...draft });
-  let previous = $state<string | null>(untrack(() => original?.name ?? null));
+  const previous = $derived(shown?.name ?? null);
   let error = $state<string | null>(null);
   let saving = $state(false);
   let nameInput = $state<HTMLInputElement>();
   let area = $state<HTMLTextAreaElement>();
   let gutter = $state<HTMLElement>();
 
-  const missing = $derived(
-    subject !== null && original === null && recorded === null,
-  );
   const changed = $derived(
     draft.name !== savedAs.name ||
       draft.group !== savedAs.group ||
       draft.text !== savedAs.text ||
       stepsJson !== savedSteps,
+  );
+  /** The snippet as the editor would save it. */
+  const mine = $derived<Snippet>({
+    name: draft.name,
+    group: draft.group.trim() === "" ? null : draft.group,
+    ...(stepsNow ? { text: "", steps: stepsNow } : { text: draft.text }),
+  });
+
+  /** Takes note that the file holds `now`. */
+  function showed(now: Snippet | null) {
+    shown = now;
+    savedAs = fields(now);
+    savedSteps = stepsOf(now);
+    error = null;
+  }
+
+  const disk = followOnDisk<Snippet>({
+    shown: () => shown,
+    listed,
+    mine: () => mine,
+    edited: () => changed,
+    saving: () => saving,
+    keep: showed,
+    take(now) {
+      if (now === null) return onclose();
+      showed(now);
+      Object.assign(draft, fields(now));
+      stepsDraft = now.steps ? toDraft(now.steps) : null;
+    },
+  });
+  /** The snippet on disk while the user is to choose (#521). */
+  const other = $derived(changed ? disk.other : null);
+  const otherTitle = $derived(
+    other === null
+      ? null
+      : other.now === null
+        ? `The snippet ${previous} is no longer on disk, or cannot be read there. Keep yours to save it as a new one, or take theirs to drop it.`
+        : `The snippet ${previous ?? other.now.name} changed on disk since it was opened here. Nothing is saved until you choose.`,
+  );
+  /** How long the steps wait, which `stepsText` leaves out. */
+  const waits = ({ steps, timeoutSecs }: SnippetSteps) =>
+    [
+      `each wait ${timeoutSecs} s`,
+      ...steps.flatMap((step, index) =>
+        step.timeoutSecs === null
+          ? []
+          : `step ${index + 1} ${step.timeoutSecs} s`,
+      ),
+    ].join(", ");
+  /** What differs between the two, in words. */
+  const otherValues = $derived.by(() => {
+    const theirs = other?.now;
+    if (!theirs) return [];
+    const words = ({ name, group, text, steps }: Snippet) => [
+      ["Name", name],
+      ["Group", group ?? "none"],
+      steps
+        ? ["Steps", [waits(steps), stepsText(steps)].join("\n")]
+        : ["Text", text],
+    ];
+    const ours = words(mine);
+    return words(theirs).flatMap(([label, value], index) => {
+      const [ourLabel, ourValue] = ours[index];
+      if (label === ourLabel && value === ourValue) return [];
+      return [{ label, mine: ourValue, theirs: value }];
+    });
+  });
+
+  const missing = $derived(
+    recorded === null &&
+      (subject !== null && original === null
+        ? shown === null
+        : !changed && disk.other !== null && disk.other.now === null),
   );
   const lines = $derived(draft.text.split(/\r\n|\n|\r/).length);
   const variables = $derived(
@@ -122,9 +201,13 @@
     ),
   ]);
 
-  // Take the keyboard from whatever had it (the terminal, say).
+  // Take the keyboard from whatever had it (the terminal, say), but only as
+  // the tab opens: the form comes back when a snippet gone from the disk does.
+  let focused = false;
   $effect(() => {
-    nameInput?.focus();
+    if (!nameInput || focused) return;
+    focused = true;
+    nameInput.focus();
   });
 
   // The core checks the steps as they are written; only the latest answer
@@ -174,6 +257,7 @@
     saving = true;
     // What is sent: typing while it saves stays unsaved.
     const sent = { ...draft };
+    const snippet = $state.snapshot(mine) as Snippet;
     const sentSteps = stepsNow;
     const sentJson = stepsJson;
     try {
@@ -186,26 +270,21 @@
           return false;
         }
       }
-      await saveSnippet(workspace, previous, {
-        name: sent.name,
-        group: sent.group.trim() === "" ? null : sent.group,
-        ...(sentSteps ? { text: "", steps: sentSteps } : { text: sent.text }),
-      });
+      const saved = await saveSnippet(workspace, shown, snippet);
       error = null;
+      shown = saved;
       savedSteps = sentJson;
       // Saved: the workspace has the steps now.
       if (recordKey !== null) forgetRecorded(recordKey);
-      const renamed = sent.name !== previous;
-      previous = sent.name;
       savedAs = sent;
-      if (follow && renamed && !changed) {
+      if (follow && saved.name !== subject && !changed) {
         // The tab follows the snippet's new name.
-        openView("snippet", draft.name);
+        openView("snippet", saved.name);
         onclose();
       }
       return true;
     } catch (failure) {
-      error = String(failure);
+      error = disk.refused(failure);
       return false;
     } finally {
       saving = false;
@@ -219,7 +298,7 @@
       name: draft.name.trim() === "" ? NEW_SNIPPET : draft.name.trim(),
       changed,
       save: () => save(false),
-      error: () => error,
+      error: () => otherTitle ?? error,
     });
   });
   onDestroy(() => {
@@ -290,6 +369,13 @@
       </div>
       {#if error}
         <p class="error" role="alert" data-snippet-error>Not saved: {error}</p>
+      {/if}
+      {#if otherTitle}
+        <ChangedOnDisk
+          title={otherTitle}
+          changes={[{ id: "snippet", label: null, values: otherValues }]}
+          onchoose={(_, keep) => disk.choose(keep)}
+        />
       {/if}
       <div class="body">
         <div class="fields">

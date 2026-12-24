@@ -352,6 +352,10 @@ The editor has:
 - a **Variables** list beside the text, showing the variables it finds as
   you type, and a short **How variables work** note.
 
+If the snippet changes on disk while you edit it (a `git pull`, say), the
+editor shows both versions and saves nothing until you choose **Keep mine**
+or **Take theirs** (see [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
+
 A snippet with text can become a snippet with steps: **Run as steps
 instead** turns each line of the text into a step (a blank line becomes a
 step that sends just Enter; blank lines at the end are dropped). A snippet with steps shows

@@ -142,7 +142,9 @@ fn steps_edited_and_saved_come_back_as_written_beside_the_rest_of_the_file() {
     .within(45);
     assert_eq!(steps.check(), []);
     let edited = Snippet::with_steps("Backup", steps.clone()).in_group("Changes");
-    workspace.save_snippet(Some("Backup"), &edited).unwrap();
+    workspace
+        .save_snippet(workspace.snippet("Backup").cloned().as_ref(), &edited)
+        .unwrap();
 
     let reopened = Workspace::open(temp.path()).unwrap();
     assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
@@ -167,7 +169,9 @@ fn steps_with_a_problem_are_not_saved_and_the_file_is_left_alone() {
             .check()
             .is_empty()
     );
-    assert!(workspace.save_snippet(Some("Backup"), &bad).is_err());
+    assert!(workspace
+        .save_snippet(workspace.snippet("Backup").cloned().as_ref(), &bad)
+        .is_err());
     assert_eq!(
         fs::read_to_string(temp.path().join(SNIPPETS_FILE)).unwrap(),
         FILE
@@ -189,7 +193,9 @@ fn a_step_that_sends_just_enter_survives_a_save_unchanged() {
         Some(String::new())
     );
     // Saved untouched (as a rename or a regroup in the editor does).
-    workspace.save_snippet(Some("Confirm"), &before).unwrap();
+    workspace
+        .save_snippet(workspace.snippet("Confirm").cloned().as_ref(), &before)
+        .unwrap();
     let reopened = Workspace::open(temp.path()).unwrap();
     assert_eq!(reopened.snippet("Confirm").unwrap(), &before);
 }

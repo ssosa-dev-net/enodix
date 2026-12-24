@@ -459,7 +459,10 @@ fn a_definition_edited_in_the_app_keeps_its_place_and_can_be_renamed() {
     let (temp, mut workspace) = workspace_with("first:\n  prompt: one\nsecond:\n  prompt: two\n");
 
     workspace
-        .save_platform(Some("FIRST"), &definition("renamed", "uno"))
+        .save_platform(
+            Some(&listed(&workspace, "first").definition.clone()),
+            &definition("renamed", "uno"),
+        )
         .unwrap();
 
     assert_eq!(
@@ -479,7 +482,9 @@ fn changing_a_built_in_writes_only_the_differences_and_reset_removes_them() {
     ios.disable_paging = Some("terminal length 512".into());
     ios.privilege_command = None;
     ios.other_names.push("cisco_ios_telnet".into());
-    workspace.save_platform(Some("ios"), &ios).unwrap();
+    workspace
+        .save_platform(Some(&listed(&workspace, "ios").definition.clone()), &ios)
+        .unwrap();
 
     let names: Vec<String> = built_in("ios")
         .other_names
@@ -509,7 +514,10 @@ fn changing_a_built_in_writes_only_the_differences_and_reset_removes_them() {
 
     // Saved as built in: nothing is written.
     workspace
-        .save_platform(Some("ios"), &built_in("ios"))
+        .save_platform(
+            Some(&listed(&workspace, "ios").definition.clone()),
+            &built_in("ios"),
+        )
         .unwrap();
     assert!(!temp.path().join(PLATFORMS_FILE).exists());
 }
@@ -587,10 +595,10 @@ fn definitions_that_cannot_work_are_refused_without_touching_the_file() {
         (None, with_names("other", "my-os")),
         (Some("mine"), definition("ios", "y")),
         (Some("eos"), definition("my-eos", "y")),
-        (Some("missing"), definition("missing", "y")),
     ];
     for (previous, refused) in refusals {
-        let result = workspace.save_platform(previous, &refused);
+        let shown = previous.map(|name| listed(&workspace, name).definition.clone());
+        let result = workspace.save_platform(shown.as_ref(), &refused);
         assert!(result.is_err(), "{previous:?} {refused:?} was saved");
     }
     assert!(matches!(
@@ -601,7 +609,10 @@ fn definitions_that_cannot_work_are_refused_without_touching_the_file() {
 
     // A definition may keep its own other names when saved again.
     workspace
-        .save_platform(Some("mine"), &with_names("mine", "MY-OS"))
+        .save_platform(
+            Some(&listed(&workspace, "mine").definition.clone()),
+            &with_names("mine", "MY-OS"),
+        )
         .unwrap();
 }
 
@@ -612,7 +623,12 @@ fn a_definition_with_an_invalid_pattern_can_be_fixed_in_the_app() {
 
     let mut broken = listed(&workspace, "broken").definition.clone();
     broken.prompt = r"\S+#".into();
-    workspace.save_platform(Some("broken"), &broken).unwrap();
+    workspace
+        .save_platform(
+            Some(&listed(&workspace, "broken").definition.clone()),
+            &broken,
+        )
+        .unwrap();
 
     assert_eq!(listed(&workspace, "broken").error, None);
     assert_eq!(
@@ -716,7 +732,9 @@ fn a_file_folder_is_read_and_written_with_the_other_values() {
 
     // Cleared: the key goes.
     vyos.file_folder = Some("  ".into());
-    workspace.save_platform(Some("vyos"), &vyos).unwrap();
+    workspace
+        .save_platform(Some(&listed(&workspace, "vyos").definition.clone()), &vyos)
+        .unwrap();
     assert!(read(temp.path(), PLATFORMS_FILE)
         .ends_with("vyos:\n  prompt: y\n  show_config: show configuration\n"));
     assert_eq!(listed(&workspace, "vyos").definition.file_folder, None);
@@ -735,7 +753,9 @@ fn a_changed_built_in_can_set_change_or_clear_its_file_folder() {
 
     let mut eos = built_in("eos");
     eos.file_folder = Some("/mnt/flash/images".into());
-    workspace.save_platform(Some("eos"), &eos).unwrap();
+    workspace
+        .save_platform(Some(&listed(&workspace, "eos").definition.clone()), &eos)
+        .unwrap();
     assert_eq!(
         read(temp.path(), PLATFORMS_FILE),
         "eos:\n  file_folder: /mnt/flash/images\n"
@@ -743,7 +763,9 @@ fn a_changed_built_in_can_set_change_or_clear_its_file_folder() {
     assert_eq!(listed(&workspace, "eos").definition, eos);
 
     eos.file_folder = None;
-    workspace.save_platform(Some("eos"), &eos).unwrap();
+    workspace
+        .save_platform(Some(&listed(&workspace, "eos").definition.clone()), &eos)
+        .unwrap();
     assert_eq!(
         read(temp.path(), PLATFORMS_FILE),
         "eos:\n  file_folder: ''\n"
@@ -752,7 +774,9 @@ fn a_changed_built_in_can_set_change_or_clear_its_file_folder() {
 
     let mut frr = built_in("frr");
     frr.file_folder = Some("/tmp".into());
-    workspace.save_platform(Some("frr"), &frr).unwrap();
+    workspace
+        .save_platform(Some(&listed(&workspace, "frr").definition.clone()), &frr)
+        .unwrap();
     assert_eq!(
         listed(&workspace, "frr").definition.file_folder.as_deref(),
         Some("/tmp")
@@ -760,7 +784,10 @@ fn a_changed_built_in_can_set_change_or_clear_its_file_folder() {
 
     // Back to the built-in value: nothing left to write for eos.
     workspace
-        .save_platform(Some("eos"), &built_in("eos"))
+        .save_platform(
+            Some(&listed(&workspace, "eos").definition.clone()),
+            &built_in("eos"),
+        )
         .unwrap();
     assert_eq!(
         read(temp.path(), PLATFORMS_FILE),
