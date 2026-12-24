@@ -134,7 +134,7 @@ pub use passphrase::{
     forget_key_passphrases, hold_remembering, on_save_key_passphrase, remembers_key_passphrases,
     resume_remembering, PASSPHRASE_ATTEMPTS,
 };
-pub(crate) use proxy::open_unattended as open_first_hop_unattended;
+pub(crate) use proxy::{open_unattended as open_first_hop_unattended, Carried};
 pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };

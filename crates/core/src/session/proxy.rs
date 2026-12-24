@@ -356,6 +356,24 @@ impl Carried {
         }
     }
 
+    /// Shutting it down ends this side's sending half alone, also through a
+    /// proxy command ([`CommandStream::outlives_its_input`]).
+    pub(crate) fn ends_by_halves(&mut self) {
+        match self {
+            Self::Command(stream) => stream.outlives_its_input(),
+            Self::Tcp(_) => {}
+        }
+    }
+
+    /// What says, once a proxy command's output has ended, whether the
+    /// command failed: none for a socket.
+    pub(crate) fn ending(&self) -> Option<super::proxy_command::CommandEnding> {
+        match self {
+            Self::Command(stream) => Some(stream.ending()),
+            Self::Tcp(_) => None,
+        }
+    }
+
     /// The proxy command that carries it, as it was approved.
     pub(super) fn approved(&self) -> Option<&super::ProxyCommandKey> {
         match self {
