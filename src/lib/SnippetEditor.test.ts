@@ -496,6 +496,60 @@ describe("a snippet that changes on disk", () => {
     expect(snippetsWithUnsaved()).not.toContain(30);
   });
 
+  test("back there as it was once yours was kept, is saved over", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    await reload(NTP);
+    expect(question()).toBeNull();
+    expect(group().value).toBe("Time");
+    await save();
+    expect(shell.called("snippet_save")[0].args.shown).toEqual(NTP);
+    expect(snippetsWithUnsaved()).not.toContain(30);
+  });
+
+  test("back there as another version once yours was kept, is asked about", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    // Names are the same ignoring case.
+    await reload({ ...PULLED, name: "ntp" });
+    expect(question()?.textContent).toContain("ntp changed on disk");
+    expect(question()?.textContent).toContain("ntp server 10.0.0.2");
+    await keep("theirs");
+    expect(text().value).toBe(PULLED.text);
+  });
+
+  test("back there does not matter once yours has another name", async () => {
+    type(group(), "Time");
+    await reload();
+    await keep("mine");
+    type(document.querySelector("#snippet-name")!, "NTP mine");
+    await reload(PULLED);
+    expect(question()).toBeNull();
+    await save();
+    expect(shell.called("snippet_save")[0].args.shown).toBeNull();
+  });
+
+  test("back there does not take the keyboard", async () => {
+    await reload();
+    const terminal = document.body.appendChild(
+      document.createElement("textarea"),
+    );
+    terminal.focus();
+    await reload(NTP);
+    expect(text().value).toBe(NTP.text);
+    expect(document.activeElement).toBe(terminal);
+  });
+
+  test("in its line breaks only says so", async () => {
+    type(text(), `${NTP.text}\nshow ntp`);
+    await reload({ ...NTP, text: `${NTP.text}\r\nshow ntp\r\n` });
+    expect(
+      document.querySelector("[data-changed-unmarked]")?.textContent,
+    ).toContain("line breaks");
+  });
+
   test("removed there closes the tab when theirs is taken", async () => {
     type(group(), "Time");
     await reload();

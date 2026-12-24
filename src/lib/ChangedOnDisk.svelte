@@ -4,6 +4,7 @@
   // keeps the user's version; nothing is saved over the other until they
   // choose.
   import Button from "./Button.svelte";
+  import { visible } from "./visible";
 
   interface Change {
     /** Names it to `onchoose`. */
@@ -22,14 +23,20 @@
 
   let { title, changes, onchoose }: Props = $props();
 
+  const linesOf = (text: string) =>
+    visible(text)
+      .replace(/\r?\n$/, "")
+      .split(/\r\n|\n|\r/);
+
   /** The lines of `text`, each with whether `other` has it too. */
   function lines(text: string, other: string) {
-    const shared = new Set(other.split("\n"));
-    return text
-      .replace(/\n$/, "")
-      .split("\n")
-      .map((line) => ({ line, differs: !shared.has(line) }));
+    const shared = new Set(linesOf(other));
+    return linesOf(text).map((line) => ({ line, differs: !shared.has(line) }));
   }
+
+  /** Whether both sides show the same lines, so that none is marked. */
+  const noneMarked = (mine: string, theirs: string) =>
+    ![...lines(mine, theirs), ...lines(theirs, mine)].some((l) => l.differs);
 </script>
 
 {#snippet side(name: string, text: string, other: string)}
@@ -42,11 +49,11 @@
 {/snippet}
 
 <section role="alert" data-changed-on-disk>
-  <p>{title}</p>
+  <p>{visible(title)}</p>
   <ul>
     {#each changes as change (change.id)}
       <li data-changed-entry={change.id}>
-        {#if change.label !== null}<strong>{change.label}</strong>{/if}
+        {#if change.label !== null}<strong>{visible(change.label)}</strong>{/if}
         {#each change.values as value, index (index)}
           {#if value.label !== null}<span class="label">{value.label}</span
             >{/if}
@@ -54,6 +61,11 @@
             {@render side("Yours", value.mine, value.theirs)}
             {@render side("On disk", value.theirs, value.mine)}
           </div>
+          {#if noneMarked(value.mine, value.theirs)}
+            <span class="label" data-changed-unmarked
+              >Only the line breaks or the order of the lines differ.</span
+            >
+          {/if}
         {/each}
         <div class="actions">
           <Button

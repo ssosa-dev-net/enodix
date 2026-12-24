@@ -100,3 +100,45 @@ fn an_entry_a_pull_removed_is_said_to_be_gone() {
     );
     assert_eq!(now, Value::Null);
 }
+
+/// The core has read a pull, and the window has not heard of it yet: a whole
+/// host made from what the window shows would put the old values back.
+#[test]
+fn a_host_made_from_another_than_the_one_loaded_is_not_saved() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("campus");
+    fs::create_dir_all(&root).unwrap();
+    let file = root.join("r1.yaml");
+    let settings = "port: 2222\nplatform: ios\nforwards:\n  web: 8443:10.0.0.9:443\n";
+    fs::write(&file, format!("address: 10.0.0.1\nsite: Paris\n{settings}")).unwrap();
+    let app = TestApp::start();
+    let shown = app.open_workspace(&root)["tree"]["hosts"][0].clone();
+    let after = format!("address: 10.0.0.1\nsite: Madrid\n{settings}");
+    pull(&root, "r1.yaml", &after);
+    app.reload_workspace();
+
+    let edited = |host: &Value| {
+        let mut host = host.clone();
+        host["room"] = json!("12");
+        host
+    };
+    let refused = app
+        .invoke(
+            "host_save",
+            json!({ "shown": shown, "host": edited(&shown) }),
+        )
+        .expect_err("the site would be undone");
+    assert!(refused.as_str().unwrap().contains("changed"), "{refused}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), after);
+
+    let shown = app.call("workspace_current", json!({}))["tree"]["hosts"][0].clone();
+    app.call(
+        "host_save",
+        json!({ "shown": shown, "host": edited(&shown) }),
+    );
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(
+        saved.contains("site: Madrid") && saved.contains("room:"),
+        "{saved}"
+    );
+}

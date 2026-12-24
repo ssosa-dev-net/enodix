@@ -37,6 +37,8 @@ interface Draft {
   edited: Host;
   /** Why the last Save failed, if it did. */
   error: string | null;
+  /** Whether the last Save waits for the user's choice between clashes. */
+  waits: boolean;
 }
 
 /** The drafts by host id. Only the host editor makes them. */
@@ -120,6 +122,7 @@ function followMoves() {
         base: { ...copy.base, id: to, ...(name ? { name } : {}) },
         edited: { ...copy.edited, id: to, ...(name ? { name } : {}) },
         error: copy.error,
+        waits: copy.waits,
       };
     }
   });
@@ -155,6 +158,7 @@ export function choose(id: string, clash: string, keep: "mine" | "theirs") {
   const { base, edited } = $state.snapshot(draft) as Draft;
   Object.assign(draft, settleClash(base, edited, saved, clash, keep));
   draft.error = null;
+  draft.waits = false;
   if (changedFields(draft).length === 0) delete drafts[id];
 }
 
@@ -179,7 +183,11 @@ export function hostsWithUnsaved(): string[] {
 
 /** Why the last Save of the host `id` failed, if it did. */
 export function saveError(id: string): string | null {
-  return drafts[id]?.error ?? null;
+  const draft = drafts[id];
+  if (!draft?.waits) return draft?.error ?? null;
+  // Another pull may have settled them.
+  const waiting = clashes(id);
+  return waiting.length > 0 ? bothChanged(waiting) : null;
 }
 
 /** Edits the host in its draft (made from `host` if there is none). */
@@ -193,6 +201,7 @@ export function edit(
     base: $state.snapshot(host) as Host,
     edited: $state.snapshot(host) as Host,
     error: null,
+    waits: false,
   };
   // Read back through the state, so that changes to it are seen.
   const draft = drafts[host.id];
@@ -204,6 +213,7 @@ export function edit(
   draft.base = base;
   draft.edited = { ...current, ...changed, id: host.id };
   draft.error = null;
+  draft.waits = false;
   // Edited back to what is saved: nothing is left to save.
   if (changedFields(draft).length === 0) delete drafts[host.id];
 }
@@ -261,7 +271,8 @@ export async function save(id: string): Promise<boolean> {
     const draft = drafts[id];
     if (!draft) return null;
     const now = onTopOf(draft, saved);
-    if (now.clashes.length > 0) throw bothChanged(now.clashes);
+    draft.waits = now.clashes.length > 0;
+    if (draft.waits) return null;
     draft.base = now.base;
     draft.edited = written = now.edited;
     const fields = changedFields(now);
@@ -273,6 +284,7 @@ export async function save(id: string): Promise<boolean> {
     if (drafts[id]) drafts[id].error = error;
     return false;
   }
+  if (drafts[id]?.waits) return false;
   if (nameChanged) {
     const error = await renameHostOrSay(workspace, id, written.name);
     if (error) {

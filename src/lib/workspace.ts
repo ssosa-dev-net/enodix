@@ -1889,9 +1889,10 @@ export function deleteHosts(workspace: WorkspaceRoot, ids: string[]) {
   return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
 }
 
-/** Saves a host's fields (not its name or place: see rename and move). */
-export function saveHost(workspace: WorkspaceRoot, host: Host) {
-  return editing<Edited<null>>("host_save", { workspace, host });
+/** Saves a host's fields (not its name or place: see rename and move) over
+ * `shown`, the host as listed when `host` was made from it. */
+export function saveHost(workspace: WorkspaceRoot, shown: Host, host: Host) {
+  return editing<Edited<null>>("host_save", { workspace, shown, host });
 }
 
 /** The hosts matching every word of `query`, best first. */

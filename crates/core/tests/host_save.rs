@@ -191,6 +191,36 @@ fn a_change_made_outside_after_a_save_is_still_refused_by_the_next_save() {
     assert_eq!(fs::read_to_string(root.join(id.as_str())).unwrap(), theirs);
 }
 
+/// The workspace was read again after a pull, and whoever edits the host still
+/// has it as it was before (#521): the whole host would undo the pull.
+#[test]
+fn a_host_made_from_another_than_the_one_loaded_is_not_saved_over_it() {
+    let temp = workspace();
+    let root = temp.path();
+    let mut workspace = open(root);
+    let id = HostId::new("Madrid/core-r1.yaml");
+    let shown = workspace.host(&id).unwrap().clone();
+    let mut host = shown.clone();
+    host.description = Some("mine".into());
+
+    let file = root.join(id.as_str());
+    let pulled = "address: 10.0.0.77\nrole: spine\n";
+    fs::write(&file, pulled).unwrap();
+    workspace.reload().unwrap();
+    let error = workspace.save_host(&shown, &host).unwrap_err();
+    assert!(matches!(error, EditError::ChangedOutside { .. }), "{error}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), pulled);
+
+    let shown = workspace.host(&id).unwrap().clone();
+    host = shown.clone();
+    host.description = Some("mine".into());
+    workspace.save_host(&shown, &host).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{pulled}description: mine\n")
+    );
+}
+
 #[test]
 fn a_saved_name_puts_the_host_in_its_new_place_in_the_tree() {
     // A new name moves the host among its folder's hosts (they are in

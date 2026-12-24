@@ -92,6 +92,58 @@ test("a rule nobody edited shows as it is now", async () => {
   expect(input("rule-color").value).toBe("green");
 });
 
+test("a save refused after its form was left does not fill the next form", async () => {
+  let refuse!: (failure: unknown) => void;
+  shell.answer(
+    "highlight_rule_save",
+    () => new Promise((_, reject) => (refuse = reject)),
+  );
+  const DOWN = { ...IDLE, name: "down", pattern: "Down" };
+  inventory.workspace = {
+    ...holding(IDLE),
+    highlight_rules: [IDLE, DOWN].map((rule) => ({
+      rule,
+      source: "workspace" as const,
+      error: null,
+    })),
+  };
+  await settle();
+  await click("[data-rule=edit]");
+  await type("rule-pattern", "Idle|Down");
+  await click("[data-rule=save]");
+  document
+    .querySelector("[data-rule-form]")!
+    .dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+  await settle();
+  document.querySelectorAll<HTMLElement>("[data-rule=edit]")[1].click();
+  await settle();
+  refuse({ changedOnDisk: { why: "idle was changed", now: PULLED } });
+  await settle();
+  expect(question()).toBeNull();
+  expect(input("rule-name").value).toBe("down");
+  expect(input("rule-pattern").value).toBe("Down");
+  expect(document.querySelector("[data-rule-error-message]")?.textContent).toBe(
+    "idle was changed",
+  );
+});
+
+test("a rule gone from the disk and back is asked about again", async () => {
+  await click("[data-rule=edit]");
+  await type("rule-pattern", "Idle|Down");
+  inventory.workspace = { ...holding(IDLE), highlight_rules: [] };
+  await settle();
+  expect(question()?.textContent).toContain("no longer on disk");
+  await click("[data-changed-keep=mine]");
+  await reload(PULLED);
+  expect(question()?.textContent).toContain("green");
+  expect(input("rule-pattern").value).toBe("Idle|Down");
+  await click("[data-changed-keep=mine]");
+  await click("[data-rule=save]");
+  expect(shell.called("highlight_rule_save")[0].args.shown).toEqual(PULLED);
+});
+
 test("a switch refused because the rule changed goes back and says why", async () => {
   shell.answer("highlight_rule_save", () => {
     throw { changedOnDisk: { why: "the rule was changed", now: PULLED } };

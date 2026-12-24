@@ -2833,11 +2833,12 @@ fn host_save_quick(
     })
 }
 
-/// Saves a host's fields, as edited in the side panel.
+/// Saves a host's fields over `shown`, the host as the window showed it.
 #[tauri::command]
 fn host_save(
     shell: State<'_, Shell>,
     workspace: MadeFor,
+    shown: Host,
     host: Host,
 ) -> Result<Edited<()>, Refused> {
     let id = host.id.clone();
@@ -2847,7 +2848,7 @@ fn host_save(
         &workspace,
         |_| vec![id.clone()],
         |_| profile,
-        |workspace| workspace.write_host(&host),
+        |workspace| workspace.save_host(&shown, &host),
     )
 }
 

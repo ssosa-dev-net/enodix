@@ -15,7 +15,7 @@
     registerSnippet,
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
-  import { followOnDisk } from "./onDisk.svelte";
+  import { followOnDisk, sameName } from "./onDisk.svelte";
   import { variablesOf } from "./snippets.svelte";
   import {
     forgetRecorded,
@@ -47,9 +47,8 @@
   const recorded = recordKey === null ? null : recordedOf(recordKey);
   /** The snippet called `name` as the workspace lists it. */
   const listed = (name: string) =>
-    (inventory.workspace?.snippets ?? []).find(
-      (s) => s.name.trim().toLowerCase() === name.trim().toLowerCase(),
-    ) ?? null;
+    (inventory.workspace?.snippets ?? []).find((s) => sameName(s.name, name)) ??
+    null;
   /** The snippet as this tab was last shown it; null: a new one. */
   let shown = $state.raw(
     untrack(() =>
@@ -116,7 +115,7 @@
 
   const disk = followOnDisk<Snippet>({
     shown: () => shown,
-    listed: (shown) => listed(shown.name),
+    listed,
     mine: () => mine,
     edited: () => changed,
     saving: () => saving,
@@ -134,8 +133,8 @@
     other === null
       ? null
       : other.now === null
-        ? `The snippet ${previous} is no longer on disk. Keep yours to save it as a new one, or take theirs to drop it.`
-        : `The snippet ${previous} changed on disk since it was opened here. Nothing is saved until you choose.`,
+        ? `The snippet ${previous} is no longer on disk, or cannot be read there. Keep yours to save it as a new one, or take theirs to drop it.`
+        : `The snippet ${previous ?? other.now.name} changed on disk since it was opened here. Nothing is saved until you choose.`,
   );
   /** How long the steps wait, which `stepsText` leaves out. */
   const waits = ({ steps, timeoutSecs }: SnippetSteps) =>
@@ -202,9 +201,13 @@
     ),
   ]);
 
-  // Take the keyboard from whatever had it (the terminal, say).
+  // Take the keyboard from whatever had it (the terminal, say), but only as
+  // the tab opens: the form comes back when a snippet gone from the disk does.
+  let focused = false;
   $effect(() => {
-    nameInput?.focus();
+    if (!nameInput || focused) return;
+    focused = true;
+    nameInput.focus();
   });
 
   // The core checks the steps as they are written; only the latest answer

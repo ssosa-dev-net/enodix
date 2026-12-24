@@ -157,7 +157,9 @@ function putOnTop(
     const [inWas, inMine, inTheirs] = sides.map(
       (entries) => new Map(entries.map((entry) => [list.name(entry), entry])),
     );
-    // The order is the pull's, unless the user changed it.
+    // The order is the pull's, unless the user changed it: then it is the
+    // user's, also where the pull changed it too. An order is no value of its
+    // own to ask about.
     const order = (of: unknown[], other: Map<string, unknown>) =>
       of.map(list.name).filter((name) => other.has(name));
     const reordered = !same(order(was, inMine), order(mine, inWas));

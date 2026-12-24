@@ -10,7 +10,7 @@
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { followOnDisk } from "./onDisk.svelte";
+  import { followOnDisk, sameName } from "./onDisk.svelte";
   import {
     changePreferences,
     highlightColor,
@@ -56,12 +56,9 @@
 
   const disk = followOnDisk<HighlightRule>({
     shown: () => editing?.shown ?? null,
-    listed: (shown) =>
-      rules.find(
-        ({ rule }) =>
-          rule.name.trim().toLowerCase() === shown.name.trim().toLowerCase(),
-      )?.rule ?? null,
-    mine: () => editing!.rule,
+    listed: (name) =>
+      rules.find(({ rule }) => sameName(rule.name, name))?.rule ?? null,
+    mine: () => editing?.rule ?? null,
     edited: () =>
       !!editing?.shown &&
       VALUES.some(({ of }) => of(editing!.rule) !== of(editing!.shown!)),
@@ -78,7 +75,7 @@
     },
   });
   /** The rule on disk while the user is to choose (#521). */
-  const other = $derived(editing?.shown ? disk.other : null);
+  const other = $derived(editing ? disk.other : null);
   const VALUES = [
     { label: "Name", of: (rule: HighlightRule) => rule.name },
     { label: "Pattern", of: (rule: HighlightRule) => rule.pattern },
@@ -103,14 +100,22 @@
     return highlightColor(color, isDark());
   }
 
-  async function run(change: () => Promise<void>): Promise<boolean> {
+  /** `form`: the form that `change` saves, if it saves one. */
+  async function run(
+    change: () => Promise<void>,
+    form: typeof editing = null,
+  ): Promise<boolean> {
     try {
       await change();
       error = null;
       return true;
     } catch (failure) {
-      // With no form open there is nothing to choose between: said in words.
-      error = editing ? disk.refused(failure) : String(failure);
+      // Without its form (left meanwhile) there is nothing to choose
+      // between: said in words.
+      error =
+        form !== null && form === editing
+          ? disk.refused(failure)
+          : String(failure);
       return false;
     }
   }
@@ -123,11 +128,15 @@
 
   async function save() {
     if (!editing || saving) return;
-    const { shown, rule } = editing;
+    const form = editing;
+    const { shown, rule } = form;
     saving = true;
-    const done = await run(() => saveHighlightRule(workspace, shown, rule));
+    const done = await run(
+      () => saveHighlightRule(workspace, shown, rule),
+      form,
+    );
     saving = false;
-    if (done) editing = null;
+    if (done && form === editing) editing = null;
   }
 
   function edit(listed: ListedRule) {
@@ -142,6 +151,7 @@
 
   function add() {
     error = null;
+    disk.forget();
     editing = {
       shown: null,
       builtIn: false,
@@ -181,11 +191,11 @@
       <p class="error" role="alert" data-rule-error-message>{error}</p>
     {/if}
 
-    {#if editing?.shown && other}
+    {#if editing && other}
       <ChangedOnDisk
         title={other.now === null
-          ? `The highlight rule ${editing.shown.name} is no longer on disk. Keep yours to save it as a new one, or take theirs to drop it.`
-          : `The highlight rule ${editing.shown.name} changed on disk since the form was opened. Nothing is saved until you choose.`}
+          ? `The highlight rule ${editing.shown?.name} is no longer on disk, or cannot be read there. Keep yours to save it as a new one, or take theirs to drop it.`
+          : `The highlight rule ${editing.shown?.name ?? other.now.name} changed on disk since the form was opened. Nothing is saved until you choose.`}
         changes={[
           {
             id: "rule",

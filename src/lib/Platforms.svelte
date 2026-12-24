@@ -10,7 +10,7 @@
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { followOnDisk } from "./onDisk.svelte";
+  import { followOnDisk, sameName } from "./onDisk.svelte";
   import { visible } from "./visible";
   import type {
     ListedPlatform,
@@ -306,16 +306,12 @@
   }
 
   const listedAs = (name: string) =>
-    platforms.find(
-      (listed) =>
-        listed.definition.name.trim().toLowerCase() ===
-        name.trim().toLowerCase(),
-    ) ?? null;
+    platforms.find((listed) => sameName(listed.definition.name, name)) ?? null;
 
   const disk = followOnDisk<PlatformDefinition>({
     shown: () => editing?.shown ?? null,
-    listed: (shown) => listedAs(shown.name)?.definition ?? null,
-    mine: () => fromForm(editing!.form),
+    listed: (name) => listedAs(name)?.definition ?? null,
+    mine: () => editing && fromForm(editing.form),
     edited: () =>
       !!editing?.shown &&
       JSON.stringify(fromForm(editing.form)) !==
@@ -334,7 +330,7 @@
     },
   });
   /** The definition on disk while the user is to choose (#521). */
-  const other = $derived(editing?.shown ? disk.other : null);
+  const other = $derived(editing ? disk.other : null);
   /** What differs between the two, by the form's names. */
   const otherValues = $derived.by(() => {
     if (!editing || !other?.now) return [];
@@ -356,34 +352,44 @@
       .filter((value) => value.mine !== value.theirs)
       .map(({ label, mine, theirs }) => ({
         label,
-        mine: visible(mine) || "not set",
-        theirs: visible(theirs) || "not set",
+        mine: mine || "not set",
+        theirs: theirs || "not set",
       }));
   });
 
-  async function run(change: () => Promise<void>): Promise<boolean> {
+  /** `form`: the form that `change` saves, if it saves one. */
+  async function run(
+    change: () => Promise<void>,
+    form: typeof editing = null,
+  ): Promise<boolean> {
     saved = null;
     try {
       await change();
       error = null;
       return true;
     } catch (failure) {
-      error = disk.refused(failure);
+      // Without its form (left meanwhile) there is nothing to choose
+      // between: said in words.
+      error =
+        form !== null && form === editing
+          ? disk.refused(failure)
+          : String(failure);
       return false;
     }
   }
 
   async function save() {
     if (!editing || saving) return;
-    const { opened, shown, form } = editing;
+    const open = editing;
+    const { opened, shown, form } = open;
     let result: SavedPlatform | null = null;
     saving = true;
     const done = await run(async () => {
       result = await savePlatform(workspace, opened, shown, fromForm(form));
-    });
+    }, open);
     saving = false;
     if (!done || !result) return;
-    editing = null;
+    if (editing === open) editing = null;
     saved = { name: form.name.trim(), result };
     approvalsChanged();
   }
@@ -404,6 +410,7 @@
   function add() {
     error = null;
     saved = null;
+    disk.forget();
     editing = {
       opened: null,
       shown: null,
@@ -457,11 +464,11 @@
     {#if error}
       <p class="error" role="alert" data-platform-error-message>{error}</p>
     {/if}
-    {#if editing?.shown && other}
+    {#if editing && other}
       <ChangedOnDisk
         title={other.now === null
-          ? `The platform ${visible(editing.shown.name)} is no longer on disk. Keep yours to save it as a new one, or take theirs to drop it.`
-          : `The platform ${visible(editing.shown.name)} changed on disk since the form was opened. Nothing is saved until you choose.`}
+          ? `The platform ${editing.shown?.name} is no longer on disk, or cannot be read there. Keep yours to save it as a new one, or take theirs to drop it.`
+          : `The platform ${editing.shown?.name ?? other.now.name} changed on disk since the form was opened. Nothing is saved until you choose.`}
         changes={[{ id: "platform", label: null, values: otherValues }]}
         onchoose={(_, keep) => disk.choose(keep)}
       />

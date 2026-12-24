@@ -140,6 +140,27 @@ test("an entry both changed is asked about, and nothing is saved until then", as
   expect(unsaved(ID)).toBe(0);
 });
 
+test("a save refused for such an entry says nothing once another pull settles it", async () => {
+  await change(setCustom("asn", "65009"));
+  await pull({ custom: [{ key: "asn", value: "65100" }] });
+  await click("[data-host-save]");
+  await pull({ custom: [{ key: "asn", value: "65001" }] });
+  expect(question()).toBeNull();
+  expect(document.querySelector("[data-host-save-error]")).toBeNull();
+  await click("[data-host-save]");
+  expect(customOf(sent()[0])).toEqual({ asn: "65009" });
+});
+
+test("a save says which version of the host it was made from", async () => {
+  await change(() => ({ address: "10.0.0.2" }));
+  await pull({ site: "Madrid" });
+  await click("[data-host-save]");
+  expect(shell.called("host_save")[0].args).toMatchObject({
+    shown: { address: "10.0.0.1", site: "Madrid" },
+    host: { address: "10.0.0.2", site: "Madrid" },
+  });
+});
+
 test("taking theirs leaves the other edits", async () => {
   await change((host) => ({
     ...setCustom("asn", "65009")(host),

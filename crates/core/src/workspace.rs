@@ -2138,6 +2138,26 @@ impl Workspace {
         self.reload()
     }
 
+    /// Saves `host`, made from `shown`, as [`Self::write_host`] does, unless
+    /// `shown` is not the host loaded now: a change from outside the app that
+    /// whoever edited it had not heard of yet would be undone
+    /// ([`EditError::ChangedOutside`], #521).
+    pub fn save_host(&mut self, shown: &Host, host: &Host) -> Result<(), EditError> {
+        let current = self.existing_host(&host.id)?;
+        // What a file holds beyond its fields never leaves the core.
+        let shown = Host {
+            document: current.document.clone(),
+            ..shown.clone()
+        };
+        if shown != *current {
+            return Err(EditError::ChangedOutside {
+                file: host.id.to_string(),
+                how: "was changed",
+            });
+        }
+        self.write_host(host)
+    }
+
     /// Saves `host`'s fields to its file (to rename or move it, see
     /// [`Self::rename_host`] and [`Self::move_host`]).
     ///

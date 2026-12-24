@@ -1649,7 +1649,7 @@ export function saveHost(
       const current = $state.snapshot(found);
       const changed =
         typeof changes === "function" ? changes(current) : changes;
-      apply(await api.saveHost(workspace, { ...current, ...changed }));
+      apply(await api.saveHost(workspace, current, { ...current, ...changed }));
     }),
   );
   return saving;
@@ -1674,7 +1674,9 @@ export function saveHostOrSay(
       const current = $state.snapshot(found);
       const changed = changes(current);
       if (changed)
-        apply(await api.saveHost(workspace, { ...current, ...changed }));
+        apply(
+          await api.saveHost(workspace, current, { ...current, ...changed }),
+        );
     } catch (error) {
       failure = String(error);
     }
