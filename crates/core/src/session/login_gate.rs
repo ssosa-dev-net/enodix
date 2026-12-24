@@ -50,12 +50,9 @@ use super::{LockGate, OpenError, Prompter, SessionEvent};
 const ACCEPTED_FOR: Duration = Duration::from_secs(60);
 
 /// For a tab that reconnects by itself, which belongs to no run: how long a
-/// refusal holds it. Directory services count failures over 10 to 30
-/// minutes.
+/// refusal holds it, and a password no device said anything of counts.
+/// Directory services count failures over 10 to 30 minutes.
 const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
-
-/// The same, for a password no device said anything of.
-const UNANSWERED_FOR: Duration = Duration::from_secs(60);
 
 /// How long a login waits for the one that tries the password to hear what
 /// the device says, and for the hosts that took it before to get that far.
@@ -491,6 +488,11 @@ impl Credential {
         self.trying.take_if(|trying| Some(trying.turn) == turn);
     }
 
+    /// Whether the login with this `turn` is the one that tries.
+    fn has_the_turn(&self, turn: Option<u64>) -> bool {
+        self.trying.as_ref().map(|trying| trying.turn) == turn
+    }
+
     /// Whether a login of `kind` at `place` may take it that the password is
     /// right.
     fn stands(&self, kind: Kind, place: Place) -> bool {
@@ -511,13 +513,13 @@ impl Credential {
     /// Why the password is not to be sent, if it is not.
     fn held(&self, kind: Kind, place: Place) -> Option<NotTried> {
         let now = Instant::now();
-        let within = |at: Instant, time: Duration| match kind {
+        let within = |at: Instant| match kind {
             Kind::Run { since, .. } => at >= since,
-            Kind::ByHand | Kind::ByItself => now.duration_since(at) < time,
+            Kind::ByHand | Kind::ByItself => now.duration_since(at) < REFUSED_FOR,
         };
         let accepted = self.accepted[place as usize];
         if let Some((at, host)) = &self.refused {
-            if within(*at, REFUSED_FOR) && accepted.is_none_or(|accepted| accepted < *at) {
+            if within(*at) && accepted.is_none_or(|accepted| accepted < *at) {
                 return Some(NotTried {
                     hosts: vec![host.clone()],
                     refused: true,
@@ -528,7 +530,7 @@ impl Credential {
         let mut hosts: Vec<String> = Vec::new();
         let mut sent = 0;
         for (at, host) in &self.sent {
-            if within(*at, UNANSWERED_FOR) {
+            if within(*at) {
                 sent += 1;
                 if !hosts.contains(host) {
                     hosts.push(host.clone());
@@ -553,7 +555,7 @@ impl LoginPass {
     /// What the login is to do now; with `take`, it is the one to try if
     /// nobody else does.
     pub(super) fn look(&mut self, take: bool) -> Look {
-        if self.free() || self.turn.is_some() {
+        if self.free() {
             return Look::Go;
         }
         let held = self
@@ -572,6 +574,13 @@ impl LoginPass {
         let credential = state.credentials.entry(self.key).or_default();
         if credential.stands(self.run.kind, self.place) {
             return Look::Go;
+        }
+        // Its turn may have gone to another since, as it took too long.
+        if self.turn.is_some() {
+            if credential.has_the_turn(self.turn) {
+                return Look::Go;
+            }
+            self.turn = None;
         }
         let patience = self.run.gate.0.patience;
         // Someone is still finding out: the device may yet take the other
@@ -627,8 +636,14 @@ impl LoginPass {
         }
         let mut state = locked(&self.run.gate.0.state);
         let credential = state.credentials.entry(self.key).or_default();
+        let now = Instant::now();
+        // The device has its time to answer from now on, each time.
+        if self.turn.is_some() && credential.has_the_turn(self.turn) {
+            if let Some(trying) = &mut credential.trying {
+                trying.since = now;
+            }
+        }
         if !credential.stands(self.run.kind, self.place) {
-            let now = Instant::now();
             // Only what may still hold somebody is kept.
             credential
                 .sent
@@ -824,7 +839,8 @@ impl Prompter {
                 look = pass.look(take);
             }
         };
-        let turn = self.user.during(async {
+        // Nobody is asked here: it ends by itself.
+        let turn = self.user.during_anothers(None, async {
             match &lock {
                 Some(lock) => lock.until_lock(turn).await,
                 None => turn.await,
@@ -948,6 +964,42 @@ mod tests {
             why.to_string(),
             "r1 and r2 did not say whether the password is right"
         );
+    }
+
+    #[test]
+    fn a_login_that_lost_its_turn_sends_nothing_more_unasked() {
+        let mut gate = gate();
+        gate.be_patient_for(Duration::ZERO);
+        let run = gate.together(SystemTime::now());
+        let mut r1 = run.pass(&login("r1", "wrong"));
+        assert_eq!(r1.look(true), Look::Go);
+        r1.sending();
+        // r1 says nothing for too long: r2 takes over.
+        let mut r2 = run.pass(&login("r2", "wrong"));
+        assert_eq!(r2.look(true), Look::Go);
+        r2.sending();
+        let look = r1.look(true);
+        assert!(matches!(&look, Look::Held(why) if !why.refused), "{look:?}");
+        r2.accepted(LoginMethod::Password);
+        assert_eq!(r1.look(true), Look::Go);
+    }
+
+    #[test]
+    fn a_tab_by_itself_is_held_as_long_by_silence_as_by_a_refusal() {
+        let gate = gate();
+        for host in ["r1", "r2"] {
+            let mut pass = gate.by_itself().pass(&login(host, "wrong"));
+            assert_eq!(pass.look(true), Look::Go);
+            pass.sending();
+        }
+        // The devices take longer than one login may.
+        for credential in locked(&gate.0.state).credentials.values_mut() {
+            for (at, _) in &mut credential.sent {
+                *at = at.checked_sub(Duration::from_secs(90)).unwrap_or(*at);
+            }
+        }
+        let look = gate.by_itself().pass(&login("r3", "wrong")).look(true);
+        assert!(matches!(look, Look::Held(_)), "{look:?}");
     }
 
     #[test]

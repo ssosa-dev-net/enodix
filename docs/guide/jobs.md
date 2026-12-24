@@ -225,8 +225,8 @@ it does not:
   others with the same username and password show as **Not tried**, with the
   reason: "r1 refused the password". Nothing was sent to them. The same goes
   when two devices in a row take the password and hang up or say nothing
-  (over telnet and serial: show neither a prompt their platform's pattern
-  matches nor the login question again).
+  (over telnet and serial: show neither a prompt nor the login question
+  again).
 - **Go on anyway.** Some networks have an account on each device, and one
   that differs says nothing about the rest. **Go on anyway…**, in the job's
   results and in the run's tab, plans the job again for the devices that were

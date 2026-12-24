@@ -1967,7 +1967,7 @@ impl<'a> Way<'a> {
                             id,
                             way: way.clone(),
                             ended,
-                            asking: prompter.user_wait(),
+                            asking: prompter.person_asked(),
                             retired: false,
                             close,
                         },
@@ -2022,6 +2022,7 @@ impl<'a> Way<'a> {
         }
         // Nobody is there to hurry whoever is asked: a job waits for a
         // person no longer than it would for the jump host.
+        let asked = asking.clone();
         let kept_waiting = async {
             loop {
                 if !unattended || asking.wait_for(|asked| *asked).await.is_err() {
@@ -2052,7 +2053,7 @@ impl<'a> Way<'a> {
             }
         };
         // Ends at a lock too, as any wait of a stored login does.
-        let waited = prompter.user.during(waiting).await;
+        let waited = prompter.user.during_anothers(Some(asked), waiting).await;
         if !unattended {
             prompter.waits_for(None);
         }

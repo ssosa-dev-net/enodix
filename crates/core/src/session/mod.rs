@@ -4970,6 +4970,9 @@ struct Prompter {
 #[derive(Clone)]
 struct UserWait {
     flag: Arc<watch::Sender<bool>>,
+    /// The same, but not while it only waits for another session's login
+    /// (#488): that ends by itself, unless a person is asked there.
+    person: Arc<watch::Sender<bool>>,
     /// Ends the wait if the vault locks (#355); `None`: nothing does.
     gate: Option<LockGate>,
 }
@@ -4978,8 +4981,26 @@ impl Default for UserWait {
     fn default() -> Self {
         Self {
             flag: Arc::new(watch::channel(false).0),
+            person: Arc::new(watch::channel(false).0),
             gate: None,
         }
+    }
+}
+
+/// A flag of a [`UserWait`], cleared however the wait ends, dropped
+/// included.
+struct Raised<'a>(&'a watch::Sender<bool>);
+
+impl<'a> Raised<'a> {
+    fn new(flag: &'a watch::Sender<bool>) -> Self {
+        flag.send_replace(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Raised<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
     }
 }
 
@@ -4992,15 +5013,42 @@ impl UserWait {
     /// Runs `waiting` (which waits for the user) with the flag set; `None`
     /// if the vault locks first, when the session holds a stored login.
     async fn during<T>(&self, waiting: impl std::future::Future<Output = Option<T>>) -> Option<T> {
-        /// Clears the flag however `waiting` ends, dropped included.
-        struct Clear<'a>(&'a watch::Sender<bool>);
-        impl Drop for Clear<'_> {
-            fn drop(&mut self) {
-                self.0.send_replace(false);
+        let _person = Raised::new(&self.person);
+        self.until_over(waiting).await
+    }
+
+    /// [`Self::during`] for a wait for another session's login: a person is
+    /// waited for only while `asking` says so of that one.
+    async fn during_anothers<T>(
+        &self,
+        asking: Option<watch::Receiver<bool>>,
+        waiting: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        let follow = async {
+            let Some(mut asking) = asking else {
+                return std::future::pending::<()>().await;
+            };
+            let mut raised = None;
+            loop {
+                let asked = *asking.borrow_and_update();
+                raised = asked.then(|| raised.take().unwrap_or_else(|| Raised::new(&self.person)));
+                if asking.changed().await.is_err() {
+                    drop(raised);
+                    return std::future::pending().await;
+                }
             }
+        };
+        tokio::select! {
+            over = self.until_over(waiting) => over,
+            () = follow => None,
         }
-        self.flag.send_replace(true);
-        let _clear = Clear(&self.flag);
+    }
+
+    async fn until_over<T>(
+        &self,
+        waiting: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        let _raised = Raised::new(&self.flag);
         match &self.gate {
             Some(gate) => gate.until_lock(waiting).await,
             None => waiting.await,
@@ -5121,6 +5169,12 @@ impl Prompter {
     /// Follows whether the session waits for the user.
     fn user_wait(&self) -> watch::Receiver<bool> {
         self.user.subscribe()
+    }
+
+    /// Follows whether a person is being asked, here or by the login this
+    /// one waits for.
+    fn person_asked(&self) -> watch::Receiver<bool> {
+        self.user.person.subscribe()
     }
 }
 

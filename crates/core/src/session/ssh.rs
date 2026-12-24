@@ -1727,8 +1727,13 @@ async fn authenticate(
         let interactive = keyboard_interactive(connection, username, own, prompter).await;
         let interactive = match interactive {
             // A device that allows few attempts hangs up on the second
-            // method: the refused password is still the news.
-            Err(_) if password_tried && !partial_success && connection.is_closed() => {
+            // method, or it is not tried as another host took over finding
+            // out (#488): the refused password is still the news.
+            Err(error)
+                if password_tried
+                    && !partial_success
+                    && (connection.is_closed() || matches!(error, OpenError::NotTried(_))) =>
+            {
                 return Err(OpenError::AuthenticationFailed)
             }
             interactive => interactive?,
@@ -2031,21 +2036,22 @@ enum Doubt {
 }
 
 impl Doubt {
-    /// What the device's `texts` say, the question `asked` answered by the
-    /// password.
-    fn of(texts: &[&str], asked: &str) -> Self {
-        let has = |words: &[&str]| {
-            let texts = texts.iter().map(|text| text.to_lowercase());
-            texts
-                .into_iter()
-                .any(|text| words.iter().any(|word| text.contains(word)))
+    /// What a round of the device's says: what is `said` beside its
+    /// `questions`, the question `asked` answered by the password.
+    fn of(said: &[&str], questions: &[&str], asked: &str) -> Self {
+        let texts = [said, questions].concat();
+        let has = |text: &str, words: &[&str]| {
+            let text = text.to_lowercase();
+            words.iter().any(|word| text.contains(word))
         };
+        // A title may speak of two factors beside any question.
+        let second_factor = questions.iter().all(|text| has(text, SECOND_FACTOR_WORDS));
         if texts.iter().any(|text| {
             (!asked.is_empty() && text.trim() == asked.trim())
                 || (names_a_password(text) && speaks_of_a_new_one(text))
         }) {
             Self::Refused
-        } else if has(SECOND_FACTOR_WORDS) && !has(FAILED_WORDS) {
+        } else if second_factor && !texts.iter().any(|text| has(text, FAILED_WORDS)) {
             Self::SecondFactor
         } else {
             Self::Unclear
@@ -2152,11 +2158,14 @@ async fn keyboard_interactive(
             } => {
                 asked_user = true;
                 let said = [name.as_str(), instructions.as_str()];
-                let texts = prompts.iter().map(|prompt| prompt.prompt.as_str());
-                let texts: Vec<&str> = said.into_iter().chain(texts).collect();
-                if texts.iter().any(|text| password.is_doubted_by(text)) {
+                let questions: Vec<&str> = prompts
+                    .iter()
+                    .map(|prompt| prompt.prompt.as_str())
+                    .collect();
+                let mut texts = said.iter().chain(&questions);
+                if texts.any(|text| password.is_doubted_by(text)) {
                     own = OwnPassword::NotAgain;
-                    let what = Doubt::of(&texts, &answered);
+                    let what = Doubt::of(&said, &questions, &answered);
                     doubt = doubt.max(Some(what));
                     if let Some(pass) = prompter.pass.as_mut().filter(|_| what == Doubt::Refused) {
                         pass.refused();

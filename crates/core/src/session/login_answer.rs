@@ -98,6 +98,19 @@ const UNREADABLE_PAUSE: Duration = Duration::from_millis(100);
 /// it may be answered (#488).
 const TURN_PAUSE: Duration = Duration::from_millis(100);
 
+/// What ends a line that looks like a prompt, whatever the platform:
+/// `<R1>`, `FGT60 #`, `[admin@R1] >`, `(R1) >`. After the password it says
+/// that the device let the login in (#488), once it stayed the last thing
+/// shown for this long.
+const ENDS_A_PROMPT: [char; 3] = ['>', '#', '$'];
+const OTHER_PROMPT_SETTLE: Duration = Duration::from_secs(1);
+
+/// What such a line does not say, in lower case: it may ask for the login
+/// again (`Enter username>`).
+const NOT_IN_A_PROMPT: [&str; 8] = [
+    "user", "name", "login", "log in", "pass", "fail", "denied", "invalid",
+];
+
 /// How often at least, for what is typed to be hidden ([`settled`]), which
 /// goes on for as long as they cannot be read.
 const UNREADABLE_LONG_PAUSE: Duration = Duration::from_secs(1);
@@ -457,6 +470,8 @@ enum Question {
     Unsure,
     /// The device's prompt after the password went: it was taken (#488).
     LoggedIn,
+    /// The same, by a line that only looks like one ([`looks_like_a_prompt`]).
+    OtherPrompt,
 }
 
 /// Where the watch is.
@@ -833,6 +848,11 @@ impl LoginWatch {
                     self.pending = Some((Question::Password, now + SETTLE));
                 } else if self.username.matches(&line) {
                     self.pending = Some((Question::Username, now + SETTLE));
+                } else if self.pass.is_some()
+                    && self.answered.password
+                    && looks_like_a_prompt(&line)
+                {
+                    self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
                 }
             }
             Stage::EnableSent => {
@@ -850,6 +870,9 @@ impl LoginWatch {
                     Question::Password
                 } else if self.username.matches(&line) {
                     Question::Username
+                } else if looks_like_a_prompt(&line) {
+                    self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
+                    return;
                 } else {
                     return;
                 };
@@ -897,7 +920,10 @@ impl LoginWatch {
             return;
         }
         // The job's first line, at the prompt it found as well (#488).
-        if matches!(self.pending, Some((Question::LoggedIn, _))) {
+        if matches!(
+            self.pending,
+            Some((Question::LoggedIn | Question::OtherPrompt, _))
+        ) {
             self.logged_in();
         }
         let strict = self.pending.is_some() || self.answered.password || self.stage != Stage::Login;
@@ -954,6 +980,14 @@ impl LoginWatch {
             self.stop();
             return None;
         }
+        if question == Question::OtherPrompt {
+            self.logged_in();
+            // The privilege command waits for the prompt it knows.
+            if self.stage == Stage::Answered {
+                self.stop();
+            }
+            return None;
+        }
         // Whether the password may go is asked at the first question (#488):
         // the device waits there, with nothing sent to it.
         let turn = match question {
@@ -981,7 +1015,7 @@ impl LoginWatch {
         }
         let answer = match question {
             // Known by now, one way or the other ([`Self::found`]).
-            Question::Unsure => None,
+            Question::Unsure | Question::OtherPrompt => None,
             Question::LoggedIn => {
                 self.logged_in();
                 None
@@ -1316,6 +1350,13 @@ async fn looked_up(approval: &PlatformApproval) -> std::io::Result<bool> {
     looked.map_err(std::io::Error::other).flatten()
 }
 
+/// Whether `line`, not ended yet, looks like a prompt that the platform's
+/// pattern does not know ([`ENDS_A_PROMPT`]).
+fn looks_like_a_prompt(line: &str) -> bool {
+    let line = line.trim_end().to_lowercase();
+    line.ends_with(ENDS_A_PROMPT) && !NOT_IN_A_PROMPT.iter().any(|word| line.contains(word))
+}
+
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).
 fn line(text: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len() + 1);
@@ -1340,6 +1381,24 @@ mod tests {
     fn settled(watch: &mut LoginWatch, now: Instant) -> Option<String> {
         let (answer, _) = watch.due(now + SETTLE)?;
         Some(String::from_utf8_lossy(&answer.text).into_owned())
+    }
+
+    #[test]
+    fn a_prompt_no_pattern_knows_is_told_from_a_question() {
+        for (line, prompt) in [
+            ("<HUAWEI>", true),
+            ("FGT60 # ", true),
+            ("[admin@MikroTik] > ", true),
+            ("(Cisco Controller) >", true),
+            ("[admin@fw ~]$ ", true),
+            ("Select: ", false),
+            ("Press any key to continue", false),
+            ("Try again? [y/n]", false),
+            ("Enter username> ", false),
+            ("Login failed, your name >", false),
+        ] {
+            assert_eq!(looks_like_a_prompt(line), prompt, "{line:?}");
+        }
     }
 
     #[test]

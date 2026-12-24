@@ -188,10 +188,13 @@ What happens at connect depends on the host:
   its host by itself: a host you connect to on its own is always tried.
   A telnet or serial tab is connected already when it waits: a line in the
   terminal says for which host, and when the password was refused, that the
-  login was not answered. You can type it yourself then. A device that says
-  nothing for 30 seconds after the password is no longer waited for, unless
-  you are being asked something for its login. Jobs do the same
-  ([A wrong password](jobs.md#a-wrong-password)).
+  login was not answered. You can type it yourself then. The device has
+  accepted the password when it shows a prompt: one its platform's pattern
+  matches, or a last line that ends in `>`, `#` or `$`. A menu after the
+  login does not say so. A device that says nothing for 30 seconds after the
+  password is no longer waited for, unless you are being asked something for
+  its login; after two such devices, the others are not tried either. Jobs
+  do the same ([A wrong password](jobs.md#a-wrong-password)).
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.

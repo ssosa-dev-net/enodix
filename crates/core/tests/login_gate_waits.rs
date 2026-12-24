@@ -21,8 +21,8 @@ use support::jobs::{folder, host, host_at, profile, run, snippet, Lab, Ran};
 use support::raw::RawDevice;
 use support::telnet::{EchoMode, TestTelnetServer, ENABLE_SECRET};
 use support::{
-    known_hosts, next_prompt, next_state, Stage, TestSshServer, INTERACTIVE_ONLY_USERNAME,
-    ONE_TIME_CODE, OTP_USERNAME, PASSWORD, USERNAME,
+    known_hosts, next_prompt, next_state, Stage, TestSshServer, ASKED_USERNAME,
+    INTERACTIVE_ONLY_USERNAME, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, USERNAME,
 };
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -247,6 +247,108 @@ async fn a_console_that_hangs_after_the_password_does_not_fail_the_others_of_a_j
     for state in &states[1..] {
         assert_eq!(**state, HostState::Done, "{states:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_the_platform_does_not_describe_lets_the_others_go() {
+    let mut devices = Vec::new();
+    for prompt in ["<HUAWEI>", "FGT60 # ", "[admin@MikroTik] > "] {
+        for _ in 0..2 {
+            let prompt = format!("\r\n{prompt}");
+            let answers: [&[u8]; 2] = [b"\r\nPassword: ", prompt.as_bytes()];
+            devices.push(RawDevice::answering(b"\r\nUsername: ", &answers).await);
+        }
+    }
+    let hosts: Vec<String> = devices.iter().map(|device| telnet(device.port())).collect();
+    let lab = site(&hosts, &[]);
+    lab.put(with_password("lab", PASSWORD));
+    let manager = support::manager();
+    let asked = SystemTime::now();
+
+    let tabs: Vec<SessionEvents> = (1..=devices.len())
+        .map(|n| open_console(&manager, &lab, &format!("Site/r{n}.yaml"), asked).1)
+        .collect();
+    let answered = tabs.into_iter().map(|mut events| {
+        tokio::spawn(async move {
+            password_answered(&mut events).await;
+            keep_reading(events);
+        })
+    });
+    for tab in answered.collect::<Vec<_>>() {
+        tab.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_slow_to_refuse_get_a_wrong_password_twice_at_most() {
+    let mut devices = Vec::new();
+    for _ in 0..6 {
+        let device = TestSshServer::start_device("r1").await;
+        // Each way of sending it takes most of the time a host may take.
+        device
+            .quirks()
+            .pause_at(Stage::Login, Duration::from_millis(2500));
+        devices.push(device);
+    }
+    let hosts: Vec<String> = devices
+        .iter()
+        .map(|device| host(device, "frr", ""))
+        .collect();
+    let lab = site(&hosts, &[]);
+    lab.put(CredentialProfile {
+        name: "lab".into(),
+        username: ASKED_USERNAME.into(),
+        auth: ProfileAuth::Password {
+            password: WRONG.into(),
+        },
+        enable_secret: None,
+    });
+    let manager = patient_for(Duration::from_secs(3));
+    let ran = check(&manager, &lab, JobOptions::default()).await;
+    let sent: usize = devices
+        .iter()
+        .map(|device| {
+            device.quirks().password_attempts() + device.quirks().interactive_answers().len()
+        })
+        .sum();
+    assert!((1..=2).contains(&sent), "{sent}: {:?}", states(&ran));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_jump_host_that_waits_does_not_fail_the_hosts_behind_it() {
+    let hung = RawDevice::answering(b"\r\nUsername: ", &[b"\r\nPassword: ", b"\r\n"]).await;
+    let bastion = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    let jump_host = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\nconnect_timeout: 1\n",
+        bastion.port()
+    );
+    let lab = site(
+        &vec![host(&device, "frr", "jump_host: b.yaml\n"); 4],
+        &[("b.yaml", jump_host), ("hung.yaml", telnet(hung.port()))],
+    );
+    lab.put(with_password("lab", PASSWORD));
+    let manager = patient_for(Duration::from_secs(5));
+    let (_id, mut tab) = open_console(&manager, &lab, "hung.yaml", SystemTime::now());
+    password_answered(&mut tab).await;
+    keep_reading(tab);
+
+    // The jump host waits for the console for longer than it may take to
+    // connect, and nobody is asked anything.
+    let plan = job::plan(
+        &lab.workspace,
+        &Profiles::new(&lab.store, &lab.workspace).with_shared_jumps(&manager.shared_jumps()),
+        &folder("Site"),
+        &snippet("Check"),
+    )
+    .unwrap();
+    let ran = run(&manager, plan, JobOptions::default(), WITHIN).await;
+    let states = states(&ran);
+    assert!(
+        states.iter().all(|state| **state == HostState::Done),
+        "{states:?}"
+    );
+    assert_eq!(bastion.logins(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
