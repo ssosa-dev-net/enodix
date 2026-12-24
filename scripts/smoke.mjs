@@ -22090,6 +22090,56 @@ async function screensOf080({
   );
   step("a key stopped the countdown, and Enter reconnected");
 
+  // In a window of its own too (#537), which never read the workspace.
+  {
+    const there = await moveToNewWindow(evaluate, "auto-r1");
+    await there.evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
+    );
+    for (const char of "drop\r") {
+      const key =
+        char === "\r"
+          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+          : { key: char };
+      await there.devtools.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: char,
+        ...key,
+      });
+      await there.devtools.send("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        ...key,
+      });
+    }
+    await until("the countdown in the session window", () =>
+      there.evaluate(`!!document.querySelector(${JSON.stringify(countdown)})`),
+    );
+    await until("auto-r1 reconnected by itself in its window", async () =>
+      (await tabsIn(there.evaluate)).some(
+        (each) => each.name === "auto-r1" && each.state === "connected",
+      ),
+    );
+    await sessionAction(there.evaluate, "dock", SHOWN_SESSION);
+    there.devtools.close();
+    const back = await until("auto-r1 docked back, connected", async () =>
+      (await tabsIn(evaluate)).find(
+        (each) => each.name === "auto-r1" && each.state === "connected",
+      ),
+    );
+    await mouseClick(evaluate, `[data-tab-bar] [data-tab="${back.id}"]`);
+    await until("auto-r1 shown again", () =>
+      evaluate(
+        `!!document.querySelector('.slot[data-tab="${back.id}"][data-active]')`,
+      ),
+    );
+    await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} .terminal textarea`)}).focus()`,
+    );
+  }
+  step(
+    "a session moved to a window of its own reconnected there by itself after a lost connection",
+  );
+
   // ---- Key bindings (#24), with the session connected for a snippet key.
   const snippetsFile = join(workspace, "_snippets.yaml");
   if (existsSync(snippetsFile)) fail("a snippets file was there already");

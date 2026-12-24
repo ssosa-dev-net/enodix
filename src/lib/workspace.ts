@@ -835,8 +835,6 @@ export interface WorkspaceView {
   roles: Role[];
   /** The role each host that has one shows (neutral if undefined), by id. */
   host_roles: Record<string, Role>;
-  /** The ids of the hosts that reconnect by themselves. */
-  reconnecting_hosts: string[];
   /** Every host's environment and paste line delay, by id. */
   host_safety: Record<string, PasteSafety>;
   /** The saved filters, in file order. */
