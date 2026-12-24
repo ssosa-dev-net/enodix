@@ -3878,7 +3878,12 @@ async fn place_download(part: &Path, local: &Path, options: &Transfer, mut done:
     let there = tokio::fs::symlink_metadata(local).await.ok();
     if let Some(landing) = &options.landing {
         let agreed = match (landing.replaces, &there) {
-            (Some(then), Some(there)) => !there.is_dir() && then.agrees(Seen::of(there)),
+            // An empty file that is still empty holds nothing to lose: some
+            // shares change its time after it is made.
+            (Some(then), Some(there)) => {
+                let empty = then.size == Some(0) && there.is_file() && there.len() == 0;
+                empty || (!there.is_dir() && then.agrees(Seen::of(there)))
+            }
             _ => false,
         };
         if !agreed {
