@@ -1191,6 +1191,9 @@ async fn a_device_with_scp_turned_off_is_not_checked_and_names_what_to_paste() {
     ] {
         assert!(why.contains(said), "{why}");
     }
+    // The first line goes into the public result file: not the device's words.
+    let public = why.lines().next().unwrap();
+    assert!(!public.contains("Administratively disabled"), "{public}");
 }
 
 #[tokio::test]
