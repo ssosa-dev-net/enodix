@@ -1494,10 +1494,21 @@ async function bottomNoticesClear(evaluate, where, need, widths) {
   return [...up];
 }
 
+/** How long the app's pages have been stuck so far, in ms: how long their
+ * calls stayed unanswered, of each that took over 5 s. A page stuck now and
+ * then is a slow runner; one that stays stuck is a fault (#255). */
+let pagesStuck = 0;
+/** What of that a wait makes up for at most. */
+const STUCK_ALLOWED_MS = 120_000;
+
 async function until(description, probe, timeout = TIMEOUT_MS) {
-  const deadline = Date.now() + timeout;
+  const started = Date.now();
+  const stuckBefore = pagesStuck;
+  // The time the page was stuck does not count: nothing can come up in it.
+  const allowed = () =>
+    timeout + Math.min(pagesStuck - stuckBefore, STUCK_ALLOWED_MS);
   let last;
-  while (Date.now() < deadline) {
+  while (Date.now() - started < allowed()) {
     try {
       last = await probe();
       if (last) return last;
@@ -2467,6 +2478,15 @@ async function connectTarget(page) {
       waiter.reject(new Error(`the page went away during ${waiter.method}`));
     }
   });
+  // Says and counts a call the page was slow to answer; not one that waits
+  // for something in the page.
+  const answered = (method, params, after) => {
+    if (after < 5_000 || params.awaitPromise) return;
+    pagesStuck += after;
+    console.log(
+      `note: the page did not answer ${method} for ${(after / 1000).toFixed(1)} s`,
+    );
+  };
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
       if (closed) {
@@ -2476,11 +2496,14 @@ async function connectTarget(page) {
       const id = ++nextId;
       const timer = setTimeout(() => {
         if (pending.delete(id)) {
+          answered(method, params, 60_000);
           reject(new Error(`no answer to ${method} within 60 s`));
         }
       }, 60_000);
+      const sent = Date.now();
       const settle = (how) => (value) => {
         clearTimeout(timer);
+        answered(method, params, Date.now() - sent);
         how(value);
       };
       pending.set(id, {
@@ -3167,9 +3190,12 @@ async function main() {
     writeFileSync(join(folder, `${name}.png`), Buffer.from(data, "base64"));
   };
 
-  // The app launches and shows its name.
-  const name = await until("the window title", () =>
-    evaluate("document.title"),
+  // The app launches and shows its name. The first page takes a while on a
+  // runner that has just started (#255).
+  const name = await until(
+    "the window title",
+    () => evaluate("document.title"),
+    60_000,
   );
   const heading = await until("the app name on screen", () => text("h1"));
   if (heading !== name) fail(`heading ${heading} differs from title ${name}`);
@@ -26194,7 +26220,10 @@ async function multiSend({
       await show(tab);
       await until(`the pasted lines in tab ${tab}`, async () => {
         const shown = await screenOfTab(tab);
-        return shown.includes("$ ms-one") && shown.includes("$ ms-two");
+        if (shown.includes("$ ms-one") && shown.includes("$ ms-two"))
+          return true;
+        // Said if it times out: whether nothing came, or half of it.
+        throw new Error(`the tab shows ${json(shown.trimEnd().slice(-300))}`);
       });
     }
     await show(c);

@@ -9,7 +9,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use enodix_core::launch::Launch;
@@ -19,7 +18,7 @@ use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
-use super::app::TestApp;
+use super::app::{Hearing, TestApp};
 use super::support::http::TestHttpServer;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
 use crate::policy::POLICY_CHANGED_EVENT;
@@ -76,7 +75,7 @@ impl TestPolicy {
     }
 
     /// The file says `text`, and the app has told its windows.
-    fn becomes(&self, text: &str, told: &Receiver<()>) {
+    fn becomes(&self, text: &str, told: &Hearing<()>) {
         fs::write(&self.file, text).unwrap();
         told.recv_timeout(SOON).expect("the windows are told");
     }

@@ -55,8 +55,10 @@ screenshots in the documentation come from.
    notices.
 3. Tests check what a user would see, through `enodix-core`'s public API;
    extend the test harness in `crates/core/tests/support` rather than
-   mocking internals. The other rules the code depends on are in
-   [Rules every change keeps](docs/dev/rules.md); the review checks them.
+   mocking internals. A test waits for the thing itself, with a long limit,
+   never for a time ("Tests on a busy machine" below). The other rules the
+   code depends on are in [Rules every change keeps](docs/dev/rules.md); the
+   review checks them.
 4. Add a changelog fragment: one small file in `changelog.d/` named
    `<issue number>-<short-slug>.md` (format in its README), and leave
    `CHANGELOG.md` alone. `npm run changelog:check` validates it.
@@ -66,6 +68,40 @@ screenshots in the documentation come from.
    it changes and how you checked it.
 6. Agree to the Contributor Licence Agreement below, by ticking its box in
    the pull request (once per pull request).
+
+## Tests on a busy machine
+
+The tests run side by side, on CI beside each other's builds, and there a step
+that takes a millisecond can take seconds. A test that counts on the time fails
+now and then, for a pull request that has nothing to do with it. There are no
+retries: they would hide the real faults that show the same way. So:
+
+- Wait for the thing itself (a state, a line, a file, a connection), never for a
+  time in which it should have happened by then.
+- Give the wait a long limit, a minute rather than two seconds. It costs nothing
+  while the test passes.
+- That something does **not** happen can only be watched for a while. Wait
+  first for something that comes after it, if there is such a thing: an
+  answer to a later question, an entry in a log.
+- To say that something is quick, compare it with what it would take if it were
+  not, and leave room; or measure it again before calling it slow.
+- A port that the test let go of can be given to another test at once. A test
+  that needs it again uses an address of its own (`own_loopback` in
+  `crates/core/tests/support`).
+
+`npm run stress` repeats the tests beside a running build and lists those that
+failed, the worst first:
+
+```sh
+npm run stress                               # every test, five times
+npm run stress -- --rounds 50 serial_jobs    # the tests with that in their name
+```
+
+The [Nightly workflow](.github/workflows/nightly.yml) does so every night, on
+Linux and on Windows. The list is in the run's summary, over the nights of the
+last month, and the night fails when a test failed that had failed before.
+Something that fails there is a fault until it is explained: of the test, or of
+the app.
 
 ## Fuzzing
 

@@ -573,7 +573,7 @@ fn a_login_saved_while_everything_is_removed_is_kept() {
     store.put(SCOPE_A, &password_profile("core", "pw")).unwrap();
     let removed = std::thread::scope(|scope| {
         let removing = scope.spawn(|| store.remove_everything());
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + Duration::from_secs(120);
         while store.get(SCOPE_A, "core").unwrap().is_some() {
             assert!(Instant::now() < until, "nothing was removed");
         }

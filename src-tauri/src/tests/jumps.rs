@@ -134,12 +134,19 @@ fn eventually(what: &str, check: impl Fn() -> bool) {
     }
 }
 
+/// The next event, but for what the login says it waits for: one given up a
+/// moment ago can still have its turn at the same password (#255).
 fn next(events: &Receiver<InvokeResponseBody>) -> Value {
-    let body = events.recv_timeout(SESSION_WAIT).expect("an event");
-    let InvokeResponseBody::Json(json) = body else {
-        panic!("an event as bytes");
-    };
-    serde_json::from_str(&json).unwrap()
+    loop {
+        let body = events.recv_timeout(SESSION_WAIT).expect("an event");
+        let InvokeResponseBody::Json(json) = body else {
+            panic!("an event as bytes");
+        };
+        let event: Value = serde_json::from_str(&json).unwrap();
+        if event["kind"] != "waiting" {
+            return event;
+        }
+    }
 }
 
 #[test]

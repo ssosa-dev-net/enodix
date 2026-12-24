@@ -657,6 +657,8 @@ async fn a_device_whose_session_closed_only_finishes_the_file_it_has_open() {
 async fn the_time_limit_stops_it_and_closes_its_connections() {
     let folder = folder();
     let mut limited = options(&folder, Peers::Any);
+    // Its port is listened on again below.
+    limited.address.set_ip(support::own_loopback());
     limited.time_limit = Duration::from_secs(3);
     let server = start(limited).await;
     let address = server.address();

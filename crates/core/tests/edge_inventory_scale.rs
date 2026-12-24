@@ -280,29 +280,43 @@ fn the_work_on_the_whole_inventory_grows_linearly_with_the_number_of_hosts() {
     // In turn, so that a burst of load on the machine hits both alike.
     let mut small_times = measure(small.path(), small_hosts, 3, 1);
     let mut large_times = measure(large.path(), large_hosts, 3, 1);
-    small_times = small_times.best_of(&measure(small.path(), small_hosts, 3, 1));
-    large_times = large_times.best_of(&measure(large.path(), large_hosts, 3, 1));
+    // Again while one looks too slow: load passes (#255), and what grows
+    // faster than the hosts stays too slow however often it is measured.
+    for round in 0..6 {
+        if round > 0 && too_slow(&small_times, &large_times).is_none() {
+            break;
+        }
+        small_times = small_times.best_of(&measure(small.path(), small_hosts, 3, 1));
+        large_times = large_times.best_of(&measure(large.path(), large_hosts, 3, 1));
+    }
     let rows = [
         (small_hosts, Shape::Flat, small_times.clone()),
         (large_hosts, Shape::Flat, large_times.clone()),
     ];
     println!("{}", table(&rows));
-    for ((name, small), (_, large)) in small_times.pieces().into_iter().zip(large_times.pieces()) {
-        // Below a few milliseconds the clock and a busy machine say more
-        // than the work does.
-        if large < Duration::from_millis(5) {
-            continue;
-        }
-        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
-        // Linear is 8 and quadratic 64; other agents' builds on the same
-        // machine have pushed a linear piece to 15.
-        let most = 24.0;
-        assert!(
-            ratio < most,
+    if let Some((name, ratio)) = too_slow(&small_times, &large_times) {
+        panic!(
             "{name} took {ratio:.1} times as long for eight times the hosts:\n{}",
             table(&rows)
         );
     }
+}
+
+/// The first piece of work that took far more than eight times as long for
+/// eight times the hosts, and how many times.
+fn too_slow(small: &Times, large: &Times) -> Option<(&'static str, f64)> {
+    // Linear is 8 and quadratic 64; other builds on the same machine have
+    // pushed a linear piece to 15.
+    let most = 24.0;
+    let pieces = small.pieces().into_iter().zip(large.pieces());
+    pieces
+        // Below a few milliseconds the clock and a busy machine say more
+        // than the work does.
+        .filter(|(_, (_, large))| *large >= Duration::from_millis(5))
+        .map(|((name, small), (_, large))| {
+            (name, large.as_secs_f64() / small.as_secs_f64().max(1e-6))
+        })
+        .find(|(_, ratio)| *ratio >= most)
 }
 
 /// What the shell holds its workspace lock for on a live reload of 20 000

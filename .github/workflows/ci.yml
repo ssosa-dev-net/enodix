@@ -98,6 +98,9 @@ jobs:
       - name: Named documents exist (the check's tests, then the check)
         run: npm run docs:check
 
+      - name: Tests of the list of tests that fail under load
+        run: npm run stress:check
+
       - name: Release gate tests
         if: runner.os == 'Linux'
         run: npm run test:release-gate

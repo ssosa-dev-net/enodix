@@ -91,8 +91,10 @@ fn local_file(folder: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
+/// How the transfer ended. Some take ten seconds by themselves (a slow link
+/// played, a stall waited for), so the limit is far above that.
 async fn outcome(watch: TransferWatch) -> Outcome {
-    tokio::time::timeout(WAIT, watch.outcome())
+    tokio::time::timeout(WAIT * 6, watch.outcome())
         .await
         .expect("the transfer did not end")
 }

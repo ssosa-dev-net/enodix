@@ -331,6 +331,15 @@ pub const INTERRUPTED: &[u8] = b"^C\r\n";
 /// How long a test waits for something the server should send.
 pub const WAIT: Duration = Duration::from_secs(10);
 
+/// An address of this computer that nothing else is likely to use (all of
+/// 127.0.0.0/8 is its own, on Windows and Linux): for a test that needs a port
+/// again after letting go of it. On 127.0.0.1 another test running beside it
+/// can be given that port in between (#255).
+pub fn own_loopback() -> std::net::IpAddr {
+    let [a, b, c] = rand::random::<[u8; 3]>();
+    std::net::Ipv4Addr::new(127, a.max(1), b, c.clamp(1, 254)).into()
+}
+
 /// The core's folder (`crates/core`), whichever crate's tests include this
 /// harness: the shell's do too (#70), from `src-tauri`.
 pub fn core_folder() -> PathBuf {

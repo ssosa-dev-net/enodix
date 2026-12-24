@@ -1730,8 +1730,7 @@ mod tests {
         let line: String = (0..MAX_QUESTION_LINE)
             .map(|at| ["a", "b"][at.wrapping_mul(2_654_435_761) >> 13 & 1])
             .collect();
-        for pattern in hostile_patterns() {
-            let name: String = pattern.chars().take(40).collect();
+        let read = |pattern: String, name: &str| {
             let answers = maybe_approved(LoginPatterns {
                 username: pattern.clone(),
                 password: pattern.clone(),
@@ -1750,8 +1749,16 @@ mod tests {
             }
             assert!(watch.deadline().is_none(), "{name}");
             assert!(watch.watching(), "{name}");
-            let took = now.elapsed();
-            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+            now.elapsed()
+        };
+        for pattern in hostile_patterns() {
+            let name: String = pattern.chars().take(40).collect();
+            // The best of a few: a busy machine is slow now and then (#255).
+            let mut took = Vec::new();
+            while took.iter().min() >= Some(&Duration::from_secs(4)) || took.is_empty() {
+                assert!(took.len() < 4, "{name}: {took:?}");
+                took.push(read(pattern.clone(), &name));
+            }
         }
     }
 

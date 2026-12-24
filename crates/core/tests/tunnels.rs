@@ -624,8 +624,18 @@ async fn dropping_the_tunnels_closes_their_ports() {
     let port = port(&tunnels, "r1.yaml");
     banner(port).await;
     drop(tunnels);
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    nobody_listens(port).await;
+}
+
+/// Waits until nobody listens on `port`. The tunnel lets go of it at once, but
+/// another test running beside this one can be given it right after, and keeps
+/// it until it ends (#255): hence the long limit.
+async fn nobody_listens(port: u16) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+        assert!(Instant::now() < until, "port {port} still listens");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Opens tunnels to a flooding server and another behind one bastion,
@@ -1139,12 +1149,8 @@ async fn dropping_the_tunnels_closes_every_listener() {
     let (mut held, _) = service(extra_port(&tunnels, "r1.yaml", api.port())).await;
     drop(tunnels);
     closed(&mut held).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
     for listener in listeners {
-        assert!(
-            TcpStream::connect(("127.0.0.1", listener)).await.is_err(),
-            "port {listener} still listens"
-        );
+        nobody_listens(listener).await;
     }
 }
 

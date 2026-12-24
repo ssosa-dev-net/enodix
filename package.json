@@ -19,6 +19,8 @@
     "measure:hidden": "py scripts/run-on-desktop.py enodix-measure target/measure-hidden.log node scripts/measure.mjs",
     "test:lab": "cargo build -p enodix-cli && cargo test -p enodix-core --test containerlab -- --ignored --nocapture --test-threads=1",
     "fuzz": "node scripts/fuzz.mjs",
+    "stress": "node scripts/stress.mjs",
+    "stress:check": "node --test scripts/stress-list.test.mjs",
     "test:python": "node scripts/test-python.mjs",
     "python:pins": "node scripts/python-pins.mjs",
     "test:release-gate": "bash scripts/test-release-gate.sh",
@@ -37,7 +39,7 @@
     "format:check": "cargo fmt --all --check && prettier --check .",
     "changelog:check": "node --test scripts/changelog.test.mjs && node scripts/changelog.mjs check",
     "docs:check": "node --test scripts/check-doc-names.test.mjs && node scripts/check-doc-names.mjs",
-    "check": "npm run format:check && npm run changelog:check && npm run docs:check && npm run lint && npm run test:ui && npm run test"
+    "check": "npm run format:check && npm run changelog:check && npm run docs:check && npm run stress:check && npm run lint && npm run test:ui && npm run test"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",

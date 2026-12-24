@@ -1,13 +1,16 @@
 # Looks every night for inputs that break the parsers of what a device sends
 # (#500): the fuzz targets in fuzz/, five minutes each, and the property
 # tests (crates/core/tests/properties.rs) on many more inputs than a pull
-# request tries. It is no check that a pull request must pass: what it finds
-# may be as old as the parser. A pull request that changes the fuzzing itself
+# request tries. And repeats every Rust test beside a running build, to find
+# those that depend on how fast the computer is (#255), before they fail in
+# somebody's pull request. It is no check that a pull request must pass: what
+# it finds may be as old as the parser. A pull request that changes any of this
 # runs it for a short time, to see that it works.
 #
 # A failed night: the job's log names the input and prints it in base64, and
 # it is among the run's artifacts. CONTRIBUTING.md ("Fuzzing") says how to run
-# it again and make it a test.
+# it again and make it a test. For the tests under load, the run's summary has
+# the list ("Tests on a busy machine" there).
 name: Nightly
 
 on:
@@ -19,16 +22,23 @@ on:
         description: How long each fuzz target runs, in seconds
         default: "300"
         type: string
+      rounds:
+        description: How often each test is repeated under load
+        default: "5"
+        type: string
   pull_request:
     paths:
+      - .config/nextest.toml
       - .github/workflows/nightly.yml
       - crates/core/src/fuzzing.rs
       - crates/core/src/**/fuzzed.rs
       - crates/core/tests/properties.rs
       - fuzz/**
       - scripts/fuzz.mjs
+      - scripts/stress.mjs
+      - scripts/stress-list.mjs
 
-# Read-only: it reads the code, and the inputs that earlier nights kept.
+# Read-only: it reads the code, and what earlier nights kept.
 permissions:
   contents: read
   actions: read
@@ -144,3 +154,96 @@ jobs:
 
       - name: Property tests
         run: cargo test -p enodix-core --test properties
+
+  # `npm run stress`: a test that fails once is on the list in the summary, one
+  # that fails again within a month fails the night. No Secret Service on Linux:
+  # the keychain tests skip there, and run on Windows.
+  stress:
+    name: Tests under load (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      ROUNDS: ${{ inputs.rounds || (github.event_name == 'pull_request' && '1' || '5') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Linux packages (Tauri's WebKitGTK, libudev for serial ports)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config \
+            libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev libssl-dev lrzsz
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest@0.9.152
+
+      # Tauri's build reads the built interface (frontendDist, ../dist).
+      - name: Build the interface
+        run: |
+          npm ci
+          npm run build
+
+      # Kept as the inputs above are, and for the same reasons.
+      - name: The list of earlier nights
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIST: stress-nights-${{ matrix.os }}
+        run: |
+          artifacts="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          id=$(gh api "$artifacts?name=$LIST&per_page=100" --jq '
+            [.artifacts[]
+              | select(.expired | not)
+              | select(.workflow_run.head_branch == "main")
+              | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+            ][0].id // empty')
+          if [ -z "$id" ]; then
+            echo "None: tonight is the first."
+            exit 0
+          fi
+          gh api "$artifacts/$id/zip" > "$RUNNER_TEMP/nights.zip"
+          mkdir -p target/stress
+          unzip -q -o "$RUNNER_TEMP/nights.zip" -d target/stress
+
+      - name: Tests under load
+        shell: bash
+        run: npm run stress -- --rounds "$ROUNDS" --keep target/stress/nights.json
+
+      # Also after a night that failed: it counts.
+      - name: Keep the list for the next night
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-nights-${{ matrix.os }}
+          path: target/stress/nights.json
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Keep what the tests said
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-report-${{ matrix.os }}
+          path: target/nextest/stress/junit.xml
+          retention-days: 30
+          if-no-files-found: ignore

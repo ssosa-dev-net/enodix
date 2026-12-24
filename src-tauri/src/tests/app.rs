@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
-use tauri::Manager;
+use tauri::{Emitter, Listener, Manager};
 use tempfile::TempDir;
 
 use crate::{with_app, Start, WebviewWindow, MAIN_WINDOW};
@@ -55,6 +55,42 @@ const CHANNEL_PREFIX: &str = "__CHANNEL__:";
 
 /// Channel ids, as a page's `new Channel()` makes them.
 static NEXT_CHANNEL: AtomicU32 = AtomicU32::new(1);
+
+/// Said by the tests alone, and listened to by every [`TestApp`]: see
+/// [`Hearing`].
+const NUDGE_EVENT: &str = "test-nudge";
+
+/// How long [`Hearing`] waits before it says [`NUDGE_EVENT`].
+const NUDGE_AFTER: Duration = Duration::from_millis(100);
+
+/// What the app tells its windows, heard by a test.
+///
+/// An event told while another thread is telling one is put aside by Tauri
+/// (2.12: `Listeners::emit_filter` only tries its lock), and reaches those who
+/// listen in Rust only once an event somebody listens to is told after it. The
+/// pages get theirs at once: only the tests listen in Rust. So a test that
+/// waits tells an event of its own now and then, or it could wait for ever for
+/// one that was told long ago (#255).
+pub struct Hearing<T> {
+    heard: Receiver<T>,
+    app: tauri::AppHandle<MockRuntime>,
+}
+
+impl<T> Hearing<T> {
+    /// The next one, waiting for it at most `limit`.
+    pub fn recv_timeout(&self, limit: Duration) -> Result<T, RecvTimeoutError> {
+        let until = Instant::now() + limit;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.heard.recv_timeout(left.min(NUDGE_AFTER)) {
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {
+                    self.app.emit(NUDGE_EVENT, ()).expect("an event is told");
+                }
+                heard => return heard,
+            }
+        }
+    }
+}
 
 /// The app as `run` builds it, with its main window, on the mock runtime.
 pub struct TestApp {
@@ -144,6 +180,7 @@ impl TestApp {
         let main = app
             .get_webview_window(MAIN_WINDOW)
             .expect("the setup made the main window");
+        main.listen_any(NUDGE_EVENT, |_| {});
         Self {
             main,
             _app: app,
@@ -252,24 +289,29 @@ impl TestApp {
     }
 
     /// Where each time the app tells its windows `event` arrives.
-    pub fn hears(&self, event: &str) -> Receiver<()> {
-        use tauri::Listener;
-        let (heard, hearing) = mpsc::channel();
-        self.main.listen_any(event.to_string(), move |_| {
-            let _ = heard.send(());
-        });
-        hearing
+    pub fn hears(&self, event: &str) -> Hearing<()> {
+        self.hearing(event, |_| ())
     }
 
     /// [`Self::hears`], with what is said (JSON), whichever window it is
     /// said to.
-    pub fn hears_saying(&self, event: &str) -> Receiver<String> {
-        use tauri::Listener;
+    pub fn hears_saying(&self, event: &str) -> Hearing<String> {
+        self.hearing(event, str::to_owned)
+    }
+
+    fn hearing<T: Send + 'static>(
+        &self,
+        event: &str,
+        said: impl Fn(&str) -> T + Send + 'static,
+    ) -> Hearing<T> {
         let (heard, hearing) = mpsc::channel();
         self.main.listen_any(event.to_string(), move |event| {
-            let _ = heard.send(event.payload().to_owned());
+            let _ = heard.send(said(event.payload()));
         });
-        hearing
+        Hearing {
+            heard: hearing,
+            app: self._app.handle().clone(),
+        }
     }
 
     /// A new session window showing only `host`'s Files tab, as the core
