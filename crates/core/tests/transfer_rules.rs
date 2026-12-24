@@ -665,11 +665,11 @@ async fn a_transfer_waits_as_long_as_the_device_takes_no_input() {
     }
 }
 
-/// A device that says it took all of a file while it reads nothing: the
-/// session believes no more than what it could write, so it holds no more of
-/// the file and the bar does not run ahead of the line.
+/// A device that says it took all of a file while it reads nothing, and goes
+/// on talking: the session leaves it unread once it cannot write, so it holds
+/// no more and more, and the bar does not run ahead of the line.
 #[tokio::test]
-async fn a_transfer_never_runs_ahead_of_what_is_written() {
+async fn a_device_that_reads_nothing_is_not_read_without_end() {
     const SIZE: u32 = 48 * 1024 * 1024;
     const WINDOW: usize = 8192;
     for kind in HELD_LINES {
@@ -705,7 +705,19 @@ async fn a_transfer_never_runs_ahead_of_what_is_written() {
             for position in (0..=SIZE).step_by(WINDOW).skip(1) {
                 say(&hex_header(ZACK, position.to_le_bytes()));
             }
-            line
+            // Until the session takes no more of it, or far more than the
+            // sockets hold.
+            line.set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let more = hex_header(ZACK, [0; 4]).repeat(1000);
+            let mut taken = 0;
+            while taken < SIZE as usize {
+                match std::io::Write::write(&mut &line, &more) {
+                    Ok(count) => taken += count,
+                    Err(_) => break,
+                }
+            }
+            (line, taken)
         });
         // Until the transfer stands still.
         let mut last = 0;
@@ -725,7 +737,11 @@ async fn a_transfer_never_runs_ahead_of_what_is_written() {
             last < u64::from(SIZE) / 2,
             "{kind:?}: {last} bytes counted as sent to a device that read none"
         );
+        let (_line, taken) = tokio::time::timeout(WAIT, device).await.unwrap().unwrap();
+        assert!(
+            taken < SIZE as usize,
+            "{kind:?}: the session read {taken} bytes while it could write none"
+        );
         lab.manager.close(lab.id).unwrap();
-        drop(device.await.unwrap());
     }
 }
