@@ -18,7 +18,11 @@
 
 use std::fmt;
 
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess,
+    Visitor,
+};
+use serde::ser::Error as _;
 use serde_norway::value::{Tag, TaggedValue};
 use serde_norway::{Error, Mapping, Value};
 
@@ -44,7 +48,8 @@ fn holds_number_or_boolean(value: &Value) -> bool {
         Value::Mapping(entries) => entries
             .iter()
             .any(|(key, value)| holds_number_or_boolean(key) || holds_number_or_boolean(value)),
-        Value::Null | Value::String(_) | Value::Tagged(_) => false,
+        Value::Tagged(tagged) => holds_number_or_boolean(&tagged.value),
+        Value::Null | Value::String(_) => false,
     }
 }
 
@@ -76,7 +81,6 @@ fn marked(value: &Value) -> Option<(String, &Value)> {
 /// `document` as YAML text, each marked value as it was written.
 pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     let mut written = Vec::new();
-    // Every digit is kept this way too, but as quoted text.
     let quoted = with_marks(document, &mut |text| {
         written.push(text.to_owned());
         Value::String(text.to_owned())
@@ -96,12 +100,18 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
         index += 1;
         Value::String(format!("{word}{}n", index - 1))
     });
-    let mut text = serde_norway::to_string(&held)?;
-    for (index, written) in written.iter().enumerate() {
-        text = text.replacen(&format!("{word}{index}n"), written, 1);
+    let held = serde_norway::to_string(&held)?;
+    let mut parts = held.split(word.as_str());
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for (index, (written, part)) in written.iter().zip(parts).enumerate() {
+        text.push_str(written);
+        text.push_str(part.strip_prefix(&format!("{index}n")).unwrap_or(part));
     }
-    let same = matches!(parse(&text), Ok(Value::Mapping(read)) if read == *document);
-    Ok(if same { text } else { quoted })
+    // Refused rather than written changed. No known document gets here.
+    match parse(&text)? {
+        Value::Mapping(read) if read == *document => Ok(text),
+        _ => Err(Error::custom("its values cannot be kept as written")),
+    }
 }
 
 /// `document` with each mark replaced by what `replace` gives for its text.
@@ -112,10 +122,14 @@ fn with_marks(document: &Mapping, replace: &mut dyn FnMut(&str) -> Value) -> Map
                 Value::Sequence(items.iter().map(|item| value_with(item, replace)).collect())
             }
             Value::Mapping(entries) => Value::Mapping(with_marks(entries, replace)),
-            value => match marked(value) {
+            Value::Tagged(tagged) => match marked(value) {
                 Some((written, _)) => replace(&written),
-                None => value.clone(),
+                None => Value::Tagged(Box::new(TaggedValue {
+                    tag: tagged.tag.clone(),
+                    value: value_with(&tagged.value, replace),
+                })),
             },
+            value => value.clone(),
         }
     }
     document
@@ -136,8 +150,8 @@ impl<'de> DeserializeSeed<'de> for AsWritten {
             Value::Number(_) | Value::Bool(_) => deserializer.deserialize_str(self),
             Value::Sequence(_) => deserializer.deserialize_seq(self),
             Value::Mapping(_) => deserializer.deserialize_map(self),
-            // A value under a tag of the file's own is no text to the app.
-            Value::Null | Value::String(_) | Value::Tagged(_) => {
+            Value::Tagged(_) => deserializer.deserialize_any(self),
+            Value::Null | Value::String(_) => {
                 deserializer.deserialize_ignored_any(IgnoredAny)?;
                 Ok(self.0)
             }
@@ -156,6 +170,11 @@ impl<'de> Visitor<'de> for AsWritten {
         if scalar_text(&self.0).as_deref() == Some(written) {
             return Ok(self.0);
         }
+        // `!!float 5` is 5.0 only by its tag: without it, `5` is another
+        // value, so there is no text to keep.
+        if !serde_norway::from_str::<Value>(written).is_ok_and(|alone| alone == self.0) {
+            return Ok(self.0);
+        }
         Ok(Value::Tagged(Box::new(TaggedValue {
             tag: Tag::new(format!("{MARK}{written}")),
             value: self.0,
@@ -171,6 +190,18 @@ impl<'de> Visitor<'de> for AsWritten {
             marked.extend(read.next_element_seed(AsWritten(item))?);
         }
         Ok(Value::Sequence(marked))
+    }
+
+    /// A value under a tag of the file's own.
+    fn visit_enum<A: EnumAccess<'de>>(self, read: A) -> Result<Value, A::Error> {
+        let Value::Tagged(tagged) = self.0 else {
+            return Ok(self.0);
+        };
+        let (IgnoredAny, content) = read.variant()?;
+        Ok(Value::Tagged(Box::new(TaggedValue {
+            tag: tagged.tag,
+            value: content.newtype_variant_seed(AsWritten(tagged.value))?,
+        })))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut read: A) -> Result<Value, A::Error> {

@@ -289,21 +289,48 @@ fn the_other_workspace_files_read_text_as_it_is_written() {
     );
 }
 
-/// An anchor's value and what is under a tag of the file's own.
+/// An anchor's value, and what is under a tag of the file's own.
 #[test]
 fn anchors_and_tags_of_the_file_do_not_get_in_the_way() {
+    let own = "other: !mine 1.50\nmore: !mine\n  a: 0x10\n  b:\n  - !yours 2.10\n  - !yours x\n";
     let (temp, mut workspace) = workspace_with(&[(
         "r1.yaml",
-        "address: 10.0.0.1\n\
-         custom:\n  asn: &asn 65000.10\n  peer: *asn\n  held: written0n0n\n\
-         other: !mine 1.50\n",
+        &format!(
+            "address: 10.0.0.1\n\
+             custom:\n  asn: &asn 65000.10\n  peer: *asn\n  held: written0n0n\n{own}"
+        ),
     )]);
     assert_eq!(custom(&workspace, "asn"), "65000.10");
     assert_eq!(custom(&workspace, "peer"), "65000.10");
     let mut host = workspace.host(&r1()).unwrap().clone();
     host.vendor = Some("cisco".into());
     workspace.write_host(&host).unwrap();
-    assert_eq!(custom(&workspace, "peer"), "65000.10");
-    assert_eq!(custom(&workspace, "held"), "written0n0n");
+    assert_eq!(
+        read(temp.path(), "r1.yaml"),
+        format!(
+            "address: 10.0.0.1\nvendor: cisco\n\
+             custom:\n  asn: 65000.10\n  peer: 65000.10\n  held: written0n0n\n{own}"
+        )
+    );
+    assert_in_step(&temp, &mut workspace);
+}
+
+/// YAML's own tags can make a value that its text alone is not.
+#[test]
+fn a_value_that_needs_its_tag_does_not_cost_the_settings_beside_it() {
+    let (temp, mut workspace) = workspace_with(&[(
+        "r1.yaml",
+        "address: 10.0.0.1\nport: 0x16\nlogging: False\ncustom:\n  v: !!float 5\n  \
+         w: !!float 1.50\n",
+    )]);
+    let mut host = workspace.host(&r1()).unwrap().clone();
+    host.description = Some("edited".into());
+    workspace.write_host(&host).unwrap();
+    assert_eq!(
+        read(temp.path(), "r1.yaml"),
+        "address: 10.0.0.1\nport: 0x16\nlogging: False\ndescription: edited\n\
+         custom:\n  v: 5.0\n  w: 1.50\n"
+    );
+    assert_eq!(workspace.host(&r1()).unwrap().settings.port, Some(22));
     assert_in_step(&temp, &mut workspace);
 }
