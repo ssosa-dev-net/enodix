@@ -1263,6 +1263,9 @@ fn relocate<T>(
             records: &records,
         }),
     );
+    // At once: until then a dropped session of a moved host would not be
+    // found among those that reconnect (#537).
+    shell.reconnects.follow(workspace);
     // The Port forwards and Files tabs go on under the new ids too, with
     // what the latter transfer (#126, #453, #463). An id taken over from a
     // host that is gone is closed first, on the runtime: its cancelled
