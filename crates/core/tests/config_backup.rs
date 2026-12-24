@@ -21,6 +21,7 @@ use enodix_core::job::{
     self, HostResult, HostState, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
     SkipReason, StartError,
 };
+use enodix_core::platform::built_in_platform;
 use enodix_core::retention;
 use enodix_core::workspace::{HostId, Workspace};
 use support::workspaces::files;
@@ -811,6 +812,82 @@ fn the_store_compares_without_ignored_lines_and_keeps_every_version() {
         .unwrap()
         .is_empty());
     assert!(configs.versions("other", &host).unwrap().is_empty());
+}
+
+/// Keeps `before` and then `after` with the built-in ignored lines of
+/// `platform`: whether the second is a new version.
+fn is_a_new_version(platform: &str, before: &str, after: &str) -> bool {
+    let temp = TempDir::new().unwrap();
+    let configs = ConfigStore::new(temp.path());
+    let host = HostId::new("r1.yaml");
+    let ignored = built_in_platform(platform).unwrap().ignored_lines;
+    let first = configs.save("ws", &host, before, ignored).unwrap();
+    assert!(matches!(first, SaveOutcome::Saved { .. }), "{first:?}");
+    let second = configs.save("ws", &host, after, ignored).unwrap();
+    matches!(second, SaveOutcome::Saved { .. })
+}
+
+/// `exec prompt timestamp` puts the load and the time above every answer
+/// (#529).
+#[test]
+fn ios_prompt_timestamps_make_no_new_version() {
+    let config = |load: &str, time: &str, name: &str| {
+        format!(
+            "Load for five secs: {load}; one minute: 1%; five minutes: 1%\n\
+             {time} UTC Wed Dec 23 2026\n\
+             \n\
+             Building configuration...\n\nhostname {name}\nend\n"
+        )
+    };
+    // The second form is a clock that nothing has set yet.
+    for source in ["Time source is NTP, ", "No time source, *"] {
+        let before = config("1%/0%", &format!("{source}10:00:00.123"), "r1");
+        let later = config("7%/2%", &format!("{source}11:00:00.456"), "r1");
+        assert!(!is_a_new_version("ios", &before, &later), "{source}");
+        let renamed = config("7%/2%", &format!("{source}11:00:00.456"), "r2");
+        assert!(is_a_new_version("ios", &before, &renamed), "{source}");
+    }
+}
+
+/// A reload replaces the last-change comment (#529).
+#[test]
+fn an_ios_reload_makes_no_new_version() {
+    let config = |comment: &str| format!("!\n{comment}\n!\nhostname r1\nend\n");
+    let changed = config("! Last configuration change at 10:00:00 UTC Wed Dec 23 2026 by admin");
+    for reloaded in [
+        "! No configuration change since last restart",
+        "! no configuration change since last restart",
+    ] {
+        assert!(!is_a_new_version("ios", &changed, &config(reloaded)));
+    }
+}
+
+/// The role above the Junos prompt changes when a cluster, a Virtual
+/// Chassis or a Routing Engine fails over (#529).
+#[test]
+fn a_junos_failover_makes_no_new_version() {
+    let config = |role: &str| format!("set system host-name r1\n\n{role}\n");
+    for (before, after) in [
+        ("{primary:node0}", "{secondary:node0}"),
+        ("{primary:node1}", "{secondary-hold:node1}"),
+        ("{hold:node0}", "{ineligible:node0}"),
+        ("{disabled:node0}", "{lost:node0}"),
+        ("{master:0}", "{backup:1}"),
+        ("{master:0}", "{linecard:2}"),
+        ("{master}", "{backup}"),
+        ("{master:member0-re0}", "{backup:member0-re1}"),
+    ] {
+        assert!(
+            !is_a_new_version("junos", &config(before), &config(after)),
+            "{before} to {after}"
+        );
+    }
+    // Only a whole role is ignored, not any line in braces.
+    assert!(is_a_new_version(
+        "junos",
+        &config("{primary:node0}"),
+        &config("{primary-dns}")
+    ));
 }
 
 #[test]
