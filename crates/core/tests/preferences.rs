@@ -449,6 +449,7 @@ right_panel_hidden: true
             local_shell: String::new(),
             own_shells: Vec::new(),
             config_git_repository: String::new(),
+            config_git_repositories: BTreeMap::new(),
             secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
@@ -1045,6 +1046,51 @@ fn the_git_store_repository_is_off_by_default_and_remembered() {
     assert_eq!(
         Preferences::load(data.path()).config_git_repository,
         "/srv/configs"
+    );
+}
+
+/// #531: a workspace's own repository counts before the one for all of
+/// them, which an earlier version kept, and so does having none.
+#[test]
+fn each_workspace_has_its_own_git_store_repository() {
+    let data = TempDir::new().unwrap();
+    let own = |entries: &[(&str, &str)]| -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(id, folder)| (id.to_string(), folder.to_string()))
+            .collect()
+    };
+    let of = |workspace: &str| {
+        Preferences::load(data.path())
+            .git_repositories()
+            .of(workspace)
+            .map(std::path::Path::to_path_buf)
+    };
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "config_git_repository: /srv/configs\n",
+    )
+    .unwrap();
+    assert_eq!(of("a"), Some("/srv/configs".into()));
+
+    let chosen = Preferences {
+        config_git_repositories: own(&[("a", " /srv/a "), ("b", "")]),
+        ..Preferences::load(data.path())
+    };
+    chosen.save(data.path()).unwrap();
+    assert_eq!(of("a"), Some("/srv/a".into()));
+    assert_eq!(of("b"), None);
+    assert_eq!(of("c"), Some("/srv/configs".into()));
+
+    // With none for the others, an empty one says nothing.
+    let chosen = Preferences {
+        config_git_repositories: own(&[("a", "/srv/a"), ("b", " ")]),
+        ..Preferences::default()
+    };
+    chosen.save(data.path()).unwrap();
+    assert_eq!(
+        Preferences::load(data.path()).config_git_repositories,
+        own(&[("a", "/srv/a")])
     );
 }
 
