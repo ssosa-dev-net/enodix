@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::record::Finding;
 use super::scripts::{self, ScriptWorkspace};
-use super::{Device, Lab, Platform};
+use super::{Device, Lab, Outcome, Platform};
 
 /// What one check of the script reported.
 #[derive(Debug, Deserialize)]
@@ -29,9 +30,26 @@ pub struct Reported {
     pub detail: String,
 }
 
-/// Runs the script. `Err`: nothing was checked, and why.
-pub async fn check(lab: &Lab) -> Result<Vec<Reported>, String> {
-    let python = scripts::python("ncclient and requests")?;
+impl Reported {
+    pub fn finding(&self) -> Finding {
+        let why = format!("{}: {}", self.check, self.detail);
+        let outcome = match self.result.as_str() {
+            "passed" => Outcome::Passed(why),
+            "not checked" => Outcome::NotApplicable(why),
+            _ => Outcome::Failed(why),
+        };
+        Finding {
+            // The host's id is its file's name.
+            on: (self.host != "-").then(|| self.host.trim_end_matches(".yaml").to_owned()),
+            outcome,
+        }
+    }
+}
+
+/// Runs the script. `Err`: the check was not made (no Python, no device for
+/// it), or it broke off, which is a failure.
+pub async fn check(lab: &Lab) -> Result<Vec<Reported>, Outcome> {
+    let python = scripts::python("ncclient and requests").map_err(Outcome::NotApplicable)?;
     let cli = scripts::cli()?;
     // Not an entry that names its checks (a second login, for those only).
     let first = |platform: Platform| {
@@ -43,7 +61,9 @@ pub async fn check(lab: &Lab) -> Result<Vec<Reported>, String> {
     let eapi = first(Platform::Ceos);
     let devices: Vec<&Device> = netconf.into_iter().chain(eapi).collect();
     if devices.is_empty() {
-        return Err("the lab file has no junos and no ceos device".into());
+        return Err(Outcome::NotApplicable(
+            "the lab file has no junos and no ceos device".into(),
+        ));
     }
     let prepared = ScriptWorkspace::prepare(lab, &devices, "tunnel-ports").await?;
     let id = |device: Option<&Device>| {
@@ -76,10 +96,10 @@ pub async fn check(lab: &Lab) -> Result<Vec<Reported>, String> {
         );
     }
     if !output.status.success() {
-        return Err(format!(
+        return Err(Outcome::Failed(format!(
             "the script exited with {}: {stderr}",
             output.status
-        ));
+        )));
     }
     for (check, device) in [("netconf", netconf), ("eapi", eapi)] {
         if device.is_none() {
