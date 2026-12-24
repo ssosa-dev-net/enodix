@@ -833,6 +833,7 @@ test("pre-flight names the hosts whose folder's settings have a problem (#514)",
     { file: "_folder.yml", message: "it is not read", hosts: names },
   ];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
