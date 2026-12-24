@@ -456,14 +456,15 @@ impl Shared {
     /// Closes the connection `number`: the device is told, then its socket
     /// closed.
     async fn close(&self, number: u64, reason: &str) {
-        let (handle, socket) = {
+        let (handle, socket, flow) = {
             match self.connections().get_mut(&number) {
                 Some(connection) => {
                     // First: the session may wait for room in them.
                     connection.flow.end();
-                    (connection.handle.take(), connection.socket.take())
+                    let flow = connection.flow.clone();
+                    (connection.handle.take(), connection.socket.take(), flow)
                 }
-                None => (None, None),
+                None => return,
             }
         };
         if let Some(handle) = handle {
@@ -476,6 +477,7 @@ impl Shared {
         if let Some(socket) = socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
+        flow.cut();
     }
 
     /// Closes every connection.
@@ -498,8 +500,9 @@ impl Shared {
 /// what its channels hold (`line::Flow::end`: megabytes of requests may
 /// wait, and the session for room among them), then shuts the socket down
 /// through the second handle every connection keeps (one that cannot get
-/// it is never served), so the session reads its end, and its SFTP
-/// sessions their channels' end, and they return. Their handlers hold a
+/// it is never served) and cuts it off for the session (`line::Flow::cut`),
+/// so the session reads its end, and its SFTP sessions their channels'
+/// end, and they return. Their handlers hold a
 /// [`Task`] each: the server waits (at most [`STOP_WAIT`] in all) until
 /// none is left before it removes the uploads going on and says it
 /// stopped.

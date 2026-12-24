@@ -90,6 +90,11 @@ struct FlowState {
     /// The channels whose answer waits, and since when.
     answers_wait: HashMap<u64, Instant>,
     too_many: bool,
+    /// The socket gives errors only ([`Flow::cut`]).
+    cut: bool,
+    /// Who waits to read from the socket, and to write to it.
+    socket_reader: Option<Waker>,
+    socket_writer: Option<Waker>,
 }
 
 impl Flow {
@@ -100,6 +105,9 @@ impl Flow {
                 socket_moved: Instant::now(),
                 answers_wait: HashMap::new(),
                 too_many: false,
+                cut: false,
+                socket_reader: None,
+                socket_writer: None,
             }),
             over: Notify::new(),
             ended: watch::channel(false).0,
@@ -151,6 +159,19 @@ impl Flow {
         self.ended.send_replace(true);
     }
 
+    /// Ends the socket for the session that uses it, whatever it waits for.
+    /// Shutting the socket down is not enough: on Windows that does not
+    /// wake a write that waits for a device which reads nothing.
+    pub(super) fn cut(&self) {
+        let mut state = self.lock();
+        state.cut = true;
+        let waiting = [state.socket_reader.take(), state.socket_writer.take()];
+        drop(state);
+        for waker in waiting.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
     /// Waits until the connection has to end: its device took no answer
     /// for `wait`, or asked for too much. Safe to cancel.
     pub(super) async fn overdue(&self, wait: Duration) -> Overdue {
@@ -178,7 +199,7 @@ impl Flow {
 }
 
 /// A connection's socket, which tells its [`Flow`] whether it takes what
-/// is written.
+/// is written, and ends when that is cut.
 pub(super) struct Socket<S> {
     socket: S,
     flow: Arc<Flow>,
@@ -190,12 +211,25 @@ impl<S> Socket<S> {
     }
 }
 
+/// What a socket that was cut gives.
+fn cut_off<T>() -> Poll<io::Result<T>> {
+    Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()))
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for Socket<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        {
+            // Before the socket is asked, so that no cut is missed.
+            let mut state = self.flow.lock();
+            if state.cut {
+                return cut_off();
+            }
+            state.socket_reader = Some(cx.waker().clone());
+        }
         Pin::new(&mut self.socket).poll_read(cx, buffer)
     }
 }
@@ -206,6 +240,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Socket<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        {
+            let mut state = self.flow.lock();
+            if state.cut {
+                return cut_off();
+            }
+            state.socket_writer = Some(cx.waker().clone());
+        }
         let bytes = &bytes[..bytes.len().min(SOCKET_AT_ONCE)];
         let written = Pin::new(&mut self.socket).poll_write(cx, bytes);
         match written {
