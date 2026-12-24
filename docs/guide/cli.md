@@ -425,6 +425,15 @@ not tried, and it exits with 1. It goes on once the profile is changed in the
 app, or once you run the job without `--scheduled` (or from the app) and a
 host accepts the password.
 
+Like a job in the app, `run` and `backup` write a line to the record of the
+session logs for the start, for each host's result and for the end, and to the
+syslog server and the copy that Preferences name
+([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
+At its end the command waits for that, up to 5 seconds for the record and up to
+10 more for the server and the copy; Ctrl+C ends the wait. What is not done by
+then is said on stderr and does not change the status. The record is in the log folder Preferences
+name, in the one the workspace suggests if you approved it, or in the app's own.
+
 If the app's **Delete job runs after** is set, `run` and `backup` also delete
 the kept runs older than that, except with `--plan`
 ([Deleting old runs](jobs.md#deleting-old-runs)).
@@ -671,8 +680,8 @@ enodix-cli logins accept ~/inventory     # asks
 
 ## Check the session logs
 
-`enodix-cli logs check` compares a folder of session logs with the record of
-hashes the app keeps beside them
+`enodix-cli logs check` compares a folder of session logs, and the job runs kept
+on this computer, with the record of hashes the app keeps beside the logs
 ([Sessions](sessions.md#checking-that-the-logs-were-not-changed) says what
 that proves and what it does not):
 
@@ -697,6 +706,13 @@ the entry with the hash given"), `moved` with its host or `finished`: look at th
 write the folder can add such an entry. `restored` is one that was gone by that
 entry and is there by the later ones: the app never does that. The logs started
 since are counted.
+
+A line about a job run names it `jobs/<workspace id>/<run>`, with the file if it
+is about one. The check also says which runs the record has no end of, which
+were deleted by hand (with `--expect` those deleted by age as well), and how
+many are kept somewhere else or are not in this record
+([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
+
 That the hash is still there says nothing by itself; the last line says what
 follows from it and the rest together.
 
@@ -717,16 +733,21 @@ and `entries` (of the record), `unchanged` (a count), `findings` (each with
 `kind`, `file` and `detail`), `unfinished`, `notCopied`, `numbered` and `earlier` (file names),
 `deleted` (each log deleted by age, as the record says: `file`, `at` and
 `sha256`, null if the log was never finished), `last` (`file`, `at`,
-`hash`), `keptFound` (whether the `--expect` hash was
+`hash`), `runs` (the job runs: `folder`, `unchanged`, `notRecorded` and `actions`,
+which are counts, `unfinished` and `notWhole`, which are names of runs,
+`deleted`, each with `run`, `what`, `at`, `why`, which is `user` or `age`, and
+`changed` (whether its description had been changed by then), and `elsewhere`,
+each with `computer`, `folder` and how many `runs`), `keptFound` (whether the `--expect` hash was
 found; null without one) and `sinceKept` (what the entries after it say of
 the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
-`finished`, `restored` and `started`, which are file names; null if there is
-none).
+`finished`, `restored` and `started`, which are file names, and `deletedRuns`,
+`finishedRuns` and `startedRuns`; null if there is none).
 
 It ends with status 0 when everything is as recorded, 1 when something is not
 or the folder has no record, and 2 for a command line it does not understand.
-Unfinished logs, those not copied for that reason, and files from before the
-record began do not change the status.
+Unfinished logs and job runs, logs not copied for that reason, what is from
+before the record began, and job runs kept somewhere else do not change the
+status.
 
 ## Remove every saved login
 
