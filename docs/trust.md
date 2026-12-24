@@ -1893,9 +1893,16 @@ app, installed with `pip --no-index` (no network). Only the libraries you
 tick (Nornir, Netmiko, scrapli, NAPALM), with Nornir's plugin for each and
 what they need, come from the package index, through `pip` with your `pip`
 configuration (its index, its proxy). They are installed at the versions
-the app was tested with (`python/constraints.txt`, shipped with it), from
-ready-made packages only, except pyeapi (NAPALM's), which pip builds from
-its source package. Choosing your own interpreter installs nothing.
+the app was tested with (`python/constraints.txt`, built into it), which
+lists the SHA-256 of each file: `pip` refuses a file with another one, so
+an index or mirror that serves something else under a listed version makes
+the setup fail. Setting the environment up again installs and checks again
+the libraries you tick and what they need; others already there stay as
+they are. Only ready-made packages are installed, so no package's
+build code runs on your computer. pyeapi (NAPALM's) is published as a
+source package only: the app ships a ready-made package of it, made in the
+release build from the published source, and `pip` checks its SHA-256 the
+same way. Choosing your own interpreter installs nothing.
 
 The check of an interpreter and every step of the setup run in a new,
 empty folder of their own, made inside the temp folder with a random name

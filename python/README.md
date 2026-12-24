@@ -11,9 +11,9 @@ plugin needs Nornir, which you install yourself (with the libraries you
 use).
 
 The app's own Python environment (Preferences → Python), which installs
-the package and the libraries you tick, needs Python 3.11 or newer when it
-is made from a Windows ARM64 Python: `cryptography`, which Netmiko and
-NAPALM need, has Windows ARM64 builds only from 3.11. Elsewhere, and in an
+the package and the libraries you tick, needs Python 3.12 or newer when it
+is made from a Windows ARM64 Python: PyYAML, which Netmiko and NAPALM
+need, has Windows ARM64 builds only from 3.12. Elsewhere, and in an
 environment of your own, 3.10 is enough for the package itself.
 
 ## Installing

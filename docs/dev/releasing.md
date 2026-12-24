@@ -34,14 +34,14 @@ two commands above, and there is no `latest.json` to publish.
 
 | File                                 | Purpose                                                                          |
 | ------------------------------------ | -------------------------------------------------------------------------------- |
-| `enodix_<version>_x64-setup.exe`    | NSIS installer, per user (no administrator rights); installs `enodix-cli.exe`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` beside the app and the Python wheel in `python\` (see "The installer" below). |
+| `enodix_<version>_x64-setup.exe`    | NSIS installer, per user (no administrator rights); installs `enodix-cli.exe`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` beside the app and the Python wheels in `python\` (see "The installer" below). |
 | `enodix_<version>_x64-setup.exe.sig`| The updater signature of the installer (made with the release key).              |
-| `enodix_<version>_x64-portable.zip` | `enodix.exe`, `enodix-cli.exe`, `python\enodix-<version>-py3-none-any.whl` (the Python bridge), `portable.txt` (makes the copy portable: it only notifies), README, `LICENSE`, `THIRD-PARTY-NOTICES.txt`.|
+| `enodix_<version>_x64-portable.zip` | `enodix.exe`, `enodix-cli.exe`, `python\enodix-<version>-py3-none-any.whl` (the Python bridge), the wheel of pyeapi beside it, `portable.txt` (makes the copy portable: it only notifies), README, `LICENSE`, `THIRD-PARTY-NOTICES.txt`.|
 | `enodix_<version>_arm64-setup.exe`, `.sig`, `enodix_<version>_arm64-portable.zip` | The same for Windows on ARM (ARM64, #172). |
 | `latest.json`                        | The update manifest the app checks (Tauri updater format, plus `page`): `windows-x86_64` and `windows-aarch64`. |
-| `enodix_<version>_amd64.deb`        | Debian/Ubuntu package: `/usr/bin/enodix`, `/usr/bin/enodix-cli`, the wheel in `/usr/lib/enodix/python/`. |
+| `enodix_<version>_amd64.deb`        | Debian/Ubuntu package: `/usr/bin/enodix`, `/usr/bin/enodix-cli`, the wheels in `/usr/lib/enodix/python/`. |
 | `enodix-<version>-1.x86_64.rpm`     | Fedora/RHEL/openSUSE package, the same files.                                    |
-| `enodix_<version>_amd64.AppImage`   | One file that runs without installing; `enodix-cli` and the wheel are inside it. |
+| `enodix_<version>_amd64.AppImage`   | One file that runs without installing; `enodix-cli` and the wheels are inside it. |
 | `enodix_<version>_arm64.deb`, `enodix-<version>-1.aarch64.rpm`, `enodix_<version>_aarch64.AppImage` | The same for Linux on ARM64 (#172). |
 | `SHA256SUMS.txt`                     | SHA-256 of every other file, in `sha256sum` format.                              |
 | `enodix_<version>_sbom-*.cdx.json`  | CycloneDX bills of materials, written by the release workflow only (below).      |
@@ -66,6 +66,15 @@ The script also checks the installer's signature against the public key
 the app is built with, the same way the updater will, and stops if they do
 not match (a release signed with the wrong key would strand every installed
 copy).
+
+The script also builds the wheel of pyeapi, a library NAPALM needs that is
+published as a source package only (`scripts/pyeapi-wheel.mjs`). It
+downloads that package from `files.pythonhosted.org`, checks its SHA-256,
+and stops if the wheel is not the one `python/constraints.txt` lists. The
+wheel is in the third-party notices, not in the bills of materials.
+
+`npm run app:build` does not build it: to try NAPALM in the Python setup of
+such a build, run `node scripts/pyeapi-wheel.mjs` first.
 
 The release workflow also writes the bills of materials (CycloneDX 1.5,
 JSON) and, from a tag, attests every published file (below, "Releasing
@@ -486,7 +495,7 @@ Python bridge's wheel, as `enodix`) and in winget (the installer, as
 not start it: you run it once the pre-release has been promoted, so that
 nothing reaches PyPI or winget before the release gate is met. It builds nothing: it
 downloads the release's portable zip and `SHA256SUMS.txt`, checks the one
-against the other and takes the wheel out of the zip, so PyPI gets the same
+against the other and takes the bridge's wheel out of the zip, so PyPI gets the same
 bytes as the app ships. For winget, Komac (pinned, with its SHA-256) writes
 the new version's manifest from the previous one; the job checks that the
 manifest names the installer's SHA-256 from `SHA256SUMS.txt` and only then
@@ -613,7 +622,7 @@ not on PyPI.
    upgrades a copy in another folder in passive mode, all silently or
    passively. After each step it lists the install folder, the uninstall
    entry, the vendor registry keys, the shortcuts and the version details,
-   then puts the computer back. Check that each upgrade leaves one wheel,
+   then puts the computer back. Check that each upgrade leaves the two wheels of its version,
    `LICENSE`, `THIRD-PARTY-NOTICES.txt` and the new `enodix-cli.exe`, that the running one was
    closed (Windows takes about 30 seconds to end it), that each uninstall
    leaves no install folder, entry or shortcut, and that the last lines say
@@ -687,8 +696,8 @@ Tauri generates the NSIS installer; `scripts/release.mjs` adds to it:
 
 - `src-tauri/installer/hooks.nsh` (Tauri's `installerHooks`): a running
   `enodix-cli.exe` is closed like the app before installing or
-  uninstalling; installing removes the wheels of other versions from
-  `python\`, uninstalling every wheel there, then `python\` and the program
+  uninstalling; installing removes the wheels of other versions (the bridge's and
+  pyeapi's) from `python\`, uninstalling every wheel there, then `python\` and the program
   folder if empty; with "Delete the application data" ticked, the
   uninstaller runs `enodix-cli clear-keychain --yes` before removing files. It
   also moves the remembered install folder from the vendor key of releases
