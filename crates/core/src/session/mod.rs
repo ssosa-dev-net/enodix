@@ -873,9 +873,10 @@ pub enum SessionEvent {
     /// itself is never held up by it.
     Backup(crate::job::LoginBackupOutcome),
     /// The session's port forwards ([`OpenOptions::forwards`]) as they are
-    /// now: sent once they listen, after each change (one stopped, a
-    /// connection through one that failed), and empty when the connection
-    /// ends. [`SessionManager::forwards`] gives the same list.
+    /// now: sent once they listen (a remote one may wait for the device's
+    /// answer still), after each change (one stopped, a connection through
+    /// one that failed), and empty when the connection ends.
+    /// [`SessionManager::forwards`] gives the same list.
     Forwards(Vec<ForwardStatus>),
     /// How the XMODEM, YMODEM or ZMODEM transfer started with
     /// [`SessionManager::start_transfer`] stands: sent as it starts, as
@@ -4643,7 +4644,8 @@ impl Link {
     }
 
     /// Opens the session's forwards over `device` (an SSH session, once
-    /// its shell has started).
+    /// its shell has started), without waiting for its answer about the
+    /// remote ones ([`forward::Forwards::start`]).
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
         let targets = std::mem::take(&mut self.remote_targets);

@@ -105,6 +105,9 @@ pub struct SftpQuirks {
     /// Listings give no times, while `stat` and `lstat` do (#359): a
     /// device that gives fewer attributes in a listing.
     listing_without_times: AtomicBool,
+    /// Once this many more `stat`s of a file of this name are answered, it
+    /// holds these bytes (#525): somebody changes it at that moment.
+    change_after_stat: Mutex<Option<(String, usize, Vec<u8>)>>,
 }
 
 impl Default for SftpQuirks {
@@ -128,6 +131,7 @@ impl Default for SftpQuirks {
             answer_late: Mutex::new(None),
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
+            change_after_stat: Mutex::new(None),
         }
     }
 }
@@ -162,6 +166,29 @@ impl SftpQuirks {
     /// From now on listings give no modification or access times.
     pub fn list_without_times(&self) {
         self.listing_without_times.store(true, Ordering::SeqCst);
+    }
+
+    /// The file called `name` is changed to hold `contents` right after its
+    /// `n`th `stat` from now on (the first is 1), which still answers what
+    /// it was.
+    pub fn change_after_stat(&self, name: &str, n: usize, contents: &[u8]) {
+        *self.change_after_stat.lock().unwrap() = Some((name.to_owned(), n, contents.to_vec()));
+    }
+
+    /// `file` was looked at: changes it when that was the `stat` asked for.
+    fn looked_at(&self, file: &Path) {
+        let mut change = self.change_after_stat.lock().unwrap();
+        let Some((name, left, _)) = change.as_mut() else {
+            return;
+        };
+        if file.file_name() != Some(name.as_ref()) {
+            return;
+        }
+        *left -= 1;
+        if *left == 0 {
+            let (_, _, contents) = change.take().unwrap();
+            fs::write(file, contents).unwrap();
+        }
     }
 
     /// Notes request `id`, about `path`, for a late answer when it is due one.
@@ -519,7 +546,9 @@ impl russh_sftp::server::Handler for FolderServer {
             return Err(unanswered());
         }
         self.quirks.note_late(id, &path);
-        let metadata = fs::metadata(self.local(&path)?).map_err(|e| refusal(&e))?;
+        let file = self.local(&path)?;
+        let metadata = fs::metadata(&file).map_err(|e| refusal(&e))?;
+        self.quirks.looked_at(&file);
         let mut attrs = attributes(&metadata);
         let less = *self.quirks.understate.lock().unwrap();
         attrs.size = attrs.size.map(|size| size.saturating_sub(less));
