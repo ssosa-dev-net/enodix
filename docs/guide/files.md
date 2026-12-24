@@ -402,7 +402,8 @@ direction, name, progress and speed.
   place, and a failure part-way then leaves a partial file where the old
   one was. The app finds this out before it sends a byte: the transfer
   fails at once saying so, and the Files tab offers **Overwrite in place**.
-  A file job overwrites in place when its **overwrite** box is ticked. A new
+  A file job overwrites in place when its **overwrite** box is ticked, and
+  **Synchronise** only a file whose last upload failed its checksum. A new
   file needs no choice: nothing is there to lose. Over SCP, which cannot
   rename either, an upload always writes to the file's own name, and says
   so; a download over SCP uses a `.part` file like the others.

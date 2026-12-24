@@ -495,15 +495,13 @@ impl russh_sftp::server::Handler for FolderServer {
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
         // Through links, as OpenSSH answers; what is not there as it is asked.
-        let real = self.local(&path).and_then(|local| {
-            let (root, real) = (fs::canonicalize(&self.root), fs::canonicalize(local));
-            match (root, real) {
-                (Ok(root), Ok(real)) => Ok(real.strip_prefix(root).map(Path::to_owned).ok()),
-                _ => Ok(None),
-            }
+        let inside = self.local(&path).ok().and_then(|local| {
+            let root = fs::canonicalize(&self.root).ok()?;
+            let real = fs::canonicalize(local).ok()?;
+            real.strip_prefix(root).map(Path::to_owned).ok()
         });
-        let path = match real {
-            Ok(Some(inside)) => inside
+        let path = match inside {
+            Some(inside) => inside
                 .components()
                 .map(|part| format!("/{}", part.as_os_str().to_string_lossy()))
                 .collect::<String>(),
