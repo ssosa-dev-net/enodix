@@ -122,7 +122,11 @@ fn a_job_that_ends_deletes_the_runs_grown_old_since() {
     );
     let mut preferences = app.call("preferences_get", json!({}));
     preferences["runKeepDays"] = json!(30);
+    old_run(&app, "Before");
     app.call("preferences_save", json!({ "preferences": preferences }));
+    // The preference's own deletion is over: only the job's can take the
+    // next one.
+    until_listed(&app, &[]);
     let old = old_run(&app, "Other");
 
     let plan = app.call(
