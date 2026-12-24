@@ -17,10 +17,10 @@ use enodix_core::configs::{
 };
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
-    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess, HostLogin,
-    KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment, OlderVaultFile, ProfileDraft,
-    ProfileError, ProfileSummary, Profiles, SecretLookups, SecretPrograms, Secrets, VaultError,
-    VaultLocker, VaultStatus,
+    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess,
+    FolderKeychain, HostLogin, KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment,
+    OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary, Profiles,
+    SecretLookups, SecretPrograms, Secrets, VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -1797,6 +1797,22 @@ fn vault_turn_on_now(
 ) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.turn_on(&password, &repeated)?;
     Ok(shell.credentials.status())
+}
+
+/// How many logins the keychain holds that are not this copy's (#519):
+/// what turning the vault on leaves there unless the user asks for them too.
+#[tauri::command]
+async fn vault_other_logins(app: AppHandle) -> Result<OtherLogins, String> {
+    off_main(app, |shell| shell.credentials.others_in_keychain())
+        .await?
+        .map_err(|error| error.to_string())
+}
+
+/// Moves those into the unlocked vault, as the user asked; how many stay,
+/// as the vault has another of the same name.
+#[tauri::command]
+async fn vault_take_in_others(app: AppHandle) -> Result<OtherLogins, VaultFailure> {
+    off_main(app, |shell| Ok(shell.credentials.take_in_others()?)).await?
 }
 
 /// Changes the master password; `current` must open the vault.
@@ -7455,6 +7471,15 @@ fn updater_plugin<R: tauri::Runtime>(
     }
 }
 
+/// The data folders of the installed app, under every name; none where the
+/// system does not say where they are.
+fn installed_folders<R: tauri::Runtime>(app: &tauri::App<R>) -> Vec<PathBuf> {
+    let (Ok(settings), Ok(local)) = (app.path().data_dir(), app.path().local_data_dir()) else {
+        return Vec::new();
+    };
+    data_folders::NameFolders::installed(&settings, &local, &app.config().identifier)
+}
+
 /// What `run` reads from the environment and the app's configuration
 /// before the app starts. The shell's tests (#70) give their own: a data
 /// folder of their own, credentials in memory, virtual serial ports.
@@ -7523,6 +7548,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let keychain_wanted = credential_store.is_none() && cfg!(windows);
             // A scheduled run is given the same data folder (#329).
             let given_data_folder = data_folder.clone();
+            let installed_folders = installed_folders(app);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -7648,13 +7674,24 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Without a keychain (Linux; the smoke's `none`) it is the only
             // store.
             let vault = vault_file(&data_folder);
+            // The logins in the keychain that are this data folder's: a
+            // folder this copy was given has names of its own there, given
+            // before anything is opened in it, whichever store this run
+            // uses (#519).
+            let keychain =
+                FolderKeychain::new(keychain_prefix, data_folder.clone(), &installed_folders);
+            let keychain = match &given_data_folder {
+                Some(_) => keychain.with_own_names(),
+                None => keychain,
+            };
             let credentials = Arc::new(
                 match credential_store.as_deref() {
                     Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
                     Some("none") => ActiveStore::without_keychain(vault),
                     // Entries are named after the app's identifier (the
                     // former one while the data is still under it), which
-                    // stays put if the product is renamed.
+                    // stays put if the product is renamed, and after the
+                    // data folder if it has names of its own.
                     // Decided the first time it is needed, so that the window
                     // never waits for the Secret Service (#97), and asked
                     // again while there is none: a keyring that starts
@@ -7662,7 +7699,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     _ => ActiveStore::deciding(
                         move || {
                             KeychainStore::is_supported().then(|| {
-                                Box::new(KeychainStore::new(keychain_prefix.clone()))
+                                Box::new(keychain.clone())
                                     as Box<dyn enodix_core::credentials::CredentialStore>
                             })
                         },
@@ -8141,6 +8178,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_keychain,
             vault_unlock,
             vault_turn_on,
+            vault_other_logins,
+            vault_take_in_others,
             vault_change_password,
             vault_turn_off,
             vault_start_over,

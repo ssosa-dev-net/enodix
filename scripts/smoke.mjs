@@ -4729,6 +4729,11 @@ async function vault({ app, devtools, evaluate, step }) {
   if (!/forget/.test(warning) || !/recover/.test(warning)) {
     fail(`the vault warning: ${warning}`);
   }
+  // This run's store is its own: there are no logins of other copies to ask
+  // about (#519).
+  if (await exists("[data-vault-others]")) {
+    fail("the vault form asks about logins of other copies");
+  }
   await evaluate(`(() => {
     const form = document.querySelector("[data-vault-form]");
     for (const [name, value] of [["vault-password", "one"], ["vault-repeat", "two"]]) {

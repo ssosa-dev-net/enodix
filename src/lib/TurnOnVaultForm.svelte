@@ -2,13 +2,24 @@
   // Turning the vault on: the master password typed twice and the warning
   // that it cannot be recovered. Used by the Preferences' Security section
   // and by a profile or secret saved where only the vault can keep it.
-  import { turnOnVault, vaultFailure, type VaultStatus } from "./vault";
+  // In a copy with a data folder of its own the keychain may hold logins of
+  // the installed app too: they stay there unless asked for (#519).
+  import { appName } from "./session";
+  import {
+    loginCount,
+    otherLogins,
+    takeInOtherLogins,
+    turnOnVault,
+    vaultFailure,
+    type VaultStatus,
+  } from "./vault";
 
   interface Props {
     /** Whether the system has a keychain whose entries move into it. */
     keychain: boolean;
-    /** Called once the vault is on, with the status it now has. */
-    onturnedon: (status: VaultStatus) => void;
+    /** Called once the vault is on, with the status it now has, and what
+     * there is to say of the logins of others that were asked for. */
+    onturnedon: (status: VaultStatus, note?: string) => void;
     oncancel: () => void;
   }
 
@@ -19,9 +30,26 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let first = $state<HTMLInputElement>();
+  /** The logins in the keychain that are not this copy's; "" for none, null
+   * when they cannot be told. */
+  let others = $state<string | null>("");
+  let takeOthers = $state(false);
+  let product = $state("app");
 
   $effect(() => {
     first?.focus();
+  });
+
+  $effect(() => {
+    if (!keychain) return;
+    otherLogins().then(
+      (count) => (others = count ? loginCount(count) : ""),
+      () => (others = null),
+    );
+    appName().then(
+      (name) => (product = name || product),
+      () => {},
+    );
   });
 
   const differ = $derived(repeated !== "" && password !== repeated);
@@ -36,11 +64,24 @@
       const status = await turnOnVault(password, repeated);
       password = "";
       repeated = "";
-      onturnedon(status);
+      onturnedon(status, others && takeOthers ? await moveOthers() : undefined);
     } catch (failure) {
       error = vaultFailure(failure).message;
     } finally {
       busy = false;
+    }
+  }
+
+  /** Moves the logins of others into the vault, which is on by now whatever
+   * comes of it; what to say of them. */
+  async function moveOthers(): Promise<string> {
+    try {
+      const left = loginCount(await takeInOtherLogins());
+      return left === ""
+        ? "The vault is on, and holds the other logins of the keychain too."
+        : `The vault is on, and holds the other logins of the keychain too, but for ${left} that this copy has under the same name with another value: they are still in the keychain.`;
+    } catch (failure) {
+      return `The vault is on, but moving the other logins went wrong: ${vaultFailure(failure).message}. To try again, turn the vault off and on.`;
     }
   }
 
@@ -83,10 +124,43 @@
     If you forget the master password, nobody can recover it: the profiles and
     secrets in the vault are lost.
     {#if keychain}
-      Every workspace's profiles and secrets move out of the keychain into the
-      vault.
+      {others === ""
+        ? "Every workspace's profiles and secrets"
+        : "This copy's profiles and secrets, of every workspace,"} move out of the
+      keychain into the vault.
     {/if}
   </p>
+  {#if others}
+    <fieldset data-vault-others>
+      <legend>
+        The keychain also holds {others} that this copy does not use: those of the
+        installed {product}, or saved by a copy before it had names of its own
+        in the keychain.
+      </legend>
+      <label class="choice">
+        <input
+          type="radio"
+          name="vault-others"
+          value="leave"
+          checked={!takeOthers}
+          disabled={busy}
+          onchange={() => (takeOthers = false)}
+        />
+        Leave them there
+      </label>
+      <label class="choice">
+        <input
+          type="radio"
+          name="vault-others"
+          value="move"
+          checked={takeOthers}
+          disabled={busy}
+          onchange={() => (takeOthers = true)}
+        />
+        Move them into this vault too: the installed {product} no longer finds them
+      </label>
+    </fieldset>
+  {/if}
   {#if error}
     <p class="error" role="alert" data-vault-error>{error}</p>
   {/if}
@@ -112,6 +186,25 @@
   label {
     display: grid;
     gap: var(--space-1);
+  }
+
+  fieldset {
+    display: grid;
+    gap: var(--space-1);
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  legend {
+    padding: 0 0 var(--space-1);
+    line-height: 1.5;
+  }
+
+  .choice {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-2);
   }
 
   p {

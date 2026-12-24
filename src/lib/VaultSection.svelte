@@ -91,9 +91,10 @@
       !watch.locking,
   );
 
-  function turnedOn(next: VaultStatus) {
+  function turnedOn(next: VaultStatus, note?: string) {
     status = next;
     cancel();
+    done = note ?? null;
     void refreshProfiles();
   }
 

@@ -611,6 +611,20 @@ impl LoginPlaces {
         }
     }
 
+    /// The workspaces (credential scopes) anything is kept of: those used
+    /// with this data folder. An error when the file cannot be read.
+    pub(super) fn workspaces(&self) -> io::Result<BTreeSet<String>> {
+        let kept = self.kept_or_error()?;
+        Ok(kept
+            .folders
+            .into_iter()
+            .map(|kept| kept.workspace)
+            .chain(kept.noted)
+            .chain(kept.hosts.into_iter().map(|kept| kept.workspace))
+            .chain(kept.proxy_logins.into_iter().map(|kept| kept.workspace))
+            .collect())
+    }
+
     fn update(&self, change: impl FnOnce(&mut Kept)) -> io::Result<()> {
         match &mut *self.lock() {
             Store::Memory(kept) => {
