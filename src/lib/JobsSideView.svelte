@@ -15,7 +15,7 @@
     type RunList,
     type StoredRun,
   } from "./jobs";
-  import { liveJob, liveJobs } from "./jobs.svelte";
+  import { followKeptRuns, liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
   import { inventory, jobTargetLabel } from "./inventory.svelte";
   import { openRunTab } from "./views";
@@ -50,6 +50,9 @@
     }
     void refresh();
   });
+
+  // A schedule's run comes while this is open, and ends (#602).
+  $effect(() => followKeptRuns(() => list?.mark));
 
   function isRunning(id: string) {
     const job = liveJob(id);
@@ -91,7 +94,21 @@
     if (state === "interrupted") return "interrupted";
     // A scheduled run that could not run (#329).
     if (entry.not_run) return "not run";
-    return `${done} done${failed ? `, ${failed} failed` : ""}${notTried ? `, ${notTried} not tried` : ""}${cancelled ? `, ${cancelled} cancelled` : ""}`;
+    // Nothing went to the git store: the run's tab says why (#602).
+    const git =
+      entry.git_store?.kind === "failed" ? ", git store not updated" : "";
+    return `${done} done${failed ? `, ${failed} failed` : ""}${notTried ? `, ${notTried} not tried` : ""}${cancelled ? `, ${cancelled} cancelled` : ""}${git}`;
+  }
+
+  /** What it ran on, and what started it: a saved job, a schedule. */
+  function origin(entry: StoredRun): string {
+    // The title of a job that is gone is its name already.
+    const job =
+      entry.saved_job && entry.step.kind !== "goneJob"
+        ? ` · saved job ${entry.saved_job}`
+        : "";
+    const schedule = entry.schedule ? ` · schedule ${entry.schedule}` : "";
+    return `${jobTargetLabel(entry.target)}${job}${schedule}`;
   }
 
   function when(stamp: string) {
@@ -115,15 +132,13 @@
       data-run-state={state}
       data-run-not-run={entry.not_run ? "" : undefined}
       data-run-scheduled={entry.schedule}
+      data-run-of-job={entry.saved_job}
+      data-run-git-failed={entry.git_store?.kind === "failed" ? "" : undefined}
       title="Open this run in a tab: output, search, compare, save"
       onclick={() => openRunTab(entry.id)}
     >
       <span class="title">{stepTitle(entry.step)}</span>
-      <span class="meta"
-        >{jobTargetLabel(entry.target)}{entry.schedule
-          ? ` · schedule ${entry.schedule}`
-          : ""}</span
-      >
+      <span class="meta">{origin(entry)}</span>
       <span class="meta">{when(entry.started)} · {progress(entry)}</span>
     </button>
     {#if state === "running" && liveJob(entry.id)}

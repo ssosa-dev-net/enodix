@@ -193,7 +193,8 @@ pub fn plan_saved_within(
         &job.step,
         Some(&job.settings),
         allowed,
-    )?;
+    )?
+    .of_saved_job(workspace, Some(&job.name));
     Ok((target, planned))
 }
 
@@ -349,6 +350,8 @@ impl JobPlan {
             routes: _,
             folder_problems: _,
             // Connections already open that may be shared.
+            // What its run is called, not what it does.
+            saved_job: _,
             jumps: _,
         } = self;
         // What the settings come to is below: the number of hosts at once,

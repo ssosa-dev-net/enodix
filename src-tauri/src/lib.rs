@@ -3679,6 +3679,8 @@ async fn job_plan(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    // The saved job it is a run of, planned again with other answers (#602).
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     off_app(app, move |app| {
         job_plan_now(
@@ -3689,11 +3691,13 @@ async fn job_plan(
             target,
             step,
             settings,
+            saved_job,
         )
     })
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
@@ -3702,6 +3706,7 @@ fn job_plan_now(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     keep_plan(
         &shell,
@@ -3712,6 +3717,7 @@ fn job_plan_now(
         |workspace, profiles| {
             job::plan(workspace, profiles, &target, &step)
                 .and_then(|plan| plan.with_settings(&settings.unwrap_or_default()))
+                .map(|plan| plan.of_saved_job(workspace, saved_job.as_deref()))
                 .map_err(|error| error.to_string())
         },
     )
@@ -4114,6 +4120,8 @@ struct RunsView {
     #[serde(flatten)]
     list: RunList,
     running: Vec<String>,
+    /// As of before they were read ([`RunStore::mark`]).
+    mark: String,
 }
 
 /// The open workspace's kept runs, newest first (none without an id).
@@ -4128,12 +4136,34 @@ fn job_runs(shell: State<'_, Shell>, runs: State<'_, Runs>) -> Result<RunsView, 
                 damaged: Vec::new(),
             },
             running: Vec::new(),
+            mark: String::new(),
         });
     };
     Ok(RunsView {
+        mark: runs.0.mark(id).map_err(|error| error.to_string())?,
         list: runs.0.list(id).map_err(|error| error.to_string())?,
         running: runs.0.running(id),
     })
+}
+
+/// The mark of the open workspace's kept runs as they are now (#602): once it
+/// is not the one the runs were listed with, another program (a schedule's)
+/// added one, or one it keeps went on or ended.
+#[tauri::command]
+async fn job_runs_mark(app: AppHandle) -> Result<String, String> {
+    off_app(app, move |app| {
+        let id = {
+            let shell = app.state::<Shell>();
+            let guard = shell.workspace();
+            let workspace = guard.as_ref().ok_or("no workspace is open")?;
+            workspace.id().map(str::to_string)
+        };
+        id.map_or(Ok(String::new()), |id| {
+            let runs = app.state::<Runs>();
+            runs.0.mark(&id).map_err(|error| error.to_string())
+        })
+    })
+    .await?
 }
 
 /// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
@@ -8576,6 +8606,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             schedules::schedule_remove,
             schedules::schedule_move_here,
             job_runs,
+            job_runs_mark,
             activity_day,
             job_run,
             job_run_output,

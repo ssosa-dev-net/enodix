@@ -25,7 +25,7 @@
     stateReason,
     stateText,
   } from "./jobs";
-  import { liveJob, liveJobs } from "./jobs.svelte";
+  import { followKeptRuns, liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
   import {
     goOnAnyway,
@@ -117,6 +117,9 @@
     void inventory.workspace?.root;
     void refresh();
   });
+
+  // A schedule's run comes while this is open, and ends (#602).
+  $effect(() => followKeptRuns(() => list?.mark));
 
   // A new run selected: its first host, no search, no diff.
   const runId = $derived(run?.id);
@@ -378,6 +381,11 @@
       >
     </header>
     <section class="run" data-run-details={run.id}>
+      {#if run.saved_job && run.step.kind !== "goneJob"}
+        <p class="note" data-run-saved-job={run.saved_job}>
+          A run of the saved job “{run.saved_job}”.
+        </p>
+      {/if}
       {#if run.schedule}
         <!-- Started by a schedule, through enodix-cli (#329). -->
         <p class="note" data-run-schedule={run.schedule}>

@@ -76,7 +76,7 @@ impl Kept {
     ) -> String {
         let made = self
             .store
-            .keep_not_run(workspace, &folder("Site"), step, "made for a test")
+            .keep_not_run(workspace, &folder("Site"), step, None, "made for a test")
             .unwrap();
         let mut run = self.store.run(workspace, &made).unwrap();
         let at = Local::now() - Duration::days(days);
@@ -223,6 +223,77 @@ fn a_job_that_asks_for_its_answers_keeps_its_own_newest_run() {
 
     assert_eq!(kept.delete(known.as_ref()), 2);
     assert_eq!(kept.left(WS), set(&[&asks, &two]));
+}
+
+/// Two saved jobs that send the same to the same hosts are told apart by the
+/// name each run has (#602). A run on some of the hosts does not stand in for
+/// the newest on all of them.
+#[test]
+fn a_run_that_names_its_saved_job_counts_for_that_one_alone() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "Quick:\n  snippet: show\n  folder: Site\n\
+         Slow:\n  snippet: show\n  folder: Site\n",
+    );
+    let of = |days: i64, job: &str| {
+        kept.run_in(WS, days, &snippet("show", &[]), |run| {
+            run.saved_job = Some(job.into());
+        })
+    };
+    of(90, "Quick");
+    // Its name's case was changed since.
+    let quick = of(80, "quick");
+    of(70, "Slow");
+    let slow = of(60, "Slow");
+    let one_host = kept.run_in(WS, 50, &snippet("show", &[]), |run| {
+        run.saved_job = Some("Slow".into());
+        run.target = JobTarget::Hosts { ids: Vec::new() };
+    });
+    // Started from no saved job.
+    kept.run(40, &snippet("show", &[]));
+
+    assert_eq!(kept.delete(known.as_ref()), 3);
+    assert_eq!(kept.left(WS), set(&[&quick, &slow, &one_host]));
+
+    // Where the saved jobs are not known, each name counts.
+    let elsewhere = |days: i64, job: &str| {
+        kept.run_in("ws-2", days, &snippet("show", &[]), |run| {
+            run.saved_job = Some(job.into());
+        })
+    };
+    elsewhere(90, "Quick");
+    let quick = elsewhere(80, "Quick");
+    let slow = elsewhere(70, "Slow");
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left("ws-2"), set(&[&quick, &slow]));
+}
+
+/// Runs kept before they named their job, and those of a job renamed since,
+/// are matched by what they ran, and never take a run that is another job's.
+#[test]
+fn a_run_that_names_no_job_there_is_now_is_matched_by_what_it_ran() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "Before:\n  snippet: show\n  folder: Site\n\
+         New name:\n  snippet: other\n  folder: Site\n\
+         Same as before:\n  snippet: show\n  folder: Site\n",
+    );
+    let named = |days: i64, step: &str, job: &str, not_run: bool| {
+        kept.run_in(WS, days, &snippet(step, &[]), |run| {
+            run.saved_job = Some(job.into());
+            run.not_run = not_run.then(|| "the vault is locked".to_string());
+        })
+    };
+    kept.run(90, &snippet("show", &[]));
+    // The newest that ran: every one since that names the job did not.
+    let ran = kept.run(80, &snippet("show", &[]));
+    let not_run = named(70, "show", "Before", true);
+    let other = named(60, "show", "Same as before", false);
+    named(55, "other", "Old name", false);
+    let renamed = named(50, "other", "Old name", false);
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+    assert_eq!(kept.left(WS), set(&[&ran, &not_run, &other, &renamed]));
 }
 
 /// Another workspace's runs go too, but which jobs it has saved is not
