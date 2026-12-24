@@ -489,6 +489,10 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
             "done",
         ),
         (count(|s| matches!(s, HostState::Failed { .. })), "failed"),
+        (
+            count(|s| matches!(s, HostState::NotTried { .. })),
+            "not tried",
+        ),
         (count(|s| matches!(s, HostState::Cancelled)), "cancelled"),
     ] {
         if n > 0 {

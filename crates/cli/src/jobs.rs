@@ -14,6 +14,12 @@
 //! changed, fails with the reason, and nothing is added to the known
 //! hosts.
 //!
+//! Until one host accepted a credential profile's password, one host at a
+//! time is sent it, and once one refused it the others are not tried
+//! (#488): `--go-on-anyway` tries them. A scheduled run (`--scheduled`) is
+//! not logged in to at all with a profile the job's last run was refused
+//! with, until that is changed or the job was let in by hand.
+//!
 //! `--plan` is a dry run: it prints what would run, with the plan's review
 //! digest, and connects to nothing. `--expect-digest` refuses a run whose
 //! plan has another digest; `--confirm-guarded` (the yes to lines the
@@ -23,7 +29,7 @@
 //! Stdout: a summary, as text or (`--json`) one JSON document; with
 //! `--json` a failure before the summary is a JSON object too
 //! (`{format, error}`). Exit 0 when every host ran and finished, 1 when
-//! one failed or was cancelled (Ctrl+C), the git store failed, or the job
+//! one failed, was not tried or was cancelled (Ctrl+C), the git store failed, or the job
 //! could not start, 2 for the command line, then (#362)
 //! [`NOT_KEPT_STATUS`] when the run could not be kept whole and
 //! [`SKIPPED_STATUS`] when hosts were left out (unless `--allow-skipped`),
@@ -45,7 +51,7 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
 use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
-use enodix_core::session::SessionManager;
+use enodix_core::session::{LoginMethods, SessionManager};
 use enodix_core::workspace::{HostId, Workspace};
 use serde::Serialize;
 
@@ -79,6 +85,9 @@ struct Switches {
     json: bool,
     plan: bool,
     allow_skipped: bool,
+    /// Every host is logged in to, also after one refused the password
+    /// (#488).
+    go_on_anyway: bool,
     expect: Option<String>,
     /// The schedule that started the run (#329).
     scheduled: Option<String>,
@@ -90,6 +99,7 @@ const JSON: &str = "--json";
 const PLAN: &str = "--plan";
 const EXPECT: &str = "--expect-digest";
 const ALLOW_SKIPPED: &str = "--allow-skipped";
+const GO_ON_ANYWAY: &str = "--go-on-anyway";
 const SCHEDULED: &str = "--scheduled";
 
 /// `run <workspace> <saved job> [limit] [switches]`.
@@ -226,6 +236,7 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             JSON => &mut switches.json,
             PLAN => &mut switches.plan,
             ALLOW_SKIPPED => &mut switches.allow_skipped,
+            GO_ON_ANYWAY => &mut switches.go_on_anyway,
             _ => {
                 rest.push(arg.clone());
                 continue;
@@ -248,6 +259,12 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
         if switches.plan {
             return Err(Failure::Usage(format!(
                 "{SCHEDULED} is for a run a schedule starts, not for {PLAN}"
+            )));
+        }
+        if switches.go_on_anyway {
+            return Err(Failure::Usage(format!(
+                "{GO_ON_ANYWAY} is for a run somebody watches, not with {SCHEDULED}: a wrong \
+                 password sent to every host each night locks the account"
             )));
         }
         if switches.expect.is_none() {
@@ -519,7 +536,8 @@ fn unattended(
     };
     // The run's hosts behind one jump host share one login to it (#125),
     // unless the app's preference is not to.
-    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings));
+    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings))
+        .with_login_methods(LoginMethods::in_data_folder(&settings));
     let jumps = manager.shared_jumps();
     jumps.set_sharing(preferences.jump_sharing());
     let profiles = Profiles::new(store.store(), &workspace)
@@ -647,10 +665,21 @@ fn unattended(
     let repository = preferences.config_git_repository.trim();
     configs.set_git_repository((!repository.is_empty()).then(|| repository.into()));
     configs.set_git_masking(preferences.config_git_mask_secrets);
+    // A schedule does not send the password again that a host refused in the
+    // job's last run: started by hand, it does (#488).
+    let held_logins = if switches.scheduled.is_some() {
+        let logins = planned.login_profiles();
+        let changed = |profile: &str| profiles.changed_at(profile);
+        runs.held_logins(&id, &target, &planned.step, &logins, changed)
+    } else {
+        Vec::new()
+    };
     let options = JobOptions {
         parallel: planned.default_parallel,
         configs: Some(configs),
         approvals: Approvals::in_data_folder(&settings),
+        go_on_anyway: switches.go_on_anyway,
+        held_logins,
         ..JobOptions::default()
     };
     wait_for_operator();
@@ -953,6 +982,7 @@ fn text(summary: &Summary, what: &str) -> String {
             ),
             HostState::AlreadyThere => ("done", "already there".to_string()),
             HostState::Failed { reason } => ("failed", reason.clone()),
+            HostState::NotTried { reason } => ("not tried", reason.clone()),
             HostState::Cancelled => ("cancelled", String::new()),
             _ => ("unfinished", String::new()),
         };
@@ -968,6 +998,13 @@ fn text(summary: &Summary, what: &str) -> String {
     }
     if let Some(git) = &summary.git {
         out.push_str(&format!("{}\n", git.summary()));
+    }
+    let not_tried = |host: &HostShown| matches!(host.state, HostState::NotTried { .. });
+    if summary.schedule.is_none() && summary.hosts.iter().any(not_tried) {
+        out.push_str(&format!(
+            "Hosts were not tried, so that a wrong password does not lock the account: if it is \
+             right for them, {GO_ON_ANYWAY} logs in to every host.\n"
+        ));
     }
     let left_out = |kind: fn(&SkipReason) -> bool| summary.skipped.iter().any(|s| kind(&s.reason));
     if left_out(|reason| matches!(reason, SkipReason::Production)) {

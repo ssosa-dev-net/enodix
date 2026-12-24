@@ -71,13 +71,13 @@ use enodix_core::session::{
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardConnections, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards,
-    HostSession, HostWay, LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions,
-    OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection,
-    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SerialParameters,
-    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
-    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
-    TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    HostSession, HostWay, LoginAnswered, LoginMethods, LoginPrompt, NegotiatedAlgorithms,
+    OpenOptions, OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused,
+    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
+    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
+    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
+    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -3192,9 +3192,14 @@ struct PlannedAgain {
 }
 
 /// Plans the kept run `run` again on its target, as the open workspace is
-/// now; kept for `job_start` like `job_plan`'s.
+/// now; kept for `job_start` like `job_plan`'s. `not_tried`: only on the
+/// hosts it did not try, as another one refused the password (#488).
 #[tauri::command]
-async fn job_run_again(app: AppHandle, run: String) -> Result<PlannedAgain, String> {
+async fn job_run_again(
+    app: AppHandle,
+    run: String,
+    not_tried: Option<bool>,
+) -> Result<PlannedAgain, String> {
     off_app(app, move |app| {
         job_run_again_now(
             app.state::<Shell>(),
@@ -3202,6 +3207,7 @@ async fn job_run_again(app: AppHandle, run: String) -> Result<PlannedAgain, Stri
             app.state::<JobPlans>(),
             app.state::<SessionManager>(),
             run,
+            not_tried.unwrap_or(false),
         )
     })
     .await?
@@ -3213,11 +3219,15 @@ fn job_run_again_now(
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
     run: String,
+    not_tried: bool,
 ) -> Result<PlannedAgain, String> {
-    let stored = runs
+    let mut stored = runs
         .0
         .run(&workspace_id(&shell)?, &run)
         .map_err(|error| error.to_string())?;
+    if not_tried {
+        stored.target = stored.not_tried().ok_or("the run tried all of its hosts")?;
+    }
     let plan = keep_plan(
         &shell,
         &plans,
@@ -3415,6 +3425,9 @@ async fn job_start(
     // The digest the pre-flight showed; the interface always sends it.
     // Absent, the plan is not checked, as for the command-line tool.
     previewed: Option<String>,
+    // Every host is logged in to, also after one refused the password
+    // (#488). Absent: the others are not tried then.
+    go_on_anyway: Option<bool>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -3464,6 +3477,7 @@ async fn job_start(
         // refused (#158).
         previewed,
         logins_as_of: planned.logins_as_of,
+        go_on_anyway: go_on_anyway.unwrap_or(false),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -3928,6 +3942,9 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
     ticket: Option<String>,
     restored: Option<bool>,
+    // It is one of many the user asked for in one go, at this time: the
+    // milliseconds since 1970 (#488). Absent: it was opened by itself.
+    together: Option<u64>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -4111,6 +4128,12 @@ async fn session_open(
     // login their jump host has just refused (#125).
     if restored.unwrap_or_default() {
         options.jumps = JumpUse::restored();
+    }
+    // One of them finds out whether a stored password is right before the
+    // others send it (#488).
+    let asked = together.map(std::time::Duration::from_millis);
+    if let Some(asked) = asked.and_then(|asked| std::time::UNIX_EPOCH.checked_add(asked)) {
+        options.jumps = options.jumps.together(asked);
     }
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
@@ -7286,6 +7309,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 ),
             };
             let manager = manager
+                // How each device took a stored password before (#488).
+                .with_login_methods(LoginMethods::in_data_folder(&data_folder))
                 .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).

@@ -30,8 +30,11 @@
 //!   seen at is approved by itself; the same identifier at another folder
 //!   (a copy, or another workspace declaring it) may use the stored
 //!   profiles only after the user's yes ([`LoginPlaces::approve_folder`]).
+//! - **When each profile was last changed here** (#488,
+//!   [`super::Profiles::changed_at`]): a schedule that is held because a
+//!   host refused a password logs in again once its profile was changed.
 //!
-//! Both are kept in [`FILE_NAME`] in the per-user application data folder,
+//! All are kept in [`FILE_NAME`] in the per-user application data folder,
 //! beside the known hosts and the approvals, never in a workspace. The file
 //! is read on every check, so another window's answer counts at once. A
 //! file that cannot be read is never overwritten; it approves no folder
@@ -47,6 +50,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::resolved_path;
+use crate::names;
 use crate::workspace::{HostId, Workspace};
 
 /// The file's name inside the data folder.
@@ -520,6 +524,21 @@ struct Kept {
     /// are ever sent to a proxy a host names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     proxy_logins: Vec<KeptProxyLogin>,
+    /// When the profiles were last changed here (#488): a schedule that is
+    /// held because a host refused a profile's password tries it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changed_profiles: Vec<KeptProfileChange>,
+}
+
+/// When a credential profile of a workspace (credential scope) was last
+/// saved, renamed or deleted on this computer (#488). Nothing of what is in
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct KeptProfileChange {
+    workspace: String,
+    profile: String,
+    /// RFC 3339.
+    at: String,
 }
 
 /// A named secret of a workspace (credential scope) that the user marked
@@ -890,6 +909,36 @@ impl LoginPlaces {
                 });
             }
         })
+    }
+
+    /// Keeps that the profile `profile` of the credential scope `scope` was
+    /// changed now (#488).
+    pub(crate) fn profile_changed(&self, scope: &str, profile: &str) -> io::Result<()> {
+        let at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+        self.update(|kept| {
+            kept.changed_profiles.retain(|kept| {
+                !(kept.workspace == scope && names::same_name(&kept.profile, profile))
+            });
+            kept.changed_profiles.push(KeptProfileChange {
+                workspace: scope.to_owned(),
+                profile: profile.trim().to_owned(),
+                at,
+            });
+        })
+    }
+
+    /// When the profile `profile` of the credential scope `scope` was last
+    /// changed on this computer, if that is known (#488).
+    pub(crate) fn profile_changed_at(
+        &self,
+        scope: &str,
+        profile: &str,
+    ) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.kept()
+            .changed_profiles
+            .iter()
+            .find(|kept| kept.workspace == scope && names::same_name(&kept.profile, profile))
+            .and_then(|kept| chrono::DateTime::parse_from_rfc3339(&kept.at).ok())
     }
 
     /// Whether `workspace` may use the profiles stored under its

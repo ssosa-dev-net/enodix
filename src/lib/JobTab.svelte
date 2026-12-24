@@ -34,6 +34,8 @@
     hostsBelowText,
     jobGuardedLines,
     lineLabel,
+    notTriedText,
+    stateReason,
     stateText,
     type UploadVerification,
   } from "./jobs";
@@ -43,7 +45,7 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
-  import { inventory } from "./inventory.svelte";
+  import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
   import { preferences } from "./preferences.svelte";
@@ -181,6 +183,9 @@
   let productionConfirmed = $state(false);
   /** The user's yes to the lines that can take a device down (#120). */
   let guardedConfirmed = $state(false);
+  /** Whether every host is logged in to, also once one refused the password
+   * (#488). */
+  let anyway = $state(draft.goOnAnyway ?? false);
   /** Whether the shell refused to start the plan shown (then it can be
    * planned again from here). */
   let refused = $state(false);
@@ -361,6 +366,7 @@
           label,
           parallel ?? plan.defaultParallel,
           guardedConfirmed,
+          anyway,
         );
       } catch (reason) {
         refused = true;
@@ -470,6 +476,7 @@
     done: sending ? "Sent" : fetching ? "Fetched" : "Done",
     alreadyThere: "Already there",
     failed: "Failed",
+    notTried: "Not tried",
     cancelled: "Cancelled",
   };
 
@@ -481,7 +488,13 @@
   }
 
   const counts = $derived.by(() => {
-    const count = { done: 0, alreadyThere: 0, failed: 0, cancelled: 0 };
+    const count = {
+      done: 0,
+      alreadyThere: 0,
+      failed: 0,
+      notTried: 0,
+      cancelled: 0,
+    };
     for (const state of Object.values(states)) {
       if (state.kind in count) count[state.kind as keyof typeof count] += 1;
     }
@@ -1112,6 +1125,22 @@
         />
         <span class="hint">1 to {MAX_PARALLEL}</span>
       </label>
+      {#if plan.hosts.length > 1}
+        <label class="check" data-job-anyway>
+          <input
+            type="checkbox"
+            name="job-go-on-anyway"
+            bind:checked={anyway}
+          />
+          <span>
+            Go on anyway if a host refuses the password
+            <span class="hint"
+              >otherwise the other hosts with that password are not tried, so
+              that it does not lock the account</span
+            >
+          </span>
+        </label>
+      {/if}
     {/if}
     {#if timed}
       <div class="times" data-job-times>
@@ -1293,9 +1322,24 @@
       {sending ? "sent" : fetching ? "fetched" : "done"}{counts.alreadyThere
         ? `, ${counts.alreadyThere} already there`
         : ""}, {counts.failed}
-      failed{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
+      failed{counts.notTried
+        ? `, ${counts.notTried} not tried`
+        : ""}{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
       {plan.hosts.length}.
     </p>
+    {#if finished && live !== null && counts.notTried > 0}
+      {@const run = live.run}
+      <div class="not-tried" data-job-not-tried={counts.notTried}>
+        <p class="note">{notTriedText(counts.notTried)}</p>
+        <button
+          type="button"
+          data-job="anyway"
+          title="Plan the job again for the hosts that were not tried"
+          disabled={busy}
+          onclick={() => attempt(() => goOnAnyway(run))}>Go on anyway…</button
+        >
+      </div>
+    {/if}
     {#if gitStore}
       <p
         class={gitStore.kind === "failed" ? "note error" : "note"}
@@ -1317,8 +1361,12 @@
               >{stateText(state, STATE_LABELS)}</span
             >
             <span>{host.name}</span>
-            {#if state.kind === "failed"}
-              <span class="reason" data-job-reason>{state.reason}</span>
+            {#if stateReason(state) !== null}
+              <span
+                class="reason"
+                class:quiet={state.kind === "notTried"}
+                data-job-reason>{stateReason(state)}</span
+              >
             {/if}
             {#if backups[host.id]}
               <span
@@ -1722,8 +1770,20 @@
     font-size: var(--text-xs);
   }
 
+  .reason.quiet {
+    color: var(--muted);
+  }
+
+  .state.notTried,
   .state.cancelled {
     color: var(--warning);
+  }
+
+  .not-tried {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: center;
   }
 
   .note {

@@ -238,14 +238,18 @@ async fn a_password_the_device_refused_is_not_held() {
 /// A job is not a person trying again: it asks once, refused or not.
 #[tokio::test]
 async fn a_job_whose_password_is_refused_asks_once_all_the_same() {
-    let (_server, hosts) = site(3).await;
+    let (server, hosts) = site(3).await;
     let managed = Managed::new(&files(&hosts));
     managed.managers.gives(OP, "the-old-one");
     let ran = one_by_one(&managed).await;
-    for host in &ran.report.hosts {
-        ran.failure(host.id.as_str());
+    ran.failure("Site/r1.yaml");
+    // The others are not tried with it (#488).
+    for id in ["Site/r2.yaml", "Site/r3.yaml"] {
+        let state = ran.state(id);
+        assert!(matches!(state, HostState::NotTried { .. }), "{state:?}");
     }
     assert_eq!(managed.calls(), 1);
+    assert_eq!(server.quirks().password_attempts(), 1);
 }
 
 #[tokio::test]

@@ -618,7 +618,8 @@ readable by anyone who can read your files:
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
-| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins | `<data folder>\login-places.json` | No (addresses, folders, secret names) |
+| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
+| In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
 | Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
