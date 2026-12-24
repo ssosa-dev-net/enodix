@@ -10,6 +10,7 @@
 //! | `sx <bytes>`        | sends [`awkward`] bytes with XMODEM-1K            |
 //! | `sb <bytes>`        | sends two files of them with YMODEM               |
 //! | `rx-cut`, `sx-cut <bytes>` | the same, and the device cuts the connection after two blocks |
+//! | `rx-cancel`         | the same, and the device cancels it after two blocks |
 //! | `rx-slow`           | listens for a second before it asks for the file  |
 //! | `sx-endless`, `sb-endless` | sends a file that never ends, of no stated size |
 //! | `rx-refuse`         | takes a block that came damaged for one to ask again for |
@@ -94,6 +95,10 @@ impl Program {
             silent_after: Some(2),
             ..Faults::default()
         };
+        let cancelling = Faults {
+            cancel_after: Some(2),
+            ..Faults::default()
+        };
         let endless = Faults {
             endless: true,
             no_size: true,
@@ -109,6 +114,7 @@ impl Program {
                 },
             ),
             "rx-cut" => Peer::Modem(Role::ReceiveXmodem, after_two),
+            "rx-cancel" => Peer::Modem(Role::ReceiveXmodem, cancelling),
             "rx-refuse" => Peer::Modem(
                 Role::ReceiveXmodem,
                 Faults {
@@ -186,25 +192,30 @@ impl Program {
         // end of its console line when the session to it is gone.
         let held_open = (device_end.try_clone()?, relayed.line.try_clone()?);
         std::thread::spawn(move || {
-            match self.peer {
-                Peer::Modem(role, faults) => {
-                    let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        ModemDevice::play(device_end, role, faults)
-                    }));
-                    if let Ok(seen) = seen {
-                        record.modem.lock().unwrap().push(seen);
-                    }
-                }
-                Peer::Zmodem(role) => {
-                    let device = ZmodemDevice::spawn(device_end, role, ZFaults::default());
-                    if let Ok(seen) = device.join() {
-                        record.zmodem.lock().unwrap().push(seen);
-                    }
-                }
-            }
+            self.play(device_end, &record);
             drop(held_open);
         });
         Ok(relayed)
+    }
+
+    /// Runs it on `line` until it ends: what it saw is then in `record`.
+    pub fn play(self, line: TcpStream, record: &Record) {
+        match self.peer {
+            Peer::Modem(role, faults) => {
+                let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ModemDevice::play(line, role, faults)
+                }));
+                if let Ok(seen) = seen {
+                    record.modem.lock().unwrap().push(seen);
+                }
+            }
+            Peer::Zmodem(role) => {
+                let device = ZmodemDevice::spawn(line, role, ZFaults::default());
+                if let Ok(seen) = device.join() {
+                    record.zmodem.lock().unwrap().push(seen);
+                }
+            }
+        }
     }
 }
 

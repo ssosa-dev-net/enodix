@@ -1753,7 +1753,8 @@ telnet connection is alive, which puts nothing in the file, but types no
 anti-idle text, answers no login question, and holds a [break](#break) as it
 holds what you type. If the connection drops, the transfer ends and the bar says
 so. If you close the session, the device is told to stop first, as its
-console line stays up behind the console server.
+console line stays up behind the console server, and what it held is not
+sent.
 
 ### ZMODEM
 
