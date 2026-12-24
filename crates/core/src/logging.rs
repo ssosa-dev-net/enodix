@@ -491,7 +491,7 @@ pub struct SessionLog {
 }
 
 /// Where notes for a connection's log are handed in (#153): the logger
-/// puts itself here once its file is started, and takes itself out when the
+/// puts itself here once it is started, and takes itself out when the
 /// connection ends. Shared between the session and its manager's handle.
 #[derive(Default)]
 pub(crate) struct LogNotes {
@@ -846,8 +846,8 @@ impl SessionLog {
 
     /// The same log, writing through `sink` instead of straight to each
     /// file: it gets the open file and returns what is written to. For
-    /// tests of a slow or failing disk; the writes are on the log's own
-    /// thread.
+    /// tests of a slow or failing disk; both this and the writes are on the
+    /// log's own thread.
     #[must_use]
     pub fn with_sink(
         mut self,
@@ -906,7 +906,7 @@ impl Eq for SessionLog {}
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the session log {} could not be written ({reason}); the rest of this session is not logged", .path.display())]
 pub struct LogFailure {
-    /// The log file, or the folder that could not be created.
+    /// The log file, or the folder it was to be in when it was not created.
     pub path: PathBuf,
     pub reason: String,
 }
@@ -1040,9 +1040,10 @@ fn live_names(folder: &Path) -> Vec<String> {
     for (log, shared) in live.iter() {
         let here = log.folder() == folder;
         if let (true, Some(shared)) = (here, shared.upgrade()) {
-            let name = shared.name();
-            names.push(raw_name(&name));
-            names.push(name);
+            if let Some(name) = shared.name() {
+                names.push(raw_name(&name));
+                names.push(name);
+            }
         }
     }
     names
@@ -1090,8 +1091,8 @@ struct Shared {
     queue: Mutex<Queue>,
     ready: Condvar,
     /// The name of the text file being written (it changes when a new file
-    /// starts).
-    name: Mutex<String>,
+    /// starts); `None` until the first one is created.
+    name: Mutex<Option<String>>,
     /// Why and when the log gave up, and what it dropped (#363).
     gave_up: Mutex<Option<GaveUp>>,
     /// The log was listed as not closed in the day's activity (once).
@@ -1127,7 +1128,7 @@ impl Shared {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn name(&self) -> String {
+    fn name(&self) -> Option<String> {
         self.name
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1135,11 +1136,17 @@ impl Shared {
     }
 
     fn set_name(&self, name: &str) {
-        name.clone_into(&mut self.name.lock().unwrap_or_else(PoisonError::into_inner));
+        *self.name.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
     }
 
     fn close(&self) {
         self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    /// The thread is done with the file, or never had one.
+    fn finished(&self) {
+        self.lock().finished = true;
         self.ready.notify_all();
     }
 
@@ -1197,8 +1204,9 @@ impl Shared {
     }
 }
 
-/// Writes one connection's output to its log files, on a thread of its own:
-/// a slow disk or share never holds the reading of the device back (#155).
+/// Writes one connection's output to its log files, on a thread of its own,
+/// which creates them too (#492): a slow disk or share never holds back the
+/// reading of the device (#155), nor the other sessions.
 /// Output waits in a queue of at most [`SessionLog::with_queue_limit`]
 /// bytes (and [`TOTAL_LIMIT`] for all logs); a queue that stays full ends
 /// the logging, reported like any other failure, and what it held is
@@ -1466,20 +1474,62 @@ struct Writer {
     reporter: Arc<LogReporter>,
 }
 
+/// What the logger's thread starts with: it creates the first file itself.
+struct Starting {
+    shared: Arc<Shared>,
+    details: LogDetails,
+    /// When the connection's log started, for its file's name.
+    started: chrono::DateTime<chrono::Local>,
+    columns: u32,
+    log: SessionLog,
+    reporter: Arc<LogReporter>,
+}
+
+impl Starting {
+    /// The whole life of the logger's thread.
+    fn run(self) {
+        self.log.settle_folder();
+        let opened = match open_part(&self.log, &self.details, self.started, 1) {
+            Ok(opened) => opened,
+            Err(failure) => {
+                // What waited is dropped; the session finds out.
+                self.shared.abandon(self.log.now(), &failure.reason, 0);
+                self.reporter.report(failure);
+                self.shared.finished();
+                return;
+            }
+        };
+        self.shared.set_name(&opened.name);
+        let writer = Writer {
+            shared: self.shared,
+            details: self.details,
+            started: self.started,
+            day: day_of(self.started, self.log.zone),
+            part: 1,
+            text: opened.text,
+            raw: opened.raw,
+            body_start: 0,
+            log: self.log,
+            name: opened.name,
+            plain: PlainText::with_columns(self.columns),
+            reporter: self.reporter,
+        };
+        writer.run();
+    }
+}
+
 impl Logger {
-    /// Creates the log file for a connection starting now, in a terminal
-    /// `columns` wide, and the thread that writes it. Failures after this
-    /// are given to `reporter`.
+    /// Starts the log of a connection starting now, in a terminal `columns`
+    /// wide: the thread that creates its file and writes it. Never waits
+    /// for the disk (#492): what goes wrong with the file, its creation
+    /// included, is given to `reporter`, and output waits in the queue until
+    /// the file is there.
     pub(crate) fn start(
         log: &SessionLog,
         reporter: Arc<LogReporter>,
         details: LogDetails,
         columns: u32,
     ) -> Result<Self, LogFailure> {
-        log.settle_folder();
-        let started = log.now();
-        let Opened { text, raw, name } = open_part(log, &details, started, 1)?;
-        let path = log.folder().join(&name);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 messages: VecDeque::new(),
@@ -1489,34 +1539,28 @@ impl Logger {
                 finished: false,
             }),
             ready: Condvar::new(),
-            name: Mutex::new(name.clone()),
+            name: Mutex::new(None),
             gave_up: Mutex::new(None),
             listed: AtomicBool::new(false),
         });
         register(log, &shared);
         let (done, finished) = oneshot::channel();
-        let writer = Writer {
+        let starting = Starting {
             shared: shared.clone(),
             details,
-            started,
-            day: day_of(started, log.zone),
-            part: 1,
-            text,
-            raw,
-            body_start: 0,
+            started: log.now(),
+            columns,
             log: log.clone(),
-            name,
-            plain: PlainText::with_columns(columns),
             reporter: reporter.clone(),
         };
         // Detached: closing waits for it only so long (`finish`).
         thread::Builder::new()
             .name("session log".into())
             .spawn(move || {
-                writer.run();
+                starting.run();
                 let _ = done.send(());
             })
-            .map_err(|error| LogFailure::new(&path, &error))?;
+            .map_err(|error| LogFailure::new(&log.folder(), &error))?;
         Ok(Self {
             shared,
             stopped: false,
@@ -1528,9 +1572,14 @@ impl Logger {
         })
     }
 
-    /// Where the file is now.
+    /// Where the file is now; the folder it is to be in until it is
+    /// created.
     fn path(&self) -> PathBuf {
-        self.log.folder().join(self.shared.name())
+        let folder = self.log.folder();
+        match self.shared.name() {
+            Some(name) => folder.join(name),
+            None => folder,
+        }
     }
 
     /// Whether this log takes notes of what the app did (#153), and where
@@ -1654,7 +1703,11 @@ impl Logger {
         self.shared.close();
         if let Some(done) = self.done.take() {
             if tokio::time::timeout(FINISH_LIMIT, done).await.is_err() {
-                let reason = "it was not finished writing when the session closed";
+                let reason = if self.shared.name().is_some() {
+                    "it was not finished writing when the session closed"
+                } else {
+                    "its file was not created by the time the session closed"
+                };
                 self.give_up(reason, 0);
                 // Off the runtime: the day's list may be on a slow disk too.
                 let (log, shared, path) = (self.log.clone(), self.shared.clone(), self.path());
@@ -1720,8 +1773,7 @@ impl Writer {
             list_not_closed(&self.log, &shared, &self.path(), &failure.reason);
             self.reporter.report(failure);
         }
-        shared.lock().finished = true;
-        shared.ready.notify_all();
+        shared.finished();
     }
 
     /// The header of the first file, and the old files to delete.

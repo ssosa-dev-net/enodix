@@ -4623,8 +4623,10 @@ impl Link {
         self.events.send(SessionEvent::Output(bytes)).is_ok()
     }
 
-    /// Creates the connection's log file, if it is logged and has none yet:
-    /// once connected, or on output that comes earlier.
+    /// Starts the connection's log, if it is logged and has none yet: once
+    /// connected, or on output that comes earlier. Its file is created on
+    /// the log's own thread, so that a slow disk or share holds up neither
+    /// this session nor the others (#492).
     fn start_log(&mut self) {
         if let Some(log) = self.log.take() {
             let events = self.events.clone();

@@ -36,7 +36,7 @@ use log_world::World;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 use support::tls::{Authority, DEVICE_NAMES};
-use support::{next_state, output_ending_with, TestSshServer, PROMPT};
+use support::{log_begun, next_state, output_ending_with, TestSshServer, PROMPT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -293,6 +293,7 @@ async fn a_copy_passes_while_a_session_is_open_and_after_a_crash() {
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     output_ending_with(&mut events, PROMPT).await;
+    log_begun(&setup.logs.quick_log("open").folder()).await;
     assert!(wait_until_recorded(&setup.root, LONG));
     // One an app that crashed left behind.
     let crashed = setup.root.join("quick connect").join("crashed.log");
@@ -489,6 +490,7 @@ async fn a_log_whose_name_another_has_already_is_not_taken_for_a_changed_one() {
         .with_clock(|| Local::now() + chrono::Duration::days(40))
         .with_keep_days(Some(30));
     let manager = support::manager();
+    let old = log_world::log_files(&setup.root);
     let mut open = Vec::new();
     for log in [later, logs.quick_log("r1")] {
         let target = SessionTarget::Ssh(server.target());
@@ -497,9 +499,14 @@ async fn a_log_whose_name_another_has_already_is_not_taken_for_a_changed_one() {
         assert_eq!(next_state(&mut events).await, SessionState::Connected);
         output_ending_with(&mut events, PROMPT).await;
         open.push((id, events));
-        // The first of them deletes the old one.
+        // Each has its file, and the first of them deletes the old one, whose
+        // name the second gets.
         let deadline = Instant::now() + LONG;
-        while log_world::log_files(&setup.root).len() > open.len() {
+        let ready = || {
+            let files = log_world::log_files(&setup.root);
+            files.len() == open.len() && files != old
+        };
+        while !ready() {
             assert!(Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

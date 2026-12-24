@@ -3779,6 +3779,26 @@ pub fn log_body(log: &str) -> String {
     }
 }
 
+/// Waits until `folder` holds a session log that was begun: its file is there,
+/// with its header, and the record knows of it. A session does not wait for
+/// that (#492), so its prompt can come first.
+pub async fn log_begun(folder: &std::path::Path) {
+    let begun = || {
+        std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| std::fs::metadata(entry.path()).is_ok_and(|file| file.len() > 0))
+        })
+    };
+    tokio::time::timeout(WAIT, async {
+        while !begun() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no log was begun in {}", folder.display()));
+}
+
 /// A program in `folder` that does nothing for a minute, whatever it is
 /// given: a client whose connection can end without its noticing.
 #[cfg(unix)]

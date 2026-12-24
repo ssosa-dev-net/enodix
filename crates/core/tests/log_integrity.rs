@@ -32,7 +32,7 @@ use enodix_core::workspace::{HostId, Workspace};
 use log_world::{case_counts, FullWhen, World};
 use rand::RngExt;
 use serde_json::{json, Value};
-use support::{next_state, output_ending_with, TestSshServer, PROMPT};
+use support::{log_begun, next_state, output_ending_with, TestSshServer, PROMPT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -568,6 +568,7 @@ async fn each_day_goes_on_from_the_day_before() {
     let clock = Clock::new(at(1, 23, 59));
     let mut session = open(&server, clock.tell(logs.quick_log("r1"))).await;
     session.run("lines 1").await;
+    log_begun(&logs.quick_log("r1").folder()).await;
     // Past midnight: the log goes on in a new file, and so does the record.
     clock.advance(chrono::Duration::minutes(2));
     session.run("lines 1").await;
@@ -674,6 +675,7 @@ async fn a_log_the_app_did_not_finish_is_listed_as_not_checked() {
     logged(&server, &logs, logs.quick_log("r1")).await;
     let mut session = open(&server, logs.quick_log("r2")).await;
     session.run("lines 1").await;
+    log_begun(&logs.quick_log("r2").folder()).await;
     assert!(wait_until_recorded(temp.path(), LONG));
 
     // Still being written: as after a crash, there is no end of it.
@@ -1154,6 +1156,7 @@ async fn a_log_another_copy_of_the_app_moved_while_open_is_found() {
     let id = HostId::new("Lab/r1.yaml");
     let mut session = open(&server, theirs.host_log(&workspace, &id).unwrap()).await;
     session.run("lines 1").await;
+    log_begun(&theirs.host_folder(&workspace, &id).unwrap()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
 
     let configs = ConfigStore::new(temp.path().join("configs"));
@@ -1512,6 +1515,7 @@ async fn a_log_that_cannot_be_checked_does_not_vanish_unsaid() {
     let logs = LogFolder::new(temp.path());
     logged(&server, &logs, logs.quick_log("r1")).await;
     let session = open(&server, logs.quick_log("r2")).await;
+    log_begun(&logs.quick_log("r2").folder()).await;
     assert!(wait_until_recorded(logs.root(), LONG));
     let kept = check(temp.path()).last.unwrap().hash;
     let record = &records(temp.path())[0];
@@ -1555,6 +1559,7 @@ async fn a_name_used_again_while_its_log_is_still_written_elsewhere() {
     let id = HostId::new("r1.yaml");
     let mut session = open(&server, theirs.host_log(&workspace, &id).unwrap()).await;
     session.run("lines 3").await;
+    log_begun(&theirs.host_folder(&workspace, &id).unwrap()).await;
     assert!(wait_until_recorded(theirs.root(), LONG));
     rename(&temp, &mut workspace, &ours, "r1.yaml", "r9");
     rename(&temp, &mut workspace, &ours, "r2.yaml", "r1");

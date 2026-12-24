@@ -873,14 +873,17 @@ and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
 password or a key. A reconnection starts a new file with its own header.
 
-If the disk or share is too slow to keep up, or a write fails, the log gives
-up: the session goes on, says **Not logging**, and the rest of it is not
-logged. The log then has no footer; instead its last line says so, as soon
-as the disk answers again: `§ --- the log gave up at <time>: <why>; <n>
-bytes of output waiting to be written were dropped, and nothing after them
-is in this log ---`. A log the disk had not finished writing when the
-session closed (it waits 3 seconds) is also listed under **Today** in the
-Jobs view, with its file, as a session log not closed; if the disk never
+A session never waits for its log: if the disk or share takes long to create
+the file, the session works meanwhile and its output is written once the file
+is there. If the disk or share is too slow to keep up, the file cannot be
+created, or a write fails, the log gives up: the session goes on, says **Not
+logging**, and the rest of it is not logged. The log, if there is one, then has
+no footer; instead its last line says so, as soon as the disk answers again:
+`§ --- the log gave up at <time>: <why>; <n> bytes of output waiting to be
+written were dropped, and nothing after them is in this log ---`. A log the
+disk had not finished writing when the session closed (it waits 3 seconds) is also
+listed under **Today** in the Jobs view, with its file (or its folder, if the
+file was not created yet), as a session log not closed; if the disk never
 answers, that file just stops. Turn the header and footer off for a host or a
 folder with the **Log header and footer** setting (`log_header`).
 

@@ -8,6 +8,8 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use enodix_core::activity::{ActivityKind, ActivityLog};
 use enodix_core::job::results::RunStore;
@@ -110,10 +112,12 @@ fn files_below(folder: &Path) -> Vec<String> {
     found
 }
 
-/// The log files in `folder`, by name.
+/// The log files in `folder`, by name; none while it is not there (it is
+/// created with its first log).
 fn logs_in(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(folder)
-        .unwrap()
+        .into_iter()
+        .flatten()
         .map(|entry| entry.unwrap().path())
         .collect();
     files.sort();
@@ -447,13 +451,18 @@ async fn a_log_that_cannot_be_written_is_reported_and_the_session_goes_on() {
         failure.path.display(),
         blocked.display()
     );
+    // The folder: there is no file to name.
+    assert_eq!(
+        Some(&failure.path),
+        logs.host_folder(&workspace, &HostId::new("r1.yaml"))
+            .as_ref()
+    );
     assert!(failure.to_string().contains("not logged"), "{failure}");
 
-    // The session works as before.
-    output_ending_with(&mut events, PROMPT).await;
+    // The session works as before. Its first prompt may have come before the
+    // failure.
     manager.write(id, b"lines 2\r".to_vec()).unwrap();
-    let output = output_ending_with(&mut events, PROMPT).await;
-    assert!(String::from_utf8_lossy(&output).contains("line 2"));
+    output_ending_with(&mut events, &[b"line 2\r\n", PROMPT].concat()).await;
     manager.write(id, b"exit\r".to_vec()).unwrap();
     assert_eq!(
         closed(&mut events).await,
@@ -498,6 +507,21 @@ impl Gate {
         let (open, opened) = &*self.0;
         *open.lock().unwrap() = true;
         opened.notify_all();
+    }
+
+    /// A disk or share that does not give a log its file until the gate
+    /// opens; what is written to the file then is not held up. `created`
+    /// counts the files given. Gives way by itself in the end, so that a
+    /// session that waits for it fails its test instead of hanging it.
+    fn creation(&self, log: SessionLog, created: &Arc<AtomicUsize>) -> SessionLog {
+        let (gate, created) = (self.clone(), created.clone());
+        log.with_sink(move |file| {
+            let (open, opened) = &*gate.0;
+            let open = open.lock().unwrap();
+            drop(opened.wait_timeout_while(open, 3 * WAIT, |open| !*open));
+            created.fetch_add(1, Ordering::SeqCst);
+            Box::new(file)
+        })
     }
 
     fn disk(&self, log: SessionLog) -> SessionLog {
@@ -765,6 +789,112 @@ async fn a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closi
         activity_in(root).day(&ActivityLog::today()).unwrap().len(),
         1
     );
+}
+
+/// A log folder on a file server that answers late holds up no session (#492):
+/// neither the one whose log it is nor the others, which share its threads
+/// (here all of them, and the test, are on one).
+#[tokio::test]
+async fn sessions_open_and_work_while_the_files_of_their_logs_are_being_created() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let host = HostId::new("r1.yaml");
+    let gate = Gate::default();
+    let created = Arc::new(AtomicUsize::new(0));
+
+    const SESSIONS: usize = 6;
+    let mut sessions = Vec::new();
+    for _ in 0..SESSIONS {
+        let target = workspace
+            .resolve_host(&host)
+            .unwrap()
+            .ssh_target(USERNAME.into(), PASSWORD.into());
+        let log = gate.creation(logs.host_log(&workspace, &host).unwrap(), &created);
+        sessions.push(manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log)));
+    }
+    let mut failures = Vec::new();
+    for (id, events) in &mut sessions {
+        assert_eq!(next_state(events).await, SessionState::Connecting);
+        assert_eq!(next_state(events).await, SessionState::Connected);
+        output_and_failures(events, PROMPT, &mut failures).await;
+        manager.write(*id, b"lines 3\r".to_vec()).unwrap();
+        output_and_failures(events, &[b"line 3\r\n", PROMPT].concat(), &mut failures).await;
+    }
+    assert_eq!(
+        created.load(Ordering::SeqCst),
+        0,
+        "the sessions waited for the files of their logs"
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // Once the files are there, the logs have everything from the start.
+    gate.open();
+    for (id, events) in &mut sessions {
+        manager.write(*id, b"exit\r".to_vec()).unwrap();
+        closed(events).await;
+    }
+    let files = logs_in(&logs.host_folder(&workspace, &host).unwrap());
+    assert_eq!(files.len(), SESSIONS, "{files:?}");
+    for file in files {
+        let log = fs::read_to_string(&file).unwrap();
+        assert!(log.starts_with("# Session log\n"), "{log}");
+        assert_eq!(
+            support::log_body(&log),
+            "test-ssh$ lines 3\nline 1\nline 2\nline 3\ntest-ssh$ exit\n"
+        );
+        assert!(
+            log.ends_with("# Reason: closed by the device (exit status 0)\n"),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_log_whose_file_is_never_created_does_not_keep_the_session_from_closing() {
+    let gate = Gate::default();
+    let created = Arc::new(AtomicUsize::new(0));
+    let (_server, folders, manager, id, mut events) =
+        open_on_disk(|log| gate.creation(log, &created)).await;
+    let mut failures = Vec::new();
+    output_and_failures(&mut events, PROMPT, &mut failures).await;
+    assert!(failures.is_empty(), "{failures:?}");
+
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    assert_eq!(
+        closed_despite_the_disk(&mut events, &mut failures).await,
+        CloseReason::RemoteExited {
+            exit_status: Some(0)
+        }
+    );
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let why = "its file was not created by the time the session closed";
+    assert_eq!(failures[0].reason, why);
+    // The folder: the file has no name yet.
+    let root = folders.2.path();
+    let folder = LogFolder::new(root)
+        .host_folder(&folders.1, &HostId::new("r1.yaml"))
+        .unwrap();
+    assert_eq!(failures[0].path, folder);
+
+    // Listed in today's activity, as any log that could not be closed.
+    let today = listed_today(root).await;
+    assert_eq!(today.len(), 1, "{today:?}");
+    assert_eq!(today[0].kind, ActivityKind::Log);
+    assert_eq!(today[0].what, format!("session log not closed: {why}"));
+
+    // A file created after all says that nothing is in it, and why.
+    gate.open();
+    let log = log_once_it_holds(root, "the log gave up").await;
+    assert!(log.starts_with("# Session log\n"), "{log}");
+    let line = gave_up_line(&log);
+    assert!(line.contains(why), "{line}");
+    assert!(line.contains("were dropped"), "{line}");
+    assert!(!log.contains("test-ssh$"), "{log}");
+    assert!(!log.contains("# Ended: "), "{log}");
 }
 
 #[tokio::test]
