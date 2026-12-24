@@ -756,7 +756,15 @@ a file, nor make a folder.
 While it listens, the status line shows **SFTP address:port · n min** with
 **Stop**, in every window. The panel's log shows every connection refused,
 login, fetch, upload, listing and refused request, with the address it
-came from and what came of it. Stop closes every connection at once.
+came from and what came of it. **Sent** means the device read the file to
+its end, from its start or, resuming, from where it had stopped before (the
+size shown is what it read this time). A file it gave up on, or that could
+not be read, shows as failed, with how many of its bytes were read. Stop
+closes every connection at once.
+
+OpenSSH's `sftp` and its `scp` from version 9 on (which copies over SFTP)
+work both ways. With `scp -p` an upload is taken, but not its times and
+mode: `scp` says `remote fsetstat: Permission denied`.
 
 When a device's session closes, and you did not type its address or tick
 **Answer any address**, the device may finish a file it has open; then its
@@ -765,12 +773,12 @@ needs.
 
 What a device cannot do:
 
-- Anything but SFTP: a shell, a command (so `scp`), a terminal, an
-  environment variable, a port forward or agent forwarding is refused and
-  logged.
+- Anything but SFTP: a shell, a command (so an older `scp`, or a newer one
+  with `-O`), a terminal, an environment variable, a port forward or agent
+  forwarding is refused and logged.
 - Log in with a key, or guess: a wrong login waits a second, a
-  connection gets 3 tries, and an address that fails 10 times is refused
-  until the server stops.
+  connection gets 3 passwords to try, and an address that fails 10 times is
+  refused until the server stops.
 - Leave the folder: `/` is the folder, and `..`, a drive, a network path,
   a stream, a link or junction or a device name is refused, as with TFTP.
   A listing shows plain files and folders only, 5000 at most.
