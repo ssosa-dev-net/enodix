@@ -1483,6 +1483,114 @@ Host open
         .contains("reachable from the network"));
 }
 
+/// Comments at the end of a line, quotes and times (#535), against what
+/// `ssh -G -F <config> <name>` of OpenSSH 9.6p1 prints for the same lines,
+/// written down here since other versions read some of them differently.
+#[test]
+fn comments_at_the_end_of_a_line_and_times_are_read_as_ssh_g_reads_them() {
+    let (_temp, _root, ws) = workspace();
+    let config = "\
+Host gw # the office
+    HostName 192.0.2.1 # its address
+
+Host sw1 # core switch, room 4
+    HostName 10.0.0.1\t# management
+    Port 2222 #ssh
+    User 'ops # one' # quoted
+    LocalForward 8080 localhost:80 # web
+    DynamicForward 1080 # socks
+    ProxyJump gw # via the office
+    ServerAliveInterval 1m # often
+    ServerAliveCountMax 5 # times
+    KexAlgorithms +diffie-hellman-group1-sha1 # old
+
+Host sw#2 \"sw3\" 'sw4'
+    User a#b
+    ProxyJump gw# no space
+    ServerAliveInterval 2h30m
+    KexAlgorithms curve25519-sha256 # not +diffie-hellman-group1-sha1
+
+Host later
+    ServerAliveInterval none # the next one counts
+    ServerAliveInterval 1M30
+
+Host command
+    ProxyCommand none # direct
+";
+    let preview = import(config, "Empty").preview(&ws).unwrap();
+    let found: Vec<_> = preview
+        .hosts
+        .iter()
+        .map(|entry| {
+            let host = entry.host.as_ref().unwrap();
+            let set = &host.settings;
+            (
+                entry.name.as_str(),
+                host.address.as_str(),
+                set.port,
+                entry.username.as_deref(),
+                set.jump_host.as_deref(),
+                set.keepalive,
+                set.legacy_crypto,
+            )
+        })
+        .collect();
+    let every = |seconds| Some(Interval::Seconds(seconds));
+    let gw = Some("Empty/gw.yaml");
+    assert_eq!(
+        found,
+        [
+            ("gw", "192.0.2.1", None, None, None, None, None),
+            (
+                "sw1",
+                "10.0.0.1",
+                Some(2222),
+                Some("ops # one"),
+                gw,
+                every(60),
+                Some(true)
+            ),
+            ("sw#2", "sw#2", None, Some("a#b"), gw, every(9000), None),
+            ("sw3", "sw3", None, Some("a#b"), gw, every(9000), None),
+            ("sw4", "sw4", None, Some("a#b"), gw, every(9000), None),
+            ("later", "later", None, None, None, every(90), None),
+            ("command", "command", None, None, None, None, None),
+        ]
+    );
+    let sw1 = &preview.hosts[1].host.as_ref().unwrap().settings;
+    assert_eq!(sw1.keepalive_max, Some(5));
+    let forwards: Vec<&str> = sw1.forwards.iter().map(|f| f.forward.as_str()).collect();
+    assert_eq!(forwards, ["L 8080:localhost:80", "D 1080"]);
+    // `ssh` takes the comment as part of the command, so that one is listed.
+    assert_eq!(
+        names(&preview.skipped),
+        ["ProxyCommand", "command: ProxyCommand"]
+    );
+}
+
+#[test]
+fn a_time_ssh_or_the_app_refuses_is_listed() {
+    let (_temp, _root, ws) = workspace();
+    let config = "\
+Host word
+    ServerAliveInterval 5x
+Host long
+    ServerAliveInterval 1w
+";
+    let preview = import(config, "Empty").preview(&ws).unwrap();
+    assert_eq!(
+        names(&preview.skipped),
+        ["word: ServerAliveInterval", "long: ServerAliveInterval"]
+    );
+    assert!(preview.hosts.iter().all(|entry| entry
+        .host
+        .as_ref()
+        .unwrap()
+        .settings
+        .keepalive
+        .is_none()));
+}
+
 #[test]
 fn a_replaced_host_keeps_its_other_forwards() {
     let (_temp, _root, mut ws) = workspace();

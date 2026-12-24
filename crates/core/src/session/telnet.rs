@@ -876,6 +876,9 @@ async fn write_out(
         let bytes = zeroize::Zeroizing::new(bytes);
         if !bytes.is_empty() {
             writer.write_all(&bytes).await?;
+            // Over TLS, what the socket did not take would otherwise wait for
+            // the next write (#539).
+            writer.flush().await?;
         }
         drop(held);
         if reply > 0 {
