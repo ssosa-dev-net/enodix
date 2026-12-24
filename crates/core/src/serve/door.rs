@@ -53,7 +53,7 @@ pub const MAX_FAILED_LOGINS: u32 = 10;
 /// A connection that sends nothing for this long is closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Login attempts on one connection.
+/// Passwords tried on one connection.
 pub(super) const MAX_LOGIN_ATTEMPTS: usize = 3;
 
 /// Every refused login takes this long, right or wrong user name.
