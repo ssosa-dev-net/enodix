@@ -78,7 +78,8 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
+    /* Under the questions asked on quitting, which can come meanwhile. */
+    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

@@ -1190,13 +1190,13 @@
       if (!go) return requestKeys();
     }
     // One may have started while the questions waited.
-    if (refusedBySessions()) return;
+    if (refusedBySessions()) return requestKeys();
     let restored;
     try {
       restored = await restoreLayout(workspace, source);
     } catch (error) {
       inventory.editError = `The layout could not be opened: ${error}`;
-      return;
+      return requestKeys();
     }
     losing.settled();
     layoutOffered = null;
