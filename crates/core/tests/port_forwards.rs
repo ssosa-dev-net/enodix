@@ -108,6 +108,27 @@ async fn until_closed(socket: &mut TcpStream) -> Vec<u8> {
     rest
 }
 
+/// How the connection of `socket` ends, what it still sends left aside.
+async fn how_it_ends(socket: &mut TcpStream) -> std::io::Result<()> {
+    let mut buffer = [0; 1024];
+    tokio::time::timeout(WAIT, async {
+        while socket.read(&mut buffer).await? > 0 {}
+        Ok(())
+    })
+    .await
+    .expect("the connection stayed open")
+}
+
+/// The connection of `socket` is reset, so that what it got does not pass
+/// for all there was.
+async fn is_reset(socket: &mut TcpStream) {
+    let end = how_it_ends(socket).await;
+    assert_eq!(
+        end.expect_err("an ordinary end").kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+}
+
 /// Echoes `text` through `socket`.
 async fn echoes(socket: &mut TcpStream, text: &[u8]) {
     socket.write_all(text).await.unwrap();
@@ -262,6 +283,98 @@ async fn a_program_that_goes_away_while_its_upload_waits_ends_the_connection() {
     })
     .await
     .expect("the connection was kept though its program has gone");
+}
+
+/// A program still being sent something sees its connection reset, not
+/// ended, when the connection to the device is lost, or the forward or its
+/// session ends (#592).
+#[tokio::test]
+async fn a_download_that_is_cut_off_does_not_look_complete() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::ticks().await;
+    let manager = support::manager();
+    let to = service.port();
+    let forwards = vec![
+        forward("gui", &format!("L 0:127.0.0.1:{to}")),
+        forward("proxy", "D 0"),
+    ];
+    let (id, _events) = open(&manager, server.target(), forwards.clone()).await;
+    let gui = listening(&statuses(&manager, id)[0]);
+    let mut local = TcpStream::connect(("127.0.0.1", gui)).await.unwrap();
+    assert_eq!(banner(&mut local).await, "tick");
+    let proxy = listening(&statuses(&manager, id)[1]);
+    let (mut dynamic, reply) = socks(proxy, "127.0.0.1", to).await;
+    assert_eq!(reply, 0);
+    assert_eq!(banner(&mut dynamic).await, "tick");
+
+    // The forward stopped; the other goes on.
+    assert_eq!(manager.stop_forward(id, "gui").await, Ok(true));
+    is_reset(&mut local).await;
+    assert_eq!(banner(&mut dynamic).await, "tick");
+
+    // The connection lost.
+    server.sever_connections();
+    is_reset(&mut dynamic).await;
+
+    // The session closed.
+    let (id, _events) = open(&manager, server.target(), forwards).await;
+    let gui = listening(&statuses(&manager, id)[0]);
+    let mut local = TcpStream::connect(("127.0.0.1", gui)).await.unwrap();
+    assert_eq!(banner(&mut local).await, "tick");
+    manager.close(id).unwrap();
+    is_reset(&mut local).await;
+}
+
+/// What the device ended itself is complete, and ends as such, though the
+/// connection is lost before the program has read it (#592).
+#[tokio::test]
+async fn a_complete_download_ends_in_the_ordinary_way_though_the_connection_is_lost() {
+    const SENT: usize = 1000;
+    let server = TestSshServer::start().await;
+    let file = TcpService::file(SENT).await;
+    let take = TcpService::take().await;
+    let manager = support::manager();
+    let forwards = vec![
+        forward("file", &format!("L 0:127.0.0.1:{}", file.port())),
+        forward("take", &format!("L 0:127.0.0.1:{}", take.port())),
+    ];
+    let (id, _events) = open(&manager, server.target(), forwards).await;
+    let ports: Vec<u16> = statuses(&manager, id).iter().map(listening).collect();
+    // Its program has nothing more to say, and is told of the end last.
+    let mut asked = TcpStream::connect(("127.0.0.1", ports[0])).await.unwrap();
+    asked.shutdown().await.unwrap();
+    let mut answer = Vec::new();
+    tokio::time::timeout(WAIT, asked.read_to_end(&mut answer))
+        .await
+        .expect("the answer did not end")
+        .unwrap();
+    assert_eq!(answer.len(), SENT);
+    // These programs have not ended their own half when it is lost.
+    let mut whole = TcpStream::connect(("127.0.0.1", ports[0])).await.unwrap();
+    let mut half = TcpStream::connect(("127.0.0.1", ports[1])).await.unwrap();
+    how_it_ends(&mut half).await.unwrap();
+    // The last of the file, and its end, are there to be read.
+    tokio::time::timeout(WAIT, async {
+        while whole.peek(&mut [0; SENT]).await.unwrap() < SENT {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the file did not arrive");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    server.sever_connections();
+    tokio::time::timeout(WAIT, async {
+        while !manager.forwards(id).unwrap_or_default().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the forwards did not end");
+    let mut got = Vec::new();
+    whole.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got.len(), SENT);
+    how_it_ends(&mut half).await.unwrap();
 }
 
 #[tokio::test]
