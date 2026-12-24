@@ -588,8 +588,9 @@ the lines sent ("2 of 5 lines sent") and has **Stop**. Each line is sent
 once the one before it was handed to the connection (the SSH channel,
 the network socket or the serial port driver), so the bar stays as long
 as lines wait for room there. Typing a key in the terminal (Ctrl+C too)
-stops it, and that key is not sent; so does disconnecting or closing the
-tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
+stops it, and that key is not sent; so does a key typed in another member of
+its [multi-send group](multi-send.md#type-once), and disconnecting or closing
+the tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
 it got. "Sent" means handed to the connection, not run by the device:
 what the connection or the device has already buffered still runs, and
 lines already sent cannot be taken back (see [Limits](#limits)). If the
@@ -610,8 +611,8 @@ without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
 [multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
-key typed in a member's terminal, stops every member's paste, also members
-shown in another window.
+key typed in any member's terminal (also one that has all its lines), stops
+every member's paste, also members shown in another window.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the

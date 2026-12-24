@@ -36,11 +36,12 @@
   /**
    * Stops the paste `token` (#353): in the core, which sends none of its
    * lines not yet sent to any session and tells every window, and here at
-   * once.
+   * once. `typedIn`: the session in whose terminal a key did it, which
+   * stops every other paste a key there does (#536).
    */
-  function stopPasteEverywhere(token: string) {
+  function stopPasteEverywhere(token: string, typedIn?: number) {
     stopPasteHere(token);
-    void stopPasteInCore(token).catch(() => {});
+    void stopPasteInCore(token, typedIn).catch(() => {});
   }
 
   /** A paste of a tab's own being planned or sent, as Ctrl+C typed while
@@ -161,6 +162,7 @@
     forgetPaste,
     onInputRefused,
     onPasteStopped,
+    pastePartOver,
     pasteWaitBegin,
     pasteWaitEnd,
     pasteWaitLine,
@@ -195,6 +197,7 @@
     logTicketNeeded,
     type HostKeyDecision,
     type HostKeyQuestion,
+    type KeyRun,
     type LineAnswer,
     type LoginAnswered,
     type LoginPrompt,
@@ -556,8 +559,8 @@
   /** Why the last paste ended before its last line, until dismissed. */
   let pasteEnded = $state<{ kind: string; message: string } | null>(null);
   /** Stops the paste being sent now (set while one is): every part of it,
-   * in the core too (#353). */
-  let stopPasteNow: () => void = () => {};
+   * in the core too (#353). `typedIn`: the session a key was typed in. */
+  let stopPasteNow: (typedIn?: number) => void = () => {};
   /** Stops this session's part of the paste being sent now: the whole
    * paste unless it is a part of one to several sessions. */
   let stopOwnPaste: () => void = () => {};
@@ -1421,7 +1424,7 @@
     if (!to) return;
     if (to.record.breakSequence !== undefined) {
       if (pasteRun) {
-        stopPasteNow();
+        stopPasteNow(to.id);
         return;
       }
       if (pasteOnItsWay()) {
@@ -2070,9 +2073,9 @@
         // A part of a paste already stopped (another member's Stop) sends
         // nothing; a paste of its own has a token of its own.
         if (together && pastesStopped.has(token)) run.stopped = true;
-        stopPasteNow = () => stopPasteEverywhere(token);
+        stopPasteNow = (typedIn) => stopPasteEverywhere(token, typedIn);
         // Closing this member ends its own part only.
-        stopOwnPaste = together ? stopHere : stopPasteNow;
+        stopOwnPaste = together ? stopHere : () => stopPasteEverywhere(token);
       }
       /** What a paste stopped before line `index` (from 0) says. */
       const stoppedText = (index: number) =>
@@ -2084,6 +2087,7 @@
           if (kind !== "stopped") pasteEnded = { kind, message };
         }
       };
+      let whole = false;
       try {
         for (const [index, line] of lines.entries()) {
           if (index > 0 && !run.stopped) {
@@ -2156,8 +2160,12 @@
           }
           if (pasteRun) pasteRun = { ...pasteRun, sent: index + 1 };
         }
+        whole = true;
         return true;
       } finally {
+        // Ended early: the core no longer counts it as being sent (#536).
+        if (shows && !whole && sessionId !== undefined)
+          pastePartOver(token, sessionId);
         if (shows) {
           pasteRun = null;
           stopPasteNow = () => {};
@@ -2191,15 +2199,37 @@
     let heldNoted = false;
     let heldTimer: ReturnType<typeof setTimeout> | undefined;
     /** Sends a piece of input on (set up below with the input). */
-    let sendInput: (piece: Input) => void = () => {};
+    let sendInput: (
+      piece: Input,
+      run?: KeyRun,
+    ) => Promise<LineAnswer> | undefined = () => undefined;
+    /** Says it when the core took a typed key as Stop for a paste still
+     * being sent elsewhere (#536), where no bar shows here; `answers`: the
+     * key's, or those of keys released together. */
+    const keysStopped = (answers: LineAnswer[]) => {
+      const lost = answers.filter((answer) => answer.kind === "stopped").length;
+      if (lost > 0 && !disposed)
+        noteReconnect(
+          `--- ${lost === 1 ? "key" : `${lost} keys`} not sent: ${lost === 1 ? "it" : "the first one"} stopped a paste still being sent ---`,
+        );
+    };
     const releaseHeld = () => {
       let dropped = 0;
+      // Released together: if the first is taken as Stop for a paste other
+      // sessions are still being sent (#536), the rest are not typing for
+      // them either.
+      const run: KeyRun = { stopped: false };
+      const released: Promise<LineAnswer>[] = [];
       while (held.length > 0 && held[0].waits.every((hold) => hold.done)) {
         const { piece, waits } = held.shift()!;
         if (disposed) continue;
         if (ended() || waits.some((hold) => !hold.sent)) dropped += 1;
-        else sendInput(piece);
+        else {
+          const answered = sendInput(piece, run);
+          if (answered) released.push(answered);
+        }
       }
+      if (released.length > 0) void Promise.all(released).then(keysStopped);
       if (dropped > 0 && !disposed)
         noteReconnect(
           `--- not sent: ${dropped === 1 ? "a key" : `${dropped} keys`} typed while a paste was on its way, as the paste was not sent whole ---`,
@@ -2558,9 +2588,12 @@
         return;
       }
       // A key typed while a paste is being sent stops it, as it stops a
-      // snippet's steps, and is not sent (#115).
+      // snippet's steps, and is not sent (#115). With no paste running here,
+      // the core takes the key as that Stop while a paste to several
+      // sessions, or to one the key would reach, is being sent (#536,
+      // `sendInput`).
       if (origin === "typed" && !binary && pasteRun) {
-        stopPasteNow();
+        stopPasteNow(session?.id);
         return;
       }
       // A key typed while a paste is planned or on its way goes after it
@@ -2571,7 +2604,7 @@
       }
       sendInput(piece);
     });
-    sendInput = ({ data, binary, origin }: Input) => {
+    sendInput = ({ data, binary, origin }: Input, run?: KeyRun) => {
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
@@ -2581,7 +2614,7 @@
         }
         stopCountdown();
         if (data === "\r") reconnect();
-        return;
+        return undefined;
       }
       const bytes = binary
         ? // One character per byte (some mouse reports).
@@ -2603,13 +2636,19 @@
           origin,
           origin === "pasted" ? paste : undefined,
           token,
+          run,
         );
       };
       if (session) {
         const answered = send();
+        if (origin === "typed" && !run && answered)
+          void answered.then((answer) => keysStopped([answer]));
         // The paste waits for the shell's answer before its next line.
         if (origin === "pasted" && paste !== undefined) pasteSending = answered;
-      } else unsent.push(() => void send());
+        return answered;
+      }
+      unsent.push(() => void send());
+      return undefined;
     };
     // For the smoke test, which checks where input came from.
     Object.assign(container, { input });
