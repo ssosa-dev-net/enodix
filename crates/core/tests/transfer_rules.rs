@@ -24,12 +24,13 @@ use enodix_core::session::{
     TransferAction, TransferDirection, TransferError, TransferRequest, TransferState,
     TransferStatus, TransferTimeouts,
 };
+use support::line::read_within;
 use support::modem::{Ended, Seen};
 use support::raw::RawDevice;
 use support::serial::{VirtualDevice, VirtualSerialPorts};
 use support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
 use support::transfer_programs::{awkward, Program, Record};
-use support::zmodem::ZSeen;
+use support::zmodem::{hex_header, ZSeen, ZACK, ZRINIT, ZRPOS};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME, WAIT};
 use tempfile::TempDir;
 
@@ -144,17 +145,22 @@ impl Lab {
         self.manager.write(self.id, text.into()).unwrap();
     }
 
+    /// The device's end of the line itself, where the test holds it.
+    fn line(&self) -> Option<TcpStream> {
+        match &self.device {
+            Device::Serial(device) => Some(device.line().unwrap()),
+            Device::Raw(line) => Some(line.try_clone().unwrap()),
+            Device::Ssh(_) | Device::Telnet(_) => None,
+        }
+    }
+
     /// Runs the device's program `line`; once it ended, the prompt is back.
     async fn run(&mut self, line: &str) {
-        let direct = match &self.device {
-            Device::Serial(device) => device.line().unwrap(),
-            Device::Raw(line) => line.try_clone().unwrap(),
-            Device::Ssh(_) | Device::Telnet(_) => {
-                self.type_in(format!("{line}\r"));
-                // Its echo shows once it runs.
-                output_containing(&mut self.events, &format!("{line}\r\n")).await;
-                return;
-            }
+        let Some(direct) = self.line() else {
+            self.type_in(format!("{line}\r"));
+            // Its echo shows once it runs.
+            output_containing(&mut self.events, &format!("{line}\r\n")).await;
+            return;
         };
         let program = Program::parse(line).expect("a program");
         let record = self.record.clone();
@@ -272,6 +278,28 @@ async fn output_containing(events: &mut SessionEvents, expected: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("{expected:?} never came: {:?}", text(&shown)));
+}
+
+/// Reads the device's `line` until `enough` of what came, or until nothing
+/// came for `quiet`.
+async fn read_until(
+    line: TcpStream,
+    enough: impl Fn(&[u8]) -> bool + Send + 'static,
+    quiet: Duration,
+) -> Vec<u8> {
+    tokio::task::spawn_blocking(move || {
+        let mut received = Vec::new();
+        let mut buffer = vec![0; 64 * 1024];
+        while !enough(&received) {
+            match read_within(&line, &mut buffer, quiet).unwrap() {
+                None | Some(0) => break,
+                Some(count) => received.extend_from_slice(&buffer[..count]),
+            }
+        }
+        received
+    })
+    .await
+    .unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -396,8 +424,15 @@ async fn what_is_typed_during_a_transfer_waits_for_its_end_in_order() {
         let (status, _) = lab.ended().await;
         assert_eq!(status.state, TransferState::Done, "{kind:?}: {status:?}");
         assert_eq!(status.retries, 0, "{kind:?}: {status:?}");
-        // At once, though the end is just over.
-        lab.type_in(" and more");
+        // At once, while what was held may still be on its way. Checked where
+        // the test holds the line: a shell may be back before it comes.
+        let expected = match &lab.device {
+            Device::Serial(_) | Device::Raw(_) => {
+                lab.type_in(" and more");
+                "held line and more"
+            }
+            Device::Ssh(_) | Device::Telnet(_) => "held line",
+        };
         lab.terminal_is_back().await;
         let seen = &lab.seen(1).await[0];
         let Ended::Done(files) = &seen.ended else {
@@ -405,12 +440,12 @@ async fn what_is_typed_during_a_transfer_waits_for_its_end_in_order() {
         };
         assert!(files[0].1.starts_with(&data), "{kind:?}: the file changed");
         let mut after = seen.after.clone();
+        if let Some(line) = lab.line() {
+            // A break holds the line longer than the program listens.
+            after.extend(read_until(line, move |_| false, Duration::from_secs(1)).await);
+        }
         match &lab.device {
             Device::Serial(device) => {
-                // The break holds the line longer than the program listens.
-                if !after.ends_with(b"more") {
-                    after.extend(device.received_ending_with(b"more").await);
-                }
                 let breaks = device.breaks();
                 assert_eq!(breaks.len(), 1);
                 assert!(breaks[0].after_bytes > data.len());
@@ -422,7 +457,7 @@ async fn what_is_typed_during_a_transfer_waits_for_its_end_in_order() {
             }
             Device::Ssh(_) | Device::Raw(_) => {}
         }
-        assert_eq!(text(&after), "held line and more", "{kind:?}");
+        assert_eq!(text(&after), expected, "{kind:?}");
     }
 }
 
@@ -501,10 +536,10 @@ async fn a_transfer_cancelled_before_it_starts_leaves_the_session_as_it_was() {
     }
 }
 
-/// A device that asks for the same data again and again and takes none of
-/// it: the session sends it a few windows, holds no more, and gives up.
+/// A device that asks for the same data again and again: the session sends
+/// it a few windows and gives up.
 #[tokio::test]
-async fn a_device_that_never_takes_what_it_asks_for_fails_the_transfer() {
+async fn a_device_that_asks_for_the_same_data_forever_fails_the_transfer() {
     for kind in KINDS {
         let mut lab = Lab::open(kind).await;
         let file = lab.file(&vec![0x55; 70_000]);
@@ -564,5 +599,133 @@ async fn closing_the_session_tells_the_device_and_types_nothing_held() {
             let got = text(&[seen.before.as_slice(), &seen.after].concat());
             assert!(!got.contains("held"), "{kind:?}, {program}: {got:?}");
         }
+    }
+}
+
+/// The kinds whose line the test holds itself, so that the device can leave
+/// what it is sent unread.
+const HELD_LINES: [Kind; 2] = [Kind::Serial, Kind::Raw];
+
+/// More than the sockets between the session and a device that reads nothing
+/// hold.
+const MORE_THAN_THE_LINE_HOLDS: usize = 14 * 1024 * 1024;
+
+/// While the device has not taken all that was typed before it, a transfer
+/// waits: its time does not run, and what the device shows is the terminal's.
+#[tokio::test]
+async fn a_transfer_waits_as_long_as_the_device_takes_no_input() {
+    for kind in HELD_LINES {
+        let mut lab = Lab::open(kind).await;
+        let line = lab.line().unwrap();
+        lab.type_in(vec![b'x'; MORE_THAN_THE_LINE_HOLDS]);
+        let to = lab.folder.path().join("late.bin");
+        let start = Duration::from_millis(500);
+        let short = TransferTimeouts {
+            start,
+            reply: start,
+            retries: 3,
+        };
+        lab.start_as(ModemProtocol::Xmodem1k, TransferAction::Receive(to), short)
+            .await
+            .unwrap();
+        lab.status(|status| status.state == TransferState::Waiting)
+            .await;
+        tokio::time::sleep(start * 3).await;
+        std::io::Write::write_all(&mut &line, b"\r\n% Busy").unwrap();
+        tokio::time::timeout(WAIT, async {
+            let mut shown = Vec::new();
+            while !shown.ends_with(b"% Busy") {
+                match lab.events.next().await {
+                    Some(SessionEvent::Output(bytes)) => {
+                        lab.events.acknowledge(bytes.len());
+                        shown.extend(bytes);
+                    }
+                    other => panic!("{kind:?}: the transfer did not wait: {other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{kind:?}: the terminal shows nothing"));
+
+        // The device reads: the transfer starts, and asks for the file only
+        // after the last typed byte.
+        let asked = read_until(
+            line,
+            |received| received.last().is_some_and(|byte| *byte != b'x'),
+            WAIT,
+        )
+        .await;
+        let typed = asked.iter().take_while(|byte| **byte == b'x').count();
+        assert_eq!(typed, MORE_THAN_THE_LINE_HOLDS, "{kind:?}");
+        let (status, _) = lab.ended().await;
+        assert!(
+            matches!(status.state, TransferState::Failed { .. }),
+            "{kind:?}: nobody sends the file: {status:?}"
+        );
+    }
+}
+
+/// A device that says it took all of a file while it reads nothing: the
+/// session believes no more than what it could write, so it holds no more of
+/// the file and the bar does not run ahead of the line.
+#[tokio::test]
+async fn a_transfer_never_runs_ahead_of_what_is_written() {
+    const SIZE: u32 = 48 * 1024 * 1024;
+    const WINDOW: usize = 8192;
+    for kind in HELD_LINES {
+        let mut lab = Lab::open(kind).await;
+        let line = lab.line().unwrap();
+        let file = lab.folder.path().join("image.bin");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(SIZE.into())
+            .unwrap();
+        lab.start_as(
+            ModemProtocol::Zmodem,
+            TransferAction::Send(vec![file]),
+            TransferTimeouts::default(),
+        )
+        .await
+        .unwrap();
+        // The device's `rz` is ready, is given the file's name and asks for
+        // its start. From then on it only writes.
+        let device = tokio::task::spawn_blocking(move || {
+            let say = |bytes: &[u8]| std::io::Write::write_all(&mut &line, bytes).unwrap();
+            let mut buffer = [0; 4096];
+            read_within(&line, &mut buffer, WAIT).unwrap();
+            say(&hex_header(ZRINIT, [0, 0, 0, 0x23]));
+            let mut named = Vec::new();
+            while !named.windows(9).any(|bytes| bytes == b"image.bin") {
+                let count = read_within(&line, &mut buffer, WAIT).unwrap();
+                named.extend_from_slice(&buffer[..count.expect("no file was offered")]);
+            }
+            // The rest of the header.
+            while let Ok(Some(1..)) = read_within(&line, &mut buffer, Duration::from_millis(200)) {}
+            say(&hex_header(ZRPOS, [0; 4]));
+            for position in (0..=SIZE).step_by(WINDOW).skip(1) {
+                say(&hex_header(ZACK, position.to_le_bytes()));
+            }
+            line
+        });
+        // Until the transfer stands still.
+        let mut last = 0;
+        while let Ok(event) = tokio::time::timeout(Duration::from_secs(2), lab.events.next()).await
+        {
+            match event.expect("the session goes on") {
+                SessionEvent::Transfer(status) => {
+                    assert!(!status.state.ended(), "{kind:?}: {status:?}");
+                    last = status.bytes;
+                }
+                SessionEvent::Output(bytes) => lab.events.acknowledge(bytes.len()),
+                _ => {}
+            }
+        }
+        assert!(last > 0, "{kind:?}: the transfer never ran");
+        assert!(
+            last < u64::from(SIZE) / 2,
+            "{kind:?}: {last} bytes counted as sent to a device that read none"
+        );
+        lab.manager.close(lab.id).unwrap();
+        drop(device.await.unwrap());
     }
 }

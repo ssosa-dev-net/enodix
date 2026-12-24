@@ -3,6 +3,8 @@ Changed
 - Closing a serial session during a file transfer no longer types into the
   device what you typed while the file was moving. SSH, telnet and raw TCP
   sessions already did not [508].
+- On a serial or SSH session, the bar of a file transfer shows as soon as you
+  start it, also while what you typed before is still being sent [508].
 
 Fixed
 

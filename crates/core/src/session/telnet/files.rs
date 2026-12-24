@@ -97,6 +97,11 @@ impl Files {
         link: &mut Link,
     ) -> bool {
         let taken = self.driver.take(command, link);
+        if taken {
+            // Each transfer has the whole wait, also one right after another
+            // the device answered nothing for.
+            self.answer_by = None;
+        }
         if taken && telnet.takes_options() {
             let ask = telnet.ask_binary();
             if !ask.is_empty() {

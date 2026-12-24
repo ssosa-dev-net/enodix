@@ -184,6 +184,10 @@ impl Driver {
         let Some(running) = &mut self.running else {
             return data;
         };
+        if data.is_empty() {
+            // Nothing to keep: an SSH device may send empty messages forever.
+            return data;
+        }
         if may_read {
             running.received(&data, Instant::now());
         } else {
