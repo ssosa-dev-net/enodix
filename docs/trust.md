@@ -637,7 +637,8 @@ list of known workspaces, saved tab layouts and the Python environment's setting
 folder the app makes in it is 0700. `enodix-cli` makes the data folder
 yours alone too when it uses it. Session logs in a folder you chose in
 Preferences are created 0600 too, in folders 0700; the folder itself is
-yours and left as it is. The git repository config backups can be
+yours and left as it is. So are those in the folder of your own that the app
+makes where your [organisation](guide/policy.md#session-logs) says logs go. The git repository config backups can be
 committed to, in a folder you chose, follows your umask, as any repository
 you make does: the app writes its files and git its own with the system's
 default permissions.
@@ -667,7 +668,7 @@ readable by anyone who can read your files:
 | ----------------------------------------- | ----------------------------------------------------- | --------------------------------------- |
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
-| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
+| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences or your organisation set | No |
 | The record of the session logs (names of hosts and logs, sizes, hashes) | `integrity` in the log folder    | No, and not signed                      |
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |

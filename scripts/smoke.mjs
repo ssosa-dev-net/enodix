@@ -21125,8 +21125,9 @@ async function legacyCrypto({
  * An administrator's policy (#176): while its file says so, outdated
  * algorithms and the update check are locked in the window, a host that
  * turns Legacy crypto on fails to negotiate and is offered no way round, and
- * a mistake in the file stays on screen. The file is gone again, and nothing
- * locked, before the next step.
+ * a mistake in the file stays on screen. While it requires session logs, a
+ * session whose log cannot be written does not start. The file is gone again,
+ * and nothing locked, before the next step.
  */
 async function organisationPolicy({
   evaluate,
@@ -21145,11 +21146,17 @@ async function organisationPolicy({
     );
   const hostRow = 'nav [data-host="Lab/policy-switch.yaml"]';
   const hostFile = join(workspace, "Lab", "policy-switch.yaml");
-  const hostText = `name: policy-switch\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\nlegacy_crypto: true\n`;
+  const hostText = `name: policy-switch\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\nlegacy_crypto: true\nlogging: false\n`;
   const legacy = `${HOST_EDITOR} [name=setting-legacy_crypto]`;
   const legacyHeld = `${HOST_EDITOR} [data-setting=legacy_crypto] [data-held=legacy_crypto]`;
+  const logging = `${HOST_EDITOR} [name=setting-logging]`;
+  const loggingHeld = `${HOST_EDITOR} [data-setting=logging] [data-held=session_logs]`;
   const checkBox = "[name=preference-check-for-updates]";
+  const logFolderField = "[name=preference-log-folder]";
   const notice = "[data-policy-notice]";
+  // A file where the policy's log folder would be, so that no log can be
+  // written there.
+  const logFolder = join(userData, "policy-logs");
   const report = async () => (await invokeShell(evaluate, "policy_get")).report;
 
   if ((await report()).set) {
@@ -21249,6 +21256,72 @@ async function organisationPolicy({
     await showHost();
     step("the preferences listed the policy and locked the update check");
 
+    // Session logs required: locked too, and no session without one.
+    writeFileSync(logFolder, "");
+    writeFileSync(
+      policyFile,
+      `session_logs: required\nlog_folder: '${logFolder}'\n`,
+    );
+    await until(
+      "Logging locked in the host's settings",
+      async () =>
+        (await disabled(logging)) === true &&
+        (await exists(`${loggingHeld}[data-held-overrides]`)),
+    );
+    const required = await text(loggingHeld);
+    if (!required.includes("your organisation requires it")) {
+      fail(`the locked Logging says: ${required}`);
+    }
+    await screenshot("policy-logging-setting");
+    await closeHostEditor(evaluate);
+    await doubleClick(hostRow);
+    await until("the login prompt while logs are required", async () =>
+      (await exists("main input[name=password]"))
+        ? (await text("main")).includes(`127.0.0.1:${OLD_DEVICE_PORT}`)
+        : false,
+    );
+    await fillForm({ username: USERNAME, password: PASSWORD }, "main form");
+    const ended = `${SHOWN_SESSION} [data-session-ended]`;
+    await until("the session refused for its log", () => exists(ended));
+    const refused = await text(ended);
+    if (
+      !refused.includes("your organisation requires a log of every session") ||
+      !(await exists(`${ended} [data-session-advice]`))
+    ) {
+      fail(`the session without a log says: ${refused}`);
+    }
+    await screenshot("policy-session-not-logged");
+    await click("New connection");
+    step(
+      "with session logs required, a session that cannot have one is refused",
+    );
+
+    // Preferences say where the logs go, and lock that.
+    await openPreferences(evaluate);
+    await until("the policy's log folder in the preferences", async () =>
+      (await exists(`${PREFERENCES} [data-policy-setting=log_folder]`))
+        ? (
+            await text(
+              `${PREFERENCES} [data-policy-setting=log_folder] [data-policy-value]`,
+            )
+          ).includes(logFolder)
+        : false,
+    );
+    if (
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=session_logs][data-policy-rule=required]`,
+      )) ||
+      (await disabled(logFolderField)) !== true ||
+      (await disabled("[data-log-folder-browse]")) !== true ||
+      !(await exists(`${PREFERENCES} [data-held=log_folder]`))
+    ) {
+      fail("the log folder is not locked in the preferences");
+    }
+    await screenshot("policy-log-folder");
+    await closePreferences(evaluate);
+    await showHost();
+    step("the preferences listed the policy's log folder and locked it");
+
     // A mistake: a notice that stays, and the other rules go on.
     writeFileSync(
       policyFile,
@@ -21276,6 +21349,7 @@ async function organisationPolicy({
   } finally {
     // With its folder: a copy that starts later finds neither.
     rmSync(dirname(policyFile), { recursive: true, force: true });
+    rmSync(logFolder, { force: true });
   }
 
   await until(
@@ -21283,7 +21357,8 @@ async function organisationPolicy({
     async () =>
       !(await report()).set &&
       !(await exists(notice)) &&
-      (await disabled(legacy)) === false,
+      (await disabled(legacy)) === false &&
+      (await disabled(logging)) === false,
   );
   await closeHostEditor(evaluate);
   // The next part starts there; the editor's tab left its neighbour shown.

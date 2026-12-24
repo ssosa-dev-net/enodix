@@ -1,6 +1,6 @@
 New
 
-- An administrator can decide two settings for everybody who uses a computer,
+- An administrator can decide some settings for everybody who uses a computer,
   with one small file that only an administrator can write:
   `C:\Program Files\enodix policy\policy.yaml` on Windows,
   `/etc/enodix/policy.yaml` on Linux. `legacy_crypto: forbidden` keeps every

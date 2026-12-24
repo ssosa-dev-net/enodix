@@ -827,6 +827,10 @@ Both are in **Preferences → Session logs**, and are per computer.
   workspace chose is not used until you say yes: Preferences shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
+- Your **organisation** can decide the folder with a [policy](policy.md#session-logs).
+  Preferences then shows it locked, and your logs are in a folder of your own
+  in it, named after your account. It comes before your own folder and a
+  workspace's. Logs you have already stay where they are.
 - **File name.** A template of text and fields in braces, with `.log` added.
   The fields are `{host}`, `{address}` (without the port), `{protocol}`,
   `{user}` (the device login), `{ticket}`, `{date}` (`2026-11-28`), `{time}`
@@ -890,6 +894,12 @@ writing when the session closed (it waits 3 seconds) is also listed under
 created yet), as a session log not closed; if the disk never answers, that file
 just stops. Turn the header and footer off for a host or a folder with the
 **Log header and footer** setting (`log_header`).
+
+Where your organisation [requires session logs](policy.md#session-logs), it is
+stricter: a session starts only if its log can be written. If the log folder
+cannot be, nothing is sent to the device and the tab says why. What you type
+before the log's file is there waits for it, and the session ends if there is
+no file after 10 seconds. A log that stops later does not end the session.
 
 A session that runs for days does not make one huge file. A log starts a new
 file at midnight (**Log: new file at midnight**, `log_rotate_daily`, on by
@@ -1107,7 +1117,9 @@ leaves out a proxy command's arguments and a text the app types, its hash too.
 
 No setting of a host turns these lines off. **Logging** and **Log what the app
 did** are about the session logs, and others who write the workspace can change
-them.
+them. Without a log folder that can be written a job runs all the same, unless
+your organisation [requires session logs](policy.md#session-logs): then it sends
+nothing until the line that says it started is written.
 
 The check reads the job runs where this computer keeps them and names what is
 wrong as `jobs/<workspace id>/<run>`:
@@ -1159,7 +1171,8 @@ for this once only.
 **Preferences → Session logs** has two places the session logs can go besides
 the log folder. Both are off until you set them, and are settings of this
 computer: a workspace cannot set or suggest one, as the copies hold what the
-logs hold, secrets a device shows included.
+logs hold, secrets a device shows included. Your organisation can decide the
+syslog server with a [policy](policy.md#session-logs); it is then on, and locked.
 
 **Copy logs to** is a folder, for example on a file server. When a session
 ends, its log (the raw one too) is copied there, and then its lines of the
