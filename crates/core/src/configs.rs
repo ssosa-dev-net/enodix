@@ -77,7 +77,8 @@ impl SaveOutcome {
 pub struct Retention {
     /// Keep at most this many versions (at least 1).
     pub keep_versions: Option<u32>,
-    /// Remove versions saved more than this many days ago.
+    /// Remove versions replaced by a newer one more than this many days
+    /// ago, never the one just before the newest (#530).
     pub keep_days: Option<u32>,
 }
 
@@ -113,7 +114,8 @@ pub struct Pruned {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PruneHeld {
     /// The newest version is older than the days kept (a clock ahead, or a
-    /// configuration unchanged that long): every older version would go.
+    /// configuration unchanged that long): every version but the newest two
+    /// would go.
     #[serde(rename_all = "camelCase")]
     NewestTooOld {
         newest_days: i64,
@@ -622,11 +624,14 @@ impl ConfigStore {
     }
 
     /// Removes the versions of `host` that `retention` no longer keeps:
-    /// those beyond the newest `keep_versions`, and those saved more than
-    /// `keep_days` days before now, never the newest, and nothing at all
-    /// for a retention that keeps everything. Only files named like a
-    /// version are considered. A backup calls it after keeping a version,
-    /// with only the retention the user approved
+    /// those beyond the newest `keep_versions`, and those that stopped being
+    /// the host's configuration (the next version was saved) more than
+    /// `keep_days` days before now; never the newest, and nothing at all
+    /// for a retention that keeps everything. The version just before the
+    /// newest never goes for its age, only for the number of versions: it
+    /// is what the last change is compared with (#530). Only files named
+    /// like a version are considered. A backup calls it after keeping a
+    /// version, with only the retention the user approved
     /// ([`crate::approvals::Approvals::allowed_retention`], #357).
     ///
     /// Deleting by age is held (nothing removed for `keep_days`, said in
@@ -741,14 +746,20 @@ impl ConfigStore {
             .collect();
         let mut by_count = Vec::new();
         let mut by_age = Vec::new();
-        for (place, (id, at)) in named.iter().enumerate().skip(1) {
+        for (place, pair) in (1..).zip(named.windows(2)) {
+            // A version's age counts from when the next one replaced it, not
+            // from when it was saved: until then it was the configuration.
+            let [(_, replaced), (id, _)] = pair else {
+                continue;
+            };
             let too_many = retention
                 .keep_versions
                 .is_some_and(|keep| place >= keep.max(1) as usize);
-            let too_old = retention.keep_days.is_some_and(|days| {
-                now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
-                    .is_some_and(|cutoff| *at < cutoff)
-            });
+            let too_old = place > 1
+                && retention.keep_days.is_some_and(|days| {
+                    now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                        .is_some_and(|cutoff| *replaced < cutoff)
+                });
             if too_many {
                 by_count.push(id.clone());
             } else if too_old {

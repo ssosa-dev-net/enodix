@@ -202,8 +202,8 @@ pub struct ExportedSettings {
     pub backup_on_login: bool,
     /// How many config history versions are kept; 0 keeps all.
     pub backup_keep_versions: u32,
-    /// Config history versions older than this many days are deleted; 0
-    /// keeps all.
+    /// Config history versions replaced by a newer one more than this many
+    /// days ago are deleted; 0 keeps all.
     pub backup_keep_days: u32,
     pub environment: Option<Environment>,
     /// Milliseconds.

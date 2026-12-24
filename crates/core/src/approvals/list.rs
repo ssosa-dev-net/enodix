@@ -732,8 +732,8 @@ fn retention(key: &RetentionKey, names: &ApprovalNames) -> Told {
             "versions",
         ),
         RetentionKind::BackupDays => (
-            "Config versions of this host kept here are deleted once older than the \
-             workspace keeps them",
+            "Config versions of this host kept here are deleted once a newer one replaced them \
+             longer ago than the workspace keeps them",
             "days",
         ),
         RetentionKind::LogDays => (
