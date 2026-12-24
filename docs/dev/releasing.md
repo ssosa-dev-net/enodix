@@ -333,9 +333,9 @@ Beside the builds (#175):
 1. On a branch, set the version and the changelog (step 1 of "Each release"
    below), open a pull request and merge it once CI passes.
 2. On a computer of the maintainer's, from the merged `main`: the checks CI
-   cannot run, the containerlab suite (`npm run test:lab`, when the lab is
-   reachable) and the installer check in Windows Sandbox with the previous
-   release (step 4 below, built with `npm run release -- --unsigned`).
+   cannot run, the containerlab suite (`npm run test:lab`, when the
+   gate below asks for it) and the installer check in Windows Sandbox with
+   the previous release (step 4 below, built with `npm run release -- --unsigned`).
 3. If the workflow changed since the last release, try it first: Actions,
    Release, Run workflow, on `main`. It builds and signs every file and
    keeps them as the run's artifacts; it never publishes or attests (only
@@ -382,30 +382,52 @@ computer, for when GitHub's runners are not available.
 
 Decided on 2026-11-28 (ticket #76) after 0.8.0 shipped two regressions that
 a smoke run would have caught, and changed on 2026-12-14: there is no longer
-a wait between the last merge and the tag, and the lab run is needed only
-when the lab is reachable. Nothing is tagged until all of this holds:
+a wait between the last merge and the tag. Since 2026-12-24 (#491) a lab run
+is needed again whenever what it checks has changed: 0.9.0 went out without
+one. Nothing is tagged until all of this holds:
 
 1. **Evidence on record.** On the release's ticket, attached or pasted: the
    green CI run on the commit to be tagged (the smoke test is part of it: the
-   "Smoke test (Windows)" job) and, when the lab is reachable, the output of
-   `npm run test:lab`. When it is not, the ticket says so and names what the
-   lab would have covered (the platforms and areas of the suite); that does
-   not stop the tag. A local `npm run app:build && npm run smoke:hidden` is
-   only needed when that job cannot run or a step needs repeating. A pull
+   "Smoke test (Windows)" job) and the lab run of condition 2. A
+   local `npm run app:build && npm run smoke:hidden` is only needed when that job cannot run or a step needs repeating. A pull
    request that adds or changes a screen adds its smoke steps
    (`scripts/smoke.mjs`) in the same pull request; the release gate counts on
    the smoke job having something to check. The installer checks of step 4 of
    "Each release" go there too.
-2. **Pre-release first.** The workflow publishes every release as a
+2. **A lab run on that commit**, when what it checks has changed since the
+   last one: sessions and logins, jobs, config backups, file transfers, the
+   platform definitions, tunnels, or the SSH library. This lists such changes
+   (`<last>` is the commit in the newest result file):
+
+   ```sh
+   git diff --stat <last> HEAD -- Cargo.toml python/enodix \
+     crates/core/src/{session,job,files,credentials,configs,tunnel,steps} \
+     crates/core/src/{job,files,credentials,configs,tunnel,steps}.rs \
+     crates/core/src/{known_hosts,known_hosts.rs,logging,logging.rs} \
+     crates/core/src/{platform,past_prompt,enrich,keys}.rs
+   ```
+
+   (The new version number in `Cargo.toml` does not count.) If anything else
+   is listed, run `npm run test:lab` on the commit to be tagged and attach its
+   [result file](containerlab.md#the-result-file) to the ticket, or each file
+   if the lab was checked in several runs. A failed check stops the tag.
+
+   If there is a reason to go without a run, the release notes say so, where
+   users see it: before the release pull request, add a changelog fragment
+   under "Changed" that says this version was not checked on real devices,
+   why, and which version was last. The ticket names what the run would have
+   covered. A lab that cannot be reached is such a reason; it is never
+   passed over in silence.
+3. **Pre-release first.** The workflow publishes every release as a
    pre-release (`--prerelease`, never `--latest`), so the updater and
    `releases/latest` do not see it. Promote it (edit the release, untick
    "pre-release", tick "latest") only after the evidence is attached and the
    release has been installed from its files. Then run Distribute.
-3. **No tag mid-wave.** Tag only when the wave of tickets is finished and
-   CI, smoke job included, has passed on that very commit (and one lab run,
-   when the lab is reachable). Any later merge, a fix included, means they
+4. **No tag mid-wave.** Tag only when the wave of tickets is finished and
+   CI, smoke job included, has passed on that very commit (and the lab run,
+   when condition 2 asks for one). Any later merge, a fix included, means they
    are run again.
-4. **Two settings of the repository are not set today**: a required reviewer
+5. **Two settings of the repository are not set today**: a required reviewer
    on the `release` environment, and a tag ruleset on `v*` so that only the
    maintainer can create those tags. They are optional hardening, not a
    condition of a release; a workflow cannot make them (#175, and "What the
@@ -427,8 +449,8 @@ commit overtaken that way has no green run, and the gate refuses it until
 CI is re-run on that commit. It also publishes only pre-releases, and does
 not start Distribute. A run by hand (not a tag) prints the gate's failures
 as warnings and goes on, since it publishes nothing. It cannot tell whether
-the smoke and lab output exist, or whether the wave is over: those are for
-whoever cuts the release.
+the smoke output and the lab's result file exist, or whether the wave is
+over: those are for whoever cuts the release.
 
 ### What the maintainer sets by hand (#175)
 

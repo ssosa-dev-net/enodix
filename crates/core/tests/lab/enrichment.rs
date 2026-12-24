@@ -16,8 +16,9 @@ use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
 
+use super::record::Finding;
 use super::scripts::{self, ScriptWorkspace};
-use super::{Device, Lab};
+use super::{Device, Lab, Outcome};
 
 /// What the check found: lines to print, and failures.
 #[derive(Debug, Default)]
@@ -26,6 +27,48 @@ pub struct Checked {
     pub failures: Vec<String>,
     /// How many devices had their facts filled in.
     pub filled: usize,
+    /// The devices whose facts were asked for.
+    pub devices: Vec<String>,
+}
+
+impl Checked {
+    /// What was found, per device; a failure that names none of them is on
+    /// no one device.
+    pub fn findings(&self) -> Vec<Finding> {
+        let of = |device: &str, failure: &str| {
+            failure
+                .strip_prefix(device)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(".yaml:"))
+        };
+        let mut findings: Vec<Finding> = self
+            .devices
+            .iter()
+            .map(|device| {
+                let failures: Vec<&str> = self
+                    .failures
+                    .iter()
+                    .filter(|failure| of(device, failure))
+                    .map(String::as_str)
+                    .collect();
+                let outcome = if failures.is_empty() {
+                    Outcome::Passed(String::new())
+                } else {
+                    Outcome::Failed(failures.join("; "))
+                };
+                Finding::on(device, outcome)
+            })
+            .collect();
+        findings.extend(
+            self.failures
+                .iter()
+                .filter(|failure| !self.devices.iter().any(|device| of(device, failure)))
+                .map(|failure| Finding {
+                    on: None,
+                    outcome: Outcome::Failed(failure.clone()),
+                }),
+        );
+        findings
+    }
 }
 
 /// Runs the check. `Err`: not checked, and why.
@@ -67,6 +110,10 @@ pub async fn check(lab: &Lab) -> Result<Checked, String> {
             .notes
             .push(format!("{}: NAPALM driver {driver}", device.name));
     }
+    checked.devices = supported
+        .iter()
+        .map(|(device, _)| device.name.clone())
+        .collect();
     let devices: Vec<&Device> = supported.iter().map(|(device, _)| *device).collect();
     let mut prepared = ScriptWorkspace::prepare(lab, &devices, "enrichment").await?;
     let store = prepared.store.clone();

@@ -33,8 +33,8 @@
 # release script takes them out of its environment before it builds and
 # gives them to the signer alone, after the build. The smoke test is
 # part of CI (its "Smoke test (Windows)" job), which the release gate
-# requires green on the tagged commit; the containerlab suite (when the lab
-# is reachable) and the installer checks run on the maintainer's computer
+# requires green on the tagged commit; the containerlab suite (when what it
+# checks has changed) and the installer checks run on the maintainer's computer
 # before the tag is pushed.
 name: Release
 

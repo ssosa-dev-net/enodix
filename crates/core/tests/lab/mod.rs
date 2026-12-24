@@ -24,12 +24,14 @@ pub mod enrichment;
 pub mod files;
 pub mod legacy;
 pub mod logins;
+pub mod record;
 pub mod scripts;
 pub mod tunnel_ports;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enodix_core::configs::{ConfigStore, SaveOutcome};
@@ -54,6 +56,8 @@ use regex::Regex;
 use serde::Deserialize;
 use tempfile::TempDir;
 
+use record::Finding;
+
 /// Names the lab file. When it is not set, `lab/lab.yaml` at the repository
 /// root is used if it exists.
 pub const CONFIG_ENV: &str = "ENODIX_LAB_CONFIG";
@@ -67,8 +71,8 @@ const WRONG_PASSWORD: &str = "enodix-lab-wrong-password";
 /// How long output must stay quiet after it ends with the prompt.
 pub const SETTLE: Duration = Duration::from_millis(300);
 
-/// What the suite prints when no lab is configured.
-pub const SKIP_MESSAGE: &str = "containerlab suite SKIPPED: no lab configured. \
+/// What every lab test fails with when no lab is configured.
+pub const NO_LAB_MESSAGE: &str = "containerlab suite NOT RUN: no lab configured. \
 Set ENODIX_LAB_CONFIG to a lab file, or create lab/lab.yaml (not committed) \
 from lab/lab.example.yaml; see docs/dev/containerlab.md.";
 
@@ -84,7 +88,7 @@ pub fn default_config_path() -> PathBuf {
 }
 
 /// The lab file to use: the one `env_value` names (it must exist), else
-/// `default` if it exists, else `None` (the suite is skipped).
+/// `default` if it exists, else `None` (there is no lab).
 pub fn locate(env_value: Option<&str>, default: &Path) -> Result<Option<PathBuf>, String> {
     match env_value.map(str::trim).filter(|value| !value.is_empty()) {
         Some(named) => {
@@ -102,8 +106,8 @@ pub fn locate(env_value: Option<&str>, default: &Path) -> Result<Option<PathBuf>
     }
 }
 
-/// The lab this process is configured for: `Ok(None)` when there is none
-/// (skip), an error when one is configured but cannot be used (fail).
+/// The lab this process is configured for: `Ok(None)` when there is none,
+/// an error when one is configured but cannot be used.
 pub fn from_environment() -> Result<Option<Lab>, String> {
     let env_value = std::env::var(CONFIG_ENV).ok();
     let Some(path) = locate(env_value.as_deref(), &default_config_path())? else {
@@ -149,6 +153,8 @@ struct Defaults {
     setup: &'static [&'static str],
     command: Option<&'static str>,
     expect: Option<&'static str>,
+    /// The version in the output of `command`, as its first group.
+    version: Option<&'static str>,
     large_command: Option<&'static str>,
     large_min_bytes: usize,
     size_command: Option<&'static str>,
@@ -179,6 +185,7 @@ impl Platform {
             setup: &[],
             command: None,
             expect: None,
+            version: None,
             large_command: None,
             large_min_bytes: 0,
             size_command: None,
@@ -198,6 +205,7 @@ impl Platform {
                 setup: &[],
                 command: Some("show version"),
                 expect: Some(r"(?i)software version"),
+                version: Some(r"(?im)^\s*software version\s*:\s*v?(\S+)"),
                 // Megabytes, but generated slowly enough that the device
                 // rarely fills the flow-control window.
                 large_command: Some("info detail from state /"),
@@ -219,6 +227,7 @@ impl Platform {
                 setup: &["terminal length 0"],
                 command: Some("show version"),
                 expect: Some(r"(?i)arista"),
+                version: Some(r"(?im)^\s*software image version\s*:\s*(\S+)"),
                 // Needs privilege 15 (the topology's `aaa authorization exec
                 // default local`).
                 large_command: Some("show running-config all"),
@@ -238,6 +247,7 @@ impl Platform {
                 setup: &[],
                 command: Some("vtysh -c 'show version'"),
                 expect: Some(r"FRRouting"),
+                version: Some(r"FRRouting\s+(\d\S*)"),
                 large_command: Some("seq 1 100000"),
                 large_min_bytes: 500_000,
                 size_command: Some("stty size"),
@@ -253,6 +263,7 @@ impl Platform {
                 setup: &["terminal length 0"],
                 command: Some("show version"),
                 expect: Some(r"FRRouting"),
+                version: Some(r"FRRouting\s+(\d\S*)"),
                 exit: Some("exit"),
                 definition: Some("frr"),
                 config_end: Some(r"^end$"),
@@ -266,6 +277,7 @@ impl Platform {
                 setup: &["terminal length 0"],
                 command: Some("show version"),
                 expect: Some(r"(?i)cisco ios"),
+                version: Some(r"(?i)\bversion\s+(\d[^\s,]*)"),
                 large_command: Some("show running-config all"),
                 large_min_bytes: 32 * 1024,
                 exit: Some("exit"),
@@ -282,6 +294,7 @@ impl Platform {
                 setup: &["terminal length 0"],
                 command: Some("show version"),
                 expect: Some(r"(?i)nx-os"),
+                version: Some(r"(?im)^\s*(?:nxos|system):\s+version\s+(\S+)"),
                 large_command: Some("show running-config all"),
                 large_min_bytes: 32 * 1024,
                 exit: Some("exit"),
@@ -297,6 +310,7 @@ impl Platform {
                 setup: &["set cli screen-length 0"],
                 command: Some("show version"),
                 expect: Some(r"(?i)junos"),
+                version: Some(r"(?im)^\s*junos:\s*(\S+)"),
                 exit: Some("exit"),
                 definition: Some("junos"),
                 config_end: Some(r"^set "),
@@ -321,6 +335,9 @@ struct LabFile {
     legacy_nodes: Vec<legacy::LegacyFile>,
     #[serde(default)]
     login_nodes: Vec<logins::LoginFile>,
+    /// The checks this lab does not make, by name, each with the reason.
+    #[serde(default)]
+    left_out: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +373,9 @@ struct DeviceFile {
     setup: Option<Vec<String>>,
     command: Option<String>,
     expect: Option<String>,
+    /// Where the output of `command` has the version: a pattern with one
+    /// group.
+    version: Option<String>,
     large_command: Option<String>,
     large_min_bytes: Option<usize>,
     size_command: Option<String>,
@@ -407,6 +427,9 @@ pub struct Lab {
     /// The nodes whose logins ask a question (#85), checked by [`logins`]
     /// and by no other check.
     pub logins: Vec<logins::LoginNode>,
+    /// The checks left out on purpose, by name, and why. Any other check
+    /// that runs on no device fails.
+    pub left_out: BTreeMap<String, String>,
 }
 
 pub struct LabJumpHost {
@@ -445,6 +468,8 @@ pub struct Device {
     pub command: String,
     /// Must match somewhere in the command's output.
     pub expect: Regex,
+    /// The version in that output, as its first group (the result file).
+    pub version: Option<Regex>,
     /// A command with a lot of output, and the least it must print.
     pub large: Option<(String, usize)>,
     /// A command that prints the terminal size, and its output as a
@@ -492,6 +517,12 @@ impl Device {
     /// The device's host id in the suite's workspace.
     pub fn host_id(&self) -> HostId {
         HostId::new(format!("{}.yaml", self.name))
+    }
+
+    /// The version in `output`, what [`Device::command`] printed.
+    pub fn version_in(&self, output: &str) -> Option<String> {
+        let found = self.version.as_ref()?.captures(output)?.get(1)?;
+        Some(found.as_str().to_owned())
     }
 
     /// The host id of the same device driven by its definition with no
@@ -550,6 +581,18 @@ impl Lab {
         let file: LabFile = serde_norway::from_str(text).map_err(|error| error.to_string())?;
         if file.devices.is_empty() && file.legacy_nodes.is_empty() && file.login_nodes.is_empty() {
             return Err("it lists no devices".into());
+        }
+        for (check, why) in &file.left_out {
+            let checks = record::all_checks();
+            if !checks.contains(&check.as_str()) {
+                return Err(format!(
+                    "`left_out` names {check:?}; the checks are: {}",
+                    checks.join(", ")
+                ));
+            }
+            if why.trim().is_empty() {
+                return Err(format!("`left_out` gives no reason for {check:?}"));
+            }
         }
         let secret = |value: Option<String>, named: Option<String>, fallback: &str, what: &str| {
             if let Some(value) = value {
@@ -640,6 +683,17 @@ impl Lab {
             let expect = required(device.expect, defaults.expect, "expect")?;
             let expect = Regex::new(&expect)
                 .map_err(|error| format!("device {name}: bad `expect` pattern: {error}"))?;
+            let version = device
+                .version
+                .or_else(|| defaults.version.map(str::to_owned))
+                .map(|pattern| match Regex::new(&pattern) {
+                    Ok(regex) if regex.captures_len() == 2 => Ok(regex),
+                    Ok(_) => Err(format!(
+                        "device {name}: the `version` pattern needs one group, the version"
+                    )),
+                    Err(error) => Err(format!("device {name}: bad `version` pattern: {error}")),
+                })
+                .transpose()?;
             let exit = required(device.exit, defaults.exit, "exit")?;
             let password = if device.agent == Some(true) {
                 if device.password.is_some() || device.password_env.is_some() {
@@ -806,6 +860,7 @@ impl Lab {
                     .unwrap_or_else(|| defaults.setup.iter().map(|s| (*s).to_owned()).collect()),
                 command,
                 expect,
+                version,
                 large,
                 size,
                 exit,
@@ -842,6 +897,7 @@ impl Lab {
             devices,
             legacy: legacy_nodes,
             logins,
+            left_out: file.left_out,
         })
     }
 }
@@ -859,6 +915,8 @@ pub struct LabRun {
     temp: TempDir,
     workspace: Workspace,
     store: MemoryStore,
+    /// The version each device reported, by device.
+    versions: Mutex<BTreeMap<String, String>>,
 }
 
 impl LabRun {
@@ -1064,7 +1122,13 @@ credential_profile: {}
             temp,
             workspace,
             store,
+            versions: Mutex::default(),
         })
+    }
+
+    /// The version each device reported so far, by device.
+    pub fn versions(&self) -> BTreeMap<String, String> {
+        self.versions.lock().unwrap().clone()
     }
 
     /// The SSH target the app would use for `device`, jump host included.
@@ -1267,6 +1331,8 @@ pub struct Results {
     pub checked: usize,
     /// The failures, as `device: check: reason` lines.
     pub failures: Vec<String>,
+    /// Every result, in the order the checks ran.
+    pub findings: Vec<Finding>,
 }
 
 /// Runs every check on every device, printing each result.
@@ -1274,6 +1340,7 @@ pub async fn run_checks(run: &LabRun, checks: &[Check]) -> Results {
     let mut results = Results {
         checked: 0,
         failures: Vec::new(),
+        findings: Vec::new(),
     };
     for device in &run.lab.devices {
         for check in checks {
@@ -1303,6 +1370,7 @@ pub async fn run_checks(run: &LabRun, checks: &[Check]) -> Results {
                         .push(format!("{}: {}: {why}", device.name, check.name()));
                 }
             }
+            results.findings.push(Finding::on(&device.name, outcome));
         }
     }
     results
@@ -1984,6 +2052,13 @@ async fn login_and_command(run: &LabRun, device: &Device) -> Result<String, Stri
             device.command,
             device.expect.as_str()
         ));
+    }
+    if let Some(version) = device.version_in(&output) {
+        eprintln!("[lab] {}: version {version}", device.name);
+        run.versions
+            .lock()
+            .unwrap()
+            .insert(device.name.clone(), version);
     }
     session.exit(&device.exit).await?;
     let used = algorithms.last().expect("one connection at least");

@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::record::Finding;
 use super::scripts::{self, ScriptWorkspace};
-use super::{Device, Lab, Platform};
+use super::{Device, Lab, Outcome, Platform};
 
 /// What one check of the script reported.
 #[derive(Debug, Deserialize)]
@@ -27,6 +28,22 @@ pub struct Reported {
     /// `passed`, `failed` or `not checked`.
     pub result: String,
     pub detail: String,
+}
+
+impl Reported {
+    pub fn finding(&self) -> Finding {
+        let why = format!("{}: {}", self.check, self.detail);
+        let outcome = match self.result.as_str() {
+            "passed" => Outcome::Passed(why),
+            "not checked" => Outcome::NotApplicable(why),
+            _ => Outcome::Failed(why),
+        };
+        Finding {
+            // The host's id is its file's name.
+            on: (self.host != "-").then(|| self.host.trim_end_matches(".yaml").to_owned()),
+            outcome,
+        }
+    }
 }
 
 /// Runs the script. `Err`: nothing was checked, and why.
