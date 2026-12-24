@@ -18,9 +18,9 @@
     <span>
       Closed with the workspace {names[0]}: {leftBehind.current.closed.join(
         ", ",
-      )}. {leftBehind.current.closed.length === 1 ? "It was" : "They were"} for the
-      hosts and logins of {names[0]}, not those of {names[1]}. Open {names[0]} again
-      to go on there.
+      )}. {leftBehind.current.closed.length === 1 ? "It" : "They"} belonged to
+      {names[0]}, whose hosts and logins are not those of {names[1]}. Open {names[0]}
+      again to go on there.
     </span>
     <button
       type="button"

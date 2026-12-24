@@ -9,12 +9,12 @@ use enodix_core::script_sessions::ScriptSessions;
 use enodix_core::session::{SessionId, SessionManager, SessionRecords};
 use enodix_core::steps::{Permission, RunEvent, StepRuns, StepsPlan};
 use enodix_core::template::Variables;
-use enodix_core::workspace::{Environment, ExpandError};
+use enodix_core::workspace::{Environment, ExpandError, MadeFor};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::State;
 
-use crate::{read, session_windows, Shell, Tabs, UserPreferences};
+use crate::{read_of, session_windows, Shell, Tabs, UserPreferences};
 
 /// The steps of a snippet as the confirmation shows them.
 #[derive(Serialize)]
@@ -58,12 +58,13 @@ type Planned = (
 fn plan(
     shell: &Shell,
     records: &SessionRecords,
+    workspace: &MadeFor,
     id: u64,
     name: &str,
     answers: BTreeMap<String, String>,
 ) -> Result<Planned, String> {
     let answers: Variables = answers.into_iter().collect();
-    read(shell, |workspace| {
+    read_of(shell, workspace, |workspace| {
         let host = session_windows::snippet_host(records, workspace, id);
         let safety = records.paste_safety(SessionId(id), Some(workspace));
         let guard = records.command_guard(SessionId(id), Some(workspace));
@@ -83,11 +84,12 @@ pub(super) fn steps_preview(
     records: State<'_, SessionRecords>,
     preferred: State<'_, UserPreferences>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
 ) -> Result<StepsPreview, String> {
-    let (planned, safety, guard) = plan(&shell, &records, id, &name, answers)?;
+    let (planned, safety, guard) = plan(&shell, &records, &workspace, id, &name, answers)?;
     match planned {
         Ok(plan) => Ok(StepsPreview::Ready {
             preview: plan.preview(),
@@ -131,6 +133,7 @@ pub(super) async fn steps_start(
     tabs: State<'_, Tabs>,
     runs: State<'_, StepRuns>,
     scripts: State<'_, ScriptSessions>,
+    workspace: MadeFor,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
@@ -138,7 +141,7 @@ pub(super) async fn steps_start(
     confirmed: bool,
     on_event: Channel<RunEvent>,
 ) -> Result<(), String> {
-    let (planned, safety, guard) = plan(&shell, &records, id, &name, answers)?;
+    let (planned, safety, guard) = plan(&shell, &records, &workspace, id, &name, answers)?;
     let plan = planned.map_err(|error| error.to_string())?;
     let in_group = tabs.lock().member_showing(SessionId(id)).is_some();
     let permission = permission(&preferred, safety, guard, previewed, confirmed, in_group);

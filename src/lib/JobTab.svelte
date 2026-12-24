@@ -42,7 +42,7 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
-  import { inventory, workspaceHere } from "./inventory.svelte";
+  import { inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
   import { preferences } from "./preferences.svelte";
@@ -63,10 +63,9 @@
   }
 
   let { subject, onclose }: Props = $props();
-  /** The workspace it was opened in (#518). */
-  const workspace = workspaceHere();
-
   const draft = untrack(() => jobDrafts[subject]);
+  /** The workspace it was asked for in (#518). */
+  const workspace = draft.workspace;
   const target = draft.target;
   const label = draft.label;
 

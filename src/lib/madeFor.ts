@@ -15,10 +15,13 @@ function workspaceName(root: string): string {
 }
 
 /** Two workspaces, given by their roots, as they are called on screen: by
- * their folders' names, or by their paths when those are the same. */
+ * their folders' names, or by their paths when those are the same but for
+ * their case. */
 export function tellApart(one: string, other: string): [string, string] {
   const names: [string, string] = [workspaceName(one), workspaceName(other)];
-  return names[0] === names[1] ? [one, other] : names;
+  return names[0].toLowerCase() === names[1].toLowerCase()
+    ? [one, other]
+    : names;
 }
 
 /**

@@ -794,7 +794,7 @@
     }
     if (expansion.kind === "steps") {
       // Run on this session alone, the device waited for (#23).
-      const refused = await terminal.runSteps(name, answers);
+      const refused = await terminal.runSteps(workspace, name, answers);
       if (refused) error = `Cannot run ${name}: ${refused}.`;
       return;
     }

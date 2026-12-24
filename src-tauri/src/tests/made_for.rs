@@ -53,7 +53,7 @@ const NAMES_NOTHING: [&str; 27] = [
 
 /// The commands with other arguments that say no workspace, and why each
 /// is safe without.
-const SAY_NO_WORKSPACE: [(&str, &[&str]); 10] = [
+const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
     (
         "their argument says it: `ConnectTarget`, `LayoutEdit`",
         &["session_open", "log_ticket_needed", "layout_edit"],
@@ -93,10 +93,6 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 10] = [
             "paste_plan_sessions",
             "paste_wait_line",
         ],
-    ),
-    (
-        "a snippet with steps for one session: it runs only as it was shown, by its digest",
-        &["steps_preview", "steps_start"],
     ),
     (
         "about an open connection, to the device it was opened to",
@@ -521,6 +517,14 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         "snippet_save",
         json!({ "previous": null, "snippet": { "name": "Reload", "text": "reload" } }),
     );
+    // A snippet with steps, picked for a session still open from before.
+    let steps = json!({ "id": 1, "name": "Reload", "answers": {} });
+    twins.refuses("steps_preview", steps.clone());
+    let mut shown = steps;
+    shown["previewed"] = json!("the digest of what the first one's does");
+    shown["confirmed"] = json!(true);
+    shown["onEvent"] = on_event;
+    twins.refuses("steps_start", shown);
     twins.refuses(
         "highlight_rule_save",
         json!({ "previous": null, "rule": {

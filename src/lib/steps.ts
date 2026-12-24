@@ -66,21 +66,30 @@ export type RunEvent =
   | { kind: "answered"; index: number; question: string }
   | { kind: "ended"; end: RunEnd; message: string };
 
+/** What the steps of the snippet `name` of the workspace `workspace` (by its
+ * root) will do on the session `id`; refused once another one is open. */
 export function stepsPreview(
+  workspace: string,
   id: number,
   name: string,
   answers: Record<string, string>,
 ) {
-  return invoke<StepsPreview>("steps_preview", { id, name, answers });
+  return invoke<StepsPreview>("steps_preview", {
+    workspace,
+    id,
+    name,
+    answers,
+  });
 }
 
 /**
  * Runs the steps of the snippet `name` on the session `id`, as previewed
  * (`previewed`: the preview's digest; steps that changed since are
  * refused); `confirmed`: the user said yes to the preview (refused
- * otherwise where the preview asks).
+ * otherwise where the preview asks). `workspace` as for the preview.
  */
 export function startSteps(
+  workspace: string,
   id: number,
   name: string,
   answers: Record<string, string>,
@@ -91,6 +100,7 @@ export function startSteps(
   const onEvent = new Channel<RunEvent>();
   onEvent.onmessage = onevent;
   return invoke<void>("steps_start", {
+    workspace,
     id,
     name,
     answers,

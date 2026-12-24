@@ -106,6 +106,7 @@ for (const [kind, step] of [
     shell.answer("job_plan", () => planned(2, step, true));
     shell.answer("platform_approve", () => null);
     const subject = addDraft({
+      workspace: "/ws",
       kind,
       target: { kind: "folder", path: "" },
       label: "lab",
@@ -163,6 +164,7 @@ test("the approve box writes out invisible characters of the definition's name (
   const definition = { ...MINE.definition, name };
   plan.unapprovedPlatforms = [{ ...MINE, definition }];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -199,6 +201,7 @@ test("pre-flight says which error rule applies to each snippet host (#156)", asy
     },
   ];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -232,6 +235,7 @@ test("pre-flight shows each host's times and where they come from, and sets the 
   ];
   shell.answer("job_plan", () => planned(2, SNIPPET, true));
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -278,6 +282,7 @@ test("hosts at once set on a new job survive a replan and are saved (#157)", asy
   shell.answer("saved_job_secret_answers", () => []);
   shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -326,6 +331,7 @@ test("a saved job whose hosts at once equal the default keeps them when saved ag
   shell.answer("saved_job_secret_answers", () => []);
   shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -384,6 +390,7 @@ function withLines(): ShownPlan {
 
 function mountPlan(plan: ShownPlan) {
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -496,6 +503,7 @@ test("a file job's pre-flight says which hosts are checked on the device and why
     },
   ];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "file",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -577,6 +585,7 @@ test("pre-flight marks a host reached over telnet as unencrypted (#134)", async 
     { ...plan.hosts[0], id: "old.yaml", name: "old", protocol: "telnet" },
   ];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -615,6 +624,7 @@ test("pre-flight names a serial console's port and whether it logs out (#134)", 
     },
   ];
   const subject = addDraft({
+    workspace: "/ws",
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -682,6 +692,7 @@ test("a fetch job asks for the path and folder, plans them, and shows where each
   ];
   shell.answer("job_plan", () => plan);
   const subject = addDraft({
+    workspace: "/ws",
     kind: "fetch",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -759,6 +770,7 @@ test("a snippet with steps shows its steps and how each host runs them, and pre-
     ];
     shell.answer("job_plan", () => plan);
     const subject = addDraft({
+      workspace: "/ws",
       kind: "snippet",
       target: { kind: "folder", path: "" },
       label: "lab",

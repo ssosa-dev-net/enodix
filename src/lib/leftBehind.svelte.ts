@@ -12,7 +12,7 @@ const open = new Set<Words>();
 
 /**
  * This component's form closes with the workspace it is for. `words` names
- * it as the notice does (`the form “Edit admin” in Credentials`), or is null
+ * it as the notice does (`“Edit admin” in Credentials`), or is null
  * while none is open. Call during component setup.
  */
 export function closesWithWorkspace(words: Words) {

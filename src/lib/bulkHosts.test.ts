@@ -90,7 +90,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function show() {
+/** Shows the view; `onopened`: called after each host it connects to. */
+function show(onopened: () => void = () => {}) {
   components.push(
     mount(HostsView, {
       target: document.body,
@@ -98,6 +99,7 @@ function show() {
         onopen: () => {},
         onconnect: (chosen: Host) => {
           opened.push(chosen.id);
+          onopened();
         },
         ondetails: () => {},
       },
@@ -204,6 +206,22 @@ describe("connecting to a selection", () => {
     });
     expect(inventory.dialog).toBeNull();
     expect(opened).toEqual(["Madrid/r1.yaml", "Madrid/r2.yaml"]);
+  });
+
+  test("stops where another workspace opens, and says so", async () => {
+    shell.answer("hosts_connect_plan", () => PLAN);
+    show(() => setWorkspace({ ...view(TREE), root: "C:/lab" }));
+    selectSeveral(["Madrid/r2.yaml", "Madrid/r1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("connect-all");
+    await settle();
+
+    // The one opened has a Madrid/r2.yaml too: another device.
+    expect(opened).toEqual(["Madrid/r1.yaml"]);
+    expect(inventory.editError).toBe(
+      "r2 (Madrid/r2.yaml), not connected yet, belongs to the workspace ws, but " +
+        "lab is open now. Open ws first.",
+    );
   });
 
   test("a folder asks the core for every host of the folder", async () => {

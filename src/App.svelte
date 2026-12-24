@@ -2132,7 +2132,7 @@
     }
     // Reopening the same workspace leaves everything where it is.
     const left = current && next.root !== current.root ? current.root : null;
-    const closed = left === null ? [] : closingWithWorkspace();
+    const closing = left === null ? [] : closingWithWorkspace();
     if (choice === "close" && left !== null) {
       for (const tab of tabs)
         await edit({ kind: "closeTab", tab }, undefined, false);
@@ -2150,7 +2150,12 @@
     if (left !== null) {
       // Saved or discarded above; what is left belongs to no host now.
       revertAll();
-      await closeLeftBehind();
+      for (const tab of closedTabs)
+        await edit({ kind: "closeTab", tab }, undefined, false);
+      // Until here the page showed the workspace left, and could open a
+      // form for it: nothing is waited for from here on.
+      const closed = [...new Set([...closing, ...closingWithWorkspace()])];
+      closeLeftBehind();
       leftBehind.current =
         closed.length > 0 ? { left, opened: next.root, closed } : null;
     }
@@ -2161,7 +2166,7 @@
     return null;
   }
 
-  /** What `closeLeftBehind` is about to close, as the notice names it. */
+  /** What closes with the workspace shown, as the notice names it. */
   function closingWithWorkspace(): string[] {
     const closing: string[] = [];
     if (closedTabs.length === 1)
@@ -2180,14 +2185,14 @@
   }
 
   /**
-   * Closes what was made for the workspace just left (#518): the closed
-   * tabs of its restored layout, the login form in the connect view, the
-   * question or the menu open. They name hosts and logins that the one
-   * opened can have too, for other devices. The forms of the side view and
-   * of the Platforms and Highlight rules tabs start afresh as it shows
-   * (`{#key}`); the core refuses what slips through.
+   * Closes what was made for the workspace just left (#518), once the
+   * closed tabs of its restored layout are: the login form in the connect
+   * view, the question or the menu open. They name hosts and logins that
+   * the one opened can have too, for other devices. The forms of the side
+   * view and of the Platforms and Highlight rules tabs start afresh as it
+   * shows (`{#key}`); the core refuses what slips through.
    */
-  async function closeLeftBehind() {
+  function closeLeftBehind() {
     view = { kind: "quick" };
     asking = null;
     tabMenu = null;
@@ -2195,8 +2200,6 @@
     inventory.dialog = null;
     inventory.palette = false;
     forgetProfiles();
-    for (const tab of closedTabs)
-      await edit({ kind: "closeTab", tab }, undefined, false);
   }
 
   /**
@@ -2492,11 +2495,7 @@
     }
     // Another workspace opened meanwhile: nothing is asked for a host it
     // does not have, or has as another device (#518).
-    const shown = inventory.workspace?.root ?? null;
-    if (shown !== workspace) {
-      inventory.editError = belongsElsewhere(host.name, workspace, shown);
-      return false;
-    }
+    if (leftMeanwhile(workspace, host.name)) return false;
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;
@@ -2530,6 +2529,15 @@
       protocol,
       missingProfile,
     });
+    return true;
+  }
+
+  /** Whether another workspace than `workspace` is open, where `what` is
+   * another device or none (#518); it is said then. */
+  function leftMeanwhile(workspace: string, what: string): boolean {
+    const shown = inventory.workspace?.root ?? null;
+    if (shown === workspace) return false;
+    inventory.editError = belongsElsewhere(what, workspace, shown);
     return true;
   }
 
@@ -2617,18 +2625,11 @@
   // SSH agent did not work. Only for a host of the open workspace.
   void onMainWindowRequest(async (request) => {
     const { workspace } = request;
-    const shown = inventory.workspace;
     // Asked before another workspace opened: its host of that id is
     // another device (#518).
-    if (shown?.root !== workspace) {
-      inventory.editError = belongsElsewhere(
-        request.record?.name ?? request.host,
-        workspace,
-        shown?.root ?? null,
-      );
-      return;
-    }
-    const host = findHost(shown.tree, request.host);
+    if (leftMeanwhile(workspace, request.record?.name ?? request.host)) return;
+    const tree = inventory.workspace?.tree;
+    const host = tree && findHost(tree, request.host);
     if (!host) {
       inventory.editError = `${request.record?.name ?? "The session"}: its host is not in the open workspace.`;
       return;
@@ -2660,6 +2661,7 @@
     } catch {
       // The profiles cannot be read: log in by hand.
     }
+    if (leftMeanwhile(workspace, host.name)) return;
     await showConnectView({
       kind: "prompt",
       workspace,
@@ -2727,7 +2729,7 @@
       // (`??` took the null for one, and every run said it could not start).
       const terminal = terminals[tab];
       const refused = terminal
-        ? await terminal.runSteps(name, answers)
+        ? await terminal.runSteps(workspace, name, answers)
         : "the session is no longer connected";
       if (refused) inventory.editError = `Cannot run ${name}: ${refused}.`;
       return;
@@ -3435,7 +3437,7 @@
           >
             {#if view.kind === "moved"}
               {@const { workspace, host, protocol, changes } = view}
-              {#key host.id}
+              {#key `${workspace}\n${host.id}`}
                 <AddressCheck
                   {changes}
                   ongo={() =>
@@ -3454,7 +3456,7 @@
               {/key}
             {:else if view.kind === "prompt"}
               {@const { workspace, host, protocol } = view}
-              {#key host.id}
+              {#key `${workspace}\n${host.id}`}
                 <CredentialsPrompt
                   {workspace}
                   {host}

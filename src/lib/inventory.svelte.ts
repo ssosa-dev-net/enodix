@@ -15,7 +15,7 @@ import {
   type SavedJob,
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
-import { kindOf } from "./jobTabs.svelte";
+import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { belongsElsewhere } from "./madeFor";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
@@ -152,19 +152,28 @@ export function onHostsMoved(listener: HostsMovedListener): () => void {
 
 /**
  * Opens a job tab running a snippet on `target`, called `label`; at the
- * pre-flight of `planned` if given (whatever its step).
+ * pre-flight of `planned` if given (whatever its step), planned in the
+ * workspace `workspace`.
  */
 export function openJob(
   target: JobTarget,
   label: string,
   planned: ShownPlan | null = null,
+  workspace: string = workspaceHere(),
 ) {
   openJobTab({
     kind: planned ? kindOf(planned) : "snippet",
+    workspace,
     target,
     label,
     planned,
   });
+}
+
+/** Opens a job tab of `kind`, not planned yet, for the workspace open now. */
+function openNewJob(kind: JobKind, target: JobTarget, label: string) {
+  const workspace = workspaceHere();
+  openJobTab({ kind, workspace, target, label, planned: null });
 }
 
 /**
@@ -172,27 +181,27 @@ export function openJob(
  * of `target`'s hosts from their devices.
  */
 export function openEnrich(target: JobTarget, label: string) {
-  openJobTab({ kind: "enrich", target, label, planned: null });
+  openNewJob("enrich", target, label);
 }
 
 /** Opens a job tab running a Python script for `target`'s hosts. */
 export function openScript(target: JobTarget, label: string) {
-  openJobTab({ kind: "script", target, label, planned: null });
+  openNewJob("script", target, label);
 }
 
 /** Opens a job tab sending a local file to `target`'s hosts. */
 export function openSendFile(target: JobTarget, label: string) {
-  openJobTab({ kind: "file", target, label, planned: null });
+  openNewJob("file", target, label);
 }
 
 /** Opens a job tab fetching a file from each of `target`'s hosts. */
 export function openFetchFile(target: JobTarget, label: string) {
-  openJobTab({ kind: "fetch", target, label, planned: null });
+  openNewJob("fetch", target, label);
 }
 
 /** Opens a job tab backing up the configs of `target`'s hosts. */
 export function openBackup(target: JobTarget, label: string) {
-  openJobTab({ kind: "backup", target, label, planned: null });
+  openNewJob("backup", target, label);
 }
 
 /** What a job tab calls `target` (a folder, a saved filter, a host). */
@@ -269,8 +278,9 @@ export function removeJob(name: string) {
  * step or target no longer exists.
  */
 export async function runSavedJob(name: string) {
-  const { target, plan } = await planSavedJob(workspaceHere(), name);
-  openJob(target, jobTargetLabel(target), plan);
+  const workspace = workspaceHere();
+  const { target, plan } = await planSavedJob(workspace, name);
+  openJob(target, jobTargetLabel(target), plan, workspace);
 }
 
 /** Opens the config history of the host `id` in its tab (one per host). */

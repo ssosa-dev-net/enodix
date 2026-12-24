@@ -315,7 +315,7 @@
     if (!id || !entry) return;
     return attempt(async () => {
       const { target, plan } = await planAgain(workspace, id);
-      openJob(target, targetLabel(entry), plan);
+      openJob(target, targetLabel(entry), plan, workspace);
     });
   }
 

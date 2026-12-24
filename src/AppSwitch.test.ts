@@ -7,10 +7,17 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import App from "./App.svelte";
 import { leftBehind } from "./lib/leftBehind.svelte";
-import { setWorkspace } from "./lib/inventory.svelte";
+import { inventory, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { preferences, type SideView } from "./lib/preferences.svelte";
-import { fakeShell, settle, type FakeShell } from "./test/shell";
+import {
+  opened,
+  fakeShell,
+  sessionEvents,
+  settle,
+  type FakeShell,
+  type SessionChannels,
+} from "./test/shell";
 import { workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
@@ -142,13 +149,17 @@ async function switchToB() {
   await settled();
   await click(`[data-workspace="${B}"]`);
   await settled();
+  // Asked about first: the session goes on.
+  if (find("[data-confirm-switch]")) await click("[data-switch=keep]");
   expect(shell.called("workspace_open").at(-1)?.args.path).toBe(B);
 }
 
 const notice = () =>
   find("[data-left-behind]")?.textContent?.replace(/\s+/g, " ").trim();
 
-test("the closed tabs of a restored layout close with their workspace", async () => {
+/** Starts with the layout kept for the first workspace restored: a closed
+ * tab of its host. */
+async function startRestored() {
   shell.answer("layout_offer", () => ({
     tabs: 1,
     panes: 1,
@@ -168,6 +179,10 @@ test("the closed tabs of a restored layout close with their workspace", async ()
   }));
   await start();
   await click("[data-layout-restore]");
+}
+
+test("the closed tabs of a restored layout close with their workspace", async () => {
+  await startRestored();
   expect(shell.called("layout_restore")[0].args.workspace).toBe(A);
   expect(find("[data-connect-all]")).not.toBeNull();
 
@@ -179,34 +194,22 @@ test("the closed tabs of a restored layout close with their workspace", async ()
   expect(find("[data-connect-all]")).toBeNull();
   expect(find("[data-closed-tab]")).toBeNull();
   expect(notice()).toBe(
-    "Closed with the workspace site-a: the closed tab core-sw1. It was for the " +
-      "hosts and logins of site-a, not those of site-b. Open site-a again to go " +
-      "on there.",
+    "Closed with the workspace site-a: the closed tab core-sw1. It belonged to " +
+      "site-a, whose hosts and logins are not those of site-b. Open site-a again " +
+      "to go on there.",
   );
   await click("[data-left-behind-dismiss]");
   expect(notice()).toBeUndefined();
 });
 
 test("Connect all names the workspace whose tabs it connects", async () => {
-  shell.answer("layout_offer", () => ({ tabs: 1, panes: 1, names: ["r"] }));
-  shell.answer("layout_restore", () => ({
-    layout: layout(2, [1]),
-    tabs: [
-      {
-        tab: 1,
-        saved: { kind: "host", host: HOST, protocol: "own", name: "core-sw1" },
-        production: false,
-      },
-    ],
-    released: [],
-    dropped: 0,
-  }));
   shell.answer("layout_connect_restored", () => {
     throw "this belongs to the workspace site-a, but site-b is open now";
   });
-  await start();
-  await click("[data-layout-restore]");
-  // The core has another one open: a switch this page does not show yet.
+  await startRestored();
+  // Another one is open, and the tabs are still there.
+  setWorkspace(view(B));
+  await settled();
   await click("[data-connect-all]");
 
   expect(shell.called("layout_connect_restored")[0].args.workspace).toBe(A);
@@ -258,6 +261,121 @@ test("a host asked about before the switch gets no login form after it", async (
   expect(document.body.textContent).toContain(
     "core-sw1 belongs to the workspace site-a, but site-b is open now. Open site-a first.",
   );
+});
+
+test("a login form that opens during the switch closes with it", async () => {
+  await startRestored();
+  let login!: (login: unknown) => void;
+  shell.answer("host_login", () => new Promise((give) => (login = give)));
+  find(`[data-item="host"][data-path="${HOST}"]`)!.dispatchEvent(
+    new MouseEvent("dblclick", { bubbles: true }),
+  );
+  let closed!: () => void;
+  shell.answer(
+    "layout_edit",
+    ({ edit }) =>
+      new Promise((give) => {
+        const done = () => give({ layout: layout(9, []), created: null });
+        if ((edit as { kind: string }).kind === "closeTab") closed = done;
+        else done();
+      }),
+  );
+  // The core has the other one open, and the tabs of this one close.
+  await switchToB();
+  login({ kind: "prompt" });
+  await settled();
+  closed();
+  await settled();
+
+  expect(document.body.textContent).not.toContain("SSH to ");
+  expect(notice()).toContain(
+    "Closed with the workspace site-a: the closed tab core-sw1, the login form " +
+      "of core-sw1. They belonged to site-a",
+  );
+});
+
+/** What a session window asks this one for the host of `workspace`. */
+const asked = (workspace: string, kind: string) => ({
+  kind,
+  reason: "the agent holds no key it takes",
+  record: null,
+  workspace,
+  host: HOST,
+});
+
+test("a session window's request for a workspace left does nothing here", async () => {
+  await start();
+  await switchToB();
+
+  for (const kind of ["passwordLogin", "connect", "systemSsh", "details"]) {
+    await shell.emit("main-window-request", asked(A, kind));
+    await settled();
+    expect(document.body.textContent, kind).toContain(
+      "core-sw1.yaml belongs to the workspace site-a, but site-b is open now. " +
+        "Open site-a first.",
+    );
+    inventory.editError = null;
+    await settled();
+  }
+
+  expect(shell.called("host_login")).toEqual([]);
+  expect(shell.called("session_open")).toEqual([]);
+  expect(document.body.textContent).not.toContain("SSH to ");
+});
+
+test("nor does one asked before the switch and answered after it", async () => {
+  await start();
+  let login!: (login: unknown) => void;
+  shell.answer("host_login", () => new Promise((give) => (login = give)));
+  await shell.emit("main-window-request", asked(A, "passwordLogin"));
+  await settled();
+  expect(shell.called("host_login")[0].args.workspace).toBe(A);
+  await switchToB();
+
+  login({ kind: "prompt" });
+  await settled();
+
+  expect(document.body.textContent).not.toContain("SSH to ");
+  expect(document.body.textContent).toContain(
+    "core-sw1 belongs to the workspace site-a, but site-b is open now.",
+  );
+});
+
+test("the question about a snippet closes with its workspace, the session stays", async () => {
+  const snippet = {
+    name: "Show VLAN",
+    group: null,
+    text: "show vlan {{vlan}}",
+  };
+  shell.answer("workspace_restore", () => ({
+    ...view(A),
+    snippets: [snippet],
+  }));
+  await start("snippets");
+  shell.answer("snippet_expand", () => ({ kind: "missing", names: ["vlan"] }));
+  shell.answer("layout_edit", () => ({ layout: layout(3, [1]), created: 1 }));
+  shell.answer("session_buttons", () => []);
+  shell.answer("snippet_buttons", () => []);
+  const { record, ...session } = opened(7);
+  shell.answer("session_open", () => ({
+    ...session,
+    record: { ...record, host: HOST, workspace: A },
+  }));
+  await shell.emit("main-window-request", asked(A, "systemSsh"));
+  await settled();
+  const [open] = shell.called("session_open");
+  sessionEvents(open.args as unknown as SessionChannels).connected();
+  await settled();
+  await click('[data-snippet="Show VLAN"]');
+  expect(find("[data-snippet-variables]")).not.toBeNull();
+
+  await switchToB();
+
+  expect(find("[data-snippet-variables]")).toBeNull();
+  expect(notice()).toContain(
+    "Closed with the workspace site-a: the question about the snippet Show VLAN.",
+  );
+  expect(find('[data-tab="1"]')).not.toBeNull();
 });
 
 test("the form of a profile closes with its workspace", async () => {

@@ -204,6 +204,7 @@ describe("a job behind a jump host that asks", () => {
 
   function openTab(planned: ShownPlan) {
     const subject = addDraft({
+      workspace: "/ws",
       kind: "snippet",
       target: { kind: "folder", path: "" },
       label: "lab",

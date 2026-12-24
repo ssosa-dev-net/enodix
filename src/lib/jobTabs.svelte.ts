@@ -19,6 +19,9 @@ export type JobKind =
 /** A job tab's job, from when it opens. */
 export interface JobDraft {
   kind: JobKind;
+  /** The workspace it was asked for in, by its root (#518): its hosts and
+   * its step are that one's. */
+  workspace: string;
   /** The hosts to run on. */
   target: JobTarget;
   /** What the target is called (a folder, a saved filter, a host). */
