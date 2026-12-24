@@ -287,9 +287,9 @@ fn what_the_interface_sends_back_is_read_without_its_copy_of_the_derived_part() 
 
 // A text left on the line is typing; a line with its Enter is a stored
 // command sent by one key, so it is a paste and goes through the paste gates
-// like a snippet's text (CLAUDE.md: every snippet with text, key-bound ones
-// too). #341: one command and its Enter used to be typing, which skipped the
-// question on production and the command guard.
+// like a snippet's text (docs/dev/rules.md: every snippet with text,
+// key-bound ones too). #341: one command and its Enter used to be typing,
+// which skipped the question on production and the command guard.
 #[test]
 fn text_left_on_the_line_is_typing_and_a_line_with_its_enter_is_a_paste() {
     for typing in [

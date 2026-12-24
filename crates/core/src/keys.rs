@@ -12,8 +12,9 @@
 //!
 //! The tables of the announced types (#109) are the terminfo entries of
 //! `vt100`, `linux` and `ansi` (ncurses 6.5, `infocmp -x`); `xterm` and
-//! `xterm-256color` keep what the terminal sends. The area note
-//! `terminal.md` lists the tables and what they leave out.
+//! `xterm-256color` keep what the terminal sends. "Keys of the
+//! terminal type" in `docs/guide/sessions.md` has the table and what it
+//! leaves out.
 
 use std::borrow::Cow;
 
