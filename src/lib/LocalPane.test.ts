@@ -246,7 +246,126 @@ test("the device's selection downloads into the pane's folder with no folder to 
     folder: "/flash",
     names: ["running.cfg"],
     into: "C:\\Users\\me\\backups",
+    // The yes was for this name (#524).
+    replace: ["running.cfg"],
   });
+});
+
+test("a download whose name is taken says the name it gets, at once and when done", async () => {
+  await connect();
+  await click("[data-files-action=local-pane]");
+  await tick("[data-files-select='running.cfg']");
+  shell.answer("files_download", () => [
+    {
+      id: 4,
+      direction: "download",
+      name: "running.cfg",
+      remote: "/flash/running.cfg",
+      local: "C:\\Users\\me\\running (2).cfg",
+      savedAs: "running (2).cfg",
+      resumeNote: null,
+    },
+  ]);
+  await click("[data-local-action=download]");
+
+  // Nothing there to replace: nothing is asked, and nothing may be replaced.
+  expect(target.querySelector("[data-files-transfer-confirm]")).toBeNull();
+  const call = shell.called("files_download")[0]!;
+  expect(call.args.replace).toEqual([]);
+  const row = target.querySelector("[data-transfer='4']")!;
+  expect(row.querySelector(".transfer-name")!.textContent).toBe(
+    "running.cfg as running (2).cfg",
+  );
+
+  (call.args.onUpdate as Channel<unknown>).onmessage({
+    id: 4,
+    state: {
+      kind: "done",
+      bytes: 5,
+      hashes: null,
+      size: "the size was checked",
+      checked: true,
+      placed: "this file was saved as running (2).cfg",
+      verification: { kind: "off" },
+      time: null,
+      restarted: null,
+    },
+  });
+  await settle();
+  flushSync();
+  expect(row.querySelector("[data-transfer-placed]")!.textContent).toContain(
+    "saved as running (2).cfg",
+  );
+});
+
+test("a folder's summary lists the files saved under another name", async () => {
+  await connect();
+  await click("[data-files-action=local-pane]");
+  events[0]!.onmessage({
+    kind: "connected",
+    kept: false,
+    notice: null,
+    listing: {
+      folder: "/flash",
+      parent: "/",
+      entries: [
+        {
+          name: "logs",
+          kind: "folder",
+          size: null,
+          modified: 1,
+          permissions: "rwxr-xr-x",
+        },
+      ],
+    },
+  });
+  await settle();
+  flushSync();
+  shell.answer("plugin:dialog|open", () => "C:\\Users\\me");
+  shell.answer("files_plan_download_folder", () => ({
+    id: 3,
+    direction: "download",
+    name: "logs",
+    source: "/flash/logs",
+    target: "C:\\Users\\me\\logs",
+    files: 1,
+    folders: 1,
+    bytes: 5,
+    skipped: [],
+    skippedCount: 0,
+    notEnoughSpace: null,
+    note: null,
+  }));
+  shell.answer("files_start_folder", () => ({
+    run: 9,
+    added: [],
+    failures: [],
+    failureCount: 0,
+  }));
+  shell.answer("files_folder_summary", () => ({
+    done: 1,
+    bytes: 5,
+    failed: [],
+    failedCount: 0,
+    cancelled: 0,
+    skipped: [],
+    skippedCount: 0,
+    renamed: [{ path: "logs/today.txt", reason: "saved as today (2).txt" }],
+    renamedCount: 1,
+    deleted: 0,
+    deletesHeld: null,
+  }));
+  await click("[data-files-entry-action=download-folder]");
+  await click("[data-files-transfer-action=confirm]");
+  await settle();
+  flushSync();
+  expect(
+    target.querySelector("[data-files-folder-line]")!.textContent,
+  ).toContain("1 saved under another name");
+  expect(
+    target.querySelector("[data-files-folder-rename='logs/today.txt']")!
+      .textContent,
+  ).toContain("saved as today (2).txt");
 });
 
 test("the pane cannot transfer once the connection is lost", async () => {

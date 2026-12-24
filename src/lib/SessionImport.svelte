@@ -4,7 +4,12 @@
   // report. The tree stays in view beside it and updates when the import
   // writes.
   import { untrack } from "svelte";
-  import { inventory, reveal, runSessionImport } from "./inventory.svelte";
+  import {
+    inventory,
+    reveal,
+    runSessionImport,
+    workspaceHere,
+  } from "./inventory.svelte";
   import {
     allFolders,
     pickSessionPath,
@@ -28,6 +33,8 @@
   }
 
   let { tool, folder, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const TOOLS = {
     putty: {
@@ -130,7 +137,7 @@
     return attempt(async () => {
       await readSessions(tool, path.trim());
       profileNames = {};
-      let shown = await previewSessions(target, profiles());
+      let shown = await previewSessions(workspace, target, profiles());
       // A username met for the first time is proposed under its own name,
       // until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -140,7 +147,7 @@
         for (const proposed of added) {
           profileNames[proposed.username] = proposed.suggestedName;
         }
-        shown = await previewSessions(target, profiles());
+        shown = await previewSessions(workspace, target, profiles());
       }
       preview = shown;
       replace = {};
@@ -151,13 +158,13 @@
   /** The preview again, after a profile was named; the ticks are kept. */
   function refresh() {
     return attempt(async () => {
-      preview = await previewSessions(target, profiles());
+      preview = await previewSessions(workspace, target, profiles());
     });
   }
 
   function run() {
     return attempt(async () => {
-      report = await runSessionImport(target, profiles(), confirmed);
+      report = await runSessionImport(workspace, target, profiles(), confirmed);
       if (target) reveal(target, true);
       step = "report";
     });

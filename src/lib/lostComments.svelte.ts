@@ -19,22 +19,33 @@ export const lostComments = $state<{
 /** The questions asked so far: each waits for the answer to the last. */
 let asked: Promise<unknown> = Promise.resolve();
 
+/** How often a workspace was left: its questions are not asked any more. */
+let left = 0;
+
 /** Asks whether the comments `lost` may go. */
 export function mayGo(lost: LostComments[]): Promise<boolean> {
-  const answered = asked.then(
-    () =>
-      new Promise<boolean>((resolve) => {
-        lostComments.current = {
-          lost,
-          answer(go) {
-            lostComments.current = null;
-            resolve(go);
-          },
-        };
-      }),
-  );
+  const leftThen = left;
+  const answered = asked.then(() => {
+    if (left !== leftThen) return false;
+    return new Promise<boolean>((resolve) => {
+      lostComments.current = {
+        lost,
+        answer(go) {
+          lostComments.current = null;
+          resolve(go);
+        },
+      };
+    });
+  });
   asked = answered;
   return answered;
+}
+
+/** Answers no to the question open and to those that wait: another workspace
+ * opens (#518), and they are about files of the one left. */
+export function letNoneGo() {
+  left += 1;
+  lostComments.current?.answer(false);
 }
 
 /** `lost` in words: `a comment from r1.yaml`, `3 comments from 2 files`. */

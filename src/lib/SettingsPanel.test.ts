@@ -17,11 +17,14 @@ import {
 } from "./credentials";
 import { proxyOf, proxyProblem } from "./proxy";
 import type { EffectiveSettings, Settings } from "./workspace";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
   profiles.view.secrets = [];
@@ -68,6 +71,7 @@ async function start(
   document.body.innerHTML = "";
   saved = [];
   const shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   shell.answer("serial_ports", () => []);
   const target = document.body.appendChild(document.createElement("div"));
   component = mount(SettingsPanel, {
@@ -302,6 +306,7 @@ test("a proxy put in front of a saved login is said as the core says it", () => 
 test("a retention the workspace asks for is asked about until allowed", async () => {
   document.body.innerHTML = "";
   const shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   shell.answer("serial_ports", () => []);
   let approved = false;
   shell.answer("retention_asks", () =>
@@ -349,6 +354,7 @@ test("a retention the workspace asks for is asked about until allowed", async ()
   expect(ask?.dataset.wouldDelete).toBe("4");
   expect(text("[data-retention-ask]")).toContain("keep only 1 version");
   expect(shell.called("retention_asks")[0].args).toEqual({
+    workspace: "/ws",
     host: "Site/r1.yaml",
   });
 
@@ -360,6 +366,7 @@ test("a retention the workspace asks for is asked about until allowed", async ()
   await settle();
   flushSync();
   expect(shell.called("retention_approve")[0].args).toEqual({
+    workspace: "/ws",
     host: "Site/r1.yaml",
     kind: "backupVersions",
     value: 1,
@@ -372,6 +379,7 @@ test("a retention the workspace asks for is asked about until allowed", async ()
 test("a held deleting by age asks to delete the versions it counted", async () => {
   document.body.innerHTML = "";
   const shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   shell.answer("serial_ports", () => []);
   let deleted = false;
   shell.answer("retention_asks", () =>
@@ -422,6 +430,7 @@ test("a held deleting by age asks to delete the versions it counted", async () =
   await settle();
   flushSync();
   expect(shell.called("retention_delete_held")[0].args).toEqual({
+    workspace: "/ws",
     host: "Site/r1.yaml",
     days: 2,
     count: 37,

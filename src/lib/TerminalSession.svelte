@@ -70,6 +70,7 @@
 </script>
 
 <script lang="ts">
+  import { NO_WORKSPACE, type WorkspaceRoot } from "./madeFor";
   import {
     askToCloseJumps,
     followSessionJumps,
@@ -246,6 +247,8 @@
     address: string | null;
     /** The jump host the session goes through; null: none. */
     jumpHost: string | null;
+    /** The workspace its host is in, by its root; null: not a host of one. */
+    workspace: WorkspaceRoot | null;
     /** Told the terminal's columns and rows whenever they change. */
     onsize?: (size: { cols: number; rows: number }) => void;
     /** The role of the session's host, if it has one. */
@@ -337,6 +340,7 @@
     title,
     address,
     jumpHost,
+    workspace,
     onsize,
     role,
     safety,
@@ -586,9 +590,11 @@
    * lacks): shown first and confirmed where the paste rule says (always on
    * production), then run by the core, which waits for the device between
    * lines. Shown in a bar with Stop while it runs; typing in the terminal
-   * stops it too. Returns why it could not start, or null.
+   * stops it too. Returns why it could not start, or null. `workspace`: the
+   * one whose snippet it is, by its root (#518).
    */
   export async function runSteps(
+    workspace: WorkspaceRoot,
     snippet: string,
     answers: Record<string, string>,
   ): Promise<string | null> {
@@ -598,7 +604,7 @@
     if (stepsRun) return "steps already run on this session; stop them first";
     let preview;
     try {
-      preview = await stepsPreview(id, snippet, answers);
+      preview = await stepsPreview(workspace, id, snippet, answers);
     } catch (reason) {
       return String(reason);
     }
@@ -635,6 +641,7 @@
     };
     try {
       await startSteps(
+        workspace,
         id,
         snippet,
         answers,
@@ -1098,7 +1105,7 @@
   /** The user said yes to the address changes `asked` (#93): kept, then
    * a reconnect that names them. */
   function confirmAddress(asked: AddressChanges) {
-    void acceptLoginAddress(asked).then(
+    void acceptLoginAddress(workspace ?? NO_WORKSPACE, asked).then(
       () => {
         addressQuestion = null;
         reconnect(false, asked.changes);

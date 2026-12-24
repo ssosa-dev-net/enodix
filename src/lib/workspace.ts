@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
 import { lostWords, mayGo, type LostComments } from "./lostComments.svelte";
+import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
   key: string;
@@ -230,30 +231,41 @@ export interface HostOwnForwards {
 }
 
 /** The user's own forwards of the open workspace's host `id`. */
-export function ownForwards(id: string): Promise<HostOwnForwards> {
-  return invoke<HostOwnForwards>("own_forwards_list", { id });
+export function ownForwards(
+  workspace: WorkspaceRoot,
+  id: string,
+): Promise<HostOwnForwards> {
+  return invoke<HostOwnForwards>("own_forwards_list", { workspace, id });
 }
 
 /** Adds `forward` to the user's own forwards of the host `id`, kept for
  * `shown`, how the host was shown reached (refused, with why, if it is not
  * so now or the core refuses the forward); the forwards as kept. */
 export function addOwnForward(
+  workspace: WorkspaceRoot,
   id: string,
   forward: ForwardSetting,
   shown: OwnTarget,
 ): Promise<HostOwnForwards> {
-  return invoke<HostOwnForwards>("own_forward_add", { id, forward, shown });
+  return invoke<HostOwnForwards>("own_forward_add", {
+    workspace,
+    id,
+    forward,
+    shown,
+  });
 }
 
 /** Changes the user's own forward `name` of the host `id` to `forward`,
  * kept for what it was kept for, `shown`; the forwards as kept. */
 export function changeOwnForward(
+  workspace: WorkspaceRoot,
   id: string,
   name: string,
   forward: string,
   shown: OwnTarget,
 ): Promise<HostOwnForwards> {
   return invoke<HostOwnForwards>("own_forward_change", {
+    workspace,
     id,
     name,
     forward,
@@ -264,21 +276,28 @@ export function changeOwnForward(
 /** Removes the user's own forward `name` of the host `id`; the forwards
  * as kept. */
 export function removeOwnForward(
+  workspace: WorkspaceRoot,
   id: string,
   name: string,
 ): Promise<HostOwnForwards> {
-  return invoke<HostOwnForwards>("own_forward_remove", { id, name });
+  return invoke<HostOwnForwards>("own_forward_remove", { workspace, id, name });
 }
 
 /** Keeps the user's own forward `name` of the host `id` for how the host
  * is reached now, `shown` as the user saw it (refused if it is not so
  * now); the forwards as kept. */
 export function keepOwnForwardHere(
+  workspace: WorkspaceRoot,
   id: string,
   name: string,
   shown: OwnTarget,
 ): Promise<HostOwnForwards> {
-  return invoke<HostOwnForwards>("own_forward_keep_here", { id, name, shown });
+  return invoke<HostOwnForwards>("own_forward_keep_here", {
+    workspace,
+    id,
+    name,
+    shown,
+  });
 }
 
 /** Why the core would refuse the forward `forward` named `name`, in the
@@ -675,8 +694,12 @@ export interface PlatformInUse {
  * Approves on this computer the open workspace's platform definition
  * `name` as it was shown (`digest`); refused if it changed since.
  */
-export function approvePlatform(name: string, digest: string) {
-  return invoke<void>("platform_approve", { name, digest });
+export function approvePlatform(
+  workspace: WorkspaceRoot,
+  name: string,
+  digest: string,
+) {
+  return invoke<void>("platform_approve", { workspace, name, digest });
 }
 
 /** Which retention setting a workspace asks to delete by (#357). */
@@ -702,24 +725,35 @@ export interface RetentionAsk {
 
 /** The retentions the open workspace's host `host` asks for that are not
  * approved on this computer. */
-export function retentionAsks(host: string) {
-  return invoke<RetentionAsk[]>("retention_asks", { host });
+export function retentionAsks(workspace: WorkspaceRoot, host: string) {
+  return invoke<RetentionAsk[]>("retention_asks", { workspace, host });
 }
 
 /** Approves the open workspace's host `host` keeping `value` of `kind` on
  * this computer, as the user was asked (another host asks for itself). */
 export function approveRetention(
+  workspace: WorkspaceRoot,
   host: string,
   kind: RetentionKind,
   value: number,
 ) {
-  return invoke<void>("retention_approve", { host, kind, value });
+  return invoke<void>("retention_approve", { workspace, host, kind, value });
 }
 
 /** Deletes the `count` versions of `host` a held deleting by age of `days`
  * would delete, as the user was shown; refused if that changed. */
-export function deleteHeldRetention(host: string, days: number, count: number) {
-  return invoke<number>("retention_delete_held", { host, days, count });
+export function deleteHeldRetention(
+  workspace: WorkspaceRoot,
+  host: string,
+  days: number,
+  count: number,
+) {
+  return invoke<number>("retention_delete_held", {
+    workspace,
+    host,
+    days,
+    count,
+  });
 }
 
 /** A platform definition as the workspace lists it. */
@@ -784,7 +818,15 @@ export type Expansion =
 export interface WorkspaceView {
   /** Higher is newer: a view older than the one shown is stale. */
   revision: number;
-  root: string;
+  /**
+   * The folder it was opened from, which says which workspace it is: every
+   * command that names something of a workspace (a host, a folder, a
+   * profile, a secret, a kept run) takes the root of the one it was made
+   * for as `workspace`, and is refused while another one is open (#518).
+   * Read it where the form, the question or the tab is made
+   * (`workspaceHere`), never as the command is called.
+   */
+  root: WorkspaceRoot;
   /** The workspace's identifier, the same wherever its folder is; null
    * while it could not be given one. */
   id: string | null;
@@ -1032,8 +1074,8 @@ export interface HostButton {
 }
 
 /** The bar's buttons for a session to the host `id` (null: no bar). */
-export function snippetButtons(id: string | null) {
-  return invoke<HostButton[]>("snippet_buttons", { host: id });
+export function snippetButtons(workspace: WorkspaceRoot, id: string | null) {
+  return invoke<HostButton[]>("snippet_buttons", { workspace, host: id });
 }
 
 /** The bar's buttons for the session `id`, as a session window shows. */
@@ -1042,24 +1084,34 @@ export function sessionButtons(id: number) {
 }
 
 /** The web links that apply to the host `id`, merged down the tree. */
-export function hostWebLinks(id: string): Promise<HostWebLink[]> {
-  return invoke("host_web_links", { id });
+export function hostWebLinks(
+  workspace: WorkspaceRoot,
+  id: string,
+): Promise<HostWebLink[]> {
+  return invoke("host_web_links", { workspace, id });
 }
 
 /**
  * Opens the host `id`'s web link `name` in the default browser and returns
  * the URL; rejected with the reason unless it is an http or https URL.
  */
-export function openWebLink(id: string, name: string): Promise<string> {
-  return invoke("web_link_open", { id, name });
+export function openWebLink(
+  workspace: WorkspaceRoot,
+  id: string,
+  name: string,
+): Promise<string> {
+  return invoke("web_link_open", { workspace, id, name });
 }
 
 /**
  * Shows the folder of the host's session logs in the system's file manager
  * (created first if nothing was logged yet).
  */
-export function openLogFolder(id: string): Promise<void> {
-  return invoke("logs_open_folder", { id });
+export function openLogFolder(
+  workspace: WorkspaceRoot,
+  id: string,
+): Promise<void> {
+  return invoke("logs_open_folder", { workspace, id });
 }
 
 /**
@@ -1071,7 +1123,7 @@ export function openLogFolder(id: string): Promise<void> {
  */
 async function editing<T>(
   command: string,
-  args: Record<string, unknown>,
+  args: { workspace: WorkspaceRoot } & Record<string, unknown>,
 ): Promise<T> {
   for (;;) {
     try {
@@ -1084,63 +1136,103 @@ async function editing<T>(
       if (!lost) throw refused;
       if (!(await mayGo(lost)))
         throw `Nothing was saved: the change would remove ${lostWords(lost)}.`;
-      await invoke("comments_let_go", { lost, askedAt });
+      await invoke("comments_let_go", {
+        workspace: args.workspace,
+        lost,
+        askedAt,
+      });
     }
   }
 }
 
 /** Returns the new folder's path. */
-export function createFolder(parent: string, name: string) {
-  return editing<Edited<string>>("folder_create", { parent, name });
+export function createFolder(
+  workspace: WorkspaceRoot,
+  parent: string,
+  name: string,
+) {
+  return editing<Edited<string>>("folder_create", { workspace, parent, name });
 }
 
 /** Returns the folder's new path. */
-export function renameFolder(path: string, name: string) {
-  return editing<Relocated<string>>("folder_rename", { path, name });
+export function renameFolder(
+  workspace: WorkspaceRoot,
+  path: string,
+  name: string,
+) {
+  return editing<Relocated<string>>("folder_rename", { workspace, path, name });
 }
 
 /** Returns the folder's new path. */
-export function moveFolder(path: string, parent: string) {
-  return editing<Relocated<string>>("folder_move", { path, parent });
+export function moveFolder(
+  workspace: WorkspaceRoot,
+  path: string,
+  parent: string,
+) {
+  return editing<Relocated<string>>("folder_move", { workspace, path, parent });
 }
 
 /**
  * Deletes a folder. Unless `withContents`, a folder holding any file but
  * folder settings is not deleted, and the answer says what it holds (#516).
  */
-export function deleteFolder(path: string, withContents: boolean) {
+export function deleteFolder(
+  workspace: WorkspaceRoot,
+  path: string,
+  withContents: boolean,
+) {
   return editing<FolderDeleted>("folder_delete", {
+    workspace,
     path,
     deletion: withContents ? "withContents" : "ifEmpty",
   });
 }
 
-export function setFolderDescription(path: string, description: string) {
+export function setFolderDescription(
+  workspace: WorkspaceRoot,
+  path: string,
+  description: string,
+) {
   return editing<Edited<null>>("folder_set_description", {
+    workspace,
     path,
     description: description.trim() === "" ? null : description,
   });
 }
 
 /** Saves the settings a folder sets for everything below it. */
-export function saveFolderSettings(path: string, settings: Settings) {
-  return editing<Edited<null>>("folder_save_settings", { path, settings });
+export function saveFolderSettings(
+  workspace: WorkspaceRoot,
+  path: string,
+  settings: Settings,
+) {
+  return editing<Edited<null>>("folder_save_settings", {
+    workspace,
+    path,
+    settings,
+  });
 }
 
-export function setFolderTags(path: string, tags: string[]) {
-  return editing<Edited<null>>("folder_set_tags", { path, tags });
+export function setFolderTags(
+  workspace: WorkspaceRoot,
+  path: string,
+  tags: string[],
+) {
+  return editing<Edited<null>>("folder_set_tags", { workspace, path, tags });
 }
 
 /** The settings that apply to a host or folder, with their origins. */
 export function resolveSettings(
+  workspace: WorkspaceRoot,
   item: { kind: "host"; id: string } | { kind: "folder"; path: string },
 ) {
-  return invoke<EffectiveSettings>("settings_resolve", { item });
+  return invoke<EffectiveSettings>("settings_resolve", { workspace, item });
 }
 
 /** Saves a host from a quick connection (#132): what it used, never a
  * secret. */
 export function saveQuickHost(
+  workspace: WorkspaceRoot,
   folder: string,
   name: string,
   quick: {
@@ -1153,6 +1245,7 @@ export function saveQuickHost(
   },
 ) {
   return invoke<Edited<string>>("host_save_quick", {
+    workspace,
     folder,
     name,
     ...quick,
@@ -1160,8 +1253,18 @@ export function saveQuickHost(
 }
 
 /** Returns the new host's id. */
-export function createHost(folder: string, name: string, address: string) {
-  return invoke<Edited<string>>("host_create", { folder, name, address });
+export function createHost(
+  workspace: WorkspaceRoot,
+  folder: string,
+  name: string,
+  address: string,
+) {
+  return invoke<Edited<string>>("host_create", {
+    workspace,
+    folder,
+    name,
+    address,
+  });
 }
 
 // --- CSV import (see `enodix_core::import::csv`) ---
@@ -1362,6 +1465,7 @@ export async function pickNornirFile(title: string): Promise<string | null> {
  * would do; writes nothing. The import then uses what this read.
  */
 export function previewNornir(
+  workspace: WorkspaceRoot,
   hosts: string,
   groups: string | null,
   defaults: string | null,
@@ -1369,6 +1473,7 @@ export function previewNornir(
   options: { ansible?: boolean; groupFolders?: "first" | "last" | null } = {},
 ) {
   return invoke<NornirPreview>("nornir_import_preview", {
+    workspace,
     hosts,
     groups,
     defaults,
@@ -1385,8 +1490,11 @@ export function previewNornir(
  * into its target). Existing hosts are only written if their id is in
  * `replace`.
  */
-export function importNornir(replace: string[]) {
-  return invoke<Edited<ImportReport>>("nornir_import_run", { replace });
+export function importNornir(workspace: WorkspaceRoot, replace: string[]) {
+  return invoke<Edited<ImportReport>>("nornir_import_run", {
+    workspace,
+    replace,
+  });
 }
 
 /** One session of another tool's files, and what would become of it. */
@@ -1427,8 +1535,13 @@ export function readSessions(tool: string, path: string) {
 }
 
 /** What importing the sessions read last into `target` would do. */
-export function previewSessions(target: string, profiles: ProfileChoice[]) {
+export function previewSessions(
+  workspace: WorkspaceRoot,
+  target: string,
+  profiles: ProfileChoice[],
+) {
   return invoke<SessionPreview>("session_import_preview", {
+    workspace,
     target,
     profiles,
   });
@@ -1436,11 +1549,13 @@ export function previewSessions(target: string, profiles: ProfileChoice[]) {
 
 /** Imports the sessions read last; existing hosts only if in `replace`. */
 export function importSessions(
+  workspace: WorkspaceRoot,
   target: string,
   profiles: ProfileChoice[],
   replace: string[],
 ) {
   return invoke<Edited<ImportReport>>("session_import_run", {
+    workspace,
     target,
     profiles,
     replace,
@@ -1491,11 +1606,13 @@ export async function pickSshConfigFile(): Promise<string | null> {
  * With no `path` the file read last is used again (a profile was named).
  */
 export function previewSshConfig(
+  workspace: WorkspaceRoot,
   path: string | null,
   target: string,
   profiles: ProfileChoice[],
 ) {
   return invoke<SshConfigPreview>("ssh_config_import_preview", {
+    workspace,
     path,
     target,
     profiles,
@@ -1507,8 +1624,13 @@ export function previewSshConfig(
  * then, into its target). Existing hosts are only written if their id is
  * in `replace`.
  */
-export function importSshConfig(profiles: ProfileChoice[], replace: string[]) {
+export function importSshConfig(
+  workspace: WorkspaceRoot,
+  profiles: ProfileChoice[],
+  replace: string[],
+) {
   return invoke<Edited<ImportReport>>("ssh_config_import_run", {
+    workspace,
     profiles,
     replace,
   });
@@ -1533,12 +1655,14 @@ export function readCsv(path: string) {
 
 /** What importing the CSV file read last would do; writes nothing. */
 export function previewCsv(
+  workspace: WorkspaceRoot,
   mapping: ColumnTarget[],
   target: string,
   splitPort: boolean,
   profiles: ProfileChoice[],
 ) {
   return invoke<ImportPreview>("csv_import_preview", {
+    workspace,
     mapping,
     target,
     splitPort,
@@ -1593,16 +1717,24 @@ export interface EnrichReport {
 }
 
 /** What filling in the facts of the kept run `run` would change. */
-export function previewEnrich(run: string) {
-  return invoke<EnrichPreview>("enrich_preview", { run });
+export function previewEnrich(workspace: WorkspaceRoot, run: string) {
+  return invoke<EnrichPreview>("enrich_preview", { workspace, run });
 }
 
 /**
  * Fills in the preview made last of `run`: empty fields, and typed values
  * only on the hosts in `replace`.
  */
-export function applyEnrich(run: string, replace: string[]) {
-  return invoke<Edited<EnrichReport>>("enrich_apply", { run, replace });
+export function applyEnrich(
+  workspace: WorkspaceRoot,
+  run: string,
+  replace: string[],
+) {
+  return invoke<Edited<EnrichReport>>("enrich_apply", {
+    workspace,
+    run,
+    replace,
+  });
 }
 
 /**
@@ -1610,6 +1742,7 @@ export function applyEnrich(run: string, replace: string[]) {
  * written if their id is in `replace`.
  */
 export function importCsv(
+  workspace: WorkspaceRoot,
   mapping: ColumnTarget[],
   target: string,
   splitPort: boolean,
@@ -1617,6 +1750,7 @@ export function importCsv(
   replace: string[],
 ) {
   return invoke<Edited<ImportReport>>("csv_import_run", {
+    workspace,
     mapping,
     target,
     splitPort,
@@ -1626,17 +1760,17 @@ export function importCsv(
 }
 
 /** Returns the host's new id. */
-export function renameHost(id: string, name: string) {
-  return editing<Relocated<string>>("host_rename", { id, name });
+export function renameHost(workspace: WorkspaceRoot, id: string, name: string) {
+  return editing<Relocated<string>>("host_rename", { workspace, id, name });
 }
 
 /** Returns the host's new id. */
-export function moveHost(id: string, folder: string) {
-  return editing<Relocated<string>>("host_move", { id, folder });
+export function moveHost(workspace: WorkspaceRoot, id: string, folder: string) {
+  return editing<Relocated<string>>("host_move", { workspace, id, folder });
 }
 
-export function deleteHost(id: string) {
-  return editing<Edited<null>>("host_delete", { id });
+export function deleteHost(workspace: WorkspaceRoot, id: string) {
+  return editing<Edited<null>>("host_delete", { workspace, id });
 }
 
 // --- Several hosts at once (#147; see `enodix_core::workspace::bulk`) ---
@@ -1689,33 +1823,53 @@ export interface HostsDeleted {
   failed: HostFailure[];
 }
 
-export function connectPlan(selection: HostSelection) {
-  return invoke<ConnectPlan>("hosts_connect_plan", { selection });
+export function connectPlan(
+  workspace: WorkspaceRoot,
+  selection: HostSelection,
+) {
+  return invoke<ConnectPlan>("hosts_connect_plan", { workspace, selection });
 }
 
-export function settingPlan(ids: string[], edit: SettingEdit) {
-  return invoke<SettingPlan>("hosts_setting_plan", { ids, edit });
+export function settingPlan(
+  workspace: WorkspaceRoot,
+  ids: string[],
+  edit: SettingEdit,
+) {
+  return invoke<SettingPlan>("hosts_setting_plan", { workspace, ids, edit });
 }
 
-export function writeSetting(ids: string[], setting: SettingEdit) {
+export function writeSetting(
+  workspace: WorkspaceRoot,
+  ids: string[],
+  setting: SettingEdit,
+) {
   return editing<Edited<SettingWritten>>("hosts_setting_write", {
+    workspace,
     ids,
     setting,
   });
 }
 
 /** The answer's result lists the hosts that could not be moved. */
-export function moveHosts(ids: string[], folder: string) {
-  return editing<Relocated<HostFailure[]>>("hosts_move", { ids, folder });
+export function moveHosts(
+  workspace: WorkspaceRoot,
+  ids: string[],
+  folder: string,
+) {
+  return editing<Relocated<HostFailure[]>>("hosts_move", {
+    workspace,
+    ids,
+    folder,
+  });
 }
 
-export function deleteHosts(ids: string[]) {
-  return editing<Edited<HostsDeleted>>("hosts_delete", { ids });
+export function deleteHosts(workspace: WorkspaceRoot, ids: string[]) {
+  return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
 }
 
 /** Saves a host's fields (not its name or place: see rename and move). */
-export function saveHost(host: Host) {
-  return editing<Edited<null>>("host_save", { host });
+export function saveHost(workspace: WorkspaceRoot, host: Host) {
+  return editing<Edited<null>>("host_save", { workspace, host });
 }
 
 /** The hosts matching every word of `query`, best first. */
@@ -1723,8 +1877,8 @@ export function searchHosts(query: string, limit: number) {
   return invoke<SearchResults>("workspace_search", { query, limit });
 }
 
-export function applyFilter(filter: SavedFilter) {
-  return invoke<FilterView>("filter_apply", { filter });
+export function applyFilter(workspace: WorkspaceRoot, filter: SavedFilter) {
+  return invoke<FilterView>("filter_apply", { workspace, filter });
 }
 
 /** What "Export hosts…" saved: how many hosts, and what could not be written. */
@@ -1737,17 +1891,21 @@ export interface HostsSaved {
  * Writes the hosts `filter` shows to `path` (JSON for a `.json` name, else
  * CSV in the import's columns).
  */
-export function exportHostsTo(filter: SavedFilter, path: string) {
-  return invoke<HostsSaved>("hosts_export", { filter, path });
+export function exportHostsTo(
+  workspace: WorkspaceRoot,
+  filter: SavedFilter,
+  path: string,
+) {
+  return invoke<HostsSaved>("hosts_export", { workspace, filter, path });
 }
 
 /** Saves a filter, replacing the one of the same name. */
-export function saveFilter(filter: SavedFilter) {
-  return editing<Edited<null>>("filter_save", { filter });
+export function saveFilter(workspace: WorkspaceRoot, filter: SavedFilter) {
+  return editing<Edited<null>>("filter_save", { workspace, filter });
 }
 
-export function deleteFilter(name: string) {
-  return editing<Edited<null>>("filter_delete", { name });
+export function deleteFilter(workspace: WorkspaceRoot, name: string) {
+  return editing<Edited<null>>("filter_delete", { workspace, name });
 }
 
 /** What to highlight in each line, by the open workspace's rules. */
@@ -1762,15 +1920,20 @@ export function builtInHighlightRules() {
 
 /** Saves a rule in place of the one called `previous`, or as a new one. */
 export function saveHighlightRule(
+  workspace: WorkspaceRoot,
   previous: string | null,
   rule: HighlightRule,
 ) {
-  return editing<Edited<null>>("highlight_rule_save", { previous, rule });
+  return editing<Edited<null>>("highlight_rule_save", {
+    workspace,
+    previous,
+    rule,
+  });
 }
 
 /** Deletes a workspace rule, or a built-in rule's changes. */
-export function deleteHighlightRule(name: string) {
-  return editing<Edited<null>>("highlight_rule_delete", { name });
+export function deleteHighlightRule(workspace: WorkspaceRoot, name: string) {
+  return editing<Edited<null>>("highlight_rule_delete", { workspace, name });
 }
 
 /**
@@ -1788,18 +1951,20 @@ export type SavedPlatform =
  * opened on as it was listed then, or as a new one.
  */
 export function savePlatform(
+  workspace: WorkspaceRoot,
   opened: PlatformDefinition | null,
   definition: PlatformDefinition,
 ) {
   return editing<Edited<SavedPlatform>>("platform_save", {
+    workspace,
     opened,
     definition,
   });
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
-export function deletePlatform(name: string) {
-  return editing<Edited<null>>("platform_delete", { name });
+export function deletePlatform(workspace: WorkspaceRoot, name: string) {
+  return editing<Edited<null>>("platform_delete", { workspace, name });
 }
 
 /** The snippets with every word of `query` in their name, group or text. */
@@ -1808,25 +1973,44 @@ export function findSnippets(query: string) {
 }
 
 /** Saves a snippet in place of the one called `previous`, or as a new one. */
-export function saveSnippet(previous: string | null, snippet: Snippet) {
-  return editing<Edited<null>>("snippet_save", { previous, snippet });
+export function saveSnippet(
+  workspace: WorkspaceRoot,
+  previous: string | null,
+  snippet: Snippet,
+) {
+  return editing<Edited<null>>("snippet_save", {
+    workspace,
+    previous,
+    snippet,
+  });
 }
 
-export function deleteSnippet(name: string) {
-  return editing<Edited<null>>("snippet_delete", { name });
+export function deleteSnippet(workspace: WorkspaceRoot, name: string) {
+  return editing<Edited<null>>("snippet_delete", { workspace, name });
 }
 
 /**
  * Saves a job in place of the one called `previous`, or as a new one. The
  * result: what a rename did to the job's schedules (#329), if anything.
  */
-export function saveJob(previous: string | null, job: SavedJob) {
-  return editing<Edited<string | null>>("saved_job_save", { previous, job });
+export function saveJob(
+  workspace: WorkspaceRoot,
+  previous: string | null,
+  job: SavedJob,
+) {
+  return editing<Edited<string | null>>("saved_job_save", {
+    workspace,
+    previous,
+    job,
+  });
 }
 
 /** Deletes a saved job; the result: its schedules removed too (#329). */
-export function deleteJob(name: string) {
-  return editing<Edited<string | null>>("saved_job_delete", { name });
+export function deleteJob(workspace: WorkspaceRoot, name: string) {
+  return editing<Edited<string | null>>("saved_job_delete", {
+    workspace,
+    name,
+  });
 }
 
 /**
@@ -1843,11 +2027,17 @@ export function secretAnswers(step: JobStep) {
  * fields and then from `answers`; or the variables still to ask for.
  */
 export function expandSnippet(
+  workspace: WorkspaceRoot,
   name: string,
   host: string | null,
   answers: Record<string, string>,
 ) {
-  return invoke<Expansion>("snippet_expand", { name, host, answers });
+  return invoke<Expansion>("snippet_expand", {
+    workspace,
+    name,
+    host,
+    answers,
+  });
 }
 
 /**
@@ -1855,11 +2045,17 @@ export function expandSnippet(
  * open workspace is its own (the shell knows it, #86), then `answers`.
  */
 export function expandSnippetForSession(
+  workspace: WorkspaceRoot,
   id: number,
   name: string,
   answers: Record<string, string>,
 ) {
-  return invoke<Expansion>("session_snippet_expand", { id, name, answers });
+  return invoke<Expansion>("session_snippet_expand", {
+    workspace,
+    id,
+    name,
+    answers,
+  });
 }
 
 /** A snippet made ready for each member of the multi-send group. */
@@ -1871,11 +2067,13 @@ export type GroupExpansion =
  * each member's live host (null: none, it gets only the answers).
  */
 export function expandSnippetForGroup(
+  workspace: WorkspaceRoot,
   name: string,
   hosts: (string | null)[],
   answers: Record<string, string>,
 ) {
   return invoke<GroupExpansion>("snippet_expand_group", {
+    workspace,
     name,
     hosts,
     answers,

@@ -28,8 +28,9 @@
 //!
 //! A file is the same when its size is and its time is within
 //! [`TIME_TOLERANCE`] (devices keep seconds, some file systems two). A file
-//! that is copied is given the time of its source afterwards, or the next
-//! comparison would see it as changed and copy it back.
+//! that is copied is given the time of its source, or the next comparison
+//! would see it as changed and copy it back; the engine sets it before the
+//! copy gets its name, so that a later edit keeps its own time (#523).
 //!
 //! Deletion is a yes of its own: `start_sync`'s `delete` is separate from
 //! the plan being confirmed, and without it the copies are made and nothing
@@ -193,8 +194,6 @@ pub(super) struct SyncCopy {
     direction: Direction,
     size: u64,
     reason: SyncReason,
-    /// The source's time, given to the copy.
-    modified: Option<SystemTime>,
     /// What the target was when compared: `None` when it was not there.
     target: Option<Entry>,
 }
@@ -238,8 +237,6 @@ pub(super) struct StoredSync {
 #[derive(Clone)]
 pub(super) struct SyncRun {
     browser: BrowserId,
-    /// Per started transfer, in order: what to give the copy.
-    stamps: Vec<Stamp>,
     /// Deletions the user said yes to (none when not).
     deletes: Vec<StoredDelete>,
     local_root: PathBuf,
@@ -249,14 +246,6 @@ pub(super) struct SyncRun {
     /// Copies left out at the start because their target changed since
     /// the comparison (#359).
     changed: usize,
-}
-
-#[derive(Clone)]
-struct Stamp {
-    direction: Direction,
-    local: PathBuf,
-    remote: String,
-    modified: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -732,9 +721,9 @@ impl FileBrowsers {
                             match verdict {
                                 Verdict::Same => found.same += 1,
                                 Verdict::Copy(direction, reason) => {
-                                    let (size, modified, target) = match direction {
-                                        Direction::Upload => (l.size, l.modified, r.clone()),
-                                        Direction::Download => (r.size, r.modified, l.clone()),
+                                    let (size, target) = match direction {
+                                        Direction::Upload => (l.size, r.clone()),
+                                        Direction::Download => (r.size, l.clone()),
                                     };
                                     found.copy(SyncCopy {
                                         rel: shown,
@@ -743,7 +732,6 @@ impl FileBrowsers {
                                         direction,
                                         size: size.unwrap_or(0),
                                         reason,
-                                        modified,
                                         target: Some(target),
                                     })?;
                                 }
@@ -780,7 +768,6 @@ impl FileBrowsers {
                                     direction: Direction::Upload,
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
-                                    modified: entry.modified,
                                     target: None,
                                 })?;
                             }
@@ -834,7 +821,6 @@ impl FileBrowsers {
                                     direction: Direction::Download,
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
-                                    modified: entry.modified,
                                     target: None,
                                 })?;
                             }
@@ -1075,7 +1061,6 @@ impl FileBrowsers {
             })
             .collect();
         let mut transfers = Vec::new();
-        let mut stamps = Vec::new();
         let mut remote_cache: RemoteCache = HashMap::new();
         let mut skipped = stored.skipped;
         let mut skipped_count = stored.skipped_count;
@@ -1145,17 +1130,13 @@ impl FileBrowsers {
                     modified: entry.modified,
                 }),
             };
-            stamps.push(Stamp {
-                direction: copy.direction,
-                local: copy.local.clone(),
-                remote: copy.remote.clone(),
-                modified: copy.modified,
-            });
             let transfer = match copy.direction {
                 Direction::Upload => Transfer::upload(copy.local, copy.remote),
                 Direction::Download => Transfer::download(copy.remote, copy.local),
             };
-            let transfer = transfer.in_place(over_damaged);
+            // Whatever the tab's choice about times is: without its source's
+            // time the copy would differ at the next comparison.
+            let transfer = transfer.in_place(over_damaged).keeping_time(true);
             transfers.push((copy.rel, transfer.ignore_space(anyway).expecting(expected)));
         }
         let added = if transfers.is_empty() {
@@ -1180,7 +1161,6 @@ impl FileBrowsers {
                 skipped_count,
                 sync: Some(SyncRun {
                     browser: stored.browser,
-                    stamps,
                     deletes: if delete { stored.deletes } else { Vec::new() },
                     local_root: stored.local_root.clone(),
                     remote_root: stored.remote_root.clone(),
@@ -1200,40 +1180,6 @@ impl FileBrowsers {
             },
             watches,
         ))
-    }
-
-    /// Gives the finished copy number `index` the time of its source.
-    pub(super) async fn stamp(&self, sync: &SyncRun, index: usize) {
-        let Some(stamp) = sync.stamps.get(index) else {
-            return;
-        };
-        let Some(time) = stamp.modified else {
-            return;
-        };
-        // A device or file system that refuses leaves the copy with its own
-        // time; the next comparison then copies it again.
-        match stamp.direction {
-            Direction::Upload => {
-                if let Ok(browser) = self.browser(sync.browser) {
-                    let set = browser.sftp.set_modified(&stamp.remote, time).await;
-                    // Sent, but its check gave no answer (#522): the file is
-                    // still as the upload left it.
-                    if let (Ok(()), Ok((_, link))) = (set, self.link(sync.browser)) {
-                        link.time_set(&stamp.remote, time).await;
-                    }
-                }
-            }
-            Direction::Download => {
-                let path = stamp.local.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(path)
-                        .and_then(|file| file.set_modified(time))
-                })
-                .await;
-            }
-        }
     }
 
     /// Makes the deletions the user said yes to, once every copy went

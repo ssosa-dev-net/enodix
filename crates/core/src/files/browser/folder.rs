@@ -34,7 +34,7 @@ use super::{
 };
 use crate::files::sftp::{EntryKind, FileError};
 use crate::files::transfer::{
-    Direction, Outcome, Transfer, TransferError, TransferId, TransferWatch,
+    Direction, Outcome, Placed, Transfer, TransferError, TransferId, TransferWatch,
 };
 use crate::files::Protocol;
 
@@ -144,6 +144,12 @@ pub struct FolderSummary {
     pub skipped: Vec<Skipped>,
     /// How many were left out in all.
     pub skipped_count: usize,
+    /// Files that were saved under a numbered name, as another download was
+    /// on its way to theirs or a file came there meanwhile (#524): each with
+    /// that in words. They count as done.
+    pub renamed: Vec<Skipped>,
+    /// How many were in all (`renamed` holds the first [`SHOWN_MAX`]).
+    pub renamed_count: usize,
     /// A synchronisation's deletions that were made (files and folders).
     pub deleted: usize,
     /// Why deletions the user said yes to were not made, when they were
@@ -653,7 +659,7 @@ impl FileBrowsers {
                 reason: format!("the folder could not be made: {reason}"),
             });
         }
-        let mut transfers = Vec::new();
+        let mut transfers: Vec<(String, Transfer)> = Vec::new();
         for file in stored.files {
             if stored.direction == Direction::Upload {
                 let linked = tokio::fs::symlink_metadata(&file.local)
@@ -680,6 +686,18 @@ impl FileBrowsers {
                 Direction::Download => Transfer::download(file.remote, file.local),
             };
             transfers.push((file.rel, transfer.ignore_space(anyway)));
+        }
+        // The yes was for the files of the same name there are (#524). Each
+        // is looked at off the runtime's threads: the disk may be slow.
+        if stored.direction == Direction::Download {
+            transfers = tokio::task::spawn_blocking(move || {
+                transfers
+                    .into_iter()
+                    .map(|(rel, download)| (rel, download.replacing_only(true)))
+                    .collect()
+            })
+            .await
+            .map_err(|error| bad_name(&error.to_string()))?;
         }
         let added = if transfers.is_empty() {
             Vec::new()
@@ -764,17 +782,24 @@ impl FileBrowsers {
             cancelled: 0,
             skipped,
             skipped_count,
+            renamed: Vec::new(),
+            renamed_count: 0,
             deleted: 0,
             deletes_held: None,
         };
         let mut changed = 0;
-        for (index, (path, watch)) in watches.into_iter().enumerate() {
+        for (path, watch) in watches {
             match watch.outcome().await {
                 Outcome::Done(done) => {
                     summary.done += 1;
                     summary.bytes = summary.bytes.saturating_add(done.bytes);
-                    if let Some(sync) = &sync {
-                        self.stamp(sync, index).await;
+                    if let (Placed::SavedAs { .. }, Some(reason)) =
+                        (&done.placed, done.placed.note())
+                    {
+                        summary.renamed_count += 1;
+                        if summary.renamed.len() < SHOWN_MAX {
+                            summary.renamed.push(Skipped { path, reason });
+                        }
                     }
                 }
                 // A synchronisation's copy whose target changed since the

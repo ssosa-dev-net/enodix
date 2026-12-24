@@ -457,6 +457,7 @@ right_panel_hidden: true
             log_syslog: String::new(),
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
+            run_keep_days: 0,
             color_scheme: ColorScheme::Default,
             custom_colors: BTreeMap::new(),
             shortcuts: BTreeMap::new(),

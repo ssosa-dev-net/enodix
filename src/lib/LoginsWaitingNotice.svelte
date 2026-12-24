@@ -8,6 +8,7 @@
   // arrives later is not taken with it). A card in the corner that never takes
   // focus and never blocks the window; connecting to one host still asks
   // in its pane, and jobs leave such hosts out until the yes.
+  import type { WorkspaceRoot } from "./madeFor";
   import {
     acceptLogins,
     addressChangeText,
@@ -22,7 +23,7 @@
     revision,
   }: {
     /** The open workspace's folder; null: none is open. */
-    root: string | null;
+    root: WorkspaceRoot | null;
     /** Its revision: a reload may have added or changed hosts. */
     revision: number | null;
   } = $props();
@@ -51,6 +52,17 @@
       if (ticket === latest) waiting = [];
     }
   }
+
+  // Another workspace opened: the lists opened here are the other one's, and
+  // their yes with them (#518).
+  let listed: string | null | undefined = undefined;
+  $effect.pre(() => {
+    if (root === listed) return;
+    listed = root;
+    waiting = [];
+    message = "";
+    fold();
+  });
 
   $effect(() => {
     void revision;
@@ -123,9 +135,10 @@
   }
 
   async function accept(changes: AddressChange[]) {
+    if (root === null) return;
     busy = true;
     try {
-      await acceptLogins(changes);
+      await acceptLogins(root, changes);
       message = "";
     } catch (error) {
       message = String(error);

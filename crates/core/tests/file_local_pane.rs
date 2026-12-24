@@ -12,8 +12,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use enodix_core::files::{
-    existing_locally, follow, list_local, local_roots, local_start, BrowserEvent, BrowserId,
-    EntryKind, FileBrowsers, LocalError, TransferState, TransferWatch,
+    follow, list_local, local_roots, local_start, BrowserEvent, BrowserId, EntryKind, FileBrowsers,
+    LocalError, TransferState, TransferWatch,
 };
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -192,7 +192,7 @@ async fn a_selection_on_the_device_downloads_into_the_local_panes_folder_and_the
     let into = local.path().join("backups");
 
     let added = browsers
-        .download(id, "/", vec!["running.cfg".into()], &into)
+        .download(id, "/", vec!["running.cfg".into()], &into, &[])
         .unwrap();
     for (added, watch) in added {
         assert_eq!(Path::new(&added.local), into.join("running.cfg"));
@@ -224,14 +224,20 @@ async fn files_of_the_same_name_are_told_on_both_sides_before_anything_is_replac
 
     // Down: the local folder says which names it has.
     assert_eq!(
-        existing_locally(local.path(), &["a.cfg".into(), "gone.cfg".into()]),
+        browsers.existing_locally(local.path(), &["a.cfg".into(), "gone.cfg".into()]),
         ["a.cfg"]
     );
     assert_eq!(fs::read(local.path().join("a.cfg")).unwrap(), b"local");
 
     // Said yes: the file is replaced, and only then.
     let (_, watch) = browsers
-        .download(id, "/", vec!["a.cfg".into()], local.path())
+        .download(
+            id,
+            "/",
+            vec!["a.cfg".into()],
+            local.path(),
+            &["a.cfg".into()],
+        )
         .unwrap()
         .remove(0);
     assert!(matches!(last(watch).await, TransferState::Done { .. }));
@@ -244,7 +250,7 @@ async fn a_name_the_device_gives_that_cannot_be_a_local_file_is_refused_into_the
     let local = TempDir::new().unwrap();
     let (_server, browsers, id, _events) = connected(remote.path()).await;
     assert!(browsers
-        .download(id, "/", vec!["..\\escape.txt".into()], local.path())
+        .download(id, "/", vec!["..\\escape.txt".into()], local.path(), &[])
         .is_err());
     assert_eq!(names(local.path(), ""), Vec::<String>::new());
 }
@@ -272,7 +278,8 @@ fn a_link_of_the_same_name_counts_as_there_even_when_it_points_nowhere() {
         return;
     }
     assert_eq!(
-        existing_locally(local.path(), &["broken.cfg".into(), "none.cfg".into()]),
+        FileBrowsers::new()
+            .existing_locally(local.path(), &["broken.cfg".into(), "none.cfg".into()]),
         ["broken.cfg"]
     );
 }

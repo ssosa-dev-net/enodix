@@ -10,12 +10,12 @@ use enodix_core::session::{
     ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, ForwardStatus,
     HostKeyDecision, HostWay, QuestionId, RemoteForwardDecision, TypedLogin,
 };
-use enodix_core::workspace::HostId;
+use enodix_core::workspace::{HostId, MadeFor};
 use tauri::ipc::Channel;
 use tauri::State;
 
 use super::{
-    read, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow, MAIN_WINDOW,
+    read_of, with_profiles_of, Prompted, ReconnectFailure, Shell, WebviewWindow, MAIN_WINDOW,
 };
 
 /// The open connections of the Port forwards tabs.
@@ -30,10 +30,13 @@ pub(super) struct ForwardTabs {
 pub(super) fn host_forwards_planned(
     shell: State<'_, Shell>,
     tabs: State<'_, ForwardTabs>,
+    workspace: MadeFor,
     host: HostId,
 ) -> Result<Vec<ForwardStatus>, String> {
-    with_open_profiles(&shell, |profiles| profiles.forwards_refusal(&host))?;
-    read(&shell, |workspace| {
+    with_profiles_of(&shell, &workspace, |profiles| {
+        profiles.forwards_refusal(&host)
+    })?;
+    read_of(&shell, &workspace, |workspace| {
         tabs.connections.planned(workspace, &host)
     })?
     .map_err(|error| error.to_string())
@@ -51,6 +54,7 @@ pub(super) async fn host_forwards_open(
     window: WebviewWindow,
     shell: State<'_, Shell>,
     tabs: State<'_, ForwardTabs>,
+    workspace: MadeFor,
     host: HostId,
     credentials: Option<Prompted>,
     before: Option<ForwardConnectionId>,
@@ -66,7 +70,7 @@ pub(super) async fn host_forwards_open(
         credentials.map(|Prompted { username, password }| TypedLogin { username, password });
     // A lock while the login is read keeps nothing of it (#96).
     let as_of = tabs.connections.locks();
-    let (session, forwards) = with_open_profiles(&shell, |profiles| {
+    let (session, forwards) = with_profiles_of(&shell, &workspace, |profiles| {
         profiles.forwards_refusal(&host)?;
         let again = before.filter(|_| typed.is_none()).and_then(|before| {
             let confirmed = confirmed.as_deref().unwrap_or_default();

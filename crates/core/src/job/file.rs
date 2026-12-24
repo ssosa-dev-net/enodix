@@ -399,10 +399,11 @@ impl Sender {
         // bytes in its place never reach the device.
         if self.file.sha256.is_some() {
             let reference = tokio::select! {
-                reference = planned_reference(self.reference.clone()) => reference,
+                biased;
                 () = cancelled(&mut cancel) => {
                     return self.finish(host, HostState::Cancelled, None);
                 }
+                reference = planned_reference(self.reference.clone()) => reference,
             };
             if let Some(Err(Reference::Changed(how))) = reference.as_deref() {
                 let reason = changed_before(how);
@@ -410,8 +411,9 @@ impl Sender {
             }
         }
         let permit = tokio::select! {
-            permit = place.taken() => permit,
+            biased;
             () = cancelled(&mut cancel) => None,
+            permit = place.taken() => permit,
         };
         let Some(permit) = permit else {
             return self.finish(host, HostState::Cancelled, None);
@@ -429,9 +431,12 @@ impl Sender {
             return self.finish(host, refused, None);
         }
         self.state(HostState::Connecting);
+        let connect_cancel = cancel.clone();
         let ready = tokio::select! {
-            ready = self.connect(&host, &logins, cancel.clone()) => ready,
+            // The cancel first, as in `HostRunner::run`.
+            biased;
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
+            ready = self.connect(&host, &logins, connect_cancel) => ready,
         };
         let (state, bytes) = match ready {
             Ok(ready) => self.send(&host, ready, &mut cancel).await,

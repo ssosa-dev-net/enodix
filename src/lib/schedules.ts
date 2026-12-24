@@ -6,6 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { JobPlan, JobTarget, StoredRun } from "./jobs";
+import type { WorkspaceRoot } from "./madeFor";
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
@@ -50,7 +51,7 @@ export interface Schedule {
   id: string;
   name: string;
   /** The workspace's folder it runs. */
-  workspace: string;
+  workspace: WorkspaceRoot;
   work: ScheduledWork;
   limit: ScheduleLimit;
   when: ScheduleWhen;
@@ -77,6 +78,7 @@ export interface Schedule {
 export type ScheduleFolder = "here" | "other" | "left";
 
 export interface ScheduleNote {
+  /** The workspace's identifier. */
   workspace: string;
   id: string;
   name: string;
@@ -129,12 +131,14 @@ export function dismissScheduleCheck() {
 
 /** Plans `work` as its scheduled run will, for the user to review. */
 export function planSchedule(
+  workspace: WorkspaceRoot,
   work: ScheduledWork,
   limit: ScheduleLimit,
   production: boolean,
   guarded: boolean,
 ) {
   return invoke<SchedulePlan>("schedule_plan", {
+    workspace,
     work,
     limit,
     production,
@@ -143,20 +147,20 @@ export function planSchedule(
 }
 
 /** Sets `schedule` (refused if its plan is no longer the one shown). */
-export function setSchedule(schedule: NewSchedule) {
-  return invoke<Schedule>("schedule_set", { schedule });
+export function setSchedule(workspace: WorkspaceRoot, schedule: NewSchedule) {
+  return invoke<Schedule>("schedule_set", { workspace, schedule });
 }
 
-export function removeSchedule(id: string) {
-  return invoke<void>("schedule_remove", { id });
+export function removeSchedule(workspace: WorkspaceRoot, id: string) {
+  return invoke<void>("schedule_remove", { workspace, id });
 }
 
 /**
  * Moves the schedule `id` to the folder the workspace is open from now
  * (refused while its own folder still holds the workspace).
  */
-export function moveScheduleHere(id: string) {
-  return invoke<Schedule>("schedule_move_here", { id });
+export function moveScheduleHere(workspace: WorkspaceRoot, id: string) {
+  return invoke<Schedule>("schedule_move_here", { workspace, id });
 }
 
 /** What a schedule runs, in words. */
@@ -203,17 +207,22 @@ export function nextDueText(due: NextDue | null): string {
 /** How a schedule's last run went, from the kept runs (newest first). */
 export interface LastOutcome {
   run: StoredRun;
-  kind: "ok" | "failed" | "notRun" | "unfinished";
+  /** "leftOut": every host that ran finished, but some did not run. */
+  kind: "ok" | "leftOut" | "failed" | "notRun" | "unfinished";
   text: string;
   /** Its plan is no longer the one reviewed: review it again. */
   needsReview: boolean;
 }
 
+/**
+ * How the last of `runs` that `schedule` started went. Hosts left out are
+ * always said; they are no warning for a schedule told to allow them.
+ */
 export function lastOutcome(
-  name: string,
+  schedule: Pick<Schedule, "name" | "allowSkipped">,
   runs: StoredRun[],
 ): LastOutcome | null {
-  const run = runs.find((entry) => entry.schedule === name);
+  const run = runs.find((entry) => entry.schedule === schedule.name);
   if (!run) return null;
   if (run.not_run) {
     return {
@@ -239,14 +248,22 @@ export function lastOutcome(
     (host) => host.state.kind === "notTried",
   ).length;
   const done = run.hosts.length - failed - notTried;
+  const leftOut = run.skipped.length;
+  const gitFailed = run.git_store?.kind === "failed";
   const text = [
     `${done} done`,
     ...(failed ? [`${failed} failed`] : []),
     ...(notTried ? [`${notTried} not tried`] : []),
+    ...(leftOut ? [`${leftOut} left out`] : []),
+    ...(gitFailed ? ["the git store failed"] : []),
   ].join(", ");
-  return failed + notTried > 0
-    ? { run, kind: "failed", text, needsReview: false }
-    : { run, kind: "ok", text: `${done} done`, needsReview: false };
+  const kind =
+    failed + notTried > 0 || gitFailed
+      ? "failed"
+      : leftOut > 0 && !schedule.allowSkipped
+        ? "leftOut"
+        : "ok";
+  return { run, kind, text, needsReview: false };
 }
 
 /** What the start's check found, line by line. */

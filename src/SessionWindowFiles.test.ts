@@ -10,10 +10,17 @@ import SessionWindow from "./SessionWindow.svelte";
 import { setActiveTransfers, setUnsavedEdit } from "./lib/fileTransfers.svelte";
 import { hostSafety, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
+import { preferences } from "./lib/preferences.svelte";
 import { profiles } from "./lib/profiles.svelte";
 import type { BrowserEvent } from "./lib/files";
 import type { WorkspaceView } from "./lib/workspace";
-import { fakeShell, settle, type FakeShell } from "./test/shell";
+import {
+  fakeShell,
+  opened as attached,
+  settle,
+  type FakeShell,
+} from "./test/shell";
+import { workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
 Element.prototype.scrollIntoView = () => {};
@@ -268,4 +275,101 @@ test("a Files tab follows its host renamed in the main window, and is still aske
   expect(asked?.dataset.confirmTransfers).toBe("2");
   expect(asked?.textContent).toContain("core1");
   setActiveTransfers("core1", 0);
+});
+
+/** The preferences the core has at first, before a window reads its own. */
+const DEFAULTS = { ...preferences.current };
+
+/** Shows the window with a session to `core-sw1` of the workspace at
+ * `workspace`, and presses Files in the session's menu. */
+async function filesOfASession(workspace: string) {
+  const host = "core-sw1.yaml";
+  const record = {
+    ...attached(7).record,
+    name: "core-sw1",
+    title: "admin@core-sw1",
+    host,
+    workspace,
+  };
+  const session = (revision: number) =>
+    ({
+      ...layout(revision, [1]),
+      kinds: { "1": { kind: "session" } },
+    }) as unknown as Layout;
+  shell.answer("session_window_take", () => ({
+    sessions: [{ session: 7, tab: 1, snapshot: "", record }],
+    layout: session(1),
+  }));
+  shell.answer("session_windows_list", () => []);
+  shell.answer("session_buttons", () => []);
+  shell.answer("preferences_get", () => DEFAULTS);
+  preferences.current = DEFAULTS;
+  shell.answer("session_attach", () => ({
+    ...attached(7),
+    record,
+    state: { state: "connected" },
+    algorithms: [],
+    logFailure: null,
+    loginAnswered: null,
+    backup: null,
+  }));
+  shell.answer("layout_edit", () => ({
+    layout: { ...session(2) },
+    created: null,
+  }));
+  await show();
+  document.body
+    .querySelector<HTMLButtonElement>("[data-session-menu]")!
+    .click();
+  await settle();
+  flushSync();
+  document.body
+    .querySelector<HTMLButtonElement>("[data-session-action=files]")!
+    .click();
+  await settle();
+  flushSync();
+}
+
+const said = () =>
+  document.body.querySelector("[data-session-window-error]")?.textContent;
+
+test("Files opens for the host of a session of the workspace open", async () => {
+  shell.answer("workspace_current", () =>
+    workspaceView("/ws/site-a", [{ id: "core-sw1.yaml", name: "core-sw1" }]),
+  );
+  await filesOfASession("/ws/site-a");
+
+  expect(shell.called("layout_edit").map((call) => call.args.edit)).toEqual([
+    {
+      kind: "openView",
+      view: "files",
+      subject: "core-sw1.yaml",
+      workspace: "/ws/site-a",
+    },
+  ]);
+  expect(said()).toBeUndefined();
+});
+
+// Both workspaces have a core-sw1, for other devices (#518).
+test("Files of a session does not open the host of another workspace, and says which to open", async () => {
+  shell.answer("workspace_current", () =>
+    workspaceView("/ws/site-b", [{ id: "core-sw1.yaml", name: "core-sw1" }]),
+  );
+  await filesOfASession("/ws/site-a");
+
+  expect(shell.called("layout_edit")).toEqual([]);
+  expect(shell.called("files_open")).toEqual([]);
+  expect(said()).toBe(
+    "core-sw1 belongs to the workspace site-a, but site-b is open now. Open site-a in the main window first.",
+  );
+});
+
+test("Files of a session says which workspace to open when none is", async () => {
+  shell.answer("workspace_current", () => null);
+  await filesOfASession("/ws/site-a");
+
+  expect(shell.called("layout_edit")).toEqual([]);
+  expect(said()).toBe(
+    "core-sw1 belongs to the workspace site-a, but no workspace is open now. Open site-a in the main window first.",
+  );
 });

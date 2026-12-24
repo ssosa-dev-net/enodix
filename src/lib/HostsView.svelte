@@ -54,6 +54,7 @@
     select,
     targetFolder,
     viewThrough,
+    workspaceHere,
     type Item,
   } from "./inventory.svelte";
   import {
@@ -86,6 +87,9 @@
   let { onopen, onconnect, ondetails }: Props = $props();
 
   const workspace = $derived(inventory.workspace);
+  /** The workspace whose hosts it lists (#518): it is shown afresh for
+   * another one. */
+  const here = workspaceHere();
   /** Whether the open workspace holds no host at all (folders aside). */
   const empty = $derived(!!workspace && allHosts(workspace.tree).length === 0);
 
@@ -241,7 +245,7 @@
     };
     const opened = ++menus;
     if (item.kind === "host" && !several) {
-      resolveSettings(item)
+      resolveSettings(here, item)
         .then((settings) => {
           if (menu && menus === opened) menu.settings = settings;
         })
@@ -478,7 +482,7 @@
           id: "log-folder",
           label: "Open log folder",
           action: () =>
-            openLogFolder(item.id).catch(
+            openLogFolder(here, item.id).catch(
               (error) => (inventory.editError = String(error)),
             ),
         },

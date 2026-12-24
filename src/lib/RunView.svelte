@@ -8,6 +8,7 @@
     compareOutputs,
     deleteRun,
     exportRun,
+    gitOutcomeText,
     isFinal,
     listRuns,
     planAgain,
@@ -26,7 +27,13 @@
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
-  import { goOnAnyway, inventory, openJob } from "./inventory.svelte";
+  import {
+    goOnAnyway,
+    inventory,
+    jobTargetLabel,
+    openJob,
+    workspaceHere,
+  } from "./inventory.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -48,6 +55,8 @@
   }
 
   let { run: selected, onclose, detached = false }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let list = $state<RunList | null>(null);
   /** Runs the shell says are still running (by id). */
@@ -138,7 +147,7 @@
       return;
     }
     void liveJobs.revision;
-    runOutput({ run: id, host: shown }).then(
+    runOutput(workspace, { run: id, host: shown }).then(
       (text) => {
         if (selected === id && host === shown) output = text;
       },
@@ -172,7 +181,7 @@
     return entry.ended ? "ended" : "interrupted";
   }
 
-  /** A run's title: its snippet, its script, or "Config backup". */
+  /** A run's title (see `stepTitle`). */
   function runTitle(entry: StoredRun) {
     return stepTitle(entry.step);
   }
@@ -186,6 +195,7 @@
     if (entry.target.kind === "filter") {
       return `the hosts of ${entry.target.name}`;
     }
+    if (entry.target.ids.length === 0) return jobTargetLabel(entry.target);
     const names = (entry.targets ?? entry.hosts).map((h) => h.name);
     const all = names.length + entry.skipped.length;
     return all <= 3 && names.length === all ? names.join(", ") : `${all} hosts`;
@@ -239,7 +249,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      hits = query.trim() ? await searchRun(id, query) : null;
+      hits = query.trim() ? await searchRun(workspace, id, query) : null;
     });
   }
 
@@ -277,6 +287,7 @@
     const id = run.id;
     return attempt(async () => {
       diff = await compareOutputs(
+        workspace,
         { run: id, host: compareOld },
         { run: otherRun, host: otherHost },
       );
@@ -292,7 +303,7 @@
     const id = selected;
     if (!id || !exportFolder.trim()) return;
     return attempt(async () => {
-      const copy = await exportRun(id, exportFolder.trim());
+      const copy = await exportRun(workspace, id, exportFolder.trim());
       notice = `Saved to ${copy}`;
     });
   }
@@ -301,7 +312,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await deleteRun(id);
+      await deleteRun(workspace, id);
       confirmingDelete = false;
       // The Jobs side view lists it no more.
       liveJobs.revision += 1;
@@ -314,8 +325,8 @@
     const entry = run;
     if (!id || !entry) return;
     return attempt(async () => {
-      const { target, plan } = await planAgain(id);
-      openJob(target, targetLabel(entry), plan);
+      const { target, plan } = await planAgain(workspace, id);
+      openJob(target, targetLabel(entry), plan, workspace);
     });
   }
 
@@ -323,7 +334,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await detachRun(id);
+      await detachRun(workspace, id);
       onclose();
     });
   }
@@ -378,6 +389,14 @@
           Did not run: {run.not_run}.
         </p>
       {/if}
+      {#if run.git_store}
+        <p
+          class={run.git_store.kind === "failed" ? "error" : "note"}
+          data-run-git-store={run.git_store.kind}
+        >
+          {gitOutcomeText(run.git_store)}
+        </p>
+      {/if}
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>
@@ -394,7 +413,7 @@
               data-run-action="anyway"
               title="Plan the job again for the hosts that were not tried"
               disabled={busy}
-              onclick={() => attempt(() => goOnAnyway(id))}
+              onclick={() => attempt(() => goOnAnyway(workspace, id))}
               >Go on anyway…</button
             >
           {/if}
@@ -438,7 +457,7 @@
             }}>Review…</button
           >
         {/if}
-        {#if !detached}
+        {#if !detached && run.step.kind !== "goneJob"}
           <button
             type="button"
             data-run-action="again"
@@ -734,7 +753,8 @@
   {/if}
   <p class="note">
     Runs are kept on this computer, outside the workspace, until you delete
-    them. Device output can hold secrets the device shows.
+    them, or for the days set in Preferences. Device output can hold secrets the
+    device shows.
   </p>
 </div>
 

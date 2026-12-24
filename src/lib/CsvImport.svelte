@@ -3,7 +3,12 @@
   // read file): file, column mapping, preview, report. The tree stays in
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
-  import { inventory, reveal, runCsvImport } from "./inventory.svelte";
+  import {
+    inventory,
+    reveal,
+    runCsvImport,
+    workspaceHere,
+  } from "./inventory.svelte";
   import {
     allFolders,
     pickCsvFile,
@@ -29,6 +34,8 @@
   }
 
   let { folder, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const FIELDS: [HostField, string][] = [
     ["name", "Name"],
@@ -178,7 +185,13 @@
 
   function showPreview() {
     return attempt(async () => {
-      let shown = await previewCsv(mapping, target, splitPort, profiles());
+      let shown = await previewCsv(
+        workspace,
+        mapping,
+        target,
+        splitPort,
+        profiles(),
+      );
       // A username met for the first time is proposed under its own name,
       // until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -188,7 +201,13 @@
         for (const proposed of added) {
           profileNames[proposed.username] = proposed.suggestedName;
         }
-        shown = await previewCsv(mapping, target, splitPort, profiles());
+        shown = await previewCsv(
+          workspace,
+          mapping,
+          target,
+          splitPort,
+          profiles(),
+        );
       }
       preview = shown;
       replace = {};
@@ -199,13 +218,20 @@
   /** The preview again, after a profile was named; the ticks are kept. */
   function refresh() {
     return attempt(async () => {
-      preview = await previewCsv(mapping, target, splitPort, profiles());
+      preview = await previewCsv(
+        workspace,
+        mapping,
+        target,
+        splitPort,
+        profiles(),
+      );
     });
   }
 
   function run() {
     return attempt(async () => {
       report = await runCsvImport(
+        workspace,
         mapping,
         target,
         splitPort,

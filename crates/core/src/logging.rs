@@ -18,7 +18,8 @@
 //!
 //! The text is what the terminal shows, line by line: terminal control
 //! sequences are dropped, and backspaces, carriage returns and erasing
-//! within a line are applied ([`PlainText`]). Logs can hold secrets the
+//! within a line are applied ([`PlainText`]). A line the terminal wrapped at
+//! its width is one line of the log (#540). Logs can hold secrets the
 //! device shows on screen.
 //!
 //! What was written is kept as a chain of hashes, a file per day, in
@@ -528,7 +529,7 @@ impl LogNotes {
         if queue.abandoned || queue.closed {
             return false;
         }
-        queue.push_own(text, chrono::Local::now(), stamped);
+        queue.push_own(Kind::Note, text, chrono::Local::now(), stamped);
         drop(queue);
         shared.ready.notify_one();
         true
@@ -950,9 +951,21 @@ struct Message {
     at: chrono::DateTime<chrono::Local>,
     /// Whether each line is stamped with `at`.
     stamped: bool,
-    /// Text of the log's own (the footer), written as it is after the
-    /// unfinished line of output, not taken for output.
-    raw: bool,
+    kind: Kind,
+}
+
+/// What a [`Message`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// What the session showed.
+    Output,
+    /// A line of the log's own (what the app did), written as it is after
+    /// the unfinished line of output, which goes on after it.
+    Note,
+    /// The log's last lines, written as they are after all the output.
+    Footer,
+    /// The terminal's new width, for the output after it (#540); no bytes.
+    Columns(u32),
 }
 
 impl Message {
@@ -996,7 +1009,8 @@ pub fn finish_with_the_app(limit: Duration) -> bool {
         let mut queue = shared.lock();
         if log.header && !queue.closed && !queue.abandoned {
             let reason = reason_text(&CloseReason::ClosedLocally);
-            queue.push_own(footer(log.now(), log.zone, &reason), log.now(), false);
+            let footer = footer(log.now(), log.zone, &reason);
+            queue.push_own(Kind::Footer, footer, log.now(), false);
         }
         drop(queue);
         shared.close();
@@ -1053,7 +1067,13 @@ struct Queue {
 impl Queue {
     /// Queues text of the log's own, not counted against the limits (a few
     /// lines); `stamped`: with the time before it, as output is.
-    fn push_own(&mut self, text: String, at: chrono::DateTime<chrono::Local>, stamped: bool) {
+    fn push_own(
+        &mut self,
+        kind: Kind,
+        text: String,
+        at: chrono::DateTime<chrono::Local>,
+        stamped: bool,
+    ) {
         self.bytes += text.len();
         TOTAL_QUEUED.fetch_add(text.len(), Ordering::AcqRel);
         self.messages.push_back(Message {
@@ -1061,7 +1081,7 @@ impl Queue {
             received: None,
             at,
             stamped,
-            raw: true,
+            kind,
         });
     }
 }
@@ -1134,7 +1154,7 @@ impl Shared {
                 let output = queue
                     .messages
                     .iter()
-                    .filter(|message| !message.raw)
+                    .filter(|message| message.kind == Kind::Output)
                     .map(|message| message.bytes.len())
                     .sum::<usize>()
                     + also;
@@ -1447,12 +1467,14 @@ struct Writer {
 }
 
 impl Logger {
-    /// Creates the log file for a connection starting now, and the thread
-    /// that writes it. Failures after this are given to `reporter`.
+    /// Creates the log file for a connection starting now, in a terminal
+    /// `columns` wide, and the thread that writes it. Failures after this
+    /// are given to `reporter`.
     pub(crate) fn start(
         log: &SessionLog,
         reporter: Arc<LogReporter>,
         details: LogDetails,
+        columns: u32,
     ) -> Result<Self, LogFailure> {
         log.settle_folder();
         let started = log.now();
@@ -1484,7 +1506,7 @@ impl Logger {
             body_start: 0,
             log: log.clone(),
             name,
-            plain: PlainText::new(),
+            plain: PlainText::with_columns(columns),
             reporter: reporter.clone(),
         };
         // Detached: closing waits for it only so long (`finish`).
@@ -1555,16 +1577,16 @@ impl Logger {
             received: received.map(<[u8]>::to_vec),
             at: self.log.now(),
             stamped: self.timestamps,
-            raw: false,
+            kind: Kind::Output,
         });
         drop(queue);
         self.shared.ready.notify_one();
         true
     }
 
-    /// Queues text of the log's own, unless the log gave up or was finished
-    /// ([`finish_with_the_app`]).
-    fn queue_raw(&mut self, text: String) {
+    /// The terminal is `columns` wide from now on: the output after this is
+    /// wrapped there.
+    pub(crate) fn resize(&mut self, columns: u32) {
         if self.stopped {
             return;
         }
@@ -1573,7 +1595,35 @@ impl Logger {
             self.stopped = true;
             return;
         }
-        queue.push_own(text, self.log.now(), false);
+        // Dragging a window's edge sends many: with no output between them
+        // the last one counts, so they do not pile up behind a slow disk.
+        if let Some(Kind::Columns(waiting)) = queue.messages.back_mut().map(|m| &mut m.kind) {
+            *waiting = columns;
+            return;
+        }
+        queue.messages.push_back(Message {
+            bytes: Vec::new(),
+            received: None,
+            at: self.log.now(),
+            stamped: false,
+            kind: Kind::Columns(columns),
+        });
+        drop(queue);
+        self.shared.ready.notify_one();
+    }
+
+    /// Queues the footer, unless the log gave up or was finished
+    /// ([`finish_with_the_app`]).
+    fn queue_footer(&mut self, text: String) {
+        if self.stopped {
+            return;
+        }
+        let mut queue = self.shared.lock();
+        if queue.abandoned || queue.closed {
+            self.stopped = true;
+            return;
+        }
+        queue.push_own(Kind::Footer, text, self.log.now(), false);
         drop(queue);
         self.shared.ready.notify_one();
     }
@@ -1599,7 +1649,7 @@ impl Logger {
             // Behind the output, on the same thread: written before the
             // file is closed, lost only with the rest if the disk hangs.
             let footer = footer(self.log.now(), self.log.zone, &reason_text(reason));
-            self.queue_raw(footer);
+            self.queue_footer(footer);
         }
         self.shared.close();
         if let Some(done) = self.done.take() {
@@ -1631,7 +1681,7 @@ impl Writer {
         if result.is_ok() {
             while let Some(message) = shared.next() {
                 if let Err(failure) = self.handle(&message) {
-                    if !message.raw {
+                    if message.kind == Kind::Output {
                         failed = message.bytes.len();
                     }
                     result = Err(failure);
@@ -1686,9 +1736,18 @@ impl Writer {
     }
 
     fn handle(&mut self, message: &Message) -> Result<(), LogFailure> {
-        if message.raw {
+        let rest = match message.kind {
+            Kind::Output => None,
+            Kind::Note => Some(self.plain.take_unfinished()),
+            Kind::Footer => Some(self.plain.finish()),
+            Kind::Columns(columns) => {
+                self.plain.set_columns(columns);
+                return Ok(());
+            }
+        };
+        if let Some(rest) = rest {
             // After the line the device left unfinished.
-            let rest = device_text(&self.plain.finish());
+            let rest = device_text(&rest);
             let at = self.log.timestamps.then(|| self.log.now());
             let text = String::from_utf8_lossy(&message.bytes).into_owned();
             // A note of the app's (#153) is stamped as the lines are.
@@ -2163,13 +2222,56 @@ fn reason_text(reason: &CloseReason) -> String {
 /// that what is typed over replaces what was there; erase-in-line and
 /// cursor left/right/column are applied. Trailing blanks are dropped and
 /// lines end with `\n`. Bytes that are not UTF-8 become U+FFFD.
-#[derive(Debug, Default)]
+///
+/// Given the terminal's width ([`Self::with_columns`]), a line longer than
+/// it takes several rows, as in the terminal, and is still given as one
+/// line (#540). A program that edits such a line (readline, zsh) moves
+/// between its rows: a carriage return goes to the start of the row, cursor
+/// up and down and a line feed to another row of the line. Without a width
+/// a line is one row. Every character counts as one column, a tab and a
+/// wide one (CJK) too.
+#[derive(Debug)]
 pub struct PlainText {
-    line: Vec<char>,
-    cursor: usize,
+    /// The unfinished line's rows: never empty, one unless it was wrapped.
+    rows: Vec<Vec<char>>,
+    /// The cursor: its row, and its column there. A column at or past the
+    /// width is what a terminal does after writing a row's last column: the
+    /// cursor waits there, and only the next character goes to the next row.
+    row: usize,
+    column: usize,
+    /// The terminal's width; [`MAX_COLUMNS`] if it is not known.
+    columns: usize,
+    /// A backspace went from a row's start back to the row before, which a
+    /// terminal does not do: the program does not know the width, and for
+    /// it the line is a single row.
+    backed_over: bool,
+    /// A move down went to a row of the line that shows nothing (what an
+    /// edit wiped), so it may have ended the line or be a move within it:
+    /// the rows of the line if it ended there. What comes next tells, see
+    /// [`Self::settle`].
+    maybe_ended: Option<usize>,
     /// The start of a UTF-8 character whose other bytes have not come yet.
     pending: Vec<u8>,
     escape: Escape,
+}
+
+/// In a row of [`PlainText`]: a character already given to the caller, which
+/// only holds its place (a NUL in the output is dropped, so it is no text).
+const GIVEN: char = '\0';
+
+impl Default for PlainText {
+    fn default() -> Self {
+        Self {
+            rows: vec![Vec::new()],
+            row: 0,
+            column: 0,
+            columns: MAX_COLUMNS,
+            backed_over: false,
+            maybe_ended: None,
+            pending: Vec::new(),
+            escape: Escape::None,
+        }
+    }
 }
 
 /// Where the text is within a control sequence.
@@ -2191,6 +2293,23 @@ enum Escape {
 impl PlainText {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Text for a terminal `columns` wide (0: not known).
+    pub fn with_columns(columns: u32) -> Self {
+        let mut text = Self::default();
+        text.set_columns(columns);
+        text
+    }
+
+    /// The terminal is `columns` wide from now on (0: not known). The rows
+    /// of the unfinished line stay as they are: the terminal leaves them to
+    /// the program, which writes its line again.
+    pub fn set_columns(&mut self, columns: u32) {
+        self.columns = match usize::try_from(columns) {
+            Ok(columns @ 1..=MAX_COLUMNS) => columns,
+            _ => MAX_COLUMNS,
+        };
     }
 
     /// Takes more output and returns the lines it completed, each ending
@@ -2236,6 +2355,7 @@ impl PlainText {
             self.char(char::REPLACEMENT_CHARACTER, &mut out);
         }
         self.escape = Escape::None;
+        self.settle(&mut out);
         let line = self.take_line();
         if !line.is_empty() {
             out.push_str(&line);
@@ -2244,17 +2364,39 @@ impl PlainText {
         out
     }
 
+    /// The unfinished last line so far, ended with `\n`, if it shows
+    /// anything not given yet. Unlike after [`Self::finish`] the line goes
+    /// on: what comes next is written where the cursor is, and given
+    /// without what was given here unless it is written again.
+    pub fn take_unfinished(&mut self) -> String {
+        let mut out = String::new();
+        self.settle(&mut out);
+        let line = self.current_line();
+        if !line.is_empty() {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        for row in &mut self.rows {
+            row.fill(GIVEN);
+        }
+        out
+    }
+
     /// Forgets the unfinished last line (what a pager showed, once it is
     /// answered): the cursor goes back to its start.
     pub fn clear_line(&mut self) {
-        self.line.clear();
-        self.cursor = 0;
+        self.rows.truncate(1);
+        self.rows[0].clear();
+        self.row = 0;
+        self.column = 0;
+        self.backed_over = false;
+        self.maybe_ended = None;
     }
 
     /// The unfinished last line as it shows now, without trailing blanks
     /// (such as a prompt waiting for input). It stays unfinished.
     pub fn current_line(&self) -> String {
-        let line: String = self.line.iter().collect();
+        let line: String = self.shown().collect();
         line.trim_end().to_string()
     }
 
@@ -2263,13 +2405,19 @@ impl PlainText {
     /// shows it, a line wiped with blanks shows nothing. It stays
     /// unfinished (#161).
     pub fn current_line_to_cursor(&self) -> String {
-        let shown = self
-            .line
+        let line: Vec<char> = self.rows.iter().flatten().copied().collect();
+        let shown = line
             .iter()
             .rposition(|c| !c.is_whitespace())
             .map_or(0, |last| last + 1);
-        let end = self.cursor.max(shown).min(self.line.len());
-        self.line[..end].iter().collect()
+        let cursor = self.rows[..self.row].iter().map(Vec::len).sum::<usize>() + self.column;
+        let end = cursor.max(shown).min(line.len());
+        line[..end].iter().filter(|c| **c != GIVEN).collect()
+    }
+
+    /// The characters of the unfinished line, its rows one after another.
+    fn shown(&self) -> impl Iterator<Item = char> + '_ {
+        self.rows.iter().flatten().copied().filter(|c| *c != GIVEN)
     }
 
     fn text(&mut self, text: &str, out: &mut String) {
@@ -2358,12 +2506,76 @@ impl PlainText {
                     esc: false,
                 }
             }
-            '\n' => self.end_line(out),
-            '\r' => self.cursor = 0,
-            '\u{8}' => self.cursor = self.cursor.saturating_sub(1),
+            '\n' => self.line_feed(out),
+            '\r' => self.column = 0,
+            '\u{8}' => self.backspace(),
             '\t' => self.put('\t', out),
             c if c.is_control() => {}
             c => self.put(c, out),
+        }
+    }
+
+    /// Goes to the line's next row if it has one (a program moving down
+    /// within the line it edits), else ends the line.
+    fn line_feed(&mut self, out: &mut String) {
+        if self.backed_over || self.row + 1 == self.rows.len() {
+            self.settle(out);
+            self.end_line(out);
+        } else {
+            self.down(1);
+        }
+    }
+
+    /// Moves the cursor `by` rows down, at most to the line's last.
+    fn down(&mut self, by: usize) {
+        let to = self.row.saturating_add(by).min(self.rows.len() - 1);
+        if to > self.row && self.maybe_ended.is_none() {
+            // Looked for once a move, from the bottom: device output decides
+            // how far and how often the cursor moves.
+            let shown = |row: &Vec<char>| row.iter().rev().any(|c| *c != ' ');
+            let blank_from = self.rows.iter().rposition(shown).map_or(0, |last| last + 1);
+            let ended = blank_from.max(self.row + 1);
+            self.maybe_ended = (ended <= to).then_some(ended);
+        }
+        self.row = to;
+    }
+
+    /// Ends the line where a move down may have ended it, if the cursor is
+    /// still below: something is written there now, or nothing more comes.
+    /// A program that only moved goes back up first.
+    fn settle(&mut self, out: &mut String) {
+        let Some(ended) = self.maybe_ended.take() else {
+            return;
+        };
+        let current = std::mem::take(&mut self.rows[self.row]);
+        self.rows.truncate(ended);
+        let (row, column) = (self.row, self.column);
+        self.end_line(out);
+        // Each further move down ended an empty line.
+        out.extend(std::iter::repeat_n('\n', row - ended));
+        self.rows[0] = current;
+        self.column = column;
+    }
+
+    /// One character back. From a row's start that is the end of the row
+    /// before: a terminal stays where it is, but a program that sends this
+    /// does not know that the line was wrapped, and takes back what was
+    /// typed there.
+    fn backspace(&mut self) {
+        if self.column > 0 {
+            self.column -= 1;
+        } else if self.row > 0 {
+            self.up(1);
+            self.column = self.rows[self.row].len().saturating_sub(1);
+            self.backed_over = true;
+        }
+    }
+
+    /// Moves the cursor up within the line's rows.
+    fn up(&mut self, rows: usize) {
+        self.row = self.row.saturating_sub(rows);
+        if self.maybe_ended.is_some_and(|ended| self.row < ended) {
+            self.maybe_ended = None;
         }
     }
 
@@ -2387,70 +2599,120 @@ impl PlainText {
                 .filter(|&n| n > 0)
                 .unwrap_or(1)
         };
+        // Rows below the line's last are none of it.
+        let last_row = self.row + 1 == self.rows.len();
+        let wraps = self.columns < MAX_COLUMNS;
+        let row = &mut self.rows[self.row];
         match last {
             // Device output decides the counts: the cursor stays within
-            // the longest line kept.
-            'C' => self.cursor = (self.cursor + count()).min(MAX_COLUMNS - 1),
-            'D' => self.cursor = self.cursor.saturating_sub(count()),
-            'G' => self.cursor = count().min(MAX_COLUMNS) - 1,
+            // the row, and the line's rows.
+            'A' => {
+                self.up(count());
+                self.backed_over = false;
+            }
+            // zsh ends an edited line with it.
+            'B' => self.down(count()),
+            'C' => self.column = self.column.saturating_add(count()).min(self.columns - 1),
+            'D' if wraps => {
+                self.column = self.column.min(self.columns - 1).saturating_sub(count());
+            }
+            'D' => self.column = self.column.saturating_sub(count()),
+            'G' => self.column = count().min(self.columns) - 1,
             // Erase characters: blanks over them.
             'X' => {
-                let end = (self.cursor + count()).min(self.line.len());
-                if self.cursor < end {
-                    self.line[self.cursor..end].fill(' ');
+                let end = self.column.saturating_add(count()).min(row.len());
+                if self.column < end {
+                    row[self.column..end].fill(' ');
                 }
             }
-            // Delete characters: the rest of the line moves left.
+            // Delete characters: the rest of the row moves left.
             'P' => {
-                if self.cursor < self.line.len() {
-                    let end = (self.cursor + count()).min(self.line.len());
-                    self.line.drain(self.cursor..end);
+                if self.column < row.len() {
+                    let width = row.len();
+                    let end = self.column.saturating_add(count()).min(width);
+                    row.drain(self.column..end);
+                    if !last_row {
+                        row.resize(width, ' ');
+                    }
                 }
             }
-            // Insert blanks: the rest of the line moves right.
+            // Insert blanks: the rest of the row moves right.
             '@' => {
-                if self.cursor < self.line.len() {
-                    let blanks = count().min(MAX_COLUMNS - self.cursor);
-                    let at = self.cursor;
-                    self.line.splice(at..at, std::iter::repeat_n(' ', blanks));
-                    self.line.truncate(MAX_COLUMNS);
+                if self.column < row.len() {
+                    let width = self.columns.max(row.len());
+                    let blanks = count().min(width - self.column);
+                    let at = self.column;
+                    row.splice(at..at, std::iter::repeat_n(' ', blanks));
+                    row.truncate(width);
                 }
             }
+            // Erase in the row; the ones that others follow keep their
+            // width, so that those stay in their columns.
             'K' => match params {
-                "" | "0" => self.line.truncate(self.cursor),
-                "1" => {
-                    let end = (self.cursor + 1).min(self.line.len());
-                    self.line[..end].fill(' ');
+                "" | "0" if last_row => row.truncate(self.column),
+                "" | "0" => {
+                    let from = self.column.min(row.len());
+                    row[from..].fill(' ');
                 }
-                "2" => self.line.clear(),
+                "1" => {
+                    let end = (self.column + 1).min(row.len());
+                    row[..end].fill(' ');
+                }
+                "2" if last_row => row.clear(),
+                "2" => row.fill(' '),
                 _ => {}
             },
+            // Erase to the end of the screen: the row's rest and the rows
+            // below it.
+            'J' if wraps && matches!(params, "" | "0") => {
+                row.truncate(self.column);
+                self.rows.truncate(self.row + 1);
+            }
             _ => {}
         }
     }
 
-    /// Writes `c` at the cursor, over what is there. A line reaching
-    /// [`MAX_COLUMNS`] goes on in the next.
+    /// Writes `c` at the cursor, over what is there; past the last column,
+    /// at the start of the next row. A line of [`MAX_COLUMNS`] goes on in
+    /// the next line.
     fn put(&mut self, c: char, out: &mut String) {
-        if self.cursor >= MAX_COLUMNS {
-            self.end_line(out);
+        // A blank tells nothing: programs wipe with them, too.
+        if c != ' ' {
+            self.settle(out);
         }
-        if self.cursor > self.line.len() {
-            self.line.resize(self.cursor, ' ');
+        if self.column >= self.columns {
+            if self.row + 1 == self.rows.len() {
+                if self.rows.len() >= MAX_COLUMNS / self.columns {
+                    self.end_line(out);
+                } else {
+                    self.rows.push(Vec::new());
+                }
+            }
+            if self.row + 1 < self.rows.len() {
+                // The row ends here, even if it was longer in a terminal
+                // that has become narrower since.
+                self.rows[self.row].truncate(self.column);
+                self.row += 1;
+                self.column = 0;
+            }
         }
-        if self.cursor == self.line.len() {
-            self.line.push(c);
+        let row = &mut self.rows[self.row];
+        if self.column > row.len() {
+            row.resize(self.column, ' ');
+        }
+        if self.column == row.len() {
+            row.push(c);
         } else {
-            self.line[self.cursor] = c;
+            row[self.column] = c;
         }
-        self.cursor += 1;
+        self.column += 1;
     }
 
     /// The current line without trailing blanks; the next starts empty.
     fn take_line(&mut self) -> String {
-        let line: String = std::mem::take(&mut self.line).into_iter().collect();
-        self.cursor = 0;
-        line.trim_end().to_string()
+        let line = self.current_line();
+        self.clear_line();
+        line
     }
 }
 

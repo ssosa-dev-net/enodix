@@ -1230,7 +1230,7 @@ fn write_marker(path: &Path, phase: Phase, former: &NameFolders) -> io::Result<(
 
 /// Renames `from` to `to` unless `to` is there: never replaces
 /// ([`io::ErrorKind::AlreadyExists`] then).
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

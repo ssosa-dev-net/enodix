@@ -4,11 +4,16 @@
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { fakeShell, type FakeShell } from "../test/shell";
+import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 import ConfirmLostComments from "./ConfirmLostComments.svelte";
 import Dialog from "./Dialog.svelte";
 import FolderDetails from "./FolderDetails.svelte";
-import { lostComments, type LostComments } from "./lostComments.svelte";
+import {
+  letNoneGo,
+  lostComments,
+  type LostComments,
+} from "./lostComments.svelte";
 import {
   deleteSnippet,
   setFolderDescription,
@@ -16,11 +21,12 @@ import {
   type Settings,
 } from "./workspace";
 
+const WS = rootAt("C:/net");
 const LOST: LostComments[] = [
   { file: "_snippets.yaml", comments: ["# ask Kim before using this"] },
 ];
 
-const ASKED_AT = { root: "C:/net", revision: 7 };
+const ASKED_AT = { root: WS, revision: 7 };
 
 let shell: FakeShell;
 const mounted: ReturnType<typeof mount>[] = [];
@@ -63,7 +69,7 @@ function show(lost: LostComments[]) {
 
 test("the edit is made again once the user lets the comments go", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet("vlan");
+  const deleted = deleteSnippet(WS, "vlan");
   await vi.waitFor(() => expect(lostComments.current?.lost).toEqual(LOST));
   expect(shell.called("snippet_delete")).toHaveLength(1);
 
@@ -76,6 +82,7 @@ test("the edit is made again once the user lets the comments go", async () => {
     "snippet_delete",
   ]);
   expect(shell.called("comments_let_go")[0].args).toEqual({
+    workspace: WS,
     lost: LOST,
     askedAt: ASKED_AT,
   });
@@ -84,7 +91,7 @@ test("the edit is made again once the user lets the comments go", async () => {
 
 test("an edit refused after the yes is not made another time", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet("vlan");
+  const deleted = deleteSnippet(WS, "vlan");
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
   shell.answer("snippet_delete", () => {
     throw "the workspace changed while you were asked, so nothing was saved";
@@ -99,7 +106,7 @@ test("an edit refused after the yes is not made another time", async () => {
 
 test("without a yes nothing is saved, and the edit says why", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet("vlan");
+  const deleted = deleteSnippet(WS, "vlan");
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
 
   lostComments.current!.answer(false);
@@ -111,25 +118,48 @@ test("without a yes nothing is saved, and the edit says why", async () => {
   expect(shell.called("snippet_delete")).toHaveLength(1);
 });
 
-test("a folder's description goes back to the one it has after Cancel", async () => {
+test("a workspace left takes the questions that wait along too", async () => {
+  refuses(LOST);
+  const edits = ["vlan", "version"].map((name) => deleteSnippet(WS, name));
+  const saved = Promise.allSettled(edits);
+  await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
+
+  letNoneGo();
+
+  expect((await saved).map(({ status }) => status)).toEqual([
+    "rejected",
+    "rejected",
+  ]);
+  expect(lostComments.current).toBeNull();
+  expect(shell.called("comments_let_go")).toEqual([]);
+
+  // The workspace opened asks its own.
+  const asked = deleteSnippet(rootAt("C:/other"), "vlan");
+  await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
+  lostComments.current!.answer(true);
+  await asked;
+});
+
+const MADRID: Folder = {
+  path: "Madrid",
+  name: "Madrid",
+  description: "Spain",
+  tags: [],
+  settings: { serial: {}, telnet: {}, forwards: [] } as unknown as Settings,
+  folders: [],
+  hosts: [],
+};
+
+/** Clears the description of the folder `props` gives, in its details: the
+ * window asks about a comment. Returns the box. */
+async function clearDescription(props: { folder: Folder }) {
   shell.answer("folder_set_description", () => {
     throw {
       losesComments: [{ file: "Madrid/_folder.yaml", comments: ["# old"] }],
       askedAt: ASKED_AT,
     };
   });
-  const folder: Folder = {
-    path: "Madrid",
-    name: "Madrid",
-    description: "Spain",
-    tags: [],
-    settings: { serial: {}, telnet: {}, forwards: [] } as unknown as Settings,
-    folders: [],
-    hosts: [],
-  };
-  mounted.push(
-    mount(FolderDetails, { target: document.body, props: { folder } }),
-  );
+  const details = mount(FolderDetails, { target: document.body, props });
   flushSync();
   const box = document.body.querySelector<HTMLTextAreaElement>(
     "[name=folder-description]",
@@ -137,10 +167,33 @@ test("a folder's description goes back to the one it has after Cancel", async ()
   box.value = "";
   box.dispatchEvent(new Event("change", { bubbles: true }));
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
+  return { details, box };
+}
+
+test("a folder's description goes back to the one it has after Cancel", async () => {
+  const { details, box } = await clearDescription({ folder: MADRID });
+  mounted.push(details);
 
   lostComments.current!.answer(false);
 
   await vi.waitFor(() => expect(box.value).toBe("Spain"));
+});
+
+test("Cancel after the folder's details closed is no error", async () => {
+  let shown: Folder | null = MADRID;
+  const { details, box } = await clearDescription({
+    get folder() {
+      return shown!;
+    },
+  });
+  shown = null;
+  await unmount(details);
+
+  lostComments.current!.answer(false);
+  // An error here would fail the run as an unhandled rejection.
+  await settle();
+
+  expect(box.value).toBe("");
 });
 
 test("an edit refused for another reason asks nothing", async () => {
@@ -148,7 +201,7 @@ test("an edit refused for another reason asks nothing", async () => {
     throw "cannot write Branch/_folder.yaml: access is denied";
   });
 
-  await expect(setFolderDescription("Branch", "x")).rejects.toBe(
+  await expect(setFolderDescription(WS, "Branch", "x")).rejects.toBe(
     "cannot write Branch/_folder.yaml: access is denied",
   );
   expect(lostComments.current).toBeNull();

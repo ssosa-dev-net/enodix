@@ -108,6 +108,9 @@ pub struct SftpQuirks {
     /// Once this many more `stat`s of a file of this name are answered, it
     /// holds these bytes (#525): somebody changes it at that moment.
     change_after_stat: Mutex<Option<(String, usize, Vec<u8>)>>,
+    /// `stat` gives a mode with no file type in it (#524): a device that
+    /// does not say what is a folder.
+    stat_without_type: AtomicBool,
 }
 
 impl Default for SftpQuirks {
@@ -132,6 +135,7 @@ impl Default for SftpQuirks {
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
             change_after_stat: Mutex::new(None),
+            stat_without_type: AtomicBool::new(false),
         }
     }
 }
@@ -166,6 +170,11 @@ impl SftpQuirks {
     /// From now on listings give no modification or access times.
     pub fn list_without_times(&self) {
         self.listing_without_times.store(true, Ordering::SeqCst);
+    }
+
+    /// From now on `stat` does not say what kind of entry it answers about.
+    pub fn stat_without_type(&self) {
+        self.stat_without_type.store(true, Ordering::SeqCst);
     }
 
     /// The file called `name` is changed to hold `contents` right after its
@@ -552,6 +561,9 @@ impl russh_sftp::server::Handler for FolderServer {
         let mut attrs = attributes(&metadata);
         let less = *self.quirks.understate.lock().unwrap();
         attrs.size = attrs.size.map(|size| size.saturating_sub(less));
+        if self.quirks.stat_without_type.load(Ordering::SeqCst) {
+            attrs.permissions = attrs.permissions.map(|mode| mode & 0o7777);
+        }
         Ok(Attrs { id, attrs })
     }
 

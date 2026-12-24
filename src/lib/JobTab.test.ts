@@ -12,7 +12,9 @@ import { apply, liveJobs } from "./jobs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
+import { policy, type PolicyView } from "./policy.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt, workspaceView } from "../test/workspace";
 
 const MINE: PlatformInUse = {
   definition: {
@@ -85,9 +87,11 @@ let component: ReturnType<typeof mount> | null = null;
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
 });
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
   document.body.innerHTML = "";
@@ -104,6 +108,7 @@ for (const [kind, step] of [
     shell.answer("job_plan", () => planned(2, step, true));
     shell.answer("platform_approve", () => null);
     const subject = addDraft({
+      workspace: rootAt("/ws"),
       kind,
       target: { kind: "folder", path: "" },
       label: "lab",
@@ -144,7 +149,7 @@ for (const [kind, step] of [
       .click();
     await settle();
     expect(shell.called("platform_approve").map((call) => call.args)).toEqual([
-      { name: "mine", digest: MINE.digest },
+      { workspace: "/ws", name: "mine", digest: MINE.digest },
     ]);
     // The list of approvals in Preferences reads it (#211).
     expect(approvalChanges.count).toBe(changes + 1);
@@ -161,6 +166,7 @@ test("the approve box writes out invisible characters of the definition's name (
   const definition = { ...MINE.definition, name };
   plan.unapprovedPlatforms = [{ ...MINE, definition }];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -197,6 +203,7 @@ test("pre-flight says which error rule applies to each snippet host (#156)", asy
     },
   ];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -230,6 +237,7 @@ test("pre-flight shows each host's times and where they come from, and sets the 
   ];
   shell.answer("job_plan", () => planned(2, SNIPPET, true));
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -276,6 +284,7 @@ test("hosts at once set on a new job survive a replan and are saved (#157)", asy
   shell.answer("saved_job_secret_answers", () => []);
   shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -324,6 +333,7 @@ test("a saved job whose hosts at once equal the default keeps them when saved ag
   shell.answer("saved_job_secret_answers", () => []);
   shell.answer("saved_job_save", () => ({ value: null, workspace: null }));
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -382,6 +392,7 @@ function withLines(): ShownPlan {
 
 function mountPlan(plan: ShownPlan) {
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -494,6 +505,7 @@ test("a file job's pre-flight says which hosts are checked on the device and why
     },
   ];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "file",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -575,6 +587,7 @@ test("pre-flight marks a host reached over telnet as unencrypted (#134)", async 
     { ...plan.hosts[0], id: "old.yaml", name: "old", protocol: "telnet" },
   ];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -613,6 +626,7 @@ test("pre-flight names a serial console's port and whether it logs out (#134)", 
     },
   ];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -681,6 +695,7 @@ test("a fetch job asks for the path and folder, plans them, and shows where each
   ];
   shell.answer("job_plan", () => plan);
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "fetch",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -758,6 +773,7 @@ test("a snippet with steps shows its steps and how each host runs them, and pre-
     ];
     shell.answer("job_plan", () => plan);
     const subject = addDraft({
+      workspace: rootAt("/ws"),
       kind: "snippet",
       target: { kind: "folder", path: "" },
       label: "lab",
@@ -878,6 +894,7 @@ describe("a password one host refuses is not sent to the others (#488)", () => {
     document.querySelector<HTMLButtonElement>("[data-job=anyway]")!.click();
     await settle();
     expect(shell.called("job_run_again")[0]?.args).toEqual({
+      workspace: "/ws",
       run: "run-1",
       notTried: true,
     });
@@ -885,11 +902,13 @@ describe("a password one host refuses is not sent to the others (#488)", () => {
       (draft) => draft.planned?.id === 7,
     );
     expect(draft?.goOnAnyway).toBe(true);
+    expect(draft?.workspace).toBe("/ws");
     expect(draft?.label).toBe("2 hosts");
   });
 
   test("a pre-flight opened with it has the box ticked, and starts so", async () => {
     const subject = addDraft({
+      workspace: rootAt("/ws"),
       kind: "snippet",
       target: { kind: "hosts", ids: ["r2.yaml", "r3.yaml"] },
       label: "2 hosts",
@@ -928,6 +947,7 @@ test("pre-flight names the hosts whose folder's settings have a problem (#514)",
     { file: "_folder.yml", message: "it is not read", hosts: names },
   ];
   const subject = addDraft({
+    workspace: rootAt("/ws"),
     kind: "snippet",
     target: { kind: "folder", path: "" },
     label: "lab",
@@ -948,4 +968,66 @@ test("pre-flight names the hosts whose folder's settings have a problem (#514)",
   ]);
   // Advice only: the job can start.
   expect(start().disabled).toBe(false);
+});
+
+describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () => {
+  const SCRIPT: JobStep = { kind: "script", path: "show.py" };
+  const notice = () => document.querySelector("[data-job-legacy-crypto]");
+  const text = () => notice()?.textContent?.replace(/\s+/g, " ").trim();
+
+  afterEach(() => {
+    policy.view = null;
+  });
+
+  async function preflight(kind: JobKind, step: JobStep, legacy: boolean[]) {
+    const plan = planned(1, step, true);
+    plan.hosts = legacy.map((legacyCrypto, index) => ({
+      ...plan.hosts[0],
+      id: `r${index}.yaml`,
+      name: `r${index}`,
+      legacyCrypto: legacyCrypto || undefined,
+    }));
+    const subject = addDraft({
+      workspace: rootAt("/ws"),
+      kind,
+      target: { kind: "folder", path: "" },
+      label: "lab",
+      planned: plan,
+    });
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+  }
+
+  test("pre-flight names them and what reaches them", async () => {
+    await preflight("script", SCRIPT, [true, false, true]);
+    expect(text()).toContain("2 hosts have Legacy crypto on: r0, r2.");
+    expect(text()).toContain("cannot reach a device that has only SHA-1");
+    expect(text()).toContain("A snippet job reaches it");
+  });
+
+  test("filling in says such a device reports nothing", async () => {
+    await preflight("enrich", { kind: "enrich" }, [true]);
+    expect(text()).toContain("1 host has Legacy crypto on: r0.");
+    expect(text()).toContain("reports nothing here");
+  });
+
+  test("no other job is named where the organisation forbids it", async () => {
+    policy.view = {
+      report: { settings: [{ setting: "legacy_crypto", rule: "forbidden" }] },
+      preferences: [],
+      settings: [],
+    } as unknown as PolicyView;
+    await preflight("script", SCRIPT, [true]);
+    expect(text()).toContain("Your organisation does not allow");
+    expect(text()).not.toContain("snippet job");
+  });
+
+  test("nothing is said without such a host", async () => {
+    await preflight("script", SCRIPT, [false]);
+    expect(document.querySelector("[data-job-summary]")).not.toBe(null);
+    expect(notice()).toBe(null);
+  });
 });

@@ -11,7 +11,8 @@
   // that plan.
 
   import type { StoredRun } from "./jobs";
-  import { inventory } from "./inventory.svelte";
+  import { inventory, workspaceHere } from "./inventory.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { openRunTab } from "./views";
   import { scheduleNotice } from "./scheduleNotice.svelte";
   import {
@@ -38,6 +39,8 @@
   } from "./schedules";
 
   let { runs = [] }: { runs?: StoredRun[] } = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let open = $state(true);
   let view = $state<SchedulesView | null>(null);
@@ -66,6 +69,11 @@
   const jobs = $derived(inventory.workspace?.saved_jobs ?? []);
   const filters = $derived(inventory.workspace?.filters ?? []);
   const schedules = $derived(view?.schedules ?? []);
+  closesWithWorkspace(() => {
+    if (!form) return null;
+    const edited = schedules.find((each) => each.id === editing);
+    return `the form for ${edited ? `the schedule ${edited.name}` : "a new schedule"}`;
+  });
 
   async function refresh() {
     try {
@@ -153,7 +161,13 @@
     busy = true;
     formError = null;
     try {
-      plan = await planSchedule(work(), limit(), production, guarded);
+      plan = await planSchedule(
+        workspace,
+        work(),
+        limit(),
+        production,
+        guarded,
+      );
     } catch (reason) {
       plan = null;
       formError = String(reason);
@@ -167,7 +181,7 @@
     busy = true;
     formError = null;
     try {
-      await setSchedule({
+      await setSchedule(workspace, {
         id: editing,
         name: name.trim(),
         work: work(),
@@ -191,7 +205,7 @@
   async function remove(id: string) {
     confirming = null;
     try {
-      await removeSchedule(id);
+      await removeSchedule(workspace, id);
       error = null;
     } catch (reason) {
       error = String(reason);
@@ -204,7 +218,7 @@
   async function moveHere(id: string) {
     let failed: string | null = null;
     try {
-      await moveScheduleHere(id);
+      await moveScheduleHere(workspace, id);
     } catch (reason) {
       failed = String(reason);
     }
@@ -544,7 +558,7 @@
       {:else}
         <ul>
           {#each schedules as schedule (schedule.id)}
-            {@const last = lastOutcome(schedule.name, runs)}
+            {@const last = lastOutcome(schedule, runs)}
             <li
               data-schedule={schedule.id}
               data-schedule-folder={schedule.folder}
@@ -784,6 +798,7 @@
   }
 
   .last[data-schedule-last="failed"],
+  .last[data-schedule-last="leftOut"],
   .last[data-schedule-last="notRun"] {
     color: var(--warning);
   }

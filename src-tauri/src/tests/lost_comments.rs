@@ -40,8 +40,11 @@ fn a_comment_goes_only_once_the_user_lets_it_go() {
 
 /// The user's yes to `refused`.
 fn let_go(app: &TestApp, refused: &Value) {
-    let answer = json!({ "lost": refused["losesComments"], "askedAt": refused["askedAt"] });
-    app.call("comments_let_go", answer);
+    app.call("comments_let_go", answer(refused));
+}
+
+fn answer(refused: &Value) -> Value {
+    json!({ "lost": refused["losesComments"], "askedAt": refused["askedAt"] })
 }
 
 /// The edit was worked out from what the window showed when it asked: made
@@ -72,7 +75,9 @@ fn a_yes_does_not_count_once_the_workspace_changed() {
     assert_eq!(fs::read_to_string(&file).unwrap(), pulled);
 }
 
-/// A workspace is at its first revision when it is opened, whichever it is.
+/// The window can open another workspace while it asks. The yes and the edit
+/// say which one they were made for (#518), and leave nothing to the edits of
+/// the one opened.
 #[test]
 fn a_yes_does_not_count_in_another_workspace() {
     let first = "address: 10.0.0.1\nroom: 12  # key at reception\n";
@@ -86,17 +91,31 @@ fn a_yes_does_not_count_in_another_workspace() {
     let opened = app.open_workspace(folders[0].path());
     let mut host = opened["tree"]["hosts"][0].clone();
     host["room"] = Value::Null;
-    let save = || app.invoke("host_save", json!({ "host": host }));
+    let root = &opened["root"];
+    let save = || app.invoke("host_save", json!({ "workspace": root, "host": host }));
 
     let refused = save().expect_err("a comment would go");
-    app.open_workspace(folders[1].path());
+    // A yes from just before the switch, and one from after it.
     let_go(&app, &refused);
+    let opened = app.open_workspace(folders[1].path());
     save().expect_err("the host shown was another");
-
+    let mut late = answer(&refused);
+    late["workspace"] = root.clone();
+    app.invoke("comments_let_go", late)
+        .expect_err("the question was about another workspace");
+    save().expect_err("the host shown was another");
     for (folder, text) in folders.iter().zip([first, second]) {
         let file = folder.path().join("r1.yaml");
         assert_eq!(fs::read_to_string(file).unwrap(), text);
     }
+
+    let mut host = opened["tree"]["hosts"][0].clone();
+    host["vendor"] = json!("Juniper");
+    app.call("host_save", json!({ "host": host }));
+    assert_eq!(
+        fs::read_to_string(folders[1].path().join("r1.yaml")).unwrap(),
+        second.replace("Nokia", "Juniper")
+    );
 }
 
 /// The answer was for one edit, whatever became of it.

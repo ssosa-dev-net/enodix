@@ -55,6 +55,7 @@
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
+  import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
   import { stepsText } from "./steps";
 
@@ -66,8 +67,9 @@
   }
 
   let { subject, onclose }: Props = $props();
-
   const draft = untrack(() => jobDrafts[subject]);
+  /** The workspace it was asked for in (#518). */
+  const workspace = draft.workspace;
   const target = draft.target;
   const label = draft.label;
 
@@ -318,7 +320,7 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(target, jobStep(), settings);
+      const planned = await planJob(workspace, target, jobStep(), settings);
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -384,7 +386,11 @@
   async function approve(platform: PlatformInUse) {
     let approved = false;
     await attempt(async () => {
-      await approvePlatform(platform.definition.name, platform.digest);
+      await approvePlatform(
+        workspace,
+        platform.definition.name,
+        platform.digest,
+      );
       approved = true;
       approvalsChanged();
     });
@@ -429,6 +435,12 @@
     return "";
   }
 
+  /** The hosts a script's libraries may not reach, by name (#496). */
+  const legacyHosts = $derived(
+    (plan?.hosts ?? [])
+      .filter((host) => host.legacyCrypto)
+      .map((host) => host.name),
+  );
   /** Planned hosts the run would refuse for a host key (#129). */
   const untrustedKeys = $derived(
     plan?.hosts.filter((host) => host.hostKeys).length ?? 0,
@@ -869,6 +881,27 @@
         >
       {/if}
     </p>
+    {#if legacyHosts.length > 0}
+      <p class="folder-problem" data-job-legacy-crypto={legacyHosts.length}>
+        {legacyHosts.length === 1
+          ? "1 host has"
+          : `${legacyHosts.length} hosts have`} Legacy crypto on:
+        <strong data-job-legacy-crypto-hosts
+          >{visible(hostsBelowText(legacyHosts))}</strong
+        >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
+        over them) cannot reach a device that has only SHA-1 key exchanges or
+        <code>ssh-rsa</code> host keys.
+        {#if policyRule("legacy_crypto") === "forbidden"}
+          Your organisation does not allow those algorithms, so no other job
+          reaches it either.
+        {:else if enriching}
+          Such a device reports nothing here: fill in its fields by hand.
+        {:else}
+          A snippet job reaches it as a terminal does, and so does a script that
+          types into a session you have open.
+        {/if}
+      </p>
+    {/if}
     {#each plan.folderProblems ?? [] as problem, index (index)}
       <p class="folder-problem" data-job-folder-problem={problem.file}>
         <strong>{visible(problem.file)}</strong>: {visible(problem.message)}.
@@ -1300,7 +1333,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button
@@ -1336,7 +1369,8 @@
           data-job="anyway"
           title="Plan the job again for the hosts that were not tried"
           disabled={busy}
-          onclick={() => attempt(() => goOnAnyway(run))}>Go on anyway…</button
+          onclick={() => attempt(() => goOnAnyway(workspace, run))}
+          >Go on anyway…</button
         >
       </div>
     {/if}
@@ -1435,7 +1469,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button

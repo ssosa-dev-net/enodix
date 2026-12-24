@@ -8,7 +8,7 @@
     type JobStep,
     type JobTarget,
   } from "./jobs";
-  import { saveJobAs } from "./inventory.svelte";
+  import { saveJobAs, workspaceHere } from "./inventory.svelte";
   import { secretAnswers } from "./workspace";
 
   interface Props {
@@ -21,6 +21,8 @@
   }
 
   let { step, target, suggested, settings = {} }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let open = $state(false);
   let name = $state("");
@@ -60,7 +62,7 @@
     busy = true;
     error = null;
     try {
-      await saveJobAs(name, step, target, settings);
+      await saveJobAs(workspace, name, step, target, settings);
       saved = name.trim();
       open = false;
     } catch (reason) {

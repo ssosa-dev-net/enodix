@@ -20,7 +20,12 @@
     type DiffLine,
   } from "./jobs";
   import { liveJobs } from "./jobs.svelte";
-  import { inventory, openBackup, openConfigHistory } from "./inventory.svelte";
+  import {
+    inventory,
+    openBackup,
+    openConfigHistory,
+    workspaceHere,
+  } from "./inventory.svelte";
   import { findHost, pickWorkspaceFolder } from "./workspace";
   import { backUpInMainWindow, detachConfigs, dockBack } from "./windows";
 
@@ -35,6 +40,8 @@
   }
 
   let { host, detached = false, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const name = $derived(
     (inventory.workspace && findHost(inventory.workspace.tree, host)?.name) ??
@@ -81,7 +88,7 @@
   $effect(() => {
     void liveJobs.configs;
     const id = host;
-    configVersions(id).then(
+    configVersions(workspace, id).then(
       (list) => {
         if (host !== id) return;
         untrack(() => {
@@ -111,7 +118,7 @@
     text = "";
     textOf = "";
     if (!version) return;
-    configVersion(id, version).then(
+    configVersion(workspace, id, version).then(
       (body) => {
         if (host === id && selected === version) {
           text = body;
@@ -171,7 +178,7 @@
     const other = otherHost;
     if (!other) return;
     return attempt(async () => {
-      const result = await compareHostConfigs(id, other);
+      const result = await compareHostConfigs(workspace, id, other);
       diff = result.lines;
       diffCaption = `${nameOf(id)} (${versionTime(result.oldVersion)}) and ${nameOf(other)} (${versionTime(result.newVersion)}), the latest of each`;
     });
@@ -182,7 +189,7 @@
     if (!older || !newer) return;
     diffCaption = null;
     return attempt(async () => {
-      diff = await diffConfigs(id, older, newer);
+      diff = await diffConfigs(workspace, id, older, newer);
     });
   }
 
@@ -190,7 +197,7 @@
     return attempt(async () => {
       const version = selected;
       if (!version) return;
-      const leaving = await configTextForExport(host, version);
+      const leaving = await configTextForExport(workspace, host, version);
       await navigator.clipboard.writeText(leaving);
       notice = `Version ${versionTime(selected ?? "")} copied`;
     });
@@ -208,7 +215,12 @@
     const version = selected;
     if (!version || !exportFolder.trim()) return;
     return attempt(async () => {
-      const copy = await exportConfig(id, version, exportFolder.trim());
+      const copy = await exportConfig(
+        workspace,
+        id,
+        version,
+        exportFolder.trim(),
+      );
       notice = `Saved to ${copy}`;
     });
   }
@@ -220,7 +232,7 @@
 
   function detach() {
     return attempt(async () => {
-      await detachConfigs(host);
+      await detachConfigs(workspace, host);
       onclose?.();
     });
   }

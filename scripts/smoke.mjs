@@ -4624,6 +4624,12 @@ async function invokeShell(evaluate, command, args = {}) {
   return result.value;
 }
 
+/** The open workspace's folder as the shell has it: what a command that
+ * names something of a workspace says it was made for (#518). */
+async function openRoot(evaluate) {
+  return (await invokeShell(evaluate, "workspace_current")).root;
+}
+
 /** Ends `app` and starts it again (with `env` added to its environment);
  * resolves to the new one and its page. */
 async function restartApp(app, devtools, env = {}) {
@@ -4957,8 +4963,59 @@ async function scheduledRunNotRun(evaluate, step) {
     fail("the scheduled run's tab does not say its schedule and why");
   }
   await closeTabOf(evaluate, details);
+  // A saved job that is gone (#532): the run is kept too, naming it, and
+  // there is nothing to run again.
+  const gone = spawnSync(
+    join(APP_FOLDER, "enodix-cli.exe"),
+    [
+      "run",
+      workspace,
+      "No such job",
+      "--scheduled",
+      "Smoke nightly",
+      "--expect-digest",
+      "0".repeat(64),
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, ENODIX_DATA_DIR: appData },
+      timeout: 30_000,
+    },
+  );
+  const goneRun = gone.status === 5 ? JSON.parse(gone.stdout).run : null;
+  if (!goneRun) {
+    fail(
+      `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
+    );
+  }
+  // openRun went back to the hosts; the list of runs is read as the
+  // Jobs side view opens.
+  await showSideView(evaluate, "jobs");
+  await until("the scheduled run of a job that is gone listed", () =>
+    evaluate(
+      `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
+    ),
+  );
+  await openRun(evaluate, goneRun);
+  const goneDetails = `${RUN_TAB} [data-run-details="${goneRun}"]`;
+  const goneTitle = await evaluate(
+    `document.querySelector(${JSON.stringify(goneDetails)})?.closest("[data-view=run]")?.querySelector("h2")?.textContent ?? ""`,
+  );
+  if (goneTitle !== "Saved job No such job") {
+    fail(`the run of a job that is gone is called ${goneTitle}`);
+  }
+  if (
+    await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${goneDetails} [data-run-action=again]`)})`,
+    )
+  ) {
+    fail("the run of a job that is gone can be run again");
+  }
+  await closeTabOf(evaluate, goneDetails);
   step(
-    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why",
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone",
   );
 }
 
@@ -5081,6 +5138,28 @@ async function lockWhileRunning({ current, step }) {
     preferencesSay("vault_lock_minutes: 0"),
   );
   step("the idle lock's minutes were set in Preferences and written");
+
+  // How long job runs are kept (#510): this run's are all of today, so 30
+  // days delete none and are saved without a question; then never again.
+  const runDays = `${PREFERENCES} [name=preference-run-keep-days]`;
+  const setRunDays = (days) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(runDays)});
+      field.value = ${JSON.stringify(String(days))};
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  await until("the days job runs are kept", () => shown(runDays));
+  await setRunDays(30);
+  await until("the days job runs are kept saved", () =>
+    preferencesSay("run_keep_days: 30"),
+  );
+  if (await shown(`${PREFERENCES} [data-run-retention-question]`))
+    fail("keeping runs for 30 days asked to delete some of today's");
+  await setRunDays(0);
+  await until("job runs kept for good again", () =>
+    preferencesSay("run_keep_days: 0"),
+  );
+  step("the days job runs are kept were set in Preferences and written");
 
   // Locking when the computer locks or sleeps (#96): on as it starts,
   // turned off and on again, each written. The run cannot lock the
@@ -5833,8 +5912,14 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
         unencrypted: [...d.querySelectorAll("[data-job-host]")]
           .filter((r) => r.querySelector("[data-job-unencrypted]"))
           .map((r) => r.dataset.jobHost),
+        legacy: d.querySelector("[data-job-legacy-crypto-hosts]")?.textContent.trim() ?? "",
       };
     })()`);
+    if (plan.legacy !== "jobs-odd")
+      fail(`the hosts with legacy crypto on: ${json(plan)}`);
+    step(
+      "a script job's pre-flight names the hosts with Legacy crypto on (#496)",
+    );
     const targets = [
       "Jobs/jobs-odd.yaml",
       "Jobs/jobs-r1.yaml",
@@ -9180,12 +9265,13 @@ async function exportHosts({ evaluate, step }) {
     evaluate(`!document.querySelector("[data-add-entries]")`),
   );
 
+  const root = await openRoot(evaluate);
   // The command's promise is awaited: plain `evaluate` returns it unsettled.
   const invoke = async (path, conditions) => {
     const { result, exceptionDetails } = await evaluate.devtools.send(
       "Runtime.evaluate",
       {
-        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
+        expression: `window.__TAURI_INTERNALS__.invoke("hosts_export", { workspace: ${json(root)}, filter: { name: "", conditions: ${json(conditions)} }, path: ${json(path)} })`,
         awaitPromise: true,
         returnByValue: true,
       },
@@ -10006,8 +10092,9 @@ async function detachedRunWindow({ evaluate, exists, clickOn, run, step }) {
  */
 async function closingTheMainWindow({ app, evaluate, step }) {
   const label = "run-2000-01-01_00-00-00";
+  const root = JSON.stringify(await openRoot(evaluate));
   await evaluate(
-    `window.__TAURI_INTERNALS__.invoke("window_detach_run", { run: "2000-01-01_00-00-00" })`,
+    `window.__TAURI_INTERNALS__.invoke("window_detach_run", { workspace: ${root}, run: "2000-01-01_00-00-00" })`,
   );
   const window = await connectWindow(label);
   await until("the gone run's window says so", () =>
@@ -10019,7 +10106,7 @@ async function closingTheMainWindow({ app, evaluate, step }) {
   // A config history window too (#78), for a host the workspace may lack.
   const host = "Jobs/jobs-r1.yaml";
   await evaluate(
-    `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { host: ${JSON.stringify(host)} })`,
+    `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { workspace: ${root}, host: ${JSON.stringify(host)} })`,
   );
   const configWindow = await connectWindow(
     `config-${Buffer.from(host, "utf8").toString("hex")}`,
@@ -10781,6 +10868,7 @@ async function quittingWithLiveSessions({ app, evaluate, devtools, step }) {
   // Planned once the app has read the snippet (a refusal is tried again).
   const planned = await until("the job to close on planned", async () => {
     const plan = await invokeIn(evaluate, "job_plan", {
+      workspace: await openRoot(evaluate),
       target: { kind: "hosts", ids: ["Jobs/jobs-r1.yaml"] },
       step: { kind: "snippet", name: "Close check", answers: {} },
     });
@@ -10954,7 +11042,7 @@ async function jobs({
   );
   writeFileSync(
     join(folder, "jobs-odd.yaml"),
-    "address: 127.0.0.1\nplatform: toaster\n",
+    "address: 127.0.0.1\nplatform: toaster\nlegacy_crypto: true\n",
   );
   writeFileSync(
     snippetsFile,
@@ -11679,7 +11767,7 @@ async function jobs({
       exists(`${JOBS_SIDE} [data-run-cancel="${hangRun}"]`),
     ).catch(() => fail("the Jobs view offers no cancel for the running job"));
     await evaluate(
-      `window.__TAURI_INTERNALS__.invoke("window_detach_run", { run: ${json(hangRun)} })`,
+      `window.__TAURI_INTERNALS__.invoke("window_detach_run", { workspace: ${json(await openRoot(evaluate))}, run: ${json(hangRun)} })`,
     );
     const other = await connectWindow(`run-${hangRun}`);
     const inWindow = (selector) =>
@@ -12503,7 +12591,7 @@ async function jobs({
     );
     if (await exists(history)) fail("closing the window opened a tab");
     await evaluate(
-      `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { host: ${json(backupHost)} })`,
+      `window.__TAURI_INTERNALS__.invoke("window_detach_configs", { workspace: ${json(await openRoot(evaluate))}, host: ${json(backupHost)} })`,
     );
     configWindow = await connectWindow(configLabel);
     await until("the history's window again", () =>
@@ -14376,10 +14464,31 @@ async function fileTransfers({
       (await paneNames()).includes("up2.cfg"),
     );
     await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+
+    // A file sent to the name of a folder fails, and the folder stays (#524).
+    mkdirSync(remote("xfer/logs"), { recursive: true });
+    writeFileSync(remote("xfer/logs/today.txt"), "log\n");
+    writeFileSync(join(paneDown, "logs"), "not a folder\n");
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("logs listed", async () =>
+      (await paneNames()).includes("logs"),
+    );
+    await clickOn(`${pane} [data-local-select="logs"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the question over the name logs", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    const overFolder = await ended(r1, count, "failed");
+    if (!/a folder with that name is there/.test(overFolder.text))
+      fail(`the upload over a folder says ${overFolder.text}`);
+    if (readFileSync(remote("xfer/logs/today.txt"), "utf8") !== "log\n")
+      fail("the upload moved the folder logs away");
+    rmSync(remote("xfer/logs"), { recursive: true });
+
     await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
     await until("the local pane gone", async () => !(await exists(pane)));
     step(
-      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
+      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog; a file sent to a folder's name fails and the folder stays",
     );
 
     // The editor (#167): Edit opens a text file in place of the panes, Save
@@ -14877,6 +14986,37 @@ async function fileTransfers({
     );
     step(
       "a running transfer shows progress and speed, the next waits in order (the At once box at 1) and Remove takes it off the list; it goes on to the end while another tab is shown",
+    );
+
+    // Two downloads on their way to one local name (#524): the second gets
+    // a numbered name, and both files are there at the end.
+    const twice = join(userData, "transfers-twice");
+    mkdirSync(twice, { recursive: true });
+    await terminal("hold sftp 1048576", "sftp held from 1048576");
+    await showTab(r1Tab);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    count = (await transfers(r1)).length;
+    for (const more of [1, 2]) {
+      await answerDialogs([twice]);
+      await clickOn(`${tabOf(r1)} [data-files-action=download]`);
+      await until(
+        `download ${more} of big.bin listed`,
+        async () => (await transfers(r1)).length === count + more,
+      );
+    }
+    const numbered = await transferAt(r1, count + 1)();
+    if (!/ as big \(2\)\.bin/.test(numbered.text))
+      fail(`the second download's row says ${numbered.text}`);
+    await terminal("release sftp", "sftp released");
+    await showTab(r1Tab);
+    await ended(r1, count, "done");
+    await ended(r1, count + 1, "done");
+    for (const each of ["big.bin", "big (2).bin"])
+      if (readFileSync(join(twice, each)).length !== big.length)
+        fail(`${each} did not arrive whole`);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    step(
+      "a second download to the same local name, while the first is on its way, is saved beside it under a numbered name",
     );
 
     // Cancel a running upload: its partial file is kept, and Resume goes on
@@ -17101,7 +17241,13 @@ async function workspaces({
   if (!(await exists(slot))) fail("the kept session's tab is gone");
   step("the switcher switched back on Enter, without asking");
 
-  // Leaving again, closing the session this time.
+  // Leaving again, closing the session this time. The login form open for
+  // one of its hosts closes too (#518): the other workspace can have a host
+  // of that name, for another device. A notice says so.
+  await doubleClick(hostButton);
+  await until("the login form", async () =>
+    (await text("main h2")).includes("ws-r1"),
+  );
   await openSwitcher();
   await clickOn(`[data-workspace=${json(second)}]`);
   await until("the keep-or-close question", () =>
@@ -17117,8 +17263,24 @@ async function workspaces({
     "the session window closed with its session",
     async () => !(await windowOpen(away.label)),
   );
+  const closed = await until("what closed with the workspace", () =>
+    text("[data-left-behind]"),
+  );
+  if (
+    !closed.includes("smoke-workspace") ||
+    !closed.includes("the login form of ws-r1")
+  )
+    fail(`the notice of what closed says: ${closed}`);
+  if ((await text("main h2"))?.includes("ws-r1"))
+    fail("the login form of the workspace left stayed open");
+  await screenshot("workspace-left-behind");
+  await clickOn("[data-left-behind-dismiss]");
+  await until(
+    "the notice gone",
+    async () => !(await exists("[data-left-behind]")),
+  );
   step(
-    "switching with live sessions closed them when asked to, the session window's too",
+    "switching with live sessions closed them when asked to, the session window's too, and the login form of one of its hosts, as a notice said",
   );
 
   // A folder of other things typed in the switcher is asked about first
@@ -19473,8 +19635,9 @@ async function credentialProfiles({
   // server listens on 127.0.0.1 only, so the new address (127.0.0.2) is
   // one nothing answers at: the try fails, and the move back is confirmed
   // the same way and connects.
-  const hostLogin = () =>
+  const hostLogin = async () =>
     invokeShell(evaluate, "host_login", {
+      workspace: await openRoot(evaluate),
       id: "Lab/smoke-r1.yaml",
       protocol: null,
     });
@@ -19721,7 +19884,10 @@ async function credentialProfiles({
   await clickOn(`${profilesDialog} [data-secret-action=delete]`);
   await until(
     "the proxy login gone",
-    async () => !(await exists(secretRow("smoke-proxy"))),
+    // Back in the list: it is not drawn while the question is shown.
+    async () =>
+      (await exists(`${profilesDialog} [data-secrets]`)) &&
+      !(await exists(secretRow("smoke-proxy"))),
   );
   await screenshot("secrets");
   await clickOn(`${secretRow("lab-login")} [data-secret-delete]`);

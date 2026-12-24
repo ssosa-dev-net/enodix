@@ -1,4 +1,5 @@
-//! Job results: every run kept on disk until the user deletes it.
+//! Job results: every run kept on disk until the user deletes it, or until
+//! it is older than the user chose to keep runs ([`by_age`], #510).
 //!
 //! A [`RunStore`] lives under the app's data area, never in a workspace,
 //! and keeps each workspace's runs apart by its id:
@@ -10,8 +11,8 @@
 //! `.txt` for its extension. [`RunStore::begin`] writes them before the job
 //! starts and the [`RunRecorder`] it returns keeps them up to date from the
 //! job's events, so a run interrupted by the app closing is still listed
-//! (without an end). Nothing is pruned and nothing is encrypted: device
-//! output can hold secrets the device shows.
+//! (without an end). Nothing is encrypted: device output can hold secrets
+//! the device shows.
 //!
 //! A script run has one output instead of one per host: its `hosts` hold
 //! the script alone (id [`super::SCRIPT_OUTPUT`], its output in
@@ -31,10 +32,12 @@ use super::{
     FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, SentFile,
     SCRIPT_OUTPUT,
 };
-use crate::configs::SaveOutcome;
+use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
 use crate::workspace::HostId;
+
+pub mod by_age;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";
@@ -95,7 +98,8 @@ pub struct StoredRun {
     pub schedule: Option<String>,
     /// Why a scheduled run did not run at all (#329): nobody can unlock the
     /// vault its logins are in, its plan is no longer the one reviewed, or
-    /// it could not be planned or started.
+    /// it could not be planned or started (its saved job is gone, say:
+    /// [`JobStep::GoneJob`]).
     /// Such a run has no hosts and ended when it started
     /// ([`RunStore::keep_not_run`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,11 @@ pub struct StoredRun {
     /// ([`RunStore::held_logins`]). Empty for a run kept before that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<ProfileLogin>,
+    /// For a config backup with a git store: what was committed, or why
+    /// nothing could be (#532). `None` for a run kept before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_store: Option<GitOutcome>,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
@@ -444,6 +453,7 @@ impl RunStore {
             schedule: self.schedule.clone(),
             not_run: Some(reason.to_string()),
             logins: Vec::new(),
+            git_store: None,
         };
         if let Err(error) = write_description(&folder, &run) {
             let _ = fs::remove_dir_all(&folder);
@@ -583,6 +593,7 @@ impl RunStore {
             schedule: self.schedule.clone(),
             not_run: None,
             logins: Vec::new(),
+            git_store: None,
         };
         let mut recorder = RunRecorder {
             folder,
@@ -1048,8 +1059,11 @@ impl RunRecorder {
                 }
                 self.save_now_and_then()
             }
-            // The git store's outcome is live only.
-            JobEvent::GitStore { .. } => Ok(()),
+            JobEvent::GitStore { outcome } => {
+                self.run.git_store = Some(outcome.clone());
+                self.unsaved = true;
+                self.save_now_and_then()
+            }
             // Progress is live only.
             JobEvent::Progress { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {

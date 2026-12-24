@@ -45,6 +45,8 @@ Click the workspace name at the top of the **Hosts** view, or press **Ctrl+Shift
 - create a new empty workspace in a folder (the folder is created if it does not exist);
 - open an existing folder, such as a git clone of your team's inventory.
 
+Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules and platform definitions, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
+
 **Remove** takes a workspace off the list; it never deletes the folder. On a first start, with no workspace open, the same choices are on the welcome screen.
 
 ## A host file

@@ -470,12 +470,15 @@ fn run_entry(run: &StoredRun) -> ActivityEntry {
         JobStep::Enrich => "fill in from devices".to_string(),
         JobStep::SendFile { file, .. } => format!("send file {file}"),
         JobStep::FetchFile { path, .. } => format!("fetch file {path}"),
+        JobStep::GoneJob { name } => format!("saved job {name}"),
     };
     let target = match &run.target {
         JobTarget::Folder { path } if path.is_empty() => "all hosts".to_string(),
         JobTarget::Folder { path } => format!("folder {path}"),
         JobTarget::Filter { name } => format!("filter {name}"),
         JobTarget::Hosts { ids } => match ids.as_slice() {
+            // A saved job that is gone (#532).
+            [] => "its own hosts".to_string(),
             [one] => one.to_string(),
             many => format!("{} hosts", many.len()),
         },

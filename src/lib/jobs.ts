@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** Which hosts a job runs on. */
 export type JobTarget =
@@ -53,7 +54,13 @@ export type JobStep =
    * `<folder>/<host>/`, keeping its name. A file already there is never
    * replaced: the new one gets a numbered name, unless `overwrite`.
    */
-  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean };
+  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean }
+  /**
+   * What the saved job `name` did, which the workspace no longer has: only
+   * in the kept run of a schedule that found it gone (#532). It cannot be
+   * planned.
+   */
+  | { kind: "goneJob"; name: string };
 
 /**
  * The host id a script job's one output (and state) goes under: no host
@@ -80,13 +87,17 @@ export function shrunkText({ from, to }: Shrunk): string {
   return `far smaller than the version before it: ${to} lines, was ${from}`;
 }
 
-/** What a kept run is called: its snippet, its script or "Config backup". */
+/**
+ * What a kept run is called: its snippet, its script, "Config backup", or
+ * the saved job that is gone.
+ */
 export function stepTitle(step: JobStep): string {
   if (step.kind === "snippet") return step.name;
   if (step.kind === "script") return `Script ${step.path}`;
   if (step.kind === "enrich") return "Fill in from devices";
   if (step.kind === "sendFile") return `Send ${fileName(step.file)}`;
   if (step.kind === "fetchFile") return `Fetch ${fileName(step.path)}`;
+  if (step.kind === "goneJob") return `Saved job ${step.name}`;
   return "Config backup";
 }
 
@@ -139,6 +150,11 @@ export interface PlannedHost {
    * reached over telnet, whose login and commands go unencrypted.
    */
   protocol?: "ssh" | "telnet" | "raw" | "serial";
+  /**
+   * For a script or fill in job: reached over SSH with Legacy crypto on
+   * (#496). The Python libraries lack the algorithms the switch is for.
+   */
+  legacyCrypto?: boolean;
   /** Telnet runs over TLS for it (#133): encrypted, not marked. */
   tls?: boolean;
   /**
@@ -532,11 +548,12 @@ export interface ShownPlan extends JobPlan {
 
 /** Works out the pre-flight list (connects to nothing). */
 export function planJob(
+  workspace: WorkspaceRoot,
   target: JobTarget,
   step: JobStep,
   settings: JobSettings = {},
 ) {
-  return invoke<ShownPlan>("job_plan", { target, step, settings });
+  return invoke<ShownPlan>("job_plan", { workspace, target, step, settings });
 }
 
 /** Lets the shell forget a plan no tab shows any more (closed, or planned
@@ -632,6 +649,9 @@ export interface StoredRun {
   /** Why a scheduled run did not run at all (#329): its logins are in the
    * vault, or its plan is not the one reviewed. It has no hosts. */
   not_run?: string;
+  /** For a config backup with a git store: what was committed, or why
+   * nothing could be (#532). */
+  git_store?: GitOutcome;
 }
 
 export interface RunList {
@@ -666,40 +686,59 @@ export function listRuns() {
   return invoke<RunList>("job_runs");
 }
 
-export function readRun(run: string) {
-  return invoke<StoredRun>("job_run", { run });
+export function readRun(workspace: WorkspaceRoot, run: string) {
+  return invoke<StoredRun>("job_run", { workspace, run });
 }
 
-export function runOutput(output: OutputRef) {
-  return invoke<string>("job_run_output", { output });
+export function runOutput(workspace: WorkspaceRoot, output: OutputRef) {
+  return invoke<string>("job_run_output", { workspace, output });
 }
 
 /** The hosts of a run whose output holds `text`, ignoring case. */
-export function searchRun(run: string, text: string) {
-  return invoke<SearchHit[]>("job_run_search", { run, text });
+export function searchRun(workspace: WorkspaceRoot, run: string, text: string) {
+  return invoke<SearchHit[]>("job_run_search", { workspace, run, text });
 }
 
 /** A line diff of two hosts' output, `old` first. */
-export function compareOutputs(old: OutputRef, new_: OutputRef) {
-  return invoke<DiffLine[]>("job_compare", { old, new: new_ });
+export function compareOutputs(
+  workspace: WorkspaceRoot,
+  old: OutputRef,
+  new_: OutputRef,
+) {
+  return invoke<DiffLine[]>("job_compare", { workspace, old, new: new_ });
 }
 
 /** Copies a run into `folder`; the copy's path. */
-export function exportRun(run: string, folder: string) {
-  return invoke<string>("job_run_export", { run, folder });
+export function exportRun(
+  workspace: WorkspaceRoot,
+  run: string,
+  folder: string,
+) {
+  return invoke<string>("job_run_export", { workspace, run, folder });
 }
 
 /** Deletes a run from disk (refused while it runs). */
-export function deleteRun(run: string) {
-  return invoke<void>("job_run_delete", { run });
+export function deleteRun(workspace: WorkspaceRoot, run: string) {
+  return invoke<void>("job_run_delete", { workspace, run });
+}
+
+/** How many runs, of every workspace, keeping them for `days` days would
+ * delete now (#510). */
+export function countOldRuns(days: number) {
+  return invoke<number>("job_runs_older_than", { days });
 }
 
 /**
  * Plans a kept run again on its target, as the workspace is now;
  * `notTried`: only on the hosts it did not try (#488).
  */
-export function planAgain(run: string, notTried = false) {
+export function planAgain(
+  workspace: WorkspaceRoot,
+  run: string,
+  notTried = false,
+) {
   return invoke<{ target: JobTarget; plan: ShownPlan }>("job_run_again", {
+    workspace,
     run,
     notTried,
   });
@@ -736,17 +775,26 @@ export function backedUpHosts() {
 }
 
 /** The kept versions of a host's configuration, newest first. */
-export function configVersions(host: string) {
-  return invoke<ConfigVersion[]>("config_versions", { host });
+export function configVersions(workspace: WorkspaceRoot, host: string) {
+  return invoke<ConfigVersion[]>("config_versions", { workspace, host });
 }
 
-export function configVersion(host: string, version: string) {
-  return invoke<string>("config_version", { host, version });
+export function configVersion(
+  workspace: WorkspaceRoot,
+  host: string,
+  version: string,
+) {
+  return invoke<string>("config_version", { workspace, host, version });
 }
 
 /** A line diff of two versions of a host's configuration, `old` first. */
-export function diffConfigs(host: string, old: string, new_: string) {
-  return invoke<DiffLine[]>("config_diff", { host, old, new: new_ });
+export function diffConfigs(
+  workspace: WorkspaceRoot,
+  host: string,
+  old: string,
+  new_: string,
+) {
+  return invoke<DiffLine[]>("config_diff", { workspace, host, old, new: new_ });
 }
 
 /** A search over every host's latest configuration (#163). */
@@ -780,8 +828,12 @@ export interface ConfigSearchResults {
 }
 
 /** Searches the newest version of every host's configuration. */
-export function searchConfigs(search: ConfigSearchQuery) {
+export function searchConfigs(
+  workspace: WorkspaceRoot,
+  search: ConfigSearchQuery,
+) {
   return invoke<ConfigSearchResults>("config_search", {
+    workspace,
     search: { ...search, context: 2 },
   });
 }
@@ -794,21 +846,38 @@ export interface HostComparison {
 }
 
 /** A line diff of the newest configurations of two hosts, `first` old. */
-export function compareHostConfigs(first: string, second: string) {
-  return invoke<HostComparison>("config_compare_hosts", { first, second });
+export function compareHostConfigs(
+  workspace: WorkspaceRoot,
+  first: string,
+  second: string,
+) {
+  return invoke<HostComparison>("config_compare_hosts", {
+    workspace,
+    first,
+    second,
+  });
 }
 
 /**
  * The text of a version as it leaves the app for the clipboard: with its
  * secrets masked when the preference "mask secrets in copies" is on.
  */
-export function configTextForExport(host: string, version: string) {
-  return invoke<string>("config_text_for_export", { host, version });
+export function configTextForExport(
+  workspace: WorkspaceRoot,
+  host: string,
+  version: string,
+) {
+  return invoke<string>("config_text_for_export", { workspace, host, version });
 }
 
 /** Copies a version into `folder`; the copy's path (masked per the preference). */
-export function exportConfig(host: string, version: string, folder: string) {
-  return invoke<string>("config_export", { host, version, folder });
+export function exportConfig(
+  workspace: WorkspaceRoot,
+  host: string,
+  version: string,
+  folder: string,
+) {
+  return invoke<string>("config_export", { workspace, host, version, folder });
 }
 
 /**
@@ -852,6 +921,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   if (step.kind === "fetchFile") {
     return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
   }
+  if (step.kind === "goneJob") {
+    return "The saved job is gone: there is nothing to save again.";
+  }
   if (target.kind === "hosts" && target.ids.length !== 1) {
     return "Only a job on a folder, a saved filter or one host can be saved.";
   }
@@ -859,8 +931,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */
-export function planSavedJob(name: string) {
+export function planSavedJob(workspace: WorkspaceRoot, name: string) {
   return invoke<{ target: JobTarget; plan: ShownPlan }>("saved_job_plan", {
+    workspace,
     name,
   });
 }

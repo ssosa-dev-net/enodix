@@ -32,6 +32,17 @@ pub(crate) fn same_trimmed_name(a: &str, b: &str) -> bool {
     same_name(a.trim(), b.trim())
 }
 
+/// `name`, or `stem (n).ext` past the first.
+pub(crate) fn numbered(name: &str, copy: u32) -> String {
+    if copy == 1 {
+        return name.to_string();
+    }
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({copy}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({copy})"),
+    }
+}
+
 /// Why a device's `name` cannot be one plain file name on every system,
 /// if it cannot (#351): the one rule for a name a device gives a file
 /// written here, whether by ZMODEM, the TFTP server (each part of its

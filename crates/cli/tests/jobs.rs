@@ -24,6 +24,10 @@ use enodix_core::credentials::{
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::job::HostState;
+use enodix_core::known_hosts::KnownHosts;
+use enodix_core::session::{
+    remembers_key_passphrases, SessionEvent, SessionManager, SessionTarget, SshTarget, TerminalSize,
+};
 use enodix_core::workspace::HostId;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -39,6 +43,12 @@ const SCOPE: &str = "cli-jobs-test";
 /// The device's host key (the core's RSA test fixture's public key), as
 /// the app would have trusted it.
 const DEVICE_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCZkcvfK8OMup2sAEnf8XDRIomHqI2xAUiqsv9r8XwTcQgtU4YYl/Y3tBJFjUpEciAeo/RWWi0xY0uSJsDR03BTm8hl9Xt6mEYc4WFIdM/iWRiq/Bvsctze/g0eDf72MSneiB8VS5VLn5fEoHofnjSsMgYaoFNlAea+fGHcPXvCoP104XhU6TCpUOGvlvUaNEDWmzkENTFlrgiofSEU+Esc7HzgpBtsfpRaURx1kjjzzcVx6dTT5wliue5Iaw1d/sKL57L2GcN/Z4V8K17U6jXlzp/m56/v95yZJpeGZ4Pk5dbaVN30wqXBLzpMsWFeR4KBBjB3yE3x6b4CFpUnTfSn";
+
+/// The private half of [`DEVICE_KEY`], not encrypted.
+const CLIENT_KEY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../core/tests/fixtures/keys/rsa_client"
+);
 
 struct Setup {
     _temp: TempDir,
@@ -113,9 +123,14 @@ impl Setup {
                 },
             )
             .unwrap();
+        self.serve_store(Arc::new(store))
+    }
+
+    /// Serves the profiles of `store` as the running app would.
+    fn serve_store(&self, store: Arc<MemoryStore>) -> AgentServer {
         AgentServer::start(
             AgentEndpoint::for_data_folder(&self.data),
-            Arc::new(store),
+            store,
             approving(SCOPE),
         )
         .unwrap()
@@ -708,7 +723,7 @@ fn the_json_summary_s_fields_are_a_contract() {
 }
 
 /// A git store that cannot be used fails the run's exit status, though
-/// every configuration was kept.
+/// every configuration was kept; the kept run says so too (#532).
 #[test]
 fn a_git_store_that_fails_makes_the_exit_status_1() {
     let device = Device::start("r1");
@@ -746,6 +761,11 @@ fn a_git_store_that_fails_makes_the_exit_status_1() {
         stderr(&output).contains("the git store failed"),
         "{}",
         stderr(&output)
+    );
+    let runs = setup.runs();
+    assert_eq!(
+        serde_json::to_value(&runs[0].git_store).unwrap(),
+        summary["git"]
     );
     assert_eq!(setup.versions("Site/r1.yaml"), 1);
 }
@@ -1200,6 +1220,48 @@ fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
     assert_eq!(device.logins(), 0);
 }
 
+/// The runs older than the app's preference keeps go with a run started
+/// here too, as schedules add them with the app closed (#510); a plan, which
+/// changes nothing, deletes none.
+#[test]
+fn a_run_deletes_the_runs_older_than_the_preference_keeps() {
+    use enodix_core::job::{JobStep, JobTarget};
+
+    let setup = Setup::new(&[]);
+    make_vault(&setup);
+    let store = RunStore::new(setup.data.join("jobs")).with_schedule("Nightly");
+    let target = JobTarget::Folder { path: "".into() };
+    let old = store
+        .keep_not_run(SCOPE, &target, &JobStep::ConfigBackup, "long ago")
+        .unwrap();
+    let run = store.run(SCOPE, &old).unwrap();
+    let file = store.root().join(SCOPE).join(&old).join("run.yaml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace(&run.started, "2020-01-02T03:04:05+00:00"),
+    )
+    .unwrap();
+    let digest = "0".repeat(64);
+    let nightly = ["--scheduled", "Nightly", "--expect-digest", digest.as_str()];
+    let runs = || setup.runs().len();
+
+    // Off as it starts.
+    assert_eq!(setup.run("backup", &nightly).status.code(), Some(5));
+    assert_eq!(runs(), 2);
+
+    fs::write(setup.data.join("preferences.yaml"), "run_keep_days: 30\n").unwrap();
+    setup.run("backup", &["--plan"]);
+    assert_eq!(runs(), 2);
+    assert_eq!(setup.run("backup", &nightly).status.code(), Some(5));
+    assert_eq!(runs(), 2, "the old one went, the new one came");
+    // Not by its id: the new run may have been given it.
+    assert!(setup
+        .runs()
+        .iter()
+        .all(|run| !run.started.starts_with("2020")));
+}
+
 /// The arguments the app gives the system's scheduler for a schedule
 /// (`ScheduledRun::arguments`) are taken by the binary as they are meant:
 /// the schedule, the digest and the limit (here the run is kept as not
@@ -1370,6 +1432,126 @@ fn a_scheduled_run_runs_only_the_plan_reviewed() {
         .iter()
         .any(|run| run.not_run.as_deref() == Some(reason) && run.hosts.is_empty()));
     assert_eq!(device.received("echo bye"), 0);
+}
+
+/// Opens a session to `target` in this process, as the app would, and gives
+/// the passphrase of its key, to remember until the process ends.
+fn remember_passphrase(setup: &Setup, target: SshTarget, passphrase: &str) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let manager = SessionManager::new(KnownHosts::in_data_folder(&setup.data));
+        let size = TerminalSize { cols: 80, rows: 24 };
+        let (id, mut events) = manager.open(SessionTarget::Ssh(target), size);
+        while !remembers_key_passphrases() {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.next())
+                .await
+                .expect("the passphrase was not remembered in time")
+                .expect("the session ended before the passphrase was remembered");
+            if let SessionEvent::Prompt(prompt) = event {
+                assert!(prompt.passphrase.is_some(), "{prompt:?}");
+                let answers = vec![passphrase.into(), "session".into()];
+                manager.answer_prompt(id, prompt.id, answers).unwrap();
+            }
+        }
+    });
+}
+
+/// A key passphrase typed in the app and remembered until it closes is not
+/// there for a schedule's run: the review leaves the host out as the run
+/// will, saying what to do, and has the digest the binary makes (#532).
+#[test]
+fn a_passphrase_typed_in_the_app_does_not_change_the_plan_reviewed_for_a_schedule() {
+    use enodix_core::approvals::Approvals;
+    use enodix_core::credentials::{LoginPlaces, Profiles};
+    use enodix_core::inventory::Limit;
+    use enodix_core::job::{self, JobStep, JobTarget, Unattended};
+    use enodix_core::schedule::{self, ScheduledWork};
+    use enodix_core::workspace::Workspace;
+
+    let device = Device::start("r1");
+    let keyed = host(&device, "").replace("profile: lab", "profile: keyed");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, "")), ("Site/r2.yaml", keyed)]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let key_file = setup.data.join("id_rsa");
+    let key = russh::keys::load_secret_key(CLIENT_KEY, None).unwrap();
+    let encrypted = key
+        .encrypt(&mut russh::keys::key::safe_rng(), "open sesame")
+        .unwrap();
+    let text = encrypted
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap();
+    fs::write(&key_file, text.as_bytes()).unwrap();
+    let store = Arc::new(MemoryStore::new());
+    for (name, auth) in [
+        (
+            "lab",
+            ProfileAuth::Password {
+                password: "s3cret".into(),
+            },
+        ),
+        (
+            "keyed",
+            ProfileAuth::PrivateKey {
+                key_file: key_file.clone(),
+                passphrase: None,
+            },
+        ),
+    ] {
+        let profile = CredentialProfile {
+            name: name.into(),
+            username: "admin".into(),
+            auth,
+            enable_secret: None,
+        };
+        store.put(SCOPE, &profile).unwrap();
+    }
+
+    let workspace = Workspace::open(&setup.workspace).unwrap();
+    let profiles = Profiles::new(&*store, &workspace)
+        .with_places(LoginPlaces::in_data_folder(&setup.data))
+        .with_approvals(Approvals::in_data_folder(&setup.data));
+    let review = || {
+        let allowed = Unattended::default();
+        let work = ScheduledWork::Backup;
+        let (_, plan) =
+            schedule::plan(&workspace, &profiles, &work, &Limit::All, &allowed).unwrap();
+        plan
+    };
+    let before = review();
+    let target = profiles
+        .profile_target(&HostId::new("Site/r2.yaml"))
+        .unwrap();
+    remember_passphrase(&setup, target, "open sesame");
+
+    // A job run in the app counts on it.
+    let everything = JobTarget::Folder {
+        path: String::new(),
+    };
+    let in_app = job::plan(&workspace, &profiles, &everything, &JobStep::ConfigBackup).unwrap();
+    assert_eq!(in_app.hosts.len(), 2, "{:?}", in_app.skipped);
+
+    let reviewed = review();
+    assert_eq!(reviewed.hosts.len(), 1);
+    let [skipped] = reviewed.skipped.as_slice() else {
+        panic!("{:?}", reviewed.skipped)
+    };
+    assert_eq!(skipped.name, "r2");
+    assert!(
+        skipped
+            .message
+            .contains("not saved in its credential profile: save it there"),
+        "{}",
+        skipped.message
+    );
+    assert_eq!(reviewed.review_digest(), before.review_digest());
+
+    let _app = setup.serve_store(store.clone());
+    let output = setup.run("backup", &["--plan", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let shown = json(&output);
+    assert_eq!(shown["digest"], reviewed.review_digest());
+    let reason = &entry(&shown, "skipped", "Site/r2.yaml")["reason"];
+    assert_eq!(fields(reason), ["key_file", "kind"]);
 }
 
 /// The plan the app shows when a schedule is set (`schedule::plan`, with
@@ -1768,8 +1950,8 @@ fn a_scheduled_run_whose_start_is_refused_is_kept_saying_why() {
 /// A scheduled run that cannot be planned (#329) is kept as not run when
 /// what it would have run is still known: a saved job whose folder is gone
 /// (its own step and target), a backup of a folder that is gone (the
-/// folder as given). A saved job that is gone itself names no step: that
-/// is exit 1 with nothing kept.
+/// folder as given). Of a saved job that is gone itself, its name and the
+/// limit are kept (#532).
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn a_scheduled_run_that_cannot_be_planned_is_kept_when_it_can_say_what_it_was() {
@@ -1813,14 +1995,42 @@ fn a_scheduled_run_that_cannot_be_planned_is_kept_when_it_can_say_what_it_was() 
         assert_eq!(run.schedule.as_deref(), Some("Nightly"));
     }
 
+    // Renamed or deleted by a colleague since the schedule was set.
+    let known: Vec<String> = runs.into_iter().map(|run| run.id).collect();
     let output = scheduled(&["run", ws, "Nothing"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let output = scheduled(&["run", ws, "Nothing", "--folder", "Site"]);
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+    let gone: Vec<_> = setup
+        .runs()
+        .into_iter()
+        .filter(|run| !known.contains(&run.id))
+        .collect();
+    assert_eq!(gone.len(), 2);
+    for run in &gone {
+        assert_eq!(
+            serde_json::to_value(&run.step).unwrap(),
+            serde_json::json!({"kind": "goneJob", "name": "Nothing"})
+        );
+        let reason = run.not_run.as_deref().unwrap();
+        assert!(reason.contains("no saved job \"Nothing\""), "{reason}");
+        assert_eq!(run.schedule.as_deref(), Some("Nightly"));
+    }
+    for target in [
+        serde_json::json!({"kind": "hosts", "ids": []}),
+        serde_json::json!({"kind": "folder", "path": "Site"}),
+    ] {
+        assert!(
+            gone.iter()
+                .any(|run| serde_json::to_value(&run.target).unwrap() == target),
+            "{target}: {gone:?}"
+        );
+    }
+
+    // Not from a schedule: refused as before, and nothing is kept.
+    let output = keychain.run(&setup, &["run", ws, "Nothing"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("nothing is kept"),
-        "{}",
-        stderr(&output)
-    );
-    assert_eq!(setup.runs().len(), 2);
+    assert_eq!(setup.runs().len(), 4);
 }
 
 /// A keychain that is there but cannot be read (Windows: locked to this
@@ -2065,14 +2275,7 @@ impl Device {
             .enable_all()
             .build()
             .unwrap();
-        let key = russh::keys::load_secret_key(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../core/tests/fixtures/keys/rsa_client"
-            ),
-            None,
-        )
-        .unwrap();
+        let key = russh::keys::load_secret_key(CLIENT_KEY, None).unwrap();
         let config = Arc::new(russh::server::Config {
             auth_rejection_time: Duration::ZERO,
             keys: vec![key],

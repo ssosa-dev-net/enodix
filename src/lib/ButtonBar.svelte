@@ -4,6 +4,7 @@
   // reports a click: the window sends the snippet by the same function a
   // key bound to it calls, so a click takes the paste path (or the steps'
   // gates, and the production question) and adds no way to send of its own.
+  import { NO_WORKSPACE } from "./madeFor";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
   import {
@@ -74,6 +75,7 @@
     const wanted = source;
     // Any edit of the workspace can change the pins or the snippets.
     void inventory.workspace?.revision;
+    const workspace = inventory.workspace?.root ?? NO_WORKSPACE;
     void reload;
     if (wanted === null) {
       buttons = [];
@@ -83,7 +85,7 @@
     const found =
       "session" in wanted
         ? sessionButtons(wanted.session)
-        : snippetButtons(wanted.host);
+        : snippetButtons(workspace, wanted.host);
     found.then(
       (list) => {
         if (!stale) buttons = list;

@@ -4,12 +4,12 @@
 //! itself.
 
 use enodix_core::layout::{
-    Layout, LayoutError, LayoutStore, Node, SavedLayout, SavedNode, SavedPane, SavedProtocol,
-    SavedTab, Split, View, WindowId, Windows,
+    Layout, LayoutError, LayoutStore, Node, Restored, SavedLayout, SavedNode, SavedPane,
+    SavedProtocol, SavedTab, Split, View, WindowId, Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::SessionId;
-use enodix_core::workspace::{Environment, HostId, Workspace};
+use enodix_core::workspace::{Environment, HostId, MadeFor, Workspace};
 use tempfile::TempDir;
 
 fn host_tab(path: &str) -> SavedTab {
@@ -798,4 +798,99 @@ fn a_name_read_from_a_saved_layout_follows_the_rule_of_a_rename() {
         &restored.tabs[2].saved,
         SavedTab::Host { label: None, .. }
     ));
+}
+
+/// Two workspaces, each with a host `core/r1` of its own.
+fn two_workspaces() -> (TempDir, MadeFor, MadeFor) {
+    let temp = TempDir::new().unwrap();
+    let made_for = |name: &str| {
+        let root = temp.path().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        MadeFor::new(&Workspace::open(&root).unwrap())
+    };
+    let (old, new) = (made_for("old"), made_for("new"));
+    (temp, old, new)
+}
+
+fn hosts_kept(layout: &Layout) -> Vec<String> {
+    fn walk(node: &SavedNode, names: &mut Vec<String>) {
+        match node {
+            SavedNode::Pane(pane) => names.extend(pane.tabs.iter().map(|tab| match tab {
+                SavedTab::Host { name, .. } => name.clone(),
+                SavedTab::View { view, subject, .. } => {
+                    format!("{view} {}", subject.as_deref().unwrap_or("-"))
+                }
+                other => format!("{other:?}"),
+            })),
+            SavedNode::Split { children, .. } => {
+                children.iter().for_each(|child| walk(child, names));
+            }
+        }
+    }
+    let mut names = Vec::new();
+    walk(&layout.save().root, &mut names);
+    names
+}
+
+#[test]
+fn what_is_kept_for_a_workspace_names_no_host_of_another_one() {
+    let (_temp, old, new) = two_workspaces();
+    let mut layout = Layout::new();
+    let mut open = |name: &str, made_for: &MadeFor| {
+        let tab = layout.open_tab();
+        let mut saved = host_tab("core/r1");
+        if let SavedTab::Host { name: shown, .. } = &mut saved {
+            *shown = name.into();
+        }
+        layout.describe_tab(tab, Some(saved)).unwrap();
+        layout.tab_made_for(tab, made_for).unwrap();
+        tab
+    };
+    // A session of the old workspace, left open over the switch, and one of
+    // the new.
+    let left = open("old r1", &old);
+    open("new r1", &new);
+    let shell = layout.open_tab();
+    let local = SavedTab::Local {
+        shell: None,
+        label: None,
+    };
+    layout.describe_tab(shell, Some(local)).unwrap();
+    layout.tab_made_for(shell, &old).unwrap();
+    for (view, subject) in [("host", Some("core/r1")), ("highlights", None)] {
+        let view = View::new(view, subject.map(str::to_owned));
+        let tab = layout.open_view(view).unwrap();
+        layout.tab_made_for(tab, &old).unwrap();
+    }
+
+    // Kept for the new one: its own host, and what names nothing of the old.
+    let kept = hosts_kept(&layout.kept_for(&new));
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert_eq!(kept[0], "new r1");
+    assert!(kept[1].starts_with("Local"), "{kept:?}");
+    assert_eq!(kept[2], "highlights -");
+    // The window itself still shows them all, the old session included.
+    assert_eq!(hosts_kept(&layout).len(), 5);
+    assert!(layout.activate(left).is_ok());
+    // And the old workspace keeps its own.
+    let kept = hosts_kept(&layout.kept_for(&old));
+    assert_eq!(kept[0], "old r1");
+    assert!(!kept.contains(&"new r1".to_owned()), "{kept:?}");
+}
+
+#[test]
+fn a_layout_restored_for_a_workspace_is_not_kept_for_the_next_one() {
+    let (_temp, old, new) = two_workspaces();
+    let Restored {
+        layout: mut restored,
+        tabs,
+        ..
+    } = Layout::restore(&three_panes().save(), true, &known);
+    restored.made_for(&old);
+
+    assert_eq!(hosts_kept(&restored.kept_for(&old)).len(), 3);
+    assert_eq!(hosts_kept(&restored.kept_for(&new)), Vec::<String>::new());
+    // One closed since does not matter.
+    restored.close_tab(tabs[0].tab).unwrap();
+    assert_eq!(hosts_kept(&restored.kept_for(&old)).len(), 2);
 }
