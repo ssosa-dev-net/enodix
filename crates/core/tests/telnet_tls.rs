@@ -6,9 +6,9 @@
 //! (and again when it changes), a remembered certificate a CA file cannot
 //! override, CA files on network shares or out of the workspace, a device
 //! that speaks only TLS 1.1, a plain telnet port, and the way through a
-//! jump host. Observed as a user
-//! would: the question asked, the state reached, the reason given, and
-//! whether the device ever finished a handshake.
+//! jump host, and pastes into a device that is slow to read (#539).
+//! Observed as a user would: the question asked, the state reached, the
+//! reason given, and whether the device ever finished a handshake.
 
 mod support;
 
@@ -29,9 +29,10 @@ use enodix_core::workspace::{HostId, Workspace};
 use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::tls::{
-    self_signed, self_signed_expired, tls_1_1_server_hello, Authority, Identity, DEVICE_NAMES,
+    self_signed, self_signed_expired, tls_1_1_server_hello, Authority, Identity, StalledDevice,
+    DEVICE_NAMES,
 };
-use support::{next_host_key_question, next_state, output_ending_with, TestSshServer};
+use support::{next_host_key_question, next_state, output_ending_with, TestSshServer, WAIT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -119,6 +120,16 @@ async fn refused(manager: &SessionManager, target: TelnetTarget) -> OpenError {
         SessionState::Closed(CloseReason::Failed(error)) => error,
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+async fn wait_until(done: impl Fn() -> bool, what: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn close(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
@@ -803,4 +814,51 @@ fn remembered_certificates_are_kept_in_their_own_file() {
     // changed certificate.
     fs::write(&file, "# kept\n[console1.lab]:992 SHA256:not-a-hash\n").unwrap();
     assert!(again.trusted_certificate("console1.lab", 992).is_err());
+}
+
+/// Pastes into a device that starts to read only once the connection is
+/// full: all of each paste arrives without a further key (#539). Of several
+/// lengths, as how much the connection holds differs between systems.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_paste_into_a_slow_device_arrives_without_another_key() {
+    let root = Authority::new("enodix test root");
+    let identity = root.device(&DEVICE_NAMES, &[]);
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, _) = manager_approving(&[&ca_file]);
+    let plain = RawDevice::sending(Vec::new()).await;
+
+    let mut pastes = Vec::new();
+    for length in (1..=16).map(|step| step * 32 * 1024) {
+        let device = StalledDevice::start(identity.acceptor()).await;
+        let target = TelnetTarget {
+            port: device.port(),
+            tls: Some(TelnetTls {
+                ca_file: Some(ca_file.clone()),
+            }),
+            ..plain.telnet_target()
+        };
+        let (id, mut events) = open(&manager, target);
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        let text: Vec<u8> = (b'a'..=b'z').cycle().take(length).collect();
+        manager.write(id, text.clone()).unwrap();
+        pastes.push((device, id, events, text));
+    }
+    // Time for the pastes to fill their connections.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (device, ..) in &pastes {
+        device.let_go();
+    }
+    for (device, id, mut events, text) in pastes {
+        // After the session's opening offers (nine bytes).
+        wait_until(
+            || device.received().len() >= text.len() + 9,
+            &format!("the end of a paste of {} bytes", text.len()),
+        )
+        .await;
+        assert!(device.received()[9..] == text, "the paste arrived altered");
+        close(&manager, id, &mut events).await;
+    }
 }

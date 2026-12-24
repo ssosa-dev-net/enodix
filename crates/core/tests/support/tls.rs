@@ -6,15 +6,19 @@
 //!
 //! [`TestTelnetServer::start_tls`](super::telnet::TestTelnetServer::start_tls)
 //! serves the scripted telnet device over TLS with an [`Identity`].
+//! [`StalledDevice`] is a TLS device that stops taking input (#539).
 //! [`tls_1_1_server_hello`] is what a device that speaks nothing newer than
 //! TLS 1.1 answers a client hello with, for a
 //! [`RawDevice`](super::raw::RawDevice) to send.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpSocket;
+use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
 
 /// The names a device certificate is for by default: the loopback
@@ -192,6 +196,76 @@ impl Identity {
         let digest = sha2::Sha256::digest(&self.certificates[0]);
         let hex: Vec<String> = digest.iter().map(|byte| format!("{byte:02X}")).collect();
         format!("SHA256:{}", hex.join(":"))
+    }
+}
+
+/// A device over TLS that says nothing and reads nothing after the
+/// handshake until it is let go, on connections that hold little on the
+/// way: what the client sends soon finds the connection full (#539).
+pub struct StalledDevice {
+    port: u16,
+    received: Arc<Mutex<Vec<u8>>>,
+    let_go: Arc<Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StalledDevice {
+    pub async fn start(tls: TlsAcceptor) -> Self {
+        let socket = TcpSocket::new_v4().unwrap();
+        // Accepted connections take these over from the listener.
+        socket.set_recv_buffer_size(4096).unwrap();
+        // Linux sizes the client's send buffer by the segment size, which
+        // over loopback makes it megabytes.
+        #[cfg(target_os = "linux")]
+        socket2::SockRef::from(&socket).set_tcp_mss(536).unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let listener = socket.listen(16).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::<Mutex<Vec<u8>>>::default();
+        let keeping = received.clone();
+        let let_go = Arc::new(Notify::new());
+        let going = let_go.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (tls, keeping, going) = (tls.clone(), keeping.clone(), going.clone());
+                tokio::spawn(async move {
+                    let Ok(mut stream) = tls.accept(socket).await else {
+                        return;
+                    };
+                    going.notified().await;
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    while let Ok(count @ 1..) = stream.read(&mut buffer).await {
+                        keeping.lock().unwrap().extend_from_slice(&buffer[..count]);
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            received,
+            let_go,
+            task,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Lets it read, on one connection.
+    pub fn let_go(&self) {
+        self.let_go.notify_one();
+    }
+
+    /// What it has received, on every connection.
+    pub fn received(&self) -> Vec<u8> {
+        self.received.lock().unwrap().clone()
+    }
+}
+
+impl Drop for StalledDevice {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
