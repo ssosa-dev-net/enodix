@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{EntryKind, FileError, RemoteEntry};
 use crate::files::transfer::{
-    Behind, Expected, Outcome, Status, Transfer, TransferError, TransferWatch,
+    Behind, Expected, Outcome, Status, Through, Transfer, TransferError, TransferWatch,
 };
 use crate::files::Protocol;
 
@@ -183,8 +183,9 @@ pub enum SaveOutcome {
     /// again with `overwrite` to write it all the same.
     Unread { reason: String },
     /// The device cannot rename, or does not say where the link leads that
-    /// has the file's name, so the file can only be written directly, which a failure part-way would leave partly written: nothing was
-    /// written. Save again with `direct` to write it.
+    /// has the file's name, so the file can only be written directly, which a
+    /// failure part-way would leave partly written: nothing was written. Save
+    /// again with `direct` to write it.
     DirectOnly { reason: String },
 }
 
@@ -492,8 +493,8 @@ impl FileBrowsers {
         // The copy is renamed over the name it is for: over a link's, that
         // would leave a plain file there and the linked file as it was.
         let behind = link.behind_link(remote).await?;
-        let target = match &behind {
-            Behind::File(target) => target.as_str(),
+        let (target, through) = match &behind {
+            Behind::File(target) => (target.as_str(), Some(Through::To(remote.to_owned()))),
             Behind::Unsaid if !options.direct => {
                 return Ok(SaveOutcome::DirectOnly {
                     reason: format!(
@@ -503,10 +504,11 @@ impl FileBrowsers {
             }
             Behind::Nothing => {
                 return Err(EditError::Transfer(format!(
-                    "{remote} is a link to something that is no longer on the device, and the device does not say to what. Nothing was sent"
+                    "{remote} is a link, and what it leads to is not there or the device does not let it be looked at. Nothing was sent"
                 )))
             }
-            Behind::NoLink | Behind::Unsaid => remote,
+            Behind::NoLink => (remote, None),
+            Behind::Unsaid => (remote, Some(Through::Itself)),
         };
         let bytes = encode(text, format);
         let scratch = Scratch::new(&self.scratch_base())?;
@@ -515,7 +517,8 @@ impl FileBrowsers {
         })?;
         let mut upload = Transfer::upload(scratch.file(), target)
             .in_place(options.direct)
-            .write_in_place(options.direct);
+            .write_in_place(options.direct)
+            .through(through);
         if !options.overwrite {
             upload = upload.expecting(Expected::Opened(opened.clone()));
         }
@@ -524,7 +527,7 @@ impl FileBrowsers {
             .remove(0);
         match watch.outcome().await {
             Outcome::Done(done) => {
-                let modified = match link.stat(remote).await {
+                let modified = match link.stat(target).await {
                     Ok(Some(entry)) => seconds(&entry),
                     _ => None,
                 };

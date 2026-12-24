@@ -83,7 +83,9 @@ hidden files included, each with its size, time and permissions.
   as nobody can say whether the file changed. When a changed file can also
   only be written directly, each question comes once. A file opened through
   a link is written where the link leads, and the link stays; an SFTP device
-  that does not say where it leads is asked about with **Write directly**. A production host asks
+  that does not say where it leads is asked about with **Write directly**.
+  On a device that passes a link off as a plain file, the link is replaced.
+  A production host asks
   before every Save. A permission denied or a full disk shows in the editor
   and your text stays. **Close** with unsaved text asks before it drops it,
   and so do closing the Files tab, quitting the app and switching workspace.

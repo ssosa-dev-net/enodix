@@ -423,6 +423,39 @@ async fn tab(server: &TestSshServer, browsers: &FileBrowsers) -> BrowserId {
     id
 }
 
+/// The file `path` open in a second tab, while uploads of the `first` one
+/// take every turn until the server's hold is released.
+async fn opened_while_busy(
+    server: &TestSshServer,
+    browsers: &FileBrowsers,
+    first: BrowserId,
+    path: &str,
+) -> (BrowserId, EditOpened, Vec<TransferWatch>, TempDir) {
+    let local = TempDir::new().unwrap();
+    let images: Vec<_> = (0..PARALLEL_DEFAULT)
+        .map(|n| local.path().join(format!("{n}.bin")))
+        .collect();
+    for image in &images {
+        fs::write(image, vec![7u8; 2 * 1024 * 1024]).unwrap();
+    }
+    server.sftp_quirks().hold_from(512 * 1024);
+    let uploads: Vec<_> = browsers
+        .upload(first, "/", images)
+        .unwrap()
+        .into_iter()
+        .map(|(_, watch)| watch)
+        .collect();
+    for upload in &uploads {
+        under_way(upload).await;
+    }
+    let second = tab(server, browsers).await;
+    // The editor's read needs a turn of its own.
+    browsers.set_parallel(second, PARALLEL_DEFAULT + 1);
+    let opened = browsers.edit_open(second, path).await.unwrap();
+    browsers.set_parallel(second, PARALLEL_DEFAULT);
+    (second, opened, uploads, local)
+}
+
 /// #525: with two tabs on a host and as many uploads under way as run at
 /// once, a save waits after it looked at the file. A change made meanwhile
 /// brings the question.
@@ -431,24 +464,9 @@ async fn a_change_made_while_the_save_waits_for_its_turn_is_not_overwritten() {
     let remote = TempDir::new().unwrap();
     let path = remote.path().join("run.cfg");
     fs::write(&path, "a\n").unwrap();
-    let local = TempDir::new().unwrap();
-    let images: Vec<_> = (0..PARALLEL_DEFAULT)
-        .map(|n| local.path().join(format!("{n}.bin")))
-        .collect();
-    for image in &images {
-        fs::write(image, vec![7u8; 2 * 1024 * 1024]).unwrap();
-    }
     let (server, browsers, first, _events) = connected(remote.path()).await;
-    server.sftp_quirks().hold_from(512 * 1024);
-    let uploads = browsers.upload(first, "/", images).unwrap();
-    let second = tab(&server, &browsers).await;
-    let opened = {
-        // The editor's read needs a turn of its own.
-        browsers.set_parallel(second, PARALLEL_DEFAULT + 1);
-        let opened = browsers.edit_open(second, "/run.cfg").await.unwrap();
-        browsers.set_parallel(second, PARALLEL_DEFAULT);
-        opened
-    };
+    let (second, opened, uploads, _local) =
+        opened_while_busy(&server, &browsers, first, "/run.cfg").await;
 
     server
         .sftp_quirks()
@@ -475,7 +493,7 @@ async fn a_change_made_while_the_save_waits_for_its_turn_is_not_overwritten() {
         other => panic!("expected the question, got {other:?}"),
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), "a colleague's\n");
-    for (_, upload) in uploads {
+    for upload in uploads {
         let outcome = upload.outcome().await;
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
@@ -822,6 +840,33 @@ async fn over_scp_a_file_the_device_will_not_give_back_is_asked_about() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
 }
 
+/// #594: a name that a folder has now is no question, as the device would put
+/// the file inside the folder. A missing `scp` program does not say that the
+/// file is gone.
+#[tokio::test]
+async fn over_scp_a_folder_at_the_name_is_an_error_and_a_missing_program_no_missing_file() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("run.cfg"), "a\n").unwrap();
+    let (server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    let options = SaveOptions::default();
+
+    server.scp_quirk(ScpQuirk::FetchRefused(
+        "bash: line 1: /usr/bin/scp: No such file or directory",
+    ));
+    let outcome = save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SaveOutcome::Unread { .. }), "{outcome:?}");
+
+    server.serve_scp(remote.path());
+    server.scp_quirk(ScpQuirk::FetchRefused("scp: run.cfg: not a regular file"));
+    let error = save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+}
+
 /// #594: with SCP turned off on the device nothing could be written either,
 /// so Save says what to do instead of asking.
 #[tokio::test]
@@ -848,7 +893,8 @@ fn linked(target: &str, at: &Path) -> bool {
     #[cfg(unix)]
     let made = std::os::unix::fs::symlink(target, at);
     #[cfg(windows)]
-    let made = std::os::windows::fs::symlink_file(target, at);
+    // Windows follows no `/` inside a link.
+    let made = std::os::windows::fs::symlink_file(target.replace('/', "\\"), at);
     made.inspect_err(|error| eprintln!("skipped: no symbolic link could be made ({error})"))
         .is_ok()
 }
@@ -935,6 +981,62 @@ async fn a_change_to_a_linked_file_during_the_save_is_not_overwritten() {
     }
 }
 
+/// #594: a link that is turned to another file while the save waits for its
+/// turn brings the question, and the answer writes where it leads then. Where
+/// the device does not say where it leads, a linked file deleted meanwhile
+/// does not cost the link.
+#[tokio::test]
+async fn a_link_that_changes_while_the_save_waits_is_asked_about() {
+    for follows in [true, false] {
+        let Some(remote) = linked_file() else { return };
+        let target = remote.path().join("etc/run.cfg");
+        let new = remote.path().join("etc/new.cfg");
+        fs::write(&new, "the new revision\n").unwrap();
+        let (server, browsers, first, _events) = connected(remote.path()).await;
+        if !follows {
+            server.sftp_quirks().realpath_keeps_links();
+        }
+        let (second, opened, uploads, _local) =
+            opened_while_busy(&server, &browsers, first, "/link.cfg").await;
+
+        let saved = |overwrite, direct| {
+            let options = SaveOptions { overwrite, direct };
+            save(&browsers, second, "/link.cfg", &opened, "mine\n", options)
+        };
+        let saving = saved(!follows, !follows);
+        tokio::pin!(saving);
+        let waited = tokio::time::timeout(Duration::from_millis(300), &mut saving).await;
+        assert!(waited.is_err(), "it waits for its turn: {waited:?}");
+        if follows {
+            fs::remove_file(remote.path().join("etc/current.cfg")).unwrap();
+            assert!(linked("new.cfg", &remote.path().join("etc/current.cfg")));
+        } else {
+            fs::remove_file(&target).unwrap();
+        }
+        server.sftp_quirks().release();
+
+        let outcome = saving.await.unwrap();
+        assert!(
+            matches!(outcome, SaveOutcome::Changed { .. }),
+            "follows {follows}: {outcome:?}"
+        );
+        assert!(is_link(&remote.path().join("link.cfg")));
+        if follows {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&new).unwrap(), "the new revision\n");
+            let outcome = saved(true, false).await.unwrap();
+            assert!(matches!(outcome, SaveOutcome::Saved { .. }), "{outcome:?}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&new).unwrap(), "mine\n");
+            assert!(is_link(&remote.path().join("link.cfg")));
+        }
+        for upload in uploads {
+            let outcome = upload.outcome().await;
+            assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        }
+    }
+}
+
 /// #594: where the device does not say what a link leads to, the file behind
 /// it can only be written in place, which is asked first.
 #[tokio::test]
@@ -971,7 +1073,7 @@ async fn a_link_the_device_does_not_follow_is_asked_about_and_kept() {
     assert!(matches!(first, SaveOutcome::Changed { .. }), "{first:?}");
     let error = saved(true, true).await.unwrap_err();
     assert!(
-        error.to_string().contains("no longer on the device"),
+        error.to_string().contains("what it leads to is not there"),
         "{error}"
     );
     assert!(is_link(&remote.path().join("link.cfg")));
