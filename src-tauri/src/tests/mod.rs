@@ -16,6 +16,7 @@ mod agent;
 mod app;
 mod approvals;
 mod files;
+mod folder_delete;
 mod forwards;
 mod ftp;
 mod jumps;

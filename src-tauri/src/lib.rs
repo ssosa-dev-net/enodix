@@ -487,6 +487,8 @@ impl Shell {
         }
         let app = app.clone();
         let watched = root.clone();
+        // A test run leaves nothing in the user's own recycle bin.
+        let recycle_bin = !app.state::<TestRun>().smoke;
         let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |changes| {
             app.state::<Shell>()
                 .reload_from_disk(&app, &watched, &changes.files);
@@ -502,6 +504,7 @@ impl Shell {
         let workspace = guard.as_mut().expect("the workspace was just opened");
         // Without a watcher, a save reads every change from outside itself.
         workspace.set_unwatched(unwatched);
+        workspace.set_recycle_bin(recycle_bin);
         // What changed between loading and watching would otherwise only
         // show with the next change.
         if let Err(error) = workspace.refresh() {
@@ -1268,9 +1271,11 @@ enum FolderDeleted {
     Deleted {
         workspace: Box<WorkspaceView>,
     },
-    /// Nothing was deleted: the folder holds hosts and the user must confirm.
+    /// Nothing was deleted: the folder holds files and the user must
+    /// confirm. `holds` says which, in words.
     NeedsConfirmation {
-        hosts: usize,
+        files: usize,
+        holds: String,
     },
 }
 
@@ -1401,14 +1406,17 @@ fn folder_delete(
 ) -> Result<FolderDeleted, String> {
     match edit(&shell, |workspace| {
         match workspace.delete_folder(&path, deletion) {
-            Err(EditError::FolderHasHosts { hosts, .. }) => Ok(Some(hosts)),
+            Err(EditError::FolderNotEmpty { contents, .. }) => Ok(Some(contents)),
             other => other.map(|()| None),
         }
     })? {
         Edited {
-            result: Some(hosts),
+            result: Some(contents),
             ..
-        } => Ok(FolderDeleted::NeedsConfirmation { hosts }),
+        } => Ok(FolderDeleted::NeedsConfirmation {
+            files: contents.files,
+            holds: contents.to_string(),
+        }),
         Edited {
             workspace,
             result: None,
