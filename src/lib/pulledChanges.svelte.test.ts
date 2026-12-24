@@ -184,6 +184,46 @@ test("a description not being edited follows a pull; one being typed does not", 
   expect(box().value).toBe("Pulled again");
 });
 
+test("what is typed on during a save goes once the box is left again", async () => {
+  const file = { text: "Spain" as string | null };
+  description(file);
+  type("Madrid");
+  box().dispatchEvent(new Event("change", { bubbles: true }));
+  type("Madrid, Sp");
+  await settle();
+  flushSync();
+  expect(file.text).toBe("Madrid");
+  expect(box().value).toBe("Madrid, Sp");
+  expect(choice("mine")).toBeNull();
+
+  type("Madrid, Spain");
+  await leave();
+  expect(file.text).toBe("Madrid, Spain");
+});
+
+test("the box left again during a save is saved after it", async () => {
+  const file = { text: "Spain" as string | null };
+  description(file);
+  type("Madrid");
+  box().dispatchEvent(new Event("change", { bubbles: true }));
+  type("Lisbon");
+  await leave();
+  expect(file.text).toBe("Lisbon");
+  expect(shell.called("folder_set_description")).toHaveLength(2);
+});
+
+test("leaving the details without choosing says the text was not saved", async () => {
+  const file = { text: "Spain" as string | null };
+  const { component } = description(file);
+  file.text = "Pulled";
+  type("Typed");
+  await leave();
+  expect(choice("mine")).not.toBeNull();
+  mounted.splice(0);
+  await unmount(component);
+  expect(inventory.editError).toContain("Madrid was not saved");
+});
+
 test("a refusal that comes after the details closed is said in the panel", async () => {
   const file = { text: "Spain" as string | null };
   const { component } = description(file);

@@ -917,6 +917,8 @@ export interface FolderContents {
   files: number;
   hosts: number;
   unreadHosts: number;
+  /** Which files these are, for the core to compare. */
+  seen: number;
 }
 
 /** Asks the user for a folder (titled `title`); null if they cancel. */

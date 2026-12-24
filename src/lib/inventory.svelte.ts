@@ -1740,26 +1740,26 @@ export function renameHostOrSay(
 }
 
 /** Saves the description of the folder at `path` over `shown`. The answer:
- * what is on disk instead of `shown`, if something else is; nothing is saved
- * then. */
+ * whether it was saved, or what is on disk instead of `shown`. */
 export async function setFolderDescription(
   workspace: WorkspaceRoot,
   path: string,
   shown: string | null,
   description: string,
-): Promise<api.ChangedOnDisk | null> {
-  let changed: api.ChangedOnDisk | null = null;
+): Promise<boolean | api.ChangedOnDisk> {
+  let saved: boolean | api.ChangedOnDisk = false;
   await attempt(async () => {
     try {
       apply(
         await api.setFolderDescription(workspace, path, shown, description),
       );
+      saved = true;
     } catch (refused) {
       if (!(refused instanceof api.ChangedOnDisk)) throw refused;
-      changed = refused;
+      saved = refused;
     }
   });
-  return changed;
+  return saved;
 }
 
 /**

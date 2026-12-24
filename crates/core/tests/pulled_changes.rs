@@ -122,9 +122,14 @@ fn a_new_entry_never_takes_the_place_of_one_a_pull_brought() {
         matches!(saved, Err(EditError::AlreadyExists(_))),
         "{saved:?}"
     );
+    // The user is shown the filter, and may replace it then.
     let saved = workspace.save_filter(None, &core_filter("core", "B"));
     assert!(
-        matches!(saved, Err(EditError::AlreadyExists(_))),
+        matches!(
+            &saved,
+            Err(EditError::ChangedSinceShown { now: Some(now), .. })
+                if **now == EntryNow::Filter(core_filter("Core", "A"))
+        ),
         "{saved:?}"
     );
 
@@ -294,6 +299,16 @@ fn a_folder_setting_changed_alike_on_both_sides_is_no_clash() {
 }
 
 #[test]
+fn tags_a_pull_left_unreadable_are_not_saved_over() {
+    let after = "tags: core, old\n";
+    let (temp, mut workspace, shown) = pulled_folder("tags: [core]\n", after, false);
+    let tags = ["core".to_string(), "mine".to_string()];
+    let saved = workspace.set_folder_tags("Madrid", &shown.tags, &tags);
+    assert!(matches!(saved, Err(EditError::Invalid(_))), "{saved:?}");
+    assert_eq!(read(temp.path(), SETTINGS), after);
+}
+
+#[test]
 fn folder_tags_are_added_and_removed_one_by_one() {
     let before = "tags: [core, old, spain]\n";
     let after = "tags: [core, from-the-pull, old]\n";
@@ -373,6 +388,7 @@ fn a_folder_a_pull_changed_is_not_deleted() {
     let pulls = [
         ("Madrid/_folder.yaml", "port: 2222\n"),
         ("Madrid/r1.yaml", "address: 10.0.0.9\n"),
+        ("Madrid/r1.yaml", "address: 10.0.0.1\nowner: Kim\n"),
         ("Madrid/r2.yaml", "address: 10.0.0.2\n"),
         ("Madrid/Floor 1/_folder.yaml", "tags: [floor, new]\n"),
     ];
@@ -427,6 +443,15 @@ fn a_folder_that_holds_more_than_the_question_said_is_asked_about_again() {
     pull(temp.path(), "Madrid/notes.txt", "");
     let told = ask(&mut workspace, FolderDeletion::WithContents(told));
     assert_eq!(told.files, 2);
+    // As many, but others.
+    pull(temp.path(), "Madrid/notes.txt", "from a colleague");
+    let told = ask(&mut workspace, FolderDeletion::WithContents(told));
+    fs::rename(
+        temp.path().join("Madrid/notes.txt"),
+        temp.path().join("Madrid/other.txt"),
+    )
+    .unwrap();
+    let told = ask(&mut workspace, FolderDeletion::WithContents(told));
     workspace
         .delete_folder(&shown, FolderDeletion::WithContents(told))
         .unwrap();

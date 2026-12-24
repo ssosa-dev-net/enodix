@@ -1236,9 +1236,9 @@ impl Workspace {
     /// the user was shown it, or as a new one after the others when `shown` is
     /// `None`. Names and values are trimmed; a filter without a name, without
     /// conditions, with a blank value, an unknown field or a field other than
-    /// `tag` given twice is refused, and so is one with the name of another
-    /// or one that is not as shown in the file any more
-    /// ([`EditError::ChangedSinceShown`]).
+    /// `tag` given twice is refused, and so is one with the name of another,
+    /// one that is not as shown in the file any more, or a new one with the
+    /// name of one in the file ([`EditError::ChangedSinceShown`]).
     pub fn save_filter(
         &mut self,
         shown: Option<&SavedFilter>,
@@ -1246,8 +1246,17 @@ impl Workspace {
     ) -> Result<(), EditError> {
         let filter = filters::clean(filter).map_err(EditError::Invalid)?;
         self.edit_file(FILTERS_FILE.into(), |document| {
-            if let Some(shown) = shown {
-                filter_as_shown(document, shown)?;
+            match shown {
+                Some(shown) => filter_as_shown(document, shown)?,
+                // One the user has not seen has the name.
+                None => {
+                    if let Ok(Some(now)) = filters::find(document, &filter.name) {
+                        return Err(EditError::ChangedSinceShown {
+                            what: format!("filter {}", now.name),
+                            now: Some(Box::new(EntryNow::Filter(now))),
+                        });
+                    }
+                }
             }
             let previous = shown.map(|shown| shown.name.as_str());
             filters::write(document, previous, &filter)
@@ -1898,10 +1907,13 @@ impl Workspace {
         deletion: FolderDeletion,
     ) -> Result<(), EditError> {
         let path = shown.path.as_str();
-        let name = self.existing_subfolder(path, "deleted")?.name.clone();
+        let loaded = self.existing_subfolder(path, "deleted")?;
         let contents = self.folder_contents(path)?;
+        let name = loaded.name.clone();
         let now = load_folder(&self.root.join(path), name, path.into(), &mut Vec::new());
-        if !told_alike(&now, shown) {
+        // Also as it is loaded: a host's file holds keys the user is not
+        // shown.
+        if now != *loaded || !told_alike(&now, shown) {
             return Err(EditError::ChangedOutside {
                 file: path.to_string(),
                 how: "was changed",
@@ -1967,10 +1979,20 @@ impl Workspace {
         tags: &[String],
     ) -> Result<(), EditError> {
         self.edit_folder_file(path, |document| {
-            let now = read_tags(document).unwrap_or_default();
             if shown == tags {
                 return Ok(());
             }
+            let now = match read_tags(document) {
+                Ok(now) => now,
+                // Shown as none: the user puts them right here.
+                Err(_) if shown.is_empty() => Vec::new(),
+                Err(_) => {
+                    return Err(EditError::Invalid(format!(
+                        "the tags of {} were changed outside the app and cannot be read any more, so nothing was written: correct them in the file first",
+                        folder_named(path)
+                    )))
+                }
+            };
             let wanted = if now == shown {
                 clean_tags(tags)
             } else {

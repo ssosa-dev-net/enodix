@@ -30,11 +30,12 @@ fn a_folder_with_files_is_only_deleted_once_confirmed() {
         "folder_delete",
         json!({ "shown": branch, "deletion": "ifEmpty" }),
     );
+    let seen = &asked["contents"]["seen"];
     assert_eq!(
         asked,
         json!({
             "kind": "needsConfirmation",
-            "contents": { "files": 2, "hosts": 0, "unreadHosts": 1 },
+            "contents": { "files": 2, "hosts": 0, "unreadHosts": 1, "seen": seen },
             "holds": "2 files, 1 of them a host that could not be read",
         })
     );

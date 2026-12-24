@@ -562,7 +562,7 @@ describe("deleting several hosts", () => {
 });
 
 describe("deleting a folder (#516)", () => {
-  const contents = { files: 12, hosts: 8, unreadHosts: 8 };
+  const contents = { files: 12, hosts: 8, unreadHosts: 8, seen: 5 };
 
   test("asks when the core says there are files in it, and says which", async () => {
     shell.answer("folder_delete", ({ deletion }) =>
@@ -608,7 +608,7 @@ describe("deleting a folder (#516)", () => {
         ? { kind: "deleted", workspace: view(TREE, 2) }
         : {
             kind: "needsConfirmation",
-            contents: { files, hosts: files, unreadHosts: 0 },
+            contents: { files, hosts: files, unreadHosts: 0, seen: 7 },
             holds: files === 1 ? "1 host" : `${files} hosts`,
           };
     });
@@ -630,7 +630,7 @@ describe("deleting a folder (#516)", () => {
 
     expect(await dialog()!.onconfirm({})).toBeNull();
     expect(shell.called("folder_delete")[2].args.deletion).toEqual({
-      withContents: { files: 3, hosts: 3, unreadHosts: 0 },
+      withContents: { files: 3, hosts: 3, unreadHosts: 0, seen: 7 },
     });
   });
 

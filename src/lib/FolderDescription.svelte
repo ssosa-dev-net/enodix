@@ -28,7 +28,11 @@
   let text = $state(description ?? "");
   let saving = $state(false);
   let closed = false;
-  onDestroy(() => (closed = true));
+  onDestroy(() => {
+    closed = true;
+    if (disk.other)
+      inventory.editError = `What you typed as the description of ${path || "the workspace folder"} was not saved: it changed on disk meanwhile.`;
+  });
 
   const disk = followOnDisk({
     shown: () => shown,
@@ -43,32 +47,38 @@
     keep: (now) => (shown = entry(now?.text ?? null)),
   });
 
+  /** The box was left, with other text than what is being saved. */
+  let leftAgain = false;
+
   async function save() {
-    // The user chooses first; what is typed during a save goes after it.
-    if (saving || disk.other) return;
-    while (text !== shown.text) {
-      saving = true;
-      const sent = text;
-      const changed = await setFolderDescription(
-        workspace,
-        path,
-        shown.text,
-        sent,
-      );
-      // Another item may be shown by now, or none: nowhere left to choose.
-      if (closed) {
-        if (changed) inventory.editError = String(changed);
-        return;
-      }
-      saving = false;
-      if (changed) {
-        const now = entry(changed.now as string | null);
-        disk.refused(new Changed(changed.why, now));
-        return;
-      }
+    // The user chooses first.
+    if (disk.other) return;
+    if (saving) {
+      leftAgain = true;
+      return;
+    }
+    if (text === shown.text) return;
+    saving = true;
+    leftAgain = false;
+    const sent = text;
+    const saved = await setFolderDescription(workspace, path, shown.text, sent);
+    // Another item may be shown by now, or none: nowhere left to choose.
+    if (closed) {
+      if (saved instanceof Changed) inventory.editError = String(saved);
+      return;
+    }
+    saving = false;
+    if (saved instanceof Changed) {
+      const now = entry(saved.now as string | null);
+      disk.refused(new Changed(saved.why, now));
+    } else if (text === sent) {
       // What the file holds: the old one if the edit was refused.
       shown = entry(description);
-      if (text === sent) text = shown.text;
+      text = shown.text;
+    } else {
+      // Typed on meanwhile. What came from the disk since is not shown yet.
+      if (saved) shown = entry(sent.trim());
+      if (leftAgain) await save();
     }
   }
 </script>
