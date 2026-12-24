@@ -445,9 +445,18 @@ async fn opened_while_busy(
         .into_iter()
         .map(|(_, watch)| watch)
         .collect();
-    for upload in &uploads {
-        under_way(upload).await;
-    }
+    // Each has its turn. Not that each has moved a byte: a held write holds
+    // up the requests of the uploads after it.
+    let turns = async {
+        for upload in &uploads {
+            while !matches!(upload.status(), Status::Running { .. }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, turns)
+        .await
+        .expect("every upload has its turn");
     let second = tab(server, browsers).await;
     // The editor's read needs a turn of its own.
     browsers.set_parallel(second, PARALLEL_DEFAULT + 1);
@@ -1005,7 +1014,8 @@ async fn a_link_that_changes_while_the_save_waits_is_asked_about() {
         };
         let saving = saved(!follows, !follows);
         tokio::pin!(saving);
-        let waited = tokio::time::timeout(Duration::from_millis(300), &mut saving).await;
+        // Long enough to have asked where the link leads.
+        let waited = tokio::time::timeout(Duration::from_secs(1), &mut saving).await;
         assert!(waited.is_err(), "it waits for its turn: {waited:?}");
         if follows {
             fs::remove_file(remote.path().join("etc/current.cfg")).unwrap();
