@@ -699,7 +699,7 @@ fn a_saved_snippet_can_be_saved_again_from_what_the_save_returned() {
     let mut shown = None;
     for edit in edits {
         let saved = workspace.save_snippet(shown.as_ref(), &edit).unwrap();
-        assert_eq!(workspace.snippets(), [saved.clone()]);
+        assert_eq!(workspace.snippets(), std::slice::from_ref(&saved));
         shown = Some(saved);
     }
 }

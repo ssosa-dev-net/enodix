@@ -823,6 +823,8 @@ pub enum EditError {
 /// An entry of a workspace-wide file, as the file holds it now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+// Its size does not matter: an error holds it in a box.
+#[allow(clippy::large_enum_variant)]
 pub enum EntryNow {
     Snippet(Snippet),
     HighlightRule(HighlightRule),
@@ -832,17 +834,17 @@ pub enum EntryNow {
 /// Refuses to save over an entry that is not `shown` any more, the version
 /// the user was shown (#521). `now`: the entry as the file has it, `Err` if
 /// it has one that cannot be read, which nobody can be shown.
-fn still_as_shown<T: Clone + PartialEq>(
+fn still_as_shown<T: PartialEq>(
     what: String,
     shown: &T,
-    now: Result<Option<&T>, ()>,
+    now: Result<Option<T>, ()>,
     entry: impl FnOnce(T) -> EntryNow,
 ) -> Result<(), EditError> {
     match now {
-        Ok(Some(now)) if now == shown => Ok(()),
+        Ok(Some(now)) if now == *shown => Ok(()),
         Ok(now) => Err(EditError::ChangedSinceShown {
             what,
-            now: now.map(|now| Box::new(entry(now.clone()))),
+            now: now.map(|now| Box::new(entry(now))),
         }),
         Err(()) => Err(EditError::Invalid(format!(
             "the {what} was changed outside the app and cannot be read any more, so nothing was saved over it: correct it in the file first"
@@ -1206,7 +1208,7 @@ impl Workspace {
                 still_as_shown(
                     format!("highlight rule {}", shown.name.trim()),
                     shown,
-                    now.map(|now| now.map(|now| &now.rule)),
+                    now.map(|now| now.map(|now| now.rule.clone())),
                     EntryNow::HighlightRule,
                 )?;
                 previous = shown.name.clone();
@@ -1380,7 +1382,7 @@ impl Workspace {
                 still_as_shown(
                     format!("platform {}", shown.name.trim()),
                     shown,
-                    now.map(|now| now.map(|now| &now.definition)),
+                    now.map(|now| now.map(|now| now.definition.clone())),
                     EntryNow::Platform,
                 )?;
                 previous = shown.name.clone();
@@ -1503,11 +1505,10 @@ impl Workspace {
         let mut saved = None;
         self.edit_file(SNIPPETS_FILE.into(), |document| {
             if let Some(shown) = shown {
-                let now = snippets::find(document, &shown.name);
                 still_as_shown(
                     format!("snippet {}", shown.name.trim()),
                     shown,
-                    now.as_ref().map(Option::as_ref).map_err(|()| ()),
+                    snippets::find(document, &shown.name),
                     EntryNow::Snippet,
                 )?;
             }
