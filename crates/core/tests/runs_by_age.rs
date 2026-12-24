@@ -296,6 +296,43 @@ fn a_run_that_names_no_job_there_is_now_is_matched_by_what_it_ran() {
     assert_eq!(kept.left(WS), set(&[&ran, &not_run, &other, &renamed]));
 }
 
+/// The first run that names its job is on one host only: the newest on all of
+/// them is still the one kept before runs named their job (#602).
+#[test]
+fn a_run_on_some_hosts_does_not_cost_an_older_one_on_all_of_them() {
+    let kept = Kept::new();
+    let known = kept.known("Versions:\n  snippet: show\n  folder: Site\n");
+    kept.run(95, &snippet("show", &[]));
+    let whole = kept.run(90, &snippet("show", &[]));
+    let one_host = kept.run_in(WS, 40, &snippet("show", &[]), |run| {
+        run.saved_job = Some("Versions".into());
+        run.target = JobTarget::Hosts { ids: Vec::new() };
+    });
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left(WS), set(&[&whole, &one_host]));
+}
+
+/// A job was renamed, and its old name given to one that does something else:
+/// the runs under that name are still told apart by what they ran.
+#[test]
+fn a_renamed_job_keeps_its_newest_run_though_another_has_its_name_now() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "Nightly old:\n  snippet: show\n  folder: Site\n\
+         Nightly:\n  snippet: other\n  folder: Site\n",
+    );
+    let nightly = |days: i64, step: &str| {
+        kept.run_in(WS, days, &snippet(step, &[]), |run| {
+            run.saved_job = Some("Nightly".into());
+        })
+    };
+    nightly(95, "show");
+    let before = nightly(90, "show");
+    let now = nightly(40, "other");
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left(WS), set(&[&before, &now]));
+}
+
 /// Another workspace's runs go too, but which jobs it has saved is not
 /// known: the newest run of everything run there stays. The same for a
 /// workspace whose jobs file cannot be read (a merge left half done).

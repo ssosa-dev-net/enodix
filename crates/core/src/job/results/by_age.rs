@@ -178,7 +178,6 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         }
         return kept;
     };
-    let names: BTreeSet<String> = jobs.iter().map(|job| folded(&job.name)).collect();
     for job in jobs {
         let name = folded(&job.name);
         let named = |run: &StoredRun| {
@@ -186,23 +185,20 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
                 .as_deref()
                 .is_some_and(|of| folded(of) == name)
         };
-        // A run on some of its hosts (a limit, "Go on anyway") does not stand
-        // in for the newest on all of them.
-        keep_newest(runs, &mut kept, |run| {
-            named(run) && run.target == job.target
-        });
-        // A run that names no job there is now: kept before runs named
-        // theirs, or its job was renamed since. One that fits several
+        // A run that names no job it fits as well as this one: kept before
+        // runs named theirs, or its job was renamed since. One that fits several
         // is the closest one's (`own`), so that a job that asks for its
         // answers does not take the run of another that holds them. Else the
         // next best counts: a job whose folder moved since has only runs on
         // the old one, and its answers may have been changed at pre-flight.
         let work = |run: &StoredRun| {
             same_work(&run.step, &job.step)
-                && !run
-                    .saved_job
-                    .as_deref()
-                    .is_some_and(|of| names.contains(&folded(of)))
+                && !jobs.iter().any(|other| {
+                    let of_other = |of: &str| folded(of) == folded(&other.name);
+                    run.saved_job.as_deref().is_some_and(of_other)
+                        && same_work(&run.step, &other.step)
+                        && fit(run, other) >= fit(run, job)
+                })
         };
         let target = |run: &StoredRun| work(run) && run.target == job.target;
         let own = |run: &StoredRun| {
@@ -211,14 +207,21 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         };
         let answers = |run: &StoredRun| work(run) && fit(run, job).is_some();
         let best_first: [&dyn Fn(&StoredRun) -> bool; 5] = [&named, &own, &answers, &target, &work];
-        let newest = |ran: bool| {
+        let newest = |ran: bool, whole: bool| {
             best_first.iter().find_map(|is| {
-                runs.iter()
-                    .position(|run| is(run) && !(ran && run.not_run.is_some()))
+                runs.iter().position(|run| {
+                    is(run)
+                        && !(ran && run.not_run.is_some())
+                        && !(whole && run.target != job.target)
+                })
             })
         };
-        kept.extend(newest(false));
-        kept.extend(newest(true));
+        // A run on some of its hosts (a limit, "Go on anyway") does not stand
+        // in for the newest on all of them.
+        for whole in [false, true] {
+            kept.extend(newest(false, whole));
+            kept.extend(newest(true, whole));
+        }
     }
     kept
 }

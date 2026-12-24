@@ -1766,6 +1766,14 @@ fn the_mark_of_the_runs_changes_with_what_another_process_keeps() {
     drop(recorder);
     changed("it ended", true);
     changed("nothing happened since", false);
+    // Looked at between the making of a run's folder and its description.
+    let description = other.root().join(ws).join(&run).join(RUN_FILE);
+    let aside = temp.path().join("aside.yaml");
+    fs::rename(&description, &aside).unwrap();
+    app.list(ws).unwrap();
+    changed("its description is not there", true);
+    fs::rename(&aside, &description).unwrap();
+    changed("its description came", true);
     other.delete(ws, &run).unwrap();
     changed("it was deleted", true);
 

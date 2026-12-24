@@ -349,9 +349,9 @@ impl JobPlan {
             // Shown only: each host's own way is below.
             routes: _,
             folder_problems: _,
-            // Connections already open that may be shared.
             // What its run is called, not what it does.
             saved_job: _,
+            // Connections already open that may be shared.
             jumps: _,
         } = self;
         // What the settings come to is below: the number of hosts at once,

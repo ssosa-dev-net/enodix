@@ -665,7 +665,10 @@ impl RunStore {
         for (id, folder) in &folders {
             id.hash(&mut mark);
             let file = folder.join(RUN_FILE);
-            if ended.contains(&file) || active.contains(id) || !recorded_elsewhere(folder) {
+            let known = ended.contains(&file) || active.contains(id);
+            // One just made has no description yet, and is listed as damaged.
+            (known || file.is_file()).hash(&mut mark);
+            if known || !recorded_elsewhere(folder) {
                 continue;
             }
             let state = fs::metadata(&file).ok();

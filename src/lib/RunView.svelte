@@ -100,13 +100,18 @@
     }
   }
 
+  /** The latest reading asked for: an earlier one can answer after it. */
+  let latest = 0;
+
   async function refresh() {
+    const mine = ++latest;
     try {
       const runs = await listRuns();
+      if (mine !== latest) return;
       list = runs;
       running = new Set(runs.running);
     } catch (reason) {
-      error = String(reason);
+      if (mine === latest) error = String(reason);
     }
   }
 
