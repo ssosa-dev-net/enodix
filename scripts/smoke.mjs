@@ -1496,17 +1496,19 @@ async function bottomNoticesClear(evaluate, where, need, widths) {
 
 /** How long the app's pages have been stuck so far, in ms: how long their
  * calls stayed unanswered, of each that took over 5 s. A page stuck now and
- * then is a slow runner; one that stays stuck is a fault (#255). */
+ * then is a slow runner; one that stays stuck, or often is, is a fault
+ * (#255): waits make up for this much of it in the whole run, and no more. */
 let pagesStuck = 0;
-/** What of that a wait makes up for at most. */
-const STUCK_ALLOWED_MS = 120_000;
+const STUCK_ALLOWED_MS = 180_000;
+/** Until when that is counted: calls stuck at once count once. */
+let stuckUntil = 0;
 
 async function until(description, probe, timeout = TIMEOUT_MS) {
   const started = Date.now();
-  const stuckBefore = pagesStuck;
+  const made = () => Math.min(pagesStuck, STUCK_ALLOWED_MS);
+  const madeBefore = made();
   // The time the page was stuck does not count: nothing can come up in it.
-  const allowed = () =>
-    timeout + Math.min(pagesStuck - stuckBefore, STUCK_ALLOWED_MS);
+  const allowed = () => timeout + made() - madeBefore;
   let last;
   while (Date.now() - started < allowed()) {
     try {
@@ -2482,7 +2484,9 @@ async function connectTarget(page) {
   // for something in the page.
   const answered = (method, params, after) => {
     if (after < 5_000 || params.awaitPromise) return;
-    pagesStuck += after;
+    const now = Date.now();
+    pagesStuck += now - Math.max(now - after, stuckUntil);
+    stuckUntil = now;
     console.log(
       `note: the page did not answer ${method} for ${(after / 1000).toFixed(1)} s`,
     );

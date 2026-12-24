@@ -69,15 +69,22 @@ function options(args) {
   return chosen;
 }
 
+/** Runs cargo; resolves to its exit code (null: ended by a signal). Not with
+ * `spawnSync`: the build beside it goes on from this program's events. */
 function cargo(args) {
-  const done = spawnSync("cargo", args, { cwd: ROOT, stdio: "inherit" });
-  if (done.error) fail(`cannot run cargo: ${done.error.message}`);
-  return done.status;
+  return new Promise((done) => {
+    const running = spawn("cargo", args, { cwd: ROOT, stdio: "inherit" });
+    running.on("error", (error) => fail(`cannot run cargo: ${error.message}`));
+    running.on("exit", done);
+  });
 }
 
-/** Builds the core again and again; the answer stops it. */
+/** Builds the core again and again. What it answers ends that, and says how
+ * many builds were done; 0 if one failed. */
 function load() {
   let stopped = false;
+  let failed = false;
+  let builds = 0;
   let running;
   const next = (args, then) => {
     if (stopped) return;
@@ -87,20 +94,34 @@ function load() {
       // A group of its own, to end the compilers with it.
       detached: process.platform !== "win32",
     });
-    running.on("error", () => {});
-    running.on("exit", then);
+    running.on("error", () => (failed = true));
+    running.on("exit", (code) => {
+      running = undefined;
+      if (stopped) return;
+      if (code === 0) then();
+      else failed = true;
+    });
   };
-  const build = () => next(["build", "-p", "enodix-core"], clean);
-  const clean = () => next(["clean", "-p", "enodix-core"], build);
+  const build = () =>
+    next(["build", "-p", "enodix-core"], () => {
+      builds += 1;
+      next(["clean", "-p", "enodix-core"], build);
+    });
   build();
   return () => {
     stopped = true;
-    if (!running?.pid || running.exitCode !== null) return;
-    if (process.platform === "win32") {
-      spawnSync("taskkill", ["/T", "/F", "/PID", String(running.pid)]);
-    } else {
-      process.kill(-running.pid);
+    if (running?.pid) {
+      if (process.platform === "win32") {
+        spawnSync("taskkill", ["/T", "/F", "/PID", String(running.pid)]);
+      } else {
+        try {
+          process.kill(-running.pid);
+        } catch {
+          // It ended just now.
+        }
+      }
     }
+    return failed ? 0 : builds;
   };
 }
 
@@ -108,11 +129,11 @@ const { rounds, keep, load: loaded, tests } = options(process.argv.slice(2));
 const kept =
   keep && existsSync(keep) ? JSON.parse(readFileSync(keep, "utf8")) : [];
 const run = ["nextest", "run", "--workspace"];
-if (cargo([...run, "--no-run"]) !== 0) fail("the tests do not build");
+if ((await cargo([...run, "--no-run"])) !== 0) fail("the tests do not build");
 
 rmSync(REPORT, { force: true });
-const stop = loaded ? load() : () => {};
-const status = cargo([
+const stop = loaded ? load() : undefined;
+const status = await cargo([
   ...run,
   "--profile",
   "stress",
@@ -121,7 +142,7 @@ const status = cargo([
   String(rounds),
   ...tests,
 ]);
-stop();
+const builds = stop?.();
 if (!existsSync(REPORT)) fail(`the tests did not run (exit code ${status})`);
 
 const failed = failuresIn(readFileSync(REPORT, "utf8"));
@@ -144,6 +165,7 @@ if (keep) {
 }
 const list = markdown(nights, `${process.platform} ${process.arch}`);
 console.log(`\n${list}`);
+if (loaded) console.log(`${builds} builds were done beside the tests.`);
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${list}\n`);
 

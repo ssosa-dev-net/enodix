@@ -1366,10 +1366,15 @@ fn slow_vault(data: &Path) -> Arc<ActiveStore> {
 fn the_status_answers_while_an_unlock_runs() {
     let temp = TempDir::new().unwrap();
     let store = slow_vault(&temp.path().join("data"));
+    let (began, begun) = std::sync::mpsc::channel();
     let unlocking = {
         let store = store.clone();
-        std::thread::spawn(move || store.unlock(MASTER))
+        std::thread::spawn(move || {
+            began.send(()).unwrap();
+            store.unlock(MASTER)
+        })
     };
+    begun.recv().unwrap();
     // Asked over and over until the unlock is done: one that waited for the
     // unlock would answer once, and say unlocked.
     let mut answers_meanwhile = 0;

@@ -239,7 +239,10 @@ fn a_burst_of_changes_is_reported_once() {
     fs::remove_file(w.path("Access/sw1.yaml")).unwrap();
 
     let change = w.next_change_within(quiet + REPORTED_WITHIN);
-    w.reload_with(change, &["Pulled/host-0.yaml", "Core/host-199.yaml"]);
+    // The new folder, and not each file in it: on Linux one written just as the
+    // system starts to watch the folder is reported by neither (#255). The
+    // reload reads the whole folder, below.
+    w.reload_with(change, &["Pulled", "Core/host-199.yaml"]);
     // Silence for longer than a second batch would need to be reported.
     w.assert_no_change_within(quiet + SETTLE);
     assert_eq!(w.workspace.folder("Pulled").unwrap().hosts.len(), 100);

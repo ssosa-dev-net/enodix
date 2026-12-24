@@ -632,9 +632,12 @@ async fn dropping_the_tunnels_closes_their_ports() {
 /// it until it ends (#255): hence the long limit.
 async fn nobody_listens(port: u16) {
     let until = Instant::now() + Duration::from_secs(60);
+    let mut pause = Duration::from_millis(50);
     while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
         assert!(Instant::now() < until, "port {port} still listens");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(pause).await;
+        // Seldom: that other test may count who connects to it.
+        pause = (pause * 4).min(Duration::from_secs(5));
     }
 }
 
