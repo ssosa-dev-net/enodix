@@ -14,16 +14,18 @@
 
 mod support;
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore, KeychainStore,
-    ProfileAuth, ProfileDraft, Profiles, RemovedEntries, SecretValue, Secrets, StoreContents,
-    Vault,
+    vault_file, vault_record_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
+    KeychainStore, ProfileAuth, ProfileDraft, Profiles, RemovedEntries, SecretValue, Secrets,
+    StoreContents, Vault,
 };
 use enodix_core::workspace::Workspace;
+use support::credentials::cut_the_turn_on_short;
 #[cfg(windows)]
 use support::keychain::{entries_out_of_turn, UndeletableEntry, LEFTOVER_AGE};
 use support::keychain::{keychain_here, prefix_of, sweep_leftovers, TEST_PREFIX};
@@ -458,10 +460,16 @@ fn copies_left_in_the_real_keychain_go_at_the_next_unlock_and_with_a_start_over(
     assert_eq!(store.contents().unwrap().sorted(), everything);
     drop(store);
 
-    // Copies again, and the master password forgotten: starting over
-    // leaves no profile to come back.
+    // A turn on cut short again, and the master password forgotten:
+    // starting over leaves no profile to come back.
+    fs::remove_file(&path).unwrap();
     fill(&keychain.store);
-    let store = ActiveStore::new(Box::new(keychain.store.clone()), &path);
+    let record = vault_record_file(&data.path().join("local"));
+    let start = || ActiveStore::new(Box::new(keychain.store.clone()), &path).with_record(&record);
+    start().turn_on(MASTER, MASTER).unwrap();
+    cut_the_turn_on_short(&record);
+    fill(&keychain.store);
+    let store = start();
     store.start_over().unwrap();
     nothing_left(&keychain.store);
     assert!(store.contents().unwrap().is_empty());

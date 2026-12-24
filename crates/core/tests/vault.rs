@@ -12,14 +12,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
-    prepare_workspace, vault_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
-    KdfParams, MemoryStore, OtherLogins, ProfileAuth, ProfileDraft, ProfileError, Profiles,
-    ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError,
+    prepare_workspace, vault_file, vault_record_file, ActiveStore, AuthDraft, CredentialProfile,
+    CredentialStore, KdfParams, MemoryStore, OtherLogins, ProfileAuth, ProfileDraft, ProfileError,
+    Profiles, ScopedProfile, ScopedSecret, SecretValue, Secrets, StoreContents, Vault, VaultError,
     VaultStatus, VAULT_FILE, VAULT_LOCK_FILE,
 };
 use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::{HostId, Workspace};
-use support::credentials::{FailingStore, Failures, Gate, TOO_LARGE};
+use support::credentials::{cut_the_turn_on_short, FailingStore, Failures, Gate, TOO_LARGE};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
 use tempfile::TempDir;
 
@@ -649,6 +649,34 @@ fn crashed_while_turning_on(
     }
 }
 
+/// The same on the computer it happened on, whose record says so: what is in
+/// `keychain`, everything, is known to be the older copy. The folder has the
+/// record.
+fn turn_on_cut_short(
+    data: &DataFolder,
+    keychain: &FailingStore,
+    everything: &StoreContents,
+) -> TempDir {
+    let local = TempDir::new().unwrap();
+    let record = vault_record_file(local.path());
+    let before = MemoryStore::new();
+    filled_keychain(&before);
+    ActiveStore::new(Box::new(before), data.vault())
+        .with_record(&record)
+        .turn_on(MASTER, MASTER)
+        .unwrap();
+    cut_the_turn_on_short(&record);
+    for entry in &everything.profiles {
+        keychain.put(&entry.scope, &entry.profile).unwrap();
+    }
+    for entry in &everything.secrets {
+        keychain
+            .put_secret(&entry.scope, &entry.name, &entry.value)
+            .unwrap();
+    }
+    local
+}
+
 fn cheap() -> KdfParams {
     KdfParams {
         memory_kib: 8 * 1024,
@@ -739,15 +767,17 @@ fn starting_over_removes_what_the_keychain_still_holds() {
     let data = DataFolder::new();
     let keychain = FailingStore::new(Failures::default());
     let everything = filled_keychain(&MemoryStore::new());
-    crashed_while_turning_on(&data, everything.clone(), &keychain, &everything);
+    let local = turn_on_cut_short(&data, &keychain, &everything);
+    let record = vault_record_file(local.path());
 
-    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault()).with_record(&record);
     store.start_over().unwrap();
     assert_eq!(store.status(), VaultStatus::Off);
     // The warning said every profile and secret goes: none comes back.
     assert!(keychain.held().is_empty(), "{:?}", keychain.held());
     assert!(store.contents().unwrap().is_empty());
     assert_eq!(data.files(), [LOCK_FILE]);
+    assert!(!record.exists());
 }
 
 #[test]
@@ -758,9 +788,10 @@ fn starting_over_keeps_the_vault_when_the_keychain_cannot_be_emptied() {
         ..Failures::default()
     });
     let everything = filled_keychain(&MemoryStore::new());
-    crashed_while_turning_on(&data, everything.clone(), &keychain, &everything);
+    let local = turn_on_cut_short(&data, &keychain, &everything);
+    let record = vault_record_file(local.path());
 
-    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault());
+    let store = ActiveStore::new(Box::new(keychain.clone()), data.vault()).with_record(record);
     let error = store.start_over().unwrap_err();
     assert!(error.to_string().contains("keychain"), "{error}");
     assert_eq!(store.status(), VaultStatus::Locked);

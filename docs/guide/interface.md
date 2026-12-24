@@ -375,7 +375,9 @@ it, and the terminals in tabs and split panes.
   when the vault file just unlocked is older than the one this computer
   last saw (**Use this file as it is**, **Not now**), or when the vault and
   the system's keychain have different values for a login
-  ([choose which to keep](credentials.md#when-a-login-is-in-two-places)). It
+  ([choose which to keep](credentials.md#when-a-login-is-in-two-places)), or
+  the keychain cannot be read to compare them (**Look again**, **Use the
+  vault's**). It
   blocks nothing; Preferences, Security says the same about a missing file,
   and has the same choice of logins.
 - **Policy notice** (bottom right, among the bottom notices): something is

@@ -274,8 +274,9 @@ fn a_vault_that_came_back_asks_which_login_to_keep() {
     let refused = app.invoke("profiles_list", json!({})).unwrap_err();
     assert!(refused.to_string().contains("locked"), "{refused}");
     app.call("vault_unlock", json!({ "password": MASTER }));
-    let undecided = app.call("vault_undecided", json!({}));
-    let login = &undecided.as_array().expect("a list")[0];
+    let undecided = app.call("vault_undecided", json!({ "again": false }));
+    assert_eq!(undecided["withheld"], Value::Null);
+    let login = &undecided["logins"].as_array().expect("a list")[0];
     assert_eq!(
         (&login["name"], &login["kind"], &login["workspace"]),
         (&json!("lab"), &json!("profile"), &json!("branch-offices")),
@@ -302,7 +303,7 @@ fn a_vault_that_came_back_asks_which_login_to_keep() {
             "keep": "keychain",
         }] }),
     );
-    assert_eq!(left, json!([]));
+    assert_eq!(left, json!({ "logins": [], "withheld": null }));
     changed
         .recv_timeout(Duration::from_secs(10))
         .expect("the windows are told");
@@ -331,7 +332,10 @@ fn a_master_password_changed_by_another_copy_locks_the_vault_and_the_windows_are
         .change_password(MASTER, "another master", "another master")
         .unwrap();
     let changed = app.hears_saying("vault-changed");
-    assert_eq!(app.call("vault_undecided", json!({})), json!([]));
+    assert_eq!(
+        app.call("vault_undecided", json!({ "again": false })),
+        json!({ "logins": [], "withheld": null })
+    );
     assert_eq!(
         changed
             .recv_timeout(Duration::from_secs(10))

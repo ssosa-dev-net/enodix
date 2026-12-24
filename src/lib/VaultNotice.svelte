@@ -29,6 +29,9 @@
   let message = $state("");
   /** The logins to choose are put off, until the next unlock. */
   let later = $state(false);
+  const toDecide = $derived(
+    undecided.withheld !== null || undecided.logins.length > 0,
+  );
 
   $effect(followUndecided);
 
@@ -139,15 +142,17 @@
       >
     </div>
   </aside>
-{:else if (undecided.logins.length > 0 || undecided.error) && !later}
+{:else if (toDecide || undecided.error) && !later}
   <aside class="notice" aria-live="polite" data-vault-notice="undecided">
     <p class="title">
-      {undecided.logins.length > 0
-        ? "Choose which logins to keep"
-        : "The vault has the logins you chose"}
+      {undecided.withheld !== null
+        ? "The vault's logins are not used yet"
+        : toDecide
+          ? "Choose which logins to keep"
+          : "Your choice could not be finished"}
     </p>
     <UndecidedLogins onlater={() => (later = true)} />
-    {#if undecided.logins.length === 0}
+    {#if !toDecide}
       <div class="actions">
         <button
           type="button"

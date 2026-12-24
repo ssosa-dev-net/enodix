@@ -2,10 +2,16 @@
   // The logins that the vault and the system's keychain both have with
   // different values (#520), after a vault file that came back (a restored
   // backup, a synced folder): which of the two is right only the user can
-  // tell, so none is chosen here beforehand. Nothing is shown while there is
-  // none. In the card after an unlock and in the Preferences' Security
-  // section, which follow them (`followUndecided`).
-  import { keepChosen, undecided } from "./undecided.svelte";
+  // tell, so none is chosen here beforehand. Or, with a keychain that cannot
+  // be read, that none of the vault's is used until it is known. Nothing is
+  // shown while there is neither. In the card after an unlock and in the
+  // Preferences' Security section, which follow them (`followUndecided`).
+  import {
+    keepChosen,
+    refreshUndecided,
+    undecided,
+    useTheVaults,
+  } from "./undecided.svelte";
   import type { KeptLogin, UndecidedLogin } from "./vault";
   import { visible } from "./visible";
 
@@ -43,7 +49,26 @@
     chosen = {};
     busy = false;
   }
+
+  async function run(action: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    await action();
+    busy = false;
+  }
 </script>
+
+{#snippet later()}
+  {#if onlater}
+    <button
+      type="button"
+      data-undecided="later"
+      title="It is in Preferences, Security until you choose"
+      onmousedown={(event) => event.preventDefault()}
+      onclick={onlater}>Later</button
+    >
+  {/if}
+{/snippet}
 
 {#snippet choice(login: UndecidedLogin, keep: KeptLogin, label: string)}
   {@const username =
@@ -64,7 +89,33 @@
   </label>
 {/snippet}
 
-{#if logins.length > 0}
+{#if undecided.withheld !== null}
+  <div class="undecided" data-undecided-withheld>
+    <p>
+      The vault's file was not in use on this computer before, so the system's
+      keychain may have newer logins, and it cannot be read: {undecided.withheld}.
+      None of the vault's logins is used until the two are compared, or until
+      you choose to use them as they are. Nothing is deleted.
+    </p>
+    <div class="actions">
+      {@render later()}
+      <button
+        type="button"
+        data-undecided="use-vault"
+        disabled={busy}
+        onclick={() => run(useTheVaults)}>Use the vault's</button
+      >
+      <button
+        type="button"
+        class="primary"
+        data-undecided="look-again"
+        disabled={busy}
+        onclick={() => run(() => refreshUndecided(true))}
+        >{busy ? "Looking…" : "Look again"}</button
+      >
+    </div>
+  </div>
+{:else if logins.length > 0}
   <div class="undecided" data-undecided-logins={logins.length}>
     <p>
       The vault and the system's keychain have different values for {logins.length ===
@@ -113,15 +164,7 @@
       </div>
     {/if}
     <div class="actions">
-      {#if onlater}
-        <button
-          type="button"
-          data-undecided="later"
-          title="They are in Preferences, Security until you choose"
-          onmousedown={(event) => event.preventDefault()}
-          onclick={onlater}>Later</button
-        >
-      {/if}
+      {@render later()}
       <button
         type="button"
         class="primary"

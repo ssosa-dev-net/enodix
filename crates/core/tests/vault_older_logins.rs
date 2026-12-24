@@ -9,16 +9,17 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use enodix_core::credentials::{
     vault_missing, vault_record_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
-    KeptLogin, LoginChoice, LoginKind, ProfileAuth, ProfileDraft, Profiles, SecretValue,
-    UndecidedLogin, Vault, VaultError, VaultStatus, VAULT_FILE,
+    KeptLogin, LoginChoice, LoginKind, OneChange, ProfileAuth, ProfileDraft, Profiles, SecretValue,
+    StoreContents, StoreError, UndecidedLogin, Vault, VaultError, VaultStatus, VAULT_FILE,
 };
 use enodix_core::workspace::Workspace;
-use support::credentials::{FailingStore, Failures};
+use support::credentials::{FailingStore, Failures, READ_REFUSED};
 use tempfile::TempDir;
 
 const MASTER: &str = "correct horse battery staple";
@@ -376,7 +377,7 @@ fn a_vault_opened_without_the_app_gives_out_no_login_to_be_chosen() {
     let computer = Computer::with_a_vault_that_came_back();
     let vault = computer.file();
     vault
-        .compare_with(&computer.keychain, &computer.record)
+        .compare_with(Ok(&computer.keychain), &computer.record)
         .unwrap();
     assert!(vault.get(SCOPE, "core").is_err());
     assert_eq!(password(&vault, "edge").as_deref(), Some("same"));
@@ -541,7 +542,11 @@ fn a_vault_file_out_of_reach_leaves_the_unlocked_vault_readable() {
     let away = computer.vault.with_extension("away");
     fs::rename(&computer.vault, &away).unwrap();
     assert_eq!(password(&store, "core").as_deref(), Some("pw"));
-    assert!(store.put(SCOPE, &profile("edge", "e")).is_err());
+    let refused = store.put(SCOPE, &profile("edge", "e")).unwrap_err();
+    assert!(
+        refused.0.contains("cannot be found") && !refused.0.contains("turned off"),
+        "{refused}"
+    );
     assert_eq!(store.status(), VaultStatus::Unlocked);
     fs::rename(&away, &computer.vault).unwrap();
     store.put(SCOPE, &profile("edge", "e")).unwrap();
@@ -624,4 +629,595 @@ fn after_a_failed_turn_on_the_next_start_uses_the_keychain() {
     let next = computer.started();
     assert_eq!(next.status(), VaultStatus::Off);
     assert_eq!(password(&next, "core").as_deref(), Some("pw"));
+}
+
+/// A master password forgotten, of a vault file that came back: what the
+/// keychain has is not a copy of the vault's, and stays.
+#[test]
+fn starting_over_beside_a_vault_that_came_back_keeps_the_logins_of_the_keychain() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let store = computer.started();
+    assert_eq!(store.status(), VaultStatus::Locked);
+    store.start_over().unwrap();
+    for store in [&store, &computer.started()] {
+        assert_eq!(store.status(), VaultStatus::Off);
+        assert_eq!(password(store, "core").as_deref(), Some("new"));
+        assert_eq!(password(store, "later").as_deref(), Some("l"));
+        assert_eq!(secret(store, "token").as_deref(), Some("new token"));
+    }
+    assert!(!computer.vault.exists());
+}
+
+/// The keychain cannot be read just when a vault file came back: it may have
+/// newer logins, so none of the vault's is used until it is known, or the user
+/// says so.
+#[test]
+fn while_the_keychain_cannot_be_read_no_login_of_a_vault_that_came_back_is_used() {
+    let computer = Computer::with_a_vault_that_came_back();
+    computer.keychain.refuse_reads(true);
+    // At the next start too.
+    for _ in 0..2 {
+        let store = computer.unlocked();
+        assert!(store.withheld().unwrap().contains(READ_REFUSED));
+        assert!(store.undecided().is_empty());
+        for refused in [
+            store.get(SCOPE, "core").unwrap_err(),
+            store.get(SCOPE, "edge").unwrap_err(),
+            store.get_secret(SCOPE, "token").unwrap_err(),
+            store.put(SCOPE, &profile("core", "third")).unwrap_err(),
+            store.delete(SCOPE, "core").unwrap_err(),
+            store
+                .as_one_change(&mut |store| store.delete(SCOPE, "core").map(drop))
+                .unwrap_err(),
+        ] {
+            assert!(
+                refused.0.contains("keychain") && refused.0.contains(READ_REFUSED),
+                "{refused}"
+            );
+        }
+        assert_eq!(store.summaries(SCOPE).unwrap().len(), 2);
+    }
+
+    // It can be read again: now it is known what differs.
+    let store = computer.unlocked();
+    computer.keychain.refuse_reads(false);
+    store.compare_again();
+    assert_eq!(store.withheld(), None);
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
+    assert_eq!(password(&store, "edge").as_deref(), Some("same"));
+    assert!(store.get(SCOPE, "core").is_err());
+}
+
+#[test]
+fn the_user_can_take_the_vaults_logins_while_the_keychain_cannot_be_read() {
+    let computer = Computer::with_a_vault_that_came_back();
+    computer.keychain.refuse_reads(true);
+    let store = computer.unlocked();
+    assert!(store.withheld().is_some());
+    store.use_without_comparing().unwrap();
+    assert_eq!(store.withheld(), None);
+    assert_eq!(password(&store, "core").as_deref(), Some("old"));
+    // It holds: not asked at each unlock.
+    let store = computer.unlocked();
+    assert_eq!(store.withheld(), None);
+    assert_eq!(password(&store, "core").as_deref(), Some("old"));
+    // Nothing was deleted: what differs is asked about once it is known.
+    computer.keychain.refuse_reads(false);
+    store.compare_again();
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
+    assert_eq!(password(&computer.keychain, "core").as_deref(), Some("new"));
+}
+
+/// The question put off, the vault locked and unlocked again while the
+/// keychain cannot be read: the older login is not used then either.
+#[test]
+fn a_question_put_off_is_not_forgotten_with_a_keychain_that_cannot_be_read() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let store = computer.unlocked();
+    assert_eq!(store.undecided().len(), 2);
+    store.lock().unwrap();
+    computer.keychain.refuse_reads(true);
+    store.unlock(MASTER).unwrap();
+    assert!(store.withheld().is_some());
+    assert!(store.get(SCOPE, "core").is_err());
+    computer.keychain.refuse_reads(false);
+    store.compare_again();
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
+}
+
+/// A vault that has been on here all the while has the newest logins: a
+/// keychain that cannot be read holds nothing up.
+#[test]
+fn a_vault_in_use_here_all_the_while_needs_no_keychain() {
+    let computer = Computer::new();
+    let store = computer.started();
+    store.put(SCOPE, &profile("core", "pw")).unwrap();
+    store.turn_on(MASTER, MASTER).unwrap();
+    computer.keychain.refuse_reads(true);
+    let store = computer.unlocked();
+    assert_eq!(store.withheld(), None);
+    assert_eq!(password(&store, "core").as_deref(), Some("pw"));
+    store.put(SCOPE, &profile("core", "new")).unwrap();
+    assert_eq!(password(&store, "core").as_deref(), Some("new"));
+}
+
+/// The keyring starts after the app: what it has is compared before the next
+/// login is given out.
+#[test]
+fn a_keychain_that_appears_after_the_unlock_is_compared_with_the_vault() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let started = Arc::new(AtomicBool::new(false));
+    let (there, keychain) = (started.clone(), computer.keychain.clone());
+    let store = ActiveStore::deciding(
+        move || {
+            there
+                .load(Ordering::SeqCst)
+                .then(|| Box::new(keychain.clone()) as Box<dyn CredentialStore>)
+        },
+        &computer.vault,
+    )
+    .with_record(&computer.record);
+    let noticed = noticed_by(&store);
+    store.unlock(MASTER).unwrap();
+    // A system without a keychain has nothing to compare the vault with.
+    assert_eq!(store.withheld(), None);
+    assert_eq!(password(&store, "core").as_deref(), Some("old"));
+    started.store(true, Ordering::SeqCst);
+    assert!(store.get(SCOPE, "core").is_err());
+    // Whoever shows the question is told that there is one now.
+    assert_eq!(*noticed.lock().unwrap(), [VaultStatus::Unlocked]);
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
+    // And gone again with the question still open: nothing is used.
+    started.store(false, Ordering::SeqCst);
+    let vault = computer.file();
+    vault
+        .compare_with(Err("no keyring".into()), &computer.record)
+        .unwrap();
+    assert!(vault.get(SCOPE, "core").is_err());
+}
+
+/// The headless binary with a keychain it cannot read.
+#[test]
+fn a_vault_opened_without_the_app_gives_out_nothing_while_the_keychain_may_be_newer() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let vault = computer.file();
+    // No keychain at all, as far as is known here: the vault is all there is.
+    vault
+        .compare_with(Err("no keyring".into()), &computer.record)
+        .unwrap();
+    assert_eq!(password(&vault, "core").as_deref(), Some("old"));
+    computer.keychain.refuse_reads(true);
+    let error = vault
+        .compare_with(Ok(&computer.keychain), &computer.record)
+        .unwrap_err();
+    assert!(error.0.contains(READ_REFUSED), "{error}");
+    assert!(vault.get(SCOPE, "core").is_err());
+    assert!(vault.get(SCOPE, "edge").is_err());
+}
+
+/// A login deleted or renamed in the vault after a turn on that was cut short
+/// does not come back with the copy the keychain still has.
+#[test]
+fn what_was_deleted_since_a_turn_on_cut_short_does_not_come_back() {
+    let mut computer = Computer::with_keychain(FailingStore::new(Failures {
+        deletes_after: Some(1),
+        puts_after: Some(4),
+        ..Failures::default()
+    }));
+    for name in ["core", "dist", "edge"] {
+        computer.keychain.put(SCOPE, &profile(name, "old")).unwrap();
+    }
+    let token = SecretValue::new("old token");
+    computer
+        .keychain
+        .put_secret(SCOPE, "token", &token)
+        .unwrap();
+    let store = computer.started();
+    store.turn_on(MASTER, MASTER).unwrap_err();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    store.delete(SCOPE, "dist").unwrap();
+    store.delete_secret(SCOPE, "token").unwrap();
+    store
+        .as_one_change(&mut |store| {
+            store.put(SCOPE, &profile("edge-new", "new"))?;
+            store.delete(SCOPE, "edge").map(drop)
+        })
+        .unwrap();
+    drop(store);
+
+    computer.keychain = computer.keychain.mended();
+    // Saved there by another program meanwhile: the vault never had it.
+    computer
+        .keychain
+        .put(SCOPE, &profile("another", "a"))
+        .unwrap();
+    let store = computer.unlocked();
+    let mut there: Vec<_> = store
+        .summaries(SCOPE)
+        .unwrap()
+        .into_iter()
+        .map(|profile| profile.name)
+        .collect();
+    there.sort();
+    assert_eq!(there, ["another", "core", "edge-new"]);
+    assert!(store.secret_names(SCOPE).unwrap().is_empty());
+    assert!(store.undecided().is_empty());
+    assert!(computer.keychain.held().is_empty());
+}
+
+/// Finishing a turn on that was cut short says nothing of the vault's file: an
+/// older one put back is still said to be older.
+#[test]
+fn an_older_file_is_said_to_be_older_after_a_turn_on_cut_short_too() {
+    let mut computer = Computer::with_keychain(FailingStore::new(Failures {
+        deletes_after: Some(1),
+        puts_after: Some(2),
+        ..Failures::default()
+    }));
+    for name in ["core", "edge"] {
+        computer.keychain.put(SCOPE, &profile(name, "old")).unwrap();
+    }
+    let store = computer.started();
+    store.turn_on(MASTER, MASTER).unwrap_err();
+    let backup = fs::read(&computer.vault).unwrap();
+    store.put(SCOPE, &profile("core", "new")).unwrap();
+    drop(store);
+    fs::write(&computer.vault, backup).unwrap();
+    computer.keychain = computer.keychain.mended();
+    let store = computer.unlocked();
+    assert!(computer.keychain.held().is_empty());
+    assert!(store.older_vault_file().is_some());
+}
+
+/// The vault's login kept while its file is out of reach: the keychain's may
+/// be the only one that is saved, and stays.
+#[test]
+fn the_vaults_login_is_kept_only_if_its_file_has_it() {
+    let computer = Computer::with_a_vault_that_came_back();
+    let store = computer.unlocked();
+    let away = computer.vault.with_extension("away");
+    fs::rename(&computer.vault, &away).unwrap();
+    let keep = [choice("core", LoginKind::Profile, KeptLogin::Vault)];
+    store.keep_logins(&keep).unwrap_err();
+    assert_eq!(password(&computer.keychain, "core").as_deref(), Some("new"));
+    fs::rename(&away, &computer.vault).unwrap();
+    assert_eq!(names(&store.undecided()), ["Core", "Token"]);
+    assert_eq!(names(&store.keep_logins(&keep).unwrap()), ["Token"]);
+    assert_eq!(password(&computer.keychain, "core"), None);
+}
+
+/// The record is taken away before the file: whatever stops the app in
+/// between leaves a vault that opens, not one that is missing.
+#[test]
+fn a_record_that_cannot_be_removed_keeps_the_vault_in_use() {
+    let mut computer = Computer::with_keychain(FailingStore::new(Failures {
+        deletes_after: Some(0),
+        ..Failures::default()
+    }));
+    computer
+        .keychain
+        .put(SCOPE, &profile("core", "pw"))
+        .unwrap();
+    // A folder in its place can neither be removed nor written over.
+    fs::create_dir_all(computer.record.join("in the way")).unwrap();
+    let store = computer.started();
+    let error = store.turn_on(MASTER, MASTER).unwrap_err();
+    assert!(error.to_string().contains("kept and in use"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(password(&store, "core").as_deref(), Some("pw"));
+    assert!(computer.vault.exists());
+    drop(store);
+
+    computer.keychain = computer.keychain.mended();
+    let store = computer.unlocked();
+    let error = store.turn_off(MASTER).unwrap_err();
+    assert!(error.to_string().contains("record"), "{error}");
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(password(&store, "core").as_deref(), Some("pw"));
+    assert!(computer.vault.exists());
+    assert!(computer.keychain.held().is_empty(), "as it was");
+}
+
+/// What a turn off stopped between the record and the file leaves.
+#[test]
+fn a_turn_off_cut_short_leaves_a_vault_that_opens() {
+    let computer = Computer::new();
+    let store = computer.started();
+    store.put(SCOPE, &profile("core", "pw")).unwrap();
+    store.turn_on(MASTER, MASTER).unwrap();
+    let file = fs::read(&computer.vault).unwrap();
+    store.turn_off(MASTER).unwrap();
+    fs::write(&computer.vault, file).unwrap();
+    let next = computer.unlocked();
+    assert!(next.undecided().is_empty());
+    assert_eq!(password(&next, "core").as_deref(), Some("pw"));
+    assert!(computer.keychain.held().is_empty());
+}
+
+/// An older file that the user took as the current one in one copy of the app
+/// is the current one for the other too.
+#[test]
+fn an_older_file_accepted_in_one_copy_is_followed_by_the_other() {
+    let computer = Computer::new();
+    let first = computer.started();
+    first.put(SCOPE, &profile("core", "old")).unwrap();
+    first.turn_on(MASTER, MASTER).unwrap();
+    let backup = fs::read(&computer.vault).unwrap();
+    for newer in ["newer", "newest"] {
+        first.put(SCOPE, &profile("core", newer)).unwrap();
+    }
+    let second = computer.unlocked();
+    fs::write(&computer.vault, backup).unwrap();
+    assert_eq!(password(&second, "core").as_deref(), Some("newest"));
+
+    first.lock().unwrap();
+    first.unlock(MASTER).unwrap();
+    assert!(first.older_vault_file().is_some());
+    first.accept_vault_file().unwrap();
+    first.put(SCOPE, &profile("core", "accepted")).unwrap();
+    assert_eq!(password(&second, "core").as_deref(), Some("accepted"));
+    second.put(SCOPE, &profile("edge", "e")).unwrap();
+    assert_eq!(password(&first, "edge").as_deref(), Some("e"));
+}
+
+/// A file saved on another computer and taken in here counts as seen here: an
+/// older one put back after it is not taken for one that was accepted.
+#[test]
+fn a_file_seen_from_another_computer_is_newer_than_the_ones_before_it() {
+    let computer = Computer::new();
+    let store = computer.started();
+    store.put(SCOPE, &profile("core", "old")).unwrap();
+    store.turn_on(MASTER, MASTER).unwrap();
+    // Elsewhere: the record here says nothing of these saves.
+    let elsewhere = computer.file();
+    elsewhere.put(SCOPE, &profile("core", "newer")).unwrap();
+    let backup = fs::read(&computer.vault).unwrap();
+    elsewhere.put(SCOPE, &profile("core", "newest")).unwrap();
+    assert_eq!(password(&store, "core").as_deref(), Some("newest"));
+    fs::write(&computer.vault, backup).unwrap();
+    assert_eq!(password(&store, "core").as_deref(), Some("newest"));
+}
+
+/// Two saves that leave the file looking the same, as on a file system that
+/// keeps times to two seconds: the second is seen too.
+#[test]
+fn a_save_that_leaves_the_file_looking_the_same_is_seen() {
+    let computer = Computer::new();
+    let first = computer.started();
+    first.put(SCOPE, &profile("core", "one")).unwrap();
+    first.turn_on(MASTER, MASTER).unwrap();
+    let second = computer.unlocked();
+    let looks = || {
+        let metadata = fs::metadata(&computer.vault).unwrap();
+        (metadata.len(), metadata.modified().unwrap())
+    };
+    first.put(SCOPE, &profile("core", "two")).unwrap();
+    let before = looks();
+    assert_eq!(password(&second, "core").as_deref(), Some("two"));
+    first.put(SCOPE, &profile("core", "six")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&computer.vault)
+        .unwrap()
+        .set_modified(before.1)
+        .unwrap();
+    assert_eq!(looks(), before);
+    assert_eq!(password(&second, "core").as_deref(), Some("six"));
+}
+
+/// Another copy of the app that saves in the middle of a change made here: the
+/// moment between reading a profile and saving it changed.
+struct SavedMeanwhile<'a> {
+    here: &'a ActiveStore,
+    save: Box<dyn Fn() + Send + Sync + 'a>,
+    saved: AtomicBool,
+}
+
+impl SavedMeanwhile<'_> {
+    fn save_once(&self) {
+        if !self.saved.swap(true, Ordering::SeqCst) {
+            (self.save)();
+        }
+    }
+}
+
+impl CredentialStore for SavedMeanwhile<'_> {
+    fn list(&self, scope: &str) -> Result<Vec<CredentialProfile>, StoreError> {
+        self.here.list(scope)
+    }
+
+    fn get(&self, scope: &str, name: &str) -> Result<Option<CredentialProfile>, StoreError> {
+        let read = self.here.get(scope, name);
+        self.save_once();
+        read
+    }
+
+    fn put(&self, scope: &str, profile: &CredentialProfile) -> Result<(), StoreError> {
+        self.here.put(scope, profile)
+    }
+
+    fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.here.delete(scope, name)
+    }
+
+    fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
+        self.here.secret_names(scope)
+    }
+
+    fn get_secret(&self, scope: &str, name: &str) -> Result<Option<SecretValue>, StoreError> {
+        self.here.get_secret(scope, name)
+    }
+
+    fn put_secret(&self, scope: &str, name: &str, value: &SecretValue) -> Result<(), StoreError> {
+        self.here.put_secret(scope, name, value)
+    }
+
+    fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.here.delete_secret(scope, name)
+    }
+
+    fn contents(&self) -> Result<StoreContents, StoreError> {
+        self.here.contents()
+    }
+
+    /// The other copy starts its save while the change is under way, which
+    /// has to wait for it.
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        std::thread::scope(|threads| {
+            self.here.as_one_change(&mut |store| {
+                threads.spawn(|| self.save_once());
+                std::thread::sleep(Duration::from_millis(200));
+                work(store)
+            })
+        })
+    }
+}
+
+#[test]
+fn a_password_another_copy_saves_in_the_middle_of_a_change_is_kept() {
+    let folder = TempDir::new().unwrap();
+    let mut workspace = Workspace::open(folder.path()).unwrap();
+    workspace.ensure_id().unwrap();
+    let computer = Computer::new();
+    computer.started().turn_on(MASTER, MASTER).unwrap();
+    let (here, there) = (computer.unlocked(), computer.unlocked());
+    let draft = |username: &str, password: Option<&str>| ProfileDraft {
+        name: "core".into(),
+        username: username.into(),
+        auth: AuthDraft::Password {
+            password: password.map(str::to_owned),
+        },
+        enable_secret: None,
+    };
+    Profiles::new(&here, &workspace)
+        .save(None, &draft("noc", Some("old")))
+        .unwrap();
+    let changed = Profiles::new(&there, &workspace)
+        .profile("core")
+        .unwrap()
+        .unwrap();
+    let scope = workspace.credential_scope();
+    let meanwhile = SavedMeanwhile {
+        here: &here,
+        save: Box::new(|| {
+            there
+                .as_one_change(&mut |store| {
+                    let mut core = store.get(&scope, "core")?.unwrap_or(changed.clone());
+                    core.auth = ProfileAuth::Password {
+                        password: "new".into(),
+                    };
+                    store.put(&scope, &core)
+                })
+                .unwrap();
+        }),
+        saved: AtomicBool::new(false),
+    };
+    Profiles::new(&meanwhile, &workspace)
+        .save(Some("core"), &draft("admin", None))
+        .unwrap();
+    let core = Profiles::new(&here, &workspace)
+        .profile("core")
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.username, "admin");
+    assert_eq!(
+        core.auth,
+        ProfileAuth::Password {
+            password: "new".into()
+        }
+    );
+}
+
+/// The app saves a profile in several steps as one change: refused too while
+/// the user has yet to choose which login is the right one.
+#[test]
+fn a_profile_still_to_be_chosen_cannot_be_edited() {
+    let folder = TempDir::new().unwrap();
+    let mut workspace = Workspace::open(folder.path()).unwrap();
+    workspace.ensure_id().unwrap();
+    let scope = workspace.credential_scope();
+    let computer = Computer::new();
+    let store = computer.started();
+    store.turn_on(MASTER, MASTER).unwrap();
+    store.put(&scope, &profile("core", "old")).unwrap();
+    computer
+        .keychain
+        .put(&scope, &profile("core", "new"))
+        .unwrap();
+    let store = computer.unlocked();
+    assert_eq!(names(&store.undecided()), ["core"]);
+    let profiles = Profiles::new(&store, &workspace);
+    let draft = |name: &str| ProfileDraft {
+        name: name.into(),
+        username: "admin".into(),
+        auth: AuthDraft::Password {
+            password: Some("third".into()),
+        },
+        enable_secret: None,
+    };
+    for name in ["core", "backbone"] {
+        let error = profiles.save(Some("core"), &draft(name)).unwrap_err();
+        assert!(error.to_string().contains("choose"), "{error}");
+    }
+    assert_eq!(profiles.list().unwrap().len(), 1);
+    // Others can.
+    profiles.save(None, &draft("edge")).unwrap();
+}
+
+/// The vault's file on a share that stopped answering: a read waits for it,
+/// and locking the vault does not.
+#[cfg(unix)]
+#[test]
+fn a_file_that_does_not_answer_holds_up_no_lock() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    let computer = Computer::new();
+    let store = Arc::new(computer.started());
+    store.put(SCOPE, &profile("core", "pw")).unwrap();
+    store.turn_on(MASTER, MASTER).unwrap();
+    // Opening a pipe that nobody writes to waits.
+    fs::remove_file(&computer.vault).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&computer.vault)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (reading, read) = mpsc::channel();
+    let reader = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            reading.send(None).unwrap();
+            reading.send(Some(store.get(SCOPE, "core"))).unwrap();
+        })
+    };
+    assert!(read.recv().unwrap().is_none());
+    assert!(
+        read.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the read waits"
+    );
+
+    let (locked, lock) = mpsc::channel();
+    let locker = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let was_open = store.lock().unwrap();
+            locked.send((was_open, store.status())).unwrap();
+        })
+    };
+    let outcome = lock.recv_timeout(Duration::from_secs(10));
+    // Let the read go on, whatever came of it.
+    let until = Instant::now() + Duration::from_secs(10);
+    let given = loop {
+        drop(fs::File::options().write(true).open(&computer.vault));
+        match read.recv_timeout(Duration::from_millis(50)) {
+            Ok(given) => break given.unwrap(),
+            Err(_) => assert!(Instant::now() < until, "the read never ended"),
+        }
+    };
+    assert_eq!(outcome.unwrap(), (true, VaultStatus::Locked));
+    let refused = given.unwrap_err();
+    assert!(refused.0.contains("locked"), "{refused}");
+    reader.join().unwrap();
+    locker.join().unwrap();
 }

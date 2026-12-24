@@ -1992,14 +1992,15 @@ fn vault_start_over_now(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFai
 /// The unlocked vault's file, if it is older than the one last saved on
 /// this computer (#98): a backup put back, a copy that has not caught up.
 #[tauri::command]
-fn vault_older_file(shell: State<'_, Shell>) -> Option<OlderVaultFile> {
-    shell.credentials.older_vault_file()
+async fn vault_older_file(app: AppHandle) -> Result<Option<OlderVaultFile>, String> {
+    // Looks at the vault's file, which may be on a slow share.
+    off_main(app, |shell| shell.credentials.older_vault_file()).await
 }
 
 /// Takes the unlocked vault's file as the current one (#98).
 #[tauri::command]
-fn vault_accept_file(shell: State<'_, Shell>) -> Result<(), VaultFailure> {
-    Ok(shell.credentials.accept_vault_file()?)
+async fn vault_accept_file(app: AppHandle) -> Result<(), VaultFailure> {
+    off_main(app, |shell| Ok(shell.credentials.accept_vault_file()?)).await?
 }
 
 /// A login that the vault and the keychain both have, with different values
@@ -2013,8 +2014,27 @@ struct UndecidedView {
     workspace: Option<String>,
 }
 
-/// `logins` with the names of their workspaces. Reads the known workspaces'
+/// What the user is to decide about the vault's logins and the keychain's.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UndecidedLogins {
+    logins: Vec<UndecidedView>,
+    /// Why no login of the vault is used at all: the keychain, which may have
+    /// newer ones, cannot be read.
+    withheld: Option<String>,
+}
+
+/// That, as it is now. Reads the vault's file and the known workspaces'
 /// folders, which may be slow: never on the main thread.
+fn undecided_logins(shell: &Shell) -> UndecidedLogins {
+    let logins = shell.credentials.undecided();
+    UndecidedLogins {
+        withheld: shell.credentials.withheld(),
+        logins: undecided_view(shell, logins),
+    }
+}
+
+/// `logins` with the names of their workspaces.
 fn undecided_view(shell: &Shell, logins: Vec<UndecidedLogin>) -> Vec<UndecidedView> {
     if logins.is_empty() {
         return Vec::new();
@@ -2042,11 +2062,17 @@ fn undecided_view(shell: &Shell, logins: Vec<UndecidedLogin>) -> Vec<UndecidedVi
 }
 
 /// The logins the user has yet to choose between the vault's and the
-/// keychain's (#520), of every workspace.
+/// keychain's (#520), of every workspace. With `again` the keychain is read
+/// again first, if it could not be.
 #[tauri::command]
-async fn vault_undecided(app: AppHandle) -> Result<Vec<UndecidedView>, String> {
-    off_main(app, |shell| {
-        undecided_view(shell, shell.credentials.undecided())
+async fn vault_undecided(app: AppHandle, again: bool) -> Result<UndecidedLogins, String> {
+    off_app(app, move |app| {
+        let shell = app.state::<Shell>();
+        if again {
+            shell.credentials.compare_again();
+            let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        }
+        undecided_logins(&shell)
     })
     .await
 }
@@ -2057,21 +2083,40 @@ async fn vault_undecided(app: AppHandle) -> Result<Vec<UndecidedView>, String> {
 async fn vault_keep_logins(
     app: AppHandle,
     choices: Vec<LoginChoice>,
-) -> Result<Vec<UndecidedView>, VaultFailure> {
+) -> Result<UndecidedLogins, VaultFailure> {
     off_app(app, move |app| {
         let shell = app.state::<Shell>();
         let left = shell.credentials.keep_logins(&choices);
         // On a failure too: some may be settled.
         let _ = app.emit(PROFILES_CHANGED_EVENT, ());
-        Ok(undecided_view(&shell, left?))
+        left?;
+        Ok(undecided_logins(&shell))
+    })
+    .await?
+}
+
+/// Uses the vault's logins although the keychain, which may have newer ones,
+/// cannot be read: the user's choice.
+#[tauri::command]
+async fn vault_use_without_comparing(app: AppHandle) -> Result<UndecidedLogins, VaultFailure> {
+    off_app(app, |app| {
+        let shell = app.state::<Shell>();
+        shell.credentials.use_without_comparing()?;
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        Ok(undecided_logins(&shell))
     })
     .await?
 }
 
 /// Another copy of the app turned the vault on or off, or changed its master
 /// password: this one found out (#520). A vault locked that way is locked as
-/// by [`vault_lock`]: what was read from it goes everywhere.
+/// by [`vault_lock`]: what was read from it goes everywhere. Or, still
+/// unlocked, it could be compared with the keychain only now.
 fn vault_noticed(app: &AppHandle, now: VaultStatus) {
+    if now == VaultStatus::Unlocked {
+        let _ = app.emit(PROFILES_CHANGED_EVENT, ());
+        return;
+    }
     if now == VaultStatus::Locked {
         if let Some(lock) = app.try_state::<VaultLock>() {
             let _ = lock.0.lock();
@@ -8401,6 +8446,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_accept_file,
             vault_undecided,
             vault_keep_logins,
+            vault_use_without_comparing,
             vault_forget_missing,
             vault_lock,
             vault_user_input,

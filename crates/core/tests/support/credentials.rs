@@ -6,6 +6,7 @@
 //! than a limit (as a Windows credential refuses a large entry); and whose
 //! listing can stop at a [`Gate`] until the test opens it.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -114,6 +115,8 @@ pub struct FailingStore {
     deletes: Arc<AtomicUsize>,
     puts: Arc<AtomicUsize>,
     reads_refused: Arc<AtomicUsize>,
+    /// Reads fail for now ([`FailingStore::refuse_reads`]).
+    refuses_reads: Arc<AtomicBool>,
     refused_a_delete: Arc<AtomicBool>,
     undone: Arc<Mutex<Vec<UndonePut>>>,
     gate: Option<Gate>,
@@ -138,6 +141,7 @@ impl FailingStore {
             deletes: Arc::default(),
             puts: Arc::default(),
             reads_refused: Arc::default(),
+            refuses_reads: Arc::default(),
             refused_a_delete: Arc::default(),
             undone: Arc::default(),
             gate: None,
@@ -184,6 +188,12 @@ impl FailingStore {
     /// The same entries in a store that works.
     pub fn mended(&self) -> Self {
         self.failing(Failures::default())
+    }
+
+    /// From now on every read fails, as with [`Failures::reads`], or works
+    /// again: a keyring that is locked for a while.
+    pub fn refuse_reads(&self, refuse: bool) {
+        self.refuses_reads.store(refuse, Ordering::SeqCst);
     }
 
     /// What it holds, read past the failures.
@@ -247,7 +257,7 @@ impl FailingStore {
         self.undo_puts();
         let refused =
             self.failures.reads_fail_after_refusal && self.refused_a_delete.load(Ordering::SeqCst);
-        if self.failures.reads || refused {
+        if self.failures.reads || refused || self.refuses_reads.load(Ordering::SeqCst) {
             self.reads_refused.fetch_add(1, Ordering::SeqCst);
             return Err(StoreError(READ_REFUSED.into()));
         }
@@ -261,6 +271,15 @@ impl FailingStore {
         }
         Ok(done)
     }
+}
+
+/// Makes the vault's record at `path` say that its turn on is still under
+/// way, as one that was cut short after the vault was written leaves it.
+pub fn cut_the_turn_on_short(path: &Path) {
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    record["turning_on"] = true.into();
+    std::fs::write(path, record.to_string()).unwrap();
 }
 
 /// Counts one more call (resolving to how many were made before it); fails

@@ -7,7 +7,7 @@
   import { refreshProfiles } from "./profiles.svelte";
   import { changePreferences, preferences } from "./preferences.svelte";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
-  import { followUndecided } from "./undecided.svelte";
+  import { followUndecided, refreshUndecided } from "./undecided.svelte";
   import UndecidedLogins from "./UndecidedLogins.svelte";
   import {
     changeVaultPassword,
@@ -145,6 +145,8 @@
         reason.kind === "wrongPassword"
           ? "That is not the master password."
           : reason.message;
+      // Refused perhaps as there are logins to choose, found only now.
+      void refreshUndecided();
     } finally {
       busy = false;
     }

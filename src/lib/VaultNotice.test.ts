@@ -109,7 +109,7 @@ test("a file that is not older says nothing after the unlock", async () => {
 
 test("logins to choose are asked for after an unlock, and can wait until the next", async () => {
   shell.answer("vault_status", () => "locked");
-  shell.answer("vault_undecided", () => []);
+  shell.answer("vault_undecided", () => ({ logins: [], withheld: null }));
   shown = mount(VaultNotice, { target, props: { onlocked: () => {} } });
   await settle();
   expect(card()).toBeNull();
@@ -123,7 +123,7 @@ test("logins to choose are asked for after an unlock, and can wait until the nex
     keychainUsername: "noc",
     differs: ["password"],
   };
-  shell.answer("vault_undecided", () => [login]);
+  shell.answer("vault_undecided", () => ({ logins: [login], withheld: null }));
   await shell.emit("vault-changed", "unlocked");
   await settle();
   expect(card()?.dataset.vaultNotice).toBe("undecided");
@@ -139,7 +139,7 @@ test("logins to choose are asked for after an unlock, and can wait until the nex
   await settle();
   expect(card()?.dataset.vaultNotice).toBe("undecided");
   // Chosen elsewhere, in the Preferences say.
-  shell.answer("vault_undecided", () => []);
+  shell.answer("vault_undecided", () => ({ logins: [], withheld: null }));
   await shell.emit("profiles-changed", null);
   await settle();
   expect(card()).toBeNull();
@@ -158,7 +158,7 @@ test("a choice that could not be carried out in full is said until closed", asyn
       differs: ["password"],
     },
   ];
-  shell.answer("vault_undecided", () => logins);
+  shell.answer("vault_undecided", () => ({ logins: logins, withheld: null }));
   shell.answer("vault_keep_logins", () => {
     logins = [];
     throw { kind: "failed", message: "some are still in the keychain" };

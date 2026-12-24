@@ -288,19 +288,31 @@ Security, naming the login, its workspace, both usernames and in what they
 differ (never a password). Until you choose, neither is given to anything (a
 session, a job, a script, `enodix-cli`), changing or deleting that login is
 refused, and so is turning the vault off, each saying why. The one you keep
-stays in the vault; only once it is saved there is the other deleted. The one
-case in which the app does not ask is a turning on that was cut short, which
-its record (below) says: what Credential Manager still holds then is the
-older copy.
+stays in the vault; only once the vault's file has it is the other deleted. The
+one case in which the app does not ask is a turning on that was cut short, which
+its record (below) says: what Credential Manager still holds then of what was
+moved is the older copy, also of a login you deleted or renamed since.
+
+If Credential Manager (on Linux, the keyring) **cannot be read** when such a
+vault is unlocked, the app does not know whether it has newer logins. No login of
+the vault is used then, the app says so in the same card, and it tries again when
+a login is needed (at most every 30 seconds) or when you press **Look again**.
+**Use the vault's** uses them as they are; nothing is deleted, and what differs is
+asked about once it can be read. A vault that has been on on this computer all
+the while has the newest logins, and needs no Credential Manager. On a system
+without a keychain nothing can be compared, so the vault's logins are used; a
+keyring that starts later is compared before the next login.
 
 The app keeps a small record of the vault, `<local folder>\vault-record`,
 apart from the vault, which roams with your settings. It holds whether the
 vault is on, the vault's id (random, made when it was turned on, and kept
-inside the sealed file too), how many times it has been saved and, while the
-vault is being turned on, that it is. That
+inside the sealed file too), how many times it has been saved, while the
+vault is being turned on that it is, and whether it is still to be compared
+with Credential Manager. That
 count is kept inside the sealed file and goes up at every save, on any
 computer the vault roams to; the record keeps the count this computer last
-saw. Nothing else: no password, nothing derived from one, nothing of
+saw. When the vault is turned off the record goes first and the file second, so
+that an app stopped in between never takes the vault for a missing one. Nothing else: no password, nothing derived from one, nothing of
 what the vault holds. With it the app notices two things a file alone
 could not tell:
 
@@ -352,8 +364,12 @@ back. When another copy changes the master password, this one locks; when it
 turns the vault off, this one uses the keychain too. While the file is
 older than what the copy read before (a backup put back under a running app),
 the copy goes on with what it read and refuses to save, saying so: lock the
-vault and unlock it to go on with the older file. While the file cannot be
-reached (a drive that is gone), it goes on with what it read as well.
+vault and unlock it to go on with the older file. Once that file was taken as the
+current one in one copy, the others on this computer follow it at its next save.
+While the file cannot be reached (a drive that is gone), a copy goes on with what
+it read as well, and saves nothing. Locking the vault never waits for a login
+being read: the key and what was read are wiped at once, also while the file is on
+a share that does not answer.
 
 - **Key:** derived from the master password with Argon2id (version 1.3),
   64 MiB of memory, 3 passes, 4 lanes, a 32-byte key, and a random 32-byte
@@ -380,8 +396,10 @@ reached (a drive that is gone), it goes on with what it read as well.
   body.
 - **The master password** is not written anywhere. If you forget it, the
   vault cannot be opened: there is no recovery. **Start over** on the
-  unlock screen deletes the file, and any copies of profiles or secrets
-  still in Credential Manager with it.
+  unlock screen deletes the file, and with it the copies of its profiles and
+  secrets that a turning on cut short left in Credential Manager. What
+  Credential Manager has of its own (the file came back after you had turned
+  the vault off) stays, and is used from then on.
 - **While unlocked:** you type the master password at start. From then
   until the vault is locked again or the app is closed, the key and the
   opened profiles and secrets stay in the app's memory.

@@ -505,6 +505,11 @@ connect with it, and says why. Both stay where they are. **Later** puts the
 card away until the next unlock; the same question is in Preferences,
 Security all the while. The vault cannot be turned off before you chose.
 
+If Credential Manager (on Linux, the keyring) cannot be read just when such a
+vault is unlocked, the app cannot know whether it has newer logins. The card
+says so, and no login of the vault is used until then. Unlock the keyring and
+press **Look again**, or press **Use the vault's** to use them as they are.
+
 ### Two copies of the app
 
 Two copies of the app can have the same vault unlocked. A password saved in one
@@ -517,7 +522,9 @@ the other.
 With the vault on, the app asks for the master password when it starts, on an
 unlock screen before anything else. If you cannot remember the password,
 **Start over** on the unlock screen deletes the vault and every profile and
-secret in it, after asking. Your workspaces are not touched.
+secret in it, after asking. Your workspaces are not touched, nor is what the
+system's keychain has of its own: if an old vault file came back after you had
+turned the vault off, the logins you used since are there again.
 
 To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
 the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
@@ -622,9 +629,9 @@ system keychain itself.
   outside the app) gets no stored password before your yes, see
   [When a host's address changes](#when-a-hosts-address-changes).
 - A forgotten master password cannot be recovered.
-- The app compares the vault with the system's keychain when you unlock it. If
-  the keychain cannot be read at that moment, a login that is different there
-  is found at the next unlock.
+- On a system without a keychain there is nothing to compare the vault with. If a
+  keyring starts only after you unlocked the vault, a login that is different
+  there is found at the next login, and the vault's was used until then.
 - A vault that is not unlocked in the running app cannot be used by an
   unattended script run with no terminal; it is refused with a message
   saying so.

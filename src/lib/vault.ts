@@ -134,14 +134,28 @@ export interface LoginChoice {
   keep: KeptLogin;
 }
 
-export function undecidedLogins() {
-  return invoke<UndecidedLogin[]>("vault_undecided");
+/** What the user is to decide about the vault's logins and the keychain's. */
+export interface UndecidedLogins {
+  logins: UndecidedLogin[];
+  /** Why no login of the vault is used at all: the keychain, which may have
+   * newer ones, cannot be read. */
+  withheld: string | null;
+}
+
+/** With `again` the keychain is read again first, if it could not be. */
+export function undecidedLogins(again: boolean) {
+  return invoke<UndecidedLogins>("vault_undecided", { again });
 }
 
 /** Keeps the logins chosen, in the vault, and deletes the others. Resolves
  * to what is still to be chosen. */
 export function keepLogins(choices: LoginChoice[]) {
-  return invoke<UndecidedLogin[]>("vault_keep_logins", { choices });
+  return invoke<UndecidedLogins>("vault_keep_logins", { choices });
+}
+
+/** Uses the vault's logins although the keychain cannot be read. */
+export function useWithoutComparing() {
+  return invoke<UndecidedLogins>("vault_use_without_comparing");
 }
 
 /** Turns the vault off while its file is missing (#98). */
