@@ -78,6 +78,8 @@ enum Open {
         size: u64,
         /// What was read from it.
         sent: u64,
+        /// Why a read of it failed, the first time.
+        error: Option<String>,
         log: u64,
     },
     Write {
@@ -94,6 +96,34 @@ enum Open {
     },
 }
 
+/// A file logged as sent when the device closed it, though some answers
+/// still waited.
+struct SentAhead {
+    size: u64,
+    sent: u64,
+    log: u64,
+    /// What the session had answered by then ([`Line::answered`]).
+    answered: u64,
+}
+
+/// What came of a file fetched, of which `sent` of `size` bytes went.
+fn fetched(sent: u64, size: u64, error: Option<String>, ended: &str) -> SftpOutcome {
+    if sent >= size {
+        return SftpOutcome::Sent { bytes: sent };
+    }
+    let mut reason = format!("{ended} with {sent} of {size} bytes read");
+    if let Some(error) = error {
+        reason = format!("{error}; {reason}");
+    }
+    SftpOutcome::Failed {
+        reason,
+        bytes: sent,
+    }
+}
+
+const DEVICE_CLOSED: &str = "the device closed the file";
+const CONNECTION_ENDED: &str = "the connection ended";
+
 /// One SFTP session.
 pub(super) struct Files {
     shared: Arc<Shared>,
@@ -102,6 +132,8 @@ pub(super) struct Files {
     open: HashMap<String, Open>,
     next: u64,
     refusals_logged: u32,
+    /// Files closed before all their answers went.
+    sent_ahead: Vec<SentAhead>,
     /// Where its requests and answers wait.
     line: Arc<Line>,
     /// Held while the task russh-sftp runs this session in does: the
@@ -126,6 +158,7 @@ impl Files {
             open: HashMap::new(),
             next: 1,
             refusals_logged: 0,
+            sent_ahead: Vec::new(),
         }
     }
 
@@ -220,6 +253,7 @@ impl Files {
             file: Arc::new(Mutex::new(file)),
             size,
             sent: 0,
+            error: None,
             log,
         });
         Ok(Handle { id, handle })
@@ -324,6 +358,31 @@ impl Files {
         StatusCode::Failure.with_message(reason)
     }
 
+    /// Logs what came of a file the device closed. A device may ask for all
+    /// of it and close it before it takes the answers (Paramiko can): what
+    /// then does not go is found when the session ends (`drop`).
+    fn close_fetched(&mut self, size: u64, sent: u64, error: Option<String>, log: u64) {
+        let line = &self.line;
+        let went = if line.gone() {
+            sent.saturating_sub(line.not_sent())
+        } else {
+            sent
+        };
+        let outcome = fetched(went, size, error, DEVICE_CLOSED);
+        let whole = matches!(outcome, SftpOutcome::Sent { .. });
+        self.shared.log.update(log, outcome);
+        let gone_out = line.answered().saturating_sub(line.not_sent());
+        self.sent_ahead.retain(|file| file.answered > gone_out);
+        if whole && line.not_sent() > 0 {
+            self.sent_ahead.push(SentAhead {
+                size,
+                sent,
+                log,
+                answered: line.answered(),
+            });
+        }
+    }
+
     /// What `path` is, for STAT and LSTAT (which are the same: no link is
     /// ever followed or shown).
     async fn look(&mut self, id: u32, path: String) -> Result<Attrs, StatusReply> {
@@ -350,22 +409,32 @@ impl Drop for Files {
         // closed is removed (by its drop). What was read of a file and
         // never went was not sent.
         let not_sent = self.line.not_sent();
+        if self.line.gone() {
+            let gone_out = self.line.answered().saturating_sub(not_sent);
+            for file in self.sent_ahead.drain(..) {
+                let missing = file.answered.saturating_sub(gone_out);
+                if missing > 0 {
+                    let went = file.sent.saturating_sub(missing);
+                    let outcome = fetched(went, file.size, None, CONNECTION_ENDED);
+                    self.shared.log.update(file.log, outcome);
+                }
+            }
+        }
         for (_, open) in self.open.drain() {
             Limits::give_back(&self.limits.handles);
             match open {
                 Open::Read {
-                    size, sent, log, ..
-                } => self.shared.log.update(
+                    size,
+                    sent,
+                    error,
                     log,
-                    if sent >= size && not_sent == 0 {
-                        SftpOutcome::Sent { bytes: sent }
-                    } else {
-                        SftpOutcome::Failed {
-                            reason: "the connection ended before the file was read whole".into(),
-                            bytes: sent.saturating_sub(not_sent),
-                        }
-                    },
-                ),
+                    ..
+                } => {
+                    let went = sent.saturating_sub(not_sent);
+                    self.shared
+                        .log
+                        .update(log, fetched(went, size, error, CONNECTION_ENDED));
+                }
                 Open::Write { end, log, .. } => self.shared.log.update(
                     log,
                     SftpOutcome::Failed {
@@ -408,11 +477,15 @@ impl russh_sftp::server::Handler for Files {
             return Err(StatusCode::Failure.with_message("no such handle"));
         };
         match open {
-            Open::Read { sent, log, .. } => {
+            Open::Read {
+                size,
+                sent,
+                error,
+                log,
+                ..
+            } => {
                 Limits::give_back(&self.limits.handles);
-                self.shared
-                    .log
-                    .update(log, SftpOutcome::Sent { bytes: sent });
+                self.close_fetched(size, sent, error, log);
             }
             Open::Folder { .. } => {
                 Limits::give_back(&self.limits.handles);
@@ -485,9 +558,12 @@ impl russh_sftp::server::Handler for Files {
         .unwrap_or_else(|_| Err(std::io::Error::other("the read failed")));
         let data = match read {
             Ok(data) => data,
-            Err(error) => {
-                return Err(StatusCode::Failure
-                    .with_message(format!("the file could not be read: {error}")))
+            Err(cause) => {
+                let reason = format!("the file could not be read: {cause}");
+                if let Some(Open::Read { error, .. }) = self.open.get_mut(&handle) {
+                    error.get_or_insert_with(|| reason.clone());
+                }
+                return Err(StatusCode::Failure.with_message(reason));
             }
         };
         if data.is_empty() {
@@ -683,12 +759,24 @@ impl russh_sftp::server::Handler for Files {
         Err(self.no_change("changing a file's times or permissions", &path))
     }
 
+    /// Refused, but for the size an upload has already: OpenSSH's `scp`
+    /// sets it once it has written the file, and fails if it cannot.
     async fn fsetstat(
         &mut self,
-        _id: u32,
-        _handle: String,
-        _attrs: FileAttributes,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        if let Some(Open::Write { end, .. }) = self.open.get(&handle) {
+            let only_size = attrs.uid.is_none()
+                && attrs.gid.is_none()
+                && attrs.permissions.is_none()
+                && attrs.atime.is_none()
+                && attrs.mtime.is_none();
+            if only_size && attrs.size == Some(*end) {
+                return Ok(ok(id));
+            }
+        }
         Err(self.no_change("changing a file's times or permissions", ""))
     }
 
