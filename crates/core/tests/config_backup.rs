@@ -10,7 +10,8 @@ use std::fs;
 use chrono::{TimeZone, Utc};
 use enodix_core::approvals::{RetentionKey, RetentionKind};
 use enodix_core::configs::{
-    ConfigError, ConfigStore, LastBackup, PruneHeld, Retention, SaveOutcome, VERSION_EXTENSION,
+    ConfigError, ConfigStore, LastBackup, PruneHeld, Retention, SaveOutcome, Shrunk,
+    VERSION_EXTENSION,
 };
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -245,7 +246,7 @@ async fn a_backup_keeps_only_the_configuration_outside_the_workspace() {
     let configs = ConfigStore::new(temp.path().join("data").join("configs"));
 
     let report = back_up(plan(&workspace, &store, &site()), &configs).await;
-    let SaveOutcome::Saved { version } = outcome(&report, "Site/r1.yaml") else {
+    let SaveOutcome::Saved { version, .. } = outcome(&report, "Site/r1.yaml") else {
         panic!("the first backup did not save");
     };
 
@@ -292,7 +293,7 @@ async fn a_login_banner_is_not_in_the_backup() {
 
     let report = back_up(plan(&workspace, &store, &site()), &configs).await;
 
-    let SaveOutcome::Saved { version } = outcome(&report, "Site/r1.yaml") else {
+    let SaveOutcome::Saved { version, .. } = outcome(&report, "Site/r1.yaml") else {
         panic!("the backup did not save");
     };
     let kept = configs.read(id(&workspace), &r1(), &version).unwrap();
@@ -346,7 +347,10 @@ async fn a_changed_configuration_is_a_new_version_and_the_history_diffs_any_two(
         &back_up(plan(&workspace, &store, &site()), &configs).await,
         "Site/r1.yaml",
     );
-    let SaveOutcome::Saved { version: second } = second else {
+    let SaveOutcome::Saved {
+        version: second, ..
+    } = second
+    else {
         panic!("a changed configuration was not saved: {second:?}");
     };
     assert_ne!(second, first.version());
@@ -489,6 +493,299 @@ async fn a_backup_that_shows_only_an_error_keeps_nothing() {
         )
     );
     assert!(configs.versions(id(&workspace), &r1()).unwrap().is_empty());
+}
+
+/// The one device `r1` of a site, driven by `platform`, defined or changed
+/// in the platforms file `platforms`.
+fn one_device_on(
+    temp: &TempDir,
+    server: &TestSshServer,
+    platform: &str,
+    platforms: &str,
+) -> (Workspace, MemoryStore) {
+    let workspace = workspace(
+        temp,
+        &[
+            ("_platforms.yaml", platforms.into()),
+            ("Site/_folder.yaml", "credential_profile: lab\n".into()),
+            ("Site/r1.yaml", host(server, platform)),
+        ],
+    );
+    let store = store(&workspace);
+    (workspace, store)
+}
+
+/// Backs the one host up, which fails and keeps nothing: why.
+async fn refused_backup(
+    workspace: &Workspace,
+    store: &MemoryStore,
+    configs: &ConfigStore,
+) -> String {
+    let before = configs.versions(id(workspace), &r1()).unwrap();
+    let report = back_up(plan(workspace, store, &site()), configs).await;
+    let host = result(&report, "Site/r1.yaml");
+    let HostState::Failed { reason } = &host.state else {
+        panic!("the backup did not fail: {:?}\n{}", host.state, host.output);
+    };
+    assert_eq!(host.backup, None);
+    assert_eq!(configs.versions(id(workspace), &r1()).unwrap(), before);
+    reason.clone()
+}
+
+/// A configuration for a platform whose configurations end with `end`.
+const WHOLE: &str = "hostname r1\n!\ninterface Loopback0\n!\nend\n";
+
+/// What a device answers in place of its configuration is no version,
+/// whatever it was before (#512): the host fails with the device's words.
+#[tokio::test]
+async fn a_refusal_in_place_of_the_configuration_keeps_nothing() {
+    let marker = "                ^\n";
+    for (platform, name, answer, said) in [
+        ("ios", "r1", "Command authorization failed.\n", None),
+        ("ios", "r1", "% Authorization failed.\n", None),
+        (
+            "ios",
+            "r1",
+            "Unable to get configuration. Try again later.\n",
+            None,
+        ),
+        // Every answer has the load and the time above it with `exec
+        // prompt timestamp` (#529).
+        (
+            "ios",
+            "r1",
+            "Load for five secs: 1%/0%; one minute: 1%; five minutes: 1%\n\
+             Time source is NTP, 10:00:00.123 UTC Wed Dec 23 2026\n\n\
+             % Invalid input detected at '^' marker.\n",
+            Some("% Invalid input detected at '^' marker."),
+        ),
+        (
+            "eos",
+            "r1",
+            "% Authorization denied for command 'show running-config'\n",
+            None,
+        ),
+        ("frr", "r1", "% Unknown command: show running-config\n", None),
+        (
+            "nxos",
+            "r1",
+            "Syntax error while parsing 'show running-config'\n\n\nCmd exec error.\n",
+            Some("Syntax error while parsing 'show running-config'"),
+        ),
+        ("nxos", "r1", "% Permission denied for the role\n", None),
+        (
+            "nxos",
+            "r1",
+            "Error: AAA authorization failed AAA_AUTHOR_STATUS_METHOD=17(0x11)\n",
+            None,
+        ),
+        (
+            "junos",
+            "admin@r1",
+            "error: permission denied: configuration\n",
+            None,
+        ),
+        // The error last, under another line of the device.
+        (
+            "junos",
+            "admin@r1",
+            "warning: another session holds the configuration\nerror: configuration database locked\n",
+            Some("error: configuration database locked"),
+        ),
+        (
+            "srlinux",
+            "A:r1",
+            "Error: the management server is not running\n",
+            None,
+        ),
+    ] {
+        for above in ["", marker] {
+            let server = TestSshServer::start_device(name).await;
+            server.set_answer("show conf", &format!("{above}{answer}"));
+            server.set_answer("show running-config", &format!("{above}{answer}"));
+            server.set_answer("info flat", &format!("{above}{answer}"));
+            let temp = TempDir::new().unwrap();
+            let (workspace, store) = one_device_on(&temp, &server, platform, "");
+            let configs = ConfigStore::new(temp.path().join("configs"));
+            configs.save(id(&workspace), &r1(), WHOLE, None).unwrap();
+
+            let reason = refused_backup(&workspace, &store, &configs).await;
+            let said = said.unwrap_or(answer.trim_end());
+            assert!(
+                reason.ends_with(&format!(
+                    " showed only an error, not a configuration: {said:?}"
+                )),
+                "{platform}: {reason}"
+            );
+        }
+    }
+}
+
+/// A line like an error inside a configuration (a banner's) is part of it.
+#[tokio::test]
+async fn a_banner_like_an_error_is_part_of_the_configuration() {
+    let server = TestSshServer::start_device("r1").await;
+    for line in ["banner motd ^C", "% Authorization failed. Go away.", "^C"] {
+        server.configure(line);
+    }
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device(&temp, &server);
+    let configs = ConfigStore::new(temp.path().join("configs"));
+
+    let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+    let saved = outcome(&report, "Site/r1.yaml");
+    assert_eq!(
+        configs
+            .read(id(&workspace), &r1(), saved.version())
+            .unwrap(),
+        server.running_config(1)
+    );
+}
+
+/// A configuration that stops before its last line is not kept (#512), nor
+/// is any other answer without it; what may hold a secret is not quoted.
+#[tokio::test]
+async fn a_configuration_that_stops_before_its_end_keeps_nothing() {
+    let end = "stopped before the end of the configuration: the last line of one matches \"^end$\"";
+    for platform in ["ios", "eos", "frr"] {
+        let server = TestSshServer::start_device("r1").await;
+        let temp = TempDir::new().unwrap();
+        let (workspace, store) = one_device_on(&temp, &server, platform, "");
+        let configs = ConfigStore::new(temp.path().join("configs"));
+
+        server.set_answer(
+            "show running-config",
+            "hostname r1\n!\ninterface Loopback0\n!\nenable password hunter2\n",
+        );
+        let reason = refused_backup(&workspace, &store, &configs).await;
+        assert!(reason.contains("showed 5 lines and"), "{reason}");
+        assert!(reason.contains(end), "{reason}");
+        assert!(reason.contains(&format!("(config_end of the platform {platform})")));
+        assert!(!reason.contains("hunter2"), "{reason}");
+
+        // An error no pattern knows.
+        server.set_answer("show running-config", "The disk is full.\n");
+        let reason = refused_backup(&workspace, &store, &configs).await;
+        assert!(
+            reason.contains("showed only \"The disk is full.\" and"),
+            "{reason}"
+        );
+        assert!(reason.contains(end), "{reason}");
+
+        server.set_answer("show running-config", WHOLE);
+        let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+        outcome(&report, "Site/r1.yaml");
+    }
+}
+
+/// NX-OS ends its configurations with no line of their own: only too few
+/// lines say that an answer is none.
+#[tokio::test]
+async fn an_nxos_configuration_of_too_few_lines_keeps_nothing() {
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device_on(&temp, &server, "nxos", "");
+    let configs = ConfigStore::new(temp.path().join("configs"));
+
+    // The comments that change by themselves and blank lines do not count.
+    let head = "\n!Command: show running-config\n!Time: Wed Dec 23 10:00:00 2026\n\n";
+    server.set_answer(
+        "show running-config",
+        &format!("{head}version 10.5(1)\nhostname r1\n\nvdc r1 id 1\nfeature bgp\nvlan 1\n"),
+    );
+    let reason = refused_backup(&workspace, &store, &configs).await;
+    assert_eq!(
+        reason,
+        "\"show running-config\" showed 5 lines: a configuration has at least 6 lines (config_min_lines of the platform nxos); nothing was backed up"
+    );
+
+    server.set_answer(
+        "show running-config",
+        &format!(
+            "{head}version 10.5(1)\nhostname r1\n\nvdc r1 id 1\nfeature bgp\nvlan 1\nline vty\n"
+        ),
+    );
+    let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+    outcome(&report, "Site/r1.yaml");
+}
+
+/// A workspace's definition says what a whole configuration of its devices
+/// looks like, or clears what the built-in one says.
+#[tokio::test]
+async fn a_workspace_says_what_a_whole_configuration_looks_like() {
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let (own, own_store) = one_device_on(
+        &temp,
+        &server,
+        "mine",
+        "mine:\n  prompt: '[\\w.-]+#'\n  show_config: show running-config\n  config_end: '^return$'\n  config_min_lines: 3\n",
+    );
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    server.set_answer("show running-config", "sysname r1\nvlan 1\nend\n");
+    let reason = refused_backup(&own, &own_store, &configs).await;
+    assert!(reason.contains("matches \"^return$\""), "{reason}");
+    server.set_answer("show running-config", "sysname r1\nreturn\n");
+    let reason = refused_backup(&own, &own_store, &configs).await;
+    assert!(reason.contains("at least 3 lines"), "{reason}");
+    server.set_answer("show running-config", "sysname r1\nvlan 1\nreturn\n");
+    let report = back_up(plan(&own, &own_store, &site()), &configs).await;
+    outcome(&report, "Site/r1.yaml");
+
+    let temp = TempDir::new().unwrap();
+    let (cleared, store) = one_device_on(
+        &temp,
+        &server,
+        "eos",
+        "eos:\n  show_config: show running-config | json\n  config_end: ''\n",
+    );
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    server.set_answer("show running-config", "{\n  \"cmds\": {}\n}\n");
+    let report = back_up(plan(&cleared, &store, &site()), &configs).await;
+    outcome(&report, "Site/r1.yaml");
+}
+
+/// A version far smaller than the one before is kept, and the run says so,
+/// also once it is read back.
+#[tokio::test]
+async fn a_version_far_smaller_than_the_one_before_says_so() {
+    let server = TestSshServer::start_device("r1").await;
+    let temp = TempDir::new().unwrap();
+    let (workspace, store) = one_device(&temp, &server);
+    let configs = ConfigStore::new(temp.path().join("configs"));
+    let config = |interfaces: usize| {
+        let lines: String = (0..interfaces)
+            .map(|n| format!("interface Ethernet{n}\n"))
+            .collect();
+        format!("hostname r1\n!\n{lines}end\n")
+    };
+    let mut shrunk = Vec::new();
+    // 40, 20, 19, 9 and 4 lines.
+    for interfaces in [37, 17, 16, 6, 1] {
+        server.set_answer("show running-config", &config(interfaces));
+        let report = back_up(plan(&workspace, &store, &site()), &configs).await;
+        match outcome(&report, "Site/r1.yaml") {
+            SaveOutcome::Saved { shrunk: how, .. } => shrunk.push(how),
+            unchanged => panic!("{unchanged:?}"),
+        }
+    }
+    // Half is not less than half, and five lines are few.
+    let far = Shrunk { from: 19, to: 9 };
+    assert_eq!(shrunk, [None, None, None, Some(far), None]);
+    assert_eq!(
+        far.to_string(),
+        "far smaller than the version before it: 9 lines, was 19"
+    );
+}
+
+/// A run kept before versions said how much smaller they are still opens.
+#[test]
+fn an_older_run_s_outcome_is_still_read() {
+    let older = r#"{"kind":"saved","version":"2026-12-01_10-00-00Z"}"#;
+    let outcome: SaveOutcome = serde_json::from_str(older).unwrap();
+    assert_eq!(outcome.version(), "2026-12-01_10-00-00Z");
+    // And nothing new is written when there is nothing to say.
+    assert_eq!(serde_json::to_string(&outcome).unwrap(), older);
 }
 
 /// A configuration that takes longer than the command timeout to show,
@@ -730,7 +1027,13 @@ async fn a_kept_run_records_what_each_host_backed_up() {
     let version = configs.versions(id(&workspace), &r1()).unwrap()[0]
         .id
         .clone();
-    assert_eq!(host.backup, Some(SaveOutcome::Saved { version }));
+    assert_eq!(
+        host.backup,
+        Some(SaveOutcome::Saved {
+            version,
+            shrunk: None
+        })
+    );
 }
 
 #[test]
@@ -743,7 +1046,7 @@ fn the_store_compares_without_ignored_lines_and_keeps_every_version() {
     let first = configs
         .save("ws", &host, &config("10:00", ""), Some("^! Time:"))
         .unwrap();
-    let SaveOutcome::Saved { version: first } = first else {
+    let SaveOutcome::Saved { version: first, .. } = first else {
         panic!("the first version was not saved: {first:?}");
     };
     // Only an ignored line differs.
@@ -760,7 +1063,10 @@ fn the_store_compares_without_ignored_lines_and_keeps_every_version() {
     let second = configs
         .save("ws", &host, &config("11:00", ""), None)
         .unwrap();
-    let SaveOutcome::Saved { version: second } = second else {
+    let SaveOutcome::Saved {
+        version: second, ..
+    } = second
+    else {
         panic!("a changed text was not saved: {second:?}");
     };
     assert_ne!(second, first);
@@ -1342,8 +1648,12 @@ fn the_hour_a_local_clock_repeats_does_not_confuse_the_latest_version() {
     let first = configs.save("ws", &host, "hostname a\n", None).unwrap();
     *at.lock().unwrap() = Utc.with_ymd_and_hms(2026, 11, 1, 6, 30, 0).unwrap();
     let second = configs.save("ws", &host, "hostname b\n", None).unwrap();
-    let (SaveOutcome::Saved { version: first }, SaveOutcome::Saved { version: second }) =
-        (first, second)
+    let (
+        SaveOutcome::Saved { version: first, .. },
+        SaveOutcome::Saved {
+            version: second, ..
+        },
+    ) = (first, second)
     else {
         panic!("both were saved");
     };

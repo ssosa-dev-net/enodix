@@ -35,6 +35,8 @@
     ["Password question", "passwordPrompt"],
     ["Logout command", "logoutCommand"],
     ["Secret patterns", "secretPatterns"],
+    ["End of a configuration", "configEnd"],
+    ["Least configuration lines", "configMinLines"],
   ];
 
   const definition = $derived(platform.definition);

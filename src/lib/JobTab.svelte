@@ -1369,11 +1369,12 @@
               >
             {/if}
             {#if backups[host.id]}
+              {@const outcome = backups[host.id]}
               <span
                 class="backup"
-                data-job-backup={backups[host.id].kind}
-                data-version={backups[host.id].version}
-                >{outcomeText(backups[host.id])}</span
+                class:shrunk={outcome.kind === "saved" && outcome.shrunk}
+                data-job-backup={outcome.kind}
+                data-version={outcome.version}>{outcomeText(outcome)}</span
               >
             {/if}
             {#if filing && state.kind === "running" && progress[host.id]}
@@ -1761,6 +1762,10 @@
 
   .backup {
     color: var(--muted);
+  }
+
+  .backup.shrunk {
+    color: var(--warning);
   }
 
   .retention {

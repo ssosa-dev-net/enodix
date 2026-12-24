@@ -14,7 +14,8 @@
 //!                                 #   checksum_command,
 //!                                 #   checksum_algorithm,
 //!                                 #   username_prompt, password_prompt,
-//!                                 #   logout_command, secret_patterns
+//!                                 #   logout_command, secret_patterns,
+//!                                 #   config_end, config_min_lines
 //!   file_folder: 'flash:'         # where files belong on the device
 //!   error_patterns: '^% '         # lines that mean a command was refused
 //!   pager_pattern: '--More--'     # a pager waiting for a key (answered)
@@ -27,6 +28,8 @@
 //!   password_prompt: 'Password:'  #   answered from the credential profile
 //!   logout_command: quit          # sent at the end of a job on a serial console (#134)
 //!   secret_patterns: 'psk (\S+)'  # more secrets to mask (#346; group 1, or the match)
+//!   config_end: '^end$'           # the last line of a whole configuration (#512)
+//!   config_min_lines: 6           # the least lines a configuration has (#512)
 //! eos:                            # a built-in name: changes only the keys
 //!   disable_paging: terminal pager 0  # given ('' clears a built-in value)
 //! ```
@@ -48,16 +51,17 @@ use super::{plain, scalar_text};
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
-    DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, GUARDED_COMMANDS, IGNORED_LINES, LOGOUT_COMMAND,
-    OTHER_NAMES, PAGER_PATTERN, PASSWORD_PROMPT_KEY, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT,
-    QUIET_TIMEOUT, SECRET_PATTERNS, SHOW_CONFIG, USERNAME_PROMPT,
+    CONFIG_END, CONFIG_MIN_LINES, DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, GUARDED_COMMANDS,
+    IGNORED_LINES, LOGOUT_COMMAND, OTHER_NAMES, PAGER_PATTERN, PASSWORD_PROMPT_KEY,
+    PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SECRET_PATTERNS, SHOW_CONFIG,
+    USERNAME_PROMPT,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 17] = [
+const OPTIONAL: [&str; 19] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -75,6 +79,8 @@ const OPTIONAL: [&str; 17] = [
     PASSWORD_PROMPT_KEY,
     LOGOUT_COMMAND,
     SECRET_PATTERNS,
+    CONFIG_END,
+    CONFIG_MIN_LINES,
 ];
 
 /// The definitions of the platforms file (`document`) and the built-in
@@ -231,7 +237,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 17] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 19] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -250,6 +256,8 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.password_prompt,
         &mut definition.logout_command,
         &mut definition.secret_patterns,
+        &mut definition.config_end,
+        &mut definition.config_min_lines,
     ]
 }
 
@@ -278,6 +286,8 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         password_prompt: None,
         logout_command: None,
         secret_patterns: None,
+        config_end: None,
+        config_min_lines: None,
     };
     for (key, value) in OPTIONAL.into_iter().zip(optional_values(&mut definition)) {
         *value = optional_value(key, text(fields, key)?);

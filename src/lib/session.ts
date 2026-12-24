@@ -5,7 +5,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
-import type { GitOutcome } from "./jobs";
+import type { GitOutcome, Shrunk } from "./jobs";
 import {
   adoptSessionJumps,
   sessionJumpsFollowed,
@@ -723,7 +723,7 @@ export type LoginBackupOutcome =
   /** "Always" could not be kept on this computer: it runs this once. */
   | { kind: "notKept"; reason: string }
   | { kind: "started" }
-  | { kind: "saved"; version: string }
+  | { kind: "saved"; version: string; shrunk?: Shrunk }
   | { kind: "unchanged"; version: string }
   | { kind: "failed"; reason: string }
   /** After saved or unchanged: what writing it to the git store did (#163). */

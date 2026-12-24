@@ -70,7 +70,8 @@ async fn two_backups_at_once_of_one_device_keep_one_version() {
         outcomes,
         [
             SaveOutcome::Saved {
-                version: versions[0].id.clone()
+                version: versions[0].id.clone(),
+                shrunk: None
             },
             SaveOutcome::Unchanged {
                 version: versions[0].id.clone()

@@ -978,7 +978,11 @@ fn text(summary: &Summary, what: &str) -> String {
             HostState::Done => (
                 "done",
                 match &host.backup {
-                    Some(SaveOutcome::Saved { version }) => format!("saved as {version}"),
+                    Some(SaveOutcome::Saved {
+                        version,
+                        shrunk: Some(shrunk),
+                    }) => format!("saved as {version}, {shrunk}"),
+                    Some(SaveOutcome::Saved { version, .. }) => format!("saved as {version}"),
                     Some(SaveOutcome::Unchanged { version }) => {
                         format!("unchanged since {version}")
                     }

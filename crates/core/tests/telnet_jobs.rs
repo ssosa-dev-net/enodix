@@ -113,7 +113,7 @@ async fn a_config_backup_runs_over_telnet() {
     let ran = run(&support::manager(), plan, options, WITHIN).await;
     let result = ran.result("Site/r1.yaml");
     assert_eq!(result.state, HostState::Done, "{}", result.output);
-    let Some(SaveOutcome::Saved { version }) = &result.backup else {
+    let Some(SaveOutcome::Saved { version, .. }) = &result.backup else {
         panic!("nothing kept: {:?}", result.backup);
     };
     let kept = configs

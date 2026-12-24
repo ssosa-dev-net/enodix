@@ -602,7 +602,8 @@ export interface PlatformDefinition {
   ignoredLines: string | null;
   /**
    * A pattern for the output lines in which the device reports a refused
-   * command: a snippet job stops a host at the first (#156).
+   * command: a snippet job stops a host at the first (#156), and a backup
+   * that begins or ends with one keeps nothing (#512).
    */
   errorPatterns: string | null;
   /**
@@ -646,6 +647,14 @@ export interface PlatformDefinition {
    * configuration that leaves the app masked. Only adds.
    */
   secretPatterns?: string | null;
+  /**
+   * A pattern for the last line of a whole configuration (`^end$`): a
+   * backup that ends otherwise keeps nothing (#512).
+   */
+  configEnd?: string | null;
+  /** The least number of lines a configuration has: a backup with fewer
+   * keeps nothing (#512). */
+  configMinLines?: string | null;
 }
 
 /**

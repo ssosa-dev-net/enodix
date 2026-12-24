@@ -279,7 +279,10 @@ rule applies: the patterns it stops at, or that the job carries on.
 
 The built-in patterns match the messages that say a command was refused
 (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
-`% Unknown command`, `syntax error`, `Error:` and the like). Some device
+`% Unknown command`, `syntax error`, `Error:` and the like), and those that
+say your login may not run it: `Command authorization failed.` and
+`% Authorization failed.` (`ios` and `eos`), `% Permission denied for the role`
+and `Error: AAA authorization failed` (`nxos`). Some device
 messages only inform and do not stop a host: warnings, syslog lines such as
 `%LINK-3-UPDOWN`, and `%` notes such as `% Interface ... IPv4 disabled`.
 
@@ -531,7 +534,13 @@ A definition holds:
   configurations (see [Config backups](config-backups.md)).
 - **Error patterns**: a pattern for the output lines in which the device says
   it refused a command, such as `^% `. A snippet job stops a host at the first
-  such line (see [Stopping at the first error](#stopping-at-the-first-error)).
+  such line (see [Stopping at the first error](#stopping-at-the-first-error)),
+  and a config backup whose answer begins or ends with one keeps nothing.
+- **End of a configuration** and **Least configuration lines**: a pattern for
+  the last line of a whole configuration, such as `^end$`, and, where a
+  platform has no such line, the least number of lines one has. A config
+  backup that does not fit fails and keeps nothing (see
+  [What is not kept](config-backups.md#what-is-not-kept)).
 - **File folder**: where files belong on the device, such as `flash:` (see
   [Files on a device](files.md)).
 - **Other names**: names a host may use for the same platform, such as

@@ -728,6 +728,7 @@ struct PatternSources {
     prompt: String,
     privilege_prompt: Option<String>,
     errors: Option<String>,
+    config_end: Option<String>,
     pager: Option<String>,
 }
 
@@ -759,8 +760,11 @@ struct Patterns {
     prompt_line: Regex,
     /// The privilege password question, at the end of the line.
     privilege_prompt: Option<Regex>,
-    /// The platform's error lines, for a snippet that stops at them.
+    /// The platform's error lines, for a snippet that stops at them and a
+    /// backup, which is no configuration if it begins or ends with one.
     errors: Option<Regex>,
+    /// The last line of a whole configuration (#512).
+    config_end: Option<Regex>,
     /// The platform's pager line, as the whole line being shown (#157).
     pager: Option<Regex>,
 }
@@ -788,6 +792,10 @@ impl Patterns {
             },
             errors: match &sources.errors {
                 Some(pattern) => Some(compile(pattern.clone(), "error")?),
+                None => None,
+            },
+            config_end: match &sources.config_end {
+                Some(pattern) => Some(compile(pattern.clone(), "last configuration line")?),
                 None => None,
             },
             pager: match &sources.pager {
@@ -1604,10 +1612,18 @@ impl HostRunner {
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
-        if let Some(error) = only_an_error(&config) {
+        let answer = Answer::of(&config, ignored.as_ref());
+        if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
                 "{command:?} showed only an error, not a configuration: {error:?}"
             ));
+        }
+        if let Some(why) = answer.not_whole(
+            &host.platform,
+            patterns.config_end.as_ref(),
+            backup.config_min_lines,
+        ) {
+            return Err(format!("{command:?} {why}; nothing was backed up"));
         }
         let Some((store, workspace)) = &self.configs else {
             unreachable!("a config backup starts only with a store and a workspace id")
@@ -1649,7 +1665,14 @@ impl HostRunner {
             platform: host.platform.clone(),
             prompt: work.prompt.clone(),
             privilege_prompt: work.privilege_prompt.clone(),
-            errors: work.error_patterns.clone(),
+            errors: match &work.backup {
+                Some(backup) => backup.error_patterns.clone(),
+                None => work.error_patterns.clone(),
+            },
+            config_end: work
+                .backup
+                .as_ref()
+                .and_then(|backup| backup.config_end.clone()),
             pager: work.pace.pager.clone(),
         })
     }
@@ -2375,24 +2398,79 @@ fn said_after(shown: &str, command: &str) -> String {
         .join(" ")
 }
 
-/// The device's error, when `config` (what the show-config command showed)
-/// is nothing but one: every line a `%` message, or the `^` marker IOS
-/// puts above one. Such a text is never a configuration.
-fn only_an_error(config: &str) -> Option<String> {
-    let lines: Vec<&str> = config
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let messages: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with('%'))
-        .collect();
-    let all = lines
-        .iter()
-        .all(|line| line.starts_with('%') || line.chars().all(|c| c == '^'));
-    (all && !messages.is_empty()).then(|| messages.join(" "))
+/// The lines of what the show-config command showed that count when asking
+/// whether it is a configuration (#512): trimmed, without blank and ignored
+/// ones (the time and load some devices put above every answer).
+struct Answer<'a>(Vec<&'a str>);
+
+impl<'a> Answer<'a> {
+    /// An answer of at most this many lines is quoted in the reason it is
+    /// refused for: any longer, it may be a configuration, with secrets.
+    const QUOTED: usize = 3;
+
+    fn of(config: &'a str, ignored: Option<&Regex>) -> Self {
+        Self(
+            config
+                .lines()
+                .filter(|line| !ignored.is_some_and(|ignored| ignored.is_match(line)))
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect(),
+        )
+    }
+
+    /// The device's error, when the answer is one: every line a `%`
+    /// message, or the `^` marker devices put above one; or its first or
+    /// last line (markers aside) one the platform's error patterns
+    /// (`errors`) match. A line further in is never taken for an error: a
+    /// banner may hold any text.
+    fn refusal(&self, errors: Option<&Regex>) -> Option<String> {
+        let said: Vec<&str> = self
+            .0
+            .iter()
+            .copied()
+            .filter(|line| !line.chars().all(|c| c == '^'))
+            .collect();
+        let (first, last) = (*said.first()?, *said.last()?);
+        if said.iter().all(|line| line.starts_with('%')) {
+            return Some(said.join(" "));
+        }
+        [first, last]
+            .into_iter()
+            .find(|line| errors.is_some_and(|errors| errors.is_match(line)))
+            .map(|line| line.to_string())
+    }
+
+    /// Why the answer is no whole configuration of `platform`, if it is not
+    /// (follows the command): its last line is not one `end` matches, or it
+    /// has fewer than `least` lines.
+    fn not_whole(
+        &self,
+        platform: &str,
+        end: Option<&Regex>,
+        least: Option<usize>,
+    ) -> Option<String> {
+        let count = self.0.len();
+        let showed = match count {
+            0 => "showed no line of a configuration".to_string(),
+            1..=Self::QUOTED => format!("showed only {:?}", self.0.join(" ")),
+            _ => format!("showed {count} lines"),
+        };
+        if let Some(end) = end {
+            if !self.0.last().is_some_and(|last| end.is_match(last)) {
+                return Some(format!(
+                    "{showed} and stopped before the end of the configuration: the last line of one matches {:?} (config_end of the platform {platform})",
+                    end.as_str()
+                ));
+            }
+        }
+        if let Some(least) = least.filter(|least| count < *least) {
+            return Some(format!(
+                "{showed}: a configuration has at least {least} lines (config_min_lines of the platform {platform})"
+            ));
+        }
+        None
+    }
 }
 
 /// Why a host stopped at the line `found`, which the device printed after

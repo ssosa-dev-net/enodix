@@ -24,6 +24,50 @@ command. Hosts whose platform has no show-config command are skipped in the
 pre-flight list, with that reason. The platforms are described in
 [Jobs](jobs.md#platform-definitions).
 
+### What is not kept
+
+A device may answer the show-config command with something else than its
+configuration: an error, because a TACACS+ server no longer allows the backup
+account that command, or only the first part, because something cut it off.
+Such an answer never becomes a version. The host fails with the reason, and
+the versions you have stay as they are. That is when:
+
+- **The device refused.** Every line it showed is a `%` message, or the first
+  or last line is one that the platform's **Error patterns** match, such as
+  `Command authorization failed.`, `% Permission denied for the role` or
+  `error: permission denied: configuration`. The reason quotes the device.
+  Lines the platform ignores (below) do not count, and a line further in,
+  such as one of a banner, is part of the configuration.
+- **It is not whole.** `ios`, `eos` and `frr` end every configuration with a
+  line `end`: one that ends with another line was cut off. `nxos` has no such
+  line, so there a configuration has at least 6 lines, without blank and
+  ignored ones. `junos` and `srlinux` have neither check.
+- **It cannot be told where it ended**: the device showed nothing, never came
+  back to its prompt, or showed more than the app keeps of a host's output.
+
+If your devices end their configurations otherwise, or your show-config
+command prints something else (`show running-config | json`), say so under
+**Platform definitions** in the Hosts view (**End of a configuration** and
+**Least configuration lines**), or in `_platforms.yaml`. An empty value turns
+a built-in check off:
+
+```yaml
+huawei:
+  prompt: '[<\[][\w.\-]+[>\]]'
+  show_config: display current-configuration
+  config_end: '^return$' # a pattern for the last line
+eos:
+  show_config: show running-config | json
+  config_end: ''
+nxos:
+  config_min_lines: 200 # none of yours is shorter
+```
+
+A version with less than half the lines of the one before it (and at least 10
+fewer) is kept, but the job tab, the run and `enodix-cli` say so: "far smaller
+than the version before it: 80 lines, was 412". Look at it if you did not
+remove that much yourself.
+
 ## Back up on login
 
 To capture the state before you touch anything, turn on **Back up on
