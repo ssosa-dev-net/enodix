@@ -26,7 +26,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
+use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{OutputWatch, SessionError, SessionId, SessionManager};
 use crate::steps::{prompt_end, whole_prompt, Screen, PROMPT_SETTLE};
 
@@ -92,10 +92,19 @@ impl Waiter {
             self.past.sent("");
             answer = &lines[end..];
         }
-        let prompt_end = &self.prompt_end;
-        self.past.completed(answer, self.at.as_deref(), |line| {
-            whole_prompt(prompt_end, line)
-        });
+        for line in answer.lines() {
+            // Behind the message that hid the prompt, anything but another
+            // one may be the echo of a line someone else sent (a script, a
+            // snippet's steps): the device may be busy with that.
+            let hidden = self.past.prompt("").is_some();
+            if hidden && !line.trim().is_empty() && !log_message(line) {
+                self.past.sent("");
+            }
+            let prompt_end = &self.prompt_end;
+            self.past.completed(line, self.at.as_deref(), |line| {
+                whole_prompt(prompt_end, line)
+            });
+        }
     }
 
     /// Whether the device wrote past the prompt after the line, and Enter
@@ -242,9 +251,9 @@ impl PasteWaits {
                         }
                         pressed_enter = true;
                         waiter.past.sent("");
-                        if waiter.manager.write(session, b"\r".to_vec()).is_err() {
-                            return LineWait::SessionEnded;
-                        }
+                        // Not taken: the wait goes on, and ends with the
+                        // session or its time.
+                        let _ = waiter.manager.write(session, b"\r".to_vec());
                         continue;
                     }
                     let seconds = timeout.max(least).as_secs();

@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -430,40 +431,63 @@ async fn a_prompt_from_before_the_line_is_not_its_answer() {
     assert_eq!(typed_since(&console, &manager, id).await, "");
 }
 
-/// `end`, whose prompt a log message hides, waited on for 9 s; the paste is
-/// ended after 1 s if `ends_it`. How it ended, and what the console got.
-async fn prompt_hidden(ends_it: bool) -> (LineWait, String) {
+/// `end`, whose prompt a log message hides, waited on for 9 s; after 1 s
+/// `meanwhile` happens. How the wait ended, and what the console got.
+async fn prompt_hidden<F: Future<Output = ()>>(
+    meanwhile: impl FnOnce(Arc<VirtualDevice>, SessionManager, SessionId, PasteWaits) -> F,
+) -> (LineWait, String) {
     let (console, manager, id, _shown) = console().await;
+    let console = Arc::new(console);
     let waits = PasteWaits::new();
     waits.begin(&manager, id, None).unwrap();
     send(&manager, id, "end");
     console.received_ending_with(b"end\r").await;
-    console
-        .send(format!("end\r\nr1#\r\n{CONFIGURED}\r\n").as_bytes())
-        .unwrap();
+    let hidden = format!("end\r\nr1#\r\n{CONFIGURED}\r\n");
+    console.send(hidden.as_bytes()).unwrap();
     let (waited, ()) = tokio::join!(
         waits.after_line(id, 1, "end", Duration::ZERO, Duration::from_secs(9)),
         async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if ends_it {
-                waits.end(id);
-                tokio::time::sleep(Duration::from_secs(4)).await;
-            }
+            meanwhile(console.clone(), manager.clone(), id, waits.clone()).await;
         }
     );
     (waited, typed_since(&console, &manager, id).await)
 }
 
+/// The prompt that Enter brings back is hidden again.
 #[tokio::test]
 async fn enter_is_pressed_once_in_a_wait() {
-    let (waited, typed) = prompt_hidden(false).await;
+    let (waited, typed) = prompt_hidden(|console, _, _, _| async move {
+        console.received_ending_with(b"\r").await;
+        let again = format!("\r\nr1#\r\n{CONFIGURED}\r\n");
+        console.send(again.as_bytes()).unwrap();
+    })
+    .await;
     assert!(timed_out(&waited), "{waited:?}");
-    assert_eq!(typed, "\r");
+    assert_eq!(typed, "");
+}
+
+/// A script sent a line of its own at the hidden prompt: the device is busy
+/// with that, and may ask something.
+#[tokio::test]
+async fn no_enter_is_pressed_behind_a_line_someone_else_sent() {
+    let (waited, typed) = prompt_hidden(|console, manager, id, _| async move {
+        send(&manager, id, "reload");
+        console.received_ending_with(b"reload\r").await;
+        console.send(b"reload\r\n").unwrap();
+    })
+    .await;
+    assert!(timed_out(&waited), "{waited:?}");
+    assert_eq!(typed, "");
 }
 
 #[tokio::test]
 async fn no_enter_is_pressed_once_the_paste_is_over() {
-    let (waited, typed) = prompt_hidden(true).await;
+    let (waited, typed) = prompt_hidden(|_, _, id, waits| async move {
+        waits.end(id);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+    })
+    .await;
     assert_eq!(waited, LineWait::Cancelled);
     assert_eq!(typed, "");
 }
