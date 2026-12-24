@@ -61,6 +61,7 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
+use super::browser::edit::{FileVersion, NO_LONGER_THERE};
 use super::failed_uploads::{Device, Verdict};
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
@@ -173,12 +174,15 @@ impl Seen {
 }
 
 /// What a transfer's target must be when it starts ([`Transfer::expect`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Expected {
     /// Nothing at the name.
     Absent,
     /// A plain file (not a link) of this size and time.
     File(Seen),
+    /// The file the editor opened (#525), through a link too: by size and
+    /// time over SFTP, by its contents over SCP, which cannot stat.
+    Opened(FileVersion),
 }
 
 impl Transfer {
@@ -244,9 +248,11 @@ impl Transfer {
         self
     }
 
-    /// Starts only while the target is still `target` (#359); otherwise
-    /// fails with [`TransferError::TargetChanged`], moving nothing. SFTP
-    /// only (a synchronisation's copies).
+    /// Starts only while the target is still `target` (#359), and looks
+    /// again just before the file is put in place. Otherwise it fails with
+    /// [`TransferError::TargetChanged`] (a synchronisation's copies, SFTP
+    /// only) or [`TransferError::ChangedSinceOpened`] (the editor's save),
+    /// and the target stays as it is.
     pub(crate) fn expecting(mut self, target: Expected) -> Self {
         self.expect = Some(target);
         self
@@ -527,6 +533,13 @@ pub enum TransferError {
     /// changed.
     #[error("{reason}")]
     UploadUnproven { reason: &'static str },
+    /// The file on the device is not the one the editor opened (#525): why.
+    /// Looked at when the save starts and again before it is put in place.
+    /// The file there is as it was.
+    #[error(
+        "the file changed on the device since it was opened: {reason}. It was not overwritten"
+    )]
+    ChangedSinceOpened { reason: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -2014,14 +2027,29 @@ async fn run(
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
     // A synchronisation's copy starts only while its target is what the
-    // plan saw (#359): a file edited since then is not overwritten.
-    if let (Some(expected), LinkInner::Sftp { sftp, .. }) = (transfer.expect, &link.inner) {
-        if let Err(error) = target_as_expected(link, sftp, transfer, expected).await {
-            return Outcome::Failed {
-                error,
-                partial: Partial::Nothing,
-            };
+    // plan saw (#359), and the editor's save while the file is the one it
+    // opened (#525): a file edited since then is not overwritten.
+    let as_expected = match (&transfer.expect, &link.inner) {
+        (Some(_), LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
+        (Some(Expected::Opened(opened)), LinkInner::Scp(connect)) => {
+            let reading =
+                scp_as_opened(connect.as_ref(), remote, opened, &progress, cancel.clone());
+            match reading.await {
+                Some(read) => read,
+                None => {
+                    return Outcome::Cancelled {
+                        partial: Partial::Nothing,
+                    }
+                }
+            }
         }
+        _ => Ok(()),
+    };
+    if let Err(error) = as_expected {
+        return Outcome::Failed {
+            error,
+            partial: Partial::Nothing,
+        };
     }
     let checking = cancel.clone();
     let transferring = async {
@@ -2093,23 +2121,35 @@ async fn run(
     }
 }
 
-/// Whether the target of `transfer` is still what its synchronisation
-/// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
-/// again just before the copy is put in place (#359): an edit made during
-/// a long copy is not overwritten.
+/// Whether the target of `transfer` is still what it expects
+/// ([`Transfer::expect`]; `Ok` when it expects nothing), looked at just
+/// before it starts and again just before the copy is put in place (#359):
+/// an edit made during a long copy is not overwritten.
 async fn still_as_expected(
     link: &Link,
     sftp: &Sftp,
     transfer: &Transfer,
 ) -> Result<(), TransferError> {
-    match transfer.expect {
+    match &transfer.expect {
+        Some(Expected::Opened(opened)) => {
+            let reason = match device_step(sftp, sftp.stat(&transfer.remote)).await {
+                Ok(entry) => opened.changed(&entry),
+                Err(TransferError::Device(FileError::NotFound { .. })) => {
+                    Some(NO_LONGER_THERE.into())
+                }
+                Err(error) => return Err(error),
+            };
+            match reason {
+                Some(reason) => Err(TransferError::ChangedSinceOpened { reason }),
+                None => Ok(()),
+            }
+        }
         Some(expected) => target_as_expected(link, sftp, transfer, expected).await,
         None => Ok(()),
     }
 }
 
-/// Whether the target of `transfer` is still `expected`, looked at just
-/// before it starts and again before the copy is put in place (#359),
+/// Whether the target of a synchronisation's `transfer` is still `expected`,
 /// without following a link: the device's file for an upload, the local
 /// file for a download. A download's source must not be an upload that
 /// failed its check or is being checked (#522).
@@ -2117,7 +2157,7 @@ async fn target_as_expected(
     link: &Link,
     sftp: &Sftp,
     transfer: &Transfer,
-    expected: Expected,
+    expected: &Expected,
 ) -> Result<(), TransferError> {
     if transfer.direction == Direction::Download {
         if let Some(note) = link.upload_note(&transfer.remote).await? {
@@ -2992,6 +3032,16 @@ async fn sftp_upload(
             }
         }
     }
+    // Written over the file itself, there is no later moment to look: the
+    // checks above took time, and opening it empties it (#525).
+    if in_place {
+        if let Err(error) = still_as_expected(link, sftp, options).await {
+            return Outcome::Failed {
+                error,
+                partial: left_partial(probe_left),
+            };
+        }
+    }
     // Only a temporary file beside the target is kept: never one written in
     // place, which is the target.
     let can_keep = !in_place;
@@ -3607,6 +3657,57 @@ async fn scp_error(connection: &FileConnection, error: ScpError) -> TransferErro
     }
 }
 
+/// Whether the device's file `remote` still has the contents the editor
+/// opened (#525): read over a connection of its own, as SCP cannot stat, and
+/// given up at the size it announces when that is another. `None` when the
+/// transfer was cancelled.
+async fn scp_as_opened(
+    connect: &dyn Connect,
+    remote: &str,
+    opened: &FileVersion,
+    progress: &Progress<'_>,
+    cancel: watch::Receiver<bool>,
+) -> Option<Result<(), TransferError>> {
+    // Before a connection is made (#91).
+    if let Err(refused) = checked(remote, connect.no_sftp()) {
+        return Some(Err(TransferError::Scp(refused)));
+    }
+    let connection = match scp_connection(connect, progress, cancel.clone()).await? {
+        Ok(connection) => connection,
+        Err(error) => return Some(Err(error)),
+    };
+    let size = std::sync::OnceLock::new();
+    let mut contents = Comparing {
+        hasher: sha2::Sha256::new(),
+        size: &size,
+        wanted: opened.size,
+    };
+    let fetching = connection.scp_fetch_announcing(remote, &mut contents, false, |announced| {
+        let _ = size.set(announced);
+    });
+    let fetched = tokio::select! {
+        biased;
+        () = cancelled(cancel) => None,
+        fetched = fetching => Some(fetched),
+    };
+    let contents = hex(&contents.hasher.finalize());
+    let read = match (fetched, size.get()) {
+        (None, _) => None,
+        (Some(_), Some(size)) if *size != opened.size => {
+            Some(Err(TransferError::ChangedSinceOpened {
+                reason: opened.other_size(*size),
+            }))
+        }
+        (Some(Ok(_)), _) if contents == opened.sha256 => Some(Ok(())),
+        (Some(Ok(_)), _) => Some(Err(TransferError::ChangedSinceOpened {
+            reason: "its contents on the device are not the ones you opened".into(),
+        })),
+        (Some(Err(error)), _) => Some(Err(scp_error(&connection, error).await)),
+    };
+    connection.close().await;
+    read
+}
+
 async fn scp_upload(
     connect: &dyn Connect,
     local: &Path,
@@ -3819,6 +3920,36 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reading<'_, '_, R> {
             }
         }
         polled
+    }
+}
+
+/// Where a file read only to compare it goes: hashed, not kept. It refuses
+/// the first byte of a file that announced another size than `wanted`.
+struct Comparing<'a> {
+    hasher: sha2::Sha256,
+    size: &'a std::sync::OnceLock<u64>,
+    wanted: u64,
+}
+
+impl AsyncWrite for Comparing<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.size.get() != Some(&self.wanted) {
+            return Poll::Ready(Err(io::Error::other("the file has another size")));
+        }
+        self.hasher.update(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 

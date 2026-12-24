@@ -74,7 +74,11 @@ hidden files included, each with its size, time and permissions.
   rename: **Write directly**). If the file changed on the device since you
   opened it (its size or modified time, or over SCP, which cannot say, its
   contents read again), Save asks before it overwrites it, Cancel first;
-  nothing is written until you say **Overwrite**. A production host asks
+  nothing is written until you say **Overwrite**. A save that waits behind
+  other transfers looks again when its turn comes, and over SFTP once more
+  just before it replaces the file, so a change made meanwhile brings the
+  question too. When a changed file can also only be written directly, each
+  question comes once. A production host asks
   before every Save. A permission denied or a full disk shows in the editor
   and your text stays. **Close** with unsaved text asks before it drops it,
   and so do closing the Files tab, quitting the app and switching workspace.
