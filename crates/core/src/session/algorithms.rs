@@ -14,6 +14,7 @@
 //! Blowfish, CAST, ...). A device that offers only those cannot be reached.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use russh::client::GexParams;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey};
@@ -52,59 +53,141 @@ impl fmt::Display for AlgorithmKind {
     }
 }
 
+/// An outdated algorithm, and who may be asked to use it.
+struct Outdated {
+    kind: AlgorithmKind,
+    name: &'static str,
+    /// The legacy-crypto switch adds it: `russh` provides it.
+    app: bool,
+    /// A tab with the system's ssh client is told it may use it (#27).
+    system_ssh: bool,
+}
+
+const fn outdated(kind: AlgorithmKind, name: &'static str) -> Outdated {
+    Outdated {
+        kind,
+        name,
+        app: false,
+        system_ssh: false,
+    }
+}
+
+impl Outdated {
+    const fn app(mut self) -> Self {
+        self.app = true;
+        self
+    }
+
+    const fn system_ssh(mut self) -> Self {
+        self.system_ssh = true;
+        self
+    }
+}
+
+/// Every outdated algorithm this program knows of, in the order the system's
+/// ssh client is told them (what a session offers has an order of its own).
+/// The one table (#496) that [`LEGACY_ALGORITHMS`],
+/// [`UNSUPPORTED_ALGORITHMS`], the system ssh tab's options and what the
+/// Python libraries are told to leave out under a policy
+/// ([`outdated_algorithms`]) are made from.
+const OUTDATED: &[Outdated] = {
+    use AlgorithmKind::{Cipher, HostKey, KeyExchange, Mac};
+    &[
+        // Key exchange: SHA-1.
+        outdated(KeyExchange, "diffie-hellman-group1-sha1")
+            .app()
+            .system_ssh(),
+        outdated(KeyExchange, "diffie-hellman-group14-sha1")
+            .app()
+            .system_ssh(),
+        outdated(KeyExchange, "diffie-hellman-group-exchange-sha1")
+            .app()
+            .system_ssh(),
+        // GSS-API and RSA key exchange.
+        outdated(KeyExchange, "gss-group1-sha1-*"),
+        outdated(KeyExchange, "gss-group14-sha1-*"),
+        outdated(KeyExchange, "gss-gex-sha1-*"),
+        outdated(KeyExchange, "rsa1024-sha1"),
+        // Host keys: RSA signatures with SHA-1, and DSA.
+        outdated(HostKey, "ssh-rsa").app().system_ssh(),
+        outdated(HostKey, "ssh-dss").app().system_ssh(),
+        // X.509 certificates.
+        outdated(HostKey, "x509v3-sign-rsa"),
+        outdated(HostKey, "x509v3-sign-dss"),
+        // Ciphers: CBC mode, and 3DES.
+        outdated(Cipher, "aes128-cbc").app().system_ssh(),
+        outdated(Cipher, "aes192-cbc").app().system_ssh(),
+        outdated(Cipher, "aes256-cbc").app().system_ssh(),
+        outdated(Cipher, "3des-cbc").app().system_ssh(),
+        // Blowfish, CAST, RC4, and the old Rijndael name.
+        outdated(Cipher, "blowfish-cbc").system_ssh(),
+        outdated(Cipher, "cast128-cbc").system_ssh(),
+        outdated(Cipher, "arcfour").system_ssh(),
+        outdated(Cipher, "arcfour128").system_ssh(),
+        outdated(Cipher, "arcfour256").system_ssh(),
+        outdated(Cipher, "rijndael-cbc@lysator.liu.se"),
+        // MACs: SHA-1.
+        outdated(Mac, "hmac-sha1").app().system_ssh(),
+        outdated(Mac, "hmac-sha1-etm@openssh.com").app(),
+        // Truncated (96-bit), MD5-based, RIPEMD and UMAC.
+        outdated(Mac, "hmac-sha1-96").system_ssh(),
+        outdated(Mac, "hmac-sha1-96-etm@openssh.com"),
+        outdated(Mac, "hmac-md5").system_ssh(),
+        outdated(Mac, "hmac-md5-96").system_ssh(),
+        outdated(Mac, "hmac-md5-etm@openssh.com"),
+        outdated(Mac, "hmac-md5-96-etm@openssh.com"),
+        outdated(Mac, "hmac-ripemd160").system_ssh(),
+        outdated(Mac, "hmac-ripemd160@openssh.com"),
+        outdated(Mac, "umac-64@openssh.com"),
+        outdated(Mac, "umac-128@openssh.com"),
+        outdated(Mac, "umac-64-etm@openssh.com"),
+        outdated(Mac, "umac-128-etm@openssh.com"),
+    ]
+};
+
+/// The names of the outdated algorithms `wanted` picks, in table order.
+fn outdated_names(wanted: impl Fn(&Outdated) -> bool) -> Vec<&'static str> {
+    OUTDATED
+        .iter()
+        .filter(|each| wanted(each))
+        .map(|each| each.name)
+        .collect()
+}
+
 /// The algorithms the legacy-crypto switch adds to the offer, all of which
 /// `russh` provides.
-pub const LEGACY_ALGORITHMS: &[&str] = &[
-    // Key exchange: SHA-1.
-    "diffie-hellman-group14-sha1",
-    "diffie-hellman-group-exchange-sha1",
-    "diffie-hellman-group1-sha1",
-    // Host keys: RSA signatures with SHA-1, and DSA.
-    "ssh-rsa",
-    "ssh-dss",
-    // Ciphers: CBC mode, and 3DES.
-    "aes256-cbc",
-    "aes192-cbc",
-    "aes128-cbc",
-    "3des-cbc",
-    // MACs: SHA-1.
-    "hmac-sha1-etm@openssh.com",
-    "hmac-sha1",
-];
+pub static LEGACY_ALGORITHMS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| outdated_names(|each| each.app));
 
 /// Outdated algorithms old devices may offer that stay unsupported even
 /// with the legacy-crypto switch on, because `russh` does not provide them
 /// (the list is what is known, not complete).
-pub const UNSUPPORTED_ALGORITHMS: &[&str] = &[
-    // MACs: MD5-based, truncated (96-bit) and UMAC.
-    "hmac-md5",
-    "hmac-md5-96",
-    "hmac-md5-etm@openssh.com",
-    "hmac-md5-96-etm@openssh.com",
-    "hmac-sha1-96",
-    "hmac-sha1-96-etm@openssh.com",
-    "hmac-ripemd160",
-    "hmac-ripemd160@openssh.com",
-    "umac-64@openssh.com",
-    "umac-128@openssh.com",
-    "umac-64-etm@openssh.com",
-    "umac-128-etm@openssh.com",
-    // Ciphers: RC4, Blowfish, CAST, and the old Rijndael name.
-    "arcfour",
-    "arcfour128",
-    "arcfour256",
-    "blowfish-cbc",
-    "cast128-cbc",
-    "rijndael-cbc@lysator.liu.se",
-    // Key exchange: GSS-API and RSA key exchange.
-    "gss-group1-sha1-*",
-    "gss-group14-sha1-*",
-    "gss-gex-sha1-*",
-    "rsa1024-sha1",
-    // Host keys: X.509 certificates.
-    "x509v3-sign-rsa",
-    "x509v3-sign-dss",
-];
+pub static UNSUPPORTED_ALGORITHMS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| outdated_names(|each| !each.app));
+
+/// The outdated algorithms of `kind` a tab with the system's ssh client is
+/// told it may use.
+pub(super) fn for_system_ssh(kind: AlgorithmKind) -> Vec<&'static str> {
+    outdated_names(|each| each.system_ssh && each.kind == kind)
+}
+
+/// Every outdated algorithm known, by its name on the wire: what another
+/// SSH library has to leave out to offer none (#496). The families named
+/// with a `*` are not names on the wire and are left out.
+pub(crate) fn outdated_algorithms() -> AlgorithmLists {
+    let of = |kind| {
+        outdated_names(|each| each.kind == kind && !each.name.ends_with('*'))
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    AlgorithmLists {
+        key_exchange: of(AlgorithmKind::KeyExchange),
+        host_key: of(AlgorithmKind::HostKey),
+        cipher: of(AlgorithmKind::Cipher),
+        mac: of(AlgorithmKind::Mac),
+    }
+}
 
 /// Whether `name` is one of the outdated algorithms the legacy-crypto
 /// switch adds.
@@ -653,4 +736,52 @@ pub(super) fn parse_offer(bytes: &[u8]) -> Option<AlgorithmLists> {
         cipher,
         mac,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one table (#496) and what `russh` is told to offer say the same.
+    #[test]
+    fn the_switch_adds_exactly_what_the_table_says() {
+        let (off, on) = (offered_algorithms(false), offered_algorithms(true));
+        for (kind, off, on) in [
+            (
+                AlgorithmKind::KeyExchange,
+                off.key_exchange,
+                on.key_exchange,
+            ),
+            (AlgorithmKind::HostKey, off.host_key, on.host_key),
+            (AlgorithmKind::Cipher, off.cipher, on.cipher),
+            (AlgorithmKind::Mac, off.mac, on.mac),
+        ] {
+            let mut added: Vec<&str> = on
+                .iter()
+                .filter(|name| !off.contains(name))
+                .map(String::as_str)
+                .collect();
+            let mut table = outdated_names(|each| each.app && each.kind == kind);
+            added.sort_unstable();
+            table.sort_unstable();
+            assert_eq!(added, table, "{kind}");
+            for name in off {
+                assert!(!OUTDATED.iter().any(|each| each.name == name), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_other_libraries_leave_out_names_every_outdated_algorithm() {
+        let all = outdated_algorithms();
+        assert!(all.key_exchange.contains(&"rsa1024-sha1".to_owned()));
+        assert!(!all.key_exchange.iter().any(|name| name.contains('*')));
+        assert_eq!(all.host_key[..2], ["ssh-rsa", "ssh-dss"]);
+        for name in ["aes128-cbc", "3des-cbc", "arcfour"] {
+            assert!(all.cipher.contains(&name.to_owned()), "{name}");
+        }
+        for name in ["hmac-sha1", "hmac-sha1-96", "hmac-md5"] {
+            assert!(all.mac.contains(&name.to_owned()), "{name}");
+        }
+    }
 }

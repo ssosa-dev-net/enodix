@@ -5884,8 +5884,14 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
         unencrypted: [...d.querySelectorAll("[data-job-host]")]
           .filter((r) => r.querySelector("[data-job-unencrypted]"))
           .map((r) => r.dataset.jobHost),
+        legacy: d.querySelector("[data-job-legacy-crypto-hosts]")?.textContent.trim() ?? "",
       };
     })()`);
+    if (plan.legacy !== "jobs-odd")
+      fail(`the hosts with legacy crypto on: ${json(plan)}`);
+    step(
+      "a script job's pre-flight names the hosts with Legacy crypto on (#496)",
+    );
     const targets = [
       "Jobs/jobs-odd.yaml",
       "Jobs/jobs-r1.yaml",
@@ -10977,7 +10983,7 @@ async function jobs({
   );
   writeFileSync(
     join(folder, "jobs-odd.yaml"),
-    "address: 127.0.0.1\nplatform: toaster\n",
+    "address: 127.0.0.1\nplatform: toaster\nlegacy_crypto: true\n",
   );
   writeFileSync(
     snippetsFile,

@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::import::is_secret_name;
 use crate::names;
-use crate::session::DEFAULT_SSH_PORT;
+use crate::policy;
+use crate::session::{outdated_algorithms, AlgorithmLists, DEFAULT_SSH_PORT};
 use crate::workspace::{
     CustomField, Encoding, Environment, FlowControl, Folder, HostId, Interval, LogTimeZone, Parity,
     Problem, Protocol, ResolvedHost, TerminalType, Workspace,
@@ -94,6 +95,41 @@ pub struct InventoryExport {
     /// The files of the workspace that could not be loaded (whatever the
     /// limit): what they define is missing from the export.
     pub problems: Vec<Problem>,
+    /// Where this computer's policy forbids outdated algorithms (#176): the
+    /// ones an SSH library of a script has to leave out, for the Python
+    /// package to hand on (#496). Absent without such a policy. It keeps
+    /// nobody from connecting with them in another way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forbidden_algorithms: Option<ExportedAlgorithms>,
+}
+
+/// SSH algorithms by kind, as named on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportedAlgorithms {
+    pub key_exchange: Vec<String>,
+    pub host_key: Vec<String>,
+    pub cipher: Vec<String>,
+    pub mac: Vec<String>,
+}
+
+fn forbidden_algorithms() -> Option<ExportedAlgorithms> {
+    policy::in_force()
+        .legacy_crypto(false)
+        .is_forbidden()
+        .then(|| {
+            let AlgorithmLists {
+                key_exchange,
+                host_key,
+                cipher,
+                mac,
+            } = outdated_algorithms();
+            ExportedAlgorithms {
+                key_exchange,
+                host_key,
+                cipher,
+                mac,
+            }
+        })
 }
 
 /// Which workspace the export comes from.
@@ -317,6 +353,7 @@ pub fn export_within(
         hosts,
         folders,
         problems: workspace.problems().to_vec(),
+        forbidden_algorithms: forbidden_algorithms(),
     })
 }
 

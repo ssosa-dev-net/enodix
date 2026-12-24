@@ -23,7 +23,7 @@ boundary:
 
 | Way round                                                                                                      | Why the policy cannot stop it                                                                                                                                                                 |
 | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself.                                                                                               |
+| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself (see [Python scripts](#python-scripts)).                                                                                               |
 | An older enodix                                                                                                | Versions before this one do not know about policies.                                                                                                                                          |
 | A changed enodix                                                                                               | The source is public. The Windows installer installs for one user and needs no administrator, and there is a portable zip and an AppImage, so users can replace the program they run.         |
 | A debugger, or a program that starts enodix with fewer rights than the user has, so that it cannot read the file | The program runs as the user, who can change it while it runs.                                                                                                                                 |
@@ -109,6 +109,18 @@ Write one setting on each line, as `key: word`.
 offer SHA-2, also while outdated algorithms are forbidden. Use Ed25519 or ECDSA
 login keys to rule that out.
 
+### Python scripts
+
+Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
+Paramiko, Netmiko and the NAPALM drivers that go through Netmiko (`ios`,
+`nxos_ssh`, `iosxr`) to leave the outdated algorithms out, for scripts that use its Nornir inventory and for **Fill in
+from devices** (there for `eos` too). NAPALM gets it only for the hosts whose
+login the inventory gives NAPALM; a script that gives NAPALM a login of its own
+adds it itself. That keeps an ordinary script to the rule by itself. It does
+not stop a script that connects in another way or takes the option out again,
+and it does not cover scrapli or NAPALM's other drivers
+([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
+
 ## Check a file before you roll it out
 
 ```sh
@@ -153,7 +165,8 @@ there without a file, enodix looks twice each time it starts, and every
 Nothing of the user's own is changed. A workspace's files stay as they are,
 because colleagues may share them who have no policy, and so do the user's
 preferences. Both count again when the policy goes. `enodix-cli inventory` goes
-on printing what the workspace says.
+on printing what the workspace says, and adds the outdated algorithms that the
+policy forbids (`forbidden_algorithms`).
 
 ## When something is wrong with the file
 
