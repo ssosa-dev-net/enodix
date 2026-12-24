@@ -377,7 +377,7 @@ its steps in place of the text:
   you still see what they will do first, and always on production hosts you
   are asked to confirm. The editor cannot run them.
 - Unsaved edits to steps count like any unsaved change: closing the tab,
-  quitting or opening another workspace asks first.
+  quitting, opening another workspace or a layout asks first.
 
 **Save** (or Ctrl+S) writes the snippet to the workspace. Closing the tab
 with unsaved changes asks first. A snippet needs a name and some text or

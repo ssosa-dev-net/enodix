@@ -1,7 +1,7 @@
 <script lang="ts">
   // Unsaved edits in the host editor or a snippet editor (#10), before they
-  // would be left: closing the tab, showing another host, quitting or
-  // opening another workspace. Save writes them, Discard drops them, Cancel stays.
+  // would be left: closing the tab, showing another host, quitting,
+  // opening another workspace or a layout. Save writes them, Discard drops them, Cancel stays.
   import { onMount } from "svelte";
   import { unsaved } from "./hostDrafts.svelte";
   import { inventory } from "./inventory.svelte";
