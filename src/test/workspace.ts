@@ -23,7 +23,6 @@ export function workspaceView(
     },
     roles: [],
     host_roles: {},
-    reconnecting_hosts: [],
     host_safety: {},
     filters: [],
     highlight_rules: [],

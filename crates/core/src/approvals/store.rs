@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::recorded::Recorded;
 use crate::known_hosts::{self, Reader, SaveLock};
 
 /// How long a save, or a look-up that meets one just putting its file in
@@ -45,6 +46,8 @@ const GIVEN: &str = "given";
 #[derive(Clone)]
 pub(crate) struct ApprovalFile {
     store: Store,
+    /// Where its changes are recorded, if anywhere (#495).
+    recorded: Option<Recorded>,
 }
 
 #[derive(Clone)]
@@ -59,6 +62,7 @@ impl ApprovalFile {
     pub(crate) fn in_file(file: PathBuf) -> Self {
         Self {
             store: Store::File(file.into()),
+            recorded: None,
         }
     }
 
@@ -66,7 +70,15 @@ impl ApprovalFile {
     pub(crate) fn in_memory() -> Self {
         Self {
             store: Store::Memory(Arc::default()),
+            recorded: None,
         }
+    }
+
+    /// The same, its changes told to `recorded`.
+    #[must_use]
+    pub(crate) fn with_record(mut self, recorded: Recorded) -> Self {
+        self.recorded = Some(recorded);
+        self
     }
 
     /// The file's full path, for the user.
@@ -89,18 +101,31 @@ impl ApprovalFile {
 
     /// Changes what is kept with `change`, alone with the file from reading
     /// it to writing it. Nothing is written when the file cannot be read,
-    /// when `change` fails or when it changed nothing.
+    /// when `change` fails or when it changed nothing. What did change is
+    /// recorded, once others can change the file again.
     pub(crate) fn update<T>(
         &self,
         change: impl FnOnce(&mut Document) -> io::Result<T>,
     ) -> io::Result<T> {
+        let (answer, before, after) = self.change(change)?;
+        if let Some(recorded) = &self.recorded {
+            recorded.changed(&before, &after);
+        }
+        Ok(answer)
+    }
+
+    /// [`Self::update`]: also what was kept before, and what is after.
+    fn change<T>(
+        &self,
+        change: impl FnOnce(&mut Document) -> io::Result<T>,
+    ) -> io::Result<(T, Document, Document)> {
         match &self.store {
             Store::Memory(kept) => {
                 let mut kept = locked(kept);
                 let mut document = kept.clone();
                 let answer = change(&mut document)?;
-                *kept = document;
-                Ok(answer)
+                let before = std::mem::replace(&mut *kept, document.clone());
+                Ok((answer, before, document))
             }
             Store::File(file) => {
                 let _alone = SaveLock::take(file, SAVE_WAIT)?;
@@ -112,7 +137,7 @@ impl ApprovalFile {
                         serde_json::to_string_pretty(&document.0).map_err(io::Error::other)?;
                     known_hosts::write_atomically(file, &text)?;
                 }
-                Ok(answer)
+                Ok((answer, kept, document))
             }
         }
     }
@@ -153,6 +178,16 @@ impl Document {
     /// The names of the lists (or anything else) at the top of the file.
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+
+    /// What is in `list`, each with its [`Entry::id`].
+    pub(super) fn values(&self, list: &str) -> impl Iterator<Item = (String, &Value)> {
+        let values = self.0.get(list).and_then(Value::as_array);
+        let list = list.to_owned();
+        values
+            .into_iter()
+            .flatten()
+            .map(move |value| (identity(&list, value), value))
     }
 
     /// The approvals in `list`, oldest first; an error when one does not

@@ -24,7 +24,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::approvals::{ApprovalFile, Document};
+use crate::approvals::{ApprovalFile, ApprovalKind, Document, Recorded};
+use crate::logging::ActionRecord;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "agent_forwarding.json";
@@ -103,6 +104,15 @@ impl AgentApprovals {
         }
     }
 
+    /// The same approvals, each one given through this handle (and its
+    /// clones) told to `record` (#495).
+    #[must_use]
+    pub fn with_record(self, record: ActionRecord) -> Self {
+        Self {
+            kept: self.kept.with_record(record, ApprovalKind::AgentForwarding),
+        }
+    }
+
     /// Whether the user always forwards the agent for `key`.
     pub fn approved(&self, key: &AgentForwardingKey) -> bool {
         self.kept.contains(key)
@@ -151,6 +161,11 @@ impl<K> KeptKeys<K> {
             file,
             keys: PhantomData,
         }
+    }
+
+    /// The same, told to `record` as approvals of `kind`.
+    pub(super) fn with_record(self, record: ActionRecord, kind: ApprovalKind) -> Self {
+        Self::with(self.file.with_record(Recorded::new(record, vec![kind])))
     }
 
     pub(super) fn file(&self) -> &ApprovalFile {

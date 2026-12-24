@@ -63,7 +63,6 @@ const WORKSPACE = {
   },
   host_safety: {},
   host_roles: {},
-  reconnecting_hosts: [],
 };
 
 beforeEach(() => {
