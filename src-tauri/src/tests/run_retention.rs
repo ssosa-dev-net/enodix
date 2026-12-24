@@ -94,3 +94,49 @@ fn runs_older_than_the_days_kept_go_once_the_preference_is_saved_and_at_each_ope
     until_listed(&app, &[&of_the_job]);
     app.workspace_answers();
 }
+
+/// A run that grew old while the app stayed open goes as the next job ends.
+#[test]
+fn a_job_that_ends_deletes_the_runs_grown_old_since() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    workspace(&root);
+    // Nothing listens there: the job ends at once, its host failed.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    fs::write(
+        root.join("r1.yaml"),
+        format!("address: 127.0.0.1\nport: {port}\nplatform: frr\ncredential_profile: lab\n"),
+    )
+    .unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    app.call(
+        "profile_save",
+        json!({ "previous": null, "draft": {
+            "name": "lab",
+            "username": "admin",
+            "auth": { "kind": "password", "password": "s3cret" },
+        } }),
+    );
+    let mut preferences = app.call("preferences_get", json!({}));
+    preferences["runKeepDays"] = json!(30);
+    app.call("preferences_save", json!({ "preferences": preferences }));
+    let old = old_run(&app, "Other");
+
+    let plan = app.call(
+        "job_plan",
+        json!({
+            "target": { "kind": "folder", "path": "" },
+            "step": { "kind": "snippet", "name": "Show", "answers": {}, "carryOn": false },
+        }),
+    );
+    let started = app.call(
+        "job_start",
+        json!({ "plan": plan["id"], "confirmedProduction": [], "label": "all" }),
+    );
+    let run = started["run"].as_str().unwrap().to_string();
+    assert_ne!(run, old);
+    until_listed(&app, &[&run]);
+}

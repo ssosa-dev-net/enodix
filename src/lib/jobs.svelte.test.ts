@@ -2,7 +2,8 @@
 // its host's retention (#357) is kept per host, live only.
 
 import { expect, test } from "vitest";
-import { apply, type LiveJob } from "./jobs.svelte";
+import { apply, liveJobs, startLiveJobs, type LiveJob } from "./jobs.svelte";
+import { fakeShell } from "../test/shell";
 
 function job(): LiveJob {
   return {
@@ -46,4 +47,13 @@ test("a backup's retention note is kept for its host", () => {
   expect(live.retention).toEqual({
     "Site/r1.yaml": "The workspace asks to keep only 1 version: not approved",
   });
+});
+
+test("the lists of runs are read again once runs were deleted by age", async () => {
+  const shell = fakeShell();
+  shell.answer("jobs_live", () => []);
+  await startLiveJobs();
+  const before = liveJobs.revision;
+  await shell.emit("runs-deleted", 3);
+  expect(liveJobs.revision).toBe(before + 1);
 });

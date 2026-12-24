@@ -71,14 +71,11 @@ impl RunStore {
 
     /// Deletes the runs, of every workspace, that ended more than `days`
     /// days ago (0: none), but for those that stay whatever their age (see
-    /// the module). `open` are the saved jobs of the open workspace.
+    /// the module). `open` are the saved jobs of the open workspace. What
+    /// an earlier deletion could not finish is finished whatever `days` is.
     pub fn delete_older_than(&self, days: u32, open: Option<&KnownJobs>) -> DeletedRuns {
         let mut done = DeletedRuns::default();
-        if days == 0 {
-            return done;
-        }
         for workspace in self.workspaces() {
-            self.finish_deleting(&workspace);
             for run in self.older_than(&workspace, days, open) {
                 match self.set_aside(&workspace, &run) {
                     Ok(()) => done.deleted += 1,
@@ -87,7 +84,7 @@ impl RunStore {
                     Err(error) => done.failed.push(error.to_string()),
                 }
             }
-            self.finish_deleting(&workspace);
+            self.finish_deleting(&workspace, &mut done.failed);
         }
         done
     }
@@ -112,6 +109,9 @@ impl RunStore {
         let (Some(cutoff), true) = (cutoff, days > 0) else {
             return Vec::new();
         };
+        // Asked before the list is read: a run that ends in between is
+        // listed without its end, as old as its start.
+        let running: BTreeSet<String> = self.running(workspace).into_iter().collect();
         let Ok(list) = self.list(workspace) else {
             return Vec::new();
         };
@@ -127,7 +127,6 @@ impl RunStore {
         );
         kept.extend((0..runs.len()).filter(|&at| !old(&runs[at])));
         keep_refusals(&runs, &mut kept);
-        let running: BTreeSet<String> = self.running(workspace).into_iter().collect();
         (0..runs.len())
             .rev()
             .filter(|at| !kept.contains(at))
@@ -151,15 +150,21 @@ impl RunStore {
     }
 
     /// Deletes the folders of `workspace` that [`Self::set_aside`] left.
-    /// One that cannot be deleted now is tried again the next time.
-    fn finish_deleting(&self, workspace: &str) {
+    /// One that cannot be deleted now is said in `failed` and tried again
+    /// the next time.
+    fn finish_deleting(&self, workspace: &str, failed: &mut Vec<String>) {
         for entry in fs::read_dir(self.root.join(workspace))
             .into_iter()
             .flatten()
             .flatten()
         {
             if entry.file_name().to_string_lossy().starts_with(DELETED) {
-                let _ = fs::remove_dir_all(entry.path());
+                match fs::remove_dir_all(entry.path()) {
+                    // Another process finishes it.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => failed.push(io_error(&entry.path())(error).to_string()),
+                    Ok(()) => {}
+                }
             }
         }
     }
@@ -200,13 +205,20 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         return kept;
     };
     for job in jobs {
-        // A run does not say which saved job it was. The closest match
-        // counts: a job whose folder moved since has only runs on the old
-        // one, and its answers may have been changed at pre-flight.
+        // A run does not say which saved job it was. One that fits several
+        // is the closest one's (`own`), so that a job that asks for its
+        // answers does not take the run of another that holds them. Else the
+        // next best counts: a job whose folder moved since has only runs on
+        // the old one, and its answers may have been changed at pre-flight.
         let work = |run: &StoredRun| same_work(&run.step, &job.step);
         let target = |run: &StoredRun| work(run) && run.target == job.target;
-        let answers = |run: &StoredRun| target(run) && has_answers(&run.step, &job.step);
-        let _ = keep_newest(runs, &mut kept, answers)
+        let own = |run: &StoredRun| {
+            let fits = fit(run, job);
+            fits.is_some() && jobs.iter().all(|other| fit(run, other) <= fits)
+        };
+        let answers = |run: &StoredRun| fit(run, job).is_some();
+        let _ = keep_newest(runs, &mut kept, own)
+            || keep_newest(runs, &mut kept, answers)
             || keep_newest(runs, &mut kept, target)
             || keep_newest(runs, &mut kept, work);
     }
@@ -227,20 +239,31 @@ fn keep_newest(
     newest.is_some()
 }
 
-/// Whether a run of `step` had every answer the saved job's `wanted` holds
-/// (a saved job holds no secret one, and neither does a kept run).
-fn has_answers(step: &JobStep, wanted: &JobStep) -> bool {
-    match (step, wanted) {
-        (
-            JobStep::Snippet { answers, .. },
-            JobStep::Snippet {
-                answers: wanted, ..
-            },
-        ) => wanted
-            .iter()
-            .all(|(name, value)| answers.get(name) == Some(value)),
-        _ => true,
+/// How closely `run` fits the saved job `job`: with its step, its target and
+/// every answer it holds, how many those are, and whether the run carried on
+/// after errors as the job says. `None`: it is not a run of it as saved.
+/// (Neither holds a secret answer.)
+fn fit(run: &StoredRun, job: &SavedJob) -> Option<(usize, bool)> {
+    if run.target != job.target || !same_work(&run.step, &job.step) {
+        return None;
     }
+    let (
+        JobStep::Snippet {
+            answers, carry_on, ..
+        },
+        JobStep::Snippet {
+            answers: wanted,
+            carry_on: wanted_carry_on,
+            ..
+        },
+    ) = (&run.step, &job.step)
+    else {
+        return Some((0, true));
+    };
+    wanted
+        .iter()
+        .all(|(name, value)| answers.get(name) == Some(value))
+        .then_some((wanted.len(), carry_on == wanted_carry_on))
 }
 
 /// Adds to `kept` the runs that say whether a schedule is held for a

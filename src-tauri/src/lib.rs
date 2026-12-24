@@ -3760,9 +3760,6 @@ fn delete_old_runs(app: &AppHandle) {
             return;
         };
         let days = preferred.lock().run_keep_days;
-        if days == 0 {
-            return;
-        }
         let old = runs.0.delete_older_than(days, known_jobs(&app).as_ref());
         for error in &old.failed {
             eprintln!("an old job run could not be deleted: {error}");

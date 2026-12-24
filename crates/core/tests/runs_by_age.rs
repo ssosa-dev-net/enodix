@@ -207,6 +207,24 @@ fn a_saved_job_is_told_by_its_answers_and_found_after_its_folder_moved() {
     assert_eq!(kept.left(WS), set(&[&one, &two, &moved]));
 }
 
+/// A job that asks for its answers fits every run of its snippet; one that
+/// holds them is the closer fit, and does not cost the first its own run.
+#[test]
+fn a_job_that_asks_for_its_answers_keeps_its_own_newest_run() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "Asks:\n  snippet: port\n  folder: Site\n\
+         Two:\n  snippet: port\n  answers:\n    port: '2'\n  folder: Site\n",
+    );
+    kept.run(70, &snippet("port", &[("port", "7")]));
+    let asks = kept.run(60, &snippet("port", &[("port", "1")]));
+    kept.run(50, &snippet("port", &[("port", "2")]));
+    let two = kept.run(40, &snippet("port", &[("port", "2")]));
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+    assert_eq!(kept.left(WS), set(&[&asks, &two]));
+}
+
 /// Another workspace's runs go too, but which jobs it has saved is not
 /// known: the newest run of everything run there stays. The same for a
 /// workspace whose jobs file cannot be read (a merge left half done).
@@ -261,7 +279,8 @@ fn a_deletion_cut_short_is_finished_the_next_time() {
     fs::rename(kept.folder(WS, &run), &aside).unwrap();
     fs::remove_file(aside.join(RUN_FILE)).unwrap();
     assert!(kept.left(WS).is_empty());
-    kept.delete(None);
+    // Even with the setting turned off since.
+    kept.store.delete_older_than(0, None);
     assert!(!aside.exists());
 }
 
