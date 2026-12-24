@@ -380,9 +380,11 @@ its steps in place of the text:
   quitting or opening another workspace asks first.
 
 **Save** (or Ctrl+S) writes the snippet to the workspace. Closing the tab
-with unsaved changes asks first. A snippet needs a name and some text or steps. Saving rewrites
-`_snippets.yaml` in the app's own layout: the other snippets stay, but
-comments in the file do not.
+with unsaved changes asks first. A snippet needs a name and some text or
+steps. Saving changes only that snippet's lines of `_snippets.yaml`: the
+other snippets and the file's comments stay as they are, and if a comment
+would go, the app asks first
+([Comments](inventory.md#comments-and-keys-the-app-does-not-know)).
 
 Snippets are stored in `_snippets.yaml` at the workspace root. You can edit
 the file by hand, too:

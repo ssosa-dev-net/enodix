@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
+import { lostWords, mayGo, type LostComments } from "./lostComments.svelte";
 import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
@@ -1113,13 +1114,44 @@ export function openLogFolder(
   return invoke("logs_open_folder", { workspace, id });
 }
 
+/**
+ * Calls `command`, which edits the workspace. The core refuses one that
+ * would remove comments from a file, and says which: the user is asked, and
+ * the same edit is made once they may go, or fails with nothing saved (#533).
+ * It fails too if the workspace changed meanwhile (a git pull) or another was
+ * opened: the edit holds what the window showed before that.
+ */
+async function editing<T>(
+  command: string,
+  args: { workspace: WorkspaceRoot } & Record<string, unknown>,
+): Promise<T> {
+  for (;;) {
+    try {
+      return await invoke<T>(command, args);
+    } catch (refused) {
+      const { losesComments: lost, askedAt } = (refused ?? {}) as {
+        losesComments?: LostComments[];
+        askedAt?: { root: string; revision: number };
+      };
+      if (!lost) throw refused;
+      if (!(await mayGo(lost)))
+        throw `Nothing was saved: the change would remove ${lostWords(lost)}.`;
+      await invoke("comments_let_go", {
+        workspace: args.workspace,
+        lost,
+        askedAt,
+      });
+    }
+  }
+}
+
 /** Returns the new folder's path. */
 export function createFolder(
   workspace: WorkspaceRoot,
   parent: string,
   name: string,
 ) {
-  return invoke<Edited<string>>("folder_create", { workspace, parent, name });
+  return editing<Edited<string>>("folder_create", { workspace, parent, name });
 }
 
 /** Returns the folder's new path. */
@@ -1128,7 +1160,7 @@ export function renameFolder(
   path: string,
   name: string,
 ) {
-  return invoke<Relocated<string>>("folder_rename", { workspace, path, name });
+  return editing<Relocated<string>>("folder_rename", { workspace, path, name });
 }
 
 /** Returns the folder's new path. */
@@ -1137,7 +1169,7 @@ export function moveFolder(
   path: string,
   parent: string,
 ) {
-  return invoke<Relocated<string>>("folder_move", { workspace, path, parent });
+  return editing<Relocated<string>>("folder_move", { workspace, path, parent });
 }
 
 /**
@@ -1149,7 +1181,7 @@ export function deleteFolder(
   path: string,
   withContents: boolean,
 ) {
-  return invoke<FolderDeleted>("folder_delete", {
+  return editing<FolderDeleted>("folder_delete", {
     workspace,
     path,
     deletion: withContents ? "withContents" : "ifEmpty",
@@ -1161,7 +1193,7 @@ export function setFolderDescription(
   path: string,
   description: string,
 ) {
-  return invoke<Edited<null>>("folder_set_description", {
+  return editing<Edited<null>>("folder_set_description", {
     workspace,
     path,
     description: description.trim() === "" ? null : description,
@@ -1174,7 +1206,7 @@ export function saveFolderSettings(
   path: string,
   settings: Settings,
 ) {
-  return invoke<Edited<null>>("folder_save_settings", {
+  return editing<Edited<null>>("folder_save_settings", {
     workspace,
     path,
     settings,
@@ -1186,7 +1218,7 @@ export function setFolderTags(
   path: string,
   tags: string[],
 ) {
-  return invoke<Edited<null>>("folder_set_tags", { workspace, path, tags });
+  return editing<Edited<null>>("folder_set_tags", { workspace, path, tags });
 }
 
 /** The settings that apply to a host or folder, with their origins. */
@@ -1729,16 +1761,16 @@ export function importCsv(
 
 /** Returns the host's new id. */
 export function renameHost(workspace: WorkspaceRoot, id: string, name: string) {
-  return invoke<Relocated<string>>("host_rename", { workspace, id, name });
+  return editing<Relocated<string>>("host_rename", { workspace, id, name });
 }
 
 /** Returns the host's new id. */
 export function moveHost(workspace: WorkspaceRoot, id: string, folder: string) {
-  return invoke<Relocated<string>>("host_move", { workspace, id, folder });
+  return editing<Relocated<string>>("host_move", { workspace, id, folder });
 }
 
 export function deleteHost(workspace: WorkspaceRoot, id: string) {
-  return invoke<Edited<null>>("host_delete", { workspace, id });
+  return editing<Edited<null>>("host_delete", { workspace, id });
 }
 
 // --- Several hosts at once (#147; see `enodix_core::workspace::bulk`) ---
@@ -1811,7 +1843,7 @@ export function writeSetting(
   ids: string[],
   setting: SettingEdit,
 ) {
-  return invoke<Edited<SettingWritten>>("hosts_setting_write", {
+  return editing<Edited<SettingWritten>>("hosts_setting_write", {
     workspace,
     ids,
     setting,
@@ -1824,7 +1856,7 @@ export function moveHosts(
   ids: string[],
   folder: string,
 ) {
-  return invoke<Relocated<HostFailure[]>>("hosts_move", {
+  return editing<Relocated<HostFailure[]>>("hosts_move", {
     workspace,
     ids,
     folder,
@@ -1832,12 +1864,12 @@ export function moveHosts(
 }
 
 export function deleteHosts(workspace: WorkspaceRoot, ids: string[]) {
-  return invoke<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
+  return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
 }
 
 /** Saves a host's fields (not its name or place: see rename and move). */
 export function saveHost(workspace: WorkspaceRoot, host: Host) {
-  return invoke<Edited<null>>("host_save", { workspace, host });
+  return editing<Edited<null>>("host_save", { workspace, host });
 }
 
 /** The hosts matching every word of `query`, best first. */
@@ -1869,11 +1901,11 @@ export function exportHostsTo(
 
 /** Saves a filter, replacing the one of the same name. */
 export function saveFilter(workspace: WorkspaceRoot, filter: SavedFilter) {
-  return invoke<Edited<null>>("filter_save", { workspace, filter });
+  return editing<Edited<null>>("filter_save", { workspace, filter });
 }
 
 export function deleteFilter(workspace: WorkspaceRoot, name: string) {
-  return invoke<Edited<null>>("filter_delete", { workspace, name });
+  return editing<Edited<null>>("filter_delete", { workspace, name });
 }
 
 /** What to highlight in each line, by the open workspace's rules. */
@@ -1892,7 +1924,7 @@ export function saveHighlightRule(
   previous: string | null,
   rule: HighlightRule,
 ) {
-  return invoke<Edited<null>>("highlight_rule_save", {
+  return editing<Edited<null>>("highlight_rule_save", {
     workspace,
     previous,
     rule,
@@ -1901,7 +1933,7 @@ export function saveHighlightRule(
 
 /** Deletes a workspace rule, or a built-in rule's changes. */
 export function deleteHighlightRule(workspace: WorkspaceRoot, name: string) {
-  return invoke<Edited<null>>("highlight_rule_delete", { workspace, name });
+  return editing<Edited<null>>("highlight_rule_delete", { workspace, name });
 }
 
 /**
@@ -1923,7 +1955,7 @@ export function savePlatform(
   opened: PlatformDefinition | null,
   definition: PlatformDefinition,
 ) {
-  return invoke<Edited<SavedPlatform>>("platform_save", {
+  return editing<Edited<SavedPlatform>>("platform_save", {
     workspace,
     opened,
     definition,
@@ -1932,7 +1964,7 @@ export function savePlatform(
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
 export function deletePlatform(workspace: WorkspaceRoot, name: string) {
-  return invoke<Edited<null>>("platform_delete", { workspace, name });
+  return editing<Edited<null>>("platform_delete", { workspace, name });
 }
 
 /** The snippets with every word of `query` in their name, group or text. */
@@ -1946,11 +1978,15 @@ export function saveSnippet(
   previous: string | null,
   snippet: Snippet,
 ) {
-  return invoke<Edited<null>>("snippet_save", { workspace, previous, snippet });
+  return editing<Edited<null>>("snippet_save", {
+    workspace,
+    previous,
+    snippet,
+  });
 }
 
 export function deleteSnippet(workspace: WorkspaceRoot, name: string) {
-  return invoke<Edited<null>>("snippet_delete", { workspace, name });
+  return editing<Edited<null>>("snippet_delete", { workspace, name });
 }
 
 /**
@@ -1962,7 +1998,7 @@ export function saveJob(
   previous: string | null,
   job: SavedJob,
 ) {
-  return invoke<Edited<string | null>>("saved_job_save", {
+  return editing<Edited<string | null>>("saved_job_save", {
     workspace,
     previous,
     job,
@@ -1971,7 +2007,10 @@ export function saveJob(
 
 /** Deletes a saved job; the result: its schedules removed too (#329). */
 export function deleteJob(workspace: WorkspaceRoot, name: string) {
-  return invoke<Edited<string | null>>("saved_job_delete", { workspace, name });
+  return editing<Edited<string | null>>("saved_job_delete", {
+    workspace,
+    name,
+  });
 }
 
 /**

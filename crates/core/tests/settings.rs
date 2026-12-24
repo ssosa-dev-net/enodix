@@ -1109,7 +1109,7 @@ fn saving_a_folders_settings_keeps_what_could_not_be_used_as_written() {
         "environment: Production\n",
         "keepalive: 30s\n",
         "  parity: sometimes\n",
-        "  odd:\n  - 1\n",
+        "  odd: [1]\n",
         "  baud_rate: 19200\n",
         "jump_host: gw.yaml\n",
     ] {

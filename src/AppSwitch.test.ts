@@ -9,7 +9,9 @@ import App from "./App.svelte";
 import { leftBehind } from "./lib/leftBehind.svelte";
 import { inventory, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
+import { lostComments } from "./lib/lostComments.svelte";
 import { preferences, type SideView } from "./lib/preferences.svelte";
+import { deleteSnippet } from "./lib/workspace";
 import {
   opened,
   fakeShell,
@@ -18,7 +20,7 @@ import {
   type FakeShell,
   type SessionChannels,
 } from "./test/shell";
-import { workspaceView } from "./test/workspace";
+import { rootAt, workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
 Element.prototype.scrollIntoView = () => {};
@@ -108,6 +110,7 @@ afterEach(async () => {
   if (shown) await unmount(shown);
   shown = null;
   leftBehind.current = null;
+  lostComments.current?.answer(false);
   preferences.current = DEFAULTS;
   setWorkspace(null);
 });
@@ -376,6 +379,34 @@ test("the question about a snippet closes with its workspace, the session stays"
     "Closed with the workspace site-a: the question about the snippet Show VLAN.",
   );
   expect(find('[data-tab="1"]')).not.toBeNull();
+});
+
+test("the question about lost comments closes with its workspace, and nothing is saved", async () => {
+  await start("hosts");
+  shell.answer("snippet_delete", () => {
+    throw {
+      losesComments: [{ file: "_snippets.yaml", comments: ["# ask Kim"] }],
+      askedAt: { root: A, revision: 0 },
+    };
+  });
+  // The window asks while the other workspace is still being read.
+  let read!: (workspace: ReturnType<typeof view>) => void;
+  shell.answer("workspace_open", () => new Promise((done) => (read = done)));
+  await switchToB();
+  const deleted = deleteSnippet(rootAt(A), "vlan");
+  deleted.catch(() => {});
+  await settled();
+  expect(find("[data-lost-comments]")).not.toBeNull();
+
+  read(view(B));
+  await settled();
+
+  expect(find("[data-lost-comments]")).toBeNull();
+  expect(notice()).toContain(
+    "Closed with the workspace site-a: the question whether a comment from _snippets.yaml may go.",
+  );
+  await expect(deleted).rejects.toContain("Nothing was saved");
+  expect(shell.called("comments_let_go")).toEqual([]);
 });
 
 test("the form of a profile closes with its workspace", async () => {

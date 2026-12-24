@@ -546,7 +546,7 @@ fn a_rule_with_a_broken_pattern_can_be_turned_off_in_the_app() {
     assert_eq!(
         read(temp.path(), HIGHLIGHTS_FILE),
         "broken:
-  pattern: Gi(
+  pattern: 'Gi('
   color: red
   enabled: false
 "

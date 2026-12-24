@@ -309,7 +309,21 @@ fn anchors_and_tags_of_the_file_do_not_get_in_the_way() {
         read(temp.path(), "r1.yaml"),
         format!(
             "address: 10.0.0.1\nvendor: cisco\n\
-             custom:\n  asn: 65000.10\n  peer: 65000.10\n  held: written0n0n\n{own}"
+             custom:\n  asn: &asn 65000.10\n  peer: *asn\n  held: written0n0n\n{own}"
+        )
+    );
+    assert_in_step(&temp, &mut workspace);
+
+    // The anchor's own value cannot be changed where it stands: `peer` would
+    // change too. The file is written anew, with what each of them holds.
+    let mut host = workspace.host(&r1()).unwrap().clone();
+    host.custom[0].value = "65001".into();
+    workspace.write_host(&host).unwrap();
+    assert_eq!(
+        read(temp.path(), "r1.yaml"),
+        format!(
+            "address: 10.0.0.1\nvendor: cisco\n\
+             custom:\n  asn: '65001'\n  peer: 65000.10\n  held: written0n0n\n{own}"
         )
     );
     assert_in_step(&temp, &mut workspace);
@@ -329,7 +343,7 @@ fn a_value_that_needs_its_tag_does_not_cost_the_settings_beside_it() {
     assert_eq!(
         read(temp.path(), "r1.yaml"),
         "address: 10.0.0.1\nport: 0x16\nlogging: False\ndescription: edited\n\
-         custom:\n  v: 5.0\n  w: 1.50\n"
+         custom:\n  v: !!float 5\n  w: !!float 1.50\n"
     );
     assert_eq!(workspace.host(&r1()).unwrap().settings.port, Some(22));
     assert_in_step(&temp, &mut workspace);

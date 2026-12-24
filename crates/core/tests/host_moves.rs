@@ -177,7 +177,7 @@ fn renaming_a_jump_host_rewrites_the_settings_that_name_it_and_nothing_else() {
     );
     assert_eq!(
         read(&root, "Sites/Madrid/r2.yaml"),
-        R2.replace("'Bastion.yaml'", "gw.yaml")
+        R2.replace("Bastion.yaml", "gw.yaml")
     );
     untouched_but(
         &root,
@@ -326,7 +326,7 @@ Mid:
 }
 
 #[test]
-fn a_reference_on_no_line_of_its_own_is_rewritten_with_the_whole_file() {
+fn a_reference_on_no_line_of_its_own_is_rewritten_too() {
     let mut files = lab_files();
     files.push((
         "Lab/flow.yaml",
@@ -339,7 +339,7 @@ fn a_reference_on_no_line_of_its_own_is_rewritten_with_the_whole_file() {
     assert!(moved.rewritten.contains(&"Lab/flow.yaml".to_string()));
     assert_eq!(
         read(&root, "Lab/flow.yaml"),
-        "address: 10.2.0.3\njump_host: gw.yaml\n"
+        "{address: 10.2.0.3, jump_host: gw.yaml}\n"
     );
     assert_eq!(chain(&workspace, "Lab/flow.yaml"), ["gw.yaml"]);
 }

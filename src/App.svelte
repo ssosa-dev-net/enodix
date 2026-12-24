@@ -19,6 +19,12 @@
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmJoin from "./lib/ConfirmJoin.svelte";
   import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
+  import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
+  import {
+    letNoneGo,
+    lostComments,
+    lostWords,
+  } from "./lib/lostComments.svelte";
   import ConfirmSwitch from "./lib/ConfirmSwitch.svelte";
   import ConfirmOpenFolder from "./lib/ConfirmOpenFolder.svelte";
   import ConfirmQuit from "./lib/ConfirmQuit.svelte";
@@ -2193,6 +2199,10 @@
         closing.push(`the question about the address of ${view.host.name}`);
     }
     if (asking) closing.push(`the question about the snippet ${asking.name}`);
+    if (lostComments.current)
+      closing.push(
+        `the question whether ${lostWords(lostComments.current.lost)} may go`,
+      );
     return [...closing, ...openForms()];
   }
 
@@ -2211,6 +2221,7 @@
     savingLayout = null;
     inventory.dialog = null;
     inventory.palette = false;
+    letNoneGo();
     forgetProfiles();
   }
 
@@ -2991,6 +3002,7 @@
     const busy =
       inventory.dialog ||
       inventory.palette ||
+      lostComments.current ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
@@ -3841,6 +3853,15 @@
       onclose={() => (inventory.dialog = null)}
     />
   {/key}
+{/if}
+
+{#if lostComments.current}
+  {@const { lost, answer } = lostComments.current}
+  <ConfirmLostComments
+    {lost}
+    onremove={() => answer(true)}
+    oncancel={() => answer(false)}
+  />
 {/if}
 
 <style>

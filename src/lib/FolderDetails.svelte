@@ -64,6 +64,16 @@
     );
   }
   const hosts = $derived(countHosts(folder));
+
+  /**
+   * Saves the description typed in `box`; afterwards that shows what the
+   * file holds, which is the old one if the edit was refused.
+   */
+  async function saveDescription(box: HTMLTextAreaElement) {
+    await setFolderDescription(workspace, folder.path, box.value);
+    // Another item may be shown by now, or none.
+    if (box.isConnected) box.value = folder.description ?? "";
+  }
 </script>
 
 <div class="details" aria-label="Folder details">
@@ -249,12 +259,7 @@
         aria-label="Description"
         rows="4"
         value={folder.description ?? ""}
-        onchange={(event) =>
-          setFolderDescription(
-            workspace,
-            folder.path,
-            event.currentTarget.value,
-          )}></textarea>
+        onchange={(event) => saveDescription(event.currentTarget)}></textarea>
       <CopyButton value={folder.description ?? ""} what="description" />
     </span>
   </section>

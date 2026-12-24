@@ -452,7 +452,7 @@ fn applying_fills_empty_fields_and_replaces_typed_values_only_on_ticked_hosts() 
     let text = fs::read_to_string(workspace.root().join("Site/r2.yaml")).unwrap();
     assert_eq!(
         text,
-        "address: 10.0.0.2\nvendor: Arista\nmodel: cEOSLab\nserial_number: SN-R2\nplatform: arista_eos\nenvironment: production\nowner: noc\ncustom:\n  os_version: 4.36.0.1F\n  rack_note: by the door\n"
+        "# the core switch\naddress: 10.0.0.2\nvendor: Arista\nmodel: cEOSLab\nserial_number: SN-R2\nplatform: arista_eos\nenvironment: production\nowner: noc\ncustom:\n  os_version: 4.36.0.1F\n  rack_note: by the door\n"
     );
 }
 
