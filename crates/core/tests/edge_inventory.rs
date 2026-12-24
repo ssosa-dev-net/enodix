@@ -653,6 +653,141 @@ fn hostile_yaml_is_a_problem_at_once_not_a_hang_or_a_crash() {
     }
 }
 
+/// One file with a huge number of entries, from a broken export say, does not
+/// hold up the opening (#502): the time grew with the square of the number,
+/// and 100 000 custom fields took half a minute in a release build.
+#[test]
+fn a_file_with_very_many_entries_is_read_at_once() {
+    let many = 100_000;
+    let fields: String = (0..many).map(|n| format!("  f{n}: v{n}\n")).collect();
+    let tags: String = (0..many).map(|n| format!("  - t{n}\n")).collect();
+    let links: String = (0..many)
+        .map(|n| format!("  l{n}: https://l{n}.example\n"))
+        .collect();
+    for (what, file, text) in [
+        (
+            "custom fields",
+            "Madrid/core-r1.yaml",
+            format!("address: 10.0.0.1\ncustom:\n{fields}"),
+        ),
+        (
+            "tags of a host",
+            "Madrid/core-r1.yaml",
+            format!("address: 10.0.0.1\ntags:\n{tags}"),
+        ),
+        (
+            "tags of a folder",
+            "Madrid/_folder.yaml",
+            format!("tags:\n{tags}"),
+        ),
+        (
+            "web links",
+            "Madrid/core-r1.yaml",
+            format!("address: 10.0.0.1\ndescription: t99999\nweb_links:\n{links}"),
+        ),
+    ] {
+        let temp = workspace();
+        fs::write(temp.path().join(file), text).unwrap();
+        let started = Instant::now();
+        let workspace = open(temp.path());
+        // The window asks this of every host as it opens a workspace.
+        workspace.host_paste_safety();
+        let took = started.elapsed();
+        println!("{what}: {took:?}");
+        assert!(
+            workspace.problems().is_empty(),
+            "{what}: {:?}",
+            workspace.problems()
+        );
+        let last = if what == "custom fields" {
+            format!("v{}", many - 1)
+        } else {
+            format!("t{}", many - 1)
+        };
+        let found = workspace.search(&last, 5);
+        assert!(
+            found
+                .hits
+                .iter()
+                .any(|hit| hit.id.as_str() == "Madrid/core-r1.yaml"),
+            "{what}: {found:?}"
+        );
+        // About a second in a release build; this is a debug build, perhaps
+        // on a busy machine.
+        assert!(took < Duration::from_secs(20), "{what} took {took:?}");
+    }
+}
+
+const MB: usize = 1024 * 1024;
+
+/// `text` made `size` bytes long by a comment.
+fn padded(text: &str, size: usize) -> String {
+    let start = format!("{text}# ");
+    format!("{start}{}\n", "x".repeat(size - start.len() - 1))
+}
+
+/// A file above 4 MB is not read, whatever it holds: it is named as a
+/// problem and the rest of the workspace is there (#502). One of exactly
+/// 4 MB is read.
+#[test]
+fn a_file_above_the_size_limit_is_a_problem_of_that_file() {
+    for kind in &KINDS {
+        let temp = workspace();
+        let path = temp.path().join(kind.file);
+        fs::write(&path, padded(kind.good, 4 * MB)).unwrap();
+        let at_the_limit = open(temp.path());
+        assert_eq!(
+            problems_on(&at_the_limit, kind.file),
+            Vec::<String>::new(),
+            "{}",
+            kind.file
+        );
+
+        let text = padded(kind.good, 4 * MB + 1);
+        fs::write(&path, &text).unwrap();
+        // `open` checks that the other hosts are there.
+        let mut workspace = open(temp.path());
+        let problems = problems_on(&workspace, kind.file);
+        assert!(
+            problems.len() == 1 && problems[0].starts_with("it is larger than 4 MB"),
+            "{}: {problems:?}",
+            kind.file
+        );
+        // An edit does not write over what was not read.
+        if let Some(Ok(())) = edit(&mut workspace, kind) {
+            panic!("{}: an edit wrote over it", kind.file);
+        }
+        assert!(
+            fs::read_to_string(&path).unwrap() == text,
+            "{} changed",
+            kind.file
+        );
+    }
+}
+
+/// The app writes no file that it would not read back (#502).
+#[test]
+fn a_save_that_would_pass_the_size_limit_is_refused() {
+    let temp = workspace();
+    let path = temp.path().join("Madrid/core-r1.yaml");
+    let text = padded(HOST, 4 * MB - 100);
+    fs::write(&path, &text).unwrap();
+    let mut workspace = open(temp.path());
+    let shown = workspace
+        .host(&HostId::new("Madrid/core-r1.yaml"))
+        .unwrap()
+        .clone();
+    let mut host = shown.clone();
+    host.description = Some("d".repeat(200));
+    let error = workspace.save_host(&shown, &host).unwrap_err();
+    assert!(
+        matches!(&error, EditError::Invalid(why) if why.contains("would be larger than 4 MB")),
+        "{error:?}"
+    );
+    assert!(fs::read_to_string(&path).unwrap() == text, "it changed");
+    assert_eq!(workspace.host(&shown.id), Some(&shown));
+}
+
 /// What a real file holds is never taken for deep nesting: brackets and
 /// braces inside quoted text, plain text, comments and block text (a
 /// snippet's `{{variable}}`s, a config with brackets), and flow lists a few

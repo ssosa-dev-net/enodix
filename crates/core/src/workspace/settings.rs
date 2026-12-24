@@ -14,6 +14,9 @@
 //! where it came from. Later features give each setting its behaviour; the
 //! port is already used when connecting.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
@@ -787,12 +790,16 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
     let mut tags: Vec<Effective<String>> = Vec::new();
     let mut forwards: Vec<Effective<ForwardSetting>> = Vec::new();
     let mut buttons: Vec<Effective<String>> = Vec::new();
+    // Where each link and tag is in its list, and the buttons there are:
+    // looking through the lists instead takes quadratic time, and one file
+    // with 100,000 tags held up the window (#502).
+    let mut link_at: HashMap<&str, usize> = HashMap::new();
+    let mut tag_at: HashMap<&str, usize> = HashMap::new();
+    let mut pinned: HashSet<String> = HashSet::new();
     for level in levels.iter().rev() {
         for pin in &level.settings.buttons {
-            if !buttons
-                .iter()
-                .any(|seen| super::snippets::same(&seen.value, pin))
-            {
+            // As `snippets::same` compares them.
+            if pinned.insert(crate::names::folded(pin.trim())) {
                 buttons.push(Effective {
                     value: pin.clone(),
                     origin: level.origin.clone(),
@@ -821,18 +828,24 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
                 value: link.clone(),
                 origin: level.origin.clone(),
             };
-            match web_links.iter_mut().find(|l| l.value.name == link.name) {
-                Some(slot) => *slot = effective,
-                None => web_links.push(effective),
+            match link_at.entry(&link.name) {
+                Entry::Occupied(at) => web_links[*at.get()] = effective,
+                Entry::Vacant(at) => {
+                    at.insert(web_links.len());
+                    web_links.push(effective);
+                }
             }
         }
         for tag in level.tags {
-            match tags.iter_mut().find(|t| t.value == *tag) {
-                Some(slot) => slot.origin = level.origin.clone(),
-                None => tags.push(Effective {
-                    value: tag.clone(),
-                    origin: level.origin.clone(),
-                }),
+            match tag_at.entry(tag) {
+                Entry::Occupied(at) => tags[*at.get()].origin = level.origin.clone(),
+                Entry::Vacant(at) => {
+                    at.insert(tags.len());
+                    tags.push(Effective {
+                        value: tag.clone(),
+                        origin: level.origin.clone(),
+                    });
+                }
             }
         }
     }
