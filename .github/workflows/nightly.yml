@@ -28,9 +28,10 @@ on:
       - fuzz/**
       - scripts/fuzz.mjs
 
-# Read-only: it only reads the code.
+# Read-only: it reads the code, and the inputs that earlier nights kept.
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: nightly-${{ github.ref }}
@@ -74,25 +75,41 @@ jobs:
         run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
 
       # What earlier nights found worth keeping, so that a night goes on where
-      # the last one stopped. Only the inputs: the build is not cached, as it
-      # would take the room of CI's caches.
+      # the last one stopped. An artifact, as CI's caches push each other out
+      # within the day. Only from runs on `main`, never from a fork.
       - name: Inputs of earlier nights
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: fuzz-corpus-
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifacts="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          id=$(gh api "$artifacts?name=fuzz-corpus&per_page=100" --jq '
+            [.artifacts[]
+              | select(.expired | not)
+              | select(.workflow_run.head_branch == "main")
+              | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+            ][0].id // empty')
+          if [ -z "$id" ]; then
+            echo "None: from the seeds alone."
+            exit 0
+          fi
+          gh api "$artifacts/$id/zip" > "$RUNNER_TEMP/corpus.zip"
+          mkdir -p fuzz/corpus
+          unzip -q -o "$RUNNER_TEMP/corpus.zip" -d fuzz/corpus
+          du -sh fuzz/corpus
 
       - name: Fuzz
         run: npm run fuzz -- --seconds "$SECONDS_EACH"
 
       # Also after a night that failed: the other targets go on from here.
       - name: Keep the inputs for the next night
-        if: ${{ !cancelled() && hashFiles('fuzz/corpus/**') != '' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: fuzz-corpus
           path: fuzz/corpus
-          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: ignore
 
       - name: Keep the inputs that failed
         if: failure()

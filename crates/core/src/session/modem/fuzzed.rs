@@ -107,7 +107,10 @@ impl<'a> Driven<'a> {
         let _ = self.transfer.take_status();
         let taken = self.transfer.status.bytes;
         assert!(
-            self.allowed_more || taken <= LIMITS.bytes,
+            // A send counts again what the device asks for again.
+            self.allowed_more
+                || self.transfer.status.direction != TransferDirection::Receive
+                || taken <= LIMITS.bytes,
             "{taken} bytes taken"
         );
         assert!(self.transfer.take_leftover().len() <= bytes.len());
