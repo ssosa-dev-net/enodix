@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use enodix_core::session::{
     AutoReconnect, AutoReconnects, CloseReason, ConnectStage, JumpHost, OpenError, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
-    TerminalSize, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
+    SessionEvents, SessionId, SessionManager, SessionRecord, SessionState, SessionTarget, SshAuth,
+    SshTarget, TerminalSize, Transport, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Workspace};
 use support::proxy::LinkProxy;
@@ -49,6 +49,11 @@ fn workspace() -> (TempDir, Workspace) {
         workspace.problems()
     );
     (temp, workspace)
+}
+
+/// The record of a session to `workspace`'s host `id`.
+fn record(workspace: &Workspace, id: &str) -> SessionRecord {
+    SessionRecord::for_host(workspace, &HostId::new(id), Transport::Ssh, id, id).unwrap()
 }
 
 #[test]
@@ -343,32 +348,92 @@ fn a_reason_that_does_not_allow_it_gets_no_wait_and_costs_no_try() {
 }
 
 #[test]
-fn sessions_count_on_their_own_and_only_when_enabled() {
+fn sessions_count_on_their_own_and_only_if_their_host_reconnects() {
+    let (_temp, workspace) = workspace();
     let all = AutoReconnects::new();
+    all.follow(&workspace);
     let (a, b) = (SessionId(1), SessionId(2));
-    all.enable(a, true);
+    let (on, off) = (
+        record(&workspace, "Core/a.yaml"),
+        record(&workspace, "Core/b.yaml"),
+    );
+    let lost = |id, record| all.after_close(id, Some(record), &CloseReason::ConnectionLost, now());
 
-    assert!(all
-        .after_close(a, &CloseReason::ConnectionLost, now())
-        .is_some());
-    assert_eq!(
-        all.after_close(b, &CloseReason::ConnectionLost, now()),
-        None
-    );
+    assert_eq!(lost(a, &on).unwrap().attempt, 1);
+    assert_eq!(lost(b, &off), None);
     all.stop(a);
-    assert_eq!(
-        all.after_close(a, &CloseReason::ConnectionLost, now()),
-        None
-    );
+    assert_eq!(lost(a, &on), None);
     all.connected(a, now());
-    assert!(all
-        .after_close(a, &CloseReason::ConnectionLost, now())
-        .is_some());
+    assert_eq!(lost(a, &on).unwrap().attempt, 2);
     all.forget(a);
-    assert_eq!(
-        all.after_close(a, &CloseReason::ConnectionLost, now()),
-        None
-    );
+    assert_eq!(lost(a, &on).unwrap().attempt, 1);
+}
+
+#[test]
+fn a_session_reconnects_as_its_host_says_when_it_closes() {
+    let (temp, workspace) = workspace();
+    let all = AutoReconnects::new();
+    let host = record(&workspace, "Core/a.yaml");
+    let quick = SessionRecord::new("10.0.0.1", "10.0.0.1");
+    let lost = |record| {
+        let id = SessionId(1);
+        all.after_close(id, record, &CloseReason::ConnectionLost, now())
+            .is_some()
+    };
+
+    // No workspace is open yet.
+    assert!(!lost(Some(&host)));
+    all.follow(&workspace);
+    assert!(lost(Some(&host)));
+    // A quick connection has no host.
+    assert!(!lost(Some(&quick)));
+    assert!(!lost(None));
+
+    // The setting changes while the session is open.
+    fs::write(temp.path().join("Core/_folder.yaml"), "description: Core\n").unwrap();
+    all.follow(&Workspace::open(temp.path()).unwrap());
+    assert!(!lost(Some(&host)));
+
+    // Another workspace with a host of the same id is not its own.
+    let (_other, other) = self::workspace();
+    all.follow(&other);
+    assert!(!lost(Some(&host)));
+    all.follow(&workspace);
+    assert!(lost(Some(&host)));
+}
+
+#[test]
+fn a_planned_try_can_be_taken_over_with_what_is_left_of_its_wait() {
+    let (_temp, workspace) = workspace();
+    let all = AutoReconnects::new();
+    all.follow(&workspace);
+    let host = record(&workspace, "Core/a.yaml");
+    let (id, start) = (SessionId(1), now());
+    let lost = || {
+        all.after_close(id, Some(&host), &CloseReason::ConnectionLost, start)
+            .unwrap()
+    };
+
+    assert_eq!(all.planned(id, start), None);
+    let next = lost();
+    assert_eq!(all.planned(id, start), Some(next));
+    let left = all.planned(id, start + Duration::from_millis(500)).unwrap();
+    assert_eq!(left.after, next.after - Duration::from_millis(500));
+    assert_eq!((left.attempt, left.of), (next.attempt, next.of));
+    // Overdue: at once, and no other try is counted for looking.
+    let late = all.planned(id, start + next.after * 2).unwrap();
+    assert_eq!((late.after, late.attempt), (Duration::ZERO, 1));
+
+    // It began, a key stopped it, or the user reconnects by hand.
+    all.trying(id);
+    assert_eq!(all.planned(id, start), None);
+    lost();
+    all.stop(id);
+    assert_eq!(all.planned(id, start), None);
+    all.connected(id, start);
+    lost();
+    all.restart(id);
+    assert_eq!(all.planned(id, start), None);
 }
 
 async fn wait_until(done: impl Fn() -> bool, what: &str) {
@@ -409,13 +474,15 @@ async fn closed(events: &mut SessionEvents, auto: &AutoReconnects, id: SessionId
 /// opens it and, after each close the core gives a try for, reconnects at
 /// once (the wait skipped). Every close in order, and whether it gave up.
 async fn as_the_shell(manager: &SessionManager, target: SshTarget) -> (Vec<CloseReason>, bool) {
+    let (_temp, workspace) = workspace();
     let auto = AutoReconnects::new();
+    auto.follow(&workspace);
+    let host = record(&workspace, "Core/a.yaml");
     let (id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
-    auto.enable(id, true);
     let mut closes = Vec::new();
     loop {
         let reason = closed(&mut events, &auto, id).await;
-        let retry = auto.after_close(id, &reason, now());
+        let retry = auto.after_close(id, Some(&host), &reason, now());
         closes.push(reason);
         if retry.is_none() {
             return (closes, auto.gave_up(id));

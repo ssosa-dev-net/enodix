@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
-use super::app::{TestApp, COLS, ROWS};
+use super::app::{TestApp, TestSession, COLS, ROWS};
 use super::support::raw::RawDevice;
 use super::support::serial::VirtualSerialPorts;
 use super::support::telnet::{TestTelnetServer, PASSWORD_PROMPT, TELNET_PROMPT, USERNAME_PROMPT};
@@ -847,7 +847,7 @@ fn a_closed_telnet_host_reconnects_and_a_host_gone_from_the_workspace_is_refused
 }
 
 /// Logs in at the test telnet server's prompts.
-fn log_in_by_telnet(session: &mut super::app::TestSession<'_>) {
+fn log_in_by_telnet(session: &mut TestSession<'_>) {
     session.output_showing(&String::from_utf8_lossy(USERNAME_PROMPT));
     session.type_text(&format!("{USERNAME}\r"));
     session.output_showing(&String::from_utf8_lossy(PASSWORD_PROMPT));
@@ -971,6 +971,107 @@ fn a_reconnect_by_hand_or_after_a_drop_takes_the_keys_the_host_has_now() {
     session.output_showing("\x7f");
     app.workspace_answers();
     session.close();
+}
+
+/// A host file whose session logs in to `server` by itself, once
+/// [`logged_in`] has kept its login and host key.
+fn ssh_host(server: &TestSshServer, extra: &str) -> String {
+    format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n{extra}",
+        server.port()
+    )
+}
+
+/// A session to the open workspace's host `id` ([`ssh_host`]), at its
+/// prompt.
+fn logged_in<'a>(app: &'a TestApp, id: &str) -> TestSession<'a> {
+    app.call(
+        "profile_save",
+        json!({
+            "previous": null,
+            "draft": {
+                "name": "lab",
+                "username": USERNAME,
+                "auth": { "kind": "password", "password": PASSWORD },
+            },
+        }),
+    );
+    let mut session = app.open_session(json!({ "kind": "host", "id": host(id) }));
+    let question = session.host_key_question();
+    app.call(
+        "session_decide_host_key",
+        json!({ "id": session.id, "question": question["id"], "decision": "trustAndRemember" }),
+    );
+    at_prompt(&mut session);
+    session
+}
+
+fn at_prompt(session: &mut TestSession<'_>) {
+    session.connected();
+    session.output_showing(&String::from_utf8_lossy(PROMPT));
+}
+
+/// The connection of `session` is lost: what its window is told.
+fn lost(session: &TestSession<'_>) -> Value {
+    session.type_text("drop\r");
+    session.closed()
+}
+
+/// #537: whether a session reconnects by itself is its host's setting as it
+/// is now. No window says so, so one that does not know the workspace, such
+/// as a session window, cannot turn it off.
+#[test]
+fn a_dropped_session_reconnects_as_its_host_says_whichever_window_shows_it() {
+    let server = block_on(TestSshServer::start());
+    let on = ssh_host(&server, "auto_reconnect: true\n");
+    let (_temp, root) = workspace(&[("r1.yaml", on)]);
+    let app = TestApp::start();
+    open(&app, &root);
+    let mut session = logged_in(&app, "r1.yaml");
+
+    app.session_to_a_window(session.id);
+    let closed = lost(&session);
+    assert_eq!(closed["retry"]["attempt"], 1, "{closed}");
+    session.reconnect_by_itself().expect("the host reconnects");
+    at_prompt(&mut session);
+
+    // Renamed in the app: still that host's session.
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "core1" }));
+    let closed = lost(&session);
+    assert_eq!(closed["retry"]["attempt"], 2, "{closed}");
+    session.reconnect_by_itself().expect("the host reconnects");
+    at_prompt(&mut session);
+
+    // Turned off while the session is open.
+    fs::write(root.join("core1.yaml"), ssh_host(&server, "")).unwrap();
+    open(&app, &root);
+    let closed = lost(&session);
+    assert_eq!(closed["retry"], Value::Null, "{closed}");
+}
+
+/// #537: a closed session that moves while it counts down goes on counting
+/// where it goes, the same try.
+#[test]
+fn a_session_moved_during_its_countdown_keeps_its_next_try() {
+    let server = block_on(TestSshServer::start());
+    let on = ssh_host(&server, "auto_reconnect: true\n");
+    let (_temp, root) = workspace(&[("r1.yaml", on)]);
+    let app = TestApp::start();
+    open(&app, &root);
+    let mut session = logged_in(&app, "r1.yaml");
+    let closed = lost(&session);
+    assert_eq!(closed["retry"]["attempt"], 1, "{closed}");
+
+    let there = session.hand_over()["state"].clone();
+    assert_eq!(there["state"], "closed", "{there}");
+    assert_eq!(there["reason"], closed["reason"]);
+    assert_eq!(there["retry"]["attempt"], 1, "{there}");
+    assert_eq!(there["retry"]["of"], closed["retry"]["of"]);
+
+    // A key stops it: a window it moves to then does not try.
+    app.call("session_auto_reconnect_stop", json!({ "id": session.id }));
+    let there = session.hand_over()["state"].clone();
+    assert_eq!(there["retry"], Value::Null, "{there}");
 }
 
 /// #93: the place a profile logged in at is kept, so a host moved on disk
@@ -1403,7 +1504,7 @@ fn a_terminal_asks_for_the_touch_of_a_security_key() {
         "terminalType": "xterm-256color",
     });
     let system = json!({ "kind": "systemSsh", "id": host("old-r1.yaml") });
-    let trust = |session: &super::app::TestSession<'_>, decision: &str| {
+    let trust = |session: &TestSession<'_>, decision: &str| {
         let question = session.host_key_question();
         app.call(
             "session_decide_host_key",
