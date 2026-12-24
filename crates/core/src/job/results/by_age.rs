@@ -185,8 +185,8 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
                 .as_deref()
                 .is_some_and(|of| folded(of) == name)
         };
-        // A run that names no job it fits as well as this one: kept before
-        // runs named theirs, or its job was renamed since. One that fits several
+        // A run that names no other job it fits as well as this one: kept
+        // before runs named theirs, or its job was renamed since. One that fits several
         // is the closest one's (`own`), so that a job that asks for its
         // answers does not take the run of another that holds them. Else the
         // next best counts: a job whose folder moved since has only runs on
@@ -195,7 +195,8 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
             same_work(&run.step, &job.step)
                 && !jobs.iter().any(|other| {
                     let of_other = |of: &str| folded(of) == folded(&other.name);
-                    run.saved_job.as_deref().is_some_and(of_other)
+                    folded(&other.name) != name
+                        && run.saved_job.as_deref().is_some_and(of_other)
                         && same_work(&run.step, &other.step)
                         && fit(run, other) >= fit(run, job)
                 })

@@ -353,6 +353,24 @@ fn a_job_that_took_anothers_name_keeps_its_own_newest_run() {
     assert_eq!(kept.left(WS), set(&[&deleted_job, &own]));
 }
 
+/// Other answers were typed once: the newest run with those the job has stays
+/// beside that one.
+#[test]
+fn a_run_with_other_answers_does_not_cost_the_one_with_the_jobs_own() {
+    let kept = Kept::new();
+    let known = kept.known("Port:\n  snippet: port\n  answers:\n    port: '1'\n  folder: Site\n");
+    let with = |days: i64, port: &str| {
+        kept.run_in(WS, days, &snippet("port", &[("port", port)]), |run| {
+            run.saved_job = Some("Port".into());
+        })
+    };
+    with(95, "1");
+    let own = with(90, "1");
+    let typed = with(40, "2");
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left(WS), set(&[&own, &typed]));
+}
+
 /// Another workspace's runs go too, but which jobs it has saved is not
 /// known: the newest run of everything run there stays. The same for a
 /// workspace whose jobs file cannot be read (a merge left half done).
