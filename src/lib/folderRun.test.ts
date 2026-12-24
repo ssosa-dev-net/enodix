@@ -32,6 +32,7 @@ const started = (ids: number[], early = 0): FolderStarted => ({
     name: `top/f${id}`,
     remote: "",
     local: "",
+    savedAs: null,
     resumeNote: null,
   })),
   failures: Array.from({ length: early }, (_, at) => ({
@@ -128,6 +129,8 @@ test("the core's summary replaces what was counted", () => {
     cancelled: 0,
     skipped: [],
     skippedCount: 0,
+    renamed: [],
+    renamedCount: 0,
     deleted: 0,
     deletesHeld: null,
   };

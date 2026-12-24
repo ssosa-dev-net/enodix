@@ -15,8 +15,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use enodix_core::files::{
-    existing_locally, follow, Added, BrowseError, BrowserEvent, BrowserId, Direction, FileBrowsers,
-    Listing, TransferState, TransferWatch,
+    follow, Added, BrowseError, BrowserEvent, BrowserId, Direction, FileBrowsers, Listing,
+    TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, SshTarget};
@@ -154,6 +154,7 @@ async fn downloads_put_the_named_files_in_the_local_folder() {
             "/",
             vec!["running.cfg".into(), "boot.bin".into()],
             local.path(),
+            &[],
         )
         .unwrap();
     assert_eq!(added[0].0.direction, Direction::Download);
@@ -188,7 +189,7 @@ async fn the_names_already_there_are_told_on_the_device_and_locally() {
     let local = TempDir::new().unwrap();
     fs::write(local.path().join("x.txt"), b"").unwrap();
     assert_eq!(
-        existing_locally(local.path(), &["x.txt".into(), "y.txt".into()]),
+        browsers.existing_locally(local.path(), &["x.txt".into(), "y.txt".into()]),
         ["x.txt"]
     );
 }
@@ -383,11 +384,11 @@ async fn names_that_cannot_be_files_are_refused_before_anything_is_added() {
     let (_server, browsers, id, _events) = connected(remote.path()).await;
     let local = TempDir::new().unwrap();
     assert!(matches!(
-        browsers.download(id, "/", vec!["../x".into()], local.path()),
+        browsers.download(id, "/", vec!["../x".into()], local.path(), &[]),
         Err(BrowseError::BadName { .. })
     ));
     assert!(matches!(
-        browsers.fetch(id, "flash:", local.path()),
+        browsers.fetch(id, "flash:", local.path(), false),
         Err(BrowseError::BadName { .. })
     ));
     // Names a device may list (a backslash is an ordinary character on
@@ -405,14 +406,14 @@ async fn names_that_cannot_be_files_are_refused_before_anything_is_added() {
         "bell\u{7}",
         "ends with a dot.",
     ] {
-        let refused = browsers.download(id, "/", vec![name.into()], local.path());
+        let refused = browsers.download(id, "/", vec![name.into()], local.path(), &[]);
         assert!(
             matches!(refused, Err(BrowseError::BadName { .. })),
             "{name:?}: {refused:?}"
         );
     }
     for remote in [r"/up/..\..\x.bat", r"/x\y"] {
-        let refused = browsers.fetch(id, remote, local.path());
+        let refused = browsers.fetch(id, remote, local.path(), false);
         assert!(
             matches!(refused, Err(BrowseError::BadName { .. })),
             "{remote:?}: {refused:?}"
@@ -432,12 +433,12 @@ async fn a_listed_name_with_a_blank_at_either_end_is_never_trimmed() {
     let (_server, browsers, id, _events) = connected(remote.path()).await;
     let local = TempDir::new().unwrap();
     for name in [" x.cfg", "x.cfg ", "\tx.cfg"] {
-        let refused = browsers.download(id, "/", vec![name.into()], local.path());
+        let refused = browsers.download(id, "/", vec![name.into()], local.path(), &[]);
         let Err(BrowseError::BadName { reason }) = refused else {
             panic!("{name:?}: {refused:?}")
         };
         assert!(reason.contains(name), "{name:?}: {reason}");
-        let fetched = browsers.fetch(id, &format!("/{name}"), local.path());
+        let fetched = browsers.fetch(id, &format!("/{name}"), local.path(), false);
         assert!(
             matches!(fetched, Err(BrowseError::BadName { .. })),
             "{name:?}: {fetched:?}"
@@ -518,7 +519,7 @@ async fn without_sftp_the_browser_sends_and_fetches_by_path_holding_no_connectio
         .unwrap()
         .is_empty());
 
-    let (added, watch) = browsers.fetch(id, "/old.cfg", local.path()).unwrap();
+    let (added, watch) = browsers.fetch(id, "/old.cfg", local.path(), false).unwrap();
     assert_eq!(added.local, local.path().join("old.cfg"));
     assert!(matches!(last(watch).await, TransferState::Done { .. }));
     assert_eq!(fs::read(local.path().join("old.cfg")).unwrap(), b"old");
@@ -826,7 +827,7 @@ async fn a_host_key_trusted_once_is_asked_about_for_each_transfer() {
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     assert!(matches!(last(send).await, TransferState::Done { .. }));
 
-    let (_, fetch) = browsers.fetch(id, "/old.cfg", local.path()).unwrap();
+    let (_, fetch) = browsers.fetch(id, "/old.cfg", local.path(), false).unwrap();
     assert!(matches!(
         next(&mut events).await,
         BrowserEvent::HostKey { .. }

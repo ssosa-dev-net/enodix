@@ -666,6 +666,92 @@ async fn two_jobs_fetching_into_one_folder_at_once_never_replace_each_others_fil
     assert_eq!(names(&into.path().join("r1")), ["tech (2).tgz", "tech.tgz"]);
 }
 
+/// A fetch into `into` of a file held back half way, with `meanwhile` done
+/// to its name before the rest comes, or before it is cancelled.
+async fn fetch_with(into: &TempDir, meanwhile: impl FnOnce(&Path), cancel: bool) -> Ran {
+    let temp = TempDir::new().unwrap();
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("tech.tgz"), content(13, 2_000_000)).unwrap();
+    server.sftp_quirks().hold_from(1_000_000);
+    let workspace = workspace(&temp, &[("r1.yaml", host(&server, ""))]);
+    let store = store(&workspace);
+    let planned = plan(
+        &workspace,
+        &store,
+        &folder(""),
+        &fetch("/tech.tgz", into.path(), false),
+    );
+    let options = options(&planned);
+    let manager = support::manager();
+    let started = job::start(&manager, planned, options).unwrap();
+    let dir = into.path().join("r1");
+    let taken = dir.join("tech.tgz");
+    // The part beside it: the download is under way.
+    tokio::time::timeout(WAIT, async {
+        while !dir.exists() || names(&dir).len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the download did not begin");
+    meanwhile(&taken);
+    if cancel {
+        started.cancel();
+    } else {
+        server.sftp_quirks().release();
+    }
+    follow(started).await
+}
+
+fn put_there(taken: &Path) {
+    fs::write(taken, b"someone else's").unwrap();
+}
+
+#[tokio::test]
+async fn a_share_that_changes_the_time_of_the_name_taken_costs_nothing() {
+    let into = TempDir::new().unwrap();
+    let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let change_time = |taken: &Path| {
+        let file = fs::OpenOptions::new().write(true).open(taken).unwrap();
+        file.set_modified(an_hour_ago).unwrap();
+    };
+    let ran = fetch_with(&into, change_time, false).await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+    let dir = into.path().join("r1");
+    assert_eq!(names(&dir), ["tech.tgz"]);
+    assert!(fs::read(dir.join("tech.tgz")).unwrap() == content(13, 2_000_000));
+}
+
+#[tokio::test]
+async fn a_file_put_at_the_name_while_a_fetch_runs_stays() {
+    let into = TempDir::new().unwrap();
+    let ran = fetch_with(&into, put_there, false).await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+    let dir = into.path().join("r1");
+    assert_eq!(names(&dir), ["tech (2).tgz", "tech.tgz"]);
+    assert_eq!(fs::read(dir.join("tech.tgz")).unwrap(), b"someone else's");
+    assert!(fs::read(dir.join("tech (2).tgz")).unwrap() == content(13, 2_000_000));
+    // What the run keeps is about the file that was fetched.
+    let result = result(&ran.report, "r1.yaml");
+    let fetched = result.fetched.clone().unwrap();
+    assert!(fetched.path.ends_with("tech (2).tgz"), "{}", fetched.path);
+    assert!(
+        fetched.hashes.is_some() && result.output.contains("meanwhile, and it stays"),
+        "{}",
+        result.output
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_fetch_leaves_a_file_that_was_put_at_its_name() {
+    let into = TempDir::new().unwrap();
+    let ran = fetch_with(&into, put_there, true).await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Cancelled);
+    let dir = into.path().join("r1");
+    assert_eq!(names(&dir), ["tech.tgz"]);
+    assert_eq!(fs::read(dir.join("tech.tgz")).unwrap(), b"someone else's");
+}
+
 #[tokio::test]
 async fn a_device_that_sends_more_than_it_announced_fails_the_host_and_leaves_no_file() {
     let temp = TempDir::new().unwrap();

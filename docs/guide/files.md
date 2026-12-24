@@ -138,7 +138,10 @@ hidden files included, each with its size, time and permissions.
   never followed, and a name from the device that cannot be one local file
   is skipped), and the device's free space where it says it. Each file then
   goes as any transfer does (same-name files are replaced, the checks of an
-  upload on the device and of the free space apply). The folder is one row,
+  upload on the device and of the free space apply). A download replaces only
+  the files that are there as it starts: a name that another download is on its
+  way to, or that something took meanwhile, stays, and the file is saved under a
+  numbered name, which the row says at the end. The folder is one row,
   not one row per file: it counts the files as they end, has **Cancel
   folder** (files not begun never start, the running one stops), and the
   listing is read again every few seconds, not at every file. A file that
@@ -466,6 +469,17 @@ direction, name, progress and speed.
   focused. Downloading never asks.
 - On any host, an upload over a file of the same name asks first, naming
   the files; a download asks before replacing a local file.
+- Your yes is for the local file that is there then. A download never
+  replaces anything else: when another download is on its way to the same name
+  (`startup.cfg` from two switches into one folder), when a file with that name
+  comes while the download runs, or when the file you said yes to changes
+  meanwhile, the new file is saved beside it with a number, as
+  `startup (2).cfg`. The transfer's row says which name it got. A folder of
+  that name on this computer is never replaced either.
+- An upload to a name that a folder has on the device (or a link to a folder)
+  fails with "a folder with that name is there", and the folder stays where it
+  is. Over SCP the device cannot be asked: OpenSSH's `scp`, for one, puts the
+  file inside that folder.
 - Over SCP the device cannot be asked whether a file is there. The form
   says that a file of that name is replaced.
 
@@ -549,8 +563,9 @@ Where a file lands:
   yours to point wherever you like.
 - A file already there is never replaced without asking. Without
   **Replace**, the new file gets a numbered name (`tech (2).tgz`,
-  `tech (3).tgz`) and the host's output says so; with it, the file is
-  replaced. Running the job again therefore keeps every earlier fetch.
+  `tech (3).tgz`) and the host's output says so, also when a file with that
+  name comes while the job runs; with it, the file is replaced. Running the
+  job again therefore keeps every earlier fetch.
 
 The kept run records the path, the folder, and for each host the path it
 was saved at, its size and its MD5 and SHA-256 (read from the saved file).

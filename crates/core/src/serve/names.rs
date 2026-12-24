@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use crate::names::numbered;
 use crate::platform::invisible;
 
 /// The longest file name a request may give, in bytes.
@@ -202,17 +203,6 @@ pub(crate) fn read_up_to(file: &mut impl Read, size: usize) -> std::io::Result<V
     }
     data.truncate(filled);
     Ok(data)
-}
-
-/// `name`, or `stem (n).ext` past the first.
-fn numbered(name: &str, copy: u32) -> String {
-    if copy == 1 {
-        return name.to_string();
-    }
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{} ({copy}){}", &name[..dot], &name[dot..]),
-        _ => format!("{name} ({copy})"),
-    }
 }
 
 /// Opens the file `name` of the folder `root` (canonical) for reading:

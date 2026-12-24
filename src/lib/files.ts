@@ -173,6 +173,9 @@ export interface FolderSummary {
   cancelled: number;
   skipped: Skipped[];
   skippedCount: number;
+  /** Files saved under a numbered name, as theirs was taken (#524). */
+  renamed: Skipped[];
+  renamedCount: number;
   /** A synchronisation's deletions made (files and folders). */
   deleted: number;
   /** Why deletions that were said yes to were held back. */
@@ -422,6 +425,9 @@ export interface Added {
   remote: string;
   /** The local file. */
   local: string;
+  /** The numbered name a download gets here when its own is taken, by a file
+   * it may not replace or by another download on its way (#524). */
+  savedAs: string | null;
   /** Said when the transfer fails or is cancelled and cannot go on from
    * where it stopped: over SCP, that it starts again (#164). */
   resumeNote: string | null;
@@ -511,12 +517,15 @@ export const uploadFiles = (
     onUpdate: updates(onupdate),
   });
 
-/** Downloads the files `names` in `folder` into the local folder `into`. */
+/** Downloads the files `names` in `folder` into the local folder `into`,
+ * replacing only those of `replace`: any other whose name is taken there
+ * gets a numbered name (#524). */
 export const downloadFiles = (
   id: number,
   folder: string,
   names: string[],
   into: string,
+  replace: string[],
   onupdate: (update: TransferUpdate) => void,
 ) =>
   invoke<Added[]>("files_download", {
@@ -524,6 +533,7 @@ export const downloadFiles = (
     folder,
     names,
     into,
+    replace,
     onUpdate: updates(onupdate),
   });
 
@@ -571,17 +581,20 @@ export const sendFileAnyway = (
     onUpdate: updates(onupdate),
   });
 
-/** Fetches the device path `remote` into the local folder `into`. */
+/** Fetches the device path `remote` into the local folder `into`, replacing
+ * a file of its name only when `replace` (#524). */
 export const fetchFile = (
   id: number,
   remote: string,
   into: string,
+  replace: boolean,
   onupdate: (update: TransferUpdate) => void,
 ) =>
   invoke<Added>("files_fetch", {
     id,
     remote,
     into,
+    replace,
     onUpdate: updates(onupdate),
   });
 
@@ -621,7 +634,8 @@ export const listLocal = (folder: string | null, path: string) =>
 /** The tops of this computer's folders (the drives on Windows). */
 export const localRoots = () => invoke<string[]>("files_local_roots");
 
-/** Which of `names` are in the local folder `folder`. */
+/** Which of `names` a download into the local folder `folder` would replace
+ * (not one another download is on its way to, #524). */
 export const existingLocally = (folder: string, names: string[]) =>
   invoke<string[]>("files_existing_locally", { folder, names });
 

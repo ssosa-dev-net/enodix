@@ -10,18 +10,17 @@ use std::time::Duration;
 
 use enodix_core::credentials::AddressChange;
 use enodix_core::files::{
-    existing_locally, follow, list_local, local_roots, local_start, Added, BrowseSettings,
-    BrowserEvent, BrowserId, EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion,
-    FolderPlan, FolderRunId, FolderStarted, FolderSummary, Listing, LocalListing, Permissions,
-    PlanId, ResumeOffer, SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId,
-    TransferState, TransferWatch,
+    follow, list_local, local_roots, local_start, Added, BrowseSettings, BrowserEvent, BrowserId,
+    EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
+    FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId, ResumeOffer,
+    SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
 use enodix_core::workspace::HostId;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, Manager, Runtime, State};
 
 use super::{calling_window, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
@@ -203,20 +202,34 @@ pub(super) async fn files_upload(
     Ok(forward(added, on_update))
 }
 
-/// Downloads the files `names` in `folder` into the local folder `into`.
+/// Runs `work`, which looks at the local disk (maybe a slow share), on a
+/// thread of the blocking pool.
+async fn on_browsers<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    work: impl FnOnce(&FileBrowsers) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<FileTabs>().browsers))
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Downloads the files `names` in `folder` into the local folder `into`,
+/// replacing only the files `replace` (#524).
 #[tauri::command]
-pub(super) async fn files_download(
-    files: State<'_, FileTabs>,
+pub(super) async fn files_download<R: Runtime>(
+    app: AppHandle<R>,
     id: BrowserId,
     folder: String,
     names: Vec<String>,
     into: PathBuf,
+    replace: Vec<String>,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Vec<Added>, String> {
-    let added = files
-        .browsers
-        .download(id, &folder, names, &into)
-        .map_err(|error| error.to_string())?;
+    let added = on_browsers(app, move |browsers| {
+        browsers.download(id, &folder, names, &into, &replace)
+    })
+    .await?
+    .map_err(|error| error.to_string())?;
     Ok(forward(added, on_update))
 }
 
@@ -437,19 +450,22 @@ pub(super) async fn files_edit_save(
         .map_err(|error| error.to_string())
 }
 
-/// Fetches the device path `remote` into the local folder `into`.
+/// Fetches the device path `remote` into the local folder `into`, replacing
+/// a file there only when `replace` (#524).
 #[tauri::command]
-pub(super) async fn files_fetch(
-    files: State<'_, FileTabs>,
+pub(super) async fn files_fetch<R: Runtime>(
+    app: AppHandle<R>,
     id: BrowserId,
     remote: String,
     into: PathBuf,
+    replace: bool,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Added, String> {
-    let added = files
-        .browsers
-        .fetch(id, &remote, &into)
-        .map_err(|error| error.to_string())?;
+    let added = on_browsers(app, move |browsers| {
+        browsers.fetch(id, &remote, &into, replace)
+    })
+    .await?
+    .map_err(|error| error.to_string())?;
     Ok(forward(vec![added], on_update).remove(0))
 }
 
@@ -468,10 +484,17 @@ pub(super) async fn files_present(
         .map_err(|error| error.to_string())
 }
 
-/// Which of `names` are already in the local folder `folder`.
+/// Which of `names` a download into the local folder `folder` would replace.
 #[tauri::command]
-pub(super) fn files_existing_locally(folder: PathBuf, names: Vec<String>) -> Vec<String> {
-    existing_locally(&folder, &names)
+pub(super) async fn files_existing_locally<R: Runtime>(
+    app: AppHandle<R>,
+    folder: PathBuf,
+    names: Vec<String>,
+) -> Result<Vec<String>, String> {
+    on_browsers(app, move |browsers| {
+        browsers.existing_locally(&folder, &names)
+    })
+    .await
 }
 
 /// The local pane's folder `path`, typed while `folder` was shown ("" =

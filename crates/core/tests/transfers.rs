@@ -970,6 +970,104 @@ async fn an_sftp_upload_over_a_file_replaces_it_and_leaves_nothing_behind() {
     }
 }
 
+/// The upload to `/logs` failed because a folder has that name, which is
+/// where it was with what it held, and nothing else is on the device.
+fn stopped_at_the_folder(outcome: Outcome, remote: &TempDir) {
+    let Outcome::Failed { error, .. } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        error,
+        TransferError::FolderThere {
+            path: "/logs".into()
+        }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("a folder with that name is there"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(remote.path().join("logs/today.txt")).unwrap(),
+        b"log"
+    );
+    assert_eq!(fs::read_dir(remote.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn an_upload_to_a_folders_name_says_so_and_the_folder_stays() {
+    // A device as OpenSSH's; one that renames over a file; one that does not
+    // rename; one that does not say what is a folder.
+    let quirks: [fn(&SftpQuirks); 4] = [
+        |_| {},
+        SftpQuirks::rename_replaces,
+        SftpQuirks::refuse_rename,
+        SftpQuirks::stat_without_type,
+    ];
+    for quirk in quirks {
+        let (server, remote) = sftp_server().await;
+        fs::create_dir(remote.path().join("logs")).unwrap();
+        fs::write(remote.path().join("logs/today.txt"), b"log").unwrap();
+        quirk(server.sftp_quirks());
+        let local = TempDir::new().unwrap();
+        let path = local_file(&local, "logs", &content(300_000));
+        let transfers = engine(&server).await;
+        let upload = Transfer::upload(&path, "/logs").keep_part(true);
+        let (_, watch) = transfers.add(HOST, upload);
+        stopped_at_the_folder(outcome(watch).await, &remote);
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_came_during_the_upload_stays() {
+    let (server, remote) = sftp_server().await;
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "logs", &content(4 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(MIB as u64);
+    let (_, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/logs"));
+    moving(&mut watch).await;
+    fs::create_dir(remote.path().join("logs")).unwrap();
+    fs::write(remote.path().join("logs/today.txt"), b"log").unwrap();
+    server.sftp_quirks().release();
+    stopped_at_the_folder(outcome(watch).await, &remote);
+}
+
+#[tokio::test]
+async fn a_file_is_still_replaced_on_a_device_that_does_not_say_what_is_a_folder() {
+    let (result, files) = overwrite_with(SftpQuirks::stat_without_type).await;
+    assert_eq!(done(result).placed, Placed::Renamed);
+    assert_eq!(files, [("image.bin".to_owned(), content(300_000))]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_to_the_name_of_a_link_to_a_folder_leaves_the_link() {
+    let (server, remote) = sftp_server().await;
+    fs::create_dir(remote.path().join("disk")).unwrap();
+    std::os::unix::fs::symlink("disk", remote.path().join("logs")).unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "logs", &content(300_000));
+    let transfers = engine(&server).await;
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/logs"));
+    let result = outcome(watch).await;
+    assert!(
+        matches!(
+            &result,
+            Outcome::Failed {
+                error: TransferError::FolderThere { .. },
+                partial: Partial::Nothing
+            }
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_link(remote.path().join("logs")).unwrap(),
+        Path::new("disk")
+    );
+}
+
 /// What is on the device after an upload over "the old image", with the
 /// server failing renames as `quirk` says: the outcome, and every file in
 /// the folder with its bytes.

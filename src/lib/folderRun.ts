@@ -131,6 +131,8 @@ export function ownSummary(run: FolderRun): FolderSummary {
     cancelled: run.cancelled,
     skipped: [],
     skippedCount: run.skipped,
+    renamed: [],
+    renamedCount: 0,
     deleted: 0,
     deletesHeld: null,
   };
