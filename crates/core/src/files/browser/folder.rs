@@ -778,9 +778,12 @@ impl FileBrowsers {
                     }
                 }
                 // A synchronisation's copy whose target changed since the
-                // plan (#359): left out, and listed, not a failure.
+                // plan (#359), or of a file on the device that is not known to
+                // be good (#522): left out, and listed, not a failure.
                 Outcome::Failed {
-                    error: TransferError::TargetChanged { .. },
+                    error:
+                        error @ (TransferError::TargetChanged { .. }
+                        | TransferError::UploadUnproven { .. }),
                     ..
                 } => {
                     changed += 1;
@@ -788,7 +791,11 @@ impl FileBrowsers {
                     if summary.skipped.len() < SHOWN_MAX {
                         summary.skipped.push(Skipped {
                             path,
-                            reason: super::sync::CHANGED.to_owned(),
+                            reason: match error {
+                                TransferError::UploadUnproven { reason } => reason,
+                                _ => super::sync::CHANGED,
+                            }
+                            .to_owned(),
                         });
                     }
                 }

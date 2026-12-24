@@ -203,6 +203,11 @@ impl SftpQuirks {
         self.refuse_remove.store(true, Ordering::SeqCst);
     }
 
+    /// Removing works again.
+    pub fn remove_again(&self) {
+        self.refuse_remove.store(false, Ordering::SeqCst);
+    }
+
     /// Every rename fails: a device that cannot rename.
     pub fn refuse_rename(&self) {
         self.fail_renames_from(1);
@@ -489,7 +494,20 @@ impl russh_sftp::server::Handler for FolderServer {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let path = normalized(&path).to_string_lossy().into_owned();
+        // Through links, as OpenSSH answers; what is not there as it is asked.
+        let inside = self.local(&path).ok().and_then(|local| {
+            let root = fs::canonicalize(&self.root).ok()?;
+            let real = fs::canonicalize(local).ok()?;
+            real.strip_prefix(root).map(Path::to_owned).ok()
+        });
+        let path = match inside {
+            Some(inside) => inside
+                .components()
+                .map(|part| format!("/{}", part.as_os_str().to_string_lossy()))
+                .collect::<String>(),
+            _ => normalized(&path).to_string_lossy().into_owned(),
+        };
+        let path = if path.is_empty() { "/".into() } else { path };
         Ok(Name {
             id,
             files: vec![File::dummy(path)],
