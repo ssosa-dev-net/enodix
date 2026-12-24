@@ -312,12 +312,16 @@ async fn remote_forwards_close_with_the_session() {
 
     closed(&manager, id, &mut events).await;
 
-    // The connection it carried is closed on this computer's side.
+    // The connection it carried is reset on this computer's side: the
+    // service must not take what it got for all there was (#592).
     let mut rest = Vec::new();
-    tokio::time::timeout(WAIT, accepted.read_to_end(&mut rest))
+    let end = tokio::time::timeout(WAIT, accepted.read_to_end(&mut rest))
         .await
-        .expect("the carried connection stayed open")
-        .ok();
+        .expect("the carried connection stayed open");
+    assert_eq!(
+        end.expect_err("an ordinary end").kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     assert!(rest.is_empty());
     assert!(manager.forwards(id).unwrap_or_default().is_empty());
 }

@@ -1538,6 +1538,10 @@ over all of the session's forwards, those past their first limit end too. The
 program then sees a connection reset, never an ordinary end, and the list
 under **Forwarding n** says why.
 
+The program also sees a connection reset when the SSH connection is lost, or
+you stop the forward or close the session, before the program has everything
+the device sent. So a download that is cut off this way does not look complete.
+
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
 connection through it failed if one did ("the device could not reach
