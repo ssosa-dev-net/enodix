@@ -72,10 +72,13 @@
   interface Props {
     /** Opens the workspace switcher. */
     onopen: () => void;
+    /** Connects to `host`. `together`: it is one of several asked for in
+     * one go, and when that was (`Date.now()`, #488); it answers
+     * false for one that needs a login typed, instead of asking. */
     onconnect: (
       host: Host,
       protocol?: Protocol,
-      quiet?: boolean,
+      together?: number,
     ) => Promise<boolean | void> | boolean | void;
     /** Opens the details sheet on an item. */
     ondetails: (item: Item) => void;
@@ -282,10 +285,13 @@
 
   /** Connects to each of `selection`'s hosts in a tab of its own (#147). */
   function connectAll(selection: HostSelection) {
+    // From when the first opens: the questions before it take their time.
+    let together: number | undefined;
     return connectHosts(selection, async (id) => {
       const host = workspace ? findHost(workspace.tree, id) : null;
       if (!host) return "gone";
-      return (await onconnect(host, undefined, true)) === false
+      together ??= Date.now();
+      return (await onconnect(host, undefined, together)) === false
         ? "needs-login"
         : "opened";
     });

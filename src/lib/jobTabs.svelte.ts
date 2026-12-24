@@ -29,6 +29,8 @@ export interface JobDraft {
   label: string;
   /** A plan already made (Run again, a saved job): starts at pre-flight. */
   planned: ShownPlan | null;
+  /** "Go on anyway" was pressed (#488): the pre-flight has it ticked. */
+  goOnAnyway?: boolean;
   /** The id of the plan its pre-flight shows now, which the shell keeps
    * until the job starts or the tab closes (#121). */
   shown: number | null;

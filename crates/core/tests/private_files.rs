@@ -187,6 +187,7 @@ fn a_job_run_is_only_the_users() {
                 fetched: None,
             }],
             file: None,
+            logins: Vec::new(),
         }))
         .unwrap();
     drop(recorder);

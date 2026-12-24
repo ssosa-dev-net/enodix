@@ -302,13 +302,18 @@ describe("connecting to a selection", () => {
     show();
     components.length = 0;
     document.body.innerHTML = "";
+    const asked: (number | undefined)[] = [];
     components.push(
       mount(HostsView, {
         target: document.body,
         props: {
           onopen: () => {},
-          onconnect: async (chosen: Host, _p?: unknown, quiet?: boolean) => {
-            expect(quiet).toBe(true);
+          onconnect: async (
+            chosen: Host,
+            _protocol?: unknown,
+            together?: number,
+          ) => {
+            asked.push(together);
             if (chosen.id === "Madrid/r1.yaml") return false;
             opened.push(chosen.id);
             return true;
@@ -323,6 +328,9 @@ describe("connecting to a selection", () => {
     choose("connect-all");
     await settle();
     expect(opened).toEqual(["Madrid/r2.yaml"]);
+    // Both were asked for at the same moment: one of them finds out whether
+    // their stored password is right before the other sends it (#488).
+    expect(asked).toEqual([expect.any(Number), asked[0]]);
     expect(inventory.editError).toContain("r1 (Madrid/r1.yaml)");
     expect(inventory.editError).toContain(
       "1 host is no longer in the workspace",

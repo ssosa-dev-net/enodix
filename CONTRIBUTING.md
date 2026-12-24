@@ -47,8 +47,12 @@ screenshots in the documentation come from.
    drives it. The containerlab device suite and the installer checks need
    a lab or Windows Sandbox, so the maintainer runs them before a release. A new or updated dependency must
    also pass `cargo deny check` (known vulnerabilities, licences and
-   sources, set in `deny.toml`) and `npm audit --omit=dev`; CI runs both
-   (`.github/workflows/dependencies.yml`), and again every week.
+   sources, set in `deny.toml`), `npm audit --omit=dev` and, for the Python
+   libraries of `python/constraints.txt`, `pip-audit`; CI runs them
+   (`.github/workflows/dependencies.yml`), and again every week. An npm
+   package that is built into the app goes in `dependencies`, not
+   `devDependencies`, or it is neither audited nor in the third-party
+   notices.
 3. Tests check what a user would see, through `enodix-core`'s public API;
    extend the test harness in `crates/core/tests/support` rather than
    mocking internals.

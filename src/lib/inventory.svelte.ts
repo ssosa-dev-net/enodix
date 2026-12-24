@@ -7,6 +7,7 @@ import { schedulesChanged } from "./scheduleNotice.svelte";
 import { untrack } from "svelte";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  planAgain,
   planSavedJob,
   type JobSettings,
   type JobStep,
@@ -174,6 +175,23 @@ export function openJob(
 function openNewJob(kind: JobKind, target: JobTarget, label: string) {
   const workspace = workspaceHere();
   openJobTab({ kind, workspace, target, label, planned: null });
+}
+
+/**
+ * "Go on anyway" (#488): opens a job tab at the pre-flight of the kept run
+ * `run` of the workspace `workspace` again, on the hosts it did not try,
+ * which are all logged in to.
+ */
+export async function goOnAnyway(workspace: WorkspaceRoot, run: string) {
+  const { target, plan } = await planAgain(workspace, run, true);
+  openJobTab({
+    kind: kindOf(plan),
+    workspace,
+    target,
+    label: jobTargetLabel(target),
+    planned: plan,
+    goOnAnyway: true,
+  });
 }
 
 /**

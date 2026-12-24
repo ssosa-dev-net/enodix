@@ -20,11 +20,18 @@
     type RunList,
     type SearchHit,
     type StoredRun,
+    notTriedText,
+    stateReason,
     stateText,
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
-  import { inventory, openJob, workspaceHere } from "./inventory.svelte";
+  import {
+    goOnAnyway,
+    inventory,
+    openJob,
+    workspaceHere,
+  } from "./inventory.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -154,7 +161,7 @@
   }
 
   function counts(entry: StoredRun) {
-    const count = { done: 0, failed: 0, cancelled: 0 };
+    const count = { done: 0, failed: 0, notTried: 0, cancelled: 0 };
     for (const h of entry.hosts) {
       // Already there is done too: nothing needed sending.
       const kind =
@@ -204,6 +211,7 @@
     done: "Done",
     alreadyThere: "Already there",
     failed: "Failed",
+    notTried: "Not tried",
     cancelled: "Cancelled",
   };
 
@@ -359,6 +367,8 @@
               ? "not run"
               : `${counts(run).done} done`}{counts(run).failed
           ? `, ${counts(run).failed} failed`
+          : ""}{counts(run).notTried
+          ? `, ${counts(run).notTried} not tried`
           : ""}{counts(run).cancelled
           ? `, ${counts(run).cancelled} cancelled`
           : ""}</span
@@ -381,6 +391,22 @@
         <p class="note" data-run-cancel-reason>
           Cancelled: {run.cancel_reason}.
         </p>
+      {/if}
+      {#if !isRunning(run.id) && counts(run).notTried > 0}
+        {@const id = run.id}
+        <div class="not-tried" data-run-not-tried={counts(run).notTried}>
+          <p class="note">{notTriedText(counts(run).notTried)}</p>
+          {#if !detached}
+            <button
+              type="button"
+              data-run-action="anyway"
+              title="Plan the job again for the hosts that were not tried"
+              disabled={busy}
+              onclick={() => attempt(() => goOnAnyway(workspace, id))}
+              >Go on anyway…</button
+            >
+          {/if}
+        </div>
       {/if}
       <div class="actions">
         {#if isRunning(run.id) && live}
@@ -522,8 +548,12 @@
                 : stateLabel(run, state)}</span
             >
             <span>{entry.name}</span>
-            {#if state.kind === "failed"}
-              <span class="reason" data-run-reason>{state.reason}</span>
+            {#if stateReason(state) !== null}
+              <span
+                class="reason"
+                class:quiet={state.kind === "notTried"}
+                data-run-reason>{stateReason(state)}</span
+              >
             {/if}
             {#if entry.destination}
               <span class="backup" data-run-destination={entry.destination}
@@ -850,12 +880,21 @@
     color: var(--muted);
   }
 
-  .skipped .reason {
+  .skipped .reason,
+  .reason.quiet {
     color: var(--muted);
   }
 
+  .state.notTried,
   .state.cancelled {
     color: var(--warning);
+  }
+
+  .not-tried {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: center;
   }
 
   pre {

@@ -609,8 +609,14 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         privilege_command: Some("enable"),
         privilege_prompt: Some(PASSWORD_PROMPT),
         show_config: Some("show running-config"),
+        // `Load for five secs: ...` and `Time source is ...` (`No time source,
+        // *10:41:05.123 UTC ...` before the clock is set) come before every
+        // answer when `exec prompt timestamp` is set on the line; `! No
+        // configuration change since last restart` stands where `! Last
+        // configuration change` was until the first change after a reload
+        // (#529).
         ignored_lines: Some(
-            r"^(Building configuration|Current configuration :|! Last configuration change|! NVRAM config last updated|ntp clock-period)",
+            r"^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|No time source,)",
         ),
         file_folder: Some("flash:"),
         pager_pattern: Some(PAGER),
@@ -690,7 +696,15 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         privilege_command: None,
         privilege_prompt: None,
         show_config: Some("show configuration | display set"),
-        ignored_lines: Some(r"^(## Last commit:|\{master)"),
+        // The line above the prompt names the member and its role, which a
+        // failover changes: `{master:0}`, `{backup}` and `{linecard:2}` on a
+        // Virtual Chassis or dual Routing Engines, `{master:member0-re0}` on
+        // an MX one, and a chassis cluster's node states (`{primary:node0}`,
+        // `{secondary-hold:node1}`; Juniper's `show chassis cluster status`
+        // lists them) (#529).
+        ignored_lines: Some(
+            r"^(## Last commit:|\{(master|backup|linecard|primary|secondary|secondary-hold|hold|ineligible|disabled|lost)(:[^{}]*)?\})",
+        ),
         file_folder: Some("/var/tmp"),
         pager_pattern: Some(PAGER),
         quiet_timeout: None,

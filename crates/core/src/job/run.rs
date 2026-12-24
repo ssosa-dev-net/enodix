@@ -13,8 +13,11 @@ use tokio::time::Instant;
 use super::script::{self, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
-    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps,
-    PlannedHost, TimeoutSource,
+    fetch, file,
+    gated::{self, Place},
+    held::JobLogins,
+    BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps, PlannedHost, ProfileLogin,
+    TimeoutSource,
 };
 use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
@@ -22,9 +25,9 @@ use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession, JumpUse,
-    LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
+    AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
+    JumpUse, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::workspace::HostId;
 
@@ -106,6 +109,13 @@ pub struct JobOptions {
     /// ([`super::HOST_VAULT_LOCKED`]). `None`: read when the job starts
     /// (for a plan worked out just before, as the headless binary does).
     pub logins_as_of: Option<u64>,
+    /// Log in to every host even after one refused the password (#488): the
+    /// user knows that some devices have an account of their own.
+    pub go_on_anyway: bool,
+    /// The credential profiles a schedule must not log in with
+    /// ([`super::results::RunStore::held_logins`], #488): their hosts are
+    /// [`HostState::NotTried`].
+    pub held_logins: Vec<HeldLogin>,
 }
 
 impl Default for JobOptions {
@@ -120,6 +130,8 @@ impl Default for JobOptions {
             approvals: Approvals::in_memory(),
             previewed: None,
             logins_as_of: None,
+            go_on_anyway: false,
+            held_logins: Vec::new(),
         }
     }
 }
@@ -145,6 +157,10 @@ pub enum HostState {
     AlreadyThere,
     /// It could not be reached, logged in to, or driven: `reason` says why.
     Failed { reason: String },
+    /// Its password was not sent, because another host with the same
+    /// credentials refused it (#488): `reason` says which. Nothing was sent
+    /// to the host.
+    NotTried { reason: String },
     /// The job was cancelled before the host finished.
     Cancelled,
 }
@@ -154,7 +170,11 @@ impl HostState {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::AlreadyThere | Self::Failed { .. } | Self::Cancelled
+            Self::Done
+                | Self::AlreadyThere
+                | Self::Failed { .. }
+                | Self::NotTried { .. }
+                | Self::Cancelled
         )
     }
 }
@@ -205,6 +225,9 @@ pub struct JobReport {
     /// For a file job: the file sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<SentFile>,
+    /// What the logins with each credential profile came to (#488).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<ProfileLogin>,
 }
 
 /// The file a file job sent.
@@ -224,7 +247,7 @@ pub struct SentFile {
 pub struct HostResult {
     pub id: HostId,
     pub name: String,
-    /// Final: done, failed or cancelled.
+    /// Final: done, failed, not tried or cancelled.
     pub state: HostState,
     /// Everything the host's session showed, as plain text.
     pub output: String,
@@ -414,8 +437,14 @@ pub fn start(
             cancel: JobCanceller(Arc::new(cancel_tx)),
         });
     }
+    // One host tries each password first, the likeliest to be let in (#488).
+    let run = manager
+        .login_gate()
+        .job(options.go_on_anyway, manager.lock_gate(as_of))
+        .holding(options.held_logins.clone());
+    jumps.log_in_through(run.clone());
     // The hosts' logins wait where a lock wipes them, until each connects.
-    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts);
+    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts, run);
     if let JobStep::SendFile { overwrite, .. } = plan.step {
         file::spawn(
             plan,
@@ -468,10 +497,9 @@ pub fn start(
         .map(|host| (host.id.clone(), super::masking_of(&host.work)))
         .collect();
     let patterns = Arc::new(SharedPatterns::default());
-    let tasks: Vec<_> = plan
-        .hosts
+    let mut tasks: Vec<_> = logins
+        .likeliest_first(plan.hosts)
         .into_iter()
-        .enumerate()
         .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
             let mut runner = HostRunner::new(
@@ -482,18 +510,26 @@ pub fn start(
                 configs.clone(),
             );
             runner.logins_as_of = Some(logins.as_of());
-            runner.jumps = JumpUse::of_job(&jumps);
+            runner.jumps =
+                JumpUse::of_job(&jumps).for_host(&host.name, host.work.profile.as_deref());
             runner.patterns = patterns.clone();
             let login = (logins.clone(), index);
+            let on_a_port = host.work.console.as_ref().and_then(Console::serial_port);
+            let place = match on_a_port {
+                Some(_) => Place::later_in(&room),
+                None => Place::next_in(&room),
+            };
             (
+                index,
                 named,
-                tokio::spawn(runner.run(host, login, room.clone(), cancel.clone())),
+                tokio::spawn(runner.run(host, login, place, cancel.clone())),
             )
         })
         .collect();
+    tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
         let mut hosts = Vec::with_capacity(tasks.len());
-        for ((id, name), task) in tasks {
+        for (_, (id, name), task) in tasks {
             // A host whose task failed still gets its final state.
             let result = task.await.unwrap_or_else(|error| {
                 let state = failed(format!("the job stopped on this host: {error}"));
@@ -539,7 +575,11 @@ pub fn start(
                 }
             }
         }
-        let _ = events_tx.send(JobEvent::Finished(JobReport { hosts, file: None }));
+        let _ = events_tx.send(JobEvent::Finished(JobReport {
+            hosts,
+            file: None,
+            logins: logins.outcomes(),
+        }));
     });
     Ok(Job {
         events,
@@ -612,6 +652,10 @@ struct HostRunner {
 /// How long a pager line must stay the last thing shown before it is
 /// answered, so that a line merely passing through it is not.
 pub const PAGER_SETTLE: Duration = Duration::from_millis(200);
+
+/// How long a console whose login question waits for another host's login
+/// is given at most (#488): the login gate ends that wait long before.
+const LONGEST_HELD_BACK: Duration = Duration::from_secs(10 * 60);
 
 /// The watch for error lines in the output after one snippet line.
 struct ErrorWatch {
@@ -988,7 +1032,7 @@ impl HostRunner {
         mut self,
         mut host: PlannedHost,
         (logins, index): (Arc<JobLogins>, usize),
-        room: Arc<Semaphore>,
+        place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         let cancelled = async move {
@@ -1023,9 +1067,9 @@ impl HostRunner {
                     self.state(HostState::WaitingForPort { port: port.clone() });
                     claim = Some(self.manager.claim_serial_port(port).await);
                 }
-                match room.acquire_owned().await {
-                    Ok(room) => permit = Some(room),
-                    Err(_) => return HostState::Cancelled,
+                match place.taken().await {
+                    Some(place) => permit = Some(place),
+                    None => return HostState::Cancelled,
                 }
                 // Just before the port is opened: a terminal's session on
                 // it (one open since the claim is refused; the job's own
@@ -1265,8 +1309,8 @@ impl HostRunner {
                 .map(|password| EnableSecret::Known(password.to_string()));
         }
         self.state(HostState::Connecting);
-        if let Err(reason) = self.open(host, session, open).await {
-            return failed(reason);
+        if let Err(state) = self.open(host, session, open).await {
+            return state;
         }
         let Some((id, events)) = session.as_mut() else {
             unreachable!("opened")
@@ -1307,6 +1351,10 @@ impl HostRunner {
                         host.platform
                     ),
                     NoPrompt::Closed(reason) => {
+                        // A console whose login question was left as it was.
+                        if let held @ HostState::NotTried { .. } = gated::not_connected(&reason) {
+                            return held;
+                        }
                         format!("the session ended before the first prompt: {reason}")
                     }
                     NoPrompt::NotSent => unreachable!("nothing was sent"),
@@ -1738,13 +1786,13 @@ impl HostRunner {
     }
 
     /// Opens the host's session into `session` and follows it until it is
-    /// connected; why not, if it does not get there.
+    /// connected; the host's final state, if it does not get there.
     async fn open(
         &mut self,
         host: &PlannedHost,
         session: &mut Opened,
         open: Open,
-    ) -> Result<(), String> {
+    ) -> Result<(), HostState> {
         let connect = |runner: &Self, target: &SshTarget| {
             // A job never forwards the agent (#26) and never types anti-idle
             // text (#111): only a terminal the user works in does.
@@ -1762,7 +1810,7 @@ impl HostRunner {
                 }
                 None => Ok(runner.manager.open_with(target, JOB_TERMINAL_SIZE, options)),
             }
-            .map_err(|_| HOST_VAULT_LOCKED.to_string())
+            .map_err(|_| failed(HOST_VAULT_LOCKED.into()))
         };
         let Open::Channel { of } = open else {
             if let Some(console) = &host.work.console {
@@ -1791,7 +1839,7 @@ impl HostRunner {
                     self.open_options(),
                     as_of,
                 )
-                .map_err(|_| HOST_VAULT_LOCKED.to_string())?;
+                .map_err(|_| failed(HOST_VAULT_LOCKED.into()))?;
                 let (id, events) = session.insert(opened);
                 let id = *id;
                 self.connect(id, events).await?;
@@ -1800,12 +1848,14 @@ impl HostRunner {
                 if console.serial_port().is_some()
                     && self.manager.write(id, b"\r".to_vec()).is_err()
                 {
-                    return Err("the console's port closed before it could be woken".into());
+                    return Err(failed(
+                        "the console's port closed before it could be woken".into(),
+                    ));
                 }
                 return Ok(());
             }
             let Some(target) = &host.work.target else {
-                return Err("there is nothing to connect it with".into());
+                return Err(failed("there is nothing to connect it with".into()));
             };
             let (id, events) = session.insert(connect(self, target)?);
             return self.connect(*id, events).await;
@@ -1813,7 +1863,7 @@ impl HostRunner {
         let (id, mut events) = self
             .manager
             .open_channel(of, JOB_TERMINAL_SIZE)
-            .map_err(|error| format!("no second channel could be opened: {error}"))?;
+            .map_err(|error| failed(format!("no second channel could be opened: {error}")))?;
         let refused = match self.channel_ready(&mut events).await {
             Ok(()) => {
                 *session = Some((id, events));
@@ -1822,7 +1872,7 @@ impl HostRunner {
             Err(CloseReason::Failed(OpenError::ChannelRefused { reason })) => reason,
             Err(reason) => {
                 self.manager.discard(id);
-                return Err(format!("the second channel closed: {reason}"));
+                return Err(failed(format!("the second channel closed: {reason}")));
             }
         };
         self.manager.discard(id);
@@ -1833,14 +1883,17 @@ impl HostRunner {
                 !super::routes::asks_now(&target.jump_hosts, target.proxy.as_ref())
             });
         let Some(target) = target else {
-            return Err(format!(
+            return Err(failed(format!(
                 "the device refused a second channel ({refused}), and the login was typed or asked for, so a second connection would have to ask for it again"
-            ));
+            )));
         };
         let (id, events) = session.insert(connect(self, target)?);
         self.connect(*id, events)
             .await
-            .map_err(|reason| format!("the device refused a second channel ({refused}), and a second connection failed: {reason}"))
+            .map_err(|state| match state {
+                HostState::Failed { reason } => failed(format!("the device refused a second channel ({refused}), and a second connection failed: {reason}")),
+                state => state,
+            })
     }
 
     /// How its sessions are opened.
@@ -1865,17 +1918,21 @@ impl HostRunner {
         }
     }
 
-    /// Follows the session `id` until it is connected; why not, if it does
-    /// not get there. Host keys that are not trusted are refused and login
+    /// Follows the session `id` until it is connected; the host's final
+    /// state, if it does not get there. Host keys that are not trusted are refused and login
     /// questions are not answered: the host fails, naming what was asked.
-    async fn connect(&mut self, id: SessionId, events: &mut SessionEvents) -> Result<(), String> {
+    async fn connect(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+    ) -> Result<(), HostState> {
         let mut refused = None;
         loop {
             match events.next().await {
                 Some(SessionEvent::Output(bytes)) => self.take(events, &bytes),
                 Some(SessionEvent::State(SessionState::Connected)) => return Ok(()),
                 Some(SessionEvent::State(SessionState::Closed(reason))) => {
-                    return Err(refused.unwrap_or_else(|| reason.to_string()))
+                    return Err(refused.map_or_else(|| gated::not_connected(&reason), failed))
                 }
                 Some(SessionEvent::State(SessionState::Connecting)) => {}
                 Some(SessionEvent::HostKey(question)) => {
@@ -1911,7 +1968,11 @@ impl HostRunner {
                     | SessionEvent::Waiting(_)
                     | SessionEvent::SharedJumps(_),
                 ) => {}
-                None => return Err(refused.unwrap_or_else(|| "the session went away".into())),
+                None => {
+                    return Err(failed(
+                        refused.unwrap_or_else(|| "the session went away".into()),
+                    ))
+                }
             }
         }
     }
@@ -1934,9 +1995,12 @@ impl HostRunner {
         expect: Expect,
     ) -> Result<Shown, NoPrompt> {
         let started = Instant::now();
-        let limit = started + self.options.command_limit;
+        let mut limit = started + self.options.command_limit;
         let mut quiet_until = started + self.options.command_timeout;
         let mut answered = !after_input;
+        // Its login question waits for another host's login (#488): that
+        // time is not the device's.
+        let mut held_back = false;
         loop {
             let deadline = quiet_until.min(limit);
             let shown = if answered {
@@ -1984,10 +2048,23 @@ impl HostRunner {
                 Ok(Some(SessionEvent::Output(bytes))) => {
                     self.take(events, &bytes);
                     answered = true;
-                    quiet_until = Instant::now() + self.options.command_timeout;
+                    if !held_back {
+                        quiet_until = Instant::now() + self.options.command_timeout;
+                    }
                 }
                 Ok(Some(SessionEvent::State(SessionState::Closed(reason)))) => {
                     return Err(NoPrompt::Closed(reason))
+                }
+                Ok(Some(SessionEvent::Waiting(what))) => {
+                    held_back = what.is_some();
+                    let (quiet, longest) = if held_back {
+                        (LONGEST_HELD_BACK, LONGEST_HELD_BACK)
+                    } else {
+                        (self.options.command_timeout, self.options.command_limit)
+                    };
+                    let now = Instant::now();
+                    quiet_until = now + quiet;
+                    limit = now + longest;
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(NoPrompt::Closed(CloseReason::ClosedLocally)),

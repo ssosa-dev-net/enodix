@@ -171,6 +171,7 @@ fn finishing_takes_the_report_as_it_is() {
                 script,
             ],
             file: None,
+            logins: Vec::new(),
         }),
     );
     let job = &jobs.jobs()[0];
@@ -210,6 +211,7 @@ fn forgetting_finished_jobs_keeps_running_ones_and_the_one_asked_for() {
             &JobEvent::Finished(JobReport {
                 hosts: Vec::new(),
                 file: None,
+                logins: Vec::new(),
             }),
         );
     }

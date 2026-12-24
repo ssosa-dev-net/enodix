@@ -209,6 +209,7 @@ export async function launchJob(
   label: string,
   parallel: number,
   confirmedGuarded = false,
+  goOnAnyway = false,
 ): Promise<LiveJob> {
   void startLiveJobs();
   const begun = await startJob(
@@ -218,6 +219,7 @@ export async function launchJob(
     label,
     plan.digest,
     confirmedGuarded,
+    goOnAnyway,
   );
   // Its announcement can come after the answer.
   let job = liveJobs.jobs.find((entry) => entry.id === begun.id);

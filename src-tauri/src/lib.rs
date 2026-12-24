@@ -71,13 +71,13 @@ use enodix_core::session::{
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardConnections, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards,
-    HostSession, HostWay, LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions,
-    OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection,
-    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SerialParameters,
-    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
-    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
-    TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    HostSession, HostWay, LoginAnswered, LoginMethods, LoginPrompt, NegotiatedAlgorithms,
+    OpenOptions, OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused,
+    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
+    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
+    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
+    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -3393,12 +3393,14 @@ struct PlannedAgain {
 }
 
 /// Plans the kept run `run` again on its target, as the open workspace is
-/// now; kept for `job_start` like `job_plan`'s.
+/// now; kept for `job_start` like `job_plan`'s. `not_tried`: only on the
+/// hosts it did not try, as another one refused the password (#488).
 #[tauri::command]
 async fn job_run_again(
     app: AppHandle,
     workspace: MadeFor,
     run: String,
+    not_tried: Option<bool>,
 ) -> Result<PlannedAgain, String> {
     off_app(app, move |app| {
         job_run_again_now(
@@ -3408,6 +3410,7 @@ async fn job_run_again(
             app.state::<SessionManager>(),
             &workspace,
             run,
+            not_tried.unwrap_or(false),
         )
     })
     .await?
@@ -3420,11 +3423,15 @@ fn job_run_again_now(
     manager: State<'_, SessionManager>,
     workspace: &MadeFor,
     run: String,
+    not_tried: bool,
 ) -> Result<PlannedAgain, String> {
-    let stored = runs
+    let mut stored = runs
         .0
         .run(&workspace_id(&shell, workspace)?, &run)
         .map_err(|error| error.to_string())?;
+    if not_tried {
+        stored.target = stored.not_tried().ok_or("the run tried all of its hosts")?;
+    }
     let plan = keep_plan(
         &shell,
         workspace,
@@ -3645,6 +3652,9 @@ async fn job_start(
     // The digest the pre-flight showed; the interface always sends it.
     // Absent, the plan is not checked, as for the command-line tool.
     previewed: Option<String>,
+    // Every host is logged in to, also after one refused the password
+    // (#488). Absent: the others are not tried then.
+    go_on_anyway: Option<bool>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -3694,6 +3704,7 @@ async fn job_start(
         // refused (#158).
         previewed,
         logins_as_of: planned.logins_as_of,
+        go_on_anyway: go_on_anyway.unwrap_or(false),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -4178,6 +4189,9 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
     ticket: Option<String>,
     restored: Option<bool>,
+    // It is one of many the user asked for in one go, at this time: the
+    // milliseconds since 1970 (#488). Absent: it was opened by itself.
+    together: Option<u64>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -4373,6 +4387,12 @@ async fn session_open(
     // login their jump host has just refused (#125).
     if restored.unwrap_or_default() {
         options.jumps = JumpUse::restored();
+    }
+    // One of them finds out whether a stored password is right before the
+    // others send it (#488).
+    let asked = together.map(std::time::Duration::from_millis);
+    if let Some(asked) = asked.and_then(|asked| std::time::UNIX_EPOCH.checked_add(asked)) {
+        options.jumps = options.jumps.together(asked);
     }
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
@@ -6119,7 +6139,8 @@ async fn session_input(
 enum LineAnswer {
     /// It went to the session (a pasted line: handed on, or on its way).
     Sent,
-    /// Not sent: its paste was stopped, or the session is being closed.
+    /// Not sent: its paste was stopped, or the session is being closed. A
+    /// key typed: it stopped a paste still being sent (#536).
     Stopped,
     /// Not sent: the core refused it, for `reason` (also said in the
     /// terminal, `paste-refused`).
@@ -6206,11 +6227,57 @@ fn session_paste_stop(stops: State<'_, PasteStops>, id: u64) {
 /// gives up; its plan is forgotten. Every window is told
 /// (`paste-stopped`), so a group paste's members shown elsewhere end their
 /// part, and their bar, at once. The bar's Stop, a key typed during the
-/// paste and closing the session call it.
+/// paste and closing the session call it. `typed_in`: the session in whose
+/// terminal it was a key, which also stops every other paste a key there
+/// does (#536).
 #[tauri::command]
-fn paste_stop(app: AppHandle, gate: State<'_, PasteGate>, token: PasteToken) {
+fn paste_stop(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
+    token: PasteToken,
+    typed_in: Option<u64>,
+) {
     gate.stop(&token);
     let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    if let Some(id) = typed_in {
+        stop_for_key(&app, &manager, &tabs, &gate, id);
+    }
+}
+
+/// Stops every paste that a key typed in the session `id`'s terminal stops
+/// (`PasteGate::stop_for_key`, #536), and tells the windows. Whether there
+/// was one: the key is then not sent.
+fn stop_for_key(
+    app: &AppHandle,
+    manager: &SessionManager,
+    tabs: &Tabs,
+    gate: &PasteGate,
+    id: u64,
+) -> bool {
+    let session = SessionId(id);
+    let (targets, revision) = {
+        let windows = tabs.lock();
+        let targets = windows.input_targets(session, InputOrigin::Typed);
+        (targets, windows.group_revision())
+    };
+    let stopped = gate.stop_for_key(session, &targets, revision, |session| {
+        manager.connected_on(session)
+    });
+    for token in &stopped {
+        let token = token.clone();
+        let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    }
+    !stopped.is_empty()
+}
+
+/// The window is done with the part of the paste `token` for `session`,
+/// though not all of it was sent (#536): what is left of it is not coming,
+/// so a key is typing again once no other part runs.
+#[tauri::command]
+fn paste_part_over(gate: State<'_, PasteGate>, token: PasteToken, session: u64) {
+    gate.part_over(&token, SessionId(session));
 }
 
 /// Sent to every window when a paste is stopped (#353).
@@ -6277,6 +6344,12 @@ fn session_input_now(
         return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
+    // A key typed while a paste of several lines is still being sent to
+    // another session of it, or to one the key would reach, is the user's
+    // Stop (#536): it ends every part, in every window, and goes to nobody.
+    if origin == InputOrigin::Typed && stop_for_key(app, manager, tabs, gate, id) {
+        return LineAnswer::Stopped;
+    }
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
@@ -7590,6 +7663,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 ),
             };
             let manager = manager
+                // How each device took a stored password before (#488).
+                .with_login_methods(LoginMethods::in_data_folder(&data_folder))
                 .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
@@ -8205,6 +8280,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_approve,
             paste_forget,
             paste_stop,
+            paste_part_over,
             group_join_check,
             group::group_members,
             group::group_overview,

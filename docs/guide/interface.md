@@ -101,7 +101,10 @@ it, and the terminals in tabs and split panes.
   file…, Back up configs, Fill in from devices), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
-  menu has Connect to all hosts. A plain
+  menu has Connect to all hosts. Of the hosts opened in one go, one tries
+  a stored password first, and the tabs of the others say so while they
+  wait; if it is refused, they close as not tried, or leave a telnet or
+  serial login to you ([Logins](sessions.md#logins)). A plain
   click, a drag, a right-click on another row or another workspace ends
   the selection; a host removed from the workspace leaves it. Folders are
   not part of it: Ctrl or Shift on a folder is a plain click.
@@ -174,6 +177,12 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **Not tried** (a job's results, a past run): the hosts that were sent
+  nothing because another one refused the password, each with which one.
+  **Go on anyway…** above the list opens a pre-flight of only those hosts
+  with **Go on anyway if a host refuses the password** ticked, the same box
+  that any pre-flight of several hosts has
+  ([Jobs](jobs.md#a-wrong-password)).
 - **Schedules** (the Jobs view, under Saved jobs): the workspace's
   schedules on this computer, each with what it runs, when, when it is
   next due and how its last run went (click it to open that run); **New…**

@@ -377,6 +377,8 @@ export type HostState =
   /** A file job: the host already had a file of that name and size. */
   | { kind: "alreadyThere" }
   | { kind: "failed"; reason: string }
+  /** Another host refused the same password, so it was not sent (#488). */
+  | { kind: "notTried"; reason: string }
   | { kind: "cancelled" };
 
 /** A host's state for the user, `labels` naming each kind. */
@@ -391,7 +393,22 @@ export function stateText(
 
 /** Whether a host has finished, one way or another. */
 export function isFinal(state: HostState): boolean {
-  return ["done", "alreadyThere", "failed", "cancelled"].includes(state.kind);
+  return ["done", "alreadyThere", "failed", "notTried", "cancelled"].includes(
+    state.kind,
+  );
+}
+
+/** Why a host has nothing to show for the run, if the state says so. */
+export function stateReason(state: HostState): string | null {
+  return state.kind === "failed" || state.kind === "notTried"
+    ? state.reason
+    : null;
+}
+
+/** What is said once hosts were not tried (#488), above "Go on anyway". */
+export function notTriedText(hosts: number): string {
+  const were = hosts === 1 ? "1 host was" : `${hosts} hosts were`;
+  return `${were} not tried: a wrong password sent to every host can lock the account. If the devices have accounts of their own, go on anyway.`;
 }
 
 /** The file a file job sent: its hashes once the run ended. */
@@ -537,8 +554,9 @@ export interface StartedJob {
  * at once (1 to `MAX_PARALLEL`), keeping its run on disk; `label` = what
  * it runs on. `confirmedProduction`: the production hosts the user
  * confirmed in that pre-flight (the shell refuses a plan whose production
- * hosts are not all there, and a plan it no longer keeps). Its progress
- * reaches every window as events (`jobs.svelte.ts`).
+ * hosts are not all there, and a plan it no longer keeps). `goOnAnyway`:
+ * every host is logged in to, also once one refused the password (#488).
+ * Its progress reaches every window as events (`jobs.svelte.ts`).
  */
 export function startJob(
   plan: number,
@@ -547,6 +565,7 @@ export function startJob(
   label: string,
   previewed: string,
   confirmedGuarded = false,
+  goOnAnyway = false,
 ) {
   return invoke<StartedJob>("job_start", {
     plan,
@@ -555,6 +574,7 @@ export function startJob(
     confirmedGuarded,
     parallel,
     label,
+    goOnAnyway,
   });
 }
 
@@ -672,11 +692,19 @@ export function deleteRun(workspace: WorkspaceRoot, run: string) {
   return invoke<void>("job_run_delete", { workspace, run });
 }
 
-/** Plans a kept run again on its target, as the workspace is now. */
-export function planAgain(workspace: WorkspaceRoot, run: string) {
+/**
+ * Plans a kept run again on its target, as the workspace is now;
+ * `notTried`: only on the hosts it did not try (#488).
+ */
+export function planAgain(
+  workspace: WorkspaceRoot,
+  run: string,
+  notTried = false,
+) {
   return invoke<{ target: JobTarget; plan: ShownPlan }>("job_run_again", {
     workspace,
     run,
+    notTried,
   });
 }
 

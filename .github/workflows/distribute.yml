@@ -81,7 +81,8 @@ jobs:
           grep -q "  $(ls *_x64-portable.zip)\$" SHA256SUMS.txt ||
             { echo "SHA256SUMS.txt does not list the portable zip"; exit 1; }
           sha256sum --check --ignore-missing --strict SHA256SUMS.txt
-          unzip -j *_x64-portable.zip '*/python/*.whl' -d ../wheel
+          # The bridge's own wheel, not pyeapi's beside it.
+          unzip -j *_x64-portable.zip '*/python/enodix-*.whl' -d ../wheel
           cd ../wheel
           test "$(ls *.whl | wc -l)" = 1 || { echo "not one wheel in the portable zip"; exit 1; }
           ls -l

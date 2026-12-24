@@ -449,6 +449,8 @@ impl Askers {
             prompter: Prompter {
                 password_refused: Arc::new(AtomicBool::new(false)),
                 trying: None,
+                pass: None,
+                again: None,
                 // Its reconnects are the user's.
                 automatic: false,
                 events: asked.clone(),

@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::{detail_text, normalize, optional_text, EditError};
+use super::{detail_text, normalize, optional_text, plain, EditError};
 use crate::paste::{MAX_PASTE_LINE_DELAY_MS, MAX_PASTE_WAIT_PROMPT_SECS};
 use crate::session::{PortForward, PortNameRule};
 
@@ -1178,7 +1178,7 @@ fn read_each(document: &Mapping) -> ReadSettings {
 /// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
 /// readers turn an unquoted off) kept as `off`.
 fn read_proxy(document: &Mapping) -> Result<Option<String>, String> {
-    let text = match document.get(PROXY) {
+    let text = match document.get(PROXY).map(plain) {
         Some(Value::Bool(false)) => Some("off".to_owned()),
         _ => detail_text(document, PROXY)?,
     };
@@ -1224,7 +1224,7 @@ fn read_proxy_login(document: &Mapping) -> Result<Option<String>, String> {
 
 pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
     let error = || format!("`{PORT}` must be a number from 1 to 65535");
-    match document.get(PORT) {
+    match document.get(PORT).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1238,7 +1238,7 @@ pub(super) fn read_port(document: &Mapping) -> Result<Option<u16>, String> {
 
 fn read_connect_timeout(document: &Mapping) -> Result<Option<u32>, String> {
     let error = || connect_timeout_error(&format!("`{CONNECT_TIMEOUT}`"));
-    match document.get(CONNECT_TIMEOUT) {
+    match document.get(CONNECT_TIMEOUT).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1259,7 +1259,7 @@ fn interval_error(what: &str) -> String {
 
 fn read_interval(document: &Mapping, key: &str) -> Result<Option<Interval>, String> {
     let error = || interval_error(&format!("`{key}`"));
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         // YAML turns an unquoted `off` into false in some readers: both mean off.
         Some(Value::Bool(false)) => Ok(Some(Interval::Off)),
@@ -1283,7 +1283,7 @@ fn keepalive_max_error(what: &str) -> String {
 
 fn read_keepalive_max(document: &Mapping) -> Result<Option<u32>, String> {
     let error = || keepalive_max_error(&format!("`{KEEPALIVE_MAX}`"));
-    match document.get(KEEPALIVE_MAX) {
+    match document.get(KEEPALIVE_MAX).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1301,7 +1301,7 @@ fn typed_text_error(what: &str, most: usize) -> String {
 /// Text typed into the device. Read as written, not trimmed: a space is a
 /// valid string.
 fn read_typed_text(document: &Mapping, key: &str, most: usize) -> Result<Option<String>, String> {
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if text.is_empty() => Ok(None),
         Some(Value::String(text)) if text.len() <= most => Ok(Some(text.clone())),
@@ -1311,7 +1311,7 @@ fn read_typed_text(document: &Mapping, key: &str, most: usize) -> Result<Option<
 
 fn read_keep(document: &Mapping, key: &str, max: u32, unit: &str) -> Result<Option<u32>, String> {
     let error = || keep_error(&format!("`{key}`"), max, unit);
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1328,7 +1328,7 @@ fn log_max_size_error(what: &str) -> String {
 
 fn read_log_max_size(document: &Mapping) -> Result<Option<u32>, String> {
     let error = || log_max_size_error(&format!("`{LOG_MAX_SIZE}`"));
-    match document.get(LOG_MAX_SIZE) {
+    match document.get(LOG_MAX_SIZE).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1345,7 +1345,7 @@ fn keep_error(what: &str, max: u32, unit: &str) -> String {
 
 fn read_paste_line_delay(document: &Mapping) -> Result<Option<u32>, String> {
     let error = || paste_line_delay_error(&format!("`{PASTE_LINE_DELAY}`"));
-    match document.get(PASTE_LINE_DELAY) {
+    match document.get(PASTE_LINE_DELAY).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1362,7 +1362,7 @@ fn paste_line_delay_error(what: &str) -> String {
 
 fn read_paste_wait_prompt(document: &Mapping) -> Result<Option<u32>, String> {
     let error = || paste_wait_prompt_error(&format!("`{PASTE_WAIT_PROMPT}`"));
-    match document.get(PASTE_WAIT_PROMPT) {
+    match document.get(PASTE_WAIT_PROMPT).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => number
             .as_u64()
@@ -1384,7 +1384,7 @@ fn paste_wait_prompt_error(what: &str) -> String {
 fn serial_from_mapping(serial: &Mapping, unusable: &mut Vec<String>) -> SerialSettings {
     let key = |name: &str| format!("{SERIAL}.{name}");
     let number = |name: &str, low: u64, high: u64| -> Result<Option<u64>, String> {
-        match serial.get(name) {
+        match serial.get(name).map(plain) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(number)) => number
                 .as_u64()
@@ -1445,7 +1445,7 @@ fn read_choice<T>(
     parse: fn(&str) -> Option<T>,
     expected: fn() -> String,
 ) -> Result<Option<T>, String> {
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => parse(text.trim())
             .map(Some)
@@ -1455,7 +1455,7 @@ fn read_choice<T>(
 }
 
 fn read_flag(document: &Mapping, key: &str) -> Result<Option<bool>, String> {
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("`{key}` must be true or false")),
@@ -1464,7 +1464,7 @@ fn read_flag(document: &Mapping, key: &str) -> Result<Option<bool>, String> {
 
 /// A flag written `true`/`false` or `on`/`off` (`verify_uploads: off`).
 fn read_on_off(document: &Mapping, key: &str) -> Result<Option<bool>, String> {
-    match document.get(key) {
+    match document.get(key).map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(Value::String(text)) if text.trim().eq_ignore_ascii_case("off") => Ok(Some(false)),

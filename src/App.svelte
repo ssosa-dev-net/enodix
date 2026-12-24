@@ -1044,7 +1044,7 @@
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
     }
-    result.released.forEach(openRestored);
+    openAllRestored(result.released, named === null);
     for (const tab of tabs) {
       const session = sessions[tab];
       if (session?.restored && !result.released.includes(tab)) {
@@ -1053,14 +1053,22 @@
     }
   }
 
+  /** Opens the closed tabs `tabs`, which the core released. `together`:
+   * the user asked for no one of them, so that one finds out whether a
+   * stored password is right before the others send it (#488). */
+  function openAllRestored(tabs: TabId[], together: boolean) {
+    const at = together ? Date.now() : undefined;
+    for (const tab of tabs) openRestored(tab, at);
+  }
+
   /** Opens the session of the closed tab `tab`, which the core released:
    * it connects as its target says. */
-  function openRestored(tab: TabId) {
+  function openRestored(tab: TabId, together: number | undefined) {
     const session = sessions[tab];
     if (!session?.restored) return;
     session.restored = undefined;
     if (session.source.kind === "target")
-      session.source = { ...session.source, restored: true };
+      session.source = { ...session.source, restored: true, together };
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
       if (throughJumpHost(target)) {
@@ -1174,7 +1182,7 @@
     }
     // Only what the user chose connects by itself, and never a production
     // host (the core leaves those out of `released`).
-    restored.released.forEach(openRestored);
+    openAllRestored(restored.released, true);
   }
 
   function dismissOffer() {
@@ -2305,6 +2313,7 @@
     title: string,
     profileLogin?: { host: Host; username: string },
     mark?: number,
+    together?: number,
   ) {
     const hostId = "id" in target ? target.id : null;
     const workspace = "id" in target ? target.workspace : null;
@@ -2322,7 +2331,7 @@
       },
       (tab) => {
         sessions[tab] = {
-          source: { kind: "target", target, name, title },
+          source: { kind: "target", target, name, title, together },
           name,
           title,
           address: host ? addressBesides(host, title) : null,
@@ -2475,17 +2484,20 @@
    * terminal); otherwise at once with its credential profile, else after
    * asking for credentials (or for the profile to set up).
    *
-   * `quiet` (several hosts at once, #147): the selection stays, and a host
-   * whose credentials would have to be asked is not opened and not asked
-   * about (one connect view cannot hold several); the answer is false then.
+   * `together` (one of several hosts at once, #147, and when they were
+   * asked for, #488): the selection stays, and a host whose credentials
+   * would have to be asked is not opened and not asked about (one connect
+   * view cannot hold several); the answer is false then.
    * `workspace`: the one the host is in, by its root.
    */
   async function prompt(
     host: Host,
     protocol: Protocol | null = null,
-    quiet = false,
+    together: number | null = null,
     workspace: WorkspaceRoot = workspaceHere(),
   ): Promise<boolean> {
+    // Several at once: nothing is selected, and nothing asked for here.
+    const quiet = together !== null;
     if (!quiet) select({ kind: "host", id: host.id });
     const mark = keyMark();
     let login;
@@ -2521,6 +2533,7 @@
         title,
         username === null ? undefined : { host, username },
         mark,
+        together ?? undefined,
       );
       return true;
     }
@@ -3450,7 +3463,7 @@
                       host: host.id,
                       changes,
                     }).then(
-                      () => prompt(host, protocol, false, workspace),
+                      () => prompt(host, protocol, null, workspace),
                       (error) => {
                         inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;
                         view = { kind: "quick" };
@@ -3474,7 +3487,7 @@
                       host.name,
                       `${credentials.username}@${host.name}`,
                     )}
-                  onprofile={() => prompt(host, protocol, false, workspace)}
+                  onprofile={() => prompt(host, protocol, null, workspace)}
                 />
               {/key}
             {:else if !inventory.workspace}
