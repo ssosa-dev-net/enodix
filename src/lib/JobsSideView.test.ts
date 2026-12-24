@@ -6,9 +6,9 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { inventory } from "./inventory.svelte";
 import JobsSideView from "./JobsSideView.svelte";
-import { RUNS_LOOK_MS } from "./jobs.svelte";
+import { liveJobs, RUNS_LOOK_MS } from "./jobs.svelte";
 import type { RunList, StoredRun } from "./jobs";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
@@ -137,4 +137,21 @@ test("a schedule's run is listed as it comes and as it ends, and nothing is read
   const looks = shell.called("job_runs_mark").length;
   await look();
   expect(shell.called("job_runs_mark")).toHaveLength(looks);
+});
+
+test("a reading that answers late never replaces a later one", async () => {
+  await open();
+  const early = pending<RunList>();
+  shell.answer("job_runs", () => early.promise);
+  liveJobs.revision += 1;
+  await settle();
+  shell.answer("job_runs", () => ({ ...kept, runs: [run("now")] }));
+  liveJobs.revision += 1;
+  await settle();
+  expect(row("now")).not.toBeNull();
+  early.resolve({ ...kept, runs: [run("before")] });
+  await settle();
+  flushSync();
+  expect(row("now")).not.toBeNull();
+  expect(row("before")).toBeNull();
 });

@@ -207,8 +207,8 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         };
         let answers = |run: &StoredRun| work(run) && fit(run, job).is_some();
         let best_first: [&dyn Fn(&StoredRun) -> bool; 5] = [&named, &own, &answers, &target, &work];
-        let newest = |ran: bool, whole: bool| {
-            best_first.iter().find_map(|is| {
+        let newest = |ran: bool, whole: bool, from: usize| {
+            best_first[from..].iter().find_map(|is| {
                 runs.iter().position(|run| {
                     is(run)
                         && !(ran && run.not_run.is_some())
@@ -217,10 +217,12 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
             })
         };
         // A run on some of its hosts (a limit, "Go on anyway") does not stand
-        // in for the newest on all of them.
-        for whole in [false, true] {
-            kept.extend(newest(false, whole));
-            kept.extend(newest(true, whole));
+        // in for the newest on all of them. Nor does one that names the job
+        // for the newest that did the same: the name may have been another
+        // job's then, and that run may have the name this one had.
+        for (whole, from) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            kept.extend(newest(false, whole, from));
+            kept.extend(newest(true, whole, from));
         }
     }
     kept

@@ -100,18 +100,21 @@
     }
   }
 
-  /** The latest reading asked for: an earlier one can answer after it. */
-  let latest = 0;
+  /** The readings asked for, and the one shown: an earlier one can answer
+   * after a later one. */
+  let asked = 0;
+  let shown = 0;
 
   async function refresh() {
-    const mine = ++latest;
+    const mine = ++asked;
     try {
       const runs = await listRuns();
-      if (mine !== latest) return;
+      if (mine < shown) return;
+      shown = mine;
       list = runs;
       running = new Set(runs.running);
     } catch (reason) {
-      if (mine === latest) error = String(reason);
+      if (mine > shown) error = String(reason);
     }
   }
 

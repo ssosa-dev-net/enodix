@@ -249,11 +249,13 @@ fn a_run_that_names_its_saved_job_counts_for_that_one_alone() {
         run.saved_job = Some("Slow".into());
         run.target = JobTarget::Hosts { ids: Vec::new() };
     });
-    // Started from no saved job.
-    kept.run(40, &snippet("show", &[]));
+    // Started from no saved job, it could be of either: it stays as well, and
+    // stands in for neither.
+    kept.run(45, &snippet("show", &[]));
+    let by_hand = kept.run(40, &snippet("show", &[]));
 
     assert_eq!(kept.delete(known.as_ref()), 3);
-    assert_eq!(kept.left(WS), set(&[&quick, &slow, &one_host]));
+    assert_eq!(kept.left(WS), set(&[&quick, &slow, &one_host, &by_hand]));
 
     // Where the saved jobs are not known, each name counts.
     let elsewhere = |days: i64, job: &str| {
@@ -331,6 +333,24 @@ fn a_renamed_job_keeps_its_newest_run_though_another_has_its_name_now() {
     let now = nightly(40, "other");
     assert_eq!(kept.delete(known.as_ref()), 1);
     assert_eq!(kept.left(WS), set(&[&before, &now]));
+}
+
+/// A job took the name of one that was deleted: the old run under that name
+/// does not cost it its own newest one, which has the name it had then.
+#[test]
+fn a_job_that_took_anothers_name_keeps_its_own_newest_run() {
+    let kept = Kept::new();
+    let known = kept.known("Nightly:\n  snippet: show\n  folder: Site\n");
+    let named = |days: i64, job: &str| {
+        kept.run_in(WS, days, &snippet("show", &[]), |run| {
+            run.saved_job = Some(job.into());
+        })
+    };
+    let deleted_job = named(90, "Nightly");
+    named(50, "Nightly v2");
+    let own = named(40, "Nightly v2");
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left(WS), set(&[&deleted_job, &own]));
 }
 
 /// Another workspace's runs go too, but which jobs it has saved is not

@@ -451,10 +451,10 @@ These stay, whatever their age:
   credential profile: a [schedule](#schedules) is held by it.
 - A run that is still going, and one whose description cannot be read.
 
-A run keeps the name of the saved job it was started from. For a saved job
-that no run names (it was renamed since, or its runs were kept by an older
-version), the newest run with its snippet or script, its target and its answers
-stays. To keep a run for good, use **Save to…**.
+A run keeps the name of the saved job it was started from. The newest run that
+did the same as a saved job (its snippet or script, its target and its answers)
+stays as well, whatever name it has: the job may have been renamed since, or the
+run was kept by an older version, which kept no names. To keep a run for good, use **Save to…**.
 
 ## Saved jobs
 
