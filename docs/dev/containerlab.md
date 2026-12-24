@@ -46,15 +46,14 @@ cEOS also prints it before `Username: ` on telnet.
 | tunnel ports                   | Only with `ENODIX_LAB_PYTHON`: a script (`crates/core/tests/lab/tunnel_ports.py`) opens the headless binary's tunnels with ports 830 and 443 named, through the jump host, after a terminal session has trusted the keys; ncclient reaches NETCONF on the `junos` device's port 830 with the device's key checked against the keys the app trusts, gets the running configuration, and is refused with another key in its known-hosts file; an HTTPS eAPI call (requests) runs `show version` on the `ceos` device's port 443. A check whose library that Python lacks, or whose platform the lab file has no device of, is NOT CHECKED |
 | second channel and backup on login | A session opened with the host's backup on login reports it saved; then a second shell channel on that session's connection is opened: accepted (the command runs there, the terminal is untouched) or refused (then the backup used a second connection) |
 | files                          | What [Files on the lab devices](#files-on-the-lab-devices) says the device offers, on a file connection of its own (as a Files tab and a file job make one), with a 300 KiB file. SFTP: the platform's file folder (else the login's) is listed, the file is uploaded with its size checked, downloaded and compared, renamed and deleted. A device without SFTP: the fall back to SCP happens by itself, the file is sent to the platform's file folder, fetched and compared (an `ios` device takes it at `flash:` and gives it back from `bootflash:`, the same storage on the CSR 1000v); it stays on the device under the fixed name `enodix-lab-check.bin` (SCP cannot delete), replaced by each run. A device that lacks the settings of step 1 (`lab/configs/csr1-files.cfg`, `lab/configs/cjunos1-files.set`) is NOT CHECKED, with the device's words and the app's hint as the reason |
-
 | upload checksum                | An upload checked on the device (#166): the file `enodix-lab-checksum.bin` (300 KiB) is sent to the platform's file folder (else the login's) through the transfer engine with `UploadCheck::of(platform, true)`, so the platform's checksum command runs on an exec channel (beside SFTP on its connection, on the upload's hidden temporary name before it is renamed (#522), and once more on the file's own name if the command could not read that one, or on a connection of its own after the SCP fall back) and what it prints must be the file's checksum (MD5 on `ios`, SHA-256 elsewhere). A host with no platform is NOT CHECKED; a vtysh login refuses `frr`'s `sha256sum` (it has no shell), which is the designed Not verified and passes; any other device whose answer cannot be read, or that will not run the command, FAILS with its words, and the command in the platform definition is what to fix. Run on 2026-12-02: srl1 (`bash sha256sum`, SHA-256, over SFTP), ceos1 (SHA-256, SFTP), csr1 (MD5, SCP), cjunos1 (SHA-256, SFTP) verified; frr1-vtysh not verified as designed; frr1 not checked (no platform). NX-OS has no lab device, so its command is untried |
 
 The output of every check (pass, fail or not checked, with the negotiated
 algorithms) is printed, so run it with `--nocapture` (the npm script does).
-A check that applies to no device still passes, but prints `NOT CHECKED on
-any device`: with the example lab, the terminal-size check on SR Linux and
-cEOS (no size command). The suite's telnet check does not go through the
-jump host (the app itself can since 0.8.0), so telnet is checked on cEOS,
+A check that ran on no device fails with `NOT CHECKED on any device` and
+the reasons, unless the lab file names it in
+[`left_out`](#checks-left-out-on-purpose) (#491). The suite's telnet check
+does not go through the jump host (the app itself can since 0.8.0), so telnet is checked on cEOS,
 which the topology configures for telnet and publishes on the server's port
 2323; the lab file's `telnet_address` sends the telnet check there directly. The topology's cEOS
 config also turns on eAPI over HTTPS (`management api http-commands`,
@@ -172,28 +171,76 @@ platforms' logout commands (`logout_command`) were not tried on a console.
    ```
 
    For `lab_enrichment` and `lab_tunnel_ports`, also
-   `export ENODIX_LAB_PYTHON=<python>` (without it both print NOT CHECKED).
+   `export ENODIX_LAB_PYTHON=<python>` (without it both fail, unless
+   `left_out` names them).
    That Python needs NAPALM for `lab_enrichment`, and ncclient and
    requests for `lab_tunnel_ports` (`pip install napalm` brings all three;
    else `pip install ncclient requests`). The package `enodix` comes from
    this repository's `python/` folder; nothing else is needed.
 
-   `npm run test:lab` is `cargo build -p enodix-cli && `
-   `cargo test -p enodix-core --test containerlab -- --ignored --nocapture --test-threads=1`.
-   Add a test name (`lab_ssh_login_and_command`, `lab_host_keys`,
+   `npm run test:lab` (`scripts/test-lab.mjs`) builds `enodix-cli`, runs
+   `cargo test -p enodix-core --test containerlab -- --ignored --nocapture --test-threads=1`
+   and writes the [result file](#the-result-file). To run one check, add a
+   test name (`npm run test:lab -- lab_files`):
+   `lab_ssh_login_and_command`, `lab_host_keys`,
    `lab_wrong_password`, `lab_terminal_size`,
    `lab_large_output_with_flow_control`, `lab_session_log`,
    `lab_login_banner`, `lab_telnet`, `lab_telnet_login_answered`,
    `lab_paging`, `lab_error_stop`, `lab_config_backup`, `lab_privilege`,
-   `lab_second_channel`, `lab_files`, `lab_enrichment`, `lab_tunnel_ports`) after `--test containerlab` to run one check.
+   `lab_second_channel`, `lab_files`, `lab_enrichment`, `lab_tunnel_ports`,
+   `lab_legacy_ssh`, `lab_login_questions` and the others in
+   `crates/core/tests/containerlab.rs`.
 
-Without a lab file the suite prints `containerlab suite SKIPPED: no lab
-configured ...` and passes. A lab file that exists but cannot be used (a
-missing password variable, an unknown key, `ENODIX_LAB_CONFIG` naming a
-missing file) fails. `npm run check` and `cargo test` never run the lab
-tests (they are `#[ignore]`d); they do run the suite's own tests, which
+Without a lab file `npm run test:lab` fails: nothing was checked. So does a
+lab file that cannot be used (a missing password variable, an unknown key,
+`ENODIX_LAB_CONFIG` naming a missing file). `npm run check` and `cargo test`
+never run the lab tests (they are `#[ignore]`d); they do run the suite's own tests, which
 check the lab file parsing and run every check against the in-process
 servers.
+
+### Checks left out on purpose
+
+A lab that cannot make a check says so in its lab file, with the reason:
+
+```yaml
+left_out:
+  tunnel ports: no Python with ncclient and requests on this computer
+  legacy ssh: the legacy nodes are not deployed
+```
+
+The names are those of the table above, and `legacy ssh` and `login
+questions` for the nodes below. A check named here is not run, and the
+result file shows the reason. Any other check needs at least one device
+that passed it and none that failed.
+
+### The result file
+
+Each run writes `lab/results/lab-<date>-<commit>.md` (not in git): the commit
+and whether the working tree had changes, the date, each device of the lab
+file with its version, and each check as passed, failed, not checked, left
+out or not run, with its devices. A run of some of the checks, or of a tree
+with changes, says in the file that it is no evidence for a release. A run
+that stops before its end (Ctrl+C) writes none.
+
+The file is made to be attached to a release's public ticket: it holds the
+devices' names in the lab file but no address or password of the lab, and
+of a failure only its device; the reason is in the terminal's output.
+
+The version is read from what `command` prints when the "ssh login and
+command" check runs, with the platform's pattern; `version` in the lab file
+(a regular expression with one group) replaces it, and `not read` means it
+matched nothing. The patterns were written from the usual output of each
+platform and have not yet been tried on the lab, so compare the first result
+file with the devices. The legacy and login nodes are listed by name only:
+their versions are those of the images the topology names.
+
+A lab that cannot run all its nodes at once is checked in several runs on
+the same commit, each with a lab file of the nodes that are up; every run
+has its own result file.
+
+The table of tested platforms in the README takes its date and versions
+from the result files of the newest release that has them. Update it in a
+pull request after the run: a change of documents alone needs no new run.
 
 ## Legacy SSH nodes
 
@@ -251,8 +298,9 @@ ENODIX_LAB_PASSWORD=<password> sudo -E containerlab deploy -t lab/enodix-test.cl
 
 To deploy only these nodes, a copy of the topology with the other nodes
 removed does it; nodes you do not deploy are removed from the lab file too.
-The lab file lists them under `legacy_nodes` (`lab/lab.example.yaml`); a lab
-file without that list skips the check cleanly.
+The lab file lists them under `legacy_nodes` (`lab/lab.example.yaml`); a
+lab file without that list names `legacy ssh` in `left_out`, or the check
+fails.
 
 `npm run test:lab` (or `cargo test -p enodix-core --test containerlab
 lab_legacy_ssh -- --ignored --nocapture`) runs the check, `lab_legacy_ssh`,
@@ -325,8 +373,8 @@ asks the user for any other, so this prompt (which is not the plain
 would ask two separate questions; there is none in the lab.
 
 The suite's check (`lab_login_questions`, `crates/core/tests/lab/logins.rs`)
-reads `login_nodes:` from the lab file (`lab/lab.example.yaml`; the test
-skips cleanly, printing `NOT CHECKED`, when there is none). Kinds `pam-otp`,
+reads `login_nodes:` from the lab file (`lab/lab.example.yaml`; without
+nodes there, name `login questions` in `left_out`). Kinds `pam-otp`,
 `pam-expired`, `tacacs-otp` and `jump-otp` (a device behind the `pam-otp`
 node, which asks its code as a jump host; the example reaches FRR through
 `pam1`). For a code node:
@@ -379,6 +427,8 @@ devices:
     address: 172.20.30.11
     port: 22
     password_env: ENODIX_LAB_SRL_PASSWORD # or agent: true
+left_out: # optional: checks this lab does not make, each with the reason
+  tunnel ports: no Python with ncclient on this computer
 login_nodes: # optional: logins that ask a question (#85)
   - name: pam1 # letters, digits, - and _
     kind: pam-otp # pam-otp | pam-expired | tacacs-otp | jump-otp
@@ -395,8 +445,9 @@ Passwords can also be written as `password:`, but keep them in environment
 variables. Every check setting can be overridden per device: `username`,
 `prompt` (a regular expression matched against the end of the output, with
 control sequences removed), `setup` (lines sent after login), `command`,
-`expect` (a regular expression), `large_command`, `large_min_bytes`,
-`size_command`, `size_output` (with `{cols}` and `{rows}`), `exit`,
+`expect` (a regular expression), `version` (where the output of `command`
+has the version, a regular expression with one group), `large_command`,
+`large_min_bytes`, `size_command`, `size_output` (with `{cols}` and `{rows}`), `exit`,
 `telnet` (`true` or a port), `telnet_address` (where telnet is reached
 directly, not through the jump host: for the topology's cEOS, the
 containerlab server's address with `telnet: 2323`), `login_prompt`,

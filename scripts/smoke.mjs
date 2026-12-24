@@ -19794,6 +19794,16 @@ async function credentialProfiles({
     },
     `${profilesDialog} form`,
   );
+  // The first password: where it should be kept is asked, once (#509). The
+  // profiles saved after this one are listed without the question.
+  const whereKept = await until("where logins should be kept", () =>
+    text(`${profilesDialog} [data-vault-offer=ask]`),
+  );
+  if (!/keychain/.test(whereKept) || !/master password/.test(whereKept))
+    fail(`the question where logins are kept: ${whereKept}`);
+  await checkContrast(evaluate, "where logins should be kept");
+  await screenshot("where-logins-are-kept");
+  await clickOn(`${profilesDialog} [data-vault-offer-action=keychain]`);
   await until("the new profile listed", async () =>
     (await text(profileRow("lab-login"))).includes(
       `${USERNAME}, password, enable secret`,

@@ -682,6 +682,7 @@ readable by anyone who can read your files:
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
 | Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
+| Whether you were asked where logins should be kept | `<local folder>\vault-offer`          | No (it says only that)                  |
 | The names of a data folder's own logins in the keychain (an id, the folder, the workspaces used in it before it got them, a hash for each computer and user whose keychain has them) | `<data folder>\keychain-names.json` and its `.lock`, only in a data folder given with `ENODIX_DATA_DIR` | No (it holds no login) |
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
 | The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (snippet names, operators, hosts, line counts and digests; not the text sent)   |

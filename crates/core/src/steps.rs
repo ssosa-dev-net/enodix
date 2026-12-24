@@ -1933,6 +1933,11 @@ impl Screen {
         text.to_string()
     }
 
+    /// The line being shown, not completed yet.
+    pub(crate) fn current_line(&self) -> String {
+        self.text.current_line()
+    }
+
     pub(crate) fn all(&self) -> String {
         let mut all = self.done.clone();
         all.push_str(&self.text.current_line());
@@ -2034,7 +2039,7 @@ struct Runner<'a, R: FnMut(RunEvent)> {
 
 /// Whether `line` is a prompt as `prompt_end` ([`prompt_end`]) finds it, and
 /// nothing else.
-fn whole_prompt(prompt_end: &Regex, line: &str) -> bool {
+pub(crate) fn whole_prompt(prompt_end: &Regex, line: &str) -> bool {
     prompt_end
         .find(line)
         .is_some_and(|prompt| line[..prompt.start()].trim().is_empty())

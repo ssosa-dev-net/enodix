@@ -39,7 +39,7 @@ def netconf(workspace: str, host: Dict[str, Any], opened: enodix.Tunnels) -> Non
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ed25519
     except ImportError as error:
-        say("netconf", host["id"], "not checked", f"the lab Python has no ncclient ({error})")
+        say("netconf", host["id"], "not checked", f"the lab Python has no ncclient\n{error}")
         return
     address, port = opened.endpoint(host, 830)
     tunnel = opened.hosts[host["id"]]
@@ -95,7 +95,7 @@ def eapi(workspace: str, host: Dict[str, Any], opened: enodix.Tunnels) -> None:
         import requests
         import urllib3
     except ImportError as error:
-        say("eapi", host["id"], "not checked", f"the lab Python has no requests ({error})")
+        say("eapi", host["id"], "not checked", f"the lab Python has no requests\n{error}")
         return
     address, port = opened.endpoint(host, 443)
     login = enodix.credentials(workspace, host["id"])

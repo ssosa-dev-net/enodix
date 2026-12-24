@@ -277,8 +277,9 @@ with the `%SYS-5-CONFIG_I` message at every `end`: the device is ready, but
 its last line is empty. When a whole prompt line was shown since the last line
 was sent, only whole lines came after it and the device has been quiet for 3
 seconds, the job presses Enter once, to see the prompt again. The steps of a
-snippet do the same, in a job and in a terminal, and so does the job before it
-logs out of a serial console (unless you stopped it in the middle of a
+snippet do the same, in a job and in a terminal, and so do a
+[paste that waits for the prompt](sessions.md#paste-safety) and the job before
+it logs out of a serial console (unless you stopped it in the middle of a
 snippet's steps). A device that is only slow, with no prompt shown yet, gets no
 Enter, and neither does one that showed a line which only looks like a prompt
 (`----->`): a prompt other than the one the line was typed at counts when a

@@ -9,9 +9,10 @@
 //! followed by its own parent groups, depth first), then from the defaults;
 //! `data` is resolved key by key the same way, and every entry becomes a
 //! custom field (nested mappings as `parent.child` keys, lists of plain
-//! values joined with `, `, anything else as JSON). Every group a host
-//! belongs to, its groups' parents included, becomes a tag; without a
-//! groups file, the groups a host names are its tags.
+//! values joined with `, `, anything else as JSON). Numbers and booleans
+//! without quotes are taken as they are written (`65000.10`, #593). Every
+//! group a host belongs to, its groups' parents included, becomes a tag;
+//! without a groups file, the groups a host names are its tags.
 //!
 //! Never imported: passwords and other secrets (any key named like one, at
 //! any depth: reported once per place in the files), usernames (they belong
@@ -34,6 +35,7 @@ use super::{
 };
 use crate::names;
 use crate::workspace::import::check_import_name;
+use crate::workspace::written::{self, plain, without_marks};
 use crate::workspace::{bad_address, BadAddress};
 use crate::workspace::{join, CustomField, HostId, Protocol, Settings, Workspace, HOST_EXTENSION};
 
@@ -151,13 +153,14 @@ impl NornirInventory {
     }
 }
 
-/// The top-level mapping of an inventory file (empty for an empty file).
+/// The top-level mapping of an inventory file (empty for an empty file), its
+/// numbers and booleans kept as they are written.
 pub(super) fn mapping(text: &str, file: NornirFile) -> Result<Mapping, NornirError> {
     let yaml = |error: serde_norway::Error| NornirError::Yaml {
         file,
         reason: error.to_string(),
     };
-    let mut value: Value = serde_norway::from_str(text).map_err(yaml)?;
+    let mut value = written::parse(text).map_err(yaml)?;
     value.apply_merge().map_err(yaml)?;
     match value {
         Value::Null => Ok(Mapping::new()),
@@ -209,21 +212,19 @@ fn top_level_lines(text: &str) -> HashMap<String, usize> {
     lines
 }
 
-/// A plain value as text (`None` for null, lists and mappings).
+/// A plain value as text, as it was written and without a tag of the file's
+/// own (`None` for null, lists and mappings).
 pub(super) fn scalar_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
+    written::scalar_text(value).or_else(|| match value {
         Value::Tagged(tagged) => scalar_text(&tagged.value),
-        Value::Null | Value::Sequence(_) | Value::Mapping(_) => None,
-    }
+        _ => None,
+    })
 }
 
 /// A value as it reads in YAML, for messages.
 fn yaml_text(value: &Value) -> String {
     scalar_text(value).unwrap_or_else(|| {
-        serde_norway::to_string(value)
+        serde_norway::to_string(&without_marks(value))
             .map(|text| text.trim().to_string())
             .unwrap_or_default()
     })
@@ -1057,7 +1058,7 @@ fn group_names(value: Option<&Value>) -> Result<Vec<String>, String> {
 
 /// A port setting: a whole number from 1 to 65535.
 fn port(value: &Value) -> Result<u16, String> {
-    let number = match value {
+    let number = match plain(value) {
         Value::Number(number) => number.as_u64(),
         Value::String(text) => text.trim().parse::<u64>().ok(),
         _ => None,
@@ -1076,8 +1077,13 @@ fn port(value: &Value) -> Result<u16, String> {
 /// The custom fields a data entry gives: one per plain value, nested
 /// mappings as `key.child`.
 fn custom_fields(key: &str, value: &Value, out: &mut Vec<CustomField>) {
+    if let Some(text) = scalar_text(value) {
+        if !text.trim().is_empty() {
+            out.push(CustomField::new(key, text));
+        }
+        return;
+    }
     match value {
-        Value::Null => {}
         Value::Tagged(tagged) => custom_fields(key, &tagged.value, out),
         Value::Mapping(mapping) => {
             for (child, value) in mapping {
@@ -1087,19 +1093,17 @@ fn custom_fields(key: &str, value: &Value, out: &mut Vec<CustomField>) {
             }
         }
         Value::Sequence(items) => {
-            let plain: Option<Vec<String>> = items.iter().map(scalar_text).collect();
-            let text = match plain {
+            let texts: Option<Vec<String>> = items.iter().map(scalar_text).collect();
+            let text = match texts {
                 Some(values) => values.join(", "),
-                None => serde_json::to_string(value).unwrap_or_else(|_| yaml_text(value)),
+                None => serde_json::to_string(&without_marks(value))
+                    .unwrap_or_else(|_| yaml_text(value)),
             };
             if !text.trim().is_empty() {
                 out.push(CustomField::new(key, text));
             }
         }
-        _ => {
-            if let Some(text) = scalar_text(value).filter(|text| !text.trim().is_empty()) {
-                out.push(CustomField::new(key, text));
-            }
-        }
+        // Null: every other plain value has a text.
+        _ => {}
     }
 }

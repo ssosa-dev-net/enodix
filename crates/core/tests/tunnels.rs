@@ -588,7 +588,11 @@ async fn a_dropped_jump_connection() {
 
     bastion.cut_connections().await;
     let started = Instant::now();
-    closed(&mut socket).await;
+    // Not an ordinary end: the device had not ended it (#592).
+    assert_eq!(
+        read_to_the_end(&mut socket).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     assert!(started.elapsed() < Duration::from_secs(5));
     event_within(&events, Duration::from_secs(5), |event| {
         matches!(event, TunnelEvent::Failed { host, reason }
@@ -622,8 +626,16 @@ async fn dropping_the_tunnels_closes_their_ports() {
     )
     .await;
     let port = port(&tunnels, "r1.yaml");
-    banner(port).await;
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    first_line(&mut socket, Duration::from_secs(10))
+        .await
+        .expect("a banner");
     drop(tunnels);
+    // What was open is cut off, and does not look complete (#592).
+    assert_eq!(
+        read_to_the_end(&mut socket).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }

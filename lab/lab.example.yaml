@@ -21,7 +21,8 @@ jump_host:
 # The devices of lab/enodix-test.clab.yml (their fixed management addresses).
 # `platform` sets the defaults of each check (srlinux, ceos, frr, vtysh,
 # ios, nxos, junos, other); every one can be overridden here: username,
-# prompt, setup, command, expect, large_command, large_min_bytes,
+# prompt, setup, command, expect, version (where the command's output has
+# the version, a pattern with one group), large_command, large_min_bytes,
 # size_command, size_output, exit, telnet (true or a port), login_prompt,
 # password_prompt, login_banner and motd (the banner texts the device
 # shows, as in lab/configs/ceos1.cfg and csr1-banner.cfg), and for the
@@ -107,12 +108,17 @@ devices:
     username: labuser
     password: labuser
     enable_secret: enodix-enable
+    # Telnet as on ceos1: the only entry with telnet and an enable secret,
+    # so the only one `telnet enable answered` can be made on.
+    telnet: 2323
+    telnet_address: 192.0.2.10 # replace with your containerlab server
     login_banner: *ceos_banner
-    checks: &enable_checks
+    checks:
       - privileged mode
       - paging off
       - config backup
       - second channel and backup on login
+      - telnet enable answered
 
   - name: csr1-enable
     platform: ios
@@ -122,7 +128,11 @@ devices:
     enable_secret: enodix-enable
     login_banner: *csr_banner
     motd: *csr_motd
-    checks: *enable_checks
+    checks:
+      - privileged mode
+      - paging off
+      - config backup
+      - second channel and backup on login
 
   # Cisco NX-OS (n9kv) is not in the topology (no image on the lab server
   # yet); with one, add a node and:
@@ -144,7 +154,8 @@ devices:
 #   dss         ssh-dss host key
 #   aes128-cbc  aes128-cbc only
 #   md5         hmac-md5 only (no switch helps: the system ssh client does)
-# Leave the list out, or any node you did not deploy, and the check skips it.
+# Leave out any node you did not deploy. With none, leave the list out and
+# name the check in `left_out` below.
 legacy_nodes:
   - name: ossh-group1
     set: group1
@@ -204,3 +215,11 @@ login_nodes:
     kind: jump-otp
     address: 172.20.30.13
     via: pam1
+
+# The checks this lab does not make, each with the reason, by the names in
+# docs/dev/containerlab.md. Any other check that ran on no device fails, and
+# the reasons are in the run's result file, which a release's ticket shows.
+# left_out:
+#   tunnel ports: no Python with ncclient and requests on this computer
+#   fill in from devices: no Python with NAPALM on this computer
+#   legacy ssh: the legacy nodes are not deployed
