@@ -11,14 +11,21 @@ use std::path::{Path, PathBuf};
 use enodix_core::workspace::{FolderDeletion, HostId, Workspace};
 use tempfile::TempDir;
 
+/// The workspace's folder and the bin it uses, for as long as the test runs.
+type Held = (TempDir, system::Bin);
+
 /// A workspace that deletes to the recycle bin, holding `files` (each path
 /// and text), in a folder of a random name.
-fn workspace(files: &[(&str, &str)]) -> (TempDir, PathBuf, Workspace) {
-    #[cfg(target_os = "linux")]
-    system::use_own_trash();
+fn workspace(files: &[(&str, &str)]) -> (Held, PathBuf, Workspace) {
+    workspace_in(&std::env::temp_dir(), files)
+}
+
+/// The same, in a folder of `place`.
+fn workspace_in(place: &Path, files: &[(&str, &str)]) -> (Held, PathBuf, Workspace) {
+    let bin = system::for_this_test();
     let temp = tempfile::Builder::new()
         .prefix("enodix-test-")
-        .tempdir()
+        .tempdir_in(place)
         .unwrap();
     let root = temp.path().canonicalize().unwrap().join("inventory");
     for (path, text) in files {
@@ -28,7 +35,7 @@ fn workspace(files: &[(&str, &str)]) -> (TempDir, PathBuf, Workspace) {
     }
     let mut workspace = Workspace::open(&root).unwrap();
     workspace.set_recycle_bin(true);
-    (temp, root, workspace)
+    ((temp, bin), root, workspace)
 }
 
 #[test]
@@ -149,6 +156,44 @@ fn a_file_in_use_is_not_deleted_for_good_instead() {
     assert_eq!(system::take_out(&root.join("r2.yaml")).len(), 1);
 }
 
+/// A trash that is there and cannot be used is an error: the user was told
+/// that the host goes there, so it is not deleted for good instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_stays_when_the_trash_cannot_take_it() {
+    let (held, root, mut workspace) = workspace(&[("r1.yaml", "address: 10.0.0.1\n")]);
+    fs::create_dir(held.1.data().join("Trash")).unwrap();
+    fs::write(held.1.data().join("Trash/info"), "not a folder").unwrap();
+
+    let error = workspace.delete_host(&HostId::new("r1.yaml")).unwrap_err();
+
+    assert!(error.to_string().contains("cannot be used"), "{error}");
+    assert!(root.join("r1.yaml").exists());
+}
+
+/// On another volume than the home folder's, the trash at its top takes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_on_another_volume_is_in_the_trash_of_that_volume() {
+    use std::os::unix::fs::MetadataExt;
+
+    let other = Path::new("/dev/shm");
+    let volume = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+    if volume(other).is_none() || volume(other) == volume(&std::env::temp_dir()) {
+        eprintln!("skipped: no other volume here");
+        return;
+    }
+    let (held, root, mut workspace) =
+        workspace_in(other, &[("A b/r1.yaml", "address: 10.0.0.1\n")]);
+
+    workspace.delete_host(&HostId::new("A b/r1.yaml")).unwrap();
+
+    assert!(!held.1.data().join("Trash/files").exists());
+    let binned = system::take_out(&root.join("A b/r1.yaml"));
+    assert_eq!(binned.len(), 1);
+    assert!(binned[0].path().starts_with(other));
+}
+
 /// What the bin keeps of one deleted file; gone from it once dropped.
 struct Binned {
     /// The file itself.
@@ -188,28 +233,41 @@ mod system {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::sync::LazyLock;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use tempfile::TempDir;
 
     use super::{was_at, Binned};
 
-    /// The data folder of every test of this process, its `Trash` in it.
-    static DATA: LazyLock<TempDir> = LazyLock::new(|| {
+    /// The trash is found through the environment, which the tests of this
+    /// process share: one at a time.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// A data folder of the test's own, for a `Trash` in it.
+    pub struct Bin {
+        data: TempDir,
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl Bin {
+        pub fn data(&self) -> &Path {
+            self.data.path()
+        }
+    }
+
+    pub fn for_this_test() -> Bin {
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         let data = TempDir::new().unwrap();
         env::set_var("XDG_DATA_HOME", data.path());
-        data
-    });
-
-    pub fn use_own_trash() {
-        LazyLock::force(&DATA);
+        Bin { data, _turn: turn }
     }
 
     /// What the trash holds that was at `path`: the test's own trash, or the
     /// one at the top of the volume when the workspace is on another.
     pub fn take_out(path: &Path) -> Vec<Binned> {
-        let user = fs::metadata(DATA.path()).unwrap().uid();
-        let mut trashes = vec![(DATA.path().join("Trash"), PathBuf::new())];
+        let data = PathBuf::from(env::var_os("XDG_DATA_HOME").unwrap());
+        let user = fs::metadata(&data).unwrap().uid();
+        let mut trashes = vec![(data.join("Trash"), PathBuf::new())];
         for above in path.ancestors().skip(1) {
             trashes.push((above.join(format!(".Trash-{user}")), above.to_path_buf()));
         }
@@ -262,6 +320,13 @@ mod system {
     use std::path::{Component, Path, Prefix};
 
     use super::{was_at, Binned};
+
+    /// The user's own: nothing to prepare.
+    pub struct Bin;
+
+    pub fn for_this_test() -> Bin {
+        Bin
+    }
 
     /// What the user's bin on the drive of `path` holds that was there. Each
     /// file in it is `$R<random>`, beside a `$I<random>` that says where it

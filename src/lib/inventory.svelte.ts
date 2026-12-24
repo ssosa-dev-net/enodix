@@ -1196,7 +1196,7 @@ function afterDelete(path: string) {
 
 /** Where what is deleted goes, said in each question before a delete. */
 const WHERE_DELETED_GOES =
-  "It goes to the recycle bin if this drive has one; if not, it cannot be brought back.";
+  "It goes to the recycle bin where that is possible; otherwise it cannot be brought back.";
 
 export function remove(item: Item) {
   const name = itemName(item);
@@ -1490,7 +1490,7 @@ export function removeHostsOf(ids: string[]) {
   const count = countOf(ids.length);
   inventory.dialog = {
     title: `Delete ${count}`,
-    message: `Delete ${count}? Each goes to the recycle bin if this drive has one; if not, it cannot be brought back. Their files:`,
+    message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
     list: ids.map(hostLabel),
     fields: [],
     confirm: `Delete ${count}`,

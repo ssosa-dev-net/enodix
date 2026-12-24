@@ -89,19 +89,21 @@ impl Workspace {
             nothing_to_lose: true,
             ..FolderContents::default()
         };
-        self.count_folder(path, true, &mut contents)?;
+        self.count_folder(&self.root.join(path), path, true, &mut contents)?;
         Ok(contents)
     }
 
-    /// Adds what the folder at `path` holds to `contents`. Below a hidden
+    /// Adds what `folder`, at `path` in the workspace, holds to `contents`.
+    /// `path` may stand for a name that is not Unicode. Below a hidden
     /// folder (`shown` false) no file is a host.
     fn count_folder(
         &self,
+        folder: &Path,
         path: &str,
         shown: bool,
         contents: &mut FolderContents,
     ) -> Result<(), EditError> {
-        for entry in fs::read_dir(self.root.join(path)).map_err(io_error(path))? {
+        for entry in fs::read_dir(folder).map_err(io_error(path))? {
             let entry = entry.map_err(io_error(path))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let entry_path = join(path, &name);
@@ -109,7 +111,7 @@ impl Workspace {
             // Not followed: a link to a folder is one file here.
             let kind = entry.file_type().map_err(io_error(&entry_path))?;
             if kind.is_dir() {
-                self.count_folder(&entry_path, shown, contents)?;
+                self.count_folder(&entry.path(), &entry_path, shown, contents)?;
                 continue;
             }
             contents.files += 1;
@@ -282,6 +284,15 @@ mod bin {
             .collect();
         let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
         let plain = text.strip_prefix(verbatim.as_slice()).unwrap_or(&text);
+        // Without the prefix Windows drops a dot or space at the end of a
+        // name: that would be another file.
+        let ends_badly = |name: &[u16]| matches!(name.last(), Some(&unit) if unit == u16::from(b'.') || unit == u16::from(b' '));
+        if plain
+            .split(|&unit| unit == u16::from(b'\\'))
+            .any(ends_badly)
+        {
+            return None;
+        }
         // A drive path: a share (`\\server`, `UNC\server`) has no bin.
         if plain.get(1) != Some(&u16::from(b':')) {
             return None;
@@ -396,7 +407,7 @@ mod bin {
         let user = unsafe { libc::getuid() };
         let trash = top.join(format!(".Trash-{user}"));
         // Not one that somebody else put there, nor a link to elsewhere.
-        if make_folder(&trash).is_err()
+        if !have_trash(&trash)?
             || !fs::symlink_metadata(&trash)
                 .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == user)
         {
@@ -429,19 +440,43 @@ mod bin {
         DirBuilder::new().recursive(true).mode(0o700).create(path)
     }
 
-    /// Moves `path` into `trash`, noting `original` as where it was. A trash
-    /// that cannot be written to is none.
+    /// Whether `trash` is there, made now if need be. Where the user may not
+    /// make one there is none; one that cannot be used is an error.
+    fn have_trash(trash: &Path) -> io::Result<bool> {
+        match make_folder(trash) {
+            Ok(()) => Ok(true),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) && fs::symlink_metadata(trash).is_err() =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(unusable(trash, &error)),
+        }
+    }
+
+    fn unusable(trash: &Path, error: &io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            format!("the trash {} cannot be used: {error}", trash.display()),
+        )
+    }
+
+    /// Moves `path` into `trash`, noting `original` as where it was.
     fn move_into(trash: &Path, path: &Path, original: &Path) -> io::Result<Binned> {
-        let (files, info) = (trash.join("files"), trash.join("info"));
-        if make_folder(&files).is_err() || make_folder(&info).is_err() {
+        if !have_trash(trash)? {
             return Ok(Binned::NoBin);
         }
-        let Some((name, note)) = free_name(&files, &info, path) else {
-            return Ok(Binned::NoBin);
-        };
-        if fs::write(&note, noted(original)).is_err() {
+        let (files, info) = (trash.join("files"), trash.join("info"));
+        let broken = |error: io::Error| unusable(trash, &error);
+        make_folder(&files).map_err(broken)?;
+        make_folder(&info).map_err(broken)?;
+        let (name, note) = free_name(&files, &info, path).map_err(broken)?;
+        if let Err(error) = fs::write(&note, noted(original)) {
             let _ = fs::remove_file(&note);
-            return Ok(Binned::NoBin);
+            return Err(broken(error));
         }
         match fs::rename(path, files.join(name)) {
             Ok(()) => Ok(Binned::Moved),
@@ -459,8 +494,8 @@ mod bin {
 
     /// A name nothing in the trash has, reserved by its note, which the
     /// specification has made first.
-    fn free_name(files: &Path, info: &Path, path: &Path) -> Option<(OsString, PathBuf)> {
-        let wanted = path.file_name()?;
+    fn free_name(files: &Path, info: &Path, path: &Path) -> io::Result<(OsString, PathBuf)> {
+        let wanted = path.file_name().unwrap_or_default();
         for attempt in 1..10_000 {
             // A name of any length must leave room for `.trashinfo`.
             let mut name = if wanted.len() > 200 {
@@ -478,12 +513,12 @@ mod bin {
             note.push(".trashinfo");
             let note = info.join(note);
             match OpenOptions::new().write(true).create_new(true).open(&note) {
-                Ok(_) => return Some((name, note)),
+                Ok(_) => return Ok((name, note)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return None,
+                Err(error) => return Err(error),
             }
         }
-        None
+        Err(io::Error::other("it holds too many files of this name"))
     }
 
     /// The note beside a file in the trash: where it was, and when it went.

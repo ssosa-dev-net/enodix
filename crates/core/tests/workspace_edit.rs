@@ -464,6 +464,29 @@ fn a_folder_of_only_folders_and_their_settings_goes_at_once() {
     assert!(workspace.folder("Empty").is_none());
 }
 
+/// Linux allows names that are not Unicode: they are counted like others.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_with_a_name_that_is_not_unicode_in_it_asks_and_goes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (_temp, root, _) = edit_workspace();
+    let inner = root.join("odd").join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir_all(&inner).unwrap();
+    fs::write(inner.join("notes.txt"), "").unwrap();
+    let mut workspace = Workspace::open(&root).unwrap();
+
+    let error = workspace
+        .delete_folder("odd", FolderDeletion::IfEmpty)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "odd holds 1 file");
+    workspace
+        .delete_folder("odd", FolderDeletion::WithContents)
+        .unwrap();
+    assert!(!root.join("odd").exists());
+}
+
 /// A link is one file: what it leads to is neither counted nor deleted.
 #[cfg(unix)]
 #[test]

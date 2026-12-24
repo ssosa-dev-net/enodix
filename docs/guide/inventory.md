@@ -464,7 +464,12 @@ Everything in a host file can be changed in the app, and the app writes the YAML
 
 A host always asks before it is deleted. A folder asks when there is any file in it or below it, and says what it holds: "12 files, 8 of them hosts that could not be read". The tree does not show every file: a host file with a merge conflict in it, or a script, only shows up in that count. A folder that holds nothing but folders, their `_folder.yaml` files and empty `.gitkeep` files goes at once.
 
-What you delete goes to the system's recycle bin (the trash on Linux), and you can restore it from there. Some places have none: a network share, a memory stick, or on Windows a path of 260 characters or more, inside the folder too. Files there are deleted for good. Windows also deletes for good what is too large for its recycle bin, or everything if you turned the recycle bin off.
+What you delete goes to the system's recycle bin (the trash on Linux), and you can restore it from there. Where that is not possible it is deleted for good:
+
+- On Windows: on a network share or a memory stick, for a path of 260 characters or more (inside the folder too), for what is too large for the recycle bin, and when you turned the recycle bin off.
+- On Linux: on another drive than your home folder's, when you may not create files at the top of that drive.
+
+If the recycle bin is there but does not take a file, for example because another program has it open or the disk is full, nothing is deleted for good instead: the file stays and the app says why.
 
 ## Edit files by hand, and keep them in git
 
