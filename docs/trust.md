@@ -653,6 +653,10 @@ one are theirs to judge: the check names what they say of the older logs
 ([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
 Job results and config backups have no such chain.
 
+Job results stay until you delete them. **Delete job runs after** in
+Preferences deletes old ones by age
+([Deleting old runs](guide/jobs.md#deleting-old-runs)). It is off as it starts.
+
 Telnet and raw TCP send everything, passwords included, in the clear. Such
 a session is marked unencrypted in its header, and such a host in a job's
 pre-flight, unless the host has **Telnet over TLS** on (see below).

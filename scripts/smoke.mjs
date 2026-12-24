@@ -5133,6 +5133,28 @@ async function lockWhileRunning({ current, step }) {
   );
   step("the idle lock's minutes were set in Preferences and written");
 
+  // How long job runs are kept (#510): this run's are all of today, so 30
+  // days delete none and are saved without a question; then never again.
+  const runDays = `${PREFERENCES} [name=preference-run-keep-days]`;
+  const setRunDays = (days) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(runDays)});
+      field.value = ${JSON.stringify(String(days))};
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  await until("the days job runs are kept", () => shown(runDays));
+  await setRunDays(30);
+  await until("the days job runs are kept saved", () =>
+    preferencesSay("run_keep_days: 30"),
+  );
+  if (await shown(`${PREFERENCES} [data-run-retention-question]`))
+    fail("keeping runs for 30 days asked to delete some of today's");
+  await setRunDays(0);
+  await until("job runs kept for good again", () =>
+    preferencesSay("run_keep_days: 0"),
+  );
+  step("the days job runs are kept were set in Preferences and written");
+
   // Locking when the computer locks or sleeps (#96): on as it starts,
   // turned off and on again, each written. The run cannot lock the
   // computer itself: the shell's tests give it those events.

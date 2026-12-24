@@ -1,4 +1,5 @@
-//! Job results: every run kept on disk until the user deletes it.
+//! Job results: every run kept on disk until the user deletes it, or until
+//! it is older than the user chose to keep runs ([`by_age`], #510).
 //!
 //! A [`RunStore`] lives under the app's data area, never in a workspace,
 //! and keeps each workspace's runs apart by its id:
@@ -10,8 +11,8 @@
 //! `.txt` for its extension. [`RunStore::begin`] writes them before the job
 //! starts and the [`RunRecorder`] it returns keeps them up to date from the
 //! job's events, so a run interrupted by the app closing is still listed
-//! (without an end). Nothing is pruned and nothing is encrypted: device
-//! output can hold secrets the device shows.
+//! (without an end). Nothing is encrypted: device output can hold secrets
+//! the device shows.
 //!
 //! A script run has one output instead of one per host: its `hosts` hold
 //! the script alone (id [`super::SCRIPT_OUTPUT`], its output in
@@ -35,6 +36,8 @@ use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
 use crate::workspace::HostId;
+
+pub mod by_age;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";

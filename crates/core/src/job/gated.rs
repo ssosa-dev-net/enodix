@@ -193,7 +193,7 @@ impl JobPlan {
 }
 
 /// Whether two steps do the same work, whatever the answers filled in.
-fn same_work(a: &JobStep, b: &JobStep) -> bool {
+pub(super) fn same_work(a: &JobStep, b: &JobStep) -> bool {
     match (a, b) {
         (JobStep::Snippet { name: a, .. }, JobStep::Snippet { name: b, .. }) => a == b,
         _ => a == b,

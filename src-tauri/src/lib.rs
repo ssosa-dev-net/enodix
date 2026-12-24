@@ -38,6 +38,7 @@ use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
 use enodix_core::import::ImportReport;
+use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
     self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
@@ -172,6 +173,10 @@ const PREFERENCES_CHANGED_EVENT: &str = "preferences-changed";
 /// The event that brings every window a job that has just started (its
 /// record, `LiveJob`).
 const JOB_STARTED_EVENT: &str = "job-started";
+
+/// The event that tells every window how many job runs were deleted by age
+/// (#510): the lists of runs are read again.
+const RUNS_DELETED_EVENT: &str = "runs-deleted";
 
 /// The event that brings every window a job's event, numbered
 /// (`JobBroadcast`).
@@ -481,6 +486,7 @@ impl Shell {
                 app.state::<Shell>().migrate_logs(&for_logs);
             });
         }
+        delete_old_runs(app);
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
             plans.lock().clear();
@@ -3540,6 +3546,9 @@ async fn job_start(
                 let _ = app.emit(JOB_EVENT, JobBroadcast { id, number, event });
             }
         }
+        // Ended: its own run counts as one now.
+        drop(recorder);
+        delete_old_runs(&app);
     });
     Ok(StartedJob { id, run })
 }
@@ -3730,6 +3739,51 @@ fn job_run_delete(
     runs.0
         .delete(&workspace_id(&shell)?, &run)
         .map_err(|error| error.to_string())
+}
+
+/// The saved jobs of the open workspace, whose newest runs stay whatever
+/// their age.
+fn known_jobs(app: &AppHandle) -> Option<KnownJobs> {
+    let shell = app.state::<Shell>();
+    let guard = shell.workspace();
+    guard.as_ref().and_then(KnownJobs::of)
+}
+
+/// Deletes the job runs older than the preference keeps (#510), on a thread
+/// of its own, and tells every window if any went.
+fn delete_old_runs(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (Some(preferred), Some(runs)) =
+            (app.try_state::<UserPreferences>(), app.try_state::<Runs>())
+        else {
+            return;
+        };
+        let days = preferred.lock().run_keep_days;
+        if days == 0 {
+            return;
+        }
+        let old = runs.0.delete_older_than(days, known_jobs(&app).as_ref());
+        for error in &old.failed {
+            eprintln!("an old job run could not be deleted: {error}");
+        }
+        if old.deleted > 0 {
+            let _ = app.emit(RUNS_DELETED_EVENT, old.deleted);
+        }
+    });
+}
+
+/// How many job runs keeping them for `days` days would delete now (#510):
+/// asked before the preference is saved.
+#[tauri::command]
+async fn job_runs_older_than(app: AppHandle, days: u32) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Runs>()
+            .0
+            .count_older_than(days, known_jobs(&app).as_ref())
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The kept versions of the open workspace's host `host`'s configuration,
@@ -6398,6 +6452,7 @@ fn adopt_preferences(
         )
     };
     let copies_changed = copies(&next) != copies(current);
+    let run_keep_changed = next.run_keep_days != current.run_keep_days;
     if copies_changed {
         let logs = shell
             .logs
@@ -6438,6 +6493,9 @@ fn adopt_preferences(
         shell.copy_logs(&next)?;
     }
     *current = next.clone();
+    if run_keep_changed {
+        delete_old_runs(app);
+    }
     if theme_changed {
         for window in app.webview_windows().values() {
             // Only the frame's colours; the page already follows the theme.
@@ -7796,6 +7854,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             job_compare,
             job_run_export,
             job_run_delete,
+            job_runs_older_than,
             host_create,
             host_save_quick,
             host_rename,

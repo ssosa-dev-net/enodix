@@ -43,6 +43,7 @@ use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::data_folders;
 use enodix_core::inventory::Limit;
+use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     self, HostState, JobOptions, JobPlan, JobStep, JobTarget, SkipReason, SkippedHost, StartError,
@@ -503,6 +504,15 @@ fn unattended(
     let mut runs = RunStore::new(folders.jobs.clone()).with_app_version(env!("CARGO_PKG_VERSION"));
     if let Some(schedule) = &switches.scheduled {
         runs = runs.with_schedule(schedule);
+    }
+    // The runs older than the app's preference keeps go here too: a
+    // schedule adds runs whether or not the app is ever opened (#510).
+    if !switches.plan {
+        let known = KnownJobs::of(&workspace);
+        let old = runs.delete_older_than(preferences.run_keep_days, known.as_ref());
+        for error in old.failed {
+            eprintln!("{NAME}: warning: an old job run could not be deleted: {error}");
+        }
     }
     // A scheduled run that cannot run is kept, saying why (#329).
     let not_run = |target: JobTarget,

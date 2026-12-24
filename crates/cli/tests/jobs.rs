@@ -1220,6 +1220,44 @@ fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
     assert_eq!(device.logins(), 0);
 }
 
+/// The runs older than the app's preference keeps go with a run started
+/// here too, as schedules add them with the app closed (#510); a plan, which
+/// changes nothing, deletes none.
+#[test]
+fn a_run_deletes_the_runs_older_than_the_preference_keeps() {
+    use enodix_core::job::{JobStep, JobTarget};
+
+    let setup = Setup::new(&[]);
+    make_vault(&setup);
+    let store = RunStore::new(setup.data.join("jobs")).with_schedule("Nightly");
+    let target = JobTarget::Folder { path: "".into() };
+    let old = store
+        .keep_not_run(SCOPE, &target, &JobStep::ConfigBackup, "long ago")
+        .unwrap();
+    let run = store.run(SCOPE, &old).unwrap();
+    let file = store.root().join(SCOPE).join(&old).join("run.yaml");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace(&run.started, "2020-01-02T03:04:05+00:00"),
+    )
+    .unwrap();
+    let digest = "0".repeat(64);
+    let nightly = ["--scheduled", "Nightly", "--expect-digest", digest.as_str()];
+    let runs = || setup.runs().len();
+
+    // Off as it starts.
+    assert_eq!(setup.run("backup", &nightly).status.code(), Some(5));
+    assert_eq!(runs(), 2);
+
+    fs::write(setup.data.join("preferences.yaml"), "run_keep_days: 30\n").unwrap();
+    setup.run("backup", &["--plan"]);
+    assert_eq!(runs(), 2);
+    assert_eq!(setup.run("backup", &nightly).status.code(), Some(5));
+    assert_eq!(runs(), 2, "the old one went, the new one came");
+    assert!(setup.runs().iter().all(|run| run.id != old));
+}
+
 /// The arguments the app gives the system's scheduler for a schedule
 /// (`ScheduledRun::arguments`) are taken by the binary as they are meant:
 /// the schedule, the digest and the limit (here the run is kept as not

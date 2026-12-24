@@ -707,6 +707,12 @@ export function deleteRun(run: string) {
   return invoke<void>("job_run_delete", { run });
 }
 
+/** How many runs, of every workspace, keeping them for `days` days would
+ * delete now (#510). */
+export function countOldRuns(days: number) {
+  return invoke<number>("job_runs_older_than", { days });
+}
+
 /**
  * Plans a kept run again on its target, as the workspace is now;
  * `notTried`: only on the hosts it did not try (#488).
