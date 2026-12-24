@@ -724,7 +724,9 @@ What a device cannot do:
   which only 4 (2 from one address) not logged in yet; an address that
   connects more than 20 times in a minute is closed at once. A connection
   that does not log in within 30 seconds of connecting, or is silent for
-  5 minutes, is closed.
+  5 minutes, is closed. So is one that takes none of the file it asked for
+  for a minute, or has more than 8 MB of requests waiting (a script may ask
+  for a whole file ahead, as Paramiko does): the log says which.
 
 A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
 ciphers, as old IOS releases) cannot connect: use the TFTP or the FTP
