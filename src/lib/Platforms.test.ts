@@ -141,6 +141,7 @@ test("the save says what the form was opened on, whatever is listed by then", as
   await settle();
   await press("save");
   expect(shell.called("platform_save")[0].args).toEqual({
+    workspace: "/w",
     opened: MINE.definition,
     definition: expect.objectContaining({ disablePaging: "terminal length 0" }),
   });

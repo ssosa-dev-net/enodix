@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import ProfileForm from "./ProfileForm.svelte";
 import type { AgentKey, ProfileSummary } from "./credentials";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 const KEY_A = "SHA256:aaaa";
 const KEY_B = "SHA256:bbbb";
@@ -67,6 +68,7 @@ async function open(profile: ProfileSummary) {
   shown = mount(ProfileForm, {
     target,
     props: {
+      workspace: rootAt("/ws"),
       profile,
       confirm: "Save",
       onsaved: () => {},
@@ -190,6 +192,7 @@ test("a password can be kept in a secret manager, by reference", async () => {
   await type("profile-enable-secret-field", "enable");
   await save();
   expect(saved()).toEqual({
+    workspace: "/ws",
     previous: "lab",
     draft: {
       name: "lab",

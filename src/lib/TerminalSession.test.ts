@@ -26,6 +26,7 @@ import {
   type SessionChannels,
 } from "../test/shell";
 import { CARD_HOLD_MS } from "./cardHold.svelte";
+import { rootAt } from "../test/workspace";
 
 const PLANS = plans as {
   text: string;
@@ -186,12 +187,18 @@ async function openTab(
     props: {
       source: {
         kind: "target",
-        target: { kind: "host", id: "edge-1", credentials: null },
+        target: {
+          kind: "host",
+          workspace: rootAt("/ws"),
+          id: "edge-1",
+          credentials: null,
+        },
         name: "edge-1",
         title: "admin@edge-1",
         together: props.together,
       },
       tab: 1,
+      workspace: rootAt("/ws"),
       groupSize: props.groupSize ?? null,
       ongrouppaste: props.ongrouppaste ?? (() => {}),
       onpasswordlogin: props.onpasswordlogin,
@@ -3031,7 +3038,7 @@ describe("a host whose address changed (#93)", () => {
     // What was shown is what is confirmed, and the reconnect says so.
     expect(
       shell.called("login_address_accept").map((call) => call.args),
-    ).toEqual([{ id: "r1.yaml", changes: [change] }]);
+    ).toEqual([{ workspace: "/ws", id: "r1.yaml", changes: [change] }]);
     expect(
       shell.called("session_reconnect").map((call) => call.args.confirmed),
     ).toEqual([[], [change]]);

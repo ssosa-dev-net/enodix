@@ -21,6 +21,7 @@ import type {
   Role,
   TerminalType,
 } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** How a quick SSH connection logs in (#132): the password typed, a private
  * key file (its passphrase is asked for while connecting), or the keys the
@@ -31,8 +32,8 @@ export type QuickLogin =
   | { kind: "agent" };
 
 /** What the quick-connect form gives: a device that is not in the
- * inventory, by SSH or telnet. `jumpHost` is the id of a host of the open
- * workspace. */
+ * inventory, by SSH or telnet. `jumpHost` is the id of a host of the
+ * workspace at `workspace` (null without one). */
 export type QuickConnectTarget =
   | {
       protocol: "ssh";
@@ -41,6 +42,7 @@ export type QuickConnectTarget =
       username: string;
       login: QuickLogin;
       jumpHost: string | null;
+      workspace: WorkspaceRoot | null;
       legacyCrypto: boolean;
       terminalType: TerminalType;
     }
@@ -49,6 +51,7 @@ export type QuickConnectTarget =
       host: string;
       port: number;
       jumpHost: string | null;
+      workspace: WorkspaceRoot | null;
       terminalType: TerminalType;
     };
 
@@ -108,7 +111,9 @@ export function ownShellProblem(name: string): Promise<string | null> {
   return invoke<string | null>("own_shell_problem", { name });
 }
 
-/** What a session connects to. */
+/** What a session connects to. A host is one of the workspace at
+ * `workspace`, the one it was chosen in: refused while another is open,
+ * which can have the same id for another device (#518). */
 export type ConnectTarget =
   | (Extract<QuickConnectTarget, { protocol: "ssh" }> & { kind: "quick" })
   | (Extract<QuickConnectTarget, { protocol: "telnet" }> & {
@@ -116,26 +121,27 @@ export type ConnectTarget =
     })
   | {
       kind: "host";
-      /** The host's id in the open workspace. */
+      workspace: WorkspaceRoot;
+      /** The host's id in that workspace. */
       id: string;
       /** What the user typed; null logs in with the host's profile. */
       credentials: { username: string; password: string } | null;
     }
-  /** A host of the open workspace by telnet, whatever its protocol. */
-  | { kind: "telnet"; id: string }
-  /** A host of the open workspace over raw TCP, whatever its protocol. */
-  | { kind: "raw"; id: string }
-  /** A host of the open workspace on its serial console. */
-  | { kind: "serial"; id: string }
+  /** A host by telnet, whatever its protocol. */
+  | { kind: "telnet"; workspace: WorkspaceRoot; id: string }
+  /** A host over raw TCP, whatever its protocol. */
+  | { kind: "raw"; workspace: WorkspaceRoot; id: string }
+  /** A host on its serial console. */
+  | { kind: "serial"; workspace: WorkspaceRoot; id: string }
   /** Any serial port, without an inventory host. */
   | { kind: "quickSerial"; port: string; parameters: SerialParameters }
   /** A shell on this computer: `shell` is one of `localShells`' ids, null
    * the one the preference names. */
   | { kind: "local"; shell: string | null }
-  /** A host of the open workspace through the system's ssh client in a
+  /** A host through the system's ssh client in a
    * local shell: for a device the app's own SSH cannot negotiate with.
    * Marked insecure in the header. */
-  | { kind: "systemSsh"; id: string };
+  | { kind: "systemSsh"; workspace: WorkspaceRoot; id: string };
 
 export interface TerminalSize {
   cols: number;
@@ -618,7 +624,7 @@ export interface SessionRecord {
    * it; null: none. */
   proxy?: string | null;
   host: string | null;
-  workspace: string | null;
+  workspace: WorkspaceRoot | null;
   safety: PasteSafety;
   role: Role | null;
   /** Why the session is not safe, when it is the system's ssh client with

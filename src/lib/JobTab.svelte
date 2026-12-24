@@ -67,8 +67,9 @@
   }
 
   let { subject, onclose }: Props = $props();
-
   const draft = untrack(() => jobDrafts[subject]);
+  /** The workspace it was asked for in (#518). */
+  const workspace = draft.workspace;
   const target = draft.target;
   const label = draft.label;
 
@@ -319,7 +320,7 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(target, jobStep(), settings);
+      const planned = await planJob(workspace, target, jobStep(), settings);
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -385,7 +386,11 @@
   async function approve(platform: PlatformInUse) {
     let approved = false;
     await attempt(async () => {
-      await approvePlatform(platform.definition.name, platform.digest);
+      await approvePlatform(
+        workspace,
+        platform.definition.name,
+        platform.digest,
+      );
       approved = true;
       approvalsChanged();
     });
@@ -1328,7 +1333,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button
@@ -1364,7 +1369,8 @@
           data-job="anyway"
           title="Plan the job again for the hosts that were not tried"
           disabled={busy}
-          onclick={() => attempt(() => goOnAnyway(run))}>Go on anyway…</button
+          onclick={() => attempt(() => goOnAnyway(workspace, run))}
+          >Go on anyway…</button
         >
       </div>
     {/if}
@@ -1463,7 +1469,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button

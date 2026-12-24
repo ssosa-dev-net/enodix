@@ -8,16 +8,19 @@ import * as api from "./credentials";
 import type { ProfileDraft, ProfilesView } from "./credentials";
 import type { ManagedSecrets } from "./secretManagers";
 import { onVaultChanged, vaultStatus, type VaultStatus } from "./vault";
+import type { WorkspaceRoot } from "./madeFor";
+
+const NONE: ProfilesView = {
+  profiles: [],
+  missing: [],
+  secrets: [],
+  proxy_logins: [],
+  needs_vault: false,
+  no_keychain: null,
+};
 
 export const profiles = $state({
-  view: {
-    profiles: [],
-    missing: [],
-    secrets: [],
-    proxy_logins: [],
-    needs_vault: false,
-    no_keychain: null,
-  } as ProfilesView,
+  view: { ...NONE },
   /** Why the profiles could not be read, if they could not. */
   error: null as string | null,
   /** Whether the vault is off, locked or unlocked; null until known. */
@@ -40,6 +43,14 @@ async function adopt(request: Promise<ProfilesView>): Promise<string | null> {
   } catch (error) {
     return String(error);
   }
+}
+
+/** Shows none until they are asked for again: another workspace opened,
+ * whose `admin` is another login (#518). */
+export function forgetProfiles() {
+  latest += 1;
+  profiles.view = { ...NONE };
+  profiles.error = null;
 }
 
 export async function refreshProfiles() {
@@ -72,38 +83,47 @@ async function refreshVault() {
   }
 }
 
+// What follows is for the workspace at `workspace`, the one the form or the
+// list was opened in, and refused while another is open.
+
 /** Resolves to an error to show, or null once saved. */
 export function saveProfile(
+  workspace: WorkspaceRoot,
   previous: string | null,
   draft: ProfileDraft,
   managed: ManagedSecrets,
 ) {
-  return adopt(api.saveProfile(previous, draft, managed));
+  return adopt(api.saveProfile(workspace, previous, draft, managed));
 }
 
 /** Resolves to an error to show, or null once deleted. */
-export function deleteProfile(name: string) {
-  return adopt(api.deleteProfile(name));
+export function deleteProfile(workspace: WorkspaceRoot, name: string) {
+  return adopt(api.deleteProfile(workspace, name));
 }
 
 /** Resolves to an error to show, or null once saved. */
 export function saveSecret(
+  workspace: WorkspaceRoot,
   name: string,
   value: string,
   replace: boolean,
   proxyLogin = false,
 ) {
-  return adopt(api.saveSecret(name, value, replace, proxyLogin));
+  return adopt(api.saveSecret(workspace, name, value, replace, proxyLogin));
 }
 
 /** Resolves to an error to show, or null once marked or unmarked. */
-export function markProxyLogin(name: string, proxyLogin: boolean) {
-  return adopt(api.markProxyLogin(name, proxyLogin));
+export function markProxyLogin(
+  workspace: WorkspaceRoot,
+  name: string,
+  proxyLogin: boolean,
+) {
+  return adopt(api.markProxyLogin(workspace, name, proxyLogin));
 }
 
 /** Resolves to an error to show, or null once deleted. */
-export function deleteSecret(name: string) {
-  return adopt(api.deleteSecret(name));
+export function deleteSecret(workspace: WorkspaceRoot, name: string) {
+  return adopt(api.deleteSecret(workspace, name));
 }
 
 /** Every profile name worth offering: the stored ones and the missing. */

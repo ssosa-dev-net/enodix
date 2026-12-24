@@ -61,7 +61,10 @@ it, and the terminals in tabs and split panes.
   notice, the script session cards, the vault card and the restore bar's
   card are laid out in one
   column, one above the other, so none covers another at any window width.
-  The column scrolls when they outgrow the window.
+  The column scrolls when they outgrow the window. After a switch to
+  another workspace, one says what closed with the one you left, if
+  something did (see
+  [Switching workspaces](inventory.md#opening-creating-and-switching-workspaces)).
 - **Command window** (under the terminals, over the button bar; Ctrl+Shift+Y
   or "Command window" in the palette): a field for a line, or several, written
   and corrected before it is sent, and where it goes: **This session**, the
@@ -290,7 +293,9 @@ it, and the terminals in tabs and split panes.
   Closing the window while its Files tabs have transfers running or text
   edited and not saved asks too (with only those to ask about, "Close this
   window?" with Cancel and Close). Switching workspace closes the Files tabs
-  of session windows. Its
+  of session windows, and "Files" on a session kept from another workspace
+  opens nothing: it says which workspace to open in the main window first.
+  Its
   title names the session of its active tab. Duplicate there opens the
   new session beside the original, in that window. "Dock back" (its
   menu, Ctrl+Shift+N) returns one session to a tab of the main window;

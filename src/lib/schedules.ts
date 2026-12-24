@@ -6,6 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { JobPlan, JobTarget, StoredRun } from "./jobs";
+import type { WorkspaceRoot } from "./madeFor";
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 
@@ -50,7 +51,7 @@ export interface Schedule {
   id: string;
   name: string;
   /** The workspace's folder it runs. */
-  workspace: string;
+  workspace: WorkspaceRoot;
   work: ScheduledWork;
   limit: ScheduleLimit;
   when: ScheduleWhen;
@@ -77,6 +78,7 @@ export interface Schedule {
 export type ScheduleFolder = "here" | "other" | "left";
 
 export interface ScheduleNote {
+  /** The workspace's identifier. */
   workspace: string;
   id: string;
   name: string;
@@ -129,12 +131,14 @@ export function dismissScheduleCheck() {
 
 /** Plans `work` as its scheduled run will, for the user to review. */
 export function planSchedule(
+  workspace: WorkspaceRoot,
   work: ScheduledWork,
   limit: ScheduleLimit,
   production: boolean,
   guarded: boolean,
 ) {
   return invoke<SchedulePlan>("schedule_plan", {
+    workspace,
     work,
     limit,
     production,
@@ -143,20 +147,20 @@ export function planSchedule(
 }
 
 /** Sets `schedule` (refused if its plan is no longer the one shown). */
-export function setSchedule(schedule: NewSchedule) {
-  return invoke<Schedule>("schedule_set", { schedule });
+export function setSchedule(workspace: WorkspaceRoot, schedule: NewSchedule) {
+  return invoke<Schedule>("schedule_set", { workspace, schedule });
 }
 
-export function removeSchedule(id: string) {
-  return invoke<void>("schedule_remove", { id });
+export function removeSchedule(workspace: WorkspaceRoot, id: string) {
+  return invoke<void>("schedule_remove", { workspace, id });
 }
 
 /**
  * Moves the schedule `id` to the folder the workspace is open from now
  * (refused while its own folder still holds the workspace).
  */
-export function moveScheduleHere(id: string) {
-  return invoke<Schedule>("schedule_move_here", { id });
+export function moveScheduleHere(workspace: WorkspaceRoot, id: string) {
+  return invoke<Schedule>("schedule_move_here", { workspace, id });
 }
 
 /** What a schedule runs, in words. */

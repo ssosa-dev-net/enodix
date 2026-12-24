@@ -8,6 +8,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import TerminalSession from "./TerminalSession.svelte";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -30,11 +31,17 @@ async function openTab() {
     props: {
       source: {
         kind: "target",
-        target: { kind: "host", id: "edge-1", credentials: null },
+        target: {
+          kind: "host",
+          workspace: rootAt("/ws"),
+          id: "edge-1",
+          credentials: null,
+        },
         name: "edge-1",
         title: "admin@edge-1",
       },
       tab: 1,
+      workspace: rootAt("/ws"),
       groupSize: null,
       ongrouppaste: () => {},
       title: "admin@edge-1",

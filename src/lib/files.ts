@@ -8,6 +8,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AddressChange } from "./credentials";
 import type { TypedLogin } from "./tabLogin";
 import type { HostKeyDecision, HostKeyQuestion, LoginPrompt } from "./session";
+import type { WorkspaceRoot } from "./madeFor";
 
 export type EntryKind = "file" | "folder" | "link" | "other";
 
@@ -85,6 +86,7 @@ export type BrowserEvent =
  * as it is: kept ones go to a new address only once it is among
  * `confirmed`. */
 export function openFiles(
+  workspace: WorkspaceRoot,
   host: string,
   credentials: TypedLogin | null,
   folder: string | null,
@@ -93,6 +95,7 @@ export function openFiles(
   onevent: (event: BrowserEvent) => void,
 ) {
   return invoke<number>("files_open", {
+    workspace,
     host,
     credentials,
     folder,

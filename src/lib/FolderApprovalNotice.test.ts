@@ -6,6 +6,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import FolderApprovalNotice from "./FolderApprovalNotice.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 let shell: FakeShell;
 let target: HTMLElement;
@@ -30,7 +31,7 @@ async function show(access: unknown) {
   const onapproved = vi.fn();
   shown = mount(FolderApprovalNotice, {
     target,
-    props: { root: "D:\\copy", revision: 1, onapproved },
+    props: { root: rootAt("D:\\copy"), revision: 1, onapproved },
   });
   flushSync();
   await settle();

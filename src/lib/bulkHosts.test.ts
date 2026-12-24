@@ -11,6 +11,7 @@ import Dialog from "./Dialog.svelte";
 import { inventory, setWorkspace } from "./inventory.svelte";
 import { fakeShell, type FakeShell } from "../test/shell";
 import type { Folder, Host, WorkspaceView } from "./workspace";
+import { rootAt } from "../test/workspace";
 
 const SETTINGS = {} as Folder["settings"];
 
@@ -90,7 +91,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function show() {
+/** Shows the view; `onopened`: called after each host it connects to. */
+function show(onopened: () => void = () => {}) {
   components.push(
     mount(HostsView, {
       target: document.body,
@@ -98,6 +100,7 @@ function show() {
         onopen: () => {},
         onconnect: (chosen: Host) => {
           opened.push(chosen.id);
+          onopened();
         },
         ondetails: () => {},
       },
@@ -196,6 +199,7 @@ describe("connecting to a selection", () => {
     choose("connect-all");
     await settle();
     expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       selection: {
         kind: "hosts",
         ids: ["Madrid/r1.yaml", "Madrid/r2.yaml"],
@@ -205,6 +209,22 @@ describe("connecting to a selection", () => {
     expect(opened).toEqual(["Madrid/r1.yaml", "Madrid/r2.yaml"]);
   });
 
+  test("stops where another workspace opens, and says so", async () => {
+    shell.answer("hosts_connect_plan", () => PLAN);
+    show(() => setWorkspace({ ...view(TREE), root: rootAt("C:/lab") }));
+    selectSeveral(["Madrid/r2.yaml", "Madrid/r1.yaml"]);
+    rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
+    choose("connect-all");
+    await settle();
+
+    // The one opened has a Madrid/r2.yaml too: another device.
+    expect(opened).toEqual(["Madrid/r1.yaml"]);
+    expect(inventory.editError).toBe(
+      "r2 (Madrid/r2.yaml), not connected yet, belongs to the workspace ws, but " +
+        "lab is open now. Open ws first.",
+    );
+  });
+
   test("a folder asks the core for every host of the folder", async () => {
     shell.answer("hosts_connect_plan", () => PLAN);
     show();
@@ -212,6 +232,7 @@ describe("connecting to a selection", () => {
     choose("connect-all");
     await settle();
     expect(shell.called("hosts_connect_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       selection: { kind: "folder", path: "Madrid" },
     });
     expect(opened).toEqual(PLAN.hosts);
@@ -353,6 +374,7 @@ describe("editing a setting of several hosts", () => {
     const result = await first.onconfirm({ setting: "port", value: " 2222 " });
     expect(result).toBeNull();
     expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       edit: { setting: "port", value: "2222" },
     });
@@ -365,6 +387,7 @@ describe("editing a setting of several hosts", () => {
     expect(review.message).toContain("1 host already has it");
     expect(await review.onconfirm({})).toBeNull();
     expect(shell.called("hosts_setting_write")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       setting: { setting: "port", value: "2222" },
     });
@@ -381,6 +404,7 @@ describe("editing a setting of several hosts", () => {
     choose("edit-setting");
     await dialog()!.onconfirm({ setting: "port", value: "  " });
     expect(shell.called("hosts_setting_plan")[0].args).toEqual({
+      workspace: "C:/ws",
       ids,
       edit: { setting: "port", value: null },
     });
@@ -460,6 +484,7 @@ describe("moving several hosts", () => {
     expect(request.title).toBe("Move 2 hosts");
     expect(await request.onconfirm({ folder: "Paris" })).toBeNull();
     expect(shell.called("hosts_move")[0].args).toEqual({
+      workspace: "C:/ws",
       ids: ["Madrid/r1.yaml", "Paris/p1.yaml"],
       folder: "Paris",
     });
@@ -512,7 +537,10 @@ describe("deleting several hosts", () => {
     rightClick('[data-item="host"][data-path="Madrid/r1.yaml"]');
     choose("delete");
     expect(await dialog()!.onconfirm({})).toBeNull();
-    expect(shell.called("hosts_delete")[0].args).toEqual({ ids });
+    expect(shell.called("hosts_delete")[0].args).toEqual({
+      workspace: "C:/ws",
+      ids,
+    });
     expect(inventory.several).toEqual([]);
     expect(inventory.editError).toBeNull();
   });
@@ -558,11 +586,12 @@ describe("deleting a folder (#516)", () => {
     expect(request.danger).toBe(true);
     // Only asked about so far.
     expect(shell.called("folder_delete").map((call) => call.args)).toEqual([
-      { path: "Paris", deletion: "ifEmpty" },
+      { workspace: "C:/ws", path: "Paris", deletion: "ifEmpty" },
     ]);
 
     expect(await request.onconfirm({})).toBeNull();
     expect(shell.called("folder_delete")[1].args).toEqual({
+      workspace: "C:/ws",
       path: "Paris",
       deletion: "withContents",
     });

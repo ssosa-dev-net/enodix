@@ -46,6 +46,7 @@
     remove,
     renameTo,
     saveHost,
+    workspaceHere,
   } from "./inventory.svelte";
   import {
     allHosts,
@@ -83,6 +84,8 @@
   }
 
   let { host, onconnect, onedit, saved, summary = false }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const item = $derived({ kind: "host" as const, id: host.id });
   const effective = effectiveSettings(() => item);
@@ -140,7 +143,7 @@
       title: "Show this host's session logs in the file manager",
       attributes: { "data-open-logs": "" },
       run: () =>
-        openLogFolder(host.id).catch(
+        openLogFolder(workspace, host.id).catch(
           (error) => (inventory.editError = String(error)),
         ),
     },
@@ -248,7 +251,7 @@
     // Any edit can change the links or the fields they are filled from.
     void inventory.workspace;
     let stale = false;
-    hostWebLinks(id)
+    hostWebLinks(workspace, id)
       .then((links) => {
         if (!stale) {
           webLinks = links;
@@ -275,7 +278,7 @@
   /** Opens `link` in the browser; the core refuses what is not http(s). */
   function open(link: HostWebLink) {
     webLinkError = null;
-    openWebLink(host.id, link.name).catch(
+    openWebLink(workspace, host.id, link.name).catch(
       (error) => (webLinkError = String(error)),
     );
   }
@@ -344,7 +347,7 @@
       onedit(changes);
       return Promise.resolve();
     }
-    return saveHost(host.id, changes);
+    return saveHost(workspace, host.id, changes);
   }
 
   type Field = HTMLInputElement | HTMLTextAreaElement;
@@ -507,7 +510,7 @@
                 onchange={async (event) => {
                   const input = event.currentTarget;
                   if (onedit) onedit({ name: input.value });
-                  else await renameTo(item, input.value);
+                  else await renameTo(workspace, item, input.value);
                   input.value = host.name;
                 }}
               />

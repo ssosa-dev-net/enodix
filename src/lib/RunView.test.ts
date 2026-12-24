@@ -3,21 +3,25 @@
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
+import { inventory } from "./inventory.svelte";
 import RunView from "./RunView.svelte";
 import { jobDrafts } from "./jobTabs.svelte";
 import type { RunList, StoredRun } from "./jobs";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
 
 beforeEach(() => {
   shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
 });
 
 afterEach(() => {
   if (component) unmount(component);
   component = null;
+  inventory.workspace = null;
   document.body.innerHTML = "";
 });
 
@@ -126,6 +130,7 @@ test("a run that held hosts after a refused password says why, and goes on anywa
     .click();
   await settle();
   expect(shell.called("job_run_again")[0]?.args).toEqual({
+    workspace: "/ws",
     run: "2026-12-20_02-00-00",
     notTried: true,
   });
@@ -133,6 +138,8 @@ test("a run that held hosts after a refused password says why, and goes on anywa
     (draft) => draft.planned?.id === 9,
   );
   expect(draft?.goOnAnyway).toBe(true);
+  // The tab belongs to the run's workspace (#518).
+  expect(draft?.workspace).toBe("/ws");
 });
 
 test("a backup run says what the git store did with it (#532)", async () => {

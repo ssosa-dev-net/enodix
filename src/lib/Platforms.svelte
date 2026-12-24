@@ -2,7 +2,13 @@
   // The open workspace's platform definitions, in their tab (#72; one at a
   // time), so a prompt pattern can be edited next to a live terminal.
   import { approvalsChanged } from "./approvals.svelte";
-  import { deletePlatform, inventory, savePlatform } from "./inventory.svelte";
+  import {
+    deletePlatform,
+    inventory,
+    savePlatform,
+    workspaceHere,
+  } from "./inventory.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { visible } from "./visible";
   import type {
     ListedPlatform,
@@ -16,6 +22,8 @@
   }
 
   let { onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const platforms = $derived(inventory.workspace?.platforms ?? []);
 
@@ -209,6 +217,15 @@
     builtIn: boolean;
     form: Form;
   } | null>(null);
+  closesWithWorkspace(() =>
+    editing === null
+      ? null
+      : `the form for ${
+          editing.opened === null
+            ? "a new platform"
+            : `the platform ${editing.opened.name}`
+        }`,
+  );
   let error = $state<string | null>(null);
   /** The last save, and whether it approved the definition (#212). */
   let saved = $state<{ name: string; result: SavedPlatform } | null>(null);
@@ -299,7 +316,7 @@
     const { opened, form } = editing;
     let result: SavedPlatform | null = null;
     const done = await run(async () => {
-      result = await savePlatform(opened, fromForm(form));
+      result = await savePlatform(workspace, opened, fromForm(form));
     });
     if (!done || !result) return;
     editing = null;
@@ -496,14 +513,16 @@
             {#if listed.source === "workspace"}
               <button
                 data-platform-action="delete"
-                onclick={() => void run(() => deletePlatform(definition.name))}
+                onclick={() =>
+                  void run(() => deletePlatform(workspace, definition.name))}
                 >Delete</button
               >
             {:else if listed.source === "changed"}
               <button
                 data-platform-action="reset"
                 title="Back to the built-in definition"
-                onclick={() => void run(() => deletePlatform(definition.name))}
+                onclick={() =>
+                  void run(() => deletePlatform(workspace, definition.name))}
                 >Reset</button
               >
             {/if}

@@ -144,7 +144,7 @@
     running as folderRunning,
     type FolderRun,
   } from "./folderRun";
-  import { hostSafety, inventory } from "./inventory.svelte";
+  import { hostSafety, inventory, workspaceHere } from "./inventory.svelte";
   import {
     reconnectFailure,
     type HostKeyDecision,
@@ -159,6 +159,8 @@
   }
 
   let { host }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const name = $derived(
     (inventory.workspace && findHost(inventory.workspace.tree, host)?.name) ??
@@ -405,8 +407,8 @@
     // rather than ask for a login that cannot be used.
     try {
       if (
-        (await resolveSettings({ kind: "host", id: host })).protocol.value ===
-        "raw"
+        (await resolveSettings(workspace, { kind: "host", id: host })).protocol
+          .value === "raw"
       ) {
         phase = { kind: "failed", reason: RAW_FILES_REASON };
         return;
@@ -416,7 +418,7 @@
     }
     let asked;
     try {
-      asked = await loginToType(host);
+      asked = await loginToType(workspace, host);
     } catch (reason) {
       phase = { kind: "failed", reason: String(reason) };
       return;
@@ -452,6 +454,7 @@
     phase = { kind: "connecting" };
     try {
       const id = await openFiles(
+        workspace,
         host,
         credentials,
         folder,
@@ -499,7 +502,7 @@
     const mine = generation;
     moved = null;
     try {
-      await acceptForTab(asked);
+      await acceptForTab(workspace, asked);
       if (mine === generation) void open(null, startIn, asked.changes);
     } catch (reason) {
       if (mine === generation)

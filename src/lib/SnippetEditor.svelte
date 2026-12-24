@@ -8,7 +8,7 @@
   // snippet's name, so a tab is never about a name that is gone.
   import { onDestroy, untrack } from "svelte";
   import Button from "./Button.svelte";
-  import { inventory, saveSnippet } from "./inventory.svelte";
+  import { inventory, saveSnippet, workspaceHere } from "./inventory.svelte";
   import {
     NEW_SNIPPET,
     registerSnippet,
@@ -35,6 +35,8 @@
   }
 
   let { tab, subject, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   /** The key of the recording this tab shows (#162), if it does. */
   const recordKey = untrack(() => (isRecorded(subject) ? subject : null));
@@ -184,7 +186,7 @@
           return false;
         }
       }
-      await saveSnippet(previous, {
+      await saveSnippet(workspace, previous, {
         name: sent.name,
         group: sent.group.trim() === "" ? null : sent.group,
         ...(sentSteps ? { text: "", steps: sentSteps } : { text: sent.text }),

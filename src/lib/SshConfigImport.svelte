@@ -3,7 +3,12 @@
   // shell keeps one previewed file): file, preview, report. The tree stays
   // in view beside it and updates when the import writes.
   import { untrack } from "svelte";
-  import { inventory, reveal, runSshConfigImport } from "./inventory.svelte";
+  import {
+    inventory,
+    reveal,
+    runSshConfigImport,
+    workspaceHere,
+  } from "./inventory.svelte";
   import {
     allFolders,
     defaultSshConfigPath,
@@ -26,6 +31,8 @@
   }
 
   let { folder, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   type Step = "file" | "preview" | "report";
 
@@ -132,7 +139,7 @@
   function showPreview() {
     return attempt(async () => {
       profileNames = {};
-      let shown = await previewSshConfig(path.trim(), target, []);
+      let shown = await previewSshConfig(workspace, path.trim(), target, []);
       // A login met for the first time is proposed under its username (or
       // that with a number), until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -143,7 +150,7 @@
           profileNames[profileKey(proposed)] = proposed.suggestedName;
         }
         preview = shown;
-        shown = await previewSshConfig(null, target, profiles());
+        shown = await previewSshConfig(workspace, null, target, profiles());
       }
       preview = shown;
       replace = {};
@@ -154,13 +161,13 @@
   /** The preview again, after a profile was named; the ticks are kept. */
   function refresh() {
     return attempt(async () => {
-      preview = await previewSshConfig(null, target, profiles());
+      preview = await previewSshConfig(workspace, null, target, profiles());
     });
   }
 
   function run() {
     return attempt(async () => {
-      report = await runSshConfigImport(profiles(), confirmed);
+      report = await runSshConfigImport(workspace, profiles(), confirmed);
       if (target) reveal(target, true);
       step = "report";
     });

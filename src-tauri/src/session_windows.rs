@@ -40,7 +40,7 @@ use enodix_core::session::{
     RemoteForwardQuestion, SessionId, SessionManager, SessionRecord, SessionRecords, SessionRelays,
     SessionState, SharedJumpUse, Transport,
 };
-use enodix_core::workspace::{HostId, HostMove, Workspace};
+use enodix_core::workspace::{HostId, HostMove, MadeFor, Workspace};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{
@@ -49,9 +49,9 @@ use tauri::{
 
 use super::page_watch::Page;
 use super::{
-    calling_window, focused_main, product_name, window_theme, window_view, AppHandle, Channels,
-    LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences, WebviewWindow, WorkspaceView,
-    MAIN_WINDOW,
+    calling_window, focused_main, product_name, read_of, window_theme, window_view, AppHandle,
+    Channels, LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences, WebviewWindow,
+    WorkspaceView, MAIN_WINDOW,
 };
 
 const SESSION_WINDOW_PREFIX: &str = "session-";
@@ -370,6 +370,8 @@ pub(super) fn terminal_used(
 #[derive(Clone, Serialize)]
 struct SnippetSend {
     tab: TabId,
+    /// The workspace whose snippet it is (#518).
+    workspace: MadeFor,
     name: String,
 }
 
@@ -388,6 +390,7 @@ pub(super) fn snippet_send_to(
     target: WindowId,
     tab: TabId,
     id: u64,
+    workspace: MadeFor,
     name: String,
 ) -> Result<(), String> {
     if calling_window(&window)? != WindowId::MAIN {
@@ -410,7 +413,11 @@ pub(super) fn snippet_send_to(
         .emit_to(
             receiving.label(),
             SNIPPET_SEND_EVENT,
-            SnippetSend { tab, name },
+            SnippetSend {
+                tab,
+                workspace,
+                name,
+            },
         )
         .map_err(|error| error.to_string())?;
     let _ = receiving.unminimize();
@@ -453,6 +460,8 @@ struct MainRequested {
     #[serde(flatten)]
     request: MainRequest,
     record: Option<SessionRecord>,
+    /// The workspace `host` is in: the one open when it was asked (#518).
+    workspace: MadeFor,
     /// Its host: the open workspace is the one it came from and has it
     /// (`SessionRecord::host_in`).
     host: HostId,
@@ -483,10 +492,13 @@ pub(super) fn main_window_request(
         .lock()
         .session_of(from, tab)
         .ok_or("that tab shows no session")?;
-    let host = shell
+    let (workspace, host) = shell
         .workspace()
         .as_ref()
-        .and_then(|workspace| snippet_host(&records, workspace, session.0))
+        .and_then(|workspace| {
+            let host = snippet_host(&records, workspace, session.0)?;
+            Some((MadeFor::new(workspace), host))
+        })
         .ok_or("its host is not in the open workspace")?;
     let record = records.get(session);
     let main = focused_main(&app)?;
@@ -496,6 +508,7 @@ pub(super) fn main_window_request(
         MainRequested {
             request,
             record,
+            workspace,
             host,
         },
     )
@@ -1124,15 +1137,15 @@ pub(super) fn main_window_connect(
     app: AppHandle,
     window: WebviewWindow,
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     host: HostId,
 ) -> Result<(), String> {
     if calling_window(&window)? == WindowId::MAIN {
         return Err("not a session window".into());
     }
-    let known = shell
-        .workspace()
-        .as_ref()
-        .is_some_and(|workspace| workspace.resolve_host(&host).is_some());
+    let known = read_of(&shell, &workspace, |workspace| {
+        workspace.resolve_host(&host).is_some()
+    })?;
     if !known {
         return Err("that host is not in the open workspace".into());
     }
@@ -1143,6 +1156,7 @@ pub(super) fn main_window_connect(
         MainRequested {
             request: MainRequest::Connect,
             record: None,
+            workspace,
             host,
         },
     )

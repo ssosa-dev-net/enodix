@@ -16,11 +16,14 @@ import type {
   OwnTarget,
   Settings,
 } from "./workspace";
+import { inventory } from "./inventory.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 
 afterEach(() => {
+  inventory.workspace = null;
   if (component) unmount(component);
   component = null;
 });
@@ -47,6 +50,7 @@ async function start(
   document.body.innerHTML = "";
   saved = [];
   const shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
   shell.answer("own_forwards_list", () => ({
     now: options.now ?? here,
     forwards: options.mine ?? [],
@@ -214,6 +218,7 @@ test("your own forwards are listed as yours, changed one at a time, and the core
     },
   });
   expect(shell.called("own_forwards_list")[0].args).toEqual({
+    workspace: "/ws",
     id: "Site/r1.yaml",
   });
   expect(text("[data-own-forward=gui]")).toContain("yours");
@@ -233,6 +238,7 @@ test("your own forwards are listed as yours, changed one at a time, and the core
   await fill("new-own-forward", "D 1082");
   await submit("[data-own-forward-form]");
   expect(shell.called("own_forward_add").at(-1)!.args).toEqual({
+    workspace: "/ws",
     id: "Site/r1.yaml",
     forward: { name: "x", forward: "D 1082" },
     shown: here,
@@ -257,6 +263,7 @@ test("your own forwards are listed as yours, changed one at a time, and the core
   flushSync();
   await settle();
   expect(shell.called("own_forward_change").at(-1)!.args).toEqual({
+    workspace: "/ws",
     id: "Site/r1.yaml",
     name: "mine",
     forward: "D 1090",
@@ -265,6 +272,7 @@ test("your own forwards are listed as yours, changed one at a time, and the core
 
   await click("[data-own-forward-remove=mine]");
   expect(shell.called("own_forward_remove").at(-1)!.args).toEqual({
+    workspace: "/ws",
     id: "Site/r1.yaml",
     name: "mine",
   });
@@ -293,6 +301,7 @@ test("your forward kept for another address says where the host is now, until ke
   expect(text("[data-own-forward-keep=mine]")).toBe("Keep for 10.0.0.2:22");
   await click("[data-own-forward-keep=mine]");
   expect(shell.called("own_forward_keep_here").at(-1)!.args).toEqual({
+    workspace: "/ws",
     id: "Site/r1.yaml",
     name: "mine",
     shown: there,
