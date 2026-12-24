@@ -469,13 +469,16 @@ export interface Session {
    * and only while its tab is a member; anything else to this session
    * only. Resolves once the shell has answered it (#353): a pasted line
    * once the connection took it (handed on), or at once when its paste is
-   * stopped or the session is being closed (it is on its way).
+   * stopped or the session is being closed (it is on its way). A typed key
+   * answered "stopped" went nowhere: it stopped a paste still being sent
+   * (#536). `run`: the keys it is sent with, if any.
    */
   input(
     data: Uint8Array,
     origin: SessionInputOrigin,
     paste?: number,
     token?: string,
+    run?: KeyRun,
   ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
@@ -914,11 +917,18 @@ const isPasted = (args: Record<string, unknown>) =>
 
 /**
  * How a line of input went, as the shell answers it (#353): sent; not
- * sent because its paste was stopped or the session is being closed; or
- * refused by the core, and why.
+ * sent because its paste was stopped or the session is being closed (a
+ * typed key: it stopped a paste still being sent, #536); or refused by the
+ * core, and why.
  */
 export type LineAnswer =
   { kind: "sent" } | { kind: "stopped" } | { kind: "refused"; reason: string };
+
+/** Keys sent together (typed while a paste was on its way, #376): once
+ * one of them stopped a paste, the ones after it are not sent (#536). */
+export interface KeyRun {
+  stopped: boolean;
+}
 
 const SENT: LineAnswer = { kind: "sent" };
 
@@ -938,21 +948,27 @@ function lineAnswer(answer: unknown): LineAnswer {
  * out of the order they were made in, and on a device that is `l0i0n0es`
  * for `lines`. The calls of one session keep the order they were made in,
  * whatever their origin, so the multi-send group's members too get a typed
- * line in order. Resolves to how the shell answered it (#353); other
- * input than a pasted line resolves as sent once answered.
+ * line in order. Resolves to how the shell answered it (#353): a typed key
+ * is answered "stopped" when it stopped a paste (#536). Once one of `run`
+ * was, those of it still queued are not sent either.
  */
 function sendInOrder(
   id: number,
   command: string,
   args: Record<string, unknown>,
+  run?: KeyRun,
 ): Promise<LineAnswer> {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
   const start = (): Promise<LineAnswer> => {
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    if (!pasted) return invoke(command, { id, ...args }).then(() => SENT);
-    return invoke<unknown>(command, { id, ...args }).then(lineAnswer);
+    if (run?.stopped) return Promise.resolve({ kind: "stopped" });
+    return invoke<unknown>(command, { id, ...args }).then((answer) => {
+      const went = lineAnswer(answer);
+      if (run && went.kind === "stopped") run.stopped = true;
+      return went;
+    });
   };
   const dropped = (): Promise<LineAnswer> => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
@@ -1098,15 +1114,20 @@ export async function openSession(
       for (let queued = writing.get(id); queued; queued = writing.get(id))
         await queued;
     },
-    input: (data, origin, paste, token) =>
-      sendInOrder(id, "session_input", {
-        data: Array.from(data),
-        origin,
-        paste: paste ?? null,
-        // A pasted line's plan token (#116): without one the core sends
-        // no pasted line.
-        token: token ?? null,
-      }),
+    input: (data, origin, paste, token, run) =>
+      sendInOrder(
+        id,
+        "session_input",
+        {
+          data: Array.from(data),
+          origin,
+          paste: paste ?? null,
+          // A pasted line's plan token (#116): without one the core sends
+          // no pasted line.
+          token: token ?? null,
+        },
+        run,
+      ),
     write: (data) =>
       sendInOrder(id, "session_write", { data: Array.from(data) }),
     async sendBreak(approval) {

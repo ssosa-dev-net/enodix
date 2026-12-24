@@ -28,6 +28,12 @@
 //! pasted line (line breaks as `\r`, perhaps inside the bracketed-paste
 //! markers). Anything else is refused, and nothing of it is sent.
 //!
+//! A paste of several lines to several sessions runs in each at its own
+//! pace, so the core knows whether any part of it still has lines to send:
+//! until none has, a key typed in one of them, or one that would land
+//! between those lines, stops it for all ([`PasteGate::stop_for_key`]) and is
+//! sent to nobody (#536).
+//!
 //! Typed input is not a paste: a write marked typed that holds a line break
 //! with anything else besides is refused ([`is_typing`]), so that text an
 //! input method or the system enters ("insertText", #187) cannot run
@@ -201,6 +207,15 @@ struct Grant {
     /// Planned as the text of a key the user mapped (#374).
     mapped_key: bool,
     made: Instant,
+}
+
+impl Grant {
+    /// Whether no session has a line left to get.
+    fn all_sent(&self) -> bool {
+        self.sessions
+            .values()
+            .all(|lines| lines.sent == lines.lines.len())
+    }
 }
 
 /// The paste plans the core has given out and not yet seen sent: see the
@@ -465,13 +480,93 @@ impl PasteGate {
     /// typed during the paste and closing the session call. Stopping a
     /// token again, or one already sent or never given, does no harm.
     pub fn stop(&self, token: &PasteToken) {
-        self.lock().remove(token);
+        self.stop_live(token);
+    }
+
+    /// [`Self::stop`], and whether the plan was still there to stop (not
+    /// sent whole meanwhile).
+    fn stop_live(&self, token: &PasteToken) -> bool {
+        // Marked first: a line that finds its plan gone finds why.
         {
             let mut stopped = self.stopped_lock();
             stopped.retain(|_, at| at.elapsed() < PASTE_TOKEN_LIFETIME);
             stopped.insert(token.clone(), Instant::now());
         }
+        let live = self.lock().remove(token).is_some();
         self.stops.notify_waiters();
+        live
+    }
+
+    /// The part of the paste of `token` for `session` is over, sent whole or
+    /// not (its wait for the prompt timed out, the device took no more input,
+    /// the window has no terminal for it any more): the lines it has left are
+    /// not coming, so they no longer keep the paste running. Once no part has
+    /// any, the plan is forgotten.
+    pub fn part_over(&self, token: &PasteToken, session: SessionId) {
+        let mut grants = self.lock();
+        let Some(grant) = grants.get_mut(token) else {
+            return;
+        };
+        if let Some(lines) = grant.sessions.get_mut(&session) {
+            lines.lines.truncate(lines.sent);
+        }
+        if grant.all_sent() {
+            grants.remove(token);
+        }
+    }
+
+    /// A key was typed in `session`, and would go to `targets` (every member
+    /// of the multi-send group, which is at `group_revision` now, or
+    /// `session` alone). Each running paste that has a part for `session`, or
+    /// that still sends lines to a target, is stopped as [`Self::stop`]
+    /// does, for every session, and its token returned: the key was the
+    /// user's Stop, and goes to nobody (#536). None: the key is typing.
+    ///
+    /// A paste runs from its first line for as long as a session of it has
+    /// lines to get. Not counted, so that a key is never lost to a paste that
+    /// can send nothing more: a group paste planned at another revision (its
+    /// lines are refused), a part that is over ([`Self::part_over`]), and the
+    /// part of a session that is no longer on the connection it was planned
+    /// for (`connection`: the one a session is connected on now). A part of
+    /// one line is sent at once and has nothing to stop, as in the window: a
+    /// key typed right after it is typing.
+    pub fn stop_for_key(
+        &self,
+        session: SessionId,
+        targets: &[SessionId],
+        group_revision: u64,
+        connection: impl Fn(SessionId) -> Option<u64>,
+    ) -> Vec<PasteToken> {
+        // `connection` is not asked while the plans are locked.
+        let begun: Vec<_> = self
+            .lock()
+            .iter()
+            .filter(|(_, grant)| {
+                grant.sessions.values().any(|lines| lines.sent > 0)
+                    && grant.group_revision.is_none_or(|at| at == group_revision)
+            })
+            .map(|(token, grant)| {
+                let unsent: Vec<(SessionId, Option<u64>)> = grant
+                    .sessions
+                    .iter()
+                    .filter(|(_, lines)| lines.lines.len() > 1 && lines.sent < lines.lines.len())
+                    .map(|(session, lines)| (*session, lines.now.connection))
+                    .collect();
+                (token.clone(), grant.sessions.contains_key(&session), unsent)
+            })
+            .collect();
+        begun
+            .into_iter()
+            .filter(|(_, own, unsent)| {
+                unsent.iter().any(|(part, planned)| {
+                    (*own || targets.contains(part))
+                        && planned.is_some()
+                        && connection(*part) == *planned
+                })
+            })
+            .filter(|(token, _, _)| self.stop_live(token))
+            .map(|(token, _, _)| token)
+            .collect()
     }
 
     /// Whether the paste of `token` was stopped ([`Self::stop`]).
@@ -512,7 +607,14 @@ impl PasteGate {
             return Err(PasteRefused::Stopped);
         }
         let mut grants = self.lock();
-        let grant = grants.get_mut(token).ok_or(PasteRefused::Unknown)?;
+        let Some(grant) = grants.get_mut(token) else {
+            // Stopped since it was looked at above, or not known.
+            return Err(if self.is_stopped(token) {
+                PasteRefused::Stopped
+            } else {
+                PasteRefused::Unknown
+            });
+        };
         if !grant.approved {
             return Err(PasteRefused::NotApproved);
         }
@@ -543,11 +645,7 @@ impl PasteGate {
         }
         lines.sent += 1;
         grant.made = Instant::now();
-        let done = grant
-            .sessions
-            .values()
-            .all(|lines| lines.sent == lines.lines.len());
-        if done {
+        if grant.all_sent() {
             grants.remove(token);
         }
         Ok(())

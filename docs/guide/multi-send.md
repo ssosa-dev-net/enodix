@@ -64,6 +64,16 @@ Pastes and snippets are planned once for the whole group:
   A snippet with steps is not sent to the group: it runs on one session at a
   time, so take the tab out of the group to run it.
 
+Each member is sent the lines at its own pace, so one can have them all while
+another is still being sent them. Until every member has them, a key typed in
+**any** member, in any window, is **Stop** for all: no member gets another line,
+and the key goes to no device. If the terminal you typed in had all its lines,
+it says so: "key not sent: it stopped a paste still being sent". The next key
+is typing again. This holds for a paste of several lines; one line goes out
+at once and leaves nothing to stop. A key typed in a member also stops a paste
+of several lines that is still going to another member alone, where it would
+land between the lines.
+
 If any member is a production host, the card says the group includes
 production devices, and **Cancel** has the focus. A group paste is sent to
 the members as they are when you press **Paste**: if someone joins or leaves,
@@ -103,8 +113,8 @@ that lists the sessions) when any of them is a production host, when the text
 holds control characters, and for a line break unless you turned **Ask before
 pasting more than one line** off; a line sent to one session asks only on a
 production host. The bar with **Stop** appears for a paste of several lines,
-and Stop, or a key typed in a terminal, stops every session's part, in
-every window.
+and Stop, or a key typed in the terminal of any session the paste went to,
+also one that has all its lines, stops every session's part, in every window.
 
 ## Production devices
 

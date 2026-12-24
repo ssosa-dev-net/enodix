@@ -270,6 +270,26 @@ impl TestApp {
         layout.open_view(files).expect("Files opens there");
     }
 
+    /// The main window's tab that shows the session `id`.
+    pub fn tab_of(&self, id: u64) -> Value {
+        let tabs = self._app.state::<crate::Tabs>();
+        let tab = tab_showing(&tabs.lock(), id);
+        serde_json::to_value(tab).unwrap()
+    }
+
+    /// Moves the session `id` to a new session window, as the core keeps it
+    /// (no page runs there).
+    pub fn session_to_a_window(&self, id: u64) {
+        use enodix_core::layout::WindowId;
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let tab = tab_showing(&windows, id);
+        let window = windows.open_session_window();
+        windows
+            .move_session(WindowId::MAIN, tab, window)
+            .expect("the session moves");
+    }
+
     /// Tells the app the computer locked or is going to sleep, as the
     /// system would (#96). Whether the vault was locked.
     pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
@@ -378,6 +398,16 @@ impl TestApp {
         };
         (args, channels)
     }
+}
+
+/// The main window's tab that shows the session `id`.
+fn tab_showing(windows: &enodix_core::layout::Windows, id: u64) -> enodix_core::layout::TabId {
+    windows
+        .session_tabs(enodix_core::layout::WindowId::MAIN)
+        .into_iter()
+        .find(|(_, session)| session.0 == id)
+        .map(|(tab, _)| tab)
+        .expect("the main window shows the session")
 }
 
 /// The channels of a session a test reads.
