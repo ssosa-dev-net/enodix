@@ -1280,3 +1280,96 @@ async fn a_workspace_defined_error_pattern_stops_the_host_once_approved() {
     assert!(kept.contains("see Unknown command: zap"), "{kept}");
     assert!(!kept.contains("after"), "{kept}");
 }
+
+// --- A folder whose settings file has a problem (#514) ---
+
+/// `Site/_folder.yaml` with `text`, and a host below it that sets its own
+/// platform and profile, planned for a snippet that reloads the device.
+fn plan_below(text: &str) -> (TempDir, Workspace, JobPlan) {
+    let temp = TempDir::new().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("_snippets.yaml", "Down: reload\n");
+    write("gw.yaml", "address: 10.0.0.1\ncredential_profile: lab\n");
+    write("Site/_folder.yaml", text);
+    write(
+        "Site/r1.yaml",
+        "address: 10.0.0.2\nplatform: ios\ncredential_profile: lab\n",
+    );
+    write("Site/no-login.yaml", "address: 10.0.0.3\nplatform: ios\n");
+    write(
+        "Other/r2.yaml",
+        "address: 10.0.0.4\nplatform: ios\ncredential_profile: lab\n",
+    );
+    let workspace = Workspace::open(temp.path()).unwrap();
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let planned = plan(&workspace, &store, &folder(""), &snippet("Down", &[]));
+    (temp, workspace, planned)
+}
+
+#[test]
+fn a_bad_value_beside_the_production_mark_keeps_the_mark_and_the_jump_host() {
+    let (_temp, workspace, plan) =
+        plan_below("environment: production\njump_host: gw.yaml\nkeepalive: 30s\n");
+    assert_eq!(plan.production, [HostId::new("Site/r1.yaml")]);
+    // Its way goes through the jump host.
+    let ways: Vec<_> = plan.routes.iter().map(|way| &way.jump_hosts).collect();
+    assert_eq!(ways, [&["gw.yaml"]]);
+    // One problem, named with the job's hosts below the folder, one it
+    // skips included.
+    assert_eq!(workspace.problems().len(), 1);
+    assert_eq!(plan.folder_problems.len(), 1);
+    let problem = &plan.folder_problems[0];
+    assert_eq!(problem.file, "Site/_folder.yaml");
+    assert!(problem.message.contains("`keepalive`"), "{problem:?}");
+    assert_eq!(problem.hosts, ["no-login", "r1"]);
+}
+
+#[test]
+fn a_folder_file_with_merge_marks_makes_its_hosts_production_for_jobs_and_the_guard() {
+    let (_temp, workspace, plan) = plan_below(
+        "<<<<<<< HEAD\nenvironment: production\n=======\nenvironment: lab\n>>>>>>> theirs\n",
+    );
+    assert_eq!(plan.production, [HostId::new("Site/r1.yaml")]);
+    let guarded = |id: &str| {
+        let host = plan.hosts.iter().find(|h| h.id.as_str() == id).unwrap();
+        // The preference that asks outside production is off.
+        enodix_core::guard::asks(&host.guarded, host.environment, false)
+    };
+    assert!(guarded("Site/r1.yaml"));
+    assert!(!guarded("Other/r2.yaml"));
+    assert_eq!(plan.folder_problems[0].hosts, ["no-login", "r1"]);
+
+    // A run with nobody to ask leaves it out.
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let alone = job::plan_unattended(
+        &workspace,
+        &Profiles::new(&store, &workspace),
+        &folder("Site"),
+        &snippet("Down", &[]),
+        None,
+        &job::Unattended {
+            production: false,
+            guarded: true,
+            guard_outside_production: false,
+        },
+    )
+    .unwrap();
+    assert!(alone.hosts.is_empty());
+    assert!(alone
+        .skipped
+        .iter()
+        .any(|skipped| skipped.id.as_str() == "Site/r1.yaml"
+            && skipped.reason == SkipReason::Production));
+}
+
+#[test]
+fn a_job_with_no_host_below_the_folder_does_not_name_its_problem() {
+    let (_temp, workspace, _) = plan_below("keepalive: 30s\n");
+    let store = store(&workspace, &[profile("lab", USERNAME)]);
+    let plan = plan(&workspace, &store, &folder("Other"), &snippet("Down", &[]));
+    assert_eq!(plan.folder_problems, []);
+}
