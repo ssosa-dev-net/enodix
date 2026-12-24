@@ -1442,7 +1442,9 @@ async fn renaming_a_host_leaves_the_one_that_differs_in_case_alone() {
             let whole = check(logs.root());
             assert!(whole.passed, "{whole:?}");
             assert_eq!(whole.unchanged, 2);
-            let record = fs::read_to_string(&records(logs.root())[0]).unwrap();
+            // The move is in today's record: in the first hour of a day, the
+            // logs of an hour ago are in the one before.
+            let record = fs::read_to_string(records(logs.root()).last().unwrap()).unwrap();
             let moved = record.lines().last().unwrap();
             assert!(!moved.contains(&format!("/{stays}/")), "{moved}");
         }
