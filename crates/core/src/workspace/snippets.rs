@@ -45,7 +45,7 @@
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::scalar_text;
+use super::{plain, scalar_text};
 use crate::steps::{Answer, Capture, Condition, Step, Steps, Wait, DEFAULT_WAIT_TIMEOUT_SECS};
 use crate::template::{MissingVariables, Template, Variables};
 
@@ -318,9 +318,9 @@ fn parse_step(item: &Value) -> Result<Step, String> {
                 send = Some(scalar_text(value).ok_or_else(|| format!("`{SEND}` must be text"))?);
             }
             Some(WAIT) => {
-                let pattern = match value {
+                let pattern = match plain(value) {
                     Value::Bool(false) | Value::Null => WAIT_NONE.to_string(),
-                    value => scalar_text(value).ok_or_else(|| format!("`{WAIT}` must be text"))?,
+                    _ => scalar_text(value).ok_or_else(|| format!("`{WAIT}` must be text"))?,
                 };
                 wait = Some(match pattern.as_str() {
                     WAIT_PROMPT => Wait::Prompt,

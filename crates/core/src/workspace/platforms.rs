@@ -44,7 +44,7 @@
 
 use serde_norway::{Mapping, Value};
 
-use super::scalar_text;
+use super::{plain, scalar_text};
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
@@ -161,10 +161,11 @@ fn fields(values: &Value) -> Result<&Mapping, String> {
 
 /// A text value (`None` for null); a blank one is `Some("")`.
 fn text(fields: &Mapping, key: &str) -> Result<Option<String>, String> {
-    match fields.get(key) {
+    let value = fields.get(key);
+    match value.map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(Value::Number(_)) => Ok(value.and_then(scalar_text)),
         // Guarded commands may be a list (#120): kept one per line.
         Some(Value::Sequence(items)) if key == GUARDED_COMMANDS => items
             .iter()

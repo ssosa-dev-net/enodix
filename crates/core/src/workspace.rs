@@ -72,6 +72,7 @@ mod settings;
 mod snippets;
 mod watch;
 mod web_links;
+mod written;
 
 use crate::paste::PasteSafety;
 pub use bulk::{
@@ -114,6 +115,7 @@ pub use settings::{
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
 pub use web_links::{web_url, HostWebLink, WebLinkError};
+use written::{plain, scalar_text};
 
 /// The settings file a directory may hold: its description, tags and
 /// inherited settings.
@@ -2497,13 +2499,18 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
     }
 
     let tags = clean_tags(&edit.tags);
-    if tags != current.tags {
+    // Only trimming them is not an edit of the user's.
+    if edit.tags != current.tags && tags != current.tags {
         write_tags(&mut document, tags, set_key);
     }
 
     let mut custom: Vec<CustomField> = Vec::new();
     for field in &edit.custom {
-        let field = CustomField::new(field.key.trim(), field.value.trim());
+        let field = if current.custom.contains(field) {
+            field.clone()
+        } else {
+            CustomField::new(field.key.trim(), field.value.trim())
+        };
         if field.key.is_empty() {
             if field.value.is_empty() {
                 continue;
@@ -2528,13 +2535,17 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
             let mapping = custom
                 .into_iter()
                 .map(|field| {
+                    // By its text: a name written as a number is one too.
+                    let entry = old
+                        .into_iter()
+                        .flatten()
+                        .find(|(key, _)| scalar_text(key).as_ref() == Some(&field.key));
                     let unchanged = current.custom.contains(&field);
-                    let value = old
-                        .filter(|_| unchanged)
-                        .and_then(|old| old.get(field.key.as_str()))
-                        .cloned()
-                        .unwrap_or_else(|| field.value.into());
-                    (field.key.into(), value)
+                    match entry {
+                        Some((key, value)) if unchanged => (key.clone(), value.clone()),
+                        Some((key, _)) => (key.clone(), field.value.into()),
+                        None => (field.key.into(), field.value.into()),
+                    }
                 })
                 .collect();
             set_key(&mut document, CUSTOM, Value::Mapping(mapping));
@@ -2556,12 +2567,23 @@ fn clean_tags(tags: &[String]) -> Vec<String> {
     clean
 }
 
-/// Writes `tags`, or removes the key if there are none.
+/// Writes `tags`, or removes the key if there are none. A tag that was there
+/// keeps its form.
 fn write_tags(document: &mut Mapping, tags: Vec<String>, set: fn(&mut Mapping, &str, Value)) {
     if tags.is_empty() {
         document.shift_remove(TAGS);
     } else {
-        let list = tags.into_iter().map(Value::from).collect();
+        let old = document.get(TAGS).and_then(Value::as_sequence);
+        let list = tags
+            .into_iter()
+            .map(|tag| {
+                old.into_iter()
+                    .flatten()
+                    .find(|item| scalar_text(item).as_ref() == Some(&tag))
+                    .cloned()
+                    .unwrap_or_else(|| tag.into())
+            })
+            .collect();
         set(document, TAGS, Value::Sequence(list));
     }
 }
@@ -2631,7 +2653,7 @@ enum Put {
 }
 
 fn put_mapping(root: &Path, file: &str, document: &Mapping, put: Put) -> Result<(), EditError> {
-    let text = serde_norway::to_string(document).map_err(|error| EditError::Io {
+    let text = written::to_text(document).map_err(|error| EditError::Io {
         file: file.to_string(),
         source: io::Error::other(error),
     })?;
@@ -3015,7 +3037,8 @@ fn yaml_stem(file_name: &str) -> Option<&str> {
     (is_yaml && !stem.is_empty()).then_some(stem)
 }
 
-/// Reads a YAML file whose top level must be a mapping. An empty file is an
+/// Reads a YAML file whose top level must be a mapping, keeping how its
+/// numbers and booleans are written ([`written`]). An empty file is an
 /// empty mapping.
 fn read_mapping(path: &Path) -> Result<Mapping, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("cannot read file: {error}"))?;
@@ -3032,7 +3055,7 @@ fn read_mapping(path: &Path) -> Result<Mapping, String> {
             depth::MAX_NESTING
         ));
     }
-    match serde_norway::from_str::<Value>(text) {
+    match written::parse(text) {
         Ok(Value::Mapping(mapping)) => Ok(mapping),
         Ok(Value::Null) => Ok(Mapping::new()),
         Ok(_) => Err("expected a mapping of keys to values at the top level".into()),
@@ -3105,13 +3128,14 @@ fn read_tags(document: &Mapping) -> Result<Vec<String>, String> {
 }
 
 /// A key whose value, when present, must be non-empty text (a number is
-/// taken as its text).
+/// taken as its text, as written).
 fn optional_text(document: &Mapping, key: &str) -> Result<Option<String>, String> {
-    match document.get(key) {
+    let value = document.get(key);
+    match value.map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
         Some(Value::String(_)) => Err(format!("`{key}` is empty")),
-        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(Value::Number(_)) => Ok(value.and_then(scalar_text)),
         Some(_) => Err(format!("`{key}` must be text")),
     }
 }
@@ -3124,15 +3148,5 @@ fn detail_text(document: &Mapping, key: &str) -> Result<Option<String>, String> 
         Some(value) => scalar_text(value)
             .map(|text| normalize(Some(&text)))
             .ok_or_else(|| format!("`{key}` must be text")),
-    }
-}
-
-/// The text of a scalar YAML value.
-fn scalar_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
     }
 }
