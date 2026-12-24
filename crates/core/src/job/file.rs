@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
-use super::gated;
+use super::gated::{self, Place};
 use super::held::JobLogins;
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
@@ -93,7 +93,7 @@ pub(super) fn spawn(
             (
                 index,
                 named,
-                tokio::spawn(sender.run(host, login, room.clone(), cancel.clone())),
+                tokio::spawn(sender.run(host, login, Place::next_in(&room), cancel.clone())),
             )
         })
         .collect();
@@ -382,7 +382,7 @@ impl Sender {
         mut self,
         mut host: PlannedHost,
         (logins, index): (Arc<JobLogins>, usize),
-        room: Arc<Semaphore>,
+        place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         // Read as the host starts, as for the other jobs (#89): a
@@ -406,7 +406,7 @@ impl Sender {
             }
         }
         let permit = tokio::select! {
-            permit = room.acquire_owned() => permit.ok(),
+            permit = place.taken() => permit,
             () = cancelled(&mut cancel) => None,
         };
         let Some(permit) = permit else {

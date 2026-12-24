@@ -23,9 +23,13 @@
 //!   before ([`super::login_methods`]), and the other way only once another
 //!   host of the run accepted it. A device nothing is known of may be sent
 //!   it both ways, if it is the first (#123).
-//! - **The likeliest first.** While hosts that took a login before are
-//!   connecting, the others wait for them, so that one device with an
-//!   account of its own does not hold a whole run.
+//! - **The likeliest first.** While hosts of the run that took a login
+//!   before are connecting, the others wait for them, so that one device
+//!   with an account of its own does not hold a whole run.
+//! - **No wait without an end.** A device may say nothing after the
+//!   password, or never get to its login: the others wait [`PATIENCE`] for
+//!   it and then go on without it. Longer only for one of the same tabs,
+//!   where the user is being asked something.
 //!
 //! Passwords are told apart by a keyed hash made with a secret of this
 //! process, with the username: a changed password is another one, never yet
@@ -35,7 +39,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::watch;
 
@@ -52,6 +56,14 @@ const REFUSED_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// The same, for a password no device said anything of.
 const UNANSWERED_FOR: Duration = Duration::from_secs(60);
+
+/// How long a login waits for the one that tries the password to hear what
+/// the device says, and for the hosts that took it before to get that far.
+/// Directory servers that do not answer are given up on sooner.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// How often a login that waits looks whether it has waited long enough.
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
 
 /// How often a run sends a password nobody has accepted, at most.
 const MOST_SENT: usize = 2;
@@ -137,6 +149,32 @@ enum Place {
     JumpHost,
 }
 
+/// Which logins began together.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunId {
+    /// The tabs the user asked for at this time.
+    Tabs(SystemTime),
+    /// A job, or a login of its own.
+    Own(u64),
+}
+
+/// The login that tries a password for the others.
+struct Trying {
+    turn: u64,
+    host: String,
+    run: RunId,
+    since: Instant,
+    /// The user is being asked something on the way.
+    asking: bool,
+}
+
+impl Trying {
+    /// Whether a login of `run` still waits for it.
+    fn is_waited_for(&self, run: RunId, patience: Duration) -> bool {
+        (self.asking && self.run == run) || self.since.elapsed() < patience
+    }
+}
+
 /// What is known of one password.
 #[derive(Default)]
 struct Credential {
@@ -146,16 +184,17 @@ struct Credential {
     refused: Option<(Instant, String)>,
     /// When it was sent, and to whom, since it was last accepted.
     sent: Vec<(Instant, String)>,
-    /// The login that tries it now, and its host.
-    trying: Option<(u64, String)>,
-    /// How many hosts that took their login before are connecting.
-    known: usize,
+    trying: Option<Trying>,
+    /// The runs of the hosts that took their login before and are
+    /// connecting, once for each host.
+    known: Vec<RunId>,
 }
 
 #[derive(Default)]
 struct State {
     credentials: HashMap<CredentialKey, Credential>,
     turns: u64,
+    runs: u64,
 }
 
 struct Inner {
@@ -164,6 +203,8 @@ struct Inner {
     /// Counts what changed, for those who wait.
     changed: watch::Sender<u64>,
     methods: LoginMethods,
+    /// [`PATIENCE`], but in tests.
+    patience: Duration,
 }
 
 /// The gate every login goes through that sends a stored password with
@@ -184,7 +225,15 @@ impl LoginGate {
             state: Mutex::default(),
             changed: watch::channel(0).0,
             methods,
+            patience: PATIENCE,
         }))
+    }
+
+    /// A login waits for another's for `patience` here. For a new gate.
+    pub(super) fn be_patient_for(&mut self, patience: Duration) {
+        Arc::get_mut(&mut self.0)
+            .expect("set before the gate is shared")
+            .patience = patience;
     }
 
     fn key(&self, username: &str, password: &str) -> CredentialKey {
@@ -208,8 +257,11 @@ impl LoginGate {
     }
 
     fn run(&self, kind: Kind) -> LoginRun {
+        let mut state = locked(&self.0.state);
+        state.runs += 1;
         LoginRun {
             gate: self.clone(),
+            id: RunId::Own(state.runs),
             kind,
             host: None,
             profile: None,
@@ -225,12 +277,18 @@ impl LoginGate {
         self.run(Kind::ByHand)
     }
 
-    /// For the tabs opened together at `since`.
-    pub(super) fn together(&self, since: Instant) -> LoginRun {
-        self.run(Kind::Run {
-            since,
-            anyway: false,
-        })
+    /// For one of the tabs that the user asked for together at `asked`.
+    pub(super) fn together(&self, asked: SystemTime) -> LoginRun {
+        let now = Instant::now();
+        // The clock may have been set back since.
+        let ago = asked.elapsed().unwrap_or_default();
+        LoginRun {
+            id: RunId::Tabs(asked),
+            ..self.run(Kind::Run {
+                since: now.checked_sub(ago).unwrap_or(now),
+                anyway: false,
+            })
+        }
     }
 
     /// For a tab that reconnects by itself.
@@ -271,6 +329,7 @@ enum Kind {
 #[derive(Clone)]
 pub(crate) struct LoginRun {
     gate: LoginGate,
+    id: RunId,
     kind: Kind,
     /// The host's name, for those that are not tried because of it.
     host: Option<Arc<str>>,
@@ -354,7 +413,8 @@ impl LoginRun {
         let known = method.is_some() && !matches!(self.kind, Kind::ByHand);
         if known {
             let mut state = locked(&self.gate.0.state);
-            state.credentials.entry(key).or_default().known += 1;
+            let credential = state.credentials.entry(key).or_default();
+            credential.known.push(self.id);
         }
         let (host, profile, place) = match login.jump_host {
             Some((name, profile)) => (
@@ -378,6 +438,7 @@ impl LoginRun {
             method,
             known,
             turn: None,
+            waiting: None,
             sent: false,
             refused: false,
             accepted: false,
@@ -412,25 +473,22 @@ pub(super) struct LoginPass {
     known: bool,
     /// It tries the password for the others.
     turn: Option<u64>,
+    /// Since when it waits for the hosts that took the login before.
+    waiting: Option<Instant>,
     sent: bool,
     refused: bool,
     accepted: bool,
 }
 
 impl Credential {
-    /// A login is through: the `turn` it had, and whether it was counted as
-    /// one of the `known`.
-    fn let_go(&mut self, turn: Option<u64>, known: bool) {
-        if known {
-            self.known = self.known.saturating_sub(1);
+    /// A login is through: the `turn` it had, and its run if it was counted
+    /// as one of the `known`.
+    fn let_go(&mut self, turn: Option<u64>, known: Option<RunId>) {
+        let counted = known.and_then(|run| self.known.iter().position(|of| *of == run));
+        if let Some(counted) = counted {
+            self.known.swap_remove(counted);
         }
-        if self
-            .trying
-            .as_ref()
-            .is_some_and(|(trying, _)| Some(*trying) == turn)
-        {
-            self.trying = None;
-        }
+        self.trying.take_if(|trying| Some(trying.turn) == turn);
     }
 
     /// Whether a login of `kind` at `place` may take it that the password is
@@ -515,23 +573,50 @@ impl LoginPass {
         if credential.stands(self.run.kind, self.place) {
             return Look::Go;
         }
+        let patience = self.run.gate.0.patience;
         // Someone is still finding out: the device may yet take the other
         // way of sending it.
-        if let Some((_, host)) = &credential.trying {
-            return Look::Wait(Some(host.clone()));
+        if let Some(trying) = &credential.trying {
+            if trying.is_waited_for(self.run.id, patience) {
+                return Look::Wait(Some(trying.host.clone()));
+            }
         }
         if let Some(why) = credential.held(self.run.kind, self.place) {
             return Look::Held(why);
         }
-        if !self.known && credential.known > 0 {
-            return Look::Wait(None);
+        if !self.known && credential.known.contains(&self.run.id) {
+            let since = *self.waiting.get_or_insert_with(Instant::now);
+            if since.elapsed() < patience {
+                return Look::Wait(None);
+            }
         }
         if take {
             state.turns += 1;
             self.turn = Some(state.turns);
-            credential.trying = Some((state.turns, self.host.clone()));
+            credential.trying = Some(Trying {
+                turn: state.turns,
+                host: self.host.clone(),
+                run: self.run.id,
+                since: Instant::now(),
+                asking: false,
+            });
         }
         Look::Go
+    }
+
+    /// The user is being asked something before the login goes on, or no
+    /// longer: the device has its time to answer from then on.
+    pub(super) fn asks(&mut self, asking: bool) {
+        let mut state = locked(&self.run.gate.0.state);
+        let trying = state
+            .credentials
+            .get_mut(&self.key)
+            .and_then(|credential| credential.trying.as_mut())
+            .filter(|trying| Some(trying.turn) == self.turn);
+        if let Some(trying) = trying {
+            trying.asking = asking;
+            trying.since = Instant::now();
+        }
     }
 
     /// The password goes to the server now.
@@ -558,6 +643,12 @@ impl LoginPass {
         self.refused = true;
     }
 
+    /// The login goes on by other answers, and whether the password was
+    /// right is not known: it stays counted as sent.
+    pub(super) fn undecided(&mut self) {
+        self.refused = false;
+    }
+
     /// The server accepted it, sent by `method`.
     pub(super) fn accepted(&mut self, method: LoginMethod) {
         self.accepted = true;
@@ -567,7 +658,8 @@ impl LoginPass {
             credential.accepted[self.place as usize] = Some(Instant::now());
             credential.sent.clear();
             // Those behind it need not wait until this login is over.
-            credential.let_go(self.turn.take(), std::mem::take(&mut self.known));
+            let known = std::mem::take(&mut self.known).then_some(self.run.id);
+            credential.let_go(self.turn.take(), known);
         }
         if let Some(profile) = &self.profile {
             locked(&self.run.outcomes).insert(profile.clone(), ProfileOutcome::Accepted);
@@ -615,7 +707,7 @@ impl Drop for LoginPass {
         {
             let mut state = locked(&self.run.gate.0.state);
             let credential = state.credentials.entry(self.key).or_default();
-            credential.let_go(self.turn, self.known);
+            credential.let_go(self.turn, self.known.then_some(self.run.id));
             if refused {
                 credential.refused = Some((Instant::now(), self.host.clone()));
             } else if !self.accepted && self.sent {
@@ -682,6 +774,13 @@ impl Prompter {
         }
     }
 
+    /// The login went on by other answers than the stored password's.
+    pub(super) fn password_undecided(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.undecided();
+        }
+    }
+
     /// Waits until the login's stored password may go to the server, if it
     /// has one ([`Prompter::pass`]); with `take`, this login may be the one
     /// that finds out for the others. Whether it had to wait, or why it is
@@ -718,7 +817,10 @@ impl Prompter {
                         }
                     }
                 }
-                changes.changed().await.ok()?;
+                // Also without a change: it does not wait for good.
+                if let Ok(changed) = tokio::time::timeout(LOOK_AGAIN, changes.changed()).await {
+                    changed.ok()?;
+                }
                 look = pass.look(take);
             }
         };
@@ -739,12 +841,17 @@ impl Prompter {
         if self.notices.is_some() {
             return;
         }
-        let text = host.map(|host| match host {
-            Some(host) => format!("{host} to accept the same password"),
-            None => "another host to accept the same password".to_owned(),
-        });
-        let _ = self.events.send(SessionEvent::Waiting(text));
+        let _ = self.events.send(SessionEvent::Waiting(host.map(waits_for)));
     }
+}
+
+/// What a login that waits says it waits for: that `host`, once one tries,
+/// has accepted the same password.
+pub(super) fn waits_for(host: Option<&str>) -> String {
+    format!(
+        "{} to accept the same password",
+        host.unwrap_or("another host")
+    )
 }
 
 #[cfg(test)]
@@ -778,7 +885,7 @@ mod tests {
 
     #[test]
     fn one_host_tries_and_the_others_go_once_it_is_in() {
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         let mut r1 = run.pass(&login("r1", RIGHT));
         let mut r2 = run.pass(&login("r2", RIGHT));
         assert_eq!(r1.look(true), Look::Go);
@@ -798,7 +905,7 @@ mod tests {
     #[test]
     fn a_refusal_holds_the_rest_of_its_run_only() {
         let gate = gate();
-        let run = gate.together(Instant::now());
+        let run = gate.together(SystemTime::now());
         let mut r1 = run.pass(&login("r1", "wrong"));
         let mut r2 = run.pass(&login("r2", "wrong"));
         assert_eq!(r1.look(true), Look::Go);
@@ -818,7 +925,7 @@ mod tests {
             gate.by_hand().pass(&login("r2", "wrong")).look(true),
             Look::Go
         );
-        let next = gate.together(Instant::now());
+        let next = gate.together(SystemTime::now());
         assert_eq!(next.pass(&login("r2", "wrong")).look(true), Look::Go);
         // A tab that reconnects by itself is held for longer.
         let tab = gate.by_itself();
@@ -827,7 +934,7 @@ mod tests {
 
     #[test]
     fn a_password_nobody_answers_for_is_sent_twice_at_most() {
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         for host in ["r1", "r2"] {
             let mut pass = run.pass(&login(host, "wrong"));
             assert_eq!(pass.look(true), Look::Go);
@@ -845,7 +952,7 @@ mod tests {
 
     #[test]
     fn a_login_given_up_before_the_password_went_counts_for_nothing() {
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         for host in ["r1", "r2", "r3"] {
             let mut pass = run.pass(&login(host, RIGHT));
             assert_eq!(pass.look(true), Look::Go);
@@ -856,7 +963,7 @@ mod tests {
     #[test]
     fn hosts_that_took_the_login_before_go_first_and_one_way() {
         let gate = gate();
-        let first = gate.together(Instant::now());
+        let first = gate.together(SystemTime::now());
         let mut r1 = first.pass(&login("r1", RIGHT));
         assert_eq!(r1.look(true), Look::Go);
         r1.sending();
@@ -864,7 +971,7 @@ mod tests {
         drop(r1);
 
         // The password was changed on the devices alone, or here alone.
-        let run = gate.together(Instant::now());
+        let run = gate.together(SystemTime::now());
         let mut stranger = run.pass(&login("r2", "new"));
         let mut r1 = run.pass(&login("r1", "new"));
         assert_eq!(stranger.look(true), Look::Wait(None));
@@ -881,7 +988,7 @@ mod tests {
 
     #[test]
     fn a_jump_host_vouches_for_no_device_and_a_refusal_counts_everywhere() {
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         let bastion = StoredLogin {
             jump_host: Some(("bastion", None)),
             ..login("bastion", RIGHT)
@@ -895,7 +1002,7 @@ mod tests {
         assert_eq!(r1.look(true), Look::Go);
         assert_eq!(r2.look(true), Look::Wait(Some("r1".into())));
 
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         let mut jump = run.pass(&bastion);
         assert_eq!(jump.look(true), Look::Go);
         jump.sending();
@@ -909,7 +1016,7 @@ mod tests {
 
     #[test]
     fn a_run_says_what_each_profile_came_to() {
-        let run = gate().together(Instant::now());
+        let run = gate().together(SystemTime::now());
         let r1 = run.clone().for_host("r1", Some("core"));
         let r2 = run.clone().for_host("r2", Some("edge"));
         let mut wrong = r1.pass(&login("10.0.0.1", "wrong"));

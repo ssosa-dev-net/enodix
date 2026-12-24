@@ -31,6 +31,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Semaphore};
 
 use super::file::{await_outcome, cancelled, close_connection, failed, open_link, Tick};
+use super::gated::Place;
 use super::held::JobLogins;
 use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
 use super::{PlannedHost, HOST_VAULT_LOCKED};
@@ -280,7 +281,7 @@ pub(super) fn spawn(
             (
                 index,
                 named,
-                tokio::spawn(fetcher.run(host, login, room.clone(), cancel.clone())),
+                tokio::spawn(fetcher.run(host, login, Place::next_in(&room), cancel.clone())),
             )
         })
         .collect();
@@ -334,11 +335,11 @@ impl Fetcher {
         mut self,
         mut host: PlannedHost,
         (logins, index): (Arc<JobLogins>, usize),
-        room: Arc<Semaphore>,
+        place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         let permit = tokio::select! {
-            permit = room.acquire_owned() => permit.ok(),
+            permit = place.taken() => permit,
             () = cancelled(&mut cancel) => None,
         };
         let Some(permit) = permit else {

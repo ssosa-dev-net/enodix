@@ -3956,11 +3956,10 @@ describe("a login answered from the credential profile (#131)", () => {
   });
 });
 
-test("a tab opened with others says how long ago they were asked for (#488)", async () => {
-  await openTab({ together: performance.now() - 1500 });
-  const { together } = shell.called("session_open")[0].args;
-  expect(together).toBeGreaterThanOrEqual(1500);
-  expect(Number.isInteger(together)).toBe(true);
+test("a tab opened with others says when they were asked for (#488)", async () => {
+  const asked = Date.now() - 1500;
+  await openTab({ together: asked });
+  expect(shell.called("session_open")[0].args.together).toBe(asked);
 });
 
 describe("a session over a shared connection to a jump host (#125)", () => {

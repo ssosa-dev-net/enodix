@@ -185,8 +185,13 @@ What happens at connect depends on the host:
   it refuses it, they are not tried: each tab closes with "not tried: r1
   refused the password", so that an account that all of them check on one
   RADIUS or TACACS+ server is not locked. Press Enter in a tab to connect to
-  its host by itself: a host you connect to on its own is always tried. Jobs
-  do the same ([A wrong password](jobs.md#a-wrong-password)).
+  its host by itself: a host you connect to on its own is always tried.
+  A telnet or serial tab is connected already when it waits: a line in the
+  terminal says for which host, and when the password was refused, that the
+  login was not answered. You can type it yourself then. A device that says
+  nothing for 30 seconds after the password is no longer waited for, unless
+  you are being asked something for its login. Jobs do the same
+  ([A wrong password](jobs.md#a-wrong-password)).
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.

@@ -3942,8 +3942,8 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
     ticket: Option<String>,
     restored: Option<bool>,
-    // It is one of many the user asked for in one go, this many
-    // milliseconds ago (#488). Absent: it was opened by itself.
+    // It is one of many the user asked for in one go, at this time: the
+    // milliseconds since 1970 (#488). Absent: it was opened by itself.
     together: Option<u64>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
@@ -4131,10 +4131,9 @@ async fn session_open(
     }
     // One of them finds out whether a stored password is right before the
     // others send it (#488).
-    if let Some(ago) = together {
-        options.jumps = options
-            .jumps
-            .together(std::time::Duration::from_millis(ago));
+    let asked = together.map(std::time::Duration::from_millis);
+    if let Some(asked) = asked.and_then(|asked| std::time::UNIX_EPOCH.checked_add(asked)) {
+        options.jumps = options.jumps.together(asked);
     }
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {

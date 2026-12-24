@@ -255,6 +255,7 @@ pub(super) async fn run(
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
+        link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         // What came after a transfer is the terminal's.
         let after = files.step(&mut telnet, &to_device, link);
         if !after.is_empty() {

@@ -212,11 +212,14 @@ it does not:
 - **One device first.** Until a device has accepted a credential profile's
   password, one device at a time is sent it and the others wait. Devices
   that let you in before go first. Once one accepts it, the rest run in
-  parallel, as many at once as you set.
+  parallel, as many at once as you set. A device that says nothing for 30
+  seconds after the password is no longer waited for: the next one tries.
 - **The others are not tried.** When that device refuses the password, the
   others with the same username and password show as **Not tried**, with the
   reason: "r1 refused the password". Nothing was sent to them. The same goes
-  when two devices in a row take the password and hang up or say nothing.
+  when two devices in a row take the password and hang up or say nothing
+  (over telnet and serial: show neither a prompt their platform's pattern
+  matches nor the login question again).
 - **Go on anyway.** Some networks have an account on each device, and one
   that differs says nothing about the rest. **Go on anyway…**, in the job's
   results and in the run's tab, plans the job again for the devices that were
@@ -234,6 +237,9 @@ With **Go on anyway** it costs that much for each device.
 A jump host counts as well: when it refuses the password, no device behind
 it is tried. The other profiles of a job are not held up by this, and
 neither are logins with a key, an agent or a certificate.
+
+Each run counts by itself. Two jobs, or two schedules due at the same time,
+that log in with the same wrong password cost this much each.
 
 A Python script logs in by itself, with a library such as Netmiko or
 scrapli: nothing of this holds a script job, so try a new password on one
@@ -458,7 +464,8 @@ How the app runs it:
   It goes on once you change the profile in the Credentials view, or once you
   run the same job yourself and a device accepts the password. Do that too
   when you changed a password in a secret manager and not in the app, which
-  cannot see that change.
+  cannot see that change. Devices that hang up on a wrong password, instead
+  of refusing it, do not hold a schedule: each run sends it to two of them.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.

@@ -272,9 +272,8 @@ pub struct JumpUse {
     /// refused a moment ago is not tried again.
     restored: bool,
     job: Option<JobJumps>,
-    /// Since when it is opened with others the user asked for in one go
-    /// (#488).
-    together: Option<Instant>,
+    /// When the user asked for it in one go with others (#488).
+    together: Option<SystemTime>,
     /// What its logins ask before they send a stored password (#488):
     /// `None` until it is opened, and for one that a person asked for and
     /// no manager opens (a file connection, a tunnel).
@@ -299,13 +298,12 @@ impl JumpUse {
         now
     }
 
-    /// The same, for one of many tabs that the user asked for in one go
-    /// `ago` (#488): one of them finds out whether a stored password is
-    /// right before the others send it.
-    pub fn together(self, ago: Duration) -> Self {
-        let now = Instant::now();
+    /// The same, for one of many tabs that the user asked for in one go at
+    /// `asked`, which is the same for all of them (#488): one finds out
+    /// whether a stored password is right before the others send it.
+    pub fn together(self, asked: SystemTime) -> Self {
         Self {
-            together: Some(now.checked_sub(ago).unwrap_or(now)),
+            together: Some(asked),
             ..self
         }
     }
@@ -329,7 +327,7 @@ impl JumpUse {
         }
         let run = match self.together {
             _ if automatic => gate.by_itself(),
-            Some(since) => gate.together(since),
+            Some(asked) => gate.together(asked),
             None => gate.by_hand(),
         };
         self.logins = Some(match origin {

@@ -514,6 +514,16 @@ pub(super) struct LoginWatch {
     pass: Option<LoginPass>,
     /// Why the login is not answered, once the gate said so.
     held: Option<NotTried>,
+    /// The question shown waits for another host's login.
+    waits: Option<TurnWait>,
+}
+
+/// A login question that waits for another host's login (#488).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TurnWait {
+    pub(super) since: Instant,
+    /// The host that tries the password, once one does.
+    pub(super) host: Option<String>,
 }
 
 /// A pattern that must match a whole line, blanks around it aside.
@@ -699,6 +709,7 @@ impl LoginWatch {
             stands_in,
             pass: None,
             held: None,
+            waits: None,
         }
     }
 
@@ -712,6 +723,18 @@ impl LoginWatch {
     /// not take the password (#488).
     pub(super) fn held(&mut self) -> Option<NotTried> {
         self.held.take()
+    }
+
+    /// The wait of the question shown for another host's login, if it does.
+    pub(super) fn waits(&self) -> Option<&TurnWait> {
+        self.waits.as_ref()
+    }
+
+    /// Until when the device may say what became of the password: the
+    /// others wait to hear it.
+    fn word_due(&self) -> Option<Instant> {
+        self.pass.as_ref().filter(|_| self.answered.password)?;
+        Some(self.started? + MAX_TIME)
     }
 
     /// The device took the password.
@@ -749,6 +772,7 @@ impl LoginWatch {
         self.done = true;
         self.pending = None;
         self.text = PlainText::new();
+        self.waits = None;
         // The others learn what became of the password (#488).
         self.pass = None;
     }
@@ -781,6 +805,9 @@ impl LoginWatch {
             return;
         }
         self.look(now);
+        if self.pending.is_none() {
+            self.waits = None;
+        }
     }
 
     /// Looks for a question, or the end of the watch, in the last line.
@@ -901,15 +928,21 @@ impl LoginWatch {
         }
     }
 
-    /// When a question shown may be answered, if one is.
+    /// When a question shown may be answered, if one is; after the
+    /// password, when the watch no longer waits for what the device says.
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.pending.map(|(_, at)| at)
+        self.pending.map(|(_, at)| at).or_else(|| self.word_due())
     }
 
     /// The answer due at `now`, if a question has stayed the last line
     /// long enough; what the header says once it is written.
     pub(super) fn due(&mut self, now: Instant) -> Option<(Answer, LoginAnswered)> {
-        let (question, at) = self.pending?;
+        let Some((question, at)) = self.pending else {
+            if self.word_due().is_some_and(|at| now >= at) {
+                self.stop();
+            }
+            return None;
+        };
         if now < at {
             return None;
         }
@@ -930,8 +963,10 @@ impl LoginWatch {
         };
         if let (Some(take), Some(pass)) = (turn, &mut self.pass) {
             match pass.look(take) {
-                Look::Go => {}
-                Look::Wait(_) => {
+                Look::Go => self.waits = None,
+                Look::Wait(host) => {
+                    let since = self.waits.as_ref().map_or(now, |waits| waits.since);
+                    self.waits = Some(TurnWait { since, host });
                     self.pending = Some((question, now + TURN_PAUSE));
                     // It is not the device that takes its time.
                     self.started = Some(now);
@@ -983,6 +1018,7 @@ impl LoginWatch {
                 match &mut self.pass {
                     Some(pass) if password.is_some() => {
                         pass.sending();
+                        self.started = Some(now);
                         if !self.answers.enable {
                             self.stage = Stage::Answered;
                         }
@@ -1220,8 +1256,10 @@ pub(super) async fn answerable(watch: Option<&LoginWatch>) -> Answerable {
     let Some((watch, deadline)) = watch.and_then(|watch| Some((watch, watch.deadline()?))) else {
         return std::future::pending().await;
     };
-    // Taken first: the watch is not held while waiting.
+    // Taken first: the watch is not held while waiting. Nothing is answered
+    // without a question, whatever the approval.
     let approval = watch.answers.approval.clone();
+    let approval = approval.filter(|_| watch.pending.is_some());
     let seen_approved = watch.answers.seen_approved;
     let mut last = deadline + UNREADABLE_WAIT;
     if let Some(started) = watch.started {

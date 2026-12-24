@@ -7,6 +7,8 @@
 //! - **The hosts whose login worked before go first**
 //!   ([`super::held::JobLogins::likeliest_first`]), so that one new device
 //!   with an account of its own does not hold the whole run.
+//!   They get their places among those that run at once in that order
+//!   ([`Place`]).
 //! - **What each profile's logins came to** is kept with the run
 //!   ([`ProfileLogin`]), so that a schedule whose last run was refused does
 //!   not send the same wrong password every night: its hosts are held
@@ -14,9 +16,14 @@
 //!   was started by hand and the password accepted.
 
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use super::results::{RunStore, StoredRun};
 use super::{ConsoleTarget, HostState, HostWork, JobPlan, JobStep, JobTarget};
@@ -47,6 +54,46 @@ pub struct RefusedLogin {
     /// When, RFC 3339 in local time: in an earlier run, if the profile was
     /// held in this one.
     pub at: String,
+}
+
+/// A host's place among the hosts of a job that run at once.
+pub(super) enum Place {
+    Taken(OwnedSemaphorePermit),
+    /// Not yet: where it stands in the queue for one.
+    Queued(Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>),
+}
+
+impl Place {
+    /// The next place in `room`, or in the queue for one: the hosts run in
+    /// the order this is called for them, whichever task starts first.
+    pub(super) fn next_in(room: &Arc<Semaphore>) -> Self {
+        // It joins the queue as it is first polled, which a task that has
+        // done much already would otherwise put off.
+        let queued = tokio::task::unconstrained(room.clone().acquire_owned());
+        let mut queued = Box::pin(queued);
+        match queued
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(place)) => Self::Taken(place),
+            Poll::Ready(Err(_)) | Poll::Pending => Self::Queued(queued),
+        }
+    }
+
+    /// A place in `room` asked for only once it is waited for: a host that
+    /// waits for something else first keeps nobody from one.
+    pub(super) fn later_in(room: &Arc<Semaphore>) -> Self {
+        Self::Queued(Box::pin(room.clone().acquire_owned()))
+    }
+
+    /// Waits for the place, which is held until what this gives is dropped;
+    /// `None` if there are none any more.
+    pub(super) async fn taken(self) -> Option<OwnedSemaphorePermit> {
+        match self {
+            Self::Taken(place) => Some(place),
+            Self::Queued(queued) => queued.await.ok(),
+        }
+    }
 }
 
 /// What the logins of `run` came to, by profile.

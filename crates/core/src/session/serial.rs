@@ -627,6 +627,7 @@ pub(super) async fn run(
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
+        link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
         tokio::select! {
             answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() && transfer.is_none() => {

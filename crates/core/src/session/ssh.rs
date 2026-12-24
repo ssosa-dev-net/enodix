@@ -2018,6 +2018,62 @@ impl PasswordSoFar<'_> {
     }
 }
 
+/// What a question that follows the password says of it, for the hosts that
+/// would be sent the same one (#488).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Doubt {
+    /// It names a password, but a second factor's ("Token password").
+    SecondFactor,
+    /// It may ask for the same one again, in other words.
+    Unclear,
+    /// It asks the same again, or for a new one in its place.
+    Refused,
+}
+
+impl Doubt {
+    /// What the device's `texts` say, the question `asked` answered by the
+    /// password.
+    fn of(texts: &[&str], asked: &str) -> Self {
+        let has = |words: &[&str]| {
+            let texts = texts.iter().map(|text| text.to_lowercase());
+            texts
+                .into_iter()
+                .any(|text| words.iter().any(|word| text.contains(word)))
+        };
+        if texts.iter().any(|text| {
+            (!asked.is_empty() && text.trim() == asked.trim())
+                || (names_a_password(text) && speaks_of_a_new_one(text))
+        }) {
+            Self::Refused
+        } else if has(SECOND_FACTOR_WORDS) && !has(FAILED_WORDS) {
+            Self::SecondFactor
+        } else {
+            Self::Unclear
+        }
+    }
+}
+
+/// Words of a question for a second factor, and of one that comes after a
+/// wrong answer, in lower case.
+const SECOND_FACTOR_WORDS: &[&str] = &[
+    "token",
+    "code",
+    "factor",
+    "second password",
+    "securid",
+    "authenticator",
+];
+const FAILED_WORDS: &[&str] = &[
+    "incorrect",
+    "invalid",
+    "fail",
+    "wrong",
+    "again",
+    "denied",
+    "sorry",
+    "bad ",
+];
+
 /// How keyboard-interactive authentication ended.
 enum Interactive {
     LoggedIn(OwnPassword),
@@ -2035,6 +2091,9 @@ async fn keyboard_interactive(
 ) -> Result<Interactive, OpenError> {
     let mut asked_user = false;
     let mut own = OwnPassword::Stands;
+    // The question the password answered, and what followed.
+    let mut answered = String::new();
+    let mut doubt = None;
     let mut reply = connection
         .authenticate_keyboard_interactive_start(username, None)
         .await
@@ -2046,8 +2105,14 @@ async fn keyboard_interactive(
         };
         let answers = match reply {
             KeyboardInteractiveAuthResponse::Success => {
-                if matches!(password, PasswordSoFar::Sent) && own == OwnPassword::Stands {
-                    prompter.password_accepted(LoginMethod::KeyboardInteractive);
+                if matches!(password, PasswordSoFar::Sent) {
+                    match doubt {
+                        None | Some(Doubt::SecondFactor) => {
+                            prompter.password_accepted(LoginMethod::KeyboardInteractive);
+                        }
+                        Some(Doubt::Unclear) => prompter.password_undecided(),
+                        Some(Doubt::Refused) => {}
+                    }
                 }
                 return Ok(Interactive::LoggedIn(own));
             }
@@ -2066,6 +2131,7 @@ async fn keyboard_interactive(
             {
                 password_goes(connection, prompter).await?;
                 password = PasswordSoFar::Sent;
+                answered = prompts[0].prompt.clone();
                 vec![to_send.unwrap_or_default().to_owned()]
             }
             // More than a card can show beside the line naming the host
@@ -2087,12 +2153,14 @@ async fn keyboard_interactive(
                 asked_user = true;
                 let said = [name.as_str(), instructions.as_str()];
                 let texts = prompts.iter().map(|prompt| prompt.prompt.as_str());
-                if said
-                    .into_iter()
-                    .chain(texts)
-                    .any(|text| password.is_doubted_by(text))
-                {
+                let texts: Vec<&str> = said.into_iter().chain(texts).collect();
+                if texts.iter().any(|text| password.is_doubted_by(text)) {
                     own = OwnPassword::NotAgain;
+                    let what = Doubt::of(&texts, &answered);
+                    doubt = doubt.max(Some(what));
+                    if let Some(pass) = prompter.pass.as_mut().filter(|_| what == Doubt::Refused) {
+                        pass.refused();
+                    }
                     prompter.refused_password();
                 }
                 let prompt = LoginPrompt {

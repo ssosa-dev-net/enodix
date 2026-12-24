@@ -754,7 +754,7 @@ export type SessionSource =
        * refused for another of them is not tried again (#125). */
       restored?: boolean;
       /** One of many tabs the user opened in one go, and when that was
-       * (`performance.now()`): one of them finds out whether a stored
+       * (`Date.now()`): one of them finds out whether a stored
        * password is right before the others send it (#488). */
       together?: number;
     }
@@ -1068,10 +1068,7 @@ export async function openSession(
             size,
             ticket,
             restored: source.restored ?? false,
-            together:
-              source.together === undefined
-                ? null
-                : Math.max(0, Math.round(performance.now() - source.together)),
+            together: source.together ?? null,
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {

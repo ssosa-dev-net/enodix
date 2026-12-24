@@ -7,7 +7,7 @@
 mod support;
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use enodix_core::credentials::{
     AuthDraft, CredentialProfile, LoginPlaces, ProfileAuth, ProfileDraft, Profiles,
@@ -512,7 +512,7 @@ fn open_together(
     password: &str,
     count: usize,
 ) -> Vec<SessionEvents> {
-    let asked = Instant::now();
+    let asked = SystemTime::now();
     (0..count)
         .map(|_| {
             let target = SshTarget {
@@ -520,7 +520,7 @@ fn open_together(
                 ..device.target()
             };
             let options = OpenOptions {
-                jumps: JumpUse::default().together(asked.elapsed()),
+                jumps: JumpUse::default().together(asked),
                 ..OpenOptions::default()
             };
             manager

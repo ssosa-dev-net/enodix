@@ -1030,7 +1030,7 @@
    * the user asked for no one of them, so that one finds out whether a
    * stored password is right before the others send it (#488). */
   function openAllRestored(tabs: TabId[], together: boolean) {
-    const at = together ? performance.now() : undefined;
+    const at = together ? Date.now() : undefined;
     for (const tab of tabs) openRestored(tab, at);
   }
 

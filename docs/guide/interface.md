@@ -100,8 +100,8 @@ it, and the terminals in tabs and split panes.
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. Of the hosts opened in one go, one tries
   a stored password first, and the tabs of the others say so while they
-  wait; if it is refused, they close as not tried
-  ([Logins](sessions.md#logins)). A plain
+  wait; if it is refused, they close as not tried, or leave a telnet or
+  serial login to you ([Logins](sessions.md#logins)). A plain
   click, a drag, a right-click on another row or another workspace ends
   the selection; a host removed from the workspace leaves it. Folders are
   not part of it: Ctrl or Shift on a folder is a plain click.

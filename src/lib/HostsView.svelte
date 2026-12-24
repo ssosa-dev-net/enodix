@@ -72,7 +72,7 @@
     /** Opens the workspace switcher. */
     onopen: () => void;
     /** Connects to `host`. `together`: it is one of several asked for in
-     * one go, and when that was (`performance.now()`, #488); it answers
+     * one go, and when that was (`Date.now()`, #488); it answers
      * false for one that needs a login typed, instead of asking. */
     onconnect: (
       host: Host,
@@ -286,7 +286,7 @@
     return connectHosts(selection, async (id) => {
       const host = workspace ? findHost(workspace.tree, id) : null;
       if (!host) return "gone";
-      together ??= performance.now();
+      together ??= Date.now();
       return (await onconnect(host, undefined, together)) === false
         ? "needs-login"
         : "opened";

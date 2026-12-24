@@ -903,7 +903,8 @@ pub enum SessionEvent {
     /// in plain words ("asking ssh which algorithms it supports", #413),
     /// and `None` once that wait is over. It stands until then, or until
     /// the next [`SessionEvent::State`]. Closing the session stops the
-    /// wait.
+    /// wait. A job's telnet or serial console says so once connected too,
+    /// while its login question waits for another host's login (#488).
     Waiting(Option<String>),
     /// The shared connections to jump hosts the session goes over (#125),
     /// in connect order: sent once, before [`SessionState::Connected`], if
@@ -1455,7 +1456,7 @@ pub enum OpenError {
     /// The vault was locked while the session waited for the user (a
     /// host-key or passphrase card, a login question) with a stored login
     /// to send afterwards (#355): it ends instead, and sends nothing.
-    #[error("the vault was locked while the login waited for you: unlock it and connect again")]
+    #[error("the vault was locked while the login waited: unlock it and connect again")]
     VaultLocked,
     /// The secret manager a credential profile names did not give the
     /// login's secret (#177): nothing was sent to the device.
@@ -2301,6 +2302,16 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("login methods are set on a new manager")
             .login_gate = LoginGate::new(methods);
+        self
+    }
+
+    /// The manager, where a login that waits to hear from another host
+    /// whether a stored password is right does so for `patience` (30 s by
+    /// default, #488): for tests. Call it on a new manager, after
+    /// [`Self::with_login_methods`] and before cloning it.
+    pub fn with_login_patience(mut self, patience: Duration) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("set before the manager is shared");
+        inner.login_gate.be_patient_for(patience);
         self
     }
 
@@ -3170,6 +3181,7 @@ impl SessionManager {
                 automatic,
                 jumps,
                 used_again: Vec::new(),
+                login_waits: None,
                 carried_by: None,
                 attended,
             };
@@ -4121,6 +4133,9 @@ struct Link {
     jumps: JumpAccess,
     /// The shared ones it goes over that it did not log in to, for its log.
     used_again: Vec<SharedJumpUse>,
+    /// A console's login question waits for another host's login (#488):
+    /// whether that was said yet.
+    login_waits: Option<bool>,
     /// For a program that would not see its connection end (the system's
     /// ssh client, behind jump hosts): resolves once it did, which closes
     /// the session; `None` from then on.
@@ -4128,6 +4143,10 @@ struct Link {
     /// [`OpenOptions::attended`].
     attended: bool,
 }
+
+/// How long a console's login question waits for another host's login before
+/// the pane says so (#488).
+const LOGIN_WAIT_SAID_AFTER: Duration = Duration::from_secs(2);
 
 /// Resolves once what carries a session has ended.
 type Gone = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
@@ -4259,9 +4278,11 @@ impl Link {
 
     /// A watch of this connection's first output for the device's login
     /// questions, if the session answers them with `answers` (#131). The
-    /// answers move into it: once the watch ends (30 s at most) they are
-    /// wiped, not kept for the life of the connection (#355). The device is
-    /// at `host` and `port` (a serial port's name, and 0).
+    /// answers move into it: once the watch ends (30 s after the first
+    /// output or the password at most, and the wait for another host's
+    /// login) they are wiped, not kept for the life of the connection
+    /// (#355). The device is at `host` and `port` (a serial port's name,
+    /// and 0).
     fn login_watch(
         &self,
         answers: LoginAnswers,
@@ -4301,6 +4322,30 @@ impl Link {
         match self.console_pass(answers, host, port)?.look(false) {
             login_gate::Look::Held(why) => Some(CloseReason::Failed(OpenError::NotTried(why))),
             login_gate::Look::Go | login_gate::Look::Wait(_) => None,
+        }
+    }
+
+    /// Says that a console's login question waits for another host's login,
+    /// as `waits` says now (#488): in the pane once it takes a while, and
+    /// to a job, which does not count that time as the device's.
+    fn login_waits(&mut self, waits: Option<&login_answer::TurnWait>) {
+        let Some(waits) = waits else {
+            if self.login_waits.take().is_some() && self.jumps.unattended() {
+                self.report(SessionEvent::Waiting(None));
+            }
+            return;
+        };
+        let text = login_gate::waits_for(waits.host.as_deref());
+        if self.jumps.unattended() {
+            if self.login_waits.replace(true).is_none() {
+                self.report(SessionEvent::Waiting(Some(text)));
+            }
+            return;
+        }
+        let said = self.login_waits.get_or_insert(false);
+        if !*said && waits.since.elapsed() >= LOGIN_WAIT_SAID_AFTER {
+            *said = true;
+            self.say(&format!("the login is answered later: it waits for {text}"));
         }
     }
 
@@ -4965,13 +5010,10 @@ impl UserWait {
 
 impl Prompter {
     /// The server being logged in to does not take the login's own
-    /// password; a jump host's is another login's.
+    /// password, or may not; a jump host's is another login's.
     fn refused_password(&mut self) {
         if self.jump_host.is_none() {
             self.password_refused.store(true, Ordering::SeqCst);
-        }
-        if let Some(pass) = &mut self.pass {
-            pass.refused();
         }
         // At once: the question that follows may stay open a while.
         if let Some(tried) = &self.trying {
@@ -5062,7 +5104,16 @@ impl Prompter {
         if self.jumps.unattended() {
             return None;
         }
-        let mut answers = self.user.during(reply_to(&mut self.answers, id)).await?;
+        // The logins that wait for this one's password go on waiting only
+        // where the user sees the question (#488).
+        if let Some(pass) = &mut self.pass {
+            pass.asks(true);
+        }
+        let answers = self.user.during(reply_to(&mut self.answers, id)).await;
+        if let Some(pass) = &mut self.pass {
+            pass.asks(false);
+        }
+        let mut answers = answers?;
         answers.resize(count, String::new());
         Some(answers)
     }
