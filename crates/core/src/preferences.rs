@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
+use crate::configs::GitRepositories;
 use crate::credentials::SecretManager;
 use crate::keymap::{self, KeyAction, ResolvedKey};
 use crate::session::{
@@ -345,8 +346,15 @@ pub struct Preferences {
     /// A git repository on this computer (#163) that each config backup run
     /// is committed to, one file per host and one commit per run. Empty:
     /// none, as it starts. A preference, not a workspace setting: a shared
-    /// workspace must not choose a folder on someone's disk.
+    /// workspace must not choose a folder on someone's disk. It counts for a
+    /// workspace that is not in `config_git_repositories`, and is only read:
+    /// what the user chooses is kept there (#531).
     pub config_git_repository: String,
+    /// Each workspace's own such repository (#531), by the workspace's id:
+    /// two workspaces can have hosts of the same name. An empty one is none
+    /// for that workspace, whatever `config_git_repository` says.
+    #[serde(default)]
+    pub config_git_repositories: BTreeMap<String, String>,
     /// The command line client run for each secret manager (#177), a full
     /// path on this computer, by [`SecretManager::key`]. One that is not
     /// here is looked for on the `PATH`. A preference, never a workspace
@@ -428,6 +436,7 @@ impl Default for Preferences {
             local_shell: String::new(),
             own_shells: Vec::new(),
             config_git_repository: String::new(),
+            config_git_repositories: BTreeMap::new(),
             secret_manager_programs: BTreeMap::new(),
             log_folder: String::new(),
             log_file_name: String::new(),
@@ -500,6 +509,7 @@ impl Preferences {
             own_shells: read_own_shells(mapping.get("own_shells")).0,
             config_git_repository: read(&mapping, "config_git_repository")
                 .unwrap_or(defaults.config_git_repository),
+            config_git_repositories: read_strings(&mapping, "config_git_repositories"),
             secret_manager_programs: read_strings(&mapping, "secret_manager_programs"),
             log_folder: read(&mapping, "log_folder").unwrap_or(defaults.log_folder),
             log_file_name: read(&mapping, "log_file_name").unwrap_or(defaults.log_file_name),
@@ -638,6 +648,10 @@ impl Preferences {
             ("shortcuts", preferences.shortcuts),
             ("snippet_keys", preferences.snippet_keys),
             (
+                "config_git_repositories",
+                preferences.config_git_repositories,
+            ),
+            (
                 "secret_manager_programs",
                 preferences.secret_manager_programs,
             ),
@@ -657,6 +671,23 @@ impl Preferences {
         let temporary = data_folder.join(format!("{FILE_NAME}.tmp"));
         crate::private::write(&temporary, text)?;
         fs::rename(&temporary, data_folder.join(FILE_NAME))
+    }
+
+    /// The git repositories config backups are committed to, by workspace
+    /// ([`crate::configs::ConfigStore::set_git_repositories`]).
+    pub fn git_repositories(&self) -> GitRepositories {
+        let folder = |text: &str| {
+            let text = text.trim();
+            (!text.is_empty()).then(|| PathBuf::from(text))
+        };
+        GitRepositories {
+            others: folder(&self.config_git_repository),
+            own: self
+                .config_git_repositories
+                .iter()
+                .map(|(workspace, text)| (workspace.clone(), folder(text)))
+                .collect(),
+        }
     }
 
     /// How connections to jump hosts are shared
@@ -713,6 +744,13 @@ impl Preferences {
             self.local_shell = String::new();
         }
         self.config_git_repository = self.config_git_repository.trim().to_string();
+        // "None" is only worth keeping over a repository for the others.
+        let for_others = !self.config_git_repository.is_empty();
+        self.config_git_repositories = std::mem::take(&mut self.config_git_repositories)
+            .into_iter()
+            .map(|(workspace, folder)| (workspace, folder.trim().to_string()))
+            .filter(|(_, folder)| for_others || !folder.is_empty())
+            .collect();
         self.secret_manager_programs = std::mem::take(&mut self.secret_manager_programs)
             .into_iter()
             .map(|(manager, path)| (manager, path.trim().to_string()))

@@ -2,11 +2,13 @@
   import { GRACE_MINUTES } from "./jumps.svelte";
   import {
     changePreferences,
+    configGitRepositoryOf,
     FONT_SIZES,
     MAX_SCROLLBACK,
     preferences,
     reservedKeys,
     isDark,
+    setConfigGitRepository,
     SUGGESTED_FONTS,
     terminalTheme,
     type ColorScheme,
@@ -55,11 +57,17 @@
     ),
   );
 
+  /** The open workspace, which the git store's row is about (#531). */
+  const workspaceId = $derived(inventory.workspace?.id ?? null);
+
   async function browseGitStore() {
+    // The one the user is choosing for, whatever is open when they have.
+    const workspace = workspaceId;
+    if (workspace === null) return;
     const folder = await pickWorkspaceFolder(
-      "Choose the git repository for config backups",
+      "Choose the git repository for this workspace's config backups",
     );
-    if (folder) await changePreferences({ configGitRepository: folder });
+    if (folder) await setConfigGitRepository(workspace, folder);
   }
 
   /** The shells this computer has, for the local shell choice (#22). */
@@ -679,16 +687,28 @@
           id="preference-config-git-repository"
           type="text"
           name="preference-config-git-repository"
-          placeholder="Off: no repository"
-          value={current.configGitRepository}
-          title="A local git repository folder: each config backup run writes the newest configuration of its hosts there and makes one commit. Never pushed. Secrets are masked unless the box below is cleared."
+          placeholder={workspaceId === null
+            ? "Open a workspace first"
+            : "Off: no repository"}
+          disabled={workspaceId === null}
+          value={workspaceId === null ? "" : configGitRepositoryOf(workspaceId)}
+          title="A local git repository folder: each config backup run of this workspace writes the newest configuration of its hosts there and makes one commit. Never pushed. Secrets are masked unless the box below is cleared."
           onchange={(event) =>
-            changePreferences({
-              configGitRepository: event.currentTarget.value.trim(),
-            })}
+            workspaceId !== null &&
+            setConfigGitRepository(
+              workspaceId,
+              event.currentTarget.value.trim(),
+            )}
         />
-        <button type="button" data-config-git-browse onclick={browseGitStore}
-          >Browse…</button
+        <button
+          type="button"
+          data-config-git-browse
+          disabled={workspaceId === null}
+          onclick={browseGitStore}>Browse…</button
+        >
+        <span class="hint"
+          >For the open workspace only. Each workspace needs a repository of its
+          own.</span
         >
       </span>
 

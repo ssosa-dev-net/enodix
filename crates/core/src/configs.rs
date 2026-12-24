@@ -42,7 +42,7 @@ use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
 mod mask;
-pub use git::{GitOutcome, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
+pub use git::{GitOutcome, GitRepositories, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.
@@ -372,8 +372,8 @@ pub struct ConfigStore {
     root: PathBuf,
     saving: Arc<Mutex<()>>,
     clock: Clock,
-    /// The git repository a run is committed to (#163), if one is named.
-    git: Arc<Mutex<Option<PathBuf>>>,
+    /// The git repositories runs are committed to (#163), by workspace.
+    git: Arc<Mutex<GitRepositories>>,
     /// Held while a run is written and committed there.
     git_running: Arc<Mutex<()>>,
     /// How long one `git` call may take (#163).

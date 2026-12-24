@@ -117,8 +117,9 @@ When you rename or move a host, or a folder above it, its history follows it.
 If your team keeps device configurations in git, name a repository and every
 backup run is committed there. Open **Preferences**, type the folder of a git
 repository on this computer in **Config git store** (or press **Browse…**) and
-leave it empty to turn it off, which is how it starts. The choice is yours on
-this computer: a shared workspace never picks a folder on someone's disk.
+leave it empty to turn it off, which is how it starts. The choice counts for
+the workspace that is open, and is yours on this computer: a shared workspace
+never picks a folder on someone's disk.
 
 After each config backup job, and after each back up on login, the newest
 version of every host backed up is written to the repository as one file per
@@ -139,14 +140,35 @@ commit.
   folders, is a symbolic link, a junction or a file with other hard links
   (something a collaborator could commit), that host's file is not written
   and the run's result says why; the other hosts are committed as usual.
-- Each git call may take 60 seconds: a hook that hangs or a signing prompt
-  that waits for you is stopped and reported, and the next backup goes on.
+- Each git call may take 60 seconds. A git that takes longer, because a hook
+  hangs or a signing prompt waits for you, is stopped and reported, and the
+  next backup goes on. A git that does not stop when asked, and on Windows
+  every one, is killed; the app then removes the lock files it left (such as
+  `.git/index.lock`), never those of another git. On Linux the hook itself may
+  go on. On Windows the hook is ended too, even halfway: one that sets your own
+  changes aside for a while may not have put them back.
+- A lock file from before (an earlier version of the app, or a computer that
+  was switched off during a commit) stays: git names it in the reason, and you
+  delete it once.
 - If the repository cannot be used (no git, not a repository, a hook that
   refuses, git too slow), the backup itself still succeeds and keeps its
   version; the job tab and the kept run's, or a bar under the terminal for a
   backup on login, say why the repository was not updated, and the list of
   schedules says that the git store failed.
-- One repository per workspace: file names do not carry the workspace.
+- One repository per workspace: file names do not carry the workspace, so
+  two workspaces with a host `Site/fw1` would overwrite each other's file.
+  The first workspace that is backed up into a repository keeps it, and
+  another one is refused with the reason. The app notes whose it is in the
+  file `enodix-workspace` in git's own folder (`.git`), which is never
+  committed. To use the repository for another workspace, delete that file.
+- Versions up to 0.9 had one repository for every workspace. It still counts
+  for each workspace you have not chosen one for, new ones too. If you use
+  several, the first to be backed up keeps it, and the others are refused even
+  where no two hosts have the same name: choose another repository for each of
+  them, or clear the field there. For a scheduled backup, the list of schedules
+  says that the git store failed, and the run's tab says why. To be rid of the
+  old choice, close the app and delete the line `config_git_repository` in
+  `preferences.yaml`.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
   kept forever, and a password committed once stays in git's history even

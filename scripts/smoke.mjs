@@ -5683,9 +5683,10 @@ async function updateCheck({ evaluate, text, screenshot, step }) {
       && !!document.querySelector("[data-config-git-browse]")`),
   );
   await setGitFolder(gitFolder);
+  // Kept for the open workspace (#531).
   await until("the git folder saved", () =>
     readFileSync(join(appData, "preferences.yaml"), "utf8").includes(
-      "config_git_repository:",
+      "config_git_repositories:",
     ),
   );
   await closePreferences(evaluate);
