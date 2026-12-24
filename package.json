@@ -18,6 +18,7 @@
     "measure": "node scripts/measure.mjs",
     "measure:hidden": "py scripts/run-on-desktop.py enodix-measure target/measure-hidden.log node scripts/measure.mjs",
     "test:lab": "node scripts/test-lab.mjs",
+    "fuzz": "node scripts/fuzz.mjs",
     "test:python": "node scripts/test-python.mjs",
     "python:pins": "node scripts/python-pins.mjs",
     "test:release-gate": "bash scripts/test-release-gate.sh",

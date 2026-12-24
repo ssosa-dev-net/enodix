@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use enodix_core::credentials::{
-    vault_file, ActiveStore, CredentialProfile, CredentialStore, ProfileAuth, ScopedProfile,
-    ScopedSecret, SecretValue, StoreContents, StoreError,
+    vault_file, ActiveStore, CredentialProfile, CredentialStore, OneChange, ProfileAuth,
+    ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
 };
 use zeroize::Zeroize;
 
@@ -155,6 +155,10 @@ impl CredentialStore for WipingKeychain {
     fn contents(&self) -> Result<StoreContents, StoreError> {
         Ok(self.held.lock().unwrap().clone())
     }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
+    }
 }
 
 /// Runs `move_them` while freed memory is watched; how many freed blocks
@@ -222,6 +226,9 @@ fn moving_profiles_and_secrets_in_and_out_of_the_vault_frees_no_secret_in_the_cl
         }
         fn contents(&self) -> Result<StoreContents, StoreError> {
             self.0.contents()
+        }
+        fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+            work(self)
         }
     }
     let store = ActiveStore::new(Box::new(Shared(keychain.clone())), vault_file(data.path()));

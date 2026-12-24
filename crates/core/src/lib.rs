@@ -15,6 +15,8 @@ pub mod diff;
 pub mod enrich;
 pub mod export;
 pub mod files;
+#[cfg(any(test, fuzzing))]
+pub mod fuzzing;
 pub mod guard;
 pub mod highlight;
 pub mod history;

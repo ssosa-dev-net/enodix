@@ -158,6 +158,11 @@ doc = false
 futures = "0.3"
 rand = { version = "0.10", features = ["thread_rng"] }
 tempfile = "3"
+# Texts made up around a planted secret or a guarded command, and cut down
+# to the shortest one that breaks the rule (tests/properties.rs, #500).
+proptest = { version = "1", default-features = false, features = ["std"] }
+# A clock that jumps to the next deadline, for the fuzz drivers (src/fuzzing.rs).
+tokio = { workspace = true, features = ["test-util"] }
 # A server that misbehaves in the key exchange, written by hand
 # (tests/hostile_key_exchange.rs): its X25519 and its RSA signatures with a
 # chosen hash. Both are already in the tree through russh.
@@ -182,3 +187,7 @@ secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
 [target.'cfg(windows)'.dev-dependencies]
 sha2 = "0.11"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+
+# `cargo fuzz` sets it (fuzz/, src/fuzzing.rs).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

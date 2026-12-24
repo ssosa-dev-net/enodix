@@ -20,7 +20,7 @@ use enodix_core::session::{
     SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Workspace};
-use support::{next_state, output_ending_with, TestSshServer, COLOR_OUTPUT, PROMPT};
+use support::{log_begun, next_state, output_ending_with, TestSshServer, COLOR_OUTPUT, PROMPT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -621,6 +621,7 @@ async fn a_clean_up_never_deletes_the_file_another_session_to_the_same_host_is_w
     let first = first_clock.tell(LogFolder::new(logs.path()).quick_log("r1").with_raw(true));
     let mut first = open(&server, first).await;
     output_ending_with(&mut first.events, PROMPT).await;
+    log_begun(&folder).await;
 
     // A month past the real today, whatever it is: the first file's
     // real write time is a month old by this clock.

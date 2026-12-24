@@ -76,8 +76,9 @@ pub use places::{
 pub(crate) use secrets::validate_name as validate_secret_name;
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
-    vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile,
-    OtherLogins, Vault, VaultError, VaultStatus, VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
+    vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, KeptLogin, LoginChoice,
+    LoginKind, OlderVaultFile, OtherLogins, UndecidedLogin, Vault, VaultError, VaultStatus,
+    VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
 };
 
 /// The longest profile name accepted, in characters.
@@ -329,6 +330,17 @@ pub trait CredentialStore: Send + Sync {
     /// copies.
     fn contents(&self) -> Result<StoreContents, StoreError>;
 
+    /// Calls `work` once with the store to do the steps of one change on,
+    /// such as reading a profile and saving it changed. A store that several
+    /// copies of the app write to at once (the vault) lets none of them in
+    /// between, so that nothing one has just saved is written over with what
+    /// the other read before (#520), and saves all of the steps or none.
+    /// Where a store has no such thing the steps are made one by one.
+    ///
+    /// Only the store given to `work` is to be used in it: this one may wait
+    /// for the change to end.
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError>;
+
     /// Whether this is a vault, and whether it is unlocked: a store that
     /// is not a vault is [`VaultStatus::Off`].
     fn vault_status(&self) -> VaultStatus {
@@ -370,6 +382,38 @@ pub trait CredentialStore: Send + Sync {
     /// changes them.
     fn others(&self) -> Option<&dyn CredentialStore> {
         None
+    }
+}
+
+/// The steps of one change ([`CredentialStore::as_one_change`]).
+pub type OneChange<'a> = &'a mut dyn FnMut(&dyn CredentialStore) -> Result<(), StoreError>;
+
+/// Makes `change` to `store` as one ([`CredentialStore::as_one_change`]):
+/// nothing is saved in a store that can do so if it fails.
+fn one_change<T, E: From<StoreError>>(
+    store: &dyn CredentialStore,
+    change: impl FnOnce(&dyn CredentialStore) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut change = Some(change);
+    let mut outcome = None;
+    let saved = store.as_one_change(
+        &mut |store| match change.take().map(|change| change(store)) {
+            Some(Ok(done)) => {
+                outcome = Some(Ok(done));
+                Ok(())
+            }
+            Some(Err(error)) => {
+                outcome = Some(Err(error));
+                Err(StoreError("the change was refused".into()))
+            }
+            None => Ok(()),
+        },
+    );
+    match (outcome, saved) {
+        (Some(Err(error)), _) => Err(error),
+        (_, Err(error)) => Err(error.into()),
+        (Some(Ok(done)), Ok(())) => Ok(done),
+        (None, Ok(())) => Err(StoreError("the change was not made".into()).into()),
     }
 }
 
@@ -541,6 +585,24 @@ impl MemoryStore {
         Self::default()
     }
 
+    /// One that keeps `contents` to begin with.
+    pub(crate) fn holding(contents: &StoreContents) -> Self {
+        let store = Self::new();
+        for entry in &contents.profiles {
+            store.profiles().insert(
+                key(&entry.scope, &entry.profile.name),
+                entry.profile.clone(),
+            );
+        }
+        for entry in &contents.secrets {
+            store.secrets().insert(
+                key(&entry.scope, &entry.name),
+                (entry.name.clone(), entry.value.clone()),
+            );
+        }
+        store
+    }
+
     fn profiles(&self) -> std::sync::MutexGuard<'_, BTreeMap<(String, String), CredentialProfile>> {
         self.profiles.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -626,6 +688,10 @@ impl CredentialStore for MemoryStore {
                 })
                 .collect(),
         })
+    }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
     }
 }
 
@@ -1067,7 +1133,7 @@ impl<'a> Profiles<'a> {
         if !self.approved {
             return Ok(None);
         }
-        self.stored_profile(name)
+        self.stored_profile(self.store, name)
     }
 
     /// [`Self::profile`] without its secrets, for a lookup that needs no
@@ -1087,16 +1153,22 @@ impl<'a> Profiles<'a> {
         Ok(self.store.summary(&self.scope, &composed)?)
     }
 
-    fn stored_profile(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
+    /// The profile called `name` in `store`: this one's, or what a change to
+    /// it is made on.
+    fn stored_profile(
+        &self,
+        store: &dyn CredentialStore,
+        name: &str,
+    ) -> Result<Option<CredentialProfile>, ProfileError> {
         let name = name.trim();
-        if let Some(profile) = self.store.get(&self.scope, name)? {
+        if let Some(profile) = store.get(&self.scope, name)? {
             return Ok(Some(profile));
         }
         let composed = names::composed(name);
         if composed == name {
             return Ok(None);
         }
-        Ok(self.store.get(&self.scope, &composed)?)
+        Ok(store.get(&self.scope, &composed)?)
     }
 
     /// The profile names the workspace uses (on any folder or host) that
@@ -1120,6 +1192,9 @@ impl<'a> Profiles<'a> {
     /// Creates a profile (`previous` = `None`) or changes the one called
     /// `previous`, renaming it if the draft has another name. Names and
     /// usernames are trimmed. Nothing is stored if the draft is refused.
+    /// What the draft leaves as it is (a password not typed again) is taken
+    /// from the profile as it is stored when this is saved, not as it was
+    /// when it was shown (#520).
     pub fn save(
         &self,
         previous: Option<&str>,
@@ -1147,9 +1222,33 @@ impl<'a> Profiles<'a> {
         if username.is_empty() {
             return Err(ProfileError::Invalid("a username is needed".into()));
         }
+        let (saved, left) = one_change(self.store, |store| {
+            self.save_in(store, previous, name, username, draft, &managed)
+        })?;
+        self.no_longer_as(name);
+        if let Some(previous) = previous {
+            self.no_longer_as(previous);
+        }
+        match left {
+            Some(error) => Err(error.into()),
+            None => Ok(saved),
+        }
+    }
+
+    /// The steps of [`Self::save_managed`], on `store`. With why the profile
+    /// is still there under its old name too, if it is.
+    fn save_in(
+        &self,
+        store: &dyn CredentialStore,
+        previous: Option<&str>,
+        name: &str,
+        username: &str,
+        draft: &ProfileDraft,
+        managed: &ManagedDraft,
+    ) -> Result<(ProfileSummary, Option<StoreError>), ProfileError> {
         let current =
             match previous {
-                Some(previous) => Some(self.profile(previous)?.ok_or_else(|| {
+                Some(previous) => Some(self.stored_profile(store, previous)?.ok_or_else(|| {
                     ProfileError::NotFound(format!("profile {}", previous.trim()))
                 })?),
                 None => None,
@@ -1157,14 +1256,14 @@ impl<'a> Profiles<'a> {
         let renamed = current
             .as_ref()
             .is_none_or(|current| !names::same_name(&current.name, name));
-        if renamed && self.store.get(&self.scope, name)?.is_some() {
+        if renamed && store.get(&self.scope, name)?.is_some() {
             return Err(ProfileError::AlreadyExists(name.into()));
         }
 
         let profile = CredentialProfile {
             name: name.into(),
             username: username.into(),
-            auth: managed_auth(&draft.auth, current.as_ref().map(|c| &c.auth), &managed)?,
+            auth: managed_auth(&draft.auth, current.as_ref().map(|c| &c.auth), managed)?,
             enable_secret: match &draft.enable_secret {
                 _ if managed.enable_secret.is_some() => None,
                 None => current.as_ref().and_then(|c| c.enable_secret.clone()),
@@ -1173,22 +1272,15 @@ impl<'a> Profiles<'a> {
             },
         };
         // The new one first, so that a failure loses nothing.
-        self.store.put(&self.scope, &profile)?;
-        self.no_longer_as(name);
-        if let Some(previous) = previous {
-            self.no_longer_as(previous);
-        }
-        if let Some(current) = current.filter(|_| renamed) {
-            self.store
-                .delete(&self.scope, &current.name)
-                .map_err(|error| {
-                    StoreError(format!(
-                        "saved as {name}, but {} could not be removed: {error}",
-                        current.name
-                    ))
-                })?;
-        }
-        Ok(ProfileSummary::from(&profile))
+        store.put(&self.scope, &profile)?;
+        let left = current.filter(|_| renamed).and_then(|current| {
+            let error = store.delete(&self.scope, &current.name).err()?;
+            Some(StoreError(format!(
+                "saved as {name}, but {} could not be removed: {error}",
+                current.name
+            )))
+        });
+        Ok((ProfileSummary::from(&profile), left))
     }
 
     /// Saves `passphrase` in the profile `owner` names, the one a login read
@@ -1208,7 +1300,23 @@ impl<'a> Profiles<'a> {
                 "the workspace was changed since the login began".into(),
             ));
         }
-        let Some(mut profile) = self.profile(&owner.profile)? else {
+        if !self.approved {
+            return Err(ProfileError::NotSetUp(owner.profile.clone()));
+        }
+        one_change(self.store, |store| {
+            self.save_key_passphrase_in(store, owner, key_file, passphrase)
+        })
+    }
+
+    /// The steps of [`Self::save_key_passphrase`], on `store`.
+    fn save_key_passphrase_in(
+        &self,
+        store: &dyn CredentialStore,
+        owner: &KeyOwner,
+        key_file: &Path,
+        passphrase: &str,
+    ) -> Result<(), ProfileError> {
+        let Some(mut profile) = self.stored_profile(store, &owner.profile)? else {
             return Err(ProfileError::NotSetUp(owner.profile.clone()));
         };
         // In a manager may be its enable secret alone, or the passphrase.
@@ -1249,7 +1357,7 @@ impl<'a> Profiles<'a> {
             return Ok(());
         }
         *stored = Some(passphrase.to_owned());
-        let put = self.store.put(&self.scope, &profile);
+        let put = store.put(&self.scope, &profile);
         profile.wipe();
         Ok(put?)
     }
@@ -2422,10 +2530,13 @@ pub fn prepare_workspace(
     if by_path == scope {
         return Ok(());
     }
-    for profile in store.list(&by_path)? {
-        if store.get(&scope, &profile.name)?.is_none() {
-            store.put(&scope, &profile)?;
-            store.delete(&by_path, &profile.name)?;
+    for ProfileSummary { name, .. } in store.summaries(&by_path)? {
+        if store.summary(&scope, &name)?.is_none() {
+            // By name: one the user has yet to choose (#520) stays put.
+            if let Some(profile) = store.get(&by_path, &name)? {
+                store.put(&scope, &profile)?;
+            }
+            store.delete(&by_path, &name)?;
         }
     }
     for name in store.secret_names(&by_path)? {

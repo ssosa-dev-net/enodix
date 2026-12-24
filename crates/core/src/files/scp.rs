@@ -31,6 +31,9 @@
 //! for SCP is made, and wherever the path came from: typed, a platform's
 //! file folder, a job's filled destination, a local file's name.
 
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
+
 use std::borrow::Cow;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -286,9 +289,21 @@ fn refused(message: String) -> ScpError {
     ScpError::Refused { message, hint }
 }
 
+/// What an SCP channel brings: the device's, or a script's (`scp/fuzzed.rs`).
+trait Incoming {
+    /// The next message; `None` once the channel is gone.
+    fn next(&mut self) -> impl Future<Output = Option<ChannelMsg>> + Send;
+}
+
+impl Incoming for ChannelReadHalf {
+    async fn next(&mut self) -> Option<ChannelMsg> {
+        self.wait().await
+    }
+}
+
 /// What comes back on an SCP channel, read as the protocol reads it.
-struct Answers {
-    read: ChannelReadHalf,
+struct Answers<R = ChannelReadHalf> {
+    read: R,
     pending: Vec<u8>,
     stderr: Vec<u8>,
     exit: Option<u32>,
@@ -298,7 +313,7 @@ struct Answers {
     timeout: Duration,
 }
 
-impl Answers {
+impl<R: Incoming> Answers<R> {
     /// Waits for more data on the channel. Once it has closed, the error
     /// says why: what was left unread, stderr and the exit status.
     async fn fill(&mut self) -> Result<(), ScpError> {
@@ -306,7 +321,7 @@ impl Answers {
             return Err(ended.clone());
         }
         loop {
-            let message = tokio::time::timeout(self.timeout, self.read.wait())
+            let message = tokio::time::timeout(self.timeout, self.read.next())
                 .await
                 .map_err(|_| ScpError::TimedOut {
                     after: self.timeout,
@@ -500,43 +515,15 @@ impl FileConnection {
         let write = &write;
         let send = |bytes: Vec<u8>| put(write, timeout, bytes);
         let sending = async {
-            answers.ack().await?;
-            if let Some(seconds) = seconds {
-                let times = format!("T{seconds} 0 {seconds} 0\n").into_bytes();
-                if send(times).await.is_err() {
-                    return Err(why_not_written(&mut answers).await);
-                }
-                answers.ack().await?;
-            }
-            let header = format!("C0644 {size} {}\n", name_of(path)).into_bytes();
-            if send(header).await.is_err() {
-                return Err(why_not_written(&mut answers).await);
-            }
-            answers.ack().await?;
-            let mut buffer = vec![0; SEND_SIZE];
-            let mut sent = 0u64;
-            while sent < size {
-                let want = buffer
-                    .len()
-                    .min(usize::try_from(size - sent).unwrap_or(usize::MAX));
-                let n = source
-                    .read(&mut buffer[..want])
-                    .await
-                    .map_err(|error| ScpError::Local(error.to_string()))?;
-                if n == 0 {
-                    return Err(ScpError::Local(format!(
-                        "the local file ended after {sent} of its {size} bytes"
-                    )));
-                }
-                if send(buffer[..n].to_vec()).await.is_err() {
-                    return Err(why_not_written(&mut answers).await);
-                }
-                sent += n as u64;
-            }
-            if send(vec![0]).await.is_err() {
-                return Err(why_not_written(&mut answers).await);
-            }
-            answers.ack().await?;
+            send_file(
+                &mut answers,
+                &send,
+                name_of(path),
+                size,
+                seconds,
+                &mut source,
+            )
+            .await?;
             let _ = write.eof().await;
             answers.finish().await;
             Ok(())
@@ -573,7 +560,7 @@ impl FileConnection {
     pub(crate) async fn scp_fetch_announcing(
         &self,
         path: &str,
-        mut destination: impl AsyncWrite + Unpin,
+        destination: impl AsyncWrite + Unpin,
         preserve: bool,
         announced: impl FnOnce(u64),
     ) -> Result<(u64, DeviceTime), ScpError> {
@@ -582,88 +569,13 @@ impl FileConnection {
         let (mut answers, write) = self.scp_channel(&command).await?;
         let timeout = answers.timeout;
         let send = |bytes: Vec<u8>| put(&write, timeout, bytes);
-        if send(vec![0]).await.is_err() {
-            return Err(why_not_written(&mut answers).await);
-        }
-        let mut modified = DeviceTime::NotSent;
-        let mut times = 0;
-        let size = loop {
-            match answers.byte().await? {
-                b'C' => {
-                    let header = answers.line().await?;
-                    // "0644 <size> <name>"; the name is not checked.
-                    match header.split_whitespace().nth(1).map(str::parse::<u64>) {
-                        Some(Ok(size)) => break size,
-                        _ => return Err(refused(format!("C{header}"))),
-                    }
-                }
-                // Times: kept when asked for, otherwise taken and passed.
-                b'T' => {
-                    let line = answers.line().await?;
-                    times += 1;
-                    if times > 1 {
-                        return Err(answers.end(ScpError::Unreadable(
-                            "it sent a second time line (T) before the file's header".into(),
-                        )));
-                    }
-                    if preserve {
-                        modified = device_time(&line);
-                    }
-                    if send(vec![0]).await.is_err() {
-                        return Err(why_not_written(&mut answers).await);
-                    }
-                }
-                b'D' => {
-                    return Err(refused(format!(
-                        "{path} is a folder, and SCP here fetches one file"
-                    )))
-                }
-                1 | 2 => return Err(refused(answers.line().await?)),
-                other => {
-                    answers.pending.insert(0, other);
-                    return Err(refused(answers.line().await?));
-                }
-            }
-        };
-        if send(vec![0]).await.is_err() {
-            return Err(why_not_written(&mut answers).await);
-        }
-        announced(size);
-        let mut received = 0u64;
-        while received < size {
-            if answers.pending.is_empty() {
-                match answers.fill().await {
-                    Ok(()) => {}
-                    Err(ScpError::Refused { .. }) => {
-                        return Err(ScpError::Short {
-                            expected: size,
-                            received,
-                        })
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            let take = answers
-                .pending
-                .len()
-                .min(usize::try_from(size - received).unwrap_or(usize::MAX));
-            destination
-                .write_all(&answers.pending[..take])
-                .await
-                .map_err(|error| ScpError::Local(error.to_string()))?;
-            answers.pending.drain(..take);
-            received += take as u64;
-        }
-        destination
-            .flush()
-            .await
-            .map_err(|error| ScpError::Local(error.to_string()))?;
-        answers.ack().await?;
+        let fetched =
+            fetch_file(&mut answers, &send, path, destination, preserve, announced).await?;
         if send(vec![0]).await.is_ok() {
             let _ = write.eof().await;
         }
         answers.finish().await;
-        Ok((size, modified))
+        Ok(fetched)
     }
 
     /// SFTP on the connection, or, when the device has no SFTP
@@ -738,6 +650,159 @@ fn device_time(line: &str) -> DeviceTime {
     }
 }
 
+/// The device's side of a send: its answers to the header of `size` bytes
+/// named `name` (after a time line, if `seconds` are given), the data from
+/// `source` and its end, each sent with `send`.
+async fn send_file<R, S, F>(
+    answers: &mut Answers<R>,
+    send: &S,
+    name: &str,
+    size: u64,
+    seconds: Option<u64>,
+    source: &mut (impl AsyncRead + Unpin),
+) -> Result<(), ScpError>
+where
+    R: Incoming,
+    S: Fn(Vec<u8>) -> F,
+    F: Future<Output = Result<(), ()>>,
+{
+    answers.ack().await?;
+    if let Some(seconds) = seconds {
+        let times = format!("T{seconds} 0 {seconds} 0\n").into_bytes();
+        if send(times).await.is_err() {
+            return Err(why_not_written(answers).await);
+        }
+        answers.ack().await?;
+    }
+    let header = format!("C0644 {size} {name}\n").into_bytes();
+    if send(header).await.is_err() {
+        return Err(why_not_written(answers).await);
+    }
+    answers.ack().await?;
+    let mut buffer = vec![0; SEND_SIZE];
+    let mut sent = 0u64;
+    while sent < size {
+        let want = buffer
+            .len()
+            .min(usize::try_from(size - sent).unwrap_or(usize::MAX));
+        let n = source
+            .read(&mut buffer[..want])
+            .await
+            .map_err(|error| ScpError::Local(error.to_string()))?;
+        if n == 0 {
+            return Err(ScpError::Local(format!(
+                "the local file ended after {sent} of its {size} bytes"
+            )));
+        }
+        if send(buffer[..n].to_vec()).await.is_err() {
+            return Err(why_not_written(answers).await);
+        }
+        sent += n as u64;
+    }
+    if send(vec![0]).await.is_err() {
+        return Err(why_not_written(answers).await);
+    }
+    answers.ack().await?;
+    Ok(())
+}
+
+/// The device's side of a fetch: the time line, if it sends one, the
+/// header, whose size `announced` is told, and the data, into
+/// `destination`; answered with `send`. Gives the size and, with
+/// `preserve`, the time.
+async fn fetch_file<R, S, F>(
+    answers: &mut Answers<R>,
+    send: &S,
+    path: &str,
+    mut destination: impl AsyncWrite + Unpin,
+    preserve: bool,
+    announced: impl FnOnce(u64),
+) -> Result<(u64, DeviceTime), ScpError>
+where
+    R: Incoming,
+    S: Fn(Vec<u8>) -> F,
+    F: Future<Output = Result<(), ()>>,
+{
+    if send(vec![0]).await.is_err() {
+        return Err(why_not_written(answers).await);
+    }
+    let mut modified = DeviceTime::NotSent;
+    let mut times = 0;
+    let size = loop {
+        match answers.byte().await? {
+            b'C' => {
+                let header = answers.line().await?;
+                // "0644 <size> <name>"; the name is not checked.
+                match header.split_whitespace().nth(1).map(str::parse::<u64>) {
+                    Some(Ok(size)) => break size,
+                    _ => return Err(refused(format!("C{header}"))),
+                }
+            }
+            // Times: kept when asked for, otherwise taken and passed.
+            b'T' => {
+                let line = answers.line().await?;
+                times += 1;
+                if times > 1 {
+                    return Err(answers.end(ScpError::Unreadable(
+                        "it sent a second time line (T) before the file's header".into(),
+                    )));
+                }
+                if preserve {
+                    modified = device_time(&line);
+                }
+                if send(vec![0]).await.is_err() {
+                    return Err(why_not_written(answers).await);
+                }
+            }
+            b'D' => {
+                return Err(refused(format!(
+                    "{path} is a folder, and SCP here fetches one file"
+                )))
+            }
+            1 | 2 => return Err(refused(answers.line().await?)),
+            other => {
+                answers.pending.insert(0, other);
+                return Err(refused(answers.line().await?));
+            }
+        }
+    };
+    if send(vec![0]).await.is_err() {
+        return Err(why_not_written(answers).await);
+    }
+    announced(size);
+    let mut received = 0u64;
+    while received < size {
+        if answers.pending.is_empty() {
+            match answers.fill().await {
+                Ok(()) => {}
+                Err(ScpError::Refused { .. }) => {
+                    return Err(ScpError::Short {
+                        expected: size,
+                        received,
+                    })
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let take = answers
+            .pending
+            .len()
+            .min(usize::try_from(size - received).unwrap_or(usize::MAX));
+        destination
+            .write_all(&answers.pending[..take])
+            .await
+            .map_err(|error| ScpError::Local(error.to_string()))?;
+        answers.pending.drain(..take);
+        received += take as u64;
+    }
+    destination
+        .flush()
+        .await
+        .map_err(|error| ScpError::Local(error.to_string()))?;
+    answers.ack().await?;
+    Ok((size, modified))
+}
+
 /// Writes `bytes` on the channel, within the stall limit: `Err` when the
 /// channel is gone or the device took nothing for that long.
 async fn put(
@@ -753,7 +818,7 @@ async fn put(
 
 /// Why a write on the channel failed: the device's answer, if it gave one
 /// before closing, or how it closed.
-async fn why_not_written(answers: &mut Answers) -> ScpError {
+async fn why_not_written<R: Incoming>(answers: &mut Answers<R>) -> ScpError {
     match answers.ack().await {
         Err(error) => error,
         Ok(()) => ScpError::ConnectionLost,

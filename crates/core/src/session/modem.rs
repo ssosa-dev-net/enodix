@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{CloseReason, QuestionId, QuestionIds, SessionError};
 
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
 mod zmodem;
 
 pub(super) use zmodem::OfferWatch;
@@ -870,7 +872,7 @@ impl Transfer {
     }
 
     /// What the engine holds of the device's bytes (for the tests).
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     fn held(&self) -> usize {
         let decoder = match &self.side {
             Side::ZmodemSend(sender) => sender.held(),

@@ -40,8 +40,8 @@ use super::access::{
     REFUSALS_BEFORE_DELAY, REFUSAL_DELAY,
 };
 use super::{
-    CredentialProfile, CredentialStore, FailureReason, ProfileAuth, SecretLookups, SecretPurpose,
-    SecretValue, StoreContents, StoreError, VaultError, VaultStatus,
+    CredentialProfile, CredentialStore, FailureReason, OneChange, ProfileAuth, SecretLookups,
+    SecretPurpose, SecretValue, StoreContents, StoreError, VaultError, VaultStatus,
 };
 use crate::script_sessions::{
     GrantedSession, ScriptError, ScriptSessions, Sent, Shown, MAX_SEND_BYTES,
@@ -1782,6 +1782,10 @@ impl CredentialStore for AgentStore {
     }
 
     fn contents(&self) -> Result<StoreContents, StoreError> {
+        Err(read_only())
+    }
+
+    fn as_one_change(&self, _work: OneChange<'_>) -> Result<(), StoreError> {
         Err(read_only())
     }
 
