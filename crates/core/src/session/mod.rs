@@ -4432,7 +4432,20 @@ impl Link {
                 let encoding = &self.encoding;
                 Command::Write(input.map(|bytes| encoding.encode(&bytes)))
             }
+            Command::Resize(size) => {
+                self.resized(size);
+                Command::Resize(size)
+            }
             command => command,
+        }
+    }
+
+    /// The terminal has a new size: its log wraps at the new width (#540).
+    /// Telling the device is the transport's part.
+    fn resized(&mut self, size: TerminalSize) {
+        self.size = size;
+        if let Some(logger) = &mut self.logger {
+            logger.resize(size.cols);
         }
     }
 
@@ -4454,7 +4467,8 @@ impl Link {
         loop {
             match self.command().await {
                 Command::Close => return,
-                Command::Resize(size) => self.size = size,
+                // Remembered by `command`.
+                Command::Resize(_) => {}
                 Command::Answer(given) => {
                     let _ = replies.answers.send(given);
                 }
@@ -4617,7 +4631,7 @@ impl Link {
             let reporter = LogReporter::new(move |failure| {
                 let _ = events.send(SessionEvent::LogFailed(failure));
             });
-            match Logger::start(&log, reporter, self.log_details.clone()) {
+            match Logger::start(&log, reporter, self.log_details.clone(), self.size.cols) {
                 Ok(logger) => {
                     logger.offer_notes(&self.log_notes);
                     self.logger = Some(logger);
@@ -4736,7 +4750,7 @@ impl Link {
         while let Ok(command) = self.commands.try_recv() {
             match command {
                 Command::Close => return None,
-                Command::Resize(size) => self.size = size,
+                Command::Resize(size) => self.resized(size),
                 _ => {}
             }
         }
@@ -4748,10 +4762,8 @@ impl Link {
                 if let Some(answer) = answer(&command) {
                     return Some(answer);
                 }
-                match command {
-                    Command::Close => return None,
-                    Command::Resize(size) => self.size = size,
-                    _ => {}
+                if let Command::Close = command {
+                    return None;
                 }
             }
         };
