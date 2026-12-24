@@ -3281,7 +3281,7 @@ async function main() {
   );
   // One line at the foot of the Hosts view, which opens the list.
   await until("the malformed file reported", async () =>
-    (await text("[data-problems]")).includes("could not be loaded"),
+    (await text("[data-problems]")).includes("in the workspace's files"),
   );
   {
     // Only the identity file is added (as by every release since #25).
@@ -3302,7 +3302,7 @@ async function main() {
   }
   step("opening the workspace changed none of its files");
   await until("the malformed file reported, still", async () =>
-    (await text("[data-problems]")).includes("could not be loaded"),
+    (await text("[data-problems]")).includes("in the workspace's files"),
   );
   await mouseClick(evaluate, `[data-problems]`);
   await until("the malformed file listed", async () =>
@@ -16202,6 +16202,41 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     await showTab(prod.tab);
     await clickOn(`${dialog} [data-job=close]`);
     await until("both job tabs closed", async () => !(await exists(dialog)));
+
+    // A folder file a git merge left its marks in (#514): the host, no
+    // longer marked lab itself, counts as production, and pre-flight names
+    // the file and the host.
+    writeFileSync(
+      join(folder, "two-lab.yaml"),
+      `address: 127.0.0.1\nplatform: frr\ncredential_profile: jobs-login\nport: ${DEVICE_PORT}\n`,
+    );
+    writeFileSync(
+      join(folder, "_folder.yaml"),
+      "<<<<<<< HEAD\nenvironment: lab\n=======\nenvironment: staging\n>>>>>>> theirs\n",
+    );
+    await until("the broken folder file and its host read", async () => {
+      const view = await invokeShell(evaluate, "workspace_current");
+      return (
+        view.problems.some((each) => each.file === "TwoJobs/_folder.yaml") &&
+        view.host_safety[labHost]?.environment === "production"
+      );
+    });
+    await plan("TwoJobs", "Two lab");
+    const folderProblem = await evaluate(
+      `document.querySelector('${dialog} [data-job-folder-problem="TwoJobs/_folder.yaml"]')?.textContent ?? ""`,
+    );
+    if (!folderProblem.includes("two-lab")) {
+      fail(`pre-flight says of the broken folder: ${json(folderProblem)}`);
+    }
+    if (!(await exists(`${dialog} [data-job-production]`))) {
+      fail("the host below the broken folder file was not asked about");
+    }
+    await screenshot("folder-problem-preflight");
+    step(
+      "a folder file with merge marks makes its host production, and pre-flight names both",
+    );
+    await clickOn(`${dialog} [data-job=dismiss]`);
+    await until("the job tab closed", async () => !(await exists(dialog)));
   } finally {
     rmSync(folder, { recursive: true, force: true });
     if (savedSnippets === null) rmSync(snippetsFile, { force: true });

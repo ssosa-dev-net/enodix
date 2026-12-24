@@ -267,9 +267,51 @@ pub struct JobPlan {
     /// The ways through jump hosts its hosts are reached by (#125), in the
     /// order they were found; `[]` when all are reached directly.
     pub routes: Vec<JobRoute>,
+    /// What is wrong with the settings files of the folders its hosts are
+    /// in, skipped hosts included (#514): a host may run without a setting
+    /// its folder means to give it. Advice only.
+    pub folder_problems: Vec<FolderProblem>,
     /// Keeps the open ones it counts on.
     #[serde(skip)]
     jumps: PlanJumps,
+}
+
+/// A problem of a folder's settings file, and the hosts of a job below it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderProblem {
+    /// The file, relative to the workspace root.
+    pub file: String,
+    /// What is wrong with it, for the user.
+    pub message: String,
+    /// The names of the job's hosts in that folder or below it, in target
+    /// order.
+    pub hosts: Vec<String>,
+}
+
+/// The problems of the folders `hosts` (id and name) are in or below.
+fn folder_problems(workspace: &Workspace, hosts: &[(HostId, String)]) -> Vec<FolderProblem> {
+    workspace
+        .folder_problems()
+        .filter_map(|(folder, problem)| {
+            let hosts: Vec<String> = hosts
+                .iter()
+                .filter(|(id, _)| {
+                    folder.is_empty()
+                        || id
+                            .as_str()
+                            .strip_prefix(folder)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .map(|(_, name)| name.clone())
+                .collect();
+            (!hosts.is_empty()).then(|| FolderProblem {
+                file: problem.file.clone(),
+                message: problem.message.clone(),
+                hosts,
+            })
+        })
+        .collect()
 }
 
 /// The local file a file job sends, as planned.
@@ -1739,8 +1781,10 @@ fn plan_hosts(
         unapproved_platforms: Vec::new(),
         settings: JobSettings::default(),
         routes: Vec::new(),
+        folder_problems: Vec::new(),
         jumps: PlanJumps::default(),
     };
+    let mut targeted = Vec::new();
     let mut routes = Routes::default();
     for id in target_hosts(workspace, target)? {
         let Some(host) = workspace.resolve_host(&id) else {
@@ -1752,6 +1796,7 @@ fn plan_hosts(
             });
             continue;
         };
+        targeted.push((id.clone(), host.host.name.clone()));
         let runs = match step {
             JobStep::Script { .. } => script_runnable(workspace, profiles, &host, &mut routes),
             JobStep::Enrich => enrich_runnable(workspace, profiles, &host, &mut routes),
@@ -1826,6 +1871,7 @@ fn plan_hosts(
         }
     }
 
+    plan.folder_problems = folder_problems(workspace, &targeted);
     routes.finish(&mut plan);
     if let Some(script) = &mut plan.script {
         script.profiles = script_profiles(workspace, &plan.hosts);
