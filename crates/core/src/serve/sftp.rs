@@ -96,7 +96,7 @@ const MAX_SESSIONS_WORKING: usize = 2 * MAX_SFTP_SESSIONS;
 
 /// Sessions opened on one connection from its start to its end, however
 /// they ended. russh keeps the queue of a session that the server closed
-/// first (a few KB) until the connection ends.
+/// first (some KB) until the connection ends.
 pub const MAX_SESSIONS_IN_ALL: usize = 1000;
 
 /// Files and folders open at once on one connection.
@@ -480,6 +480,10 @@ impl Shared {
                 None => return,
             }
         };
+        if handle.is_none() && socket.is_none() {
+            // Being closed already: its device may still be told.
+            return;
+        }
         if let Some(handle) = handle {
             let told = async {
                 let told = handle.disconnect(Disconnect::ByApplication, reason.into(), "en".into());
@@ -514,11 +518,13 @@ impl Shared {
 /// `connections` set, but russh runs its session in a task it spawns
 /// (`run_stream`), and russh-sftp each SFTP session in another
 /// (`russh_sftp::server::run`); neither is aborted by aborting ours. What
-/// ends them is the connection's socket: `close` tells the device, drops
-/// what its channels hold (`line::Flow::end`: megabytes of requests may
-/// wait, and the session for room among them), then shuts the socket down
-/// through the second handle every connection keeps (one that cannot get
-/// it is never served) and cuts it off for the session (`line::Flow::cut`),
+/// ends them is the connection's socket: `close` drops what its channels
+/// hold (`line::Flow::end`: megabytes of requests may wait, and the session
+/// for room among them), tells the device and gives it a moment to close
+/// its side ([`DISCONNECT_WAIT`], for all connections together), then shuts
+/// the socket down through the second handle every connection keeps (one
+/// that cannot get it is never served) and cuts it off for the session
+/// (`line::Flow::cut`),
 /// so the session reads its end, and its SFTP sessions their channels'
 /// end, and they return. Their handlers hold a
 /// [`Task`] each: the server waits (at most [`STOP_WAIT`] in all) until
@@ -825,6 +831,8 @@ impl Device {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         session.channel_failure(channel)?;
+        // Dropped, it closes the channel too (`line::send_answers`), and may
+        // be first to: only one close is sent.
         self.channels.remove(&channel);
         if self.flow.closed(channel) {
             session.close(channel)?;

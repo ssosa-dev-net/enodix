@@ -1295,7 +1295,8 @@ async fn a_connection_has_only_so_many_sessions_in_all() {
     assert!(again.sftp().await.is_ok());
 }
 
-/// A device that is disconnected is told why, whatever it does meanwhile.
+/// A device that still reads its connection is told why it is disconnected,
+/// with answers waiting for it or not.
 #[tokio::test]
 async fn a_device_is_told_why_it_is_disconnected() {
     let folder = folder();

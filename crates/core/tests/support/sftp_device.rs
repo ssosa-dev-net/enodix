@@ -184,7 +184,14 @@ impl SftpDevice {
     /// until the connection has ended.
     pub async fn told(&self) -> Option<String> {
         assert!(self.closed_within(WAIT).await, "the connection goes on");
-        self.told.lock().unwrap().clone()
+        // russh hands the reason over just after that.
+        for _ in 0..50 {
+            if let Some(told) = self.told.lock().unwrap().clone() {
+                return Some(told);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
     }
 
     /// Opens a session and asks for nothing on it: whether it was opened.
