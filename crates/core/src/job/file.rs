@@ -229,6 +229,16 @@ pub(super) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     }
 }
 
+/// How a host ended whose login was waiting for another's, as `state`:
+/// cancelled, if the job was. The cancel also ends the login that it waited
+/// for, and this host can see that first.
+pub(super) fn or_cancelled(state: HostState, cancel: &watch::Receiver<bool>) -> HostState {
+    if matches!(state, HostState::NotTried { .. }) && *cancel.borrow() {
+        return HostState::Cancelled;
+    }
+    state
+}
+
 /// Sends the file to one host.
 struct Sender {
     id: HostId,
@@ -440,7 +450,7 @@ impl Sender {
         };
         let (state, bytes) = match ready {
             Ok(ready) => self.send(&host, ready, &mut cancel).await,
-            Err(state) => (state, None),
+            Err(state) => (or_cancelled(state, &cancel), None),
         };
         let result = self.finish(host, state, bytes);
         drop(permit);

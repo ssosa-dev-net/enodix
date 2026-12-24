@@ -2151,10 +2151,18 @@ fn vault_noticed(app: &AppHandle, now: VaultStatus) {
     }
     if now == VaultStatus::Locked {
         if let Some(lock) = app.try_state::<VaultLock>() {
-            let _ = lock.0.lock();
+            lock.0.store_has_locked();
         }
     }
+    // Told in any case, as what they kept is gone; then what it is by now, as
+    // the user can have unlocked it meanwhile.
     let _ = app.emit(VAULT_CHANGED_EVENT, now);
+    if let Some(shell) = app.try_state::<Shell>() {
+        let by_now = shell.credentials.status();
+        if by_now != now {
+            let _ = app.emit(VAULT_CHANGED_EVENT, by_now);
+        }
+    }
 }
 
 /// Turns the vault off while its file is missing (#98): logins are saved

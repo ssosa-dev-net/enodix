@@ -30,7 +30,9 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, watch, Semaphore};
 
-use super::file::{await_outcome, cancelled, close_connection, failed, open_link, Tick};
+use super::file::{
+    await_outcome, cancelled, close_connection, failed, open_link, or_cancelled, Tick,
+};
 use super::gated::Place;
 use super::held::JobLogins;
 use super::{FetchedFile, HostResult, HostState, JobEvent, JobPlan, JobReport, PlanError};
@@ -368,7 +370,7 @@ impl Fetcher {
                 self.line(&said);
                 self.fetch(&host, ready, &mut cancel).await
             }
-            Err(state) => (state, None),
+            Err(state) => (or_cancelled(state, &cancel), None),
         };
         let result = self.finish(host, state, fetched);
         drop(permit);

@@ -9,6 +9,7 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1545,4 +1546,55 @@ async fn a_telnet_login_watch_answers_nothing_after_a_lock() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(answered, 0);
     assert!(server.logins().is_empty(), "nothing was answered");
+}
+
+/// Another copy of the app turned the vault on, and this one finds out only as
+/// the user unlocks it here: what the app remembers goes (as the shell does,
+/// told by `on_noticed`), and the unlock stands (#255). Locking the vault once
+/// more for it refused the unlock, or undid it.
+#[test]
+fn an_unlock_that_finds_the_vault_turned_on_elsewhere_stands() {
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(&data),
+    ));
+    let locker = Arc::new(VaultLocker::new(store.clone(), support::manager()));
+    let forgotten = Arc::new(AtomicUsize::new(0));
+    let count = forgotten.clone();
+    locker.on_lock(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let told = locker.clone();
+    store.on_noticed(move |now| {
+        assert_eq!(now, VaultStatus::Locked);
+        told.store_has_locked();
+    });
+    assert_eq!(store.status(), VaultStatus::Off);
+    drop(
+        Vault::create_with(
+            &vault_file(&data),
+            MASTER,
+            KdfParams {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            StoreContents::default(),
+        )
+        .unwrap(),
+    );
+
+    store.unlock(MASTER).unwrap();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(forgotten.load(Ordering::SeqCst), 1);
+
+    // However late it comes, too.
+    locker.store_has_locked();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    // What the user locks is locked.
+    assert!(locker.lock().unwrap());
+    assert_eq!(store.status(), VaultStatus::Locked);
 }

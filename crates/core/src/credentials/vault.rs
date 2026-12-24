@@ -2579,6 +2579,8 @@ impl ActiveStore {
             // This store's own turn on (or the file gone again) came first.
             return false;
         }
+        // As a lock does (#355): nothing is remembered until the unlock.
+        crate::session::hold_remembering();
         *state = State::Locked;
         drop(state);
         self.tell_noticed(VaultStatus::Locked);

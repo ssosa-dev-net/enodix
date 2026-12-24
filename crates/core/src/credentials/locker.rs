@@ -168,6 +168,22 @@ impl VaultLocker {
         let locked = self.store.lock();
         self.forget_remembered();
         let locked = locked?;
+        self.forget_unlocked();
+        Ok(locked)
+    }
+
+    /// Drops everything an unlock gave, as [`Self::lock`] does, once the store
+    /// has locked the vault itself: it found that another copy of the app
+    /// turned it on or changed its master password
+    /// ([`ActiveStore::on_noticed`]). The vault is not locked again: this may
+    /// come a moment later, and the user can have begun to unlock it (#255).
+    pub fn store_has_locked(&self) {
+        self.forget_remembered();
+        self.forget_unlocked();
+    }
+
+    /// What goes with the vault's key, whatever locked it.
+    fn forget_unlocked(&self) {
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
         self.sessions.forget_logins();
@@ -183,7 +199,6 @@ impl VaultLocker {
         {
             forget();
         }
-        Ok(locked)
     }
 
     /// The vault locks after `minutes` without input (0: never; at most
