@@ -5,7 +5,7 @@
 //!
 //! History is moved file by file, so that a log being written by an open
 //! session moves too: the session goes on writing into it in the new place,
-//! and its next connections log there ([`SessionManager::move_logs`]); the
+//! and its next connections log there (`SessionManager::move_logs`); the
 //! records of sessions to it name its new id ([`SessionRecords::move_hosts`]).
 //! History is never merged into another host's: when the new place already
 //! holds files (an earlier host of that name), the host's history stays
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::configs::ConfigStore;
-use crate::logging::{LogFolder, MovedFile};
+use crate::logging::{remove_empty, same_folder, LogFolder, MovedFile};
 use crate::session::{SessionId, SessionManager, SessionRecords};
 use crate::workspace::{HostId, HostMove, Workspace};
 
@@ -91,13 +91,14 @@ pub fn carry(
         let to = logs.folder_of(workspace, &moved.to);
         let was = logs.on_disk(&from);
         let mut files = Vec::new();
+        // Until the files are where the logs are, and the record says so.
+        let mut moving = None;
         let result = move_files(&from, &to, &logs_root, &mut files, || {
-            if let Some(sessions) = sessions {
-                sessions.manager.move_logs(&from, &to);
-            }
+            moving = sessions.map(|sessions| sessions.manager.move_logs(&from, &to));
         });
         // So that the check looks for them where they are now (#154).
         logs.record_moves(&from, &was, &to, &files);
+        drop(moving);
         if let Err(reason) = result {
             stayed(moved, HistoryKind::SessionLogs, from, reason);
         }
@@ -133,9 +134,11 @@ pub fn carry(
 
 /// Moves the files (not the folders) of the folder `from` into `to`, then
 /// removes `from` and its parents below `root` that are left empty.
-/// Refused, moving nothing, when `to` already holds files; `before` runs
-/// once it is known that the files will be moved. `moved` gets what moved,
-/// from where to where: each file, or the folder when it moved whole.
+/// Refused, moving nothing, when both hold files. `before` runs once it is
+/// known that this is not so, also with no files in `from`: a session may be
+/// about to log there. What is in `from` after that is moved. `moved` gets
+/// what moved, from where to where: each file, or the folder when it moved
+/// whole.
 fn move_files(
     from: &Path,
     to: &Path,
@@ -143,54 +146,56 @@ fn move_files(
     moved: &mut Vec<MovedFile>,
     before: impl FnOnce(),
 ) -> Result<(), String> {
-    let files = match files_in(from) {
-        Ok(files) => files,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("it could not be read: {error}")),
+    let left = || match files_in(from) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        files => files.map_err(|error| format!("it could not be read: {error}")),
     };
+    // Where only the case of a name changed, on a system that ignores it, the
+    // folder is found under either name.
+    if !left()?.is_empty() && !same_folder(from, to) {
+        match files_in(to) {
+            Ok(held) if !held.is_empty() => {
+                return Err(format!(
+                    "{} already holds the history of an earlier host of that name; it was not mixed with this host's",
+                    to.display()
+                ))
+            }
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(format!("{} could not be read: {error}", to.display()))
+            }
+            _ => {}
+        }
+        fs::create_dir_all(to)
+            .map_err(|error| format!("{} could not be created: {error}", to.display()))?;
+    }
+    before();
+    // Listed only now: a session that logged in the old folder until then
+    // may just have created its file there. One that creates it from now on
+    // takes it along itself.
+    let files = left()?;
     if files.is_empty() {
         return Ok(());
     }
     if same_folder(from, to) {
-        // Only the case of a name changed, on a system that ignores it: the
-        // folder is found under either name. Give it the new one if it can.
-        before();
+        // Give it the new name if it can.
         moved.extend(MovedFile::rename(from.to_path_buf(), to.to_path_buf()));
         return Ok(());
     }
-    match files_in(to) {
-        Ok(held) if !held.is_empty() => {
-            return Err(format!(
-                "{} already holds the history of an earlier host of that name; it was not mixed with this host's",
-                to.display()
-            ))
-        }
-        Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            return Err(format!("{} could not be read: {error}", to.display()))
-        }
-        _ => {}
-    }
     fs::create_dir_all(to)
         .map_err(|error| format!("{} could not be created: {error}", to.display()))?;
-    before();
     let mut failed = Vec::new();
-    let mut move_all = |files: Vec<std::ffi::OsString>| {
-        for file in files {
-            match MovedFile::rename(from.join(&file), to.join(&file)) {
-                Ok(file) => moved.push(file),
-                Err(error) => failed.push(format!("{} ({error})", file.to_string_lossy())),
-            }
+    for file in files {
+        let new = to.join(&file);
+        let result = if new.exists() {
+            Err(io::Error::from(io::ErrorKind::AlreadyExists))
+        } else {
+            MovedFile::rename(from.join(&file), new)
+        };
+        match result {
+            Ok(file) => moved.push(file),
+            Err(error) => failed.push(format!("{} ({error})", file.to_string_lossy())),
         }
-    };
-    move_all(files);
-    // A session that started logging while `before` ran (it had read the
-    // old folder) created its file there: it follows too.
-    let late: Vec<_> = files_in(from)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|file| !to.join(file).exists())
-        .collect();
-    move_all(late);
+    }
     if !failed.is_empty() {
         return Err(format!(
             "these files could not be moved to {}: {}",
@@ -198,13 +203,7 @@ fn move_files(
             failed.join(", ")
         ));
     }
-    let mut empty = Some(from);
-    while let Some(folder) = empty.filter(|folder| folder.starts_with(root) && *folder != root) {
-        if fs::remove_dir(folder).is_err() {
-            break;
-        }
-        empty = folder.parent();
-    }
+    remove_empty(from, root);
     Ok(())
 }
 
@@ -219,12 +218,4 @@ fn files_in(folder: &Path) -> io::Result<Vec<std::ffi::OsString>> {
     }
     files.sort();
     Ok(files)
-}
-
-/// Whether the two paths are one folder that exists.
-fn same_folder(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }

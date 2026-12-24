@@ -48,6 +48,7 @@ mod integrity;
 mod ledger;
 mod machine;
 mod migrate;
+mod place;
 mod retention;
 mod root;
 mod runs;
@@ -74,6 +75,8 @@ use integrity::{Event, Identity, Outside};
 pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
+pub(crate) use place::MovingLogs;
+use place::Place;
 use sha2::{Digest, Sha256};
 use template::numbered;
 
@@ -372,18 +375,7 @@ impl LogFolder {
         if moves.is_empty() {
             return;
         }
-        let now = self.on_disk(to);
-        let name = |path: &Path, typed: &Path, spelled: &Path| {
-            let below = path.strip_prefix(typed).ok()?;
-            integrity::record_name(&self.root, &spelled.join(below))
-        };
-        let events = moves
-            .iter()
-            .filter_map(|moved| {
-                let (from, file) = (name(&moved.from, from, was)?, name(&moved.to, to, &now)?);
-                (from != file).then_some((moved.at, Event::Entry(Entry::Moved { from, file })))
-            })
-            .collect();
+        let events = moved_events(&self.root, (from, was), to, moves);
         integrity::record(&self.root, events, self.outside());
     }
 
@@ -411,6 +403,28 @@ impl MovedFile {
         fs::rename(&from, &to)?;
         Ok(Self { from, to, at })
     }
+}
+
+/// What the record of the log folder `root` holds of `moves` from the folder
+/// `from` (as it was typed, and as the disk had it) to `to`.
+fn moved_events(
+    root: &Path,
+    (from, was): (&Path, &Path),
+    to: &Path,
+    moves: &[MovedFile],
+) -> Vec<(chrono::DateTime<chrono::Local>, Event)> {
+    let now = integrity::on_disk(root, to);
+    let name = |path: &Path, typed: &Path, spelled: &Path| {
+        let below = path.strip_prefix(typed).ok()?;
+        integrity::record_name(root, &spelled.join(below))
+    };
+    moves
+        .iter()
+        .filter_map(|moved| {
+            let (from, file) = (name(&moved.from, from, was)?, name(&moved.to, to, &now)?);
+            (from != file).then_some((moved.at, Event::Entry(Entry::Moved { from, file })))
+        })
+        .collect()
 }
 
 /// The name in what [`LogFolder::with_app`] keeps; empty if the app gave
@@ -450,14 +464,16 @@ struct RetentionApproval {
 /// from then on, reconnections included.
 #[derive(Debug, Clone)]
 pub struct SessionLog {
-    folder: Arc<Mutex<PathBuf>>,
-    /// The log folder `folder` is below, whose record names the files
+    place: Arc<Place>,
+    /// The log folder `place` is below, whose record names the files
     /// (#154); see [`Self::root`].
     root: PathBuf,
     /// Write the time before each line.
     timestamps: bool,
     /// What each log file is written through, if not the file itself.
     sink: Option<Sink>,
+    /// What is called before each file is created (tests).
+    creating: Option<Creating>,
     /// The most output waiting to be written, in bytes.
     queue_limit: usize,
     /// The zone of the time before each line.
@@ -486,7 +502,7 @@ pub struct SessionLog {
     /// What `keep_days` still needs when it is about to delete; `None`:
     /// nothing.
     retention: Option<RetentionApproval>,
-    /// Set when `folder` is below a folder a workspace suggests.
+    /// Set when `place` is below a folder a workspace suggests.
     suggested: Option<SuggestedRoot>,
     /// Write what the device sent, byte for byte, to a file beside the log.
     raw: bool,
@@ -572,6 +588,17 @@ impl std::fmt::Debug for Sink {
     }
 }
 
+/// What is called before a log's file is created (see
+/// [`SessionLog::with_creating`]).
+#[derive(Clone)]
+struct Creating(Arc<dyn Fn(&Path) + Send + Sync>);
+
+impl std::fmt::Debug for Creating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Creating")
+    }
+}
+
 /// How much of one session's output may wait to be written before its log
 /// gives up (a disk or share that cannot keep up must not hold the session
 /// back, #155).
@@ -595,9 +622,10 @@ impl SessionLog {
     fn new(folder: PathBuf) -> Self {
         Self {
             root: folder.clone(),
-            folder: Arc::new(Mutex::new(folder)),
+            place: Place::new(folder),
             timestamps: false,
             sink: None,
+            creating: None,
             queue_limit: QUEUE_LIMIT,
             zone: LogTimeZone::default(),
             header: true,
@@ -698,7 +726,7 @@ impl SessionLog {
         if let Some(suggested) = &mut self.suggested {
             let left = suggested.left.load(Ordering::Acquire);
             suggested.left = Arc::new(AtomicBool::new(left));
-            self.folder = Arc::new(Mutex::new(self.folder()));
+            self.place = Place::new(self.folder());
         }
     }
 
@@ -713,10 +741,10 @@ impl SessionLog {
         {
             return;
         }
-        let mut folder = self.folder.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Ok(below) = folder.strip_prefix(&suggested.root) {
-            *folder = suggested.own.join(below);
-        }
+        self.place.change(|folder| {
+            let below = folder.strip_prefix(&suggested.root).ok()?;
+            Some(suggested.own.join(below))
+        });
         suggested.left.store(true, Ordering::Release);
     }
 
@@ -738,6 +766,14 @@ impl SessionLog {
             app: app_name(self.app.as_deref()).to_owned(),
         };
         integrity::record(root, events, to);
+    }
+
+    /// Records that files of this log were moved from the folder `from`, which
+    /// is still there, to `to`.
+    fn record_moved(&self, from: &Path, to: &Path, moves: &[MovedFile]) {
+        let was = integrity::on_disk(self.root(), from);
+        let events = moved_events(self.root(), (from, &was), to, moves);
+        self.record(self.root(), events);
     }
 
     /// The file `name` of this log, as the record names it.
@@ -868,6 +904,15 @@ impl SessionLog {
         self
     }
 
+    /// The same log, calling `creating` with the folder each time a file is
+    /// about to be created there. For tests of a disk that is slow to create
+    /// it: on the log's own thread, as [`Self::with_sink`].
+    #[must_use]
+    pub fn with_creating(mut self, creating: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+        self.creating = Some(Creating(Arc::new(creating)));
+        self
+    }
+
     /// The same log, giving up ("Not logging") once more than `bytes` of
     /// output wait to be written. The default is 16 MiB (and all logs
     /// together hold at most 256 MiB).
@@ -886,21 +931,7 @@ impl SessionLog {
     }
 
     pub fn folder(&self) -> PathBuf {
-        self.folder
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Logs to `folder` from now on, if it logs to `from` now; whether it
-    /// did.
-    pub(crate) fn move_folder(&self, from: &Path, folder: &Path) -> bool {
-        let mut current = self.folder.lock().unwrap_or_else(PoisonError::into_inner);
-        let moved = *current == from;
-        if moved {
-            *current = folder.to_path_buf();
-        }
-        moved
+        self.place.folder()
     }
 }
 
@@ -1007,7 +1038,8 @@ fn register(log: &SessionLog, shared: &Arc<Shared>) {
 /// footer, what waits to be written, and their entry in the record, #154):
 /// nothing else would, the process ends with its threads. Waits at most
 /// `limit` for all of them together; whether all were finished and
-/// recorded. What sessions show after this is not logged.
+/// recorded. What sessions show after this is not logged. A log that its
+/// session waited for as it closed, in vain, is not waited for again (#618).
 pub fn finish_with_the_app(limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     let live: Vec<_> = LIVE
@@ -1029,7 +1061,7 @@ pub fn finish_with_the_app(limit: Duration) -> bool {
     }
     let finished = live.iter().fold(true, |all, (_, shared)| {
         let mut queue = shared.lock();
-        while !queue.finished {
+        while !queue.finished && !queue.left {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -1040,9 +1072,26 @@ pub fn finish_with_the_app(limit: Duration) -> bool {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        all
+        all && queue.finished
     });
     integrity::wait_until_all_recorded(deadline) && finished
+}
+
+/// Makes `logs`, and every live log, that log to the folder `from` log to
+/// `to` from now on: a live one's session may be gone while its thread still
+/// waits for the disk. Whoever calls this moves the files before it drops
+/// what it gets.
+pub(crate) fn move_logs<'a>(
+    logs: impl IntoIterator<Item = &'a SessionLog>,
+    from: &Path,
+    to: &Path,
+) -> MovingLogs {
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    let live = live
+        .iter()
+        .filter(|(_, shared)| shared.strong_count() > 0)
+        .map(|(log, _)| log);
+    MovingLogs::begin(logs, from, to).and(MovingLogs::begin(live, from, to))
 }
 
 /// The names, in `folder`, of the files live logs are writing.
@@ -1075,6 +1124,9 @@ struct Queue {
     abandoned: bool,
     /// The thread is done with the file: closed, or given up on.
     finished: bool,
+    /// The session waited [`FINISH_LIMIT`] for the thread as it closed, and
+    /// went on without it: nobody waits for it again.
+    left: bool,
 }
 
 impl Queue {
@@ -1335,6 +1387,122 @@ struct Opened {
     name: String,
 }
 
+impl Opened {
+    /// Moves the files, created in `from` as the host's logs moved from there
+    /// to `to`, after them (#618), unless they were moved with the others
+    /// already. Nothing is written to them yet. Their name changes if it is
+    /// taken there: it is `wanted` or a number of it.
+    fn follow(
+        &mut self,
+        log: &SessionLog,
+        from: &Path,
+        to: &Path,
+        wanted: &str,
+    ) -> Result<(), LogFailure> {
+        if same_folder(from, to) {
+            // Only the case of a name changed, on a system that ignores it.
+            return Ok(());
+        }
+        let is_there = |output: &Output, name: &str| {
+            File::open(from.join(name))
+                .is_ok_and(|named| Identity::of(&named) == Identity::of(&output.file))
+        };
+        let text = is_there(&self.text, &self.name);
+        let raw = self
+            .raw
+            .as_ref()
+            .is_some_and(|raw| is_there(raw, &raw_name(&self.name)));
+        if !text && !raw {
+            return Ok(());
+        }
+        let failed = |path: &Path| {
+            let path = path.to_path_buf();
+            move |error: io::Error| LogFailure::new(&path, &error)
+        };
+        crate::private::make_folders(to).map_err(failed(to))?;
+        // Beside the one that was moved already, if one of the two was.
+        let is_fixed = !text || (self.raw.is_some() && !raw);
+        let mut attempt = 1;
+        let name = loop {
+            let name = if is_fixed {
+                self.name.clone()
+            } else {
+                numbered(wanted, attempt)
+            };
+            // Empty files keep the names free: a move takes the place of a
+            // file that is there, on some systems.
+            let (path, raw_path) = (to.join(&name), to.join(raw_name(&name)));
+            let taken = |error: &io::Error| {
+                error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 && !is_fixed
+            };
+            if text {
+                match create_new(&path) {
+                    Ok(_) => {}
+                    Err(error) if taken(&error) => {
+                        attempt += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(failed(&path)(error)),
+                }
+            }
+            if raw {
+                if let Err(error) = create_new(&raw_path) {
+                    if text {
+                        let _ = fs::remove_file(&path);
+                    }
+                    if taken(&error) {
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(failed(&raw_path)(error));
+                }
+            }
+            break name;
+        };
+        let was = std::mem::replace(&mut self.name, name);
+        let mut moved = Vec::new();
+        for (is_left, old, new) in [
+            (text, was.clone(), self.name.clone()),
+            (raw, raw_name(&was), raw_name(&self.name)),
+        ] {
+            if !is_left {
+                continue;
+            }
+            let new = to.join(new);
+            match MovedFile::rename(from.join(old), new.clone()) {
+                Ok(file) => moved.push(file),
+                Err(error) => {
+                    // The empty one that kept its name free.
+                    let _ = fs::remove_file(&new);
+                    return Err(failed(&new)(error));
+                }
+            }
+        }
+        log.record_moved(from, to, &moved);
+        remove_empty(from, &log.root().join(WORKSPACES));
+        Ok(())
+    }
+}
+
+/// Removes `folder` and its parents below `root` that are empty.
+pub(crate) fn remove_empty(folder: &Path, root: &Path) {
+    let mut empty = Some(folder);
+    while let Some(folder) = empty.filter(|folder| folder.starts_with(root) && *folder != root) {
+        if fs::remove_dir(folder).is_err() {
+            break;
+        }
+        empty = folder.parent();
+    }
+}
+
+/// Whether the two paths are one folder that exists.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// The name of the raw file beside the text file `name`.
 fn raw_name(name: &str) -> String {
     format!("{}.raw", name.strip_suffix(".log").unwrap_or(name))
@@ -1359,17 +1527,28 @@ fn day_of(at: chrono::DateTime<chrono::Local>, zone: LogTimeZone) -> chrono::Nai
     }
 }
 
+/// Creates the file for a log to write, which the user alone can read (#97).
+/// Never takes a file that is there already. Read by the app itself if a write
+/// fails ([`Event::ReadBack`]).
+fn create_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    crate::private::new_file(&mut options).open(path)
+}
+
+/// How often a file is tried to be created in a folder that is gone, or is
+/// another one, by then.
+const FOLDER_TRIES: u32 = 10;
+
 /// Creates the file (and the raw file beside it) for the `part`th part of a
-/// connection's log, in the log's folder as it is now. Never takes a file
-/// that is there already.
+/// connection's log, in the log's folder: also if that changes meanwhile
+/// ([`place`]).
 fn open_part(
     log: &SessionLog,
     details: &LogDetails,
     started: chrono::DateTime<chrono::Local>,
     part: u32,
 ) -> Result<Opened, LogFailure> {
-    let folder = log.folder();
-    crate::private::make_folders(&folder).map_err(|error| LogFailure::new(&folder, &error))?;
     let wanted = log.template.render(&NameValues {
         host: &log.label,
         address: &details.bare_address,
@@ -1379,17 +1558,48 @@ fn open_part(
         started,
     });
     let wanted = part_name(&wanted, part);
-    // Only the user can read what a device said (#97). Read by the app itself
-    // if a write fails ([`Event::ReadBack`]).
-    let create = |path: &Path| {
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        crate::private::new_file(&mut options).open(path)
+    let mut tries = 1;
+    let mut folder = log.place.settled();
+    let mut opened = loop {
+        if let Some(Creating(creating)) = &log.creating {
+            creating(&folder);
+        }
+        match open_in(log, &folder, &wanted) {
+            Ok(opened) => break opened,
+            Err((failure, is_gone)) => {
+                // Whoever moves a host's logs removes the folder they left.
+                let now = log.place.settled();
+                let again = now != folder || is_gone;
+                if !again || tries == FOLDER_TRIES {
+                    return Err(failure);
+                }
+                tries += 1;
+                folder = now;
+            }
+        }
     };
-    let output = |file: File, path: &Path| -> Result<Output, LogFailure> {
-        let handle = file
-            .try_clone()
-            .map_err(|error| LogFailure::new(path, &error))?;
+    loop {
+        let now = log.place.settled();
+        if now == folder {
+            return Ok(opened);
+        }
+        opened.follow(log, &folder, &now, &wanted)?;
+        folder = now;
+    }
+}
+
+/// Creates the files of one part of a log in `folder`, named `wanted` or, if
+/// that is taken, by the next free number. A failure says whether the folder,
+/// just made, was gone again.
+fn open_in(log: &SessionLog, folder: &Path, wanted: &str) -> Result<Opened, (LogFailure, bool)> {
+    crate::private::make_folders(folder)
+        .map_err(|error| (LogFailure::new(folder, &error), false))?;
+    let failed = |path: &Path, error: &io::Error| {
+        let is_gone = error.kind() == io::ErrorKind::NotFound;
+        (LogFailure::new(path, error), is_gone)
+    };
+    let output = |file: File, path: &Path| {
+        let handle = file.try_clone().map_err(|error| failed(path, &error))?;
         let sink: Box<dyn Write + Send> = match &log.sink {
             None => Box::new(handle),
             Some(Sink(wrap)) => wrap(handle),
@@ -1405,24 +1615,24 @@ fn open_part(
     };
     let mut attempt = 1;
     loop {
-        let name = numbered(&wanted, attempt);
+        let name = numbered(wanted, attempt);
         let path = folder.join(&name);
         // Another connection started in the same second, or an older file.
         let taken =
             |error: &io::Error| error.kind() == io::ErrorKind::AlreadyExists && attempt < 1000;
-        let file = match create(&path) {
+        let file = match create_new(&path) {
             Ok(file) => file,
             Err(error) if taken(&error) => {
                 attempt += 1;
                 continue;
             }
-            Err(error) => return Err(LogFailure::new(&path, &error)),
+            Err(error) => return Err(failed(&path, &error)),
         };
         // Right away: another copy of the app may be about to move it.
         let at = log.now();
         let raw = if log.raw {
             let raw_path = folder.join(raw_name(&name));
-            match create(&raw_path) {
+            match create_new(&raw_path) {
                 Ok(file) => Some((file, raw_path)),
                 Err(error) => {
                     // Both or neither: this name is not free.
@@ -1431,7 +1641,7 @@ fn open_part(
                         attempt += 1;
                         continue;
                     }
-                    return Err(LogFailure::new(&raw_path, &error));
+                    return Err(failed(&raw_path, &error));
                 }
             }
         } else {
@@ -1445,7 +1655,7 @@ fn open_part(
         // For the record (#154): where the files are, by the name of the
         // folder on the disk, whatever happens to them from now on.
         let root = log.root();
-        let there = integrity::on_disk(root, &folder);
+        let there = integrity::on_disk(root, folder);
         let mut events = Vec::new();
         for (output, name) in std::iter::once((&mut text, name.clone()))
             .chain(raw.iter_mut().map(|raw| (raw, raw_name(&name))))
@@ -1551,6 +1761,7 @@ impl Logger {
                 closed: false,
                 abandoned: false,
                 finished: false,
+                left: false,
             }),
             ready: Condvar::new(),
             name: Mutex::new(None),
@@ -1722,6 +1933,7 @@ impl Logger {
                 } else {
                     "its file was not created by the time the session closed"
                 };
+                self.shared.lock().left = true;
                 self.give_up(reason, 0);
                 // Off the runtime: the day's list may be on a slow disk too.
                 let (log, shared, path) = (self.log.clone(), self.shared.clone(), self.path());

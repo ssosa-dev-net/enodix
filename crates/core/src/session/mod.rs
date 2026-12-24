@@ -2833,16 +2833,19 @@ impl SessionManager {
     }
 
     /// Makes every session (open or closed, not discarded) that logs to
-    /// the folder `from` log to `to` from now on: a connection already
-    /// logging goes on in its file wherever it was moved to, and the next
-    /// ones start there. Returns how many sessions it changed.
-    pub fn move_logs(&self, from: &std::path::Path, to: &std::path::Path) -> usize {
-        self.inner
-            .sessions()
-            .values()
-            .filter_map(|entry| entry.options.log.as_ref())
-            .filter(|log| log.move_folder(from, to))
-            .count()
+    /// the folder `from`, and every log still being written there, log to `to`
+    /// from now on: a connection already logging goes on in its file wherever
+    /// it was moved to, and the next ones start there. The caller moves the
+    /// files, then drops what it gets: no log creates a file until then
+    /// (#618).
+    pub(crate) fn move_logs(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> crate::logging::MovingLogs {
+        let sessions = self.inner.sessions();
+        let logs = sessions.values().filter_map(|e| e.options.log.as_ref());
+        crate::logging::move_logs(logs, from, to)
     }
 
     /// Waits until no job holds the serial port `port` (#134), then holds
