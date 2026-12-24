@@ -2432,7 +2432,20 @@ impl Workspace {
         if !path.is_file() {
             return Err(changed("was removed or moved"));
         }
-        match read_mapping(&path) {
+        let read = match read_text(&path) {
+            Ok(text) => parse_mapping(&text),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::FileTooLarge | io::ErrorKind::InvalidData
+                ) =>
+            {
+                Err(error.to_string())
+            }
+            // Another program holds it: nobody knows whether it was changed.
+            Err(error) => return Err(io_error(host.id.as_str())(error)),
+        };
+        match read {
             Ok(document) if in_place::same(&document, &host.document) => Ok(()),
             Ok(_) => Err(changed("was changed")),
             Err(_) => Err(changed("was changed and cannot be read now")),

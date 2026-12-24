@@ -377,19 +377,29 @@ impl Workspace {
     /// Deletes the files of the hosts `shown`, as [`Self::delete_host`]
     /// deletes one. Nothing is deleted when a host is not there, or not as
     /// shown any more ([`EditError::ChangedOutside`]); a file the file system
-    /// will not remove fails that host only.
+    /// will not read or remove fails that host only.
     pub fn delete_hosts(&mut self, shown: &[Host]) -> Result<HostsDeleted, EditError> {
         self.available()?;
         let ids = shown.iter().map(|host| host.id.clone()).collect();
-        let (hosts, missing) = self.selected_hosts(&HostSelection::Hosts { ids })?;
+        let (mut hosts, missing) = self.selected_hosts(&HostSelection::Hosts { ids })?;
         if let Some(id) = missing.first() {
             return Err(EditError::NotFound(id.to_string()));
         }
-        for host in shown {
-            self.unchanged_since_shown(host)?;
-        }
         let mut deleted = Vec::new();
-        let mut failed = Vec::new();
+        let mut failed: Vec<HostFailure> = Vec::new();
+        for host in shown {
+            match self.unchanged_since_shown(host) {
+                Ok(()) => {}
+                Err(error @ EditError::Io { .. }) => {
+                    hosts.retain(|id| *id != host.id);
+                    failed.push(HostFailure {
+                        host: host.id.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let paths: Vec<&str> = hosts.iter().map(HostId::as_str).collect();
         let answers = self.discard(&paths);
         for (id, answer) in hosts.into_iter().zip(answers) {
