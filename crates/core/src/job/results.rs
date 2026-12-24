@@ -31,7 +31,7 @@ use super::{
     FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, SentFile,
     SCRIPT_OUTPUT,
 };
-use crate::configs::SaveOutcome;
+use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
 use crate::workspace::HostId;
@@ -95,7 +95,8 @@ pub struct StoredRun {
     pub schedule: Option<String>,
     /// Why a scheduled run did not run at all (#329): nobody can unlock the
     /// vault its logins are in, its plan is no longer the one reviewed, or
-    /// it could not be planned or started.
+    /// it could not be planned or started (its saved job is gone, say:
+    /// [`JobStep::GoneJob`]).
     /// Such a run has no hosts and ended when it started
     /// ([`RunStore::keep_not_run`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +106,11 @@ pub struct StoredRun {
     /// ([`RunStore::held_logins`]). Empty for a run kept before that.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logins: Vec<ProfileLogin>,
+    /// For a config backup with a git store: what was committed, or why
+    /// nothing could be (#532). `None` for a run kept before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_store: Option<GitOutcome>,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
@@ -444,6 +450,7 @@ impl RunStore {
             schedule: self.schedule.clone(),
             not_run: Some(reason.to_string()),
             logins: Vec::new(),
+            git_store: None,
         };
         if let Err(error) = write_description(&folder, &run) {
             let _ = fs::remove_dir_all(&folder);
@@ -583,6 +590,7 @@ impl RunStore {
             schedule: self.schedule.clone(),
             not_run: None,
             logins: Vec::new(),
+            git_store: None,
         };
         let mut recorder = RunRecorder {
             folder,
@@ -1048,8 +1056,11 @@ impl RunRecorder {
                 }
                 self.save_now_and_then()
             }
-            // The git store's outcome is live only.
-            JobEvent::GitStore { .. } => Ok(()),
+            JobEvent::GitStore { outcome } => {
+                self.run.git_store = Some(outcome.clone());
+                self.unsaved = true;
+                self.save_now_and_then()
+            }
             // Progress is live only.
             JobEvent::Progress { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {

@@ -31,7 +31,7 @@ use std::sync::{mpsc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{mask_config, version_entries, version_path, ConfigStore, MaskRules};
 use crate::serve::names::{self, NameRefusal};
@@ -42,6 +42,9 @@ pub const GIT_FILE_EXTENSION: &str = "cfg";
 
 /// How long one `git` call may take before it is stopped.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many characters of what git says of a failure are given.
+const MAX_SAID: usize = 2000;
 
 /// How long a `git` that was asked to stop has to clean up after itself
 /// before it is killed (#531).
@@ -72,8 +75,8 @@ impl GitRepositories {
     }
 }
 
-/// What [`ConfigStore::commit_run`] did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// What [`ConfigStore::commit_run`] did. Kept with the run (#532).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum GitOutcome {
     /// One commit holds `files` (their paths in the repository, those that
@@ -85,10 +88,14 @@ pub enum GitOutcome {
         /// Lines of the changed files that the masking check found a
         /// value on that the rules had left (#346): masked as well, but a
         /// rule may be missing. Empty when masking is off.
-        #[serde(rename = "mayHoldSecret", skip_serializing_if = "Vec::is_empty")]
+        #[serde(
+            default,
+            rename = "mayHoldSecret",
+            skip_serializing_if = "Vec::is_empty"
+        )]
         may_hold_secret: Vec<MayHoldSecret>,
         /// The hosts' files that could not be written, and why (#358).
-        #[serde(skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refused: Vec<RefusedFile>,
     },
     /// Every one of the `hosts` hosts' files that could be written is in
@@ -96,7 +103,7 @@ pub enum GitOutcome {
     Unchanged {
         hosts: usize,
         /// The hosts' files that could not be written, and why (#358).
-        #[serde(skip_serializing_if = "Vec::is_empty")]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         refused: Vec<RefusedFile>,
     },
     /// The repository could not be used, for `reason`.
@@ -105,7 +112,7 @@ pub enum GitOutcome {
 
 /// A host's file the git store did not write (#358): a link, junction or
 /// hard link in its way, say.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefusedFile {
     /// The file's path in the repository.
     pub file: String,
@@ -115,7 +122,7 @@ pub struct RefusedFile {
 
 /// The lines of one file in the git store that may hold a secret the
 /// masking rules missed (#346).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MayHoldSecret {
     /// The file's path in the repository.
     pub file: String,
@@ -827,9 +834,19 @@ impl Git<'_> {
             said.to_string()
         };
         Err(format!(
-            "git {} failed: {said}",
-            args.first().unwrap_or(&"")
+            "git {} failed: {}",
+            args.first().unwrap_or(&""),
+            start_of(&said)
         ))
+    }
+}
+
+/// The start of what git or a hook `said`: the run keeps it (#532), and a
+/// hook can print without end.
+fn start_of(said: &str) -> String {
+    match said.char_indices().nth(MAX_SAID) {
+        None => said.to_string(),
+        Some((end, _)) => format!("{} (and more)", said[..end].trim_end()),
     }
 }
 

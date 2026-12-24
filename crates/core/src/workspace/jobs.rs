@@ -385,6 +385,9 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
                     .into(),
             );
         }
+        JobStep::GoneJob { name } => {
+            return Err(format!("the saved job {name} it was is gone"));
+        }
     };
     let target =
         match &job.target {
@@ -449,7 +452,8 @@ fn to_value(job: &SavedJob) -> Value {
         JobStep::ConfigBackup
         | JobStep::Enrich
         | JobStep::SendFile { .. }
-        | JobStep::FetchFile { .. } => {}
+        | JobStep::FetchFile { .. }
+        | JobStep::GoneJob { .. } => {}
     }
     for (key, value) in [
         (QUIET_TIMEOUT, job.settings.quiet_timeout),

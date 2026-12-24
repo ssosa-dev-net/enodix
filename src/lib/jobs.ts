@@ -53,7 +53,13 @@ export type JobStep =
    * `<folder>/<host>/`, keeping its name. A file already there is never
    * replaced: the new one gets a numbered name, unless `overwrite`.
    */
-  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean };
+  | { kind: "fetchFile"; path: string; folder: string; overwrite: boolean }
+  /**
+   * What the saved job `name` did, which the workspace no longer has: only
+   * in the kept run of a schedule that found it gone (#532). It cannot be
+   * planned.
+   */
+  | { kind: "goneJob"; name: string };
 
 /**
  * The host id a script job's one output (and state) goes under: no host
@@ -80,13 +86,17 @@ export function shrunkText({ from, to }: Shrunk): string {
   return `far smaller than the version before it: ${to} lines, was ${from}`;
 }
 
-/** What a kept run is called: its snippet, its script or "Config backup". */
+/**
+ * What a kept run is called: its snippet, its script, "Config backup", or
+ * the saved job that is gone.
+ */
 export function stepTitle(step: JobStep): string {
   if (step.kind === "snippet") return step.name;
   if (step.kind === "script") return `Script ${step.path}`;
   if (step.kind === "enrich") return "Fill in from devices";
   if (step.kind === "sendFile") return `Send ${fileName(step.file)}`;
   if (step.kind === "fetchFile") return `Fetch ${fileName(step.path)}`;
+  if (step.kind === "goneJob") return `Saved job ${step.name}`;
   return "Config backup";
 }
 
@@ -632,6 +642,9 @@ export interface StoredRun {
   /** Why a scheduled run did not run at all (#329): its logins are in the
    * vault, or its plan is not the one reviewed. It has no hosts. */
   not_run?: string;
+  /** For a config backup with a git store: what was committed, or why
+   * nothing could be (#532). */
+  git_store?: GitOutcome;
 }
 
 export interface RunList {
@@ -851,6 +864,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   }
   if (step.kind === "fetchFile") {
     return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
+  }
+  if (step.kind === "goneJob") {
+    return "The saved job is gone: there is nothing to save again.";
   }
   if (target.kind === "hosts" && target.ids.length !== 1) {
     return "Only a job on a folder, a saved filter or one host can be saved.";

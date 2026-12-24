@@ -35,16 +35,17 @@ use crate::credentials::{Profiles, SecretReference};
 use crate::guard::{self, GuardSource};
 use crate::inventory::{self, ExportError, Limit};
 use crate::session::{
-    AgentKeyChoice, JumpHost, Keepalive, LineOptions, ManagedAuth, Proxy, SerialParameters,
-    SerialTarget, SessionManager, SshAgent, SshAuth, SshTarget, TelnetTarget, TelnetTls,
+    AgentKeyChoice, JumpHost, Keepalive, LineOptions, ManagedAuth, Passphrases, Proxy,
+    SerialParameters, SerialTarget, SessionManager, SshAgent, SshAuth, SshTarget, TelnetTarget,
+    TelnetTls,
 };
 use crate::workspace::{Environment, HostId, SavedJob, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
-    check, plan, saved_job_problem, start, target_hosts, BackupWork, Console, ConsoleTarget,
-    HostTimeouts, HostWork, JobEvent, JobOptions, JobPlan, JobReport, JobSettings, JobStep,
-    JobSteps, JobTarget, KeyPlace, Pace, PlanError, PlannedFile, PlannedHost, PlannedLine,
+    check, plan_knowing, saved_job_problem, start, target_hosts, BackupWork, Console,
+    ConsoleTarget, HostTimeouts, HostWork, JobEvent, JobOptions, JobPlan, JobReport, JobSettings,
+    JobStep, JobSteps, JobTarget, KeyPlace, Pace, PlanError, PlannedFile, PlannedHost, PlannedLine,
     SkipReason, SkippedHost, StartError,
 };
 
@@ -117,7 +118,10 @@ pub fn target_of(workspace: &Workspace, limit: &Limit) -> Result<JobTarget, Expo
 /// The pre-flight list of `step` on `target` for a run with nobody to ask,
 /// with `settings` (a saved job's) applied: the production hosts are left
 /// out first unless `allowed.production`, so their logins are never read,
-/// then the plan of the others goes through [`JobPlan::unattended`].
+/// then the plan of the others goes through [`JobPlan::unattended`]. Only
+/// stored key passphrases count, not those given in this run of the app: a
+/// schedule reviewed there is run by a process that has none of them, and
+/// must plan the same hosts (#532).
 pub fn plan_unattended(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
@@ -151,7 +155,13 @@ pub fn plan_unattended(
             JobTarget::Hosts { ids }
         }
     };
-    let mut planned = plan(workspace, profiles, &planned_target, step)?;
+    let mut planned = plan_knowing(
+        workspace,
+        profiles,
+        &planned_target,
+        step,
+        Passphrases::StoredOnly,
+    )?;
     if let Some(settings) = settings {
         planned = planned.with_settings(settings)?;
     }

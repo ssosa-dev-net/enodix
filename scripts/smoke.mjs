@@ -4957,8 +4957,59 @@ async function scheduledRunNotRun(evaluate, step) {
     fail("the scheduled run's tab does not say its schedule and why");
   }
   await closeTabOf(evaluate, details);
+  // A saved job that is gone (#532): the run is kept too, naming it, and
+  // there is nothing to run again.
+  const gone = spawnSync(
+    join(APP_FOLDER, "enodix-cli.exe"),
+    [
+      "run",
+      workspace,
+      "No such job",
+      "--scheduled",
+      "Smoke nightly",
+      "--expect-digest",
+      "0".repeat(64),
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, ENODIX_DATA_DIR: appData },
+      timeout: 30_000,
+    },
+  );
+  const goneRun = gone.status === 5 ? JSON.parse(gone.stdout).run : null;
+  if (!goneRun) {
+    fail(
+      `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
+    );
+  }
+  // openRun went back to the hosts; the list of runs is read as the
+  // Jobs side view opens.
+  await showSideView(evaluate, "jobs");
+  await until("the scheduled run of a job that is gone listed", () =>
+    evaluate(
+      `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
+    ),
+  );
+  await openRun(evaluate, goneRun);
+  const goneDetails = `${RUN_TAB} [data-run-details="${goneRun}"]`;
+  const goneTitle = await evaluate(
+    `document.querySelector(${JSON.stringify(goneDetails)})?.closest("[data-view=run]")?.querySelector("h2")?.textContent ?? ""`,
+  );
+  if (goneTitle !== "Saved job No such job") {
+    fail(`the run of a job that is gone is called ${goneTitle}`);
+  }
+  if (
+    await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${goneDetails} [data-run-action=again]`)})`,
+    )
+  ) {
+    fail("the run of a job that is gone can be run again");
+  }
+  await closeTabOf(evaluate, goneDetails);
   step(
-    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why",
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone",
   );
 }
 
