@@ -847,10 +847,7 @@ async fn enter_shows_a_prompt_behind_a_log_message_and_answers_no_question() {
     let mut run = start(&runs, &manager, id, plan(steps));
     let end = ended(&mut run).await.1;
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
-    assert_eq!(
-        server.lines(),
-        ["install", "n", "write memory", "", "size"]
-    );
+    assert_eq!(server.lines(), ["install", "n", "write memory", "", "size"]);
 }
 
 #[tokio::test]

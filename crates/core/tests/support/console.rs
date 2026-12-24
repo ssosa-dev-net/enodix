@@ -216,8 +216,11 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
                     line.clear();
                     let (mut reply, logged) = {
                         let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                        let login = seen.stage == Stage::Password;
-                        let after = if login { AFTER_LOGIN } else { text.trim() };
+                        let after = match seen.stage {
+                            Stage::Password => AFTER_LOGIN,
+                            Stage::Exec => text.trim(),
+                            _ => "(no prompt yet)",
+                        };
                         let logged = messages(&seen.logs, after);
                         let at_once = messages(&seen.logs_at_once, after).concat();
                         let mut reply = answer(&mut seen, open, &text);
