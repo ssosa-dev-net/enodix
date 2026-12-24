@@ -141,6 +141,16 @@ export function sessionEvents(channels: SessionChannels) {
     remoteForward(question: unknown) {
       channels.onRemoteForward.onmessage(question);
     },
+    /** The connection was lost, and the core plans to try again. */
+    lost(retry: { seconds: number; attempt: number; of: number }) {
+      channels.onState.onmessage({
+        state: "closed",
+        reason: "the connection was lost",
+        offersPasswordLogin: false,
+        negotiation: null,
+        retry,
+      });
+    },
     closed(reason = "the connection closed", offersPasswordLogin = false) {
       channels.onState.onmessage({
         state: "closed",

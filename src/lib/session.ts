@@ -776,11 +776,6 @@ export type SessionSource =
    */
   | { kind: "adopt"; id: number; snapshot: string | null };
 
-/** Tells the core whether the session's host reconnects by itself. */
-export function enableAutoReconnect(id: number, enabled: boolean) {
-  return invoke<void>("session_auto_reconnect_enable", { id, enabled });
-}
-
 /** A key was pressed in the closed session: no more automatic tries. */
 export function stopAutoReconnect(id: number) {
   return invoke<void>("session_auto_reconnect_stop", { id });

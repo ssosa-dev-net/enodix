@@ -2978,6 +2978,88 @@ describe("a paste in flight", () => {
   });
 });
 
+// #537: the core says whether a session tries again, whichever window shows
+// it; a window only counts down what it is told.
+describe("the automatic reconnect of a session that moves (#537)", () => {
+  const LOST = {
+    state: "closed",
+    reason: "the connection was lost",
+    offersPasswordLogin: false,
+    negotiation: null,
+    retry: { seconds: 2, attempt: 1, of: 8 },
+    gaveUp: false,
+  };
+  const countdown = () =>
+    document
+      .querySelector("[data-auto-reconnect]")
+      ?.textContent?.replace(/\s+/g, " ")
+      .trim();
+  const tries = () =>
+    shell.called("session_reconnect").map((call) => call.args.automatic);
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    shell.answer("session_reconnect", () => ({ consumer: 2, note: null }));
+    shell.answer("session_release", () => 0);
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  test("the window it moved to counts on and reconnects, and tells the core nothing", async () => {
+    shell.answer("session_attach", () => ({
+      ...opened(ID),
+      offset: 0,
+      state: LOST,
+      algorithms: null,
+      log_failure: null,
+      backup: null,
+      login_answered: null,
+      shared_jumps: [],
+    }));
+    component = mount(TerminalSession, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: {
+        source: { kind: "adopt", id: ID, snapshot: "" },
+        tab: 1,
+        workspace: rootAt("/ws"),
+        groupSize: null,
+        ongrouppaste: () => {},
+        title: "admin@edge-1",
+        address: null,
+        jumpHost: null,
+        role: null,
+        safety: SAFE,
+        name: "edge-1",
+        shown: true,
+        focused: true,
+        ondismiss: () => {},
+      },
+    });
+    flushSync();
+    await settle();
+    expect(countdown()).toContain("Reconnecting in 2 s (try 1 of 8)");
+    vi.advanceTimersByTime(2000);
+    await settle();
+    expect(tries()).toEqual([true]);
+    expect(
+      shell.calls.filter((call) =>
+        call.command.startsWith("session_auto_reconnect"),
+      ),
+    ).toEqual([]);
+  });
+
+  test("the window it left does not reconnect it", async () => {
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.lost(LOST.retry);
+    await settle();
+    expect(countdown()).toContain("Reconnecting in 2 s");
+    expect(await tab.terminal.handOver()).not.toBeNull();
+    vi.advanceTimersByTime(5000);
+    await settle();
+    expect(tries()).toEqual([]);
+  });
+});
+
 // #93: a reconnect by hand whose stored password would go to a new address
 // asks in the pane first; only the yes keeps the address and reconnects.
 describe("a host whose address changed (#93)", () => {

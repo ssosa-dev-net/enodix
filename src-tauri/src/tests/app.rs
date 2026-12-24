@@ -642,6 +642,23 @@ impl TestSession<'_> {
         self.reconnect_as(true)
     }
 
+    /// The window showing the session gives it up and one takes it over, as
+    /// when it moves (the main window both times: no other page runs here).
+    /// Read from new channels from then on; returns what `session_attach`
+    /// answered.
+    pub fn hand_over(&mut self) -> Value {
+        self.app.call(
+            "session_release",
+            json!({ "id": self.id, "consumer": self.consumer }),
+        );
+        let (mut args, channels) = self.app.session_channels();
+        args["id"] = json!(self.id);
+        let attached = self.app.call("session_attach", args);
+        self.consumer = attached["consumer"].as_u64().expect("a consumer key");
+        self.read_from(channels);
+        attached
+    }
+
     fn reconnect_as(&mut self, automatic: bool) -> Result<Value, Value> {
         let (mut args, channels) = self.app.session_channels();
         args["id"] = json!(self.id);
@@ -650,14 +667,18 @@ impl TestSession<'_> {
         self.consumer = reconnected["consumer"]
             .as_u64()
             .unwrap_or_else(|| panic!("no consumer key: {reconnected}"));
+        self.read_from(channels);
+        self.seen.clear();
+        self.answered = 0;
+        Ok(reconnected)
+    }
+
+    fn read_from(&mut self, channels: Channels) {
         self.output = channels.output;
         self.states = channels.states;
         self.prompts = channels.prompts;
         self.host_keys = channels.host_keys;
         self.remote_forwards = channels.remote_forwards;
-        self.seen.clear();
-        self.answered = 0;
-        Ok(reconnected)
     }
 
     /// Closes the session, as closing its tab does.
