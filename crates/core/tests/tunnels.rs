@@ -13,7 +13,9 @@ use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::session::{HostKeyDecision, SessionState, SessionTarget, TerminalSize};
+use enodix_core::session::{
+    HostKeyDecision, SessionState, SessionTarget, TerminalSize, UnreadLimits,
+};
 use enodix_core::tunnel::{
     self, Planned, TunnelEvent, TunnelOptions, TunnelState, TunnelStatus, Tunnels,
 };
@@ -780,12 +782,16 @@ async fn a_reader_that_lets_too_much_wait_loses_its_connection() {
         support::known_hosts(),
         &["flooder.yaml", "other.yaml"],
         TunnelOptions {
-            buffer_limit: 256 * 1024,
+            unread: UnreadLimits {
+                limit: 256 * 1024,
+                stalled: Duration::from_secs(1),
+                ..UnreadLimits::default()
+            },
         },
     )
     .await;
     // Connected, and never read.
-    let _socket = TcpStream::connect(("127.0.0.1", port(&tunnels, "flooder.yaml")))
+    let mut socket = TcpStream::connect(("127.0.0.1", port(&tunnels, "flooder.yaml")))
         .await
         .unwrap();
     event_within(&events, Duration::from_secs(60), |event| {
@@ -793,9 +799,70 @@ async fn a_reader_that_lets_too_much_wait_loses_its_connection() {
             if host.as_str() == "flooder.yaml" && reason.contains("did not read its output"))
     })
     .await;
+    // Not an ordinary end, which would pass for the end of the output.
+    assert_eq!(
+        read_to_the_end(&mut socket).await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     assert!(banner(port(&tunnels, "other.yaml"))
         .await
         .starts_with("SSH-2.0-"));
+}
+
+/// Reads all that is left of `socket`, 256 KiB at most every 5 ms: how much,
+/// or how it broke.
+async fn read_to_the_end(socket: &mut TcpStream) -> std::io::Result<usize> {
+    let mut buffer = vec![0; 256 * 1024];
+    let mut got = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), socket.read(&mut buffer))
+            .await
+            .expect("neither more nor the end came")?
+        {
+            0 => return Ok(got),
+            read => got += read,
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Slowly read is not unread (#517): far more than the first limit waits,
+/// but the program goes on reading, so it gets all of it.
+#[tokio::test]
+async fn a_slow_reader_past_the_first_limit_gets_all_of_it() {
+    const SENT: usize = 48 * 1024 * 1024;
+    let bastion = TestSshServer::start().await;
+    let r1 = TestSshServer::start_device("r1").await;
+    let download = TcpService::file(SENT).await;
+    let (_temp, ws) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        ("bastion.yaml", host(bastion.port(), "")),
+        ("r1.yaml", host(r1.port(), "jump_host: bastion.yaml\n")),
+    ]);
+    let store = store(&ws);
+    let (tunnels, events) = open_with_ports(
+        &ws,
+        &store,
+        support::known_hosts(),
+        &["r1.yaml"],
+        &[download.port()],
+        TunnelOptions {
+            unread: UnreadLimits {
+                limit: 64 * 1024,
+                stalled: Duration::from_secs(5),
+                ..UnreadLimits::default()
+            },
+        },
+    )
+    .await;
+    let port = extra_port(&tunnels, "r1.yaml", download.port());
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_eq!(read_to_the_end(&mut socket).await.unwrap(), SENT);
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "{:?}",
+        events.lock().unwrap()
+    );
 }
 
 /// Sends a line through `socket` and reads it back from the echo service.
@@ -1163,7 +1230,11 @@ async fn a_reader_on_an_extra_port_that_lets_too_much_wait_loses_its_connection(
     let stalled = stalled_port(
         64 * 1024 * 1024,
         TunnelOptions {
-            buffer_limit: 256 * 1024,
+            unread: UnreadLimits {
+                limit: 256 * 1024,
+                most: 1024 * 1024,
+                ..UnreadLimits::default()
+            },
         },
     )
     .await;
