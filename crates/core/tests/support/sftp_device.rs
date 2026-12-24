@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Handle};
+use russh::client::{self, AuthResult, DisconnectReason, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
@@ -21,10 +21,12 @@ const WAIT: Duration = Duration::from_secs(20);
 pub struct SftpDevice {
     handle: Handle<Client>,
     host_key: Arc<Mutex<Option<String>>>,
+    told: Arc<Mutex<Option<String>>>,
 }
 
 pub struct Client {
     host_key: Arc<Mutex<Option<String>>>,
+    told: Arc<Mutex<Option<String>>>,
 }
 
 /// How a device takes what the server sends.
@@ -56,6 +58,20 @@ impl client::Handler for Client {
         }
         Ok(true)
     }
+
+    /// Keeps what the server says as it ends the connection.
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        match reason {
+            DisconnectReason::ReceivedDisconnect(told) => {
+                *self.told.lock().unwrap() = Some(told.message);
+                Ok(())
+            }
+            DisconnectReason::Error(error) => Err(error),
+        }
+    }
 }
 
 /// Why a connection did not get as far as a login.
@@ -81,9 +97,13 @@ impl SftpDevice {
             Ok(socket) => socket,
             Err(_) => return Err(Unreached::Refused),
         };
+        // Else each small message may wait for the last one's receipt.
+        let _ = socket.set_nodelay(true);
         let host_key = Arc::new(Mutex::new(None));
+        let told = Arc::new(Mutex::new(None));
         let client = Client {
             host_key: host_key.clone(),
+            told: told.clone(),
         };
         let mut config = client::Config {
             inactivity_timeout: Some(WAIT),
@@ -103,7 +123,11 @@ impl SftpDevice {
         }
         let config = Arc::new(config);
         match tokio::time::timeout(WAIT, client::connect_stream(config, socket, client)).await {
-            Ok(Ok(handle)) => Ok(Self { handle, host_key }),
+            Ok(Ok(handle)) => Ok(Self {
+                handle,
+                host_key,
+                told,
+            }),
             Ok(Err(error)) => Err(Unreached::Closed(error.to_string())),
             Err(_) => Err(Unreached::Closed("no answer".into())),
         }
@@ -154,6 +178,21 @@ impl SftpDevice {
                 .expect("the login was not answered"),
             Ok(AuthResult::Success)
         )
+    }
+
+    /// Why the server ended the connection, as it told the device; waits
+    /// until the connection has ended.
+    pub async fn told(&self) -> Option<String> {
+        assert!(self.closed_within(WAIT).await, "the connection goes on");
+        self.told.lock().unwrap().clone()
+    }
+
+    /// Opens a session and asks for nothing on it: whether it was opened.
+    pub async fn session(&self) -> Option<russh::Channel<client::Msg>> {
+        tokio::time::timeout(WAIT, self.handle.channel_open_session())
+            .await
+            .expect("the session was not answered")
+            .ok()
     }
 
     /// Opens an SFTP session.
