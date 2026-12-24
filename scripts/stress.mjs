@@ -80,7 +80,7 @@ function cargo(args) {
 }
 
 /** Builds the core again and again. What it answers ends that, and says how
- * many builds were done; 0 if one failed. */
+ * many builds were done; nothing if one failed. */
 function load() {
   let stopped = false;
   let failed = false;
@@ -121,7 +121,7 @@ function load() {
         }
       }
     }
-    return failed ? 0 : builds;
+    return failed ? undefined : builds;
   };
 }
 
@@ -165,9 +165,13 @@ if (keep) {
 }
 const list = markdown(nights, `${process.platform} ${process.arch}`);
 console.log(`\n${list}`);
-if (loaded) console.log(`${builds} builds were done beside the tests.`);
+if (loaded && builds !== undefined)
+  console.log(`${builds} builds were done beside the tests.`);
 if (process.env.GITHUB_STEP_SUMMARY)
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${list}\n`);
+
+if (loaded && builds === undefined)
+  fail("a build beside the tests failed: they ran without it from then on");
 
 const repeated = again(listOf(nights));
 if (repeated.length > 0)
