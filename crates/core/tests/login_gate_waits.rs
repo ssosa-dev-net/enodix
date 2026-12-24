@@ -9,7 +9,7 @@ mod support;
 use std::time::{Duration, Instant, SystemTime};
 
 use enodix_core::credentials::{CredentialProfile, ProfileAuth, Profiles};
-use enodix_core::job::{self, HostState, JobEvent, JobOptions};
+use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep};
 use enodix_core::session::{
     CloseReason, HostWay, JumpUse, LoginMethods, OpenError, OpenOptions, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
@@ -645,25 +645,50 @@ async fn slow_site(device: &TestSshServer, pause: Duration) -> Lab {
     site(&vec![host(device, "frr", ""); 6], &[])
 }
 
+/// A snippet, a file sent and a file fetched.
+fn steps(lab: &Lab) -> [JobStep; 3] {
+    let file = lab.folder("files").join("image.bin");
+    std::fs::write(&file, b"an image").unwrap();
+    [
+        snippet("Check"),
+        JobStep::SendFile {
+            file: file.display().to_string(),
+            destination: "/image.bin".into(),
+            overwrite: false,
+        },
+        JobStep::FetchFile {
+            path: "/image.bin".into(),
+            folder: lab.folder("fetched").display().to_string(),
+            overwrite: false,
+        },
+    ]
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_ends_the_waits_and_gives_the_turn_back() {
     let device = TestSshServer::start_device("r1").await;
     let lab = slow_site(&device, Duration::from_secs(20)).await;
     let manager = support::manager();
-    let plan = lab.plan(&folder("Site"), &snippet("Check"));
-    let mut job = job::start(&manager, plan, JobOptions::default()).unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    job.cancel();
-    let report = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let JobEvent::Finished(report) = job.next().await.unwrap() {
-                return report;
+    for step in steps(&lab) {
+        let before = device.connections();
+        let plan = lab.plan(&folder("Site"), &step);
+        let mut job = job::start(&manager, plan, JobOptions::default()).unwrap();
+        until(|| device.connections() == before + 6).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        job.cancel();
+        let report = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let JobEvent::Finished(report) = job.next().await.unwrap() {
+                    return report;
+                }
             }
+        });
+        let report = report.await.expect("it ends at once");
+        for host in &report.hosts {
+            // Never "not tried": the job was cancelled, and that is what
+            // each host says.
+            assert_eq!(host.state, HostState::Cancelled, "{step:?}");
         }
-    });
-    let report = report.await.expect("it ends at once");
-    for host in &report.hosts {
-        assert_eq!(host.state, HostState::Cancelled);
     }
 
     device.quirks().pause_at(Stage::Login, Duration::ZERO);

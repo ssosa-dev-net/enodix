@@ -339,8 +339,9 @@ impl Fetcher {
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         let permit = tokio::select! {
-            permit = place.taken() => permit,
+            biased;
             () = cancelled(&mut cancel) => None,
+            permit = place.taken() => permit,
         };
         let Some(permit) = permit else {
             return self.finish(host, HostState::Cancelled, None);
@@ -352,8 +353,10 @@ impl Fetcher {
         }
         self.state(HostState::Connecting);
         let opened = tokio::select! {
-            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching") => opened,
+            // The cancel first, as in `HostRunner::run`.
+            biased;
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
+            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching") => opened,
         };
         let (state, fetched) = match opened {
             Ok((ready, said)) => {
