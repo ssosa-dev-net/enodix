@@ -15,8 +15,9 @@
 # There is no wait between the last merge and the tag. What it cannot check,
 # and whoever cuts the release (the maintainer, or an agent on the
 # maintainer's instruction) does: that the lab suite ran on this commit when
-# the lab is reachable and its output, or why it could not run, is on the
-# release's ticket, and that no tag is cut in the middle of a wave.
+# what it checks has changed, with its result file on the release's ticket, or
+# that the release notes say it did not run, and that no tag is cut in the
+# middle of a wave.
 set -euo pipefail
 
 commit=${1:?usage: release-gate.sh <commit> [tag|dry-run]}
