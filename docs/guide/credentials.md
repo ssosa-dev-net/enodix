@@ -449,6 +449,13 @@ your account on this computer; on **Linux**, into your desktop's **Secret
 Service** (GNOME Keyring or KWallet, normally the login keyring). Nothing to
 set up.
 
+The first time you save a password, a passphrase or an enable secret in a
+profile, the app asks where your logins should be kept: in **This computer's
+keychain** or in **The vault…** (below). It asks once, and not if you had
+profiles before this question existed. A copy of the app with a data folder of
+its own (`ENODIX_DATA_DIR`) has its own logins, and asks for itself. **Back** returns to the form and
+chooses nothing.
+
 A profile whose secret is in a secret manager is kept there too, with the
 reference in place of the secret.
 

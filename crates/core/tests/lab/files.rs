@@ -131,8 +131,9 @@ async fn transfer(run: &LabRun, device: &Device) -> Result<String, Stop> {
             if documented(device.platform) == Some(Protocol::Sftp) {
                 return Err(match scp.hint() {
                     Some(hint) => Stop::NotChecked(format!(
-                        "no SFTP: {why}. The app's hint: {hint}. On the lab's cjunos1, paste \
-                         lab/configs/cjunos1-files.set (docs/dev/containerlab.md)"
+                        "the device's SFTP server is off. On the lab's cjunos1, paste \
+                         lab/configs/cjunos1-files.set (docs/dev/containerlab.md)\n\
+                         no SFTP: {why}. The app's hint: {hint}."
                     )),
                     None => Stop::Failed(format!(
                         "no SFTP ({why}) on a device documented as offering it \
@@ -466,8 +467,9 @@ async fn over_scp(
         _ if round.sent(&sent).is_some() => {}
         Some((error, hint)) => {
             return Err(Stop::NotChecked(format!(
-                "{error} The app's hint: {hint}. On the lab's csr1, paste \
-                 lab/configs/csr1-files.cfg (docs/dev/containerlab.md)"
+                "the device's SCP server is off. On the lab's csr1, paste \
+                 lab/configs/csr1-files.cfg (docs/dev/containerlab.md)\n\
+                 {error} The app's hint: {hint}."
             )));
         }
         None => {

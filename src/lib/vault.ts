@@ -35,6 +35,17 @@ export function unlockVault(password: string) {
   return invoke<void>("vault_unlock", { password });
 }
 
+/** Whether to ask where logins should be kept, before a password is stored
+ * (#509): once, and not somebody who has profiles already. */
+export function vaultOffered() {
+  return invoke<boolean>("vault_offered");
+}
+
+/** The user chose the keychain, and is not asked again. */
+export function declineVault() {
+  return invoke<void>("vault_decline");
+}
+
 /** Moves every workspace's profiles and secrets into a new vault: this
  * copy's, not those `otherLogins` counts. */
 export function turnOnVault(password: string, repeated: string) {

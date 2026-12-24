@@ -21,6 +21,8 @@
 # The containerlab suite's lab file holds the lab's addresses and maybe
 # passwords (docs/dev/containerlab.md); only lab/lab.example.yaml is committed.
 /lab/lab.yaml
+# The result file of each run of the suite (it goes on the release's ticket).
+/lab/results/
 # What `containerlab deploy` leaves beside the topology.
 /lab/clab-*/
 /lab/.*.clab.yml.bak
