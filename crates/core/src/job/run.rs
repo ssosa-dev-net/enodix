@@ -728,6 +728,7 @@ struct PatternSources {
     prompt: String,
     privilege_prompt: Option<String>,
     errors: Option<String>,
+    config_end: Option<String>,
     pager: Option<String>,
 }
 
@@ -759,8 +760,11 @@ struct Patterns {
     prompt_line: Regex,
     /// The privilege password question, at the end of the line.
     privilege_prompt: Option<Regex>,
-    /// The platform's error lines, for a snippet that stops at them.
+    /// The platform's error lines, for a snippet that stops at them and a
+    /// backup, which is no configuration if it begins or ends with one.
     errors: Option<Regex>,
+    /// The last line of a whole configuration (#512).
+    config_end: Option<Regex>,
     /// The platform's pager line, as the whole line being shown (#157).
     pager: Option<Regex>,
 }
@@ -788,6 +792,10 @@ impl Patterns {
             },
             errors: match &sources.errors {
                 Some(pattern) => Some(compile(pattern.clone(), "error")?),
+                None => None,
+            },
+            config_end: match &sources.config_end {
+                Some(pattern) => Some(compile(pattern.clone(), "last configuration line")?),
                 None => None,
             },
             pager: match &sources.pager {
@@ -1604,10 +1612,19 @@ impl HostRunner {
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
-        if let Some(error) = only_an_error(&config) {
+        let answer = Answer::of(&config, ignored.as_ref(), &prompt);
+        if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
                 "{command:?} showed only an error, not a configuration: {error:?}"
             ));
+        }
+        if let Some(why) = answer.not_whole(
+            &host.platform,
+            patterns.config_end.as_ref(),
+            backup.config_min_lines,
+            &super::masking_of(&host.work),
+        ) {
+            return Err(format!("{command:?} {why}; nothing was backed up"));
         }
         let Some((store, workspace)) = &self.configs else {
             unreachable!("a config backup starts only with a store and a workspace id")
@@ -1649,7 +1666,14 @@ impl HostRunner {
             platform: host.platform.clone(),
             prompt: work.prompt.clone(),
             privilege_prompt: work.privilege_prompt.clone(),
-            errors: work.error_patterns.clone(),
+            errors: match &work.backup {
+                Some(backup) => backup.error_patterns.clone(),
+                None => work.error_patterns.clone(),
+            },
+            config_end: work
+                .backup
+                .as_ref()
+                .and_then(|backup| backup.config_end.clone()),
             pager: work.pace.pager.clone(),
         })
     }
@@ -2375,24 +2399,117 @@ fn said_after(shown: &str, command: &str) -> String {
         .join(" ")
 }
 
-/// The device's error, when `config` (what the show-config command showed)
-/// is nothing but one: every line a `%` message, or the `^` marker IOS
-/// puts above one. Such a text is never a configuration.
-fn only_an_error(config: &str) -> Option<String> {
-    let lines: Vec<&str> = config
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let messages: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with('%'))
-        .collect();
-    let all = lines
-        .iter()
-        .all(|line| line.starts_with('%') || line.chars().all(|c| c == '^'));
-    (all && !messages.is_empty()).then(|| messages.join(" "))
+/// The lines of what the show-config command showed that count when asking
+/// whether it is a configuration (#512): trimmed, without blank and ignored
+/// ones (the time and load some devices put above every answer), and without
+/// the log messages a device showed after it (a console logs to itself, and
+/// holds a message back until the output ends) with the prompt drawn again.
+struct Answer<'a> {
+    lines: Vec<&'a str>,
+    /// With those log messages: every line is a `%` message.
+    all_messages: Option<String>,
+}
+
+impl<'a> Answer<'a> {
+    /// An answer of at most this many lines and bytes is quoted in the
+    /// reason it is refused for, the secrets the app knows masked: any
+    /// longer, it is likelier a configuration than a message.
+    const QUOTED: (usize, usize) = (3, 200);
+
+    fn of(config: &'a str, ignored: Option<&Regex>, prompt: &str) -> Self {
+        let mut lines: Vec<&str> = config
+            .lines()
+            .filter(|line| !ignored.is_some_and(|ignored| ignored.is_match(line)))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let said = || lines.iter().filter(|line| !is_marker(line)).copied();
+        let all_messages = (said().next().is_some() && said().all(|line| line.starts_with('%')))
+            .then(|| said().collect::<Vec<_>>().join(" "));
+        while lines
+            .last()
+            .is_some_and(|line| *line == prompt.trim() || log_message(line))
+        {
+            lines.pop();
+        }
+        Self {
+            lines,
+            all_messages,
+        }
+    }
+
+    /// The device's error, when the answer is one: every line a `%`
+    /// message, or the `^` marker devices put above one; or its first or
+    /// last line (markers aside) one the platform's error patterns
+    /// (`errors`) match. A line further in is never taken for an error: a
+    /// banner may hold any text.
+    fn refusal(&self, errors: Option<&Regex>) -> Option<String> {
+        if let Some(messages) = &self.all_messages {
+            return Some(messages.clone());
+        }
+        let mut said = self.lines.iter().filter(|line| !is_marker(line));
+        let first = said.next()?;
+        [first, said.next_back().unwrap_or(first)]
+            .into_iter()
+            .find(|line| errors.is_some_and(|errors| errors.is_match(line)))
+            .map(|line| line.to_string())
+    }
+
+    /// Why the answer is no whole configuration of `platform`, if it is not
+    /// (follows the command): its last line is not one `end` matches, or it
+    /// has fewer than `least` lines.
+    fn not_whole(
+        &self,
+        platform: &str,
+        end: Option<&Regex>,
+        least: Option<usize>,
+        masking: &MaskRules,
+    ) -> Option<String> {
+        let count = self.lines.len();
+        let text = self.lines.join("\n");
+        let showed = match count {
+            0 => return Some("showed no line of a configuration".to_string()),
+            1 => "showed 1 line".to_string(),
+            _ => format!("showed {count} lines"),
+        };
+        let showed = if count <= Self::QUOTED.0 && text.len() <= Self::QUOTED.1 {
+            let masked = crate::configs::mask_config(&text, masking).text;
+            format!("showed only {:?}", masked.trim().replace('\n', " "))
+        } else {
+            showed
+        };
+        if let Some(end) = end {
+            if !self.lines.last().is_some_and(|last| end.is_match(last)) {
+                return Some(format!(
+                    "{showed} and stopped before the end of the configuration: the last line of one matches {:?} (config_end of the platform {platform})",
+                    end.as_str()
+                ));
+            }
+        }
+        if let Some(least) = least.filter(|least| count < *least) {
+            return Some(format!(
+                "{showed}: a configuration has at least {least} lines (config_min_lines of the platform {platform})"
+            ));
+        }
+        None
+    }
+}
+
+/// Whether `line` is the `^` marker that points at a refused word.
+fn is_marker(line: &str) -> bool {
+    line.chars().all(|c| c == '^')
+}
+
+/// Whether `line` is a log message as Cisco's and Arista's devices show it
+/// (`*Dec 23 10:00:00.123: %LINK-3-UPDOWN: Interface ...`).
+fn log_message(line: &str) -> bool {
+    static MESSAGE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    MESSAGE
+        .get_or_init(|| {
+            Regex::new(r"(^|\s)%[A-Z][A-Z0-9_]*(-[A-Z0-9_]+)*-[0-7]-[A-Z0-9_]+:")
+                .expect("a valid pattern")
+        })
+        .is_match(line)
 }
 
 /// Why a host stopped at the line `found`, which the device printed after

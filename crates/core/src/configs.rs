@@ -54,7 +54,12 @@ pub const VERSION_EXTENSION: &str = "txt";
 pub enum SaveOutcome {
     /// The configuration changed (or is the host's first): kept as
     /// `version`.
-    Saved { version: String },
+    Saved {
+        version: String,
+        /// Set when it is far smaller than the version before it (#512).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shrunk: Option<Shrunk>,
+    },
     /// The configuration is the same as the latest version, `version`,
     /// apart from ignored lines: nothing was written.
     Unchanged { version: String },
@@ -64,8 +69,42 @@ impl SaveOutcome {
     /// The version that holds the configuration now.
     pub fn version(&self) -> &str {
         match self {
-            Self::Saved { version } | Self::Unchanged { version } => version,
+            Self::Saved { version, .. } | Self::Unchanged { version } => version,
         }
+    }
+}
+
+/// How much smaller a new version is than the one before it, when it is far
+/// smaller (#512): kept all the same, but worth a look, as an answer that is
+/// no whole configuration may pass for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shrunk {
+    /// The lines of the version before, blank ones aside.
+    pub from: usize,
+    /// The lines of the new one.
+    pub to: usize,
+}
+
+impl Shrunk {
+    /// A smaller difference in lines is never far smaller: a short
+    /// configuration halves easily.
+    const LEAST: usize = 10;
+
+    /// `Some` when `after` has less than half the lines of `before`.
+    fn between(before: &str, after: &str) -> Option<Self> {
+        let count = |text: &str| text.lines().filter(|line| !line.trim().is_empty()).count();
+        let (from, to) = (count(before), count(after));
+        (to * 2 < from && from - to >= Self::LEAST).then_some(Self { from, to })
+    }
+}
+
+impl std::fmt::Display for Shrunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "far smaller than the version before it: {} lines, was {}",
+            self.to, self.from
+        )
     }
 }
 
@@ -584,6 +623,7 @@ impl ConfigStore {
         let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut now = (self.clock.0)();
+        let mut shrunk = None;
         if let Some((latest, at)) = version_entries(&folder)?.into_iter().next() {
             // A clock set back never puts a new version before the newest.
             now = now.max(at);
@@ -596,6 +636,7 @@ impl ConfigStore {
                 let _ = crate::private::write(&folder.join(UNCHANGED_NOTE), stamp_of(now));
                 return Ok(SaveOutcome::Unchanged { version: latest });
             }
+            shrunk = Shrunk::between(&kept, text);
         }
         crate::private::make_folders(&folder).map_err(io_error(&folder))?;
         let stamp = stamp_of(now);
@@ -620,7 +661,7 @@ impl ConfigStore {
             }
             _ => {}
         }
-        Ok(SaveOutcome::Saved { version })
+        Ok(SaveOutcome::Saved { version, shrunk })
     }
 
     /// Removes the versions of `host` that `retention` no longer keeps:

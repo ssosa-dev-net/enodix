@@ -1161,6 +1161,45 @@ async fn a_host_stops_at_the_first_error_the_device_prints_and_is_sent_nothing_m
     assert!(kept.contains("fine") && kept.contains("third"), "{kept}");
 }
 
+/// A login that may not run the command (a TACACS+ server that no longer
+/// allows it, a role without it) is refused at the first line: the host does
+/// not end as done with none of the change made (#512).
+#[tokio::test]
+async fn a_refusal_for_lack_of_rights_stops_a_host_at_its_first_line() {
+    for (platform, answer) in [
+        ("ios", "Command authorization failed."),
+        ("ios", "% Authorization failed."),
+        ("nxos", "% Permission denied for the role"),
+        (
+            "nxos",
+            "Error: AAA authorization failed AAA_AUTHOR_STATUS_METHOD=17(0x11)",
+        ),
+        ("eos", "% Authorization denied for command 'configure'"),
+    ] {
+        let server = TestSshServer::start_device("r1").await;
+        for line in ["configure", "interface", "shutdown", "end", "write"] {
+            server.set_answer(line, &format!("{answer}\n"));
+        }
+        let (_temp, workspace) = workspace(&[
+            ("_folder.yaml", "credential_profile: lab\n".into()),
+            ("r1.yaml", device_on(&server, platform, "")),
+            (
+                "_snippets.yaml",
+                "Shut: |\n  configure terminal\n  interface Ethernet1\n  shutdown\n  end\n  write memory\n"
+                    .into(),
+            ),
+        ]);
+        let store = store(&workspace, &[profile("lab", USERNAME)]);
+        let planned = plan(&workspace, &store, &folder(""), &snippet("Shut", &[]));
+        let (report, _) = run(&support::manager(), planned).await;
+        let reason = failure(&report, "r1.yaml");
+        assert!(reason.contains("line 1 of 5"), "{platform}: {reason}");
+        assert!(reason.contains(answer), "{platform}: {reason}");
+        let output = &result(&report, "r1.yaml").output;
+        assert!(!output.contains("interface Ethernet1"), "{output}");
+    }
+}
+
 /// With "carry on after errors" every line is sent, errors or not.
 #[tokio::test]
 async fn carrying_on_after_errors_sends_every_line() {

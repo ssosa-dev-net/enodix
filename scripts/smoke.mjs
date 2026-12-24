@@ -24223,6 +24223,28 @@ async function editInventory({
   );
   step("a platform definition added a secret pattern, and reset removed it");
 
+  // What a whole configuration looks like (#512): built in for eos, and
+  // changed in the form as the rest.
+  await clickOn(`${platformRow("eos")} [data-platform-action=edit]`);
+  await until("the eos form", formOpen);
+  const endField = await evaluate(
+    `document.querySelector(${JSON.stringify(`${platformForm} [name=platform-config-end]`)})?.value ?? null`,
+  );
+  if (endField !== "^end$")
+    fail(`eos's end of a configuration shows ${JSON.stringify(endField)}`);
+  await fillForm({ "platform-config-min-lines": "6" }, platformForm);
+  await until("the least number of lines in the platforms file", () =>
+    /eos:\n {2}config_min_lines: ['"]?6['"]?\n/.test(
+      contents(platformsFile) ?? "",
+    ),
+  );
+  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await until(
+    "the least number of lines gone with the reset",
+    () => !contents(platformsFile)?.includes("eos:"),
+  );
+  step("a platform definition says what a whole configuration looks like");
+
   // A pattern that cannot be used is refused, and the file stays.
   const before = contents(platformsFile);
   await clickOn(`${platformsDialog} [data-platform-action=new]`);
