@@ -1,0 +1,189 @@
+//! What is sent to devices outside a session's own log, in the record of the
+//! log folder (#495): a job run began, a host of it ended, it ended, it was
+//! deleted; a snippet's steps started; a paste was confirmed; a script was
+//! let into sessions and sent lines; an approval was given or taken back.
+//!
+//! They are lines of the one record the logs have ([`super::integrity`]):
+//! the same chain of hashes, the same copies, the same syslog server. So
+//! nothing here waits for the disk or for a server, and a job or a paste
+//! goes on when its line cannot be written; the line then waits as a log's
+//! does, and the day's activity says so.
+//!
+//! **What a line never holds** is output, text sent or a secret: only names,
+//! counts and digests. Why a host failed can quote what the device said, so
+//! that is left to the run's own description, whose hash is in the line of
+//! the run's end.
+//!
+//! **No setting turns it off.** Whether a session is logged is a host's
+//! setting, which others who write the workspace can change; what is sent to
+//! a device is recorded whatever that says.
+//!
+//! **Which log folder** is that of the logs at the moment: the user's, else
+//! the one the open workspace suggests if that is approved, else the app's
+//! own. A job takes it once, as it begins, so all lines of a run are in one
+//! chain; the run keeps which ([`crate::job::results::RunRecord`]).
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::integrity::{self, By, Entry, Event, Outside, RECORD_FOLDER};
+use super::root::{choose, Suggested};
+use super::LogFolder;
+use crate::approvals::{ApprovalKind, Approvals};
+use crate::job::results::Operator;
+use crate::workspace::Workspace;
+
+/// Where what is done is recorded. Clones are the same: what one is told
+/// applies to all. The default one records nothing until [`Self::start`].
+///
+/// What is handed to [`Self::start`] is held as long as a clone lives.
+#[derive(Clone, Default)]
+pub struct ActionRecord(Arc<Mutex<Option<Place>>>);
+
+/// What it takes to know the log folder of now.
+#[derive(Clone)]
+struct Place {
+    /// The app's own log folder.
+    own: LogFolder,
+    app_version: String,
+    /// The folder the user chose; empty: none.
+    preference: String,
+    /// What the open workspace suggests.
+    suggested: Option<Suggested>,
+    approvals: Approvals,
+}
+
+impl fmt::Debug for ActionRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ActionRecord")
+    }
+}
+
+impl ActionRecord {
+    /// Records from now on in `own`, the app's own log folder, or in the one
+    /// chosen instead of it ([`Self::set_preference`],
+    /// [`Self::set_workspace`]), as done with the app version `app_version`.
+    /// `approvals` say whether a folder a workspace suggests may be used.
+    pub fn start(&self, own: LogFolder, app_version: &str, approvals: Approvals) {
+        *self.lock() = Some(Place {
+            own,
+            app_version: app_version.to_owned(),
+            preference: String::new(),
+            suggested: None,
+            approvals,
+        });
+    }
+
+    /// The log folder the user chose is `folder` now (empty: none).
+    pub fn set_preference(&self, folder: &str) {
+        if let Some(place) = self.lock().as_mut() {
+            folder.clone_into(&mut place.preference);
+        }
+    }
+
+    /// The open workspace is `workspace` now, or as it is now.
+    pub fn set_workspace(&self, workspace: Option<&Workspace>) {
+        if let Some(place) = self.lock().as_mut() {
+            place.suggested = workspace.and_then(Suggested::by);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Place>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The log folder what is done now is recorded in; `None` if nothing is.
+    pub fn folder(&self) -> Option<PathBuf> {
+        Some(self.now()?.root)
+    }
+
+    /// The record of the log folder of now; `None` if nothing is recorded.
+    pub(crate) fn now(&self) -> Option<Chain> {
+        // Not under the lock: the approvals are a file.
+        let place = self.lock().clone()?;
+        let to = place.own.outside();
+        let own = place.own.root();
+        let root = choose(own, &place.preference, place.suggested, &place.approvals).folder;
+        Some(Chain {
+            root,
+            to,
+            app_version: place.app_version,
+        })
+    }
+
+    /// Records what `entry` makes of who does it, if anything is recorded.
+    pub(crate) fn keep(&self, entry: impl FnOnce(By) -> Entry) {
+        if let Some(chain) = self.now() {
+            let by = chain.by();
+            chain.keep([entry(by)]);
+        }
+    }
+
+    /// Records that an approval of `kind` was given or taken back.
+    pub(crate) fn keep_approval(
+        &self,
+        approval: ApprovalKind,
+        given: bool,
+        covers: serde_json::Map<String, serde_json::Value>,
+    ) {
+        self.keep(|by| Entry::Approval {
+            given,
+            approval,
+            by,
+            covers,
+        });
+    }
+}
+
+/// The record of one log folder.
+#[derive(Debug, Clone)]
+pub(crate) struct Chain {
+    root: PathBuf,
+    to: Outside,
+    app_version: String,
+}
+
+impl Chain {
+    /// Its log folder.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.root
+    }
+
+    /// This user on this computer.
+    pub(crate) fn by(&self) -> By {
+        Operator::here(&self.app_version).into()
+    }
+
+    /// The record of the log folder `folder`, if there still is one; else
+    /// this one. It looks at the disk.
+    pub(crate) fn or_of(self, folder: &str) -> Self {
+        let root = Path::new(folder);
+        if root != self.root && root.is_absolute() && root.join(RECORD_FOLDER).is_dir() {
+            return Self {
+                root: root.to_path_buf(),
+                ..self
+            };
+        }
+        self
+    }
+
+    /// Hands in `entries`, which happened now; never waits for the disk.
+    pub(crate) fn keep(&self, entries: impl IntoIterator<Item = Entry>) {
+        let now = chrono::Local::now();
+        let entries = entries.into_iter();
+        let events = entries.map(|entry| (now, Event::Entry(entry))).collect();
+        integrity::record(&self.root, events, self.to.clone());
+    }
+}
+
+impl From<Operator> for By {
+    fn from(operator: Operator) -> Self {
+        Self {
+            user: operator.user,
+            computer: operator.computer,
+            app_version: operator.app_version,
+            user_from_environment: operator.user_from_environment,
+        }
+    }
+}

@@ -198,7 +198,9 @@ already finished keep their results.
 
 Each device gets its own headless session, opened the way a terminal opens
 one: its credential profile, its jump hosts, its legacy-crypto setting. Your
-open terminals are not touched, and job sessions are not logged.
+open terminals are not touched, and job sessions are not logged. That the job
+ran, on which devices and how each of them ended is in
+[the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
 
 On each device a job:
 
@@ -405,6 +407,11 @@ From a run you can:
   or wraps it over several lines; a device that does not echo shows
   nothing to hide, and its output is left as it is.
 - **Delete…**: remove the run from disk.
+
+**Preferences → Session logs → Check the logs** says whether a run is still as it
+was kept: the hash of each output file and of the run's description is in
+[the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
+A file you change here, or a run you delete by hand on the disk, is named there.
 
 Output can contain whatever the device printed, passwords and keys included.
 Nothing is encrypted, and nothing is deleted for you unless you ask for it

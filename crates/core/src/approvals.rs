@@ -65,12 +65,14 @@
 //! ones included, and takes them back.
 
 mod list;
+mod recorded;
 mod store;
 
 pub use list::{
     ApprovalFileError, ApprovalKind, ApprovalList, ApprovalNames, Covered, KeptApproval,
     KeptApprovals, TakeBackError, TakenBack, UnknownApprovals,
 };
+pub(crate) use recorded::Recorded;
 pub(crate) use store::{ApprovalFile, Document};
 
 use std::io;
@@ -78,6 +80,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::logging::ActionRecord;
 use crate::platform::{PlatformDefinition, PlatformInUse, PlatformSource};
 use crate::workspace::{EditError, PlatformSave, Workspace};
 
@@ -327,6 +330,15 @@ impl Approvals {
         Self {
             file: ApprovalFile::in_memory(),
         }
+    }
+
+    /// The same approvals, each one given or taken back through this handle
+    /// (and its clones) told to `record` (#495).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        let kinds = ApprovalKind::in_approvals_file();
+        self.file = self.file.with_record(Recorded::new(record, kinds));
+        self
     }
 
     /// What is approved now; nothing when the file cannot be read.

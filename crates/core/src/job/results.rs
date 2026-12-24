@@ -18,8 +18,16 @@
 //! the script alone (id [`super::SCRIPT_OUTPUT`], its output in
 //! `output/script.txt`, its exit status), and its `targets` the hosts it
 //! ran for.
+//!
+//! **The record** (#495). A run folder is plain files the user can change, so
+//! what a run did is also told, as it happens, to the record of the log
+//! folder ([`crate::logging::ActionRecord`], [`RunStore::with_record`]): that
+//! it began, each host's end with the hash of its output file, the run's end
+//! with the hash of its description, and that it was deleted.
+//! [`crate::logging::check_logs`] then names a run that was changed or is
+//! missing. A run's description says where its record is ([`RunRecord`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -27,14 +35,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, SentFile,
-    SCRIPT_OUTPUT,
+    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, ScriptRun,
+    SentFile, SCRIPT_OUTPUT,
 };
+use crate::activity::run_text;
 use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
+use crate::logging::{
+    hex, ActionRecord, By, Chain, Entry, JobHostName, JobResult, KeptFile, WhyDeleted,
+};
 use crate::workspace::HostId;
 
 pub mod by_age;
@@ -51,6 +64,10 @@ pub const RUNNING_FILE: &str = ".running.lock";
 pub const OUTPUT_FOLDER: &str = "output";
 /// How many matching lines a search shows per host (it counts them all).
 pub const MAX_FOUND_LINES: usize = 100;
+/// How many bytes of hosts one line of the record names: few enough that the
+/// line is one message at a syslog server (but over UDP, where a message is
+/// smaller).
+const HOSTS_A_LINE: usize = 4_000;
 
 /// A kept run, as its description says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,13 +131,28 @@ pub struct StoredRun {
     /// recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_store: Option<GitOutcome>,
+    /// Where the record tells of it (#495). `None` for a run kept before
+    /// that, or by a store that has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<RunRecord>,
+}
+
+/// Which lines of which record are about a run (#495).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    /// The log folder the record is in. That the run was deleted is told
+    /// there too, wherever logs go by then.
+    pub log_folder: String,
+    /// The run's own id there: two computers that log to one folder can each
+    /// have a run of the same workspace that began in the same second.
+    pub id: String,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
 /// a record of a run, a snippet's steps or a group paste holds so that it
-/// can be told apart from another operator's on a shared workspace. It is
-/// attribution, not evidence: the files it is kept in can be changed by the
-/// user and by any script job (#363).
+/// can be told apart from another operator's on a shared workspace. In those
+/// files it is attribution, not evidence: they can be changed by the user and
+/// by any script job (#363). The record of the log folder has it too (#495).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operator {
     /// The operating system account the app runs as, asked of the system
@@ -332,6 +364,8 @@ pub struct RunStore {
     app_version: String,
     /// The schedule every run begun here names (#329).
     schedule: Option<String>,
+    /// Where the runs are recorded (#495).
+    record: ActionRecord,
     active: Active,
     listed: Listed,
 }
@@ -397,6 +431,7 @@ impl RunStore {
             root: root.into(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             schedule: None,
+            record: ActionRecord::default(),
             active: Active::default(),
             listed: Listed::default(),
         }
@@ -418,6 +453,56 @@ impl RunStore {
         self
     }
 
+    /// The same store, telling `record` of the runs it keeps and deletes
+    /// (#495).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        self.record = record;
+        self
+    }
+
+    /// The record to tell of a run that begins now, and what the run keeps of
+    /// it.
+    fn record_now(&self) -> Option<(Chain, RunRecord)> {
+        let chain = self.record.now()?;
+        let record = RunRecord {
+            log_folder: chain.folder().to_string_lossy().into_owned(),
+            id: uuid::Uuid::new_v4().simple().to_string(),
+        };
+        Some((chain, record))
+    }
+
+    /// The store's folder, as the record names it.
+    pub(crate) fn full_root(&self) -> String {
+        std::path::absolute(&self.root)
+            .unwrap_or_else(|_| self.root.clone())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// The folders of the runs of every workspace, by
+    /// `<workspace id>/<run id>`. Links are not followed.
+    pub(crate) fn folders(&self) -> BTreeMap<String, PathBuf> {
+        let below = |folder: &Path| {
+            let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+            entries
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        entry.path(),
+                    )
+                })
+                .filter(|(name, _)| is_plain_name(name))
+                .collect::<Vec<_>>()
+        };
+        let runs = |(workspace, folder): (String, PathBuf)| {
+            let runs = below(&folder).into_iter();
+            runs.map(move |(run, folder)| (format!("{workspace}/{run}"), folder))
+        };
+        below(&self.root).into_iter().flat_map(runs).collect()
+    }
+
     /// Keeps a run that did not run at all (#329), for `reason`: a
     /// scheduled run whose logins nobody can unlock, or whose plan is no
     /// longer the one reviewed. It is listed like any other run, ended when
@@ -436,6 +521,7 @@ impl RunStore {
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
         let (id, folder) = create_unused(&parent, &stamp).map_err(io_error(&parent))?;
         let at = now();
+        let recorded = self.record_now();
         let run = StoredRun {
             id: id.clone(),
             workspace: workspace.to_string(),
@@ -454,10 +540,21 @@ impl RunStore {
             not_run: Some(reason.to_string()),
             logins: Vec::new(),
             git_store: None,
+            record: recorded.as_ref().map(|(_, record)| record.clone()),
         };
-        if let Err(error) = write_description(&folder, &run) {
+        let description = write_description(&folder, &run).inspect_err(|_| {
             let _ = fs::remove_dir_all(&folder);
-            return Err(error);
+        })?;
+        if let Some((chain, record)) = recorded {
+            chain.keep([Entry::JobNotRun {
+                id: record.id,
+                run: name_of(&run),
+                by: by(&run, &chain),
+                folder: self.full_root(),
+                what: run_text(&run.step, &run.target),
+                schedule: run.schedule,
+                description,
+            }]);
         }
         Ok(id)
     }
@@ -563,6 +660,7 @@ impl RunStore {
                 Vec::new(),
             ),
         };
+        let recorded = self.record_now();
         let run = StoredRun {
             id,
             workspace: workspace.to_string(),
@@ -594,6 +692,7 @@ impl RunStore {
             not_run: None,
             logins: Vec::new(),
             git_store: None,
+            record: recorded.as_ref().map(|(_, record)| record.clone()),
         };
         let mut recorder = RunRecorder {
             folder,
@@ -606,6 +705,8 @@ impl RunStore {
             pending: BTreeMap::new(),
             pending_bytes: 0,
             files: BTreeMap::new(),
+            chain: None,
+            settled: HashSet::new(),
         };
         for host in &recorder.run.hosts {
             let path = recorder.folder.join(&host.file);
@@ -615,6 +716,16 @@ impl RunStore {
             crate::private::write(&path, "").map_err(io_error(&path))?;
         }
         recorder.save()?;
+        if let Some((chain, record)) = recorded {
+            chain.keep(began(
+                &recorder.run,
+                plan,
+                record.id,
+                self.full_root(),
+                &chain,
+            ));
+            recorder.chain = Some(chain);
+        }
         Ok(recorder)
     }
 
@@ -837,12 +948,31 @@ impl RunStore {
     }
 
     /// Deletes the run `run` from disk, output and all; refused while it
-    /// runs.
+    /// runs. It is no run any more once this began to delete it, so an error
+    /// after that says what is left of it; the next deletion by age finishes
+    /// it ([`Self::delete_older_than`]).
     pub fn delete(&self, workspace: &str, run: &str) -> Result<(), ResultsError> {
-        let folder = self.run_folder(workspace, run)?;
-        let active = held(&self.active);
-        self.refuse_running(&active, workspace, run)?;
-        fs::remove_dir_all(&folder).map_err(io_error(&folder))
+        let aside = self.set_aside(workspace, run, WhyDeleted::User)?;
+        fs::remove_dir_all(&aside).map_err(io_error(&aside))
+    }
+
+    /// Tells the record that a run of `workspace` was deleted for `why`; `was`
+    /// is what its description said, if it could be read.
+    fn tell_deleted(&self, workspace: &str, run: &str, was: Option<StoredRun>, why: WhyDeleted) {
+        let Some(chain) = self.record.now() else {
+            return;
+        };
+        let record = was.and_then(|run| run.record);
+        let chain = match &record {
+            Some(record) => chain.or_of(&record.log_folder),
+            None => chain,
+        };
+        chain.keep([Entry::RunDeleted {
+            id: record.map(|record| record.id),
+            run: format!("{workspace}/{run}"),
+            by: chain.by(),
+            why,
+        }]);
     }
 
     fn refuse_running(
@@ -970,6 +1100,11 @@ pub struct RunRecorder {
     /// The output files of the hosts still running, kept open while they
     /// run (at most as many as run at once), and how much each was given.
     files: BTreeMap<String, OutputFile>,
+    /// The record the run is told to (#495); one, whatever is chosen while it
+    /// runs.
+    chain: Option<Chain>,
+    /// The hosts that ended with their whole output in their files.
+    settled: HashSet<HostId>,
 }
 
 /// A host's output file while its run is recorded.
@@ -977,8 +1112,9 @@ pub struct RunRecorder {
 struct OutputFile {
     /// Open for appending while the host runs.
     open: Option<fs::File>,
-    /// The bytes appended to it.
+    /// The bytes appended to it, and their SHA-256 so far.
     written: usize,
+    hash: Sha256,
     /// A write failed: the file is written whole at the end.
     failed: bool,
 }
@@ -1039,13 +1175,14 @@ impl RunRecorder {
                     }
                 }
                 // A host that has ended writes its last output and lets
-                // its file go.
+                // its file go: no more of it comes.
                 let written = match ended {
                     Some(file) => {
                         let written = self.write_pending(&file);
                         if let Some(output) = self.files.get_mut(&file) {
                             output.open = None;
                         }
+                        self.settle(host);
                         written
                     }
                     None => Ok(()),
@@ -1104,18 +1241,29 @@ impl RunRecorder {
                     if result.facts.is_some() {
                         self.run.facts.clone_from(&result.facts);
                     }
+                    // The record has the hash of what it holds.
+                    if self.settled.contains(&result.id) {
+                        continue;
+                    }
                     let whole = files
                         .get(&entry.file)
                         .is_some_and(|file| !file.failed && file.written == result.output.len())
                         || (result.output.is_empty() && !files.contains_key(&entry.file));
-                    if whole {
-                        continue;
+                    let mut kept = true;
+                    if !whole {
+                        // The whole output again: a piece was not kept.
+                        let path = self.folder.join(&entry.file);
+                        if let Err(error) = crate::private::write(&path, &result.output) {
+                            first_error.get_or_insert(io_error(&path)(error));
+                            kept = false;
+                        }
                     }
-                    // The whole output again: a piece was not kept.
-                    let path = self.folder.join(&entry.file);
-                    if let Err(error) = crate::private::write(&path, &result.output) {
-                        first_error.get_or_insert(io_error(&path)(error));
-                    }
+                    let output = kept.then(|| KeptFile {
+                        file: entry.file.clone(),
+                        size: result.output.len() as u64,
+                        sha256: hex(Sha256::digest(&result.output)),
+                    });
+                    tell_ended(self.chain.as_ref(), &self.run, &result.id, output);
                 }
                 drop(files);
                 if report.file.is_some() {
@@ -1132,12 +1280,41 @@ impl RunRecorder {
                 self.run.ended = Some(now());
                 let saved = self.save();
                 self.release();
+                let (description, saved) = match saved {
+                    Ok(description) => (Some(description), Ok(())),
+                    Err(error) => (None, Err(error)),
+                };
+                if let (Some(chain), Some(record)) = (&self.chain, &self.run.record) {
+                    chain.keep([ended_as(&self.run, record.id.clone(), description)]);
+                }
                 match first_error {
                     Some(error) => Err(error),
                     None => saved,
                 }
             }
         }
+    }
+
+    /// The host `id` has ended: tells the record, with the hash of its output
+    /// file. Not yet if a piece of that could not be written, as it is written
+    /// whole at the run's end; nor for a script, whose exit status comes with
+    /// that.
+    fn settle(&mut self, id: &HostId) {
+        let Some(host) = self.run.host(id) else {
+            return;
+        };
+        let nothing = OutputFile::default();
+        let output = self.files.get(&host.file).unwrap_or(&nothing);
+        if output.failed || self.run.step.runs_script() || self.settled.contains(id) {
+            return;
+        }
+        let kept = KeptFile {
+            file: host.file.clone(),
+            size: output.written as u64,
+            sha256: hex(output.hash.clone().finalize()),
+        };
+        self.settled.insert(id.clone());
+        tell_ended(self.chain.as_ref(), &self.run, id, Some(kept));
     }
 
     /// Writes what changed if nothing was written for [`SAVE_EVERY`] (or
@@ -1189,6 +1366,7 @@ impl RunRecorder {
         match written {
             Ok(()) => {
                 output.written += text.len();
+                output.hash.update(&text);
                 Ok(())
             }
             Err(error) => {
@@ -1211,26 +1389,154 @@ impl RunRecorder {
     }
 
     /// Writes the description (whole, so that it is never read half
-    /// written).
-    fn save(&mut self) -> Result<(), ResultsError> {
+    /// written); what was written.
+    fn save(&mut self) -> Result<KeptFile, ResultsError> {
         self.saved = Instant::now();
         self.unsaved = false;
         write_description(&self.folder, &self.run)
     }
 }
 
+/// `run` as the record names it.
+fn name_of(run: &StoredRun) -> String {
+    format!("{}/{}", run.workspace, run.id)
+}
+
+/// Who runs `run`, as its description says.
+fn by(run: &StoredRun, chain: &Chain) -> By {
+    run.operator
+        .clone()
+        .map_or_else(|| chain.by(), Operator::into)
+}
+
+/// What the record is told as `run` of `plan` begins, kept in the store's
+/// `folder`: the run and its hosts, as many lines as they take.
+fn began(run: &StoredRun, plan: &JobPlan, id: String, folder: String, chain: &Chain) -> Vec<Entry> {
+    let mut lines: Vec<Vec<JobHostName>> = vec![Vec::new()];
+    let mut bytes = 0;
+    for host in &plan.hosts {
+        let host = JobHostName {
+            id: host.id.to_string(),
+            name: host.name.clone(),
+            address: host.address.clone(),
+        };
+        // With the names of the fields.
+        let size = host.id.len() + host.name.len() + host.address.len() + 40;
+        if bytes > 0 && bytes + size > HOSTS_A_LINE {
+            lines.push(Vec::new());
+            bytes = 0;
+        }
+        bytes += size;
+        lines.last_mut().expect("there is one").push(host);
+    }
+    let mut hosts = lines.into_iter();
+    let script = plan.script.as_ref().and_then(|script| match &script.run {
+        ScriptRun::File(file) => fs::read(file).ok(),
+        ScriptRun::Module(_) => None,
+    });
+    let first = Entry::JobStarted {
+        id: id.clone(),
+        run: name_of(run),
+        by: by(run, chain),
+        folder,
+        what: run_text(&run.step, &run.target),
+        digest: plan.review_digest(),
+        schedule: run.schedule.clone(),
+        script_sha256: script.map(|script| hex(Sha256::digest(script))),
+        count: plan.hosts.len(),
+        skipped: plan.skipped.len(),
+        hosts: hosts.next().unwrap_or_default(),
+    };
+    let more = hosts.map(|hosts| Entry::JobHosts {
+        id: id.clone(),
+        run: name_of(run),
+        hosts,
+    });
+    std::iter::once(first).chain(more).collect()
+}
+
+/// Tells the record in `chain`, if there is one, that the host `id` of `run`
+/// came to its last state, with its `output` as it is kept.
+fn tell_ended(chain: Option<&Chain>, run: &StoredRun, id: &HostId, output: Option<KeptFile>) {
+    let (Some(chain), Some(record), Some(host)) = (chain, &run.record, run.host(id)) else {
+        return;
+    };
+    let Some(result) = result_of(&host.state) else {
+        return;
+    };
+    chain.keep([Entry::JobHost {
+        id: record.id.clone(),
+        run: name_of(run),
+        host: host.id.to_string(),
+        name: host.name.clone(),
+        address: host.address.clone(),
+        result,
+        started: host.started.clone(),
+        ended: host.ended.clone(),
+        sent_digest: host.sent_digest.clone(),
+        exit_status: host.exit_status,
+        output,
+    }]);
+}
+
+/// What a host in `state` came to; `None` while it has not ended.
+fn result_of(state: &HostState) -> Option<JobResult> {
+    Some(match state {
+        HostState::Done => JobResult::Done,
+        HostState::AlreadyThere => JobResult::AlreadyThere,
+        HostState::Failed { .. } => JobResult::Failed,
+        HostState::NotTried { .. } => JobResult::NotTried,
+        HostState::Cancelled => JobResult::Cancelled,
+        HostState::Waiting
+        | HostState::WaitingForPort { .. }
+        | HostState::Connecting
+        | HostState::Running => return None,
+    })
+}
+
+/// What the record is told of the end of `run`, whose `description` is not
+/// written any more.
+fn ended_as(run: &StoredRun, id: String, description: Option<KeptFile>) -> Entry {
+    let count = |wanted: &[JobResult]| {
+        let ended = run.hosts.iter().filter_map(|host| result_of(&host.state));
+        ended.filter(|result| wanted.contains(result)).count()
+    };
+    let sent_file = run.file.as_ref().and_then(|file| {
+        Some(KeptFile {
+            file: file.name.clone(),
+            size: file.size,
+            sha256: file.hashes.as_ref()?.sha256.clone(),
+        })
+    });
+    Entry::JobEnded {
+        id,
+        run: name_of(run),
+        done: count(&[JobResult::Done, JobResult::AlreadyThere]),
+        failed: count(&[JobResult::Failed]),
+        not_tried: count(&[JobResult::NotTried]),
+        cancelled: count(&[JobResult::Cancelled]),
+        sent_file,
+        description,
+    }
+}
+
 /// Writes `run`'s description into its `folder`, whole (a temporary file
-/// renamed), so that it is never read half written.
-fn write_description(folder: &Path, run: &StoredRun) -> Result<(), ResultsError> {
+/// renamed), so that it is never read half written; what was written.
+fn write_description(folder: &Path, run: &StoredRun) -> Result<KeptFile, ResultsError> {
     let text = serde_norway::to_string(run).map_err(|error| ResultsError::Damaged {
         run: run.id.clone(),
         reason: error.to_string(),
     })?;
     let path = folder.join(RUN_FILE);
     let temporary = folder.join(format!(".{RUN_FILE}.tmp"));
-    crate::private::write(&temporary, text)
+    crate::private::write(&temporary, &text)
         .and_then(|()| fs::rename(&temporary, &path))
-        .map_err(io_error(&path))
+        .map_err(io_error(&path))?;
+    Ok(KeptFile {
+        file: RUN_FILE.to_owned(),
+        size: text.len() as u64,
+        sha256: hex(Sha256::digest(&text)),
+    })
 }
 
 fn held_listed(listed: &Listed) -> MutexGuard<'_, HashMap<PathBuf, (Stamp, StoredRun)>> {
@@ -1483,6 +1789,11 @@ fn clean_run_file(file: &Path) -> io::Result<(usize, Vec<String>)> {
         let _ = fs::remove_file(&beside);
     })?;
     Ok((secret.len(), left))
+}
+
+/// The id the record knows the run in `folder` by, as its description says.
+pub(crate) fn record_id(folder: &Path) -> Option<String> {
+    Some(read_run(folder, "").ok()?.record?.id)
 }
 
 /// The run described in `folder`, called `id`.

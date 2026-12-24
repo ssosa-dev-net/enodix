@@ -1,11 +1,15 @@
-//! The record of the session logs (#154): what was written, as a chain of
-//! hashes, one file per day in [`RECORD_FOLDER`] below the log folder.
+//! The record of the session logs (#154) and of what is sent to devices
+//! (#495): what was written and done, as a chain of hashes, one file per day
+//! in [`RECORD_FOLDER`] below the log folder.
 //!
 //! Each line of a day's file (`2026-12-22.jsonl`) is one JSON object: the
 //! logs there were before the record (from before this version), a log
 //! was started, a log was finished (its size and the SHA-256 of what was
 //! written to it), logs moved with their host, the keep-for-days setting
-//! deleted one. Each line holds the SHA-256 of the line before it, and the
+//! deleted one; and what [`super::actions`] hands in: a job run began, one of
+//! its hosts ended, it ended, it was deleted, a snippet's steps, a paste, a
+//! script's lines, an approval. Each line holds the SHA-256 of the line before
+//! it, and the
 //! first line of a day that of the last line of the day before, so a line
 //! that was changed, removed or put in shows ([`super::check`]).
 //!
@@ -52,6 +56,7 @@ use sha2::{Digest, Sha256};
 use super::copies::LogCopies;
 use super::ledger::fold;
 use crate::activity::ActivityLog;
+use crate::approvals::ApprovalKind;
 
 /// The folder below the log folder that holds the record.
 pub const RECORD_FOLDER: &str = "integrity";
@@ -125,10 +130,181 @@ pub(crate) enum Entry {
     /// So many entries did not fit in the queue while the folder could not
     /// be written.
     Lost { entries: usize },
+    /// A job run began (#495). `id` is its own, which all its lines hold;
+    /// `run` is what it is kept as, `<workspace id>/<run id>`, in the
+    /// `folder` for job results on the computer of `by`.
+    JobStarted {
+        id: String,
+        run: String,
+        by: By,
+        folder: String,
+        /// "snippet Upgrade on folder Site".
+        what: String,
+        /// What is sent, to which hosts: [`crate::job::JobPlan::review_digest`].
+        digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
+        /// For a run of a script file: the SHA-256 of the file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_sha256: Option<String>,
+        /// How many hosts it runs on, and how many it leaves out.
+        count: usize,
+        skipped: usize,
+        /// The first of them; the others are in the lines that follow.
+        hosts: Vec<JobHostName>,
+    },
+    /// More hosts of the run that began.
+    JobHosts {
+        id: String,
+        run: String,
+        hosts: Vec<JobHostName>,
+    },
+    /// A host of a run ended; for a run of a script, the script did.
+    JobHost {
+        id: String,
+        run: String,
+        host: String,
+        name: String,
+        address: String,
+        result: JobResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<String>,
+        /// The lines it was sent, with secrets hidden, as SHA-256.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_status: Option<i32>,
+        /// Its output, below the run's folder; `None`: not kept whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<KeptFile>,
+    },
+    /// A run ended: how many hosts came to what, and its description, which
+    /// is not written any more.
+    JobEnded {
+        id: String,
+        run: String,
+        done: usize,
+        failed: usize,
+        not_tried: usize,
+        cancelled: usize,
+        /// For a run that sent a file: that file, if it was read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_file: Option<KeptFile>,
+        /// `None`: it could not be written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<KeptFile>,
+    },
+    /// A scheduled run did not run at all; why is in its description.
+    JobNotRun {
+        id: String,
+        run: String,
+        by: By,
+        folder: String,
+        what: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<String>,
+        description: KeptFile,
+    },
+    /// The app deleted a kept run. `id` is missing for one that no line of a
+    /// record told of.
+    RunDeleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        run: String,
+        by: By,
+        why: WhyDeleted,
+    },
+    /// Something else that was sent to devices, or allowed to be.
+    Action {
+        action: ActionKind,
+        by: By,
+        /// "snippet Upgrade, steps 1 to 7", "paste of 12 lines".
+        what: String,
+        /// The names of the sessions.
+        sessions: Vec<String>,
+        /// Of the lines sent, under this computer's key
+        /// ([`crate::activity::ActivityLog::paste_confirmed`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
+    },
+    /// An approval kept on this computer was given, or taken back.
+    Approval {
+        given: bool,
+        approval: ApprovalKind,
+        by: By,
+        /// What it covers, but for what can hold a secret
+        /// ([`crate::approvals`]).
+        covers: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+/// Who did it, as [`crate::job::results::Operator`] has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct By {
+    pub(crate) user: String,
+    pub(crate) computer: String,
+    pub(crate) app_version: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) user_from_environment: bool,
+}
+
+/// A host a job runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct JobHostName {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) address: String,
+}
+
+/// What a host of a job came to. Why one failed can quote what the device
+/// said, so it is only in the run's description.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum JobResult {
+    Done,
+    AlreadyThere,
+    Failed,
+    NotTried,
+    Cancelled,
+}
+
+/// A file of a job run as it was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KeptFile {
+    pub(crate) file: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+}
+
+/// Why the app deleted a kept run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WhyDeleted {
+    /// The user deleted that run.
+    User,
+    /// It was older than the user keeps runs (#510).
+    Age,
+}
+
+/// What an [`Entry::Action`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActionKind {
+    /// A snippet's steps started.
+    Steps,
+    /// The user confirmed a paste.
+    Paste,
+    /// The user let a script drive sessions.
+    ScriptAllowed,
+    /// A script sent lines.
+    ScriptSent,
 }
 
 impl Entry {
-    /// The names of files in it.
+    /// The names of logs in it.
     pub(super) fn names(&self) -> impl Iterator<Item = &str> {
         let (some, one, other) = match self {
             Self::Earlier { files } => (&files[..], None, None),
@@ -137,6 +313,15 @@ impl Entry {
             | Self::Deleted { file, .. } => (&[][..], Some(file), None),
             Self::Moved { from, file } => (&[][..], Some(from), Some(file)),
             Self::Begin { .. } | Self::Repaired { .. } | Self::Lost { .. } => (&[][..], None, None),
+            // They name no logs.
+            Self::JobStarted { .. }
+            | Self::JobHosts { .. }
+            | Self::JobHost { .. }
+            | Self::JobEnded { .. }
+            | Self::JobNotRun { .. }
+            | Self::RunDeleted { .. }
+            | Self::Action { .. }
+            | Self::Approval { .. } => (&[][..], None, None),
         };
         some.iter().chain(one).chain(other).map(String::as_str)
     }
@@ -221,7 +406,7 @@ fn number_of(_: &File) -> io::Result<(u64, u64)> {
 }
 
 /// SHA-256 in hex.
-pub(super) fn hex(digest: impl AsRef<[u8]>) -> String {
+pub(crate) fn hex(digest: impl AsRef<[u8]>) -> String {
     digest
         .as_ref()
         .iter()

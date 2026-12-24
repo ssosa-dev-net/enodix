@@ -12,6 +12,8 @@
 
 #[path = "../../../crates/core/tests/support/mod.rs"]
 mod support;
+#[path = "../../../crates/core/tests/support/syslog.rs"]
+mod syslog;
 
 mod agent;
 mod app;
@@ -20,6 +22,7 @@ mod files;
 mod folder_delete;
 mod forwards;
 mod ftp;
+mod job_records;
 mod jumps;
 mod layouts;
 mod lost_comments;

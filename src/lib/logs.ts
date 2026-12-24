@@ -63,13 +63,37 @@ export interface LogNamePreview {
 /** One thing the check of the logs found (#154). */
 export interface LogFinding {
   kind: "record" | "missing" | "changed" | "added" | "unreadable";
-  /** The log, below the log folder, or the record's file. */
+  /** The log, below the log folder, or the record's file; of a job run,
+   * `jobs/`, the workspace's id, the run's and the file (#495). */
   file: string;
   /** What is wrong, in a sentence without its full stop. */
   detail: string;
 }
 
-/** The logs compared with the record beside them (#154). */
+/** What the record says of job runs, compared with those kept here (#495). */
+export interface RunCheck {
+  /** As they were kept. */
+  unchanged: number;
+  /** Never ended: still going, or cut short; only the hosts that ended are
+   * checked. */
+  unfinished: string[];
+  /** Deleted by the app, as the record says: by the user, or by age. */
+  deleted: {
+    run: string;
+    what: string | null;
+    at: string;
+    why: "user" | "age";
+  }[];
+  /** Kept on another computer or in another folder, so not checked. */
+  elsewhere: { computer: string | null; folder: string | null; runs: number }[];
+  /** Kept here, and not in this record. */
+  notRecorded: number;
+  /** What else was sent or allowed: steps, pastes, scripts, approvals. */
+  actions: number;
+}
+
+/** The logs, and the job runs, compared with the record beside the logs
+ * (#154). */
 export interface LogCheck {
   folder: string;
   /** It was checked as a folder logs are copied to. */
@@ -93,9 +117,11 @@ export interface LogCheck {
   /** There when the record began: it only names them. */
   earlier: string[];
   last: { file: string; at: string | null; hash: string } | null;
+  runs: RunCheck;
 }
 
-/** Checks the folder logs go to now; reads every log, so it takes a while. */
+/** Checks the folder logs go to now and the job runs kept here; reads every
+ * log and every run, so it takes a while. */
 export function checkLogs(): Promise<LogCheck> {
   return invoke<LogCheck>("logs_check");
 }

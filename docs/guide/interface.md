@@ -148,7 +148,7 @@ it, and the terminals in tabs and split panes.
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
   **Check the logs**, under Session logs in Preferences, compares the session
-  logs with the record of hashes beside them
+  logs, and the job runs kept here, with the record of hashes beside the logs
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).

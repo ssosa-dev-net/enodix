@@ -1,6 +1,7 @@
 //! Checking a log folder against its record (#154, [`super::integrity`]):
 //! which logs are missing, changed or were added, and where the record
-//! itself does not hold together.
+//! itself does not hold together. With them the job runs the record tells of
+//! (#495, [`super::runs`]).
 //!
 //! It only reads, so it can be run on a folder that cannot be written. The
 //! folder and its record may have been written by anyone:
@@ -36,7 +37,9 @@ use super::integrity::{
     self, day_of_record, hash_file, hex, record_files, Entry, Line, RecordLine, RECORD_FOLDER,
 };
 use super::ledger::{fold, Ledger, Log, Names, State};
+use super::runs::{self, Kept, RunCheck, Runs};
 use super::{QUICK_CONNECT, WORKSPACES};
+use crate::job::results::RunStore;
 
 /// After what time the record has what the app just did.
 pub(super) const SETTLED_AFTER: Duration = Duration::from_secs(1);
@@ -62,7 +65,8 @@ pub enum LogFindingKind {
 #[serde(rename_all = "camelCase")]
 pub struct LogFinding {
     pub kind: LogFindingKind,
-    /// The log, below the log folder, or the record's file.
+    /// The log, below the log folder, or the record's file; of a job run,
+    /// `jobs/`, the workspace's id, the run's and the file.
     pub file: String,
     /// What is wrong, in a sentence without its full stop.
     pub detail: String,
@@ -127,6 +131,14 @@ pub struct SinceKept {
     pub restored: Vec<String>,
     /// Logs that were started since.
     pub started: Vec<String>,
+    /// Job runs that were deleted since; what they were is in
+    /// [`RunCheck::deleted`].
+    pub deleted_runs: Vec<String>,
+    /// Job runs that had not ended by then, and of which the record says more
+    /// now.
+    pub finished_runs: Vec<String>,
+    /// Job runs that began since.
+    pub started_runs: Vec<String>,
 }
 
 /// What [`check_logs`] found.
@@ -138,7 +150,8 @@ pub struct LogCheck {
     pub copy: bool,
     /// Nothing is missing, changed, added or unreadable, the record holds
     /// together, and it has the hash that was given, if one was. A folder
-    /// without a record does not pass.
+    /// without a record does not pass. Job runs count too, but for those that
+    /// are kept somewhere else ([`RunCheck::elsewhere`]).
     pub passed: bool,
     /// The record's files (one per day something was logged) and lines.
     pub days: usize,
@@ -173,18 +186,21 @@ pub struct LogCheck {
     pub kept_found: Option<bool>,
     /// What came after it; `None`: none was given, or it is not there.
     pub since_kept: Option<SinceKept>,
+    /// The job runs the record tells of, and what else was sent to devices.
+    pub runs: RunCheck,
 }
 
 /// The record, read through.
 struct Record {
     days: usize,
     ledger: Ledger,
+    runs: Runs,
     findings: Vec<LogFinding>,
     /// Only the line it begins with was read, and logs that were there.
     beginning: bool,
     last: Option<LastEntry>,
     /// What the lines up to the one with the kept hash say.
-    kept: Option<Ledger>,
+    kept: Option<(Ledger, Runs)>,
     /// Each file of the record, and how many lines there are before its own.
     files: Vec<(String, usize)>,
 }
@@ -214,10 +230,23 @@ impl LogCheck {
 /// a line of the record that was kept elsewhere: it must still be there.
 /// Reads every recorded log through, so it can take a while.
 ///
+/// The job runs it tells of are only counted; see [`check_logs_and_runs`].
+///
 /// An error is one that leaves nothing to say: the folder or its record
 /// cannot be read at all.
 pub fn check_logs(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
-    check(folder, kept, false)
+    check(folder, kept, false, None)
+}
+
+/// [`check_logs`], or [`check_copy`] for a `copy`, that also checks the job
+/// runs the record tells of against what `runs` keeps (#495).
+pub fn check_logs_and_runs(
+    folder: &Path,
+    kept: Option<&str>,
+    copy: bool,
+    runs: &RunStore,
+) -> io::Result<LogCheck> {
+    check(folder, kept, copy, Some(runs))
 }
 
 /// [`check_logs`] for a folder the app copies logs to
@@ -225,34 +254,50 @@ pub fn check_logs(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
 /// listed as not copied. Those the app deleted by age stay there, beside
 /// later ones of the same name (`name (2)` and so on).
 pub fn check_copy(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
-    check(folder, kept, true)
+    check(folder, kept, true, None)
 }
 
-fn check(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<LogCheck> {
-    let (check, gone) = check_once(folder, kept, copy)?;
+fn check(
+    folder: &Path,
+    kept: Option<&str>,
+    copy: bool,
+    store: Option<&RunStore>,
+) -> io::Result<LogCheck> {
+    let (check, gone) = check_once(folder, kept, copy, store)?;
     if gone {
         std::thread::sleep(SETTLED_AFTER);
-        return Ok(check_once(folder, kept, copy)?.0);
+        return Ok(check_once(folder, kept, copy, store)?.0);
     }
     Ok(check)
 }
 
 /// Also whether a file went while the folder was looked at: the app deletes
 /// and moves logs whenever it wants.
-fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogCheck, bool)> {
+fn check_once(
+    folder: &Path,
+    kept: Option<&str>,
+    copy: bool,
+    store: Option<&RunStore>,
+) -> io::Result<(LogCheck, bool)> {
     if !fs::metadata(folder)?.is_dir() {
         return Err(io::Error::other("it is not a folder"));
     }
     let kept = kept.map(|kept| kept.trim().to_ascii_lowercase());
     // The files first: one started meanwhile is then in neither.
     let (mut files, mut problems) = walk(folder);
+    let mut kept_runs = store.map(Kept::in_store);
     let mut record = read_record(folder, kept.as_deref())?;
-    if names_differ(&files, &record.ledger, copy) {
+    let a_run_is_away = |record: &Record| {
+        let away = |kept| runs::some_away(&record.runs, kept);
+        kept_runs.as_ref().is_some_and(away)
+    };
+    if names_differ(&files, &record.ledger, copy) || a_run_is_away(&record) {
         // Sessions may be logging right now: a file made since the walk, or
         // one whose entry was not written yet. Looked at once more.
         std::thread::sleep(SETTLED_AFTER);
         record = read_record(folder, kept.as_deref())?;
         (files, problems) = walk(folder);
+        kept_runs = store.map(Kept::in_store);
         let again = read_record(folder, kept.as_deref())?;
         if again.ledger.lines > record.ledger.lines {
             record = again;
@@ -261,7 +306,16 @@ fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogC
     let mut findings = std::mem::take(&mut record.findings);
     findings.append(&mut problems);
     let kept_found = kept.map(|_| record.kept.is_some());
-    let since_kept = record.kept.as_ref().map(|then| since(then, &record.ledger));
+    let since_kept = record.kept.as_ref().map(|(then, runs_then)| {
+        let runs = runs::since(runs_then, &record.runs);
+        SinceKept {
+            deleted_runs: runs.deleted,
+            finished_runs: runs.finished,
+            started_runs: runs.started,
+            ..since(then, &record.ledger)
+        }
+    });
+    let (runs, run_gone) = runs::compare(&record.runs, kept_runs.as_ref(), &mut findings);
     let mut check = LogCheck {
         folder: folder.to_path_buf(),
         copy,
@@ -278,14 +332,16 @@ fn check_once(folder: &Path, kept: Option<&str>, copy: bool) -> io::Result<(LogC
         last: record.last,
         kept_found,
         since_kept,
+        runs,
     };
     compare(&record.ledger, &mut files, &mut check);
     if copy {
         check.numbered = numbered(&files, &record.ledger);
     }
-    let gone = files
-        .iter()
-        .any(|(_, file)| file.hash == Some(None) && fs::symlink_metadata(&file.path).is_err());
+    let gone = run_gone
+        || files
+            .iter()
+            .any(|(_, file)| file.hash == Some(None) && fs::symlink_metadata(&file.path).is_err());
     check.unfinished.sort();
     check.not_copied.sort();
     check.earlier.sort();
@@ -674,6 +730,7 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
     let mut record = Record {
         days: 0,
         ledger: Ledger::new(integrity::ignores_case(root)),
+        runs: Runs::default(),
         findings: Vec::new(),
         beginning: false,
         last: None,
@@ -692,10 +749,10 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
         before = Some((name, last));
     }
     record.ledger.end();
-    if let Some(kept) = &mut record.kept {
+    if let Some((kept, _)) = &mut record.kept {
         kept.end();
     }
-    let kept = record.kept.as_ref().and_then(Ledger::too_much);
+    let kept = record.kept.as_ref().and_then(|(kept, _)| kept.too_much());
     if let Some(line) = record.ledger.too_much().or(kept) {
         let files = record.files.iter();
         let day = files.rev().find(|(_, before)| *before < line);
@@ -750,11 +807,13 @@ fn read_day(
                 record.look_at(name, number, line);
             }
         }
-        if let Err(what) = record.ledger.take(line.as_ref()) {
+        let logs = record.ledger.take(line.as_ref());
+        let runs = line.as_ref().map_or(Ok(()), |line| record.runs.take(line));
+        for what in [logs, runs].into_iter().filter_map(Result::err) {
             record.wrong(name, format!("line {number} {what}"));
         }
         if kept == Some(hash.as_str()) {
-            record.kept = Some(record.ledger.clone());
+            record.kept = Some((record.ledger.clone(), record.runs.clone()));
         }
         last = Some(hash);
     }
@@ -853,7 +912,7 @@ impl Record {
             Entry::Lost { entries } => self.wrong(
                 name,
                 format!(
-                    "{entries} entries could not be written ({}), so logs may be told missing or added that are not",
+                    "{entries} entries could not be written ({}), so logs may be told missing or added that are not, and job runs or pastes may not be told of",
                     line.at
                 ),
             ),
