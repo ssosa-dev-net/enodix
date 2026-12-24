@@ -128,21 +128,96 @@ test("a refused save says why and nothing about an approval", async () => {
   expect(document.querySelector("[data-platform-form]")).not.toBeNull();
 });
 
-test("the save says what the form was opened on, whatever is listed by then", async () => {
-  answer = () => ({ approval: "approved" });
-  await press("edit");
-  // A live reload lists another version under the open form.
+/** A live reload lists `definition` under the open form. */
+async function reload(definition: object | null) {
   inventory.workspace = {
     root: "/w",
-    platforms: [
-      { ...MINE, definition: { ...MINE.definition, disablePaging: null } },
-    ],
+    platforms: definition ? [{ ...MINE, definition }] : [],
   } as unknown as WorkspaceView;
   await settle();
+}
+const field = (name: string) =>
+  document.querySelector<HTMLInputElement>(`[name=platform-${name}]`)!;
+async function type(name: string, value: string) {
+  field(name).value = value;
+  field(name).dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+}
+const question = () => document.querySelector("[data-changed-on-disk]");
+const keep = async (which: "mine" | "theirs") => {
+  document
+    .querySelector<HTMLButtonElement>(`[data-changed-keep=${which}]`)!
+    .click();
+  await settle();
+};
+const PULLED = { ...MINE.definition, showConfig: "show version" };
+
+test("a definition that changes on disk asks, and the save says both what the form was filled from and what it is over", async () => {
+  answer = () => ({ approval: "approved" });
+  await press("edit");
+  await type("disable-paging", "terminal length 1");
+  await reload(PULLED);
+  expect(question()?.textContent).toContain("Show config");
+  expect(question()?.textContent).toContain("show version");
+  // Only what differs.
+  expect(question()?.textContent).not.toContain("Prompt");
+  await keep("mine");
+  expect(question()).toBeNull();
   await press("save");
   expect(shell.called("platform_save")[0].args).toEqual({
     workspace: "/w",
     opened: MINE.definition,
-    definition: expect.objectContaining({ disablePaging: "terminal length 0" }),
+    shown: PULLED,
+    definition: expect.objectContaining({
+      disablePaging: "terminal length 1",
+      showConfig: null,
+    }),
   });
+});
+
+test("a definition that changes on disk while nothing is edited shows as it is now", async () => {
+  answer = () => ({ approval: "approved" });
+  await press("edit");
+  await reload(PULLED);
+  expect(question()).toBeNull();
+  expect(field("show-config").value).toBe("show version");
+  await press("save");
+  expect(shell.called("platform_save")[0].args).toMatchObject({
+    opened: PULLED,
+    shown: PULLED,
+  });
+});
+
+test("a save refused because the definition changed shows theirs, to take", async () => {
+  answer = () => {
+    throw { changedOnDisk: { why: "it changed", now: PULLED } };
+  };
+  await editAndSave();
+  expect(document.querySelector("[data-platform-error-message]")).toBeNull();
+  await keep("theirs");
+  expect(field("show-config").value).toBe("show version");
+  expect(field("disable-paging").value).toBe("terminal length 0");
+  // The next form does not ask about it.
+  await press("cancel");
+  await press("edit");
+  expect(question()).toBeNull();
+});
+
+test("a definition removed on disk is saved as a new one, or dropped", async () => {
+  answer = () => ({ approval: "approved" });
+  await press("edit");
+  await reload(null);
+  expect(question()?.textContent).toContain("no longer on disk");
+  await keep("mine");
+  await press("save");
+  expect(shell.called("platform_save")[0].args).toMatchObject({
+    opened: MINE.definition,
+    shown: null,
+  });
+
+  await reload(MINE.definition);
+  await press("edit");
+  await reload(null);
+  await keep("theirs");
+  expect(document.querySelector("[data-platform-form]")).toBeNull();
 });

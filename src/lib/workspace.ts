@@ -1112,12 +1112,27 @@ export function openLogFolder(
   return invoke("logs_open_folder", { workspace, id });
 }
 
+/** Why the core refused to save over an entry of a workspace-wide file: it is
+ * not as the form was shown it any more (#521). */
+export class ChangedOnDisk {
+  constructor(
+    readonly why: string,
+    /** The entry as the file has it; null: it is gone. */
+    readonly now: unknown,
+  ) {}
+
+  toString() {
+    return this.why;
+  }
+}
+
 /**
  * Calls `command`, which edits the workspace. The core refuses one that
  * would remove comments from a file, and says which: the user is asked, and
  * the same edit is made once they may go, or fails with nothing saved (#533).
  * It fails too if the workspace changed meanwhile (a git pull) or another was
- * opened: the edit holds what the window showed before that.
+ * opened: the edit holds what the window showed before that. A save over an
+ * entry that changed on disk fails with `ChangedOnDisk`.
  */
 async function editing<T>(
   command: string,
@@ -1127,10 +1142,17 @@ async function editing<T>(
     try {
       return await invoke<T>(command, args);
     } catch (refused) {
-      const { losesComments: lost, askedAt } = (refused ?? {}) as {
+      const {
+        losesComments: lost,
+        askedAt,
+        changedOnDisk,
+      } = (refused ?? {}) as {
         losesComments?: LostComments[];
         askedAt?: { root: string; revision: number };
+        changedOnDisk?: { why: string; now: unknown };
       };
+      if (changedOnDisk)
+        throw new ChangedOnDisk(changedOnDisk.why, changedOnDisk.now);
       if (!lost) throw refused;
       if (!(await mayGo(lost)))
         throw `Nothing was saved: the change would remove ${lostWords(lost)}.`;
@@ -1865,9 +1887,10 @@ export function deleteHosts(workspace: WorkspaceRoot, ids: string[]) {
   return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
 }
 
-/** Saves a host's fields (not its name or place: see rename and move). */
-export function saveHost(workspace: WorkspaceRoot, host: Host) {
-  return editing<Edited<null>>("host_save", { workspace, host });
+/** Saves a host's fields (not its name or place: see rename and move) over
+ * `shown`, the host as listed when `host` was made from it. */
+export function saveHost(workspace: WorkspaceRoot, shown: Host, host: Host) {
+  return editing<Edited<null>>("host_save", { workspace, shown, host });
 }
 
 /** The hosts matching every word of `query`, best first. */
@@ -1916,15 +1939,16 @@ export function builtInHighlightRules() {
   return invoke<ListedRule[]>("highlight_built_in_rules");
 }
 
-/** Saves a rule in place of the one called `previous`, or as a new one. */
+/** Saves a rule in place of `shown`, the one the form was last shown, or as a
+ * new one. */
 export function saveHighlightRule(
   workspace: WorkspaceRoot,
-  previous: string | null,
+  shown: HighlightRule | null,
   rule: HighlightRule,
 ) {
   return editing<Edited<null>>("highlight_rule_save", {
     workspace,
-    previous,
+    shown,
     rule,
   });
 }
@@ -1945,17 +1969,21 @@ export type SavedPlatform =
   | { approval: "notApproved"; reason: string };
 
 /**
- * Saves a platform definition in place of `opened`, the one the form was
- * opened on as it was listed then, or as a new one.
+ * Saves a platform definition in place of `shown`, the one the form was last
+ * shown, or as a new one. `opened`: the one the form was filled from, which
+ * differs once the user kept their own over a changed file; it decides on the
+ * approval.
  */
 export function savePlatform(
   workspace: WorkspaceRoot,
   opened: PlatformDefinition | null,
+  shown: PlatformDefinition | null,
   definition: PlatformDefinition,
 ) {
   return editing<Edited<SavedPlatform>>("platform_save", {
     workspace,
     opened,
+    shown,
     definition,
   });
 }
@@ -1970,15 +1998,16 @@ export function findSnippets(query: string) {
   return invoke<Snippet[]>("snippet_find", { query });
 }
 
-/** Saves a snippet in place of the one called `previous`, or as a new one. */
+/** Saves a snippet in place of `shown`, the one the editor was last shown, or
+ * as a new one. The result: the snippet as the file holds it. */
 export function saveSnippet(
   workspace: WorkspaceRoot,
-  previous: string | null,
+  shown: Snippet | null,
   snippet: Snippet,
 ) {
-  return editing<Edited<null>>("snippet_save", {
+  return editing<Edited<Snippet>>("snippet_save", {
     workspace,
-    previous,
+    shown,
     snippet,
   });
 }

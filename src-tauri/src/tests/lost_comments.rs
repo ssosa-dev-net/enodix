@@ -56,9 +56,10 @@ fn a_yes_does_not_count_once_the_workspace_changed() {
     fs::write(&file, "address: 10.0.0.1\nroom: 12  # key at reception\n").unwrap();
     let app = TestApp::start();
     let opened = app.open_workspace(temp.path());
-    let mut host = opened["tree"]["hosts"][0].clone();
+    let shown = opened["tree"]["hosts"][0].clone();
+    let mut host = shown.clone();
     host["room"] = Value::Null;
-    let save = || app.invoke("host_save", json!({ "host": host }));
+    let save = || app.invoke("host_save", json!({ "shown": shown, "host": host }));
 
     let refused = save().expect_err("a comment would go");
     let pulled = "address: 10.0.0.9\nroom: 12  # key at reception\n";
@@ -70,6 +71,8 @@ fn a_yes_does_not_count_once_the_workspace_changed() {
     assert_eq!(fs::read_to_string(&file).unwrap(), pulled);
 
     // That answer is used up.
+    let current = app.call("workspace_current", json!({}))["tree"]["hosts"][0].clone();
+    let save = || app.invoke("host_save", json!({ "shown": current, "host": host }));
     let refused = save().expect_err("the comment is asked about again");
     assert!(refused["losesComments"].is_array(), "{refused}");
     assert_eq!(fs::read_to_string(&file).unwrap(), pulled);
@@ -89,10 +92,14 @@ fn a_yes_does_not_count_in_another_workspace() {
     });
     let app = TestApp::start();
     let opened = app.open_workspace(folders[0].path());
-    let mut host = opened["tree"]["hosts"][0].clone();
+    let shown = opened["tree"]["hosts"][0].clone();
+    let mut host = shown.clone();
     host["room"] = Value::Null;
     let root = &opened["root"];
-    let save = || app.invoke("host_save", json!({ "workspace": root, "host": host }));
+    let save = || {
+        let args = json!({ "workspace": root, "shown": shown, "host": host });
+        app.invoke("host_save", args)
+    };
 
     let refused = save().expect_err("a comment would go");
     // A yes from just before the switch, and one from after it.
@@ -109,9 +116,10 @@ fn a_yes_does_not_count_in_another_workspace() {
         assert_eq!(fs::read_to_string(file).unwrap(), text);
     }
 
-    let mut host = opened["tree"]["hosts"][0].clone();
+    let shown = &opened["tree"]["hosts"][0];
+    let mut host = shown.clone();
     host["vendor"] = json!("Juniper");
-    app.call("host_save", json!({ "host": host }));
+    app.call("host_save", json!({ "shown": shown, "host": host }));
     assert_eq!(
         fs::read_to_string(folders[1].path().join("r1.yaml")).unwrap(),
         second.replace("Nokia", "Juniper")

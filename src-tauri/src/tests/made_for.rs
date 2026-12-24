@@ -516,7 +516,7 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
     // The forms for snippets, highlights and platforms.
     twins.refuses(
         "snippet_save",
-        json!({ "previous": null, "snippet": { "name": "Reload", "text": "reload" } }),
+        json!({ "shown": null, "snippet": { "name": "Reload", "text": "reload" } }),
     );
     // A snippet with steps, picked for a session still open from before.
     let steps = json!({ "id": 1, "name": "Reload", "answers": {} });
@@ -528,13 +528,13 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
     twins.refuses("steps_start", shown);
     twins.refuses(
         "highlight_rule_save",
-        json!({ "previous": null, "rule": {
+        json!({ "shown": null, "rule": {
             "name": "Down", "pattern": "down", "color": "red", "enabled": true,
         } }),
     );
     twins.refuses(
         "platform_save",
-        json!({ "opened": null, "definition": {
+        json!({ "opened": null, "shown": null, "definition": {
             "name": "ios", "otherNames": [], "prompt": "#$",
         } }),
     );
