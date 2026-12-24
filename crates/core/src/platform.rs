@@ -48,8 +48,21 @@ pub struct PlatformDefinition {
     /// that it refused a command (`% Invalid input detected`): a job
     /// that sends a snippet stops a host at the first such line, unless
     /// the job carries on after errors (#156). Matched against each line
-    /// the device prints, never the echo of the line sent.
+    /// the device prints, never the echo of the line sent. A config backup
+    /// whose answer begins or ends with such a line keeps nothing (#512).
     pub error_patterns: Option<String>,
+    /// A pattern matching the last line of a whole configuration (`^end$`),
+    /// ignored and blank lines aside: a backup whose last line it does not
+    /// match was cut short, or is no configuration, and keeps nothing
+    /// (#512). Not set: not checked.
+    #[serde(default)]
+    pub config_end: Option<String>,
+    /// The least number of lines a configuration has, blank and ignored
+    /// ones aside, for a platform whose configurations end with no line of
+    /// their own: a backup with fewer keeps nothing (#512). A whole number,
+    /// 1 to [`MAX_CONFIG_LINES`]. Not set: not checked.
+    #[serde(default)]
+    pub config_min_lines: Option<String>,
     /// A pattern matching the whole last line of a pager waiting for a key
     /// (`--More--`, `---(more 34%)---`, `<--- More --->`): a job answers it
     /// with a space and keeps nothing of it (#157). Cleared (blank), the
@@ -153,6 +166,8 @@ impl PlatformDefinition {
             password_prompt,
             logout_command,
             secret_patterns,
+            config_end,
+            config_min_lines,
         } = self;
         let mut hash = Sha256::new();
         let mut field = |key: &str, text: &str| {
@@ -184,6 +199,8 @@ impl PlatformDefinition {
             (PASSWORD_PROMPT_KEY, password_prompt),
             (LOGOUT_COMMAND, logout_command),
             (SECRET_PATTERNS, secret_patterns),
+            (CONFIG_END, config_end),
+            (CONFIG_MIN_LINES, config_min_lines),
         ] {
             if let Some(value) = value {
                 field(key, value);
@@ -280,6 +297,7 @@ impl PlatformDefinition {
             (USERNAME_PROMPT, &self.username_prompt),
             (PASSWORD_PROMPT_KEY, &self.password_prompt),
             (SECRET_PATTERNS, &self.secret_patterns),
+            (CONFIG_END, &self.config_end),
         ] {
             if let Some(pattern) = pattern {
                 if let Err(error) = check_pattern(pattern) {
@@ -295,6 +313,11 @@ impl PlatformDefinition {
                 if let Err(error) = parse_seconds(seconds) {
                     errors.push(format!("`{key}`: {error}"));
                 }
+            }
+        }
+        if let Some(lines) = &self.config_min_lines {
+            if let Err(error) = parse_config_lines(lines) {
+                errors.push(format!("`{CONFIG_MIN_LINES}`: {error}"));
             }
         }
         if errors.is_empty() {
@@ -325,6 +348,27 @@ pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
 pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
 pub(crate) const LOGOUT_COMMAND: &str = "logout_command";
 pub(crate) const SECRET_PATTERNS: &str = "secret_patterns";
+pub(crate) const CONFIG_END: &str = "config_end";
+pub(crate) const CONFIG_MIN_LINES: &str = "config_min_lines";
+
+/// The most lines [`PlatformDefinition::config_min_lines`] may ask for.
+pub const MAX_CONFIG_LINES: usize = 1_000_000;
+
+/// A least number of lines written as a whole number, 1 to
+/// [`MAX_CONFIG_LINES`]; why not, if it is not.
+pub fn parse_config_lines(text: &str) -> Result<usize, String> {
+    let lines: usize = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("{text:?} is not a whole number of lines"))?;
+    if (1..=MAX_CONFIG_LINES).contains(&lines) {
+        Ok(lines)
+    } else {
+        Err(format!(
+            "{lines} lines is out of range: 1 to {MAX_CONFIG_LINES}"
+        ))
+    }
+}
 
 /// The most seconds a timeout may be: a day.
 pub const MAX_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
@@ -422,6 +466,8 @@ pub struct BuiltInPlatform {
     pub ignored_lines: Option<&'static str>,
     pub file_folder: Option<&'static str>,
     pub error_patterns: Option<&'static str>,
+    pub config_end: Option<&'static str>,
+    pub config_min_lines: Option<&'static str>,
     pub pager_pattern: Option<&'static str>,
     pub quiet_timeout: Option<&'static str>,
     pub command_timeout: Option<&'static str>,
@@ -474,6 +520,8 @@ impl BuiltInPlatform {
             // Supplied in code (`logout_command()`), never in the definition.
             logout_command: None,
             secret_patterns: None,
+            config_end: text(self.config_end),
+            config_min_lines: text(self.config_min_lines),
         }
     }
 }
@@ -490,10 +538,14 @@ const PAGER: &str =
 /// IOS-style error lines: a `%` message that says the command was refused
 /// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
 /// `% Unknown command or computer name`, `% Bad IP address`), or a rejected
-/// command. Other `%` lines are informational (`% Interface Gi1 IPv4
-/// disabled ...`, `% Warning: ...`, `% Generating 2048 bit RSA keys`) and
-/// do not stop a host.
-const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Command rejected)";
+/// command. A login that may not run the command is refused by the AAA
+/// server's word: `Command authorization failed.` and `% Authorization
+/// failed.` (IOS), `% Authorization denied for command '...'` (EOS, not seen
+/// on a device here). IOS says `Unable to get configuration. Try again
+/// later.` when it cannot show one (#512). Other `%` lines are informational
+/// (`% Interface Gi1 IPv4 disabled ...`, `% Warning: ...`, `% Generating
+/// 2048 bit RSA keys`) and do not stop a host.
+const PERCENT_ERRORS: &str = r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Unrecognised|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|(% ?|(% ?)?Command )[Aa]uthorization (failed|denied)|Unable to get configuration|Command rejected)";
 
 /// The definitions the app ships. Every value but NX-OS's passes the
 /// containerlab suite's platform checks (paging off, privileged mode, the
@@ -517,6 +569,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("info flat"),
         ignored_lines: Some(r"^--\{.*\}--"),
         file_folder: None,
+        config_end: None,
+        config_min_lines: None,
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
@@ -551,6 +605,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^! (Command|Time|device):"),
         file_folder: Some("/mnt/flash"),
+        config_end: Some("^end$"),
+        config_min_lines: None,
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
@@ -590,6 +646,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^Building configuration"),
         file_folder: None,
+        config_end: Some("^end$"),
+        config_min_lines: None,
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
@@ -643,6 +701,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|No time source,)",
         ),
         file_folder: Some("flash:"),
+        config_end: Some("^end$"),
+        config_min_lines: None,
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
@@ -683,6 +743,10 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         show_config: Some("show running-config"),
         ignored_lines: Some(r"^!(Command|Running configuration last done at|Time):"),
         file_folder: Some("bootflash:"),
+        // Its configurations end with no line of their own. The least number
+        // is RANCID's, which takes no fewer than six (#512).
+        config_end: None,
+        config_min_lines: Some("6"),
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,
@@ -691,9 +755,12 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
-        // `% Invalid command at '^' marker.`, `Syntax error while parsing`, `ERROR: ...`.
+        // `% Invalid command at '^' marker.`, `Syntax error while parsing`,
+        // `ERROR: ...`; a command the role or the AAA server does not allow:
+        // `% Permission denied for the role`, `Error: AAA authorization
+        // failed AAA_AUTHOR_STATUS_METHOD=17(0x11)` (#512).
         error_patterns: Some(
-            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Syntax error|ERROR:|Invalid command|Unknown command)",
+            r"^(% ?(Invalid|Incomplete|Ambiguous|Unknown|Unrecognized|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please|Permission denied)|Syntax error|ERROR:|Error: AAA authorization failed|Invalid command|Unknown command)",
         ),
         // Cisco Nexus 9000 NX-OS Fundamentals Configuration Guide 10.5(x),
         // "Understanding the Command-Line Interface": the abbreviation must
@@ -730,6 +797,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             r"^(## Last commit:|\{(master|backup|linecard|primary|secondary|secondary-hold|hold|ineligible|disabled|lost)(:[^{}]*)?\})",
         ),
         file_folder: Some("/var/tmp"),
+        config_end: None,
+        config_min_lines: None,
         pager_pattern: Some(PAGER),
         quiet_timeout: None,
         command_timeout: None,

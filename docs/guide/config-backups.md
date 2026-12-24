@@ -24,6 +24,52 @@ command. Hosts whose platform has no show-config command are skipped in the
 pre-flight list, with that reason. The platforms are described in
 [Jobs](jobs.md#platform-definitions).
 
+### What is not kept
+
+A device may answer the show-config command with something else than its
+configuration: an error, because a TACACS+ server no longer allows the backup
+account that command, or only the first part, because something cut it off.
+Such an answer never becomes a version. The host fails with the reason, and
+the versions you have stay as they are. That is when:
+
+- **The device refused.** Every line it showed is a `%` message, or the first
+  or last line is one that the platform's **Error patterns** match, such as
+  `Command authorization failed.`, `% Permission denied for the role` or
+  `error: permission denied: configuration`. The reason quotes the device.
+  Lines the platform ignores (below) do not count, and a line further in,
+  such as one of a banner, is part of the configuration.
+- **It is not whole.** `ios`, `eos` and `frr` end every configuration with a
+  line `end`: one that ends with another line was cut off (log messages the
+  device showed after it do not count). `nxos` has no such line, so there a
+  configuration has at least 6 lines, without blank and ignored ones. `junos` and `srlinux` have neither check.
+- **It cannot be told where it ended**: the device showed nothing, never came
+  back to its prompt, or showed more than the app keeps of a host's output.
+
+If your devices end their configurations otherwise (an ASA that uses the `ios`
+platform ends with `: end`), or your show-config command prints something else
+(`show running-config | json`), say so under **Platform definitions** in the
+Hosts view (**End of a configuration** and **Least configuration lines**), or
+in `_platforms.yaml`. An empty value turns a built-in check off. A definition
+counts for every host that uses it: if IOS devices and an ASA share `ios`, give
+the ASA a platform of its own, or take both with `^(: )?end$`.
+
+```yaml
+huawei:
+  prompt: '[<\[][\w.\-]+[>\]]'
+  show_config: display current-configuration
+  config_end: '^return$' # a pattern for the last line
+eos:
+  show_config: show running-config | json
+  config_end: ''
+nxos:
+  config_min_lines: 200 # none of yours is shorter
+```
+
+A version with less than half the lines of the one before it (and at least 10
+fewer) is kept, but the job tab, the run and `enodix-cli` say so: "far smaller
+than the version before it: 80 lines, was 412". Look at it if you did not
+remove that much yourself.
+
 ## Back up on login
 
 To capture the state before you touch anything, turn on **Back up on
@@ -71,8 +117,9 @@ When you rename or move a host, or a folder above it, its history follows it.
 If your team keeps device configurations in git, name a repository and every
 backup run is committed there. Open **Preferences**, type the folder of a git
 repository on this computer in **Config git store** (or press **Browse…**) and
-leave it empty to turn it off, which is how it starts. The choice is yours on
-this computer: a shared workspace never picks a folder on someone's disk.
+leave it empty to turn it off, which is how it starts. The choice counts for
+the workspace that is open, and is yours on this computer: a shared workspace
+never picks a folder on someone's disk.
 
 After each config backup job, and after each back up on login, the newest
 version of every host backed up is written to the repository as one file per
@@ -93,13 +140,34 @@ commit.
   folders, is a symbolic link, a junction or a file with other hard links
   (something a collaborator could commit), that host's file is not written
   and the run's result says why; the other hosts are committed as usual.
-- Each git call may take 60 seconds: a hook that hangs or a signing prompt
-  that waits for you is stopped and reported, and the next backup goes on.
+- Each git call may take 60 seconds. A git that takes longer, because a hook
+  hangs or a signing prompt waits for you, is stopped and reported, and the
+  next backup goes on. A git that does not stop when asked, and on Windows
+  every one, is killed; the app then removes the lock files it left (such as
+  `.git/index.lock`), never those of another git. On Linux the hook itself may
+  go on. On Windows the hook is ended too, even halfway: one that sets your own
+  changes aside for a while may not have put them back.
+- A lock file from before (an earlier version of the app, or a computer that
+  was switched off during a commit) stays: git names it in the reason, and you
+  delete it once.
 - If the repository cannot be used (no git, not a repository, a hook that
   refuses, git too slow), the backup itself still succeeds and keeps its version; the job
   tab, or a bar under the terminal for a backup on login, says why the
   repository was not updated.
-- One repository per workspace: file names do not carry the workspace.
+- One repository per workspace: file names do not carry the workspace, so
+  two workspaces with a host `Site/fw1` would overwrite each other's file.
+  The first workspace that is backed up into a repository keeps it, and
+  another one is refused with the reason. The app notes whose it is in the
+  file `enodix-workspace` in git's own folder (`.git`), which is never
+  committed. To use the repository for another workspace, delete that file.
+- Versions up to 0.9 had one repository for every workspace. It still counts
+  for each workspace you have not chosen one for, new ones too. If you use
+  several, the first to be backed up keeps it, and the others are refused even
+  where no two hosts have the same name: choose another repository for each of
+  them, or clear the field there. A scheduled backup says so only in its
+  output and with exit status 1, not in the app. To be rid of the old choice,
+  close the app and delete the line `config_git_repository` in
+  `preferences.yaml`.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
   kept forever, and a password committed once stays in git's history even

@@ -666,8 +666,7 @@ fn unattended(
     };
 
     let configs = ConfigStore::new(folders.configs.clone());
-    let repository = preferences.config_git_repository.trim();
-    configs.set_git_repository((!repository.is_empty()).then(|| repository.into()));
+    configs.set_git_repositories(preferences.git_repositories());
     configs.set_git_masking(preferences.config_git_mask_secrets);
     // A schedule does not send the password again that a host refused in the
     // job's last run: started by hand, it does (#488).
@@ -978,7 +977,11 @@ fn text(summary: &Summary, what: &str) -> String {
             HostState::Done => (
                 "done",
                 match &host.backup {
-                    Some(SaveOutcome::Saved { version }) => format!("saved as {version}"),
+                    Some(SaveOutcome::Saved {
+                        version,
+                        shrunk: Some(shrunk),
+                    }) => format!("saved as {version}, {shrunk}"),
+                    Some(SaveOutcome::Saved { version, .. }) => format!("saved as {version}"),
                     Some(SaveOutcome::Unchanged { version }) => {
                         format!("unchanged since {version}")
                     }

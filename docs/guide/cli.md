@@ -343,21 +343,24 @@ guards.
 
 ### What it prints
 
-It prints a summary: each host done (for a backup, the version saved or
-"unchanged since"), failed with the reason, not tried because another host
-refused the password (`notTried` in the JSON), or skipped with why. `--json`
+It prints a summary: each host done (for a backup, the version saved, with a
+word if it is [far smaller](config-backups.md#what-is-not-kept) than the one
+before, or "unchanged since"), failed with the reason, not tried because
+another host refused the password (`notTried` in the JSON), or skipped with why. `--json`
 prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
 with their `state` and `backup`, `skipped` with their `reason`, `git`,
 `ok`); a failure before the summary is printed as `{"format": 1, "error":
 ...}`; `ok` is true when every host that ran finished, and `unkept` says
-why the run could not be kept whole, if it could not. The exit status:
+why the run could not be kept whole, if it could not. A `backup` that is far
+smaller than the version before has `shrunk`, with the lines `from` and `to`.
+The exit status:
 
 | Status | When |
 | --- | --- |
 | 0 | Every host ran and finished |
 | 1 | A host failed, was not tried or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
 | 2 | The command line is not understood |
-| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
+| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
 | 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
 

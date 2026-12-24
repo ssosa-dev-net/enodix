@@ -83,6 +83,16 @@ impl Tree {
     }
 }
 
+/// Kills `child`, started without a [`Tree`], and waits for it; on Windows
+/// with the programs it started that still run. Call it before the child has
+/// been waited for: until then its id cannot name anything else.
+pub(crate) fn end_with_its_programs(child: &mut Child) {
+    #[cfg(windows)]
+    windows::stop(None, child);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     //! The descendants of a process, from `/proc`, whatever group or

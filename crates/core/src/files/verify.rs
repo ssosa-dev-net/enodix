@@ -2,6 +2,13 @@
 //! over SFTP, the size is compared), the platform's checksum command is run
 //! on the device and what it prints is compared with the local file's hash.
 //!
+//! An SFTP upload is checked under its temporary name, before it is renamed
+//! into place (#522): a copy that did not arrive as it was sent never gets
+//! the real name, and a file that was there stays. One written to its own
+//! name (SCP, a device that cannot rename, an overwrite in place) is checked
+//! there, and so is one whose temporary name the device's command could not
+//! read; what failed there is noted (`super::failed_uploads`).
+//!
 //! The command comes from the platform definition (`checksum_command`, with
 //! `{path}` where the file goes; `checksum_algorithm` says whether it
 //! prints an MD5 or a SHA-256). The command line is read by the device's own
@@ -21,7 +28,8 @@
 //!   upload itself stands;
 //! - failed: the device's checksum is another
 //!   ([`TransferError::ChecksumDiffers`], both values in the words). The
-//!   file was sent whole and is left on the device.
+//!   copy under a temporary name is removed; a file sent to its own name is
+//!   left there.
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -421,16 +429,48 @@ fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// What the upload's check says (or a resumed download's, #359). `Err` is
-/// a check that failed: the device's checksum is not the file's.
-pub(super) async fn check(
+/// What asking the device for a file's checksum gave.
+pub(super) enum Checked {
+    /// The file's own checksum, or why there is none to compare.
+    Is(Verification),
+    /// The command ran, and gave no checksum: why. Asked about another name
+    /// of the file, it may.
+    Unread(String),
+    /// Another checksum ([`TransferError::ChecksumDiffers`]).
+    Differs(TransferError),
+    /// The transfer was cancelled first.
+    Cancelled,
+}
+
+/// What the check of the file `remote` on the device says: an upload's, a
+/// resumed download's (#359), or that of a file already there (#522). `Err`
+/// is a check that failed: the device's checksum is not the file's.
+pub(crate) async fn check(
     link: &Link,
     command: &ChecksumCommand,
     remote: &str,
     hashes: Option<&Hashes>,
     cancel: watch::Receiver<bool>,
 ) -> Result<Verification, TransferError> {
-    let not_verified = |reason: String| Ok(Verification::NotVerified { reason });
+    match ask(link, command, remote, hashes, cancel).await {
+        Checked::Is(verification) => Ok(verification),
+        Checked::Unread(reason) => Ok(Verification::NotVerified { reason }),
+        Checked::Differs(error) => Err(error),
+        Checked::Cancelled => Ok(Verification::NotVerified {
+            reason: "the transfer was cancelled while it was checked".into(),
+        }),
+    }
+}
+
+/// [`check`], telling the ways it can end apart.
+pub(super) async fn ask(
+    link: &Link,
+    command: &ChecksumCommand,
+    remote: &str,
+    hashes: Option<&Hashes>,
+    cancel: watch::Receiver<bool>,
+) -> Checked {
+    let not_verified = |reason: String| Checked::Is(Verification::NotVerified { reason });
     let Some(hashes) = hashes else {
         return not_verified("the local file's checksum is not known".into());
     };
@@ -446,31 +486,31 @@ pub(super) async fn check(
     }
     let output = tokio::select! {
         output = run_over(link, &line, command.limit, command.quiet) => output,
-        () = cancelled(cancel) => return not_verified("the transfer was cancelled while it was checked".into()),
+        () = cancelled(cancel) => return Checked::Cancelled,
     };
     let output = match output {
         Ok(output) => output,
         Err(reason) => return not_verified(format!("the command could not be run: {reason}")),
     };
     if let Some(error) = error_line(&output.text, command.errors.as_deref()) {
-        return not_verified(format!("the device answered with an error: {error}"));
+        return Checked::Unread(format!("the device answered with an error: {error}"));
     }
     // A device's error is never a different checksum.
     if let Some(status) = output.exit_status.filter(|status| *status != 0) {
-        return not_verified(format!("the command ended with status {status}"));
+        return Checked::Unread(format!("the command ended with status {status}"));
     }
     let device = match parse_checksum(&output.text, command.algorithm, remote) {
         Ok(device) => device,
-        Err(reason) => return not_verified(reason),
+        Err(reason) => return Checked::Unread(reason),
     };
     let local = command.algorithm.of(hashes);
     if device.eq_ignore_ascii_case(local) {
-        Ok(Verification::Verified {
+        Checked::Is(Verification::Verified {
             algorithm: command.algorithm,
             hash: device,
         })
     } else {
-        Err(TransferError::ChecksumDiffers {
+        Checked::Differs(TransferError::ChecksumDiffers {
             algorithm: command.algorithm,
             sent: local.to_string(),
             device,
@@ -478,8 +518,9 @@ pub(super) async fn check(
     }
 }
 
-/// An upload that went through, checked on the device as `how` says: the
-/// outcome with what the check found. A checksum that differs fails it.
+/// An upload that went through and is at its name, checked on the device
+/// there as `how` says: the outcome with what the check found. A checksum
+/// that differs fails it.
 pub(super) async fn verify_upload(
     link: &Link,
     how: &UploadCheck,
@@ -498,7 +539,7 @@ pub(super) async fn verify_upload(
                 Err(error) => {
                     return Outcome::Failed {
                         error,
-                        partial: Partial::SentWhole,
+                        partial: Partial::SentWhole { unnoted: None },
                     }
                 }
             }

@@ -232,6 +232,8 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 password_prompt: None,
                 logout_command: None,
                 secret_patterns: None,
+                config_end: None,
+                config_min_lines: None,
             },
         ),
         "_filters.yaml" => workspace.save_filter(&SavedFilter {

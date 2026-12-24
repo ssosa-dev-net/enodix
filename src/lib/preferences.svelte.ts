@@ -71,9 +71,13 @@ export interface Preferences {
   /** The local shells of the user's own (#210), changed with
    * `saveOwnShell` and `removeOwnShell` only. */
   ownShells: { name: string; program: string; args: string[] }[];
-  /** A local git repository each config backup run is committed to (#163);
-   * empty: none. */
+  /** The local git repository config backups are committed to (#163) for a
+   * workspace not in `configGitRepositories`; empty: none. An earlier
+   * version's choice: never changed here. */
   configGitRepository: string;
+  /** Each workspace's own such repository, by the workspace's id (#531);
+   * an empty one is none for that workspace. */
+  configGitRepositories: Record<string, string>;
   /** The client run for a secret manager (#177), by its key (`one_password`),
    * a full path; one not here is looked for on the PATH. */
   secretManagerPrograms: Record<string, string>;
@@ -161,6 +165,7 @@ export const preferences = $state({
     localShell: "",
     ownShells: [],
     configGitRepository: "",
+    configGitRepositories: {},
     secretManagerPrograms: {},
     logFolder: "",
     logFileName: "",
@@ -261,6 +266,24 @@ export function changePreferences(changes: Partial<Preferences>) {
       }),
     changes,
   );
+}
+
+/** The git repository the config backups of the workspace with the id
+ * `workspace` are committed to; empty: none. */
+export function configGitRepositoryOf(workspace: string): string {
+  const { configGitRepositories, configGitRepository } = preferences.current;
+  return configGitRepositories[workspace] ?? configGitRepository;
+}
+
+/** Commits the config backups of the workspace with the id `workspace` to
+ * the repository `folder` from now on; empty: to none. */
+export function setConfigGitRepository(workspace: string, folder: string) {
+  return changePreferences({
+    configGitRepositories: {
+      ...preferences.current.configGitRepositories,
+      [workspace]: folder,
+    },
+  });
 }
 
 /** Keeps a local shell of the user's own as typed, in the place of the one

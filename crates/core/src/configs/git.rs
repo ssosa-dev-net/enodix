@@ -15,16 +15,21 @@
 //! following a link, junction or hard link on the way
 //! ([`crate::serve::names`]); one in the way fails that host's file, with
 //! the reason, and the others are committed.
+//!
+//! A file is named after the host's place in its workspace, so one
+//! repository takes one workspace (#531): each names its own
+//! ([`GitRepositories`]), and the first to write into a repository is
+//! recorded in git's own folder ([`WORKSPACE_MARK`]); another is refused.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
@@ -35,8 +40,37 @@ use crate::workspace::HostId;
 /// The extension of a host's file in the repository.
 pub const GIT_FILE_EXTENSION: &str = "cfg";
 
-/// How long one `git` call may take before it is killed.
+/// How long one `git` call may take before it is stopped.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a `git` that was asked to stop has to clean up after itself
+/// before it is killed (#531).
+#[cfg(unix)]
+const GIT_STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// The file in git's own folder (never committed) that holds the id of the
+/// workspace whose configurations the repository takes (#531).
+const WORKSPACE_MARK: &str = "enodix-workspace";
+
+/// The git repositories (folders on this computer) backup runs are
+/// committed to, by workspace (#531).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitRepositories {
+    /// For a workspace that is not in `own`: none, as it starts.
+    pub others: Option<PathBuf>,
+    /// By workspace id; `None`: that workspace is committed nowhere.
+    pub own: BTreeMap<String, Option<PathBuf>>,
+}
+
+impl GitRepositories {
+    /// The repository of the workspace with the id `workspace`, if any.
+    pub fn of(&self, workspace: &str) -> Option<&Path> {
+        match self.own.get(workspace) {
+            Some(own) => own.as_deref(),
+            None => self.others.as_deref(),
+        }
+    }
+}
 
 /// What [`ConfigStore::commit_run`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -125,14 +159,23 @@ impl GitOutcome {
 }
 
 impl ConfigStore {
-    /// Names the git repository (a folder on this computer) the newest
-    /// version of every backed-up host is written to after each run, or
-    /// none: off, as it starts. Clones share it.
-    pub fn set_git_repository(&self, folder: Option<PathBuf>) {
-        *self.git.lock().unwrap_or_else(PoisonError::into_inner) = folder;
+    /// Names the git repositories the newest version of every backed-up
+    /// host is written to after each run, by workspace: none, as it starts.
+    /// Clones share them.
+    pub fn set_git_repositories(&self, repositories: GitRepositories) {
+        *self.git.lock().unwrap_or_else(PoisonError::into_inner) = repositories;
     }
 
-    /// How long one `git` call may take before it is killed and the run
+    /// [`ConfigStore::set_git_repositories`] with one folder, or none, for
+    /// whichever workspace is backed up. The first one keeps it.
+    pub fn set_git_repository(&self, folder: Option<PathBuf>) {
+        self.set_git_repositories(GitRepositories {
+            others: folder,
+            own: BTreeMap::new(),
+        });
+    }
+
+    /// How long one `git` call may take before it is stopped and the run
     /// reported as failed: [`GIT_TIMEOUT`] as it starts. Clones share it.
     pub fn set_git_timeout(&self, timeout: Duration) {
         *self
@@ -154,12 +197,14 @@ impl ConfigStore {
         self.git_mask.load(Ordering::Relaxed)
     }
 
-    /// The repository set with [`ConfigStore::set_git_repository`].
-    pub fn git_repository(&self) -> Option<PathBuf> {
+    /// The repository the workspace with the id `workspace` is committed
+    /// to ([`ConfigStore::set_git_repositories`]).
+    pub fn git_repository(&self, workspace: &str) -> Option<PathBuf> {
         self.git
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .of(workspace)
+            .map(Path::to_path_buf)
     }
 
     /// Writes the newest version of each of `hosts` (hosts with none are
@@ -182,7 +227,7 @@ impl ConfigStore {
         hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Option<GitOutcome> {
-        let repository = self.git_repository()?;
+        let repository = self.git_repository(workspace)?;
         Some(
             self.commit_run_in(&repository, workspace, hosts, label)
                 .unwrap_or_else(|reason| GitOutcome::Failed { reason }),
@@ -204,12 +249,15 @@ impl ConfigStore {
                 .unwrap_or_else(PoisonError::into_inner),
         };
         let root = check_repository(&git)?;
+        let git_folder = git.folder("--absolute-git-dir")?;
         // One run at a time in a repository: git itself would refuse the
         // second one's index lock.
         let _git = self
             .git_running
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        claim_repository(repository, &git_folder, workspace)?;
+        let locks = Locks::of(&git, &git_folder)?;
 
         let masked = self.git_masking();
         let mut paths = Vec::new();
@@ -264,8 +312,8 @@ impl ConfigStore {
             return Ok(GitOutcome::Unchanged { hosts: 0, refused });
         }
         let own = nul_separated(&paths);
-        git.run(&["add", FROM_STDIN, NUL], Some(&own))?;
-        match self.commit_added(&git, &paths, hosts, &own, label) {
+        let added = git.change(&locks, &["add", FROM_STDIN, NUL], &own);
+        match added.and_then(|_| self.commit_added(&git, &locks, &paths, hosts, &own, label)) {
             Ok(Some((commit, files))) => {
                 // Only what this commit changed: the rest was reported
                 // when it was committed.
@@ -284,7 +332,7 @@ impl ConfigStore {
             }),
             Err(error) => {
                 // Nothing of ours is left staged in the user's index.
-                let _ = git.run(&["reset", "-q", FROM_STDIN, NUL], Some(&own));
+                let _ = git.change(&locks, &["reset", "-q", FROM_STDIN, NUL], &own);
                 Err(error)
             }
         }
@@ -295,6 +343,7 @@ impl ConfigStore {
     fn commit_added(
         &self,
         git: &Git,
+        locks: &Locks,
         paths: &[String],
         count: usize,
         own: &[u8],
@@ -330,9 +379,10 @@ impl ConfigStore {
         if changed.len() > MESSAGE_FILES {
             body.push_str(&format!("\n... and {} more", changed.len() - MESSAGE_FILES));
         }
-        git.run(
+        git.change(
+            locks,
             &["commit", "-m", &subject, "-m", &body, FROM_STDIN, NUL],
-            Some(own),
+            own,
         )?;
         let id = git
             .run(&["rev-parse", "--short", "HEAD"], None)?
@@ -491,6 +541,146 @@ fn check_repository(git: &Git) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// Keeps the repository for the workspace with the id `workspace`, or says
+/// why not: it holds another one's configurations, under the same file
+/// names (#531). `git_folder` is git's own folder of this work tree.
+fn claim_repository(repository: &Path, git_folder: &Path, workspace: &str) -> Result<(), String> {
+    let mark = git_folder.join(WORKSPACE_MARK);
+    let failed = |error: io::Error| format!("{}: {error}", mark.display());
+    let owner = match fs::read_to_string(&mark) {
+        Ok(owner) => owner,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(failed(error)),
+    };
+    match owner.trim() {
+        "" => fs::write(&mark, format!("{workspace}\n")).map_err(failed),
+        owner if owner == workspace => Ok(()),
+        _ => Err(format!(
+            "{} holds the configurations of another workspace, and files of the two could have \
+             the same name: give this workspace a repository of its own in Preferences (or, to \
+             use this one for it from now on, delete {})",
+            repository.display(),
+            mark.display()
+        )),
+    }
+}
+
+/// The files that say `git` is changing the repository. A `git` that is
+/// killed leaves its own behind, and every later one, the user's too, stops
+/// at them (#531).
+struct Locks {
+    /// Git's own folder of the work tree.
+    folder: PathBuf,
+    index: PathBuf,
+    index_lock: PathBuf,
+    /// Of what a commit moves: `HEAD` and its branch.
+    ref_locks: Vec<PathBuf>,
+}
+
+/// The [`Locks`] as they were before a `git` call that changes something.
+struct LocksBefore<'a> {
+    locks: &'a Locks,
+    /// The index's time and length: another one once a call has written it.
+    index: Option<(SystemTime, u64)>,
+    index_locked: bool,
+    /// The indexes of commits of some paths that were there.
+    commit_indexes: HashSet<PathBuf>,
+    /// The locks on what a commit moves that were not there.
+    free: Vec<&'a Path>,
+}
+
+impl Locks {
+    fn of(git: &Git, git_folder: &Path) -> Result<Self, String> {
+        let lock = |folder: &Path, name: &str| folder.join(format!("{name}.lock"));
+        let mut ref_locks = vec![lock(git_folder, "HEAD")];
+        // On no branch, only `HEAD` moves.
+        if let Ok(branch) = git.run(&["symbolic-ref", "-q", "HEAD"], None) {
+            let common = git.folder("--git-common-dir")?;
+            ref_locks.push(lock(&common, branch.trim_end_matches(['\r', '\n'])));
+        }
+        Ok(Self {
+            folder: git_folder.to_path_buf(),
+            index: git_folder.join("index"),
+            index_lock: lock(git_folder, "index"),
+            ref_locks,
+        })
+    }
+
+    fn index_now(&self) -> Option<(SystemTime, u64)> {
+        let about = fs::metadata(&self.index).ok()?;
+        Some((about.modified().ok()?, about.len()))
+    }
+
+    /// The files `next-index-<process>.lock`: beside the index's lock, a
+    /// commit of some paths only (ours) has an index of its own.
+    fn commit_indexes(&self) -> HashSet<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.folder) else {
+            return HashSet::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                name.starts_with("next-index-") && name.ends_with(".lock")
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    fn before(&self) -> LocksBefore<'_> {
+        LocksBefore {
+            locks: self,
+            index: self.index_now(),
+            index_locked: is_there(&self.index_lock),
+            commit_indexes: self.commit_indexes(),
+            free: self
+                .ref_locks
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|lock| !is_there(lock))
+                .collect(),
+        }
+    }
+}
+
+impl LocksBefore<'_> {
+    /// Removes the locks that the call held when it was killed. A lock on
+    /// the index is somebody else's, and is left, when it was there before
+    /// the call, or when it came after the call let its own go, by when it
+    /// has written the index. Nothing the call waits for runs before it
+    /// has its own ([`Git::run_holding`] turns the file system monitor
+    /// off), and a call that finds a lock ends at once.
+    fn remove_left(&self) {
+        let locks = self.locks;
+        if self.index_locked || !is_there(&locks.index_lock) || self.index != locks.index_now() {
+            return;
+        }
+        let commit_indexes = locks.commit_indexes();
+        // The index's own last: until then no other git can start.
+        let left = commit_indexes
+            .difference(&self.commit_indexes)
+            .map(PathBuf::as_path)
+            .chain(self.free.iter().copied())
+            .chain([&*locks.index_lock]);
+        for lock in left {
+            // Windows may take a moment to let go of a killed program's
+            // files.
+            let until = Instant::now() + Duration::from_secs(2);
+            while let Err(error) = fs::remove_file(lock) {
+                if error.kind() == io::ErrorKind::NotFound || Instant::now() >= until {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
 /// How many changed files a commit message lists.
 const MESSAGE_FILES: usize = 50;
 
@@ -528,16 +718,44 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
+    /// The folder `git rev-parse` answers `which` with.
+    fn folder(&self, which: &str) -> Result<PathBuf, String> {
+        let answer = self.run(&["rev-parse", which], None)?;
+        // `--git-common-dir` may be relative to the repository.
+        Ok(self.repository.join(answer.trim_end_matches(['\r', '\n'])))
+    }
+
+    /// [`Git::run`] for a call that changes the repository, and so holds
+    /// `locks`: none of its own is left if it has to be killed.
+    fn change(&self, locks: &Locks, args: &[&str], stdin: &[u8]) -> Result<String, String> {
+        self.run_holding(Some(locks), args, Some(stdin))
+    }
+
     /// Runs `git` in the repository with the user's own configuration; its
     /// output, or what it said when it failed. Pathspecs are literal (a host
     /// called `r[1]` is not a pattern); `stdin` is what git reads (pathspecs,
     /// NUL separated), never a terminal; a call that outlives the timeout is
-    /// killed.
+    /// stopped ([`stop`]).
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
+        self.run_holding(None, args, stdin)
+    }
+
+    /// Runs `git` ([`Git::run`]), holding `locks` if it changes something
+    /// ([`Git::change`]).
+    fn run_holding(
+        &self,
+        locks: Option<&Locks>,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String, String> {
         let mut command = Command::new("git");
         command
             .arg("--literal-pathspecs")
             .args(["-c", "core.quotepath=off"])
+            // No file system monitor: git may start and wait for it before
+            // it locks the index. Empty, as an old git would run a program
+            // called `false`.
+            .args(["-c", "core.fsmonitor="])
             .arg("-C")
             .arg(self.repository)
             .args(args)
@@ -558,6 +776,7 @@ impl Git<'_> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(crate::process::NO_WINDOW);
         }
+        let before = locks.map(Locks::before);
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 "git is not installed (or is not on the PATH)".to_string()
@@ -579,8 +798,12 @@ impl Git<'_> {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // One that ended by itself has removed its locks: one
+                    // there now is not its own.
+                    let cleaned_up = stop(&mut child);
+                    if let (false, Some(before)) = (cleaned_up, before) {
+                        before.remove_left();
+                    }
                     return Err(format!(
                         "git did not finish within {} s (a hook or a signing prompt?)",
                         self.timeout.as_secs()
@@ -608,6 +831,32 @@ impl Git<'_> {
             args.first().unwrap_or(&"")
         ))
     }
+}
+
+/// Ends a `git` that took too long: asks it to stop, so that it removes its
+/// locks, and kills it if it has not a few seconds later. A hook it waited
+/// for may go on by itself. Windows has no way to ask, so there it is killed
+/// at once, with the programs it started, a hook too (the `git` on the
+/// `PATH` may only be a small one that started the real one). Returns
+/// whether it ended by itself.
+fn stop(child: &mut Child) -> bool {
+    #[cfg(unix)]
+    if let Ok(id) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: a plain system call; the child has not been waited for, so
+        // the id is still its own.
+        unsafe {
+            libc::kill(id, libc::SIGTERM);
+        }
+        let until = Instant::now() + GIT_STOP_GRACE;
+        while Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    crate::process::end_with_its_programs(child);
+    false
 }
 
 /// Reads `pipe` to its end on a thread of its own.

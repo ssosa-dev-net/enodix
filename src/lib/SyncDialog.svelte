@@ -62,6 +62,7 @@
     size: "size differs",
     newer: "newer",
     targetNewer: "the other side is newer, replaced",
+    failedCheck: "its last upload failed its checksum, sent again",
   };
 
   async function compare() {

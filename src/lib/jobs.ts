@@ -65,9 +65,21 @@ export const SCRIPT_OUTPUT = "script";
 /** What a config backup kept of one host's configuration. */
 export type SaveOutcome =
   /** Changed (or the first): kept as a new version. */
-  | { kind: "saved"; version: string }
+  | { kind: "saved"; version: string; shrunk?: Shrunk }
   /** The same as the latest version, apart from ignored lines. */
   | { kind: "unchanged"; version: string };
+
+/** How many lines the version before had and the new one has, when it is far
+ * smaller (#512). */
+export interface Shrunk {
+  from: number;
+  to: number;
+}
+
+/** What to say of a version that is far smaller than the one before. */
+export function shrunkText({ from, to }: Shrunk): string {
+  return `far smaller than the version before it: ${to} lines, was ${from}`;
+}
 
 /** What a kept run is called: its snippet, its script or "Config backup". */
 export function stepTitle(step: JobStep): string {
@@ -92,9 +104,9 @@ export function listScripts() {
 /** A config backup's outcome, for the user. */
 export function outcomeText(outcome: SaveOutcome): string {
   const when = versionTime(outcome.version);
-  return outcome.kind === "saved"
-    ? `Saved as version ${when}`
-    : `Unchanged since version ${when}`;
+  if (outcome.kind === "unchanged") return `Unchanged since version ${when}`;
+  const saved = `Saved as version ${when}`;
+  return outcome.shrunk ? `${saved}, ${shrunkText(outcome.shrunk)}` : saved;
 }
 
 /**

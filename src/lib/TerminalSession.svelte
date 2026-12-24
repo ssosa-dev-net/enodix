@@ -85,7 +85,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { webglRenderer } from "./renderer";
   import { BellScanner } from "./bell";
-  import { gitOutcomeText } from "./jobs";
+  import { gitOutcomeText, shrunkText } from "./jobs";
   import ForwardsMarker from "./ForwardsMarker.svelte";
   import MultiSendWaiting from "./MultiSendWaiting.svelte";
   import { isRawKey } from "./keyBindings";
@@ -908,7 +908,7 @@
       case "started":
         return "Backing up on login, on a second channel you do not see";
       case "saved":
-        return `Backed up on login: the configuration was saved as ${outcome.version}`;
+        return `Backed up on login: the configuration was saved as ${outcome.version}${outcome.shrunk ? `, ${shrunkText(outcome.shrunk)}` : ""}`;
       case "unchanged":
         return `Backed up on login: the configuration is unchanged since ${outcome.version}`;
       case "failed":

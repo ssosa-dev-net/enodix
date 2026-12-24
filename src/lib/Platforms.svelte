@@ -45,7 +45,9 @@
     | "usernamePrompt"
     | "passwordPrompt"
     | "logoutCommand"
-    | "secretPatterns";
+    | "secretPatterns"
+    | "configEnd"
+    | "configMinLines";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -92,7 +94,7 @@
       label: "Error patterns",
       mono: true,
       placeholder: "optional, e.g. ^% ",
-      note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors.",
+      note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors. A config backup whose answer begins or ends with one keeps nothing.",
     },
     {
       key: "pagerPattern",
@@ -182,6 +184,22 @@
       placeholder: "optional, e.g. auth-token (\\S+)",
       note: "More secrets to mask when a configuration leaves the app masked (the git store, a masked copy): on every line, the text of the first group in brackets, or the whole match, becomes <masked>. Only adds to the built-in rules.",
     },
+    {
+      key: "configEnd",
+      id: "config-end",
+      label: "End of a configuration",
+      mono: true,
+      placeholder: "optional, e.g. ^end$",
+      note: "A pattern for the last line of a whole configuration. A config backup that ends with another line was cut short, or is no configuration: it fails and keeps nothing. Blank: not checked.",
+    },
+    {
+      key: "configMinLines",
+      id: "config-min-lines",
+      label: "Least configuration lines",
+      mono: false,
+      placeholder: "optional, e.g. 6",
+      note: "For a platform whose configurations end with no line of their own: a config backup with fewer lines fails and keeps nothing.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -244,6 +262,8 @@
         passwordPrompt: definition.passwordPrompt ?? "",
         logoutCommand: definition.logoutCommand ?? "",
         secretPatterns: definition.secretPatterns ?? "",
+        configEnd: definition.configEnd ?? "",
+        configMinLines: definition.configMinLines ?? "",
       },
     };
   }
@@ -274,6 +294,8 @@
       passwordPrompt: value(form.values.passwordPrompt),
       logoutCommand: value(form.values.logoutCommand),
       secretPatterns: value(form.values.secretPatterns),
+      configEnd: value(form.values.configEnd),
+      configMinLines: value(form.values.configMinLines),
     };
   }
 

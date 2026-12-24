@@ -36,14 +36,20 @@
 //! this copy.
 //!
 //! The TLS certificates trusted for telnet over TLS (#133) are kept beside
-//! it, in a file of their own ([`certificates`]).
+//! it, in a file of their own ([`certificates`]), and so is the note of the
+//! uploads that failed their check on the device (#522,
+//! [`failed_uploads`]).
 
 mod certificates;
+mod failed_uploads;
 
 pub use certificates::{
     entry_name as certificate_entry_name, CertificateFingerprint,
     FILE_NAME as CERTIFICATES_FILE_NAME,
 };
+
+pub use failed_uploads::FILE_NAME as FAILED_UPLOADS_FILE_NAME;
+pub(crate) use failed_uploads::{FailedUpload, Sent};
 
 use std::fs;
 use std::io;
@@ -114,6 +120,8 @@ pub struct KnownHosts {
     store: Arc<Mutex<Store>>,
     /// The trusted TLS certificates (#133), in their own file.
     certificates: Arc<Mutex<certificates::Store>>,
+    /// The uploads that failed their check (#522), in their own file.
+    failed_uploads: Arc<Mutex<certificates::Store>>,
 }
 
 enum Store {
@@ -154,7 +162,8 @@ impl KnownHosts {
                 file: data_folder.join(FILE_NAME),
                 lock_wait,
             },
-            certificates::Store::in_folder(data_folder, lock_wait),
+            certificates::Store::in_folder(data_folder, CERTIFICATES_FILE_NAME, lock_wait),
+            certificates::Store::in_folder(data_folder, FAILED_UPLOADS_FILE_NAME, lock_wait),
         )
     }
 
@@ -163,13 +172,19 @@ impl KnownHosts {
         Self::with(
             Store::Memory(Vec::new()),
             certificates::Store::Memory(Vec::new()),
+            certificates::Store::Memory(Vec::new()),
         )
     }
 
-    fn with(store: Store, certificates: certificates::Store) -> Self {
+    fn with(
+        store: Store,
+        certificates: certificates::Store,
+        failed_uploads: certificates::Store,
+    ) -> Self {
         Self {
             store: Arc::new(Mutex::new(store)),
             certificates: Arc::new(Mutex::new(certificates)),
+            failed_uploads: Arc::new(Mutex::new(failed_uploads)),
         }
     }
 

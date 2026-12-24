@@ -588,8 +588,10 @@
             {/if}
             {#if live?.backups[entry.id] ?? entry.backup}
               {@const outcome = (live?.backups[entry.id] ?? entry.backup)!}
-              <span class="backup" data-run-backup={outcome.kind}
-                >{outcomeText(outcome)}</span
+              <span
+                class="backup"
+                class:shrunk={outcome.kind === "saved" && outcome.shrunk}
+                data-run-backup={outcome.kind}>{outcomeText(outcome)}</span
               >
             {/if}
           </button>
@@ -878,6 +880,10 @@
 
   .backup {
     color: var(--muted);
+  }
+
+  .backup.shrunk {
+    color: var(--warning);
   }
 
   .skipped .reason,

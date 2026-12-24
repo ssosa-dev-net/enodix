@@ -793,6 +793,9 @@ struct WorkspaceView {
     /// view older than the one it shows.
     revision: u64,
     root: String,
+    /// `Workspace::id`: what this computer's own choices for the workspace
+    /// are kept under (#531). `None` while it could not be given one.
+    id: Option<String>,
     tree: Folder,
     /// The roles a host can be given.
     roles: Vec<Role>,
@@ -848,6 +851,7 @@ impl From<&Workspace> for WorkspaceView {
         Self {
             revision: workspace.revision(),
             root: workspace.root().display().to_string(),
+            id: workspace.id().map(str::to_string),
             tree: workspace.tree().clone(),
             roles: workspace.roles().to_vec(),
             host_roles: workspace.host_roles(),
@@ -6722,12 +6726,6 @@ fn window_theme(theme: Theme) -> Option<tauri::Theme> {
     }
 }
 
-/// The git repository config backups are committed to (#163), if named.
-fn git_repository_of(preferences: &Preferences) -> Option<PathBuf> {
-    let folder = preferences.config_git_repository.trim();
-    (!folder.is_empty()).then(|| PathBuf::from(folder))
-}
-
 /// Makes `next` the preferences: saved (normalised) to the data folder, and
 /// the window frame given its theme. Returns what was saved.
 fn adopt_preferences(
@@ -6760,7 +6758,7 @@ fn adopt_preferences(
     let theme_changed = next.theme != current.theme;
     app.state::<Configs>()
         .0
-        .set_git_repository(git_repository_of(&next));
+        .set_git_repositories(next.git_repositories());
     app.state::<Configs>()
         .0
         .set_git_masking(next.config_git_mask_secrets);
@@ -7795,7 +7793,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let preferences = Preferences::load(&data_folder);
             app.state::<Configs>()
                 .0
-                .set_git_repository(git_repository_of(&preferences));
+                .set_git_repositories(preferences.git_repositories());
             app.state::<Configs>()
                 .0
                 .set_git_masking(preferences.config_git_mask_secrets);

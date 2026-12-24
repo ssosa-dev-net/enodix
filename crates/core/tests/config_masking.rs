@@ -1088,7 +1088,7 @@ fn a_masked_copy_hides_secrets_and_the_kept_version_does_not_change() {
     let temp = TempDir::new().unwrap();
     let store = ConfigStore::new(temp.path().join("configs"));
     let saved = store.save("ws", &host(), CONFIG, None).unwrap();
-    let SaveOutcome::Saved { version } = saved else {
+    let SaveOutcome::Saved { version, .. } = saved else {
         panic!("saved")
     };
     let to = TempDir::new().unwrap();
@@ -1112,7 +1112,9 @@ fn a_masked_copy_hides_secrets_and_the_kept_version_does_not_change() {
     assert_eq!(store.read("ws", &host(), &version).unwrap(), CONFIG);
     // The diff of the app still compares the real text.
     let changed = CONFIG.replace("$1$abc$def", "$1$new$hash");
-    let SaveOutcome::Saved { version: second } = store.save("ws", &host(), &changed, None).unwrap()
+    let SaveOutcome::Saved {
+        version: second, ..
+    } = store.save("ws", &host(), &changed, None).unwrap()
     else {
         panic!("saved")
     };
@@ -1126,7 +1128,8 @@ fn a_masked_copy_hides_secrets_and_the_kept_version_does_not_change() {
 fn the_text_for_the_clipboard_is_masked_when_asked() {
     let temp = TempDir::new().unwrap();
     let store = ConfigStore::new(temp.path().join("configs"));
-    let SaveOutcome::Saved { version } = store.save("ws", &host(), CONFIG, None).unwrap() else {
+    let SaveOutcome::Saved { version, .. } = store.save("ws", &host(), CONFIG, None).unwrap()
+    else {
         panic!("saved")
     };
 
