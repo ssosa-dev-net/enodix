@@ -430,8 +430,8 @@ session logs for the start, for each host's result and for the end, and to the
 syslog server and the copy that Preferences name
 ([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 At its end the command waits for that, up to 5 seconds for the record and up to
-10 more for the server and the copy. What is not done by then is said on stderr
-and does not change the status. The record is in the log folder Preferences
+10 more for the server and the copy; Ctrl+C ends the wait. What is not done by
+then is said on stderr and does not change the status. The record is in the log folder Preferences
 name, in the one the workspace suggests if you approved it, or in the app's own.
 
 If the app's **Delete job runs after** is set, `run` and `backup` also delete
@@ -734,9 +734,10 @@ and `entries` (of the record), `unchanged` (a count), `findings` (each with
 `deleted` (each log deleted by age, as the record says: `file`, `at` and
 `sha256`, null if the log was never finished), `last` (`file`, `at`,
 `hash`), `runs` (the job runs: `folder`, `unchanged`, `notRecorded` and `actions`,
-which are counts, `unfinished`, `deleted`, each with `run`, `what`, `at` and
-`why`, which is `user` or `age`, and `elsewhere`, each with `computer`, `folder`
-and how many `runs`), `keptFound` (whether the `--expect` hash was
+which are counts, `unfinished` and `notWhole`, which are names of runs,
+`deleted`, each with `run`, `what`, `at`, `why`, which is `user` or `age`, and
+`changed` (whether its description had been changed by then), and `elsewhere`,
+each with `computer`, `folder` and how many `runs`), `keptFound` (whether the `--expect` hash was
 found; null without one) and `sinceKept` (what the entries after it say of
 the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
 `finished`, `restored` and `started`, which are file names, and `deletedRuns`,

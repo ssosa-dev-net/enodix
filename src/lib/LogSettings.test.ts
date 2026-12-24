@@ -183,6 +183,7 @@ const CHECKED = {
   runs: {
     unchanged: 0,
     unfinished: [],
+    notWhole: [],
     deleted: [],
     elsewhere: [],
     notRecorded: 0,
@@ -235,9 +236,22 @@ test("the job runs of the record are checked with the logs", async () => {
     runs: {
       unchanged: 2,
       unfinished: ["lab/2026-12-22_11-00-00"],
+      notWhole: ["lab/2026-12-22_12-00-00"],
       deleted: [
-        { run: "lab/1", what: null, at: "2026-12-22", why: "user" },
-        { run: "lab/2", what: "config backup", at: "2026-12-22", why: "age" },
+        {
+          run: "lab/1",
+          what: null,
+          at: "2026-12-22",
+          why: "user",
+          changed: true,
+        },
+        {
+          run: "lab/2",
+          what: "config backup",
+          at: "2026-12-22",
+          why: "age",
+          changed: false,
+        },
       ],
       elsewhere: [
         { computer: "NOC-2", folder: "/jobs", runs: 3 },
@@ -256,7 +270,9 @@ test("the job runs of the record are checked with the logs", async () => {
   );
   const runs = (what: string) => text(`[data-log-check-runs="${what}"]`);
   expect(runs("unfinished")).toContain("1 job run with no end recorded");
+  expect(runs("not-whole")).toContain("1 job run with a file that could not");
   expect(runs("deleted")).toContain("2 job runs deleted by hand or by age");
+  expect(runs("deleted")).toContain("1 of them after its description");
   expect(runs("elsewhere")).toContain("4 job runs kept on another computer");
   expect(runs("not-recorded")).toContain("5 job runs this record does not");
 });

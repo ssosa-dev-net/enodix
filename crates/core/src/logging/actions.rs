@@ -21,13 +21,16 @@
 //! **Which log folder** is that of the logs at the moment: the user's, else
 //! the one the open workspace suggests if that is approved, else the app's
 //! own. A job takes it once, as it begins, so all lines of a run are in one
-//! chain; the run keeps which ([`crate::job::results::RunRecord`]).
+//! chain; the run keeps which ([`crate::job::results::RunRecord`]), so that
+//! it was deleted is told there too, whichever is the one of now.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::integrity::{self, By, Entry, Event, Outside, RECORD_FOLDER};
+use chrono::{DateTime, Local};
+
+use super::integrity::{self, By, Entry, Event, Outside};
 use super::root::{choose, Suggested};
 use super::LogFolder;
 use crate::approvals::{ApprovalKind, Approvals};
@@ -109,6 +112,7 @@ impl ActionRecord {
             root,
             to,
             app_version: place.app_version,
+            elsewhere: false,
         })
     }
 
@@ -142,6 +146,8 @@ pub(crate) struct Chain {
     root: PathBuf,
     to: Outside,
     app_version: String,
+    /// It is not the log folder of now.
+    elsewhere: bool,
 }
 
 impl Chain {
@@ -155,17 +161,18 @@ impl Chain {
         Operator::here(&self.app_version).into()
     }
 
-    /// The record of the log folder `folder`, if there still is one; else
-    /// this one. It looks at the disk.
-    pub(crate) fn or_of(self, folder: &str) -> Self {
-        let root = Path::new(folder);
-        if root != self.root && root.is_absolute() && root.join(RECORD_FOLDER).is_dir() {
-            return Self {
-                root: root.to_path_buf(),
-                ..self
-            };
+    /// The record of the log folder `folder`; this one if that is no whole
+    /// path. It never looks at the disk: `folder` may be on a computer that is
+    /// away for good.
+    pub(crate) fn of(self, folder: &Path) -> Self {
+        if folder == self.root || !folder.is_absolute() {
+            return self;
         }
-        self
+        Self {
+            root: folder.to_path_buf(),
+            elsewhere: true,
+            ..self
+        }
     }
 
     /// Hands in `entries`, which happened now; never waits for the disk.
@@ -174,6 +181,17 @@ impl Chain {
         let entries = entries.into_iter();
         let events = entries.map(|entry| (now, Event::Entry(entry))).collect();
         integrity::record(&self.root, events, self.to.clone());
+    }
+
+    /// Hands in `entry`, which happened `at` and is written down in `note` too
+    /// until it is in the record. In a log folder of before, no record is begun.
+    pub(crate) fn keep_noted(&self, at: DateTime<Local>, entry: Entry, note: PathBuf) {
+        let event = Event::Noted {
+            entry,
+            note,
+            elsewhere: self.elsewhere,
+        };
+        integrity::record(&self.root, vec![(at, event)], self.to.clone());
     }
 }
 

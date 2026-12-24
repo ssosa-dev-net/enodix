@@ -77,12 +77,17 @@ export interface RunCheck {
   /** Never ended: still going, or cut short; only the hosts that ended are
    * checked. */
   unfinished: string[];
-  /** Deleted by the app, as the record says: by the user, or by age. */
+  /** A file of it could not be written as it ended, so there is no hash of
+   * that; the others are as they were kept. */
+  notWhole: string[];
+  /** Deleted by the app, as the record says: by the user, or by age.
+   * `changed`: its description was another one by then. */
   deleted: {
     run: string;
     what: string | null;
     at: string;
     why: "user" | "age";
+    changed: boolean;
   }[];
   /** Kept on another computer or in another folder, so not checked. */
   elsewhere: { computer: string | null; folder: string | null; runs: number }[];

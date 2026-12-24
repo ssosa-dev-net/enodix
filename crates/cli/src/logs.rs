@@ -7,7 +7,10 @@
 //! ([`Recording`]).
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use enodix_core::activity::ActivityLog;
 use enodix_core::approvals::Approvals;
@@ -75,14 +78,15 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        if !finish_with_the_app(RECORD_WAIT) {
+        let interrupted = Interrupted::watch();
+        if !interrupted.or(RECORD_WAIT, finish_with_the_app) {
             let folder = self.record.folder().unwrap_or_default();
             eprintln!(
                 "{NAME}: warning: what was done could not be written to the record of the logs in {} in time",
                 folder.display()
             );
         }
-        if self.copies.wait(COPIES_WAIT) {
+        if interrupted.or(COPIES_WAIT, |limit| self.copies.wait(limit)) {
             return;
         }
         let status = self.copies.status();
@@ -103,6 +107,43 @@ impl Drop for Recording {
                     copy.target,
                     why.unwrap_or_default()
                 );
+            }
+        }
+    }
+}
+
+/// Whether Ctrl+C was pressed: it ends a wait. A job that ran has taken over
+/// what it does (it cancels the job), so nothing else would.
+struct Interrupted(Arc<AtomicBool>);
+
+impl Interrupted {
+    fn watch() -> Self {
+        let pressed = Arc::new(AtomicBool::new(false));
+        let theirs = pressed.clone();
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                if runtime.block_on(tokio::signal::ctrl_c()).is_ok() {
+                    theirs.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        Self(pressed)
+    }
+
+    /// Waits with `done`, which is told for how long, at most `limit` in all;
+    /// whether it was done.
+    fn or(&self, limit: Duration, done: impl Fn(Duration) -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if done(left.min(Duration::from_millis(100))) {
+                return true;
+            }
+            if left.is_zero() || self.0.load(Ordering::Relaxed) {
+                return false;
             }
         }
     }
@@ -357,6 +398,7 @@ fn told(check: &LogCheck) -> String {
         && since.restored.is_empty()
         && check.runs.deleted.is_empty()
         && check.runs.unfinished.is_empty()
+        && check.runs.not_whole.is_empty()
         && check.runs.elsewhere.is_empty()
         && since.finished_runs.is_empty();
     match check.kept_found {
@@ -413,6 +455,12 @@ fn told_of_runs(check: &LogCheck) -> String {
             visible(run)
         ));
     }
+    for run in &runs.not_whole {
+        text.push_str(&format!(
+            "not whole  job run {}: a file of it could not be written as it ended, so the record has no hash of that; the others are unchanged\n",
+            visible(run)
+        ));
+    }
     let by_age = runs.deleted.iter().filter(|run| run.why == WhyDeleted::Age);
     let by_age = by_age.count();
     for run in &runs.deleted {
@@ -420,7 +468,7 @@ fn told_of_runs(check: &LogCheck) -> String {
             continue;
         }
         text.push_str(&format!(
-            "deleted    job run {} ({}): {}, {}, as the record says{}\n",
+            "deleted    job run {} ({}): {}, {}, as the record says{}{}\n",
             visible(&run.run),
             run.what
                 .as_deref()
@@ -432,6 +480,11 @@ fn told_of_runs(check: &LogCheck) -> String {
             },
             if is_since(&run.run) {
                 " after the entry with the hash given"
+            } else {
+                ""
+            },
+            if run.changed {
+                "; its description had been changed by then"
             } else {
                 ""
             }

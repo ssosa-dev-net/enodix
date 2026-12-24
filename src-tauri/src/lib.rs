@@ -4918,9 +4918,13 @@ async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
             let guard = shell.workspace();
             shell.log_folder(guard.as_ref()).root().to_path_buf()
         };
+        let runs = app.state::<Runs>();
+        // The runs deleted while this folder was away, if logs went to
+        // another one meanwhile (#495).
+        runs.0.tell_deleted();
         // What was logged a moment ago, so that it is not told as added.
         wait_until_recorded(&root, std::time::Duration::from_secs(5));
-        check_logs_and_runs(&root, None, false, &app.state::<Runs>().0)
+        check_logs_and_runs(&root, None, false, &runs.0)
             .map_err(|error| format!("the logs in {} cannot be checked: {error}", root.display()))
     })
     .await?

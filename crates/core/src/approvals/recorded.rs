@@ -9,8 +9,9 @@
 //! retention with another value) is told as taken back and given.
 //!
 //! What can hold a secret stays out: a proxy command's arguments and the
-//! text a session types. The fields are named, so one that another version
-//! puts in an entry is not recorded unseen.
+//! text a session types, its hash too, as a short text can be guessed from
+//! that. The fields are named, so one that another version puts in an entry
+//! is not recorded unseen.
 
 use std::collections::BTreeMap;
 
@@ -63,8 +64,8 @@ fn covers(kind: ApprovalKind, value: &Value) -> Map<String, Value> {
         ApprovalKind::CaFile => &["path", "sha256"],
         // Not `args`, nor the `files` they name.
         ApprovalKind::ProxyCommand => &["program", "sha256"],
-        // Not the `text`.
-        ApprovalKind::AntiIdleText | ApprovalKind::BreakSequence => &["sha256"],
+        // Not the `text`, nor its `sha256`.
+        ApprovalKind::AntiIdleText | ApprovalKind::BreakSequence => &[],
         ApprovalKind::Retention => &["workspace", "host", "kind", "value"],
         ApprovalKind::AgentForwarding => &["workspace", "folder", "host", "address", "port"],
         ApprovalKind::PortForward => &[

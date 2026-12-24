@@ -16,8 +16,10 @@
 //!   if its line names this computer and this folder, or if a run here says
 //!   that it is the very one (the folder was moved, the computer renamed).
 //!   The others are counted by where they are, never opened.
-//! - What a line names is only looked up among what is found in the folder
-//!   for job results; links are not followed.
+//! - What a line names is only looked up as a run's folder in the folder for
+//!   job results. A run, or those of a workspace, can be behind a link, as the
+//!   app shows them too; in a run's folder none is followed.
+//! - What the record has no hash of is never called unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -30,7 +32,7 @@ use serde::Serialize;
 use super::check::{LogFinding, LogFindingKind};
 use super::integrity::{hash_file, By, Entry, KeptFile, Line, WhyDeleted};
 use super::ledger::fold;
-use crate::job::results::{RunStore, RUN_FILE};
+use crate::job::results::{RunFolders, RunStore, RUN_FILE};
 
 /// What a finding about a run begins its file with: the folder for job
 /// results, as the app calls it.
@@ -48,6 +50,9 @@ pub struct RunCheck {
     /// Runs the record has no end of: still going, or cut short. Only the
     /// output of the hosts that ended is checked.
     pub unfinished: Vec<String>,
+    /// Runs of which a file could not be written as they ended, so the record
+    /// has no hash of it. The files it has one of are as they were kept.
+    pub not_whole: Vec<String>,
     /// Runs the record says the app deleted, but for one that is there.
     pub deleted: Vec<DeletedRun>,
     /// Runs that are kept somewhere else, and so were not checked.
@@ -72,6 +77,9 @@ pub struct DeletedRun {
     /// When it was deleted, and why.
     pub at: String,
     pub why: WhyDeleted,
+    /// Its description was no more the one the record tells of by then. For
+    /// one deleted by its age, which is read from there, that is a finding.
+    pub changed: bool,
 }
 
 /// Where runs are that were not checked.
@@ -90,6 +98,8 @@ pub struct RunsElsewhere {
 pub(super) struct Runs {
     all: Vec<Run>,
     ids: HashMap<String, usize>,
+    /// Those of each name; it is nearly always one.
+    names: HashMap<String, Vec<usize>>,
     actions: usize,
 }
 
@@ -106,7 +116,18 @@ struct Run {
     /// was told.
     files: BTreeMap<String, (KeptFile, String)>,
     ended: bool,
-    deleted: Option<(String, WhyDeleted)>,
+    /// A file could not be written whole, so no line says what it holds.
+    not_whole: bool,
+    deleted: Option<Deleted>,
+}
+
+/// That a run was deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Deleted {
+    at: String,
+    why: WhyDeleted,
+    after_days: Option<u32>,
+    description: Option<KeptFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,8 +196,9 @@ impl Runs {
                 if !run.hosts.insert(host.clone()) {
                     return Err("ends a host of a job run a second time");
                 }
-                if let Some(output) = output {
-                    run.keep(output, &line.at)?;
+                match output {
+                    Some(output) => run.keep(output, &line.at)?,
+                    None => run.not_whole = true,
                 }
             }
             Entry::JobEnded {
@@ -189,25 +211,31 @@ impl Runs {
                 if std::mem::replace(&mut run.ended, true) {
                     return Err("ends a job run that had ended");
                 }
-                if let Some(description) = description {
-                    run.keep(description, &line.at)?;
+                match description {
+                    Some(description) => run.keep(description, &line.at)?,
+                    None => run.not_whole = true,
                 }
             }
-            Entry::RunDeleted { id, run, why, .. } => {
-                let known = id.as_ref().and_then(|id| self.ids.get(id)).copied();
-                let deleted = (line.at.clone(), *why);
-                match known {
-                    Some(n) => {
-                        self.of(&self.all[n].id.clone(), run)?;
-                        self.all[n].deleted.get_or_insert(deleted);
-                    }
-                    // Recorded somewhere else, or not at all.
-                    None => self.all.push(Run {
-                        run: run.clone(),
-                        deleted: Some(deleted),
-                        ..Run::default()
-                    }),
-                }
+            Entry::RunDeleted {
+                id,
+                run,
+                by,
+                why,
+                after_days,
+                description,
+            } => {
+                let deleted = Deleted {
+                    at: line.at.clone(),
+                    why: *why,
+                    after_days: *after_days,
+                    description: description.clone(),
+                };
+                let run = match id {
+                    // It may be one this record does not tell of.
+                    Some(id) => self.of(id, run)?,
+                    None => self.unnamed(run, by, &deleted),
+                };
+                run.deleted.get_or_insert(deleted);
             }
             Entry::Action { .. } | Entry::Approval { .. } => self.actions += 1,
             _ => {}
@@ -227,19 +255,63 @@ impl Runs {
     /// The run `id`. If no line starts it, that line is lost (the record was
     /// taken away while it ran): it is one of the runs all the same.
     fn of(&mut self, id: &str, run: &str) -> Result<&mut Run, &'static str> {
-        let n = *self.ids.entry(id.to_owned()).or_insert_with(|| {
-            self.all.push(Run {
-                id: id.to_owned(),
-                run: run.to_owned(),
-                ..Run::default()
-            });
-            self.all.len() - 1
-        });
+        let n = match self.ids.get(id) {
+            Some(n) => *n,
+            None => {
+                self.ids.insert(id.to_owned(), self.all.len());
+                self.add(id, run)
+            }
+        };
         let known = &mut self.all[n];
         if known.run != run {
             return Err("gives a job run another name");
         }
         Ok(known)
+    }
+}
+
+impl Runs {
+    fn add(&mut self, id: &str, run: &str) -> usize {
+        let n = self.all.len();
+        self.names.entry(run.to_owned()).or_default().push(n);
+        self.all.push(Run {
+            id: id.to_owned(),
+            run: run.to_owned(),
+            ..Run::default()
+        });
+        n
+    }
+
+    /// The run called `run` that was `deleted` by a line that has no id: its
+    /// description could not be read, or it was never recorded. The last one
+    /// of that name on the computer of `by` that is not deleted yet, else one
+    /// of its own.
+    fn unnamed(&mut self, run: &str, by: &By, deleted: &Deleted) -> &mut Run {
+        let named = self.names.get(run).into_iter().flatten().rev().copied();
+        let mut named = named.filter(|n| {
+            let run = &self.all[*n];
+            match &run.deleted {
+                None => {
+                    let began = run.began.as_ref();
+                    began.is_some_and(|began| same(&began.computer, &by.computer))
+                }
+                // Told a second time.
+                Some(before) => before == deleted,
+            }
+        });
+        let n = named.next();
+        let n = n.unwrap_or_else(|| self.add("", run));
+        &mut self.all[n]
+    }
+
+    /// Whether the folder `folder`, called as `run` is, is another run's of
+    /// that name: the clock was set back, or summer time ended.
+    fn is_another(&self, run: &Run, folder: &Path) -> bool {
+        if self.names.get(&run.run).is_none_or(|named| named.len() < 2) {
+            return false;
+        }
+        let id = crate::job::results::record_id(folder);
+        id.is_some_and(|id| id != run.id && self.ids.contains_key(&id))
     }
 }
 
@@ -252,6 +324,41 @@ impl Run {
         self.files
             .insert(file.file.clone(), (file.clone(), at.to_owned()));
         Ok(())
+    }
+
+    /// Whether its description was another one when it was `deleted` than the
+    /// record tells of.
+    fn changed_before(&self, deleted: &Deleted) -> bool {
+        let described = self.files.get(RUN_FILE);
+        let sha256 = described.map(|(description, _)| &description.sha256);
+        match (sha256, &deleted.description) {
+            (Some(kept), Some(then)) => *kept != then.sha256,
+            _ => false,
+        }
+    }
+
+    /// What is wrong with how it was `deleted`: by its age, though that is not
+    /// what the record says it was. Its age is read from its description, so
+    /// who changes that has the app delete the run for them.
+    fn wrongly(&self, deleted: &Deleted) -> Option<String> {
+        if deleted.why != WhyDeleted::Age {
+            return None;
+        }
+        let at = &deleted.at;
+        if self.changed_before(deleted) {
+            return Some(format!(
+                "the description was changed before the app deleted the run by its age, {at}"
+            ));
+        }
+        let time = |at: &str| chrono::DateTime::parse_from_rfc3339(at).ok();
+        let began = &self.began.as_ref()?.at;
+        let days = i64::from(deleted.after_days?);
+        let age = time(at)?.signed_duration_since(time(began)?);
+        (age < chrono::Duration::days(days)).then(|| {
+            format!(
+                "the app deleted the run as one older than {days} days on {at}, which it was not"
+            )
+        })
     }
 
     /// What it is, in words, for a finding.
@@ -277,7 +384,7 @@ pub(super) fn since(then: &Runs, now: &Runs) -> RunsSince {
     for (n, run) in now.all.iter().enumerate() {
         let name = || run.run.clone();
         match then.all.get(n) {
-            None if run.id.is_empty() => since.deleted.push(name()),
+            None if run.began.is_none() && run.deleted.is_some() => since.deleted.push(name()),
             None => since.started.push(name()),
             Some(was) => {
                 if was.files != run.files || was.ended != run.ended {
@@ -294,11 +401,10 @@ pub(super) fn since(then: &Runs, now: &Runs) -> RunsSince {
 
 /// The runs that are in a store's folder.
 pub(super) struct Kept {
-    folder: PathBuf,
-    /// The folder, as a line names it, and this computer.
+    store: RunStore,
+    /// This computer, and the folder as a line names it.
     place: (String, String),
-    /// By name, each with its folder.
-    runs: BTreeMap<String, PathBuf>,
+    folders: RunFolders,
 }
 
 impl Kept {
@@ -306,18 +412,20 @@ impl Kept {
         // The computer's name is the system's once it has said it.
         super::wait_for_operator_lookup(Duration::from_secs(10));
         Self {
-            folder: store.root().to_path_buf(),
+            store: store.clone(),
             place: (super::this_machine().computer, store.full_root()),
-            runs: store.folders(),
+            folders: store.folders(),
         }
     }
 
-    /// Where `run` is, if it is one that is kept here, there or not. `Err`:
-    /// it is kept somewhere else.
-    fn find(&self, run: &Run) -> Result<Option<&Path>, ()> {
-        let folder = self.runs.get(&run.run).map(PathBuf::as_path);
+    /// Where `run` of `runs` is, if it is one that is kept here, there or not.
+    /// `Err`: it is kept somewhere else.
+    fn find(&self, runs: &Runs, run: &Run) -> Result<Option<PathBuf>, ()> {
+        let there = self.folders.runs.get(&run.run).cloned();
+        // One that began since the folders were looked at.
+        let folder = there.or_else(|| self.store.folder_now(&run.run));
         let its_own = || {
-            let id = folder.and_then(crate::job::results::record_id)?;
+            let id = crate::job::results::record_id(folder.as_deref()?)?;
             Some(id == run.id)
         };
         let here = match &run.began {
@@ -326,11 +434,23 @@ impl Kept {
             }
             None => false,
         };
-        if here || its_own() == Some(true) {
+        if here {
+            Ok(folder.filter(|folder| !runs.is_another(run, folder)))
+        } else if its_own() == Some(true) {
             Ok(folder)
         } else {
             Err(())
         }
+    }
+
+    /// What of the folders that `run` is below could not be read, and why.
+    fn unreadable(&self, run: &Run) -> Option<(&str, &str)> {
+        let workspace = run.run.split_once('/').map(|(workspace, _)| workspace);
+        let above = [Some(""), workspace, Some(&run.run)];
+        above.into_iter().flatten().find_map(|name| {
+            let (name, why) = self.folders.unreadable.get_key_value(name)?;
+            Some((&**name, &**why))
+        })
     }
 }
 
@@ -344,7 +464,7 @@ fn same(one: &str, other: &str) -> bool {
 pub(super) fn some_away(runs: &Runs, kept: &Kept) -> bool {
     runs.all
         .iter()
-        .any(|run| run.deleted.is_none() && kept.find(run) == Ok(None))
+        .any(|run| run.deleted.is_none() && kept.find(runs, run) == Ok(None))
 }
 
 /// Compares the runs of the record with those that are `kept`; what is wrong
@@ -355,26 +475,35 @@ pub(super) fn compare(
     findings: &mut Vec<LogFinding>,
 ) -> (RunCheck, bool) {
     let mut check = RunCheck {
-        folder: kept.map(|kept| kept.folder.clone()),
+        folder: kept.map(|kept| kept.store.root().to_path_buf()),
         actions: runs.actions,
         ..RunCheck::default()
     };
     let mut elsewhere: BTreeMap<Option<(String, String)>, usize> = BTreeMap::new();
     let mut told = BTreeSet::new();
+    let mut unreadable = BTreeMap::new();
     let mut gone = false;
     for run in &runs.all {
         let found = match kept {
-            Some(kept) => kept.find(run),
+            Some(kept) => kept.find(runs, run),
             None => Err(()),
         };
         let away = !matches!(found, Ok(Some(_)));
-        if let (Some((at, why)), true) = (&run.deleted, away) {
+        if let (Some(deleted), true) = (&run.deleted, away) {
             check.deleted.push(DeletedRun {
                 run: run.run.clone(),
                 what: run.began.as_ref().map(|began| began.what.clone()),
-                at: at.clone(),
-                why: *why,
+                at: deleted.at.clone(),
+                why: deleted.why,
+                changed: run.changed_before(deleted),
             });
+            if let Some(wrong) = run.wrongly(deleted) {
+                findings.push(LogFinding {
+                    kind: LogFindingKind::Changed,
+                    file: format!("{JOBS}/{}/{RUN_FILE}", run.run),
+                    detail: format!("{}: {wrong}", run.told()),
+                });
+            }
             continue;
         }
         match found {
@@ -383,17 +512,31 @@ pub(super) fn compare(
                 let place = place.map(|began| (began.computer.clone(), began.folder.clone()));
                 *elsewhere.entry(place).or_default() += 1;
             }
-            Ok(None) => findings.push(LogFinding {
-                kind: LogFindingKind::Missing,
-                file: format!("{JOBS}/{}", run.run),
-                detail: format!("{}: not in the job results", run.told()),
-            }),
+            Ok(None) => {
+                if let Some((name, why)) = kept.and_then(|kept| kept.unreadable(run)) {
+                    unreadable.insert(name.to_owned(), why.to_owned());
+                    continue;
+                }
+                let to_be_told = kept.is_some_and(|kept| kept.store.is_to_be_told(&run.run));
+                let why = if to_be_told {
+                    "the app deleted it, but could not tell the record yet: it does as it is started next, once this folder can be written"
+                } else {
+                    "not in the job results"
+                };
+                findings.push(LogFinding {
+                    kind: LogFindingKind::Missing,
+                    file: format!("{JOBS}/{}", run.run),
+                    detail: format!("{}: {why}", run.told()),
+                });
+            }
             Ok(Some(folder)) => {
                 told.insert(run.run.as_str());
-                let wrong = compare_files(run, folder);
-                gone |= !wrong.is_empty() && fs::symlink_metadata(folder).is_err();
+                let wrong = compare_files(run, &folder);
+                gone |= !wrong.is_empty() && fs::symlink_metadata(&folder).is_err();
                 if !run.ended {
                     check.unfinished.push(run.run.clone());
+                } else if wrong.is_empty() && run.not_whole {
+                    check.not_whole.push(run.run.clone());
                 } else if wrong.is_empty() {
                     check.unchanged += 1;
                 }
@@ -401,6 +544,11 @@ pub(super) fn compare(
             }
         }
     }
+    findings.extend(unreadable.into_iter().map(|(name, why)| LogFinding {
+        kind: LogFindingKind::Unreadable,
+        file: format!("{JOBS}/{name}").trim_end_matches('/').to_owned(),
+        detail: why,
+    }));
     check.elsewhere = elsewhere
         .into_iter()
         .map(|(place, runs)| {
@@ -412,11 +560,12 @@ pub(super) fn compare(
             }
         })
         .collect();
-    let others = kept.into_iter().flat_map(|kept| &kept.runs);
+    let others = kept.into_iter().flat_map(|kept| &kept.folders.runs);
     check.not_recorded = others
         .filter(|(name, folder)| !told.contains(name.as_str()) && folder.join(RUN_FILE).is_file())
         .count();
     check.unfinished.sort();
+    check.not_whole.sort();
     (check, gone)
 }
 

@@ -1084,10 +1084,12 @@ which computer did it, and with which version of the app:
   on what, the digest of what is sent to which hosts (the one
   `enodix-cli run --plan` prints), the hosts, and the schedule if it had one. A
   line for each host says how it ended (done, failed, not tried or cancelled)
-  and has the hash of its output file. A line says that the run ended, with the
+  and has the hash of its output file, and, if the app logged in there, the
+  digest of the lines for that host. A line says that the run ended, with the
   hash of its description (`run.yaml`). One more says that it was deleted, by
   you or by [its age](jobs.md#deleting-old-runs). For a script job the hash of
-  the script file is there too, and for a file sent to hosts that of the file.
+  the script file is there too, and for a file sent to hosts that of the file,
+  unless the job was cancelled before any host had it whole.
 - A **scheduled run that did not run**.
 - A snippet's **steps** started in a session, a **paste** you confirmed, and a
   **script** you let into sessions and the lines it sent there: to which
@@ -1098,7 +1100,7 @@ which computer did it, and with which version of the app:
 
 No line holds output, a line that was sent, or a secret. Why a host failed is
 left to `run.yaml`, as it can quote what the device said, and an approval's line
-leaves out a proxy command's arguments and a text the app types.
+leaves out a proxy command's arguments and a text the app types, its hash too.
 
 No setting of a host turns these lines off. **Logging** and **Log what the app
 did** are about the session logs, and others who write the workspace can change
@@ -1110,12 +1112,24 @@ wrong as `jobs/<workspace id>/<run>`:
 - **missing**: a run, or a file of it, that is not there and that the record
   does not say the app deleted. **changed**: an output file or `run.yaml` that
   is not what was written.
+- A run the app **deleted** is listed, and is nothing wrong. But its age is what
+  its `run.yaml` says: one that was changed before the app deleted the run by
+  its age, or that was not that old by the record, is **changed**.
+- If the log folder is away when a run is deleted, the app keeps a note in the
+  folder with the job results (`.deleted-<run>`) and writes the line once the
+  folder can be written again, at its next start at the latest; so does the next
+  `enodix-cli run` or `backup`. Until then the run is **missing**, and the check
+  says why.
 - A run **without an end** is still going, or the app was ended in it. The
   hosts that ended are checked, the others are not.
+- If a file of a run could not be written when it ended (a full disk), the record
+  has no hash of it. The check lists such a run apart and does not call it
+  unchanged.
 - Runs kept **somewhere else** are counted: other computers can log to the same
   folder, each with its runs on its own disk. Check them on that computer, with
   the same log folder. A run is found again after you moved the folder with the
-  job results.
+  job results or renamed the computer, but one that is gone by then is only
+  counted here, not named as missing.
 - Runs kept here that **the record does not tell of** are counted too: those
   from before this version, and those recorded in another log folder. A run is
   recorded in the folder logs go to when it starts, whatever you choose later,
@@ -1127,8 +1141,10 @@ the record to a syslog server or a copy ([below](#copies-of-the-logs-elsewhere))
 With `--expect`, the check says which runs were deleted, went on or started
 after the line you kept. It does not say that the device did what it was sent.
 
-Not in the record: a config backup made by itself as you log in, files sent from
-the Files tab, and a question you answered for this once only.
+Not in the record: a paste or a snippet without steps that was sent without a
+question (it is in the session's log, if that is on), a config backup made by
+itself as you log in, files sent from the Files tab, and a question you answered
+for this once only.
 
 ### Copies of the logs elsewhere
 

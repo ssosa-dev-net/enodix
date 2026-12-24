@@ -45,12 +45,11 @@ use crate::activity::run_text;
 use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
-use crate::logging::{
-    hex, ActionRecord, By, Chain, Entry, JobHostName, JobResult, KeptFile, WhyDeleted,
-};
+use crate::logging::{hex, ActionRecord, By, Chain, Entry, JobHostName, JobResult, KeptFile};
 use crate::workspace::HostId;
 
 pub mod by_age;
+pub(crate) mod deleting;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";
@@ -135,6 +134,52 @@ pub struct StoredRun {
     /// that, or by a store that has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record: Option<RunRecord>,
+}
+
+/// The folders in a store.
+#[derive(Debug, Default)]
+pub(crate) struct RunFolders {
+    /// By `<workspace id>/<run id>`.
+    pub(crate) runs: BTreeMap<String, PathBuf>,
+    /// What could not be read, and why, named likewise: the store (`""`), the
+    /// runs of a workspace (`<workspace id>`) or a run.
+    pub(crate) unreadable: BTreeMap<String, String>,
+}
+
+impl RunFolders {
+    /// The folders in `folder`, by their names with `before` in front.
+    fn below(&mut self, folder: &Path, before: &str) -> Vec<(String, PathBuf)> {
+        let entries = fs::read_dir(folder).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        let entries = match entries {
+            Ok(entries) => entries,
+            // Nothing was kept yet, or all of it is gone.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                let name = before.trim_end_matches('/').to_owned();
+                self.unreadable.insert(name, error.to_string());
+                return Vec::new();
+            }
+        };
+        let mut folders = Vec::new();
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_plain_name(&name) {
+                continue;
+            }
+            let name = format!("{before}{name}");
+            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            match fs::metadata(entry.path()) {
+                Ok(there) if there.is_dir() => folders.push((name, entry.path())),
+                Ok(_) => {}
+                // It went right now.
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !is_link => {}
+                Err(error) => {
+                    self.unreadable.insert(name, error.to_string());
+                }
+            }
+        }
+        folders
+    }
 }
 
 /// Which lines of which record are about a run (#495).
@@ -480,27 +525,23 @@ impl RunStore {
             .into_owned()
     }
 
-    /// The folders of the runs of every workspace, by
-    /// `<workspace id>/<run id>`. Links are not followed.
-    pub(crate) fn folders(&self) -> BTreeMap<String, PathBuf> {
-        let below = |folder: &Path| {
-            let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-            entries
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-                .map(|entry| {
-                    (
-                        entry.file_name().to_string_lossy().into_owned(),
-                        entry.path(),
-                    )
-                })
-                .filter(|(name, _)| is_plain_name(name))
-                .collect::<Vec<_>>()
-        };
-        let runs = |(workspace, folder): (String, PathBuf)| {
-            let runs = below(&folder).into_iter();
-            runs.map(move |(run, folder)| (format!("{workspace}/{run}"), folder))
-        };
-        below(&self.root).into_iter().flat_map(runs).collect()
+    /// The folders of the runs of every workspace, a link to one too.
+    pub(crate) fn folders(&self) -> RunFolders {
+        let mut found = RunFolders::default();
+        let workspaces = found.below(&self.root, "");
+        for (workspace, folder) in workspaces {
+            let runs = found.below(&folder, &format!("{workspace}/"));
+            found.runs.extend(runs);
+        }
+        found
+    }
+
+    /// The folder of the run `name`, `<workspace id>/<run id>`, if there is
+    /// one right now.
+    pub(crate) fn folder_now(&self, name: &str) -> Option<PathBuf> {
+        let (workspace, run) = name.split_once('/')?;
+        let folder = self.root.join(workspace).join(run);
+        (is_plain_name(workspace) && is_plain_name(run) && folder.is_dir()).then_some(folder)
     }
 
     /// Keeps a run that did not run at all (#329), for `reason`: a
@@ -707,6 +748,7 @@ impl RunStore {
             files: BTreeMap::new(),
             chain: None,
             settled: HashSet::new(),
+            reached: HashMap::new(),
         };
         for host in &recorder.run.hosts {
             let path = recorder.folder.join(&host.file);
@@ -947,34 +989,6 @@ impl RunStore {
         Ok(copy)
     }
 
-    /// Deletes the run `run` from disk, output and all; refused while it
-    /// runs. It is no run any more once this began to delete it, so an error
-    /// after that says what is left of it; the next deletion by age finishes
-    /// it ([`Self::delete_older_than`]).
-    pub fn delete(&self, workspace: &str, run: &str) -> Result<(), ResultsError> {
-        let aside = self.set_aside(workspace, run, WhyDeleted::User)?;
-        fs::remove_dir_all(&aside).map_err(io_error(&aside))
-    }
-
-    /// Tells the record that a run of `workspace` was deleted for `why`; `was`
-    /// is what its description said, if it could be read.
-    fn tell_deleted(&self, workspace: &str, run: &str, was: Option<StoredRun>, why: WhyDeleted) {
-        let Some(chain) = self.record.now() else {
-            return;
-        };
-        let record = was.and_then(|run| run.record);
-        let chain = match &record {
-            Some(record) => chain.or_of(&record.log_folder),
-            None => chain,
-        };
-        chain.keep([Entry::RunDeleted {
-            id: record.map(|record| record.id),
-            run: format!("{workspace}/{run}"),
-            by: chain.by(),
-            why,
-        }]);
-    }
-
     fn refuse_running(
         &self,
         active: &BTreeSet<(String, String)>,
@@ -1105,6 +1119,31 @@ pub struct RunRecorder {
     chain: Option<Chain>,
     /// The hosts that ended with their whole output in their files.
     settled: HashSet<HostId>,
+    /// How far the hosts came that did not only wait.
+    reached: HashMap<HostId, Reached>,
+}
+
+/// How far a host came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reached {
+    /// Its session began to be opened.
+    Opening,
+    /// It was logged in to, and its lines were being sent.
+    Sending,
+}
+
+impl Reached {
+    fn by(state: &HostState) -> Option<Self> {
+        match state {
+            HostState::Connecting => Some(Self::Opening),
+            HostState::Running | HostState::Done | HostState::AlreadyThere => Some(Self::Sending),
+            HostState::Waiting
+            | HostState::WaitingForPort { .. }
+            | HostState::Failed { .. }
+            | HostState::NotTried { .. }
+            | HostState::Cancelled => None,
+        }
+    }
 }
 
 /// A host's output file while its run is recorded.
@@ -1165,6 +1204,9 @@ impl RunRecorder {
                 let mut ended = None;
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.state = state.clone();
+                    let reached = Reached::by(state).max(self.reached.get(host).copied());
+                    self.reached
+                        .extend(reached.map(|reached| (host.clone(), reached)));
                     self.unsaved = true;
                     if *state != HostState::Waiting && entry.started.is_none() {
                         entry.started = Some(now());
@@ -1263,7 +1305,10 @@ impl RunRecorder {
                         size: result.output.len() as u64,
                         sha256: hex(Sha256::digest(&result.output)),
                     });
-                    tell_ended(self.chain.as_ref(), &self.run, &result.id, output);
+                    let reached = self.reached.get(&result.id).copied();
+                    let reached = reached.max(Reached::by(&result.state));
+                    let chain = self.chain.as_ref();
+                    tell_ended(chain, &self.run, &result.id, reached, output);
                 }
                 drop(files);
                 if report.file.is_some() {
@@ -1314,7 +1359,8 @@ impl RunRecorder {
             sha256: hex(output.hash.clone().finalize()),
         };
         self.settled.insert(id.clone());
-        tell_ended(self.chain.as_ref(), &self.run, id, Some(kept));
+        let reached = self.reached.get(id).copied();
+        tell_ended(self.chain.as_ref(), &self.run, id, reached, Some(kept));
     }
 
     /// Writes what changed if nothing was written for [`SAVE_EVERY`] (or
@@ -1456,8 +1502,15 @@ fn began(run: &StoredRun, plan: &JobPlan, id: String, folder: String, chain: &Ch
 }
 
 /// Tells the record in `chain`, if there is one, that the host `id` of `run`
-/// came to its last state, with its `output` as it is kept.
-fn tell_ended(chain: Option<&Chain>, run: &StoredRun, id: &HostId, output: Option<KeptFile>) {
+/// came to its last state after it had `reached` something, with its `output`
+/// as it is kept.
+fn tell_ended(
+    chain: Option<&Chain>,
+    run: &StoredRun,
+    id: &HostId,
+    reached: Option<Reached>,
+    output: Option<KeptFile>,
+) {
     let (Some(chain), Some(record), Some(host)) = (chain, &run.record, run.host(id)) else {
         return;
     };
@@ -1471,9 +1524,9 @@ fn tell_ended(chain: Option<&Chain>, run: &StoredRun, id: &HostId, output: Optio
         name: host.name.clone(),
         address: host.address.clone(),
         result,
-        started: host.started.clone(),
+        started: host.started.clone().filter(|_| reached.is_some()),
         ended: host.ended.clone(),
-        sent_digest: host.sent_digest.clone(),
+        sent_digest: (host.sent_digest.clone()).filter(|_| reached == Some(Reached::Sending)),
         exit_status: host.exit_status,
         output,
     }]);

@@ -16,7 +16,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
@@ -40,6 +40,8 @@ use tempfile::TempDir;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "../../core/tests/support/keychain.rs"]
 mod keychain_support;
+#[path = "../../core/tests/support/old_runs.rs"]
+mod old_runs;
 #[path = "../../core/tests/support/syslog.rs"]
 mod syslog;
 
@@ -1343,6 +1345,54 @@ fn a_run_is_recorded_with_the_logs_and_sent_to_the_syslog_server() {
     assert!(said.contains("1 job run started after the entry"), "{said}");
 }
 
+/// The log folder is on a share that is away while a run deletes an old one:
+/// the old run is gone, and the record hears of it from the next run after the
+/// share is back.
+#[test]
+fn a_run_deleted_while_the_log_folder_was_away_is_recorded_by_the_next() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let logs = setup.data.join("share");
+    let preferences = Preferences {
+        log_folder: logs.display().to_string(),
+        run_keep_days: 30,
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let backup = || {
+        let output = setup.run("backup", &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        stderr(&output)
+    };
+    let check = || setup.command(&["logs", "check"]).output().unwrap();
+    assert!(!backup().contains("warning"));
+    let runs = setup.data.join("jobs").join(SCOPE);
+    let old = runs.join(&setup.runs()[0].id);
+    // The newest one stays, whatever its age.
+    assert!(!backup().contains("warning"));
+    old_runs::make_old(&old, &logs);
+    assert!(check().status.success(), "{}", stdout(&check()));
+
+    let away = setup.data.join("away");
+    fs::rename(&logs, &away).unwrap();
+    // Nothing can be made there.
+    fs::write(&logs, "").unwrap();
+    assert!(backup().contains("could not be written to the record"));
+    assert!(!old.exists());
+    fs::remove_file(&logs).unwrap();
+    fs::rename(&away, &logs).unwrap();
+    let said = stdout(&check());
+    assert!(said.contains("could not tell the record yet"), "{said}");
+
+    assert!(!backup().contains("warning"));
+    let output = check();
+    assert!(output.status.success(), "{}", stdout(&output));
+    let said = stdout(&output);
+    assert!(said.contains("1 job run deleted by"), "{said}");
+}
+
 /// A syslog server nobody is behind takes nothing from the run: said on
 /// stderr, with the same exit status.
 #[test]
@@ -1366,6 +1416,51 @@ fn a_run_is_done_when_its_record_cannot_be_sent() {
     assert!(said.contains(&address.to_string()), "{said}");
     let check = setup.command(&["logs", "check"]).output().unwrap();
     assert!(check.status.success(), "{}", stdout(&check));
+}
+
+/// Ctrl+C while it waits, after the job, for a syslog server that does not
+/// answer: the wait ends, and the job is done all the same.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_wait_for_the_record() {
+    use std::process::Stdio;
+
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = unused.local_addr().unwrap();
+    drop(unused);
+    let preferences = Preferences {
+        log_syslog: format!("tcp://{address}"),
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let mut command = setup.command(&["backup", setup.ws(), "--json"]);
+    let mut program = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ended = || setup.runs().iter().any(|run| run.ended.is_some());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ended() {
+        assert!(Instant::now() < deadline, "the job never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let since = Instant::now();
+    // More than once: the first ones may come before it waits.
+    while program.try_wait().unwrap().is_none() {
+        // SAFETY: a signal to the child, which is not waited for yet.
+        unsafe { libc::kill(program.id() as i32, libc::SIGINT) };
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // It would wait 10 seconds.
+    assert!(since.elapsed() < Duration::from_secs(8));
+    let output = program.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["ok"], true);
 }
 
 /// The arguments the app gives the system's scheduler for a schedule

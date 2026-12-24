@@ -8,6 +8,8 @@
 
 #[path = "support/log_world.rs"]
 mod log_world;
+#[path = "support/old_runs.rs"]
+mod old_runs;
 mod support;
 #[path = "support/syslog.rs"]
 mod syslog;
@@ -22,7 +24,7 @@ use enodix_core::approvals::{ApprovalKind, Approvals, KeptApprovals, ProxyComman
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
-use enodix_core::job::results::{RunRecorder, RunStore, OUTPUT_FOLDER, RUN_FILE};
+use enodix_core::job::results::{ResultsError, RunRecorder, RunStore, OUTPUT_FOLDER, RUN_FILE};
 use enodix_core::job::{
     self, HostResult, HostState, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
 };
@@ -33,6 +35,7 @@ use enodix_core::logging::{
 use enodix_core::session::{AgentApprovals, AgentForwardingKey};
 use enodix_core::workspace::{HostId, Workspace};
 use log_world::{forge, records, sha256};
+use old_runs::make_old;
 use serde_json::{json, Value};
 use support::{unlistened_port, TestSshServer, PASSWORD, USERNAME, WAIT};
 use syslog::{kinds, SyslogServer};
@@ -216,6 +219,11 @@ fn said(recorder: &mut RunRecorder, host: &HostId, text: &str) {
 
 /// The run ends with every host of `plan` done, having said `text`.
 fn finish(recorder: &mut RunRecorder, plan: &JobPlan, text: &str) {
+    end(recorder, plan, text).unwrap();
+}
+
+/// The same, on a disk that may not take it.
+fn end(recorder: &mut RunRecorder, plan: &JobPlan, text: &str) -> Result<(), ResultsError> {
     let hosts = plan.hosts.iter().map(|host| HostResult {
         id: host.id.clone(),
         name: host.name.clone(),
@@ -232,7 +240,7 @@ fn finish(recorder: &mut RunRecorder, plan: &JobPlan, text: &str) {
         file: None,
         logins: Vec::new(),
     };
-    recorder.record(&JobEvent::Finished(report)).unwrap();
+    recorder.record(&JobEvent::Finished(report))
 }
 
 /// What the check found, as (what is wrong, with what).
@@ -402,9 +410,10 @@ fn no_line_put_in_later_makes_a_changed_run_pass() {
 #[test]
 fn a_run_the_user_or_its_age_deleted_is_listed_and_no_finding() {
     let place = site();
+    let old = place.run("version 1\n");
+    make_old(&place.folder(&old), &place.logs);
     let by_hand = place.run("version 1\n");
     let kept = place.check().last.unwrap().hash;
-    let old = place.run("version 1\n");
     // The newest run of a job stays, whatever its age.
     let newest = place.run("version 1\n");
     place.runs.delete(place.id(), &by_hand).unwrap();
@@ -414,16 +423,11 @@ fn a_run_the_user_or_its_age_deleted_is_listed_and_no_finding() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["run"], json!(format!("{}/{by_hand}", place.id())));
     assert_eq!(lines[0]["why"], "user");
-    assert_eq!(lines[0]["id"], place.lines("jobStarted")[0]["id"]);
+    assert_eq!(lines[0]["id"], place.lines("jobStarted")[1]["id"]);
 
-    // Made older than it is, as its description says; then the app deletes it
-    // by age and says so.
-    let description = place.folder(&old).join(RUN_FILE);
-    let text = fs::read_to_string(&description).unwrap();
-    let year = &old[..4];
-    fs::write(&description, text.replace(&format!("{year}-"), "2001-")).unwrap();
     let done = place.runs.delete_older_than(30, None);
     assert_eq!((done.deleted, done.failed.len()), (1, 0));
+    assert_eq!(place.lines("runDeleted")[1]["afterDays"], 30);
 
     let check = place.check_since(Some(&kept));
     assert!(check.passed, "{check:?}");
@@ -436,16 +440,232 @@ fn a_run_the_user_or_its_age_deleted_is_listed_and_no_finding() {
     assert_eq!(
         deleted,
         [
-            (by_hand.as_str(), WhyDeleted::User),
-            (old.as_str(), WhyDeleted::Age)
+            (old.as_str(), WhyDeleted::Age),
+            (by_hand.as_str(), WhyDeleted::User)
         ]
     );
     let what = check.runs.deleted[0].what.as_deref();
     assert_eq!(what, Some("snippet show on folder Site"));
     let since = check.since_kept.unwrap();
-    assert_eq!(since.deleted_runs, [format!("{}/{by_hand}", place.id())]);
-    let started = [old, newest].map(|run| format!("{}/{run}", place.id()));
-    assert_eq!(since.started_runs, started);
+    let named = |run: &str| format!("{}/{run}", place.id());
+    assert_eq!(since.deleted_runs, [named(&old), named(&by_hand)]);
+    assert_eq!(since.started_runs, [named(&newest)]);
+}
+
+/// Its age is what its description says. Who changes that, and so has the app
+/// delete the run, is found out: by the hash the record has, or, of a run that
+/// has no end there, by when it began.
+#[test]
+fn a_run_made_older_than_it_is_is_named_though_the_app_deleted_it() {
+    let place = site();
+    let ended = place.run("version 1\n");
+    let plan = place.plan();
+    let recorder = place.begin(&plan);
+    let cut_short = recorder.id().to_owned();
+    drop(recorder);
+    place.run("version 1\n");
+    for run in [&ended, &cut_short] {
+        let description = place.folder(run).join(RUN_FILE);
+        let text = fs::read_to_string(&description).unwrap();
+        fs::write(&description, text.replace(&run[..5], "2001-")).unwrap();
+    }
+    assert_eq!(place.runs.delete_older_than(30, None).deleted, 2);
+    let check = place.check();
+    let expected = [&ended, &cut_short]
+        .map(|run| (LogFindingKind::Changed, place.named(run, RUN_FILE)))
+        .to_vec();
+    assert_eq!(found(&check), expected, "{check:?}");
+    let changed: Vec<bool> = check.runs.deleted.iter().map(|run| run.changed).collect();
+    assert_eq!(changed, [true, false]);
+}
+
+/// A run whose description a crash of the computer left empty can only be
+/// deleted by hand, and does not say which run of the record it was.
+#[test]
+fn a_damaged_run_that_is_deleted_is_not_missing() {
+    let place = site();
+    let run = place.run("version 1\n");
+    fs::write(place.folder(&run).join(RUN_FILE), "").unwrap();
+    place.runs.delete(place.id(), &run).unwrap();
+    assert!(place.lines("runDeleted")[0]["id"].is_null());
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+    let what = check.runs.deleted[0].what.as_deref();
+    assert_eq!(what, Some("snippet show on folder Site"));
+    assert!(check.runs.deleted[0].changed);
+}
+
+/// A program that reads a file of a run does not keep the user from deleting
+/// it, and the record is told.
+#[test]
+fn a_run_with_an_open_file_is_deleted_and_recorded() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let reading = fs::File::open(place.folder(&run).join(RUN_FILE)).unwrap();
+    place.runs.delete(place.id(), &run).unwrap();
+    assert!(!place.folder(&run).exists());
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
+    drop(reading);
+    let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+/// The log folder is away while a run in its record is deleted, and logs go
+/// somewhere else. The run goes, and the record is told once it is back.
+#[test]
+fn a_record_that_was_away_is_told_later_that_a_run_was_deleted() {
+    let place = site();
+    let (one, two) = (place.run("version 1\n"), place.run("version 1\n"));
+    let other = place.temp.path().join("other logs");
+    place.record.set_preference(&other.to_string_lossy());
+    let away = place.temp.path().join("away");
+    fs::rename(&place.logs, &away).unwrap();
+    for run in [&one, &two] {
+        place.runs.delete(place.id(), run).unwrap();
+        assert!(!place.folder(run).exists());
+    }
+    assert!(wait_until_recorded(&place.logs, LONG));
+    assert!(!place.logs.exists(), "a record was begun");
+    assert!(place.runs.list(place.id()).unwrap().runs.is_empty());
+
+    fs::rename(&away, &place.logs).unwrap();
+    let check = place.check();
+    let missing = [&one, &two].map(|run| {
+        let name = format!("jobs/{}/{run}", place.id());
+        (LogFindingKind::Missing, name)
+    });
+    assert_eq!(found(&check), missing);
+    let detail = &check.findings[0].detail;
+    assert!(detail.contains("could not tell the record yet"), "{detail}");
+
+    // At the next start, or deletion by age. Twice says no more than once.
+    place.runs.delete_older_than(0, None);
+    place.runs.tell_deleted();
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 2);
+    let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+/// Two runs can have one name, the second they began in: the clock was set
+/// back, or the first was deleted right away.
+#[test]
+fn a_run_with_the_name_of_a_deleted_one_is_another() {
+    let place = site();
+    let run = (0..50)
+        .find_map(|_| {
+            let first = place.run("version 1\n");
+            fs::remove_dir_all(place.folder(&first)).unwrap();
+            let second = place.run("version 2\n");
+            (first == second).then_some(second)
+        })
+        .expect("two in one second");
+    let check = place.check();
+    let name = format!("jobs/{}/{run}", place.id());
+    let of_that_name = found(&check).into_iter().filter(|(_, file)| {
+        // Those before are missing too, by their own names.
+        file.starts_with(&name)
+    });
+    let missing = (LogFindingKind::Missing, name.clone());
+    assert_eq!(of_that_name.collect::<Vec<_>>(), [missing], "{check:?}");
+    assert!(check.runs.unchanged >= 1);
+}
+
+/// The app shows runs that are behind a link, so they are checked. What cannot
+/// be read is said to be that, not that every run is missing.
+#[cfg(unix)]
+#[test]
+fn runs_behind_a_link_are_checked_and_a_link_to_nowhere_is_unreadable() {
+    let place = site();
+    place.run("version 1\n");
+    place.run("version 1\n");
+    let runs = place.runs.root().join(place.id());
+    let disk = place.temp.path().join("another disk");
+    fs::rename(&runs, &disk).unwrap();
+    std::os::unix::fs::symlink(&disk, &runs).unwrap();
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.unchanged, 2);
+
+    fs::rename(&disk, place.temp.path().join("gone")).unwrap();
+    let check = place.check();
+    let expected = [(LogFindingKind::Unreadable, format!("jobs/{}", place.id()))];
+    assert_eq!(found(&check), expected);
+}
+
+/// What could not be written has no hash, so nothing vouches for it.
+#[test]
+fn a_run_that_could_not_be_written_whole_is_not_called_unchanged() {
+    let place = site();
+    let plan = place.plan();
+    let mut recorder = place.begin(&plan);
+    let name = format!("{}/{}", place.id(), recorder.id());
+    let output = place.folder(recorder.id()).join(OUTPUT_FOLDER);
+    let file = output.join("Site/r1.txt");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(end(&mut recorder, &plan, "version 1\n").is_err());
+    assert!(place.lines("jobHost")[0]["output"].is_null());
+    fs::remove_dir(&file).unwrap();
+    fs::write(&file, "version 2\n").unwrap();
+    let check = place.check();
+    assert_eq!(check.runs.not_whole, [name]);
+    assert_eq!(check.runs.unchanged, 0);
+
+    // The files it has a hash of are checked all the same.
+    fs::write(output.join("Site/r2.txt"), "version 2\n").unwrap();
+    let named = place.named(recorder.id(), &format!("{OUTPUT_FOLDER}/Site/r2.txt"));
+    let expected = [(LogFindingKind::Changed, named)];
+    assert_eq!(found(&place.check()), expected);
+}
+
+/// The line of a host that came to no login says of nothing that it was sent.
+#[test]
+fn a_host_that_was_sent_nothing_has_no_digest_of_it() {
+    let place = place(&[
+        ("Site/r1.yaml", host(1)),
+        ("Site/r2.yaml", host(2)),
+        ("Site/r3.yaml", host(3)),
+        ("_snippets.yaml", "show: show version\n".into()),
+    ]);
+    let plan = place.plan();
+    let mut recorder = place.begin(&plan);
+    let ids: Vec<HostId> = plan.hosts.iter().map(|host| host.id.clone()).collect();
+    is(&mut recorder, &ids[0], HostState::Cancelled);
+    is(&mut recorder, &ids[1], HostState::Connecting);
+    let reason = "timed out".to_owned();
+    is(&mut recorder, &ids[1], HostState::Failed { reason });
+    is(&mut recorder, &ids[2], HostState::Connecting);
+    said(&mut recorder, &ids[2], "version 1\n");
+    is(&mut recorder, &ids[2], HostState::Cancelled);
+    let told: Vec<_> = place
+        .lines("jobHost")
+        .iter()
+        .map(|line| (line["started"].is_string(), line["sentDigest"].is_string()))
+        .collect();
+    assert_eq!(told, [(false, false), (true, false), (true, true)]);
+}
+
+/// The copy the user chose is of the log folder of now. One of before is
+/// copied on where there is a copy of it, but none is begun.
+#[test]
+fn telling_a_log_folder_of_before_begins_no_copy_of_it() {
+    let place = site();
+    let run = place.run("version 1\n");
+    let other = place.temp.path().join("other logs");
+    fs::create_dir(&other).unwrap();
+    place.record.set_preference(&other.to_string_lossy());
+    let share = place.temp.path().join("share");
+    fs::create_dir(&share).unwrap();
+    place.copies.set(Some(share.clone()), None);
+    place.runs.delete(place.id(), &run).unwrap();
+    assert_eq!(place.lines("runDeleted").len(), 1);
+    assert!(place.copies.wait(LONG));
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 0);
 }
 
 /// Logs go somewhere else since a run was recorded: that it was deleted is
@@ -563,9 +783,7 @@ fn an_output_written_again_at_the_end_is_recorded_as_it_is() {
     fs::remove_dir(&file).unwrap();
     said(&mut recorder, &plan.hosts[1].id, "version 1\n");
     is(&mut recorder, &plan.hosts[1].id, HostState::Done);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        finish(&mut recorder, &plan, "version 1\n");
-    }));
+    let _ = end(&mut recorder, &plan, "version 1\n");
 
     assert_eq!(fs::read_to_string(&file).unwrap(), "version 1\n");
     let hosts = place.lines("jobHost");
@@ -740,6 +958,8 @@ fn approvals_given_and_taken_back_are_recorded_without_what_can_be_secret() {
     assert!(taken.failed.is_empty(), "{taken:?}");
 
     let lines = place.lines("approval");
+    // A short text can be guessed from its hash.
+    assert_eq!(lines[1]["covers"], json!({}));
     let told: Vec<_> = lines
         .iter()
         .map(|line| {

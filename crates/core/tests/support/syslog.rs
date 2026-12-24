@@ -1,16 +1,23 @@
-//! A syslog server that takes the lines of the logs' record over UDP
+//! A syslog server that takes the lines of the logs' record over TCP
 //! (#154, #495). Included by path, also from the tests of the headless binary
 //! and of the shell.
 
 // Each test binary uses some of it.
 #![allow(dead_code)]
 
-use std::net::UdpSocket;
+use std::io::{BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 
-pub struct SyslogServer(UdpSocket);
+/// Over TCP, as nothing is dropped there however busy the computer is.
+pub struct SyslogServer {
+    address: SocketAddr,
+    messages: Receiver<String>,
+}
 
 /// A line of the record, as the server got it.
 pub struct Received {
@@ -19,27 +26,49 @@ pub struct Received {
     pub line: Value,
 }
 
+/// The next message of `stream`: how many bytes it has, a space, and it
+/// (RFC 6587).
+fn next_message(stream: &mut BufReader<TcpStream>) -> Option<String> {
+    let mut length = Vec::new();
+    stream.read_until(b' ', &mut length).ok()?;
+    let length = String::from_utf8(length).ok()?.trim().parse().ok()?;
+    let mut message = vec![0; length];
+    stream.read_exact(&mut message).ok()?;
+    String::from_utf8(message).ok()
+}
+
 impl SyslogServer {
     pub fn start() -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
-        Self(socket)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, messages) = channel();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let sender = sender.clone();
+                thread::spawn(move || {
+                    let mut stream = BufReader::new(stream);
+                    while let Some(message) = next_message(&mut stream) {
+                        if sender.send(message).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        Self { address, messages }
     }
 
     /// As the user types it in Preferences.
     pub fn address(&self) -> String {
-        format!("udp://{}", self.0.local_addr().unwrap())
+        format!("tcp://{}", self.address)
     }
 
     /// The next line of the record; lines of logs are passed by.
     pub fn next(&self) -> Received {
         let (mut messages, mut text) = (String::new(), String::new());
         loop {
-            let mut datagram = vec![0; 65_536];
-            let length = self.0.recv(&mut datagram).expect("no line came");
-            let message = String::from_utf8(datagram[..length].to_vec()).unwrap();
+            let message = self.messages.recv_timeout(Duration::from_secs(60));
+            let message = message.expect("no line came");
             let Some((_, record)) = message.split_once(" RECORD - ") else {
                 continue;
             };

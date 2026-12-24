@@ -167,11 +167,13 @@ pub(crate) enum Entry {
         name: String,
         address: String,
         result: JobResult,
+        /// When its session began to be opened; `None`: it never was.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ended: Option<String>,
-        /// The lines it was sent, with secrets hidden, as SHA-256.
+        /// The lines it was to be sent, with secrets hidden, as SHA-256;
+        /// `None` for one that came to no login, and so was sent none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sent_digest: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,13 +210,21 @@ pub(crate) enum Entry {
         description: KeptFile,
     },
     /// The app deleted a kept run. `id` is missing for one that no line of a
-    /// record told of.
+    /// record told of, and for one whose description could not be read. The
+    /// same line can be there twice: it is handed in until it is known to be
+    /// there ([`crate::job::results::deleting`]).
     RunDeleted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         run: String,
         by: By,
         why: WhyDeleted,
+        /// For one deleted by its age: how many days the user keeps runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_days: Option<u32>,
+        /// Its description as it was then: what its age was read from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<KeptFile>,
     },
     /// Something else that was sent to devices, or allowed to be.
     Action {
@@ -340,6 +350,17 @@ pub(crate) struct Line {
 #[derive(Debug, Clone)]
 pub(super) enum Event {
     Entry(Entry),
+    /// An entry that is written down in the file `note` too, until it is in
+    /// the record: the note is removed then, and who finds one hands the
+    /// entry in again. If the note is gone, another copy of the app was
+    /// first.
+    Noted {
+        entry: Entry,
+        note: PathBuf,
+        /// The log folder is not the one of now: a record that is not there
+        /// is not begun, and nothing waits for it. The note stays.
+        elsewhere: bool,
+    },
     /// A log that ended after a failed write: hashed as it is on the disk,
     /// on the record's own thread, and through the handle it was written
     /// with ([`read_back`]), so nothing is written to it any more. `file` is
@@ -350,6 +371,25 @@ pub(super) enum Event {
         open: Arc<File>,
         identity: Option<Identity>,
     },
+}
+
+impl Event {
+    fn is_elsewhere(&self) -> bool {
+        matches!(
+            self,
+            Self::Noted {
+                elsewhere: true,
+                ..
+            }
+        )
+    }
+
+    fn note(&self) -> Option<&Path> {
+        match self {
+            Self::Noted { note, .. } => Some(note),
+            _ => None,
+        }
+    }
 }
 
 /// Which file of the disk one is, whatever its name.
@@ -638,9 +678,16 @@ pub(super) fn record(
     waiting.to = to;
     let mut lost = false;
     for (at, event) in events {
+        let note = event.note();
+        if note.is_some() && waiting.events.iter().any(|(_, other)| other.note() == note) {
+            continue;
+        }
         if waiting.events.len() >= WAITING_LIMIT {
-            waiting.lost += 1;
-            lost = true;
+            // What a note holds is not lost.
+            if note.is_none() {
+                waiting.lost += 1;
+                lost = true;
+            }
         } else {
             waiting.events.push_back((at, event));
         }
@@ -669,10 +716,11 @@ pub(super) fn record(
 /// Waits at most `limit` until everything handed in for the log folder
 /// `root` is in its record; whether it is.
 pub fn wait_until_recorded(root: &Path, limit: Duration) -> bool {
-    recorder(root).wait(Instant::now() + limit)
+    recorder(root).wait(Instant::now() + limit, |_| true)
 }
 
-/// [`wait_until_recorded`] for every log folder of this process.
+/// [`wait_until_recorded`] for every log folder of this process, but for what
+/// a note holds for one that logs do not go to any more.
 pub(super) fn wait_until_all_recorded(deadline: Instant) -> bool {
     let all: Vec<_> = RECORDERS
         .lock()
@@ -682,7 +730,7 @@ pub(super) fn wait_until_all_recorded(deadline: Instant) -> bool {
         .collect();
     let mut done = true;
     for recorder in all {
-        done &= recorder.wait(deadline);
+        done &= recorder.wait(deadline, |event| !event.is_elsewhere());
     }
     done
 }
@@ -725,9 +773,11 @@ impl Recorder {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait(&self, deadline: Instant) -> bool {
+    /// Waits until none of the events that `count` waits any more, or for as
+    /// long as `deadline` says; whether so.
+    fn wait(&self, deadline: Instant, count: impl Fn(&Event) -> bool) -> bool {
         let mut waiting = self.lock();
-        while !waiting.events.is_empty() || waiting.lost > 0 {
+        while waiting.lost > 0 || waiting.events.iter().any(|(_, event)| count(event)) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
@@ -741,10 +791,33 @@ impl Recorder {
         true
     }
 
+    /// Lets go of the events for a log folder of before if its record is not
+    /// there: the notes hold them. This looks at the disk, so only the
+    /// record's own thread does it.
+    fn leave_elsewhere(&self, unsure: &mut Option<Unsure>) {
+        let elsewhere = {
+            let waiting = self.lock();
+            let all = waiting.lost == 0 && waiting.events.iter().all(|(_, e)| e.is_elsewhere());
+            let any = waiting.events.iter().any(|(_, e)| e.is_elsewhere());
+            // The lines of a failed write are counted by their place among the
+            // events.
+            any && (all || unsure.is_none())
+        };
+        if !elsewhere || self.root.join(RECORD_FOLDER).is_dir() {
+            return;
+        }
+        let mut waiting = self.lock();
+        waiting.events.retain(|(_, event)| !event.is_elsewhere());
+        *unsure = None;
+        drop(waiting);
+        self.changed.notify_all();
+    }
+
     fn run(&self) {
         let mut pause = Duration::from_secs(1);
         let mut unsure = None;
         loop {
+            self.leave_elsewhere(&mut unsure);
             let (events, lost) = {
                 let mut waiting = self.lock();
                 if waiting.events.is_empty() && waiting.lost == 0 {
@@ -759,7 +832,14 @@ impl Recorder {
             if !progress.written.is_empty() {
                 let to = self.lock().to.clone();
                 // Before anyone waiting for the record goes on.
-                to.copies.recorded(&self.root, &to.app, &progress.written);
+                let of_now = lost > 0 || events.iter().any(|(_, event)| !event.is_elsewhere());
+                to.copies
+                    .recorded(&self.root, &to.app, &progress.written, of_now);
+            }
+            for (_, event) in events.iter().take(progress.done.events) {
+                if let Some(note) = event.note() {
+                    crate::job::results::deleting::recorded(note);
+                }
             }
             {
                 // What is in the record is never written again, whatever
@@ -805,6 +885,11 @@ impl Recorder {
             };
             match event {
                 Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
+                Event::Noted { entry, note, .. } => {
+                    if fs::symlink_metadata(note).is_ok() {
+                        entries.push((*at, entry.clone(), when_in));
+                    }
+                }
                 // One that cannot be read stays "started": it cannot be
                 // vouched for.
                 Event::ReadBack {

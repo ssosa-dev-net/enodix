@@ -128,6 +128,9 @@
     const runs = checked.runs.unchanged;
     return logs(checked.unchanged) + (runs > 0 ? ` and ${jobRuns(runs)}` : "");
   });
+  const runsChanged = $derived(
+    checked?.runs.deleted.filter((run) => run.changed).length ?? 0,
+  );
   const runsElsewhere = $derived(
     (checked?.runs.elsewhere ?? []).reduce((sum, { runs }) => sum + runs, 0),
   );
@@ -299,10 +302,18 @@
               going, or cut short): only the hosts that ended were checked.
             </p>
           {/if}
+          {#if checked.runs.notWhole.length > 0}
+            <p class="hint" data-log-check-runs="not-whole">
+              {jobRuns(checked.runs.notWhole.length)} with a file that could not be
+              written at the end: the record has no hash of it, only of the others.
+            </p>
+          {/if}
           {#if checked.runs.deleted.length > 0}
             <p class="hint" data-log-check-runs="deleted">
               {jobRuns(checked.runs.deleted.length)} deleted by hand or by age, as
-              the record says.
+              the record says{runsChanged > 0
+                ? `, ${runsChanged} of them after its description was changed`
+                : ""}.
             </p>
           {/if}
           {#if runsElsewhere > 0}
