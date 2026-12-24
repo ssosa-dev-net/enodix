@@ -20,9 +20,11 @@ use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
 use enodix_core::workspace::HostId;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{AppHandle, Manager, Runtime, State};
 
-use super::{calling_window, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow};
+use super::{
+    calling_window, off_app, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow,
+};
 
 /// The open browsers, and the trusted host keys they check against (the
 /// sessions' own).
@@ -202,11 +204,22 @@ pub(super) async fn files_upload(
     Ok(forward(added, on_update))
 }
 
+/// Runs `work`, which looks at the local disk (maybe a slow share), on a
+/// thread of the blocking pool.
+async fn off_main<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    work: impl FnOnce(&FileBrowsers) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<FileTabs>().browsers))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// Downloads the files `names` in `folder` into the local folder `into`,
 /// replacing only the files `replace` (#524).
 #[tauri::command]
-pub(super) async fn files_download(
-    files: State<'_, FileTabs>,
+pub(super) async fn files_download<R: Runtime>(
+    app: AppHandle<R>,
     id: BrowserId,
     folder: String,
     names: Vec<String>,
@@ -214,10 +227,11 @@ pub(super) async fn files_download(
     replace: Vec<String>,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Vec<Added>, String> {
-    let added = files
-        .browsers
-        .download(id, &folder, names, &into, &replace)
-        .map_err(|error| error.to_string())?;
+    let added = off_main(app, move |browsers| {
+        browsers.download(id, &folder, names, &into, &replace)
+    })
+    .await?
+    .map_err(|error| error.to_string())?;
     Ok(forward(added, on_update))
 }
 
@@ -441,18 +455,19 @@ pub(super) async fn files_edit_save(
 /// Fetches the device path `remote` into the local folder `into`, replacing
 /// a file there only when `replace` (#524).
 #[tauri::command]
-pub(super) async fn files_fetch(
-    files: State<'_, FileTabs>,
+pub(super) async fn files_fetch<R: Runtime>(
+    app: AppHandle<R>,
     id: BrowserId,
     remote: String,
     into: PathBuf,
     replace: bool,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Added, String> {
-    let added = files
-        .browsers
-        .fetch(id, &remote, &into, replace)
-        .map_err(|error| error.to_string())?;
+    let added = off_main(app, move |browsers| {
+        browsers.fetch(id, &remote, &into, replace)
+    })
+    .await?
+    .map_err(|error| error.to_string())?;
     Ok(forward(vec![added], on_update).remove(0))
 }
 
@@ -473,12 +488,15 @@ pub(super) async fn files_present(
 
 /// Which of `names` a download into the local folder `folder` would replace.
 #[tauri::command]
-pub(super) async fn files_existing_locally(
-    files: State<'_, FileTabs>,
+pub(super) async fn files_existing_locally<R: Runtime>(
+    app: AppHandle<R>,
     folder: PathBuf,
     names: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    Ok(files.browsers.existing_locally(&folder, &names))
+    off_main(app, move |browsers| {
+        browsers.existing_locally(&folder, &names)
+    })
+    .await
 }
 
 /// The local pane's folder `path`, typed while `folder` was shown ("" =

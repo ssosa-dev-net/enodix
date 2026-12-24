@@ -457,7 +457,7 @@ impl Placed {
     }
 
     /// Where a finished download to `local` is.
-    fn at<'a>(&'a self, local: &'a Path) -> &'a Path {
+    pub(crate) fn at<'a>(&'a self, local: &'a Path) -> &'a Path {
         match self {
             Self::SavedAs { path, .. } => path,
             _ => local,
@@ -3928,16 +3928,15 @@ fn place_beside(part: &Path, mut to: PathBuf, wanted: &Path) -> io::Result<PathB
         match crate::data_folders::rename_new(part, &to) {
             Ok(()) => return Ok(to),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            // A file system that has no such rename, nor hard links: a plain
-            // one, right after a look.
-            Err(error) => {
-                return match std::fs::symlink_metadata(&to) {
-                    Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
-                        std::fs::rename(part, &to).map(|()| to)
-                    }
-                    _ => Err(error),
+            // A file system that has no such rename, nor hard links, or a
+            // path too long for it: a plain one, right after a look.
+            Err(error) => match std::fs::symlink_metadata(&to) {
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
+                    return std::fs::rename(part, &to).map(|()| to);
                 }
-            }
+                Ok(_) => {}
+                Err(_) => return Err(error),
+            },
         }
         to = numbered(wanted, copy);
     }

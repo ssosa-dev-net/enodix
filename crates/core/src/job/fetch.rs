@@ -170,6 +170,11 @@ fn reserve(folder: &Path, name: &str) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Whether `path` is still the empty file [`reserve`] made.
+fn is_empty(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|there| there.is_file() && there.len() == 0)
+}
+
 /// The host's folder, made if it is not there, and where the file goes in
 /// it; why not if it cannot be used.
 struct Landing {
@@ -382,10 +387,20 @@ impl Fetcher {
         let name = safe_component(&file_name(&work.remote).unwrap_or_default(), "file");
         let landing = {
             let (work, name, overwrite) = (work.clone(), name.clone(), self.overwrite);
-            tokio::task::spawn_blocking(move || land(&work, &name, overwrite)).await
+            tokio::task::spawn_blocking(move || {
+                let landing = land(&work, &name, overwrite)?;
+                let mut transfer = Transfer::download(&work.remote, &landing.file);
+                if landing.reserved {
+                    // Over the empty file that holds the name, and nothing
+                    // that was put there meanwhile (#524).
+                    transfer = transfer.replacing_only(true);
+                }
+                Ok((landing, transfer))
+            })
+            .await
         };
-        let landing = match landing {
-            Ok(Ok(landing)) => landing,
+        let (landing, transfer) = match landing {
+            Ok(Ok(landed)) => landed,
             Ok(Err(reason)) => {
                 close_connection(ready.connection).await;
                 return (failed(reason), None);
@@ -419,9 +434,7 @@ impl Fetcher {
         ));
         let key = host.id.as_str();
         self.transfers.connect(key, ready.link);
-        let (id, watch) = self
-            .transfers
-            .add(key, Transfer::download(&work.remote, &landing.file));
+        let (id, watch) = self.transfers.add(key, transfer);
         let transfers = self.transfers.clone();
         let outcome = await_outcome(&transfers, id, watch, cancel, |tick| {
             if let Tick::Progress { done, total } = tick {
@@ -438,7 +451,14 @@ impl Fetcher {
         let result = match outcome {
             Outcome::Done(done) => {
                 self.line(&format!("Fetched {} bytes; {}.", done.bytes, done.size));
-                let path = landing.file.clone();
+                let file = done.placed.at(&landing.file).to_path_buf();
+                if file != landing.file {
+                    self.line(&format!(
+                        "A file came to {} meanwhile, and it stays.",
+                        landing.file.display()
+                    ));
+                }
+                let path = file.clone();
                 let hashes = tokio::task::spawn_blocking(move || hash_file(&path))
                     .await
                     .ok()
@@ -446,19 +466,19 @@ impl Fetcher {
                 match &hashes {
                     Some(hashes) => self.line(&format!(
                         "Saved as {}: SHA-256 {}, MD5 {}.",
-                        landing.file.display(),
+                        file.display(),
                         hashes.sha256,
                         hashes.md5
                     )),
                     None => self.line(&format!(
                         "Saved as {}; its checksum could not be read.",
-                        landing.file.display()
+                        file.display()
                     )),
                 }
                 (
                     HostState::Done,
                     Some(FetchedFile {
-                        path: landing.file.display().to_string(),
+                        path: file.display().to_string(),
                         size: done.bytes,
                         hashes,
                     }),
@@ -476,8 +496,9 @@ impl Fetcher {
                 (HostState::Cancelled, None)
             }
         };
-        if result.1.is_none() && landing.reserved {
-            // The name was taken for a file that did not come: given back.
+        if result.1.is_none() && landing.reserved && is_empty(&landing.file) {
+            // The name was taken for a file that did not come: given back,
+            // unless something was put there meanwhile (#524).
             let _ = std::fs::remove_file(&landing.file);
         }
         if result.1.is_none() && landing.made {

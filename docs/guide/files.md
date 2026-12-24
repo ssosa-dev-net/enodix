@@ -563,8 +563,9 @@ Where a file lands:
   yours to point wherever you like.
 - A file already there is never replaced without asking. Without
   **Replace**, the new file gets a numbered name (`tech (2).tgz`,
-  `tech (3).tgz`) and the host's output says so; with it, the file is
-  replaced. Running the job again therefore keeps every earlier fetch.
+  `tech (3).tgz`) and the host's output says so, also when a file with that
+  name comes while the job runs; with it, the file is replaced. Running the
+  job again therefore keeps every earlier fetch.
 
 The kept run records the path, the folder, and for each host the path it
 was saved at, its size and its MD5 and SHA-256 (read from the saved file).
