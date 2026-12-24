@@ -1112,14 +1112,134 @@ fn a_login_taken_from_the_keychain_leaves_an_older_file_an_older_one() {
             assert_eq!(store.older_vault_file(), older, "{own}, {saves} saves");
             assert_eq!(password(&store, own).as_deref(), Some("o"));
             assert_eq!(password(&computer.file(), own).as_deref(), Some("o"));
-            assert_eq!(password(&computer.keychain, own), None);
+            // Kept there too, as the newer file has none of it (#609).
+            assert_eq!(password(&computer.keychain, own).as_deref(), Some("o"));
         }
         let store = computer.unlocked();
         assert_eq!(store.older_vault_file(), older, "{saves} saves");
         store.put(SCOPE, &profile("edge", "e")).unwrap();
         assert_eq!(store.older_vault_file(), None);
+        assert!(computer.keychain.held().is_empty());
         assert_eq!(computer.unlocked().older_vault_file(), None);
     }
+}
+
+impl Computer {
+    /// The vault with `core` saved twice, the file of the first save put back
+    /// beside a keychain with `own` and the secret `pin`, which neither file
+    /// has. Returns the newer file.
+    fn with_an_older_file(&self) -> Vec<u8> {
+        let store = self.started();
+        store.put(SCOPE, &profile("core", "old")).unwrap();
+        store.turn_on(MASTER, MASTER).unwrap();
+        let older = fs::read(&self.vault).unwrap();
+        store.put(SCOPE, &profile("core", "new")).unwrap();
+        drop(store);
+        let newer = fs::read(&self.vault).unwrap();
+        fs::write(&self.vault, older).unwrap();
+        self.keychain.put(SCOPE, &profile("own", "o")).unwrap();
+        self.keychain
+            .put_secret(SCOPE, "pin", &SecretValue::new("p"))
+            .unwrap();
+        newer
+    }
+}
+
+/// The newer file is put back after an unlock of the older one took a login
+/// from the keychain into it (#609): the login is still there, in the newer
+/// file now, and only there.
+#[test]
+fn a_login_taken_into_an_older_file_is_there_when_the_newer_one_is_back() {
+    // Unlocked anew, once or twice beside the older file, or open all along.
+    for unlocks in [0, 1, 2] {
+        let computer = Computer::new();
+        let newer = computer.with_an_older_file();
+        let mut store = computer.unlocked();
+        assert_eq!(password(&store, "own").as_deref(), Some("o"));
+        for _ in 1..unlocks {
+            store = computer.unlocked();
+        }
+        fs::write(&computer.vault, &newer).unwrap();
+        if unlocks > 0 {
+            store = computer.unlocked();
+        }
+        assert_eq!(password(&store, "own").as_deref(), Some("o"), "{unlocks}");
+        assert_eq!(secret(&store, "pin").as_deref(), Some("p"));
+        assert_eq!(password(&store, "core").as_deref(), Some("new"));
+        assert_eq!(store.older_vault_file(), None);
+        assert_eq!(password(&computer.file(), "own").as_deref(), Some("o"));
+        assert!(computer.keychain.held().is_empty(), "{unlocks}");
+        assert!(store.undecided().is_empty());
+    }
+}
+
+/// The same older file copied over itself while the app is open: the login
+/// moved into it is not lost.
+#[test]
+fn a_login_taken_into_an_older_file_outlasts_the_same_file_put_back_again() {
+    let computer = Computer::new();
+    computer.with_an_older_file();
+    let older = fs::read(&computer.vault).unwrap();
+    let store = computer.unlocked();
+    assert_eq!(password(&store, "own").as_deref(), Some("o"));
+    fs::write(&computer.vault, older).unwrap();
+    assert_eq!(password(&store, "own").as_deref(), Some("o"));
+    assert_eq!(password(&computer.file(), "own").as_deref(), Some("o"));
+    assert!(store.older_vault_file().is_some());
+}
+
+/// Once the user takes the older file as the current one, by saying so or by
+/// changing something, the keychain gives up what it kept beside it. A login
+/// changed or deleted by that change is not asked about, and stays deleted.
+#[test]
+fn an_older_file_taken_as_the_current_one_empties_the_keychain() {
+    type Take = fn(&ActiveStore);
+    let accepts: Take = |store| store.accept_vault_file().unwrap();
+    let edits: Take = |store| store.put(SCOPE, &profile("own", "edited")).unwrap();
+    let deletes: Take = |store| assert!(store.delete(SCOPE, "own").unwrap());
+    let renews: Take = |store| {
+        store
+            .change_password(MASTER, "another master", "another master")
+            .unwrap();
+        store
+            .change_password("another master", MASTER, MASTER)
+            .unwrap();
+    };
+    for (take, left) in [
+        (accepts, Some("o")),
+        (edits, Some("edited")),
+        (deletes, None),
+        (renews, Some("o")),
+    ] {
+        let computer = Computer::new();
+        computer.with_an_older_file();
+        let store = computer.unlocked();
+        assert!(!computer.keychain.held().is_empty());
+        take(&store);
+        assert_eq!(store.older_vault_file(), None);
+        assert!(computer.keychain.held().is_empty());
+        for store in [store, computer.unlocked()] {
+            assert_eq!(password(&store, "own").as_deref(), left);
+            assert_eq!(secret(&store, "pin").as_deref(), Some("p"));
+            assert!(store.undecided().is_empty());
+        }
+    }
+}
+
+/// The newer file comes back just before the user saves something: what the
+/// keychain kept is moved into that one, not removed.
+#[test]
+fn a_change_saved_to_the_newer_file_that_is_back_loses_no_login_kept_beside_the_older() {
+    let computer = Computer::new();
+    let newer = computer.with_an_older_file();
+    let store = computer.unlocked();
+    fs::write(&computer.vault, newer).unwrap();
+    store.put(SCOPE, &profile("edge", "e")).unwrap();
+    for store in [store, computer.unlocked()] {
+        assert_eq!(password(&store, "own").as_deref(), Some("o"));
+        assert_eq!(password(&store, "core").as_deref(), Some("new"));
+    }
+    assert!(computer.keychain.held().is_empty());
 }
 
 /// Nor does a copy of the app that has the newer logins open take such a file
