@@ -1932,26 +1932,23 @@ fn a_control_character_from_a_csv_file_is_refused_in_a_step_s_line() {
 async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
     let (_server, manager, id, shown) = device(false).await;
     let runs = StepRuns::new();
-    // `retype` redraws the prompt and its own line, `r1# retype 800 100%`,
-    // ending in `%` as a prompt does, and stays quiet for 800 ms before
+    // `retype` redraws the prompt and its own line, `r1# retype 800 #`,
+    // ending in `#` as a prompt does, and stays quiet for 800 ms before
     // the prompt comes back. Taken for the prompt, the next line went
     // while the device was still busy with this one.
-    let mut events = start(
-        &runs,
-        &manager,
-        id,
-        plan(Steps::new(vec![
-            Step::send("retype 800 100%"),
-            Step::send("echo next"),
-        ])),
-    );
+    let lines = ["retype 800 #", "retype 800 out>", "retype 800 $"];
+    let mut steps = lines.map(Step::send).to_vec();
+    steps.push(Step::send("echo next"));
+    let mut events = start(&runs, &manager, id, plan(Steps::new(steps)));
     let (_, end) = ended(&mut events).await;
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
     let text = shown.text();
-    assert!(
-        text.contains("r1# retype 800 100%\r\nr1# echo next"),
-        "the echo was taken for the prompt: {text:?}"
-    );
+    for (line, next) in lines.iter().zip(["retype", "retype", "echo next"]) {
+        assert!(
+            text.contains(&format!("r1# {line}\r\nr1# {next}")),
+            "the echo of {line:?} was taken for the prompt: {text:?}"
+        );
+    }
 }
 
 #[tokio::test]

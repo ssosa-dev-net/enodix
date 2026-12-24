@@ -543,31 +543,47 @@ async fn a_line_that_the_prompt_ends_with_does_not_stop_the_paste() {
     }
 }
 
-/// The echo of such a line, while the device has not completed it, is no
-/// prompt: not alone, nor behind the prompt, nor after a log message.
+/// A device that shows nothing of the line, only the prompt it was typed at
+/// again.
+#[tokio::test]
+async fn a_prompt_shown_again_without_the_line_is_the_prompt() {
+    let (console, manager, id, _shown) = console().await;
+    let waits = PasteWaits::new();
+    waits.begin(&manager, id, None).unwrap();
+    for (index, (line, answer)) in [("one", "one\r\nr1#"), ("#", "\r\nr1#")].iter().enumerate() {
+        send(&manager, id, line);
+        console
+            .received_ending_with(format!("{line}\r").as_bytes())
+            .await;
+        console.send(answer.as_bytes()).unwrap();
+        let waited = waits
+            .after_line(id, index + 1, line, Duration::ZERO, LONG)
+            .await;
+        assert_eq!(waited, LineWait::Ready, "{line:?}");
+    }
+}
+
+/// The echo of such a line, not completed yet, is no prompt: not alone, nor
+/// behind the prompt, nor after a log message, nor drawn a second time.
 #[tokio::test]
 async fn the_echo_of_a_line_that_the_prompt_ends_with_is_not_the_prompt() {
     let (console, manager, id, _shown) = console().await;
     let waits = PasteWaits::new();
     waits.begin(&manager, id, None).unwrap();
-    let wait =
-        |line, secs| waits.after_line(id, line, "#", Duration::ZERO, Duration::from_secs(secs));
-    send(&manager, id, "#");
-    console.received_ending_with(b"#\r").await;
-    console.send(b"#").unwrap();
-    assert!(timed_out(&wait(1, 1).await));
-    console.send(b"\r\nr1#").unwrap();
-    assert_eq!(wait(1, 20).await, LineWait::Ready);
-    send(&manager, id, "#");
-    console.received_ending_with(b"#\r").await;
-    console.send(b"#").unwrap();
-    assert!(timed_out(&wait(2, 1).await));
-    console.send(b"\r\nr1#").unwrap();
-    assert_eq!(wait(2, 20).await, LineWait::Ready);
-    send(&manager, id, "#");
-    console.received_ending_with(b"#\r").await;
-    console
-        .send(format!("\r\n{CONFIGURED}\r\n#").as_bytes())
-        .unwrap();
-    assert!(timed_out(&wait(3, 1).await));
+    let again = format!("#\r\n{CONFIGURED}\r\nr1# #");
+    let logged = format!("\r\n{CONFIGURED}\r\n#");
+    // The first with the prompt it is typed at not seen by the wait.
+    for (index, echo) in ["#", "#", &logged, &again].into_iter().enumerate() {
+        let line = index + 1;
+        let wait =
+            |secs| waits.after_line(id, line, "#", Duration::ZERO, Duration::from_secs(secs));
+        send(&manager, id, "#");
+        console.received_ending_with(b"#\r").await;
+        console.send(echo.as_bytes()).unwrap();
+        let waited = wait(1).await;
+        assert!(timed_out(&waited), "{echo:?}: {waited:?}");
+        // With a blank: the next echo, `r1# #`, ends like a prompt.
+        console.send(b"\r\nr1# ").unwrap();
+        assert_eq!(wait(20).await, LineWait::Ready, "after {echo:?}");
+    }
 }

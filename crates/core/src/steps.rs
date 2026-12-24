@@ -2005,19 +2005,30 @@ impl Screen {
 
     /// Whether the current line is a prompt as `prompt_end` finds it: not
     /// the echo of the line sent (set by [`Self::echoes`]), which can end in
-    /// `#`, `>` or `$` as a prompt does. A prompt can end with the line sent
-    /// as well, if that is only `#` (#614): the current line is the echo
-    /// only until the device completed the line it is on, and never when it
-    /// is the prompt the line was typed at.
+    /// `#`, `>` or `$` as a prompt does.
     pub(crate) fn at_prompt(&self, prompt_end: &Regex) -> bool {
         let line = self.text.current_line();
-        let echo = self.echo.as_deref().filter(|_| !self.echoed);
-        if echo.is_some_and(|echo| line.trim_end().ends_with(echo.trim_end()))
-            && !self.untouched(&line)
-        {
+        prompt_end.is_match(&line) && !self.is_echo(&line, prompt_end)
+    }
+
+    /// Whether `line`, the current line, is the echo of the line sent. A
+    /// prompt can end with that line too, if it is only `#` (#614): then
+    /// `line` is the prompt it was typed at, or what is before the `#` is no
+    /// prompt and the device completed the echo before. A device can draw
+    /// the echo a second time.
+    fn is_echo(&self, line: &str, prompt_end: &Regex) -> bool {
+        let Some(echo) = self.echo.as_deref().map(str::trim_end) else {
+            return false;
+        };
+        let Some(before) = line.trim_end().strip_suffix(echo) else {
+            return false;
+        };
+        if self.untouched(line) {
             return false;
         }
-        prompt_end.is_match(&line)
+        !self.echoed
+            || prompt_end.is_match(before)
+            || (before.trim().is_empty() && echo.trim().chars().count() > 1)
     }
 
     /// The whole line of `all` holding the byte at `at`.
