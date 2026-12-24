@@ -517,6 +517,9 @@ pub struct ServerQuirks {
     /// Remote forward requests are never answered
     /// ([`TestSshServer::never_answer_remote_forwards`]).
     hold_remote_forwards: AtomicBool,
+    /// The next remote forward request is never answered (the shell's
+    /// `remote silent`).
+    hold_next_remote_forward: AtomicBool,
     /// A device wipes its `--More--` as IOS does (backspaces, blanks,
     /// backspaces) instead of with an escape sequence.
     ios_erase: AtomicBool,
@@ -1175,6 +1178,13 @@ impl TestSshServer {
         self.remote_forwards.active.lock().unwrap().clone()
     }
 
+    /// How many times its clients have told it to listen no more for a
+    /// remote forward, ever.
+    #[allow(dead_code)]
+    pub fn remote_forward_cancels(&self) -> usize {
+        self.remote_forwards.cancelled.load(Ordering::SeqCst)
+    }
+
     /// How many remote forwards its clients have asked for, ever.
     #[allow(dead_code)]
     pub fn remote_forward_requests(&self) -> usize {
@@ -1220,12 +1230,22 @@ impl TestSshServer {
 
     /// From now on, a request for a remote forward is counted
     /// ([`Self::remote_forward_requests`]) and never answered, and nor is
-    /// anything its connection sends after it.
+    /// anything its connection sends after it, until
+    /// [`Self::answer_remote_forwards`].
     #[allow(dead_code)]
     pub fn never_answer_remote_forwards(&self) {
         self.quirks
             .hold_remote_forwards
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the requests for remote forwards again, the ones that wait
+    /// included, and then what came after them.
+    #[allow(dead_code)]
+    pub fn answer_remote_forwards(&self) {
+        self.quirks
+            .hold_remote_forwards
+            .store(false, Ordering::SeqCst);
     }
 
     /// How many shells its clients have asked for.
@@ -1629,6 +1649,8 @@ struct RemoteForwards {
     active: Mutex<Vec<(String, u32)>>,
     /// How many were asked for, ever.
     asked: AtomicUsize,
+    /// How many were cancelled, ever.
+    cancelled: AtomicUsize,
 }
 
 /// What the shell's `remote` command prints: a forwarded-tcpip channel for
@@ -2107,7 +2129,15 @@ impl ScriptedShell {
             // the echo) as `remote: <banner> <echo>`, or `remote: refused`;
             // `remote: not forwarded` if the client asked for none there.
             // `remote unasked PORT` opens one anyway, as a hostile device
-            // would.
+            // would. `remote silent` leaves the next request for a remote
+            // forward unanswered, and all that its connection sends after
+            // it (#528).
+            Some("remote") if line.split_whitespace().nth(1) == Some("silent") => {
+                self.quirks
+                    .hold_next_remote_forward
+                    .store(true, Ordering::SeqCst);
+                session.data(channel, &b"remote: silent\r\n"[..])?;
+            }
             Some("remote") => {
                 let mut next = words.next();
                 let unasked = next == Some("unasked");
@@ -3150,8 +3180,15 @@ impl Handler for ScriptedShell {
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
         let asked = self.remote_forwards.asked.fetch_add(1, Ordering::SeqCst);
-        if self.quirks.hold_remote_forwards.load(Ordering::SeqCst) {
+        if self
+            .quirks
+            .hold_next_remote_forward
+            .swap(false, Ordering::SeqCst)
+        {
             std::future::pending::<()>().await;
+        }
+        while self.quirks.hold_remote_forwards.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if *port == 0 {
             *port = 41000 + u32::try_from(asked).unwrap_or(0);
@@ -3173,6 +3210,9 @@ impl Handler for ScriptedShell {
         let mut active = self.remote_forwards.active.lock().unwrap();
         let before = active.len();
         active.retain(|(a, p)| !(a == address && *p == port));
+        self.remote_forwards
+            .cancelled
+            .fetch_add(1, Ordering::SeqCst);
         Ok(active.len() != before)
     }
 

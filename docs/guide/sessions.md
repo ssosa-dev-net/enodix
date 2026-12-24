@@ -1447,6 +1447,14 @@ connection through it failed if one did ("the device could not reach
 opens again when the session reconnects. A port another program holds fails
 that forward alone, and says so.
 
+The forwards hold up neither the prompt nor each other. Local and dynamic
+ones listen as soon as the session connects. A remote one needs the device's
+answer, and is listed as **Waiting for the device to answer** until it comes;
+while nothing else is open the header shows **Forwards waiting**. When the
+device has not answered within the host's connect timeout, the list says that
+the forward is not open and why. It is asked for again when the session
+reconnects.
+
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its
 port**, and on a shared computer (a jump server, say) so can every user
@@ -1529,7 +1537,8 @@ Once connected, each forward is listed with where it listens, how many
 connections it carries and why the last one failed, if one did. **Stop**
 closes one and ends its connections; **Start** opens one that is stopped or
 failed, and asks first if you had left it closed. A remote forward opens only
-once the device answers; the others are listed, and work, meanwhile.
+once the device answers, and says that it waits for that; the others are
+listed, and work, meanwhile.
 
 The connection sends keepalives even when the host's settings turn them
 off, since you type nothing that would show a dead link. When it is lost,

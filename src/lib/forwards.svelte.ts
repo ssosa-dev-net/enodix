@@ -25,6 +25,9 @@ export type ForwardStatus = {
   own?: boolean;
 } & (
   | { state: "listening"; address: string; port: number }
+  /** A remote forward the device was asked for and has not answered yet
+   * (#528). */
+  | { state: "waiting" }
   | { state: "failed"; reason: string }
   | { state: "stopped" }
 );
@@ -113,6 +116,7 @@ export function connectionsText(status: ForwardStatus): string | null {
  * is not open. */
 export function forwardText(status: ForwardStatus, stopped: string): string {
   if (status.state === "stopped") return stopped;
+  if (status.state === "waiting") return "Waiting for the device to answer";
   if (status.state === "failed") return `Not open: ${status.reason}`;
   const where = forwardAddress(status);
   const target = forwardTarget(status.spec);

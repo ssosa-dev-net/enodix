@@ -21673,7 +21673,7 @@ async function screensOf080({
   try {
     const remoteHost = await labHost(
       "rfwd-r1",
-      `forwards:\n  back: R 8022:${servicePort}\n`,
+      `connect_timeout: 10\nforwards:\n  back: R 8022:${servicePort}\n`,
     );
     const remoteQuestion = async () => {
       await doubleClick(remoteHost.row);
@@ -21770,6 +21770,53 @@ async function screensOf080({
     }
     step(
       "Open for this session opened the remote forward (Forwarding 1, listed as the device's); the device reached a service here through it",
+    );
+
+    // A device that does not answer the request (#528): the prompt is there
+    // at once, and the forward says that it waits, then that it is not open.
+    await type("remote silent\r");
+    await until("the next remote forward left unanswered", async () =>
+      (await screen()).includes("remote: silent"),
+    );
+    await closeShown();
+    await remoteQuestion();
+    await mouseClick(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    await connected();
+    await until(
+      "the Forwards waiting marker",
+      async () =>
+        (await exists(remoteMarker)) &&
+        (await text(remoteMarker)).trim() === "Forwards waiting",
+    );
+    await mouseClick(evaluate, remoteMarker);
+    const silentRow = (state) =>
+      evaluate(
+        `document.querySelector("[data-forwards-panel] [data-forward-row=back][data-forward-state=${state}]")?.textContent ?? null`,
+      );
+    const waits = await until("the remote forward listed as waiting", () =>
+      silentRow("waiting"),
+    );
+    if (!waits.includes("Waiting for the device to answer")) {
+      fail(`the waiting remote forward is listed as ${JSON.stringify(waits)}`);
+    }
+    await screenshot("remote-forward-waiting");
+    const unanswered = await until("the remote forward given up", () =>
+      silentRow("failed"),
+    );
+    if (
+      !unanswered.includes("no answer within") ||
+      (await text(remoteMarker)).trim() !== "Forwards not open"
+    ) {
+      fail(
+        `the unanswered remote forward is listed as ${JSON.stringify(unanswered)}`,
+      );
+    }
+    await pressKey(evaluate, "Escape");
+    step(
+      "a remote forward the device did not answer left the prompt at once, said that it waits, then that it is not open",
     );
     await closeShown();
     await removeHost(remoteHost);
