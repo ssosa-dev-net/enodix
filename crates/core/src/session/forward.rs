@@ -1086,7 +1086,6 @@ async fn request_and_serve(
     let given = device
         .tcpip_forward(&forward.remote_bind_address(), u32::from(forward.port))
         .await;
-    drop(answer);
     {
         let Some(forwards) = forwards.upgrade() else {
             return;
@@ -1098,6 +1097,8 @@ async fn request_and_serve(
             Err(NotGranted::Because(reason)) => return forwards.not_granted(&forward, &reason),
         }
     }
+    // Only once it is noted what became of this one.
+    drop(answer);
     let timeout = device.timeout();
     serve_remote(channels, forward.name, target, timeout, forwards, unread).await;
 }
