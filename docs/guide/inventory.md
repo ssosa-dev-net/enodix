@@ -93,6 +93,8 @@ custom:
 | `tags` | A list of tags. Folders can add more (see [Inheritance](#folders-and-inheritance)). |
 | `custom` | Your own fields, a mapping of names to text. |
 
+Text needs no quotes to keep its form: `asn: 65000.10` is `65000.10`, never `65000.1`, and saving the host leaves it as you wrote it. When you type such a value in the app, it is written with quotes (`'65000.10'`), which mean the same here and keep it text for other programs that read the file.
+
 ### Connection settings
 
 These keys can be written in a host file or in a `_folder.yaml`, and the nearest one wins.

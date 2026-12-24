@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
-use super::{scalar_text, HostId};
+use super::{plain, scalar_text, HostId};
 use crate::job::{JobSettings, JobStep, JobTarget};
 
 /// The file at the workspace root holding the saved jobs.
@@ -185,7 +185,7 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
                 carry_on: false,
             }),
             CARRY_ON => {
-                carry_on = Some(match value {
+                carry_on = Some(match plain(value) {
                     Value::Bool(on) => *on,
                     Value::Null => false,
                     _ => return Err(format!("`{key}` must be true or false")),
@@ -256,7 +256,7 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
 
 /// A setting written as a whole number (`None` for null).
 fn whole_number(key: &str, value: &Value) -> Result<Option<u64>, String> {
-    match value {
+    match plain(value) {
         Value::Null => Ok(None),
         Value::Number(number) => number
             .as_u64()
