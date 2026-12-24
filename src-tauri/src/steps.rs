@@ -79,6 +79,7 @@ fn plan(
 /// What the steps of the snippet `name` will do on the session `id`, for
 /// the user to check before they run; or the variables to ask for first.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn steps_preview(
     shell: State<'_, Shell>,
     records: State<'_, SessionRecords>,
