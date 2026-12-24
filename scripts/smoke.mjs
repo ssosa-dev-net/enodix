@@ -7569,16 +7569,44 @@ async function snippets({
   step("a snippet was renamed and deleted from the panel");
 
   // Written on disk (a teammate's, from git): shown in the panel.
-  writeFileSync(file, "From disk: show clock\n");
+  const fromDisk = "From disk: show clock  # ask Kim first\n";
+  writeFileSync(file, fromDisk);
   await until("the snippet from disk in the panel", () =>
     exists('[data-snippet="From disk"]'),
   );
-  rmSync(file);
+  step("a snippet written on disk showed in the panel");
+
+  // Deleting it would remove its comment (#533): the app names it and asks,
+  // over the delete confirmation. Cancel saves nothing and says so there.
+  const lost = "[data-lost-comments]";
+  await clickOn('[data-snippet-delete="From disk"]');
+  await until("the delete confirmation of the snippet from disk", () =>
+    exists("[role=dialog]"),
+  );
+  await clickButton(evaluate, "Delete", "[role=dialog]");
+  await until("the question about the comment", () => exists(lost));
+  const named = await text(`${lost} li`);
+  if (named !== "# ask Kim first")
+    fail(`the question about the comment names ${json(named)}`);
+  await screenshot("lost-comments");
+  await clickOn(`${lost} [data-lost-comments-answer=cancel]`);
+  await until("the reason in the delete confirmation", async () =>
+    (await text("[role=dialog] [role=alert]"))?.includes("Nothing was saved"),
+  );
+  if (fileText() !== fromDisk)
+    fail(`Cancel changed the snippets file: ${json(fileText())}`);
+  await clickButton(evaluate, "Delete", "[role=dialog]");
+  await until("the question about the comment again", () => exists(lost));
+  await clickOn(`${lost} [data-lost-comments-answer=remove]`);
+  await until(
+    "the snippets file gone with the comment",
+    () => !existsSync(file),
+  );
   await until(
     "the snippet from disk gone",
     async () => !(await exists("[data-snippet]")),
   );
-  step("a snippet written on disk showed in the panel");
+  step("deleting a snippet with a comment in the file asked first");
 
   // The button bar (#107): a snippet the host pins (by a name in another
   // case) is a button under the terminal; a click sends it as a key does,

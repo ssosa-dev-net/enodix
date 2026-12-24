@@ -619,9 +619,8 @@ fn a_definition_with_an_invalid_pattern_can_be_fixed_in_the_app() {
         host_platform(&workspace, "b1.yaml").as_deref(),
         Some("broken")
     );
-    assert!(
-        read(&root, PLATFORMS_FILE).contains("broken:\n  prompt: \\S+#\n  show_config: show run\n")
-    );
+    assert!(read(&root, PLATFORMS_FILE)
+        .contains("broken:\n  prompt: '\\S+#'\n  show_config: show run\n"));
     drop(dir);
 }
 

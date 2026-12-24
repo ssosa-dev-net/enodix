@@ -481,7 +481,7 @@ fn a_byte_order_mark_crlf_line_ends_and_tabs_in_values_read_as_the_same_file() {
 }
 
 #[test]
-fn a_byte_order_mark_is_dropped_when_the_app_writes_the_file() {
+fn a_byte_order_mark_stays_when_the_app_writes_the_file() {
     let temp = workspace();
     let root = temp.path();
     fs::write(
@@ -494,7 +494,8 @@ fn a_byte_order_mark_is_dropped_when_the_app_writes_the_file() {
         .set_folder_description("Madrid", Some("Changed"))
         .unwrap();
     let text = fs::read_to_string(root.join("Madrid/_folder.yaml")).unwrap();
-    assert!(!text.starts_with('\u{feff}'), "{text:?}");
+    // Dropped, it would change the first line of the file too (#533).
+    assert!(text.starts_with('\u{feff}'), "{text:?}");
     assert!(text.contains("credential_profile: lab"), "{text}");
 }
 

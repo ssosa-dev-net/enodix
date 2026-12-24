@@ -21,6 +21,7 @@ mod forwards;
 mod ftp;
 mod jumps;
 mod layouts;
+mod lost_comments;
 mod paste;
 mod policy;
 mod python;

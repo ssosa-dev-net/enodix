@@ -187,7 +187,7 @@ fn a_setting_is_planned_then_written_to_the_files_that_change() {
     // The key goes where a host file keeps it, after the address.
     assert_eq!(
         read(root, "Madrid/r1.yaml"),
-        "address: 10.0.0.1\nport: 2222\ntags:\n- core\n"
+        "address: 10.0.0.1\nport: 2222\ntags: [core]\n"
     );
     assert_eq!(
         read(root, "Paris/p1.yaml"),

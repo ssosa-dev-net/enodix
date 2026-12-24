@@ -244,9 +244,15 @@ the host or the forward changed underneath (the workspace reloaded, another
 window) is refused and the list shown again. The forwards list of a session
 marks them **(yours)**.
 
-### Keys the app does not know
+### Comments, and keys the app does not know
 
-Keys that enodix does not know are kept as they are when the app saves a host, so you can add your own annotations or comments. Saving a host with nothing changed leaves the file untouched, and changes touch only the lines that changed, so git diffs stay small.
+A save in the app changes only the lines of what you edited. In the rest of the file your comments, blank lines, quotes, lists written on one line, the order of the keys and the line ends stay as they are, and so do keys that enodix does not know, so git diffs stay small. A save with nothing changed leaves the file untouched. This holds for every file of the workspace that the app writes: hosts, `_folder.yaml`, snippets, saved jobs, saved filters, platforms and highlight rules.
+
+- A new value goes where the old one was, and a comment at the end of its line stays.
+- Clearing a field removes its lines, and with them a comment on one of them. A comment on a line of its own above the field stays. The same goes for a tag that you remove or replace by another.
+- Deleting a snippet, a rule or another entry of a file removes the lines from its name to its end, comments among them included.
+- Before a save removes a comment, the app asks, and shows which: **Cancel** saves nothing. If the workspace changes on disk while it asks (a git pull), your answer does not count: nothing is saved, and you make the change again. **Fill in from devices**, imports and the NetBox sync, which write many hosts at once, do not ask: they leave such a host as it is and list it with the reason.
+- A file that uses YAML anchors (`&name` and `*name`) is written anew when an edit cannot be made on its own lines. The app asks first here too if that would remove a comment.
 
 ## Folders and inheritance
 

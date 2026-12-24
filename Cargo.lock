@@ -1486,6 +1486,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "unicode-normalization",
+ "unsafe-libyaml-norway",
  "url",
  "uuid",
  "windows-sys 0.61.2",

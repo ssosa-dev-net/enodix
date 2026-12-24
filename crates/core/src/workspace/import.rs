@@ -8,8 +8,8 @@ use std::io;
 use serde_norway::{Mapping, Value};
 
 use super::{
-    check_name, create_mapping, io_error, join, updated_document, write_mapping, yaml_stem,
-    CustomField, EditError, Host, HostId, Settings, Workspace, HOST_EXTENSION,
+    check_name, create_mapping, io_error, join, updated_document, yaml_stem, CustomField,
+    EditError, Host, HostId, Settings, Workspace, HOST_EXTENSION,
 };
 use crate::import::{SyncClears, SyncMark};
 use crate::names;
@@ -541,7 +541,7 @@ impl Workspace {
             return Ok(false);
         }
         self.unchanged_on_disk(current)?;
-        write_mapping(&self.root, id.as_str(), &document)?;
+        self.write_mapping(id.as_str(), &document)?;
         Ok(true)
     }
 }

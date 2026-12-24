@@ -86,8 +86,8 @@ use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus
 use enodix_core::workspace::{
     checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError,
     FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton, HostFailure,
-    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, Moved, Problem, Protocol,
-    ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan,
+    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, Moved, Problem,
+    Protocol, ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan,
     SettingWritten, Settings, Snippet, Unavailable, WatchOptions, Workspace, WorkspaceWatcher,
     WORKSPACE_FILE,
 };
@@ -315,6 +315,8 @@ struct Shell {
     /// The connections to jump hosts its sessions share (#125).
     jumps: SharedJumps,
     workspace: Mutex<Option<Workspace>>,
+    /// What the user answered for the next edit ([`comments_let_go`]).
+    comments_let_go: Mutex<Option<CommentsLetGo>>,
     /// Reports changes to the open workspace's files; replaced with it.
     watcher: Mutex<Option<WorkspaceWatcher>>,
 }
@@ -1210,11 +1212,14 @@ struct Relocated<T> {
 fn relocate<T>(
     app: &AppHandle,
     change: impl FnOnce(&mut Workspace) -> Result<Moved<T>, EditError>,
-) -> Result<Relocated<T>, String> {
+) -> Result<Relocated<T>, Refused> {
     let shell = app.state::<Shell>();
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let moved = change(workspace).map_err(|error| error.to_string())?;
+    let let_go = let_go_now(&shell, workspace)?;
+    let moved = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     // Where their logins went stays theirs under their new ids (#343).
     let carried: Vec<(HostId, HostId)> = moved
         .hosts
@@ -1268,6 +1273,95 @@ fn relocate<T>(
     Ok(relocated)
 }
 
+/// Why an edit was refused, as the interface receives it.
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Refused {
+    /// In words.
+    Because(String),
+    /// It would remove these comments from their files (#533). The window
+    /// asks whether they may go, says so ([`comments_let_go`]) and makes the
+    /// same edit again.
+    LosesComments {
+        loses_comments: Vec<LostComments>,
+        asked_at: AskedAt,
+    },
+}
+
+/// The workspace as it was when the user was asked about an edit of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AskedAt {
+    root: String,
+    /// [`Workspace::revision`], which starts anew with each one opened.
+    revision: u64,
+}
+
+impl AskedAt {
+    fn now(workspace: &Workspace) -> Self {
+        Self {
+            root: workspace.root().display().to_string(),
+            revision: workspace.revision(),
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Because(why)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        Self::Because(why.to_owned())
+    }
+}
+
+/// The comments the user lets go for one edit.
+struct CommentsLetGo {
+    lost: Vec<LostComments>,
+    asked_at: AskedAt,
+}
+
+/// The user lets the comments `lost` go, for which an edit was refused
+/// ([`Refused::LosesComments`]): the same edit can be made now. The next edit
+/// is the one they answered for, whatever becomes of it.
+#[tauri::command]
+fn comments_let_go(shell: State<'_, Shell>, lost: Vec<LostComments>, asked_at: AskedAt) {
+    *shell
+        .comments_let_go
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(CommentsLetGo { lost, asked_at });
+}
+
+/// The comments the user let go for the edit of `workspace` that is made now:
+/// none, mostly. An edit they answered for is not made if the workspace
+/// changed since, or another was opened: it was worked out from what the
+/// window showed then, and would undo that change.
+fn let_go_now(shell: &Shell, workspace: &Workspace) -> Result<Vec<LostComments>, Refused> {
+    let answer = shell
+        .comments_let_go
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    match answer {
+        None => Ok(Vec::new()),
+        Some(answer) if answer.asked_at == AskedAt::now(workspace) => Ok(answer.lost),
+        Some(_) => Err("the workspace changed while you were asked, so nothing was saved: check what it holds now and make the change again".into()),
+    }
+}
+
+/// Why the edit of `workspace` that failed with `error` was refused.
+fn refused(workspace: &Workspace, error: EditError) -> Refused {
+    match error {
+        EditError::LosesComments(loses_comments) => Refused::LosesComments {
+            loses_comments,
+            asked_at: AskedAt::now(workspace),
+        },
+        other => Refused::Because(other.to_string()),
+    }
+}
+
 /// What deleting a folder did.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1287,10 +1381,13 @@ enum FolderDeleted {
 fn edit<T>(
     shell: &Shell,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
-) -> Result<Edited<T>, String> {
+) -> Result<Edited<T>, Refused> {
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let result = change(workspace).map_err(|error| error.to_string())?;
+    let let_go = let_go_now(shell, workspace)?;
+    let result = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result,
@@ -1310,7 +1407,7 @@ fn edit_choosing_profiles<T>(
     hosts: impl Fn(&Workspace) -> Vec<HostId>,
     chosen: impl FnOnce(&Workspace) -> Option<String>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
-) -> Result<Edited<T>, String> {
+) -> Result<Edited<T>, Refused> {
     let mut guard = shell.workspace();
     let workspace = guard.as_mut().ok_or("no workspace is open")?;
     let chosen = chosen(workspace);
@@ -1323,7 +1420,10 @@ fn edit_choosing_profiles<T>(
         None => Vec::new(),
     };
     let before = named_profiles(workspace, &ids);
-    let result = change(workspace).map_err(|error| error.to_string())?;
+    let let_go = let_go_now(shell, workspace)?;
+    let result = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     let Some(chosen) = chosen else {
         return Ok(Edited {
             workspace: WorkspaceView::from(&*workspace),
@@ -1388,17 +1488,17 @@ fn folder_create(
     shell: State<'_, Shell>,
     parent: String,
     name: String,
-) -> Result<Edited<String>, String> {
+) -> Result<Edited<String>, Refused> {
     edit(&shell, |workspace| workspace.create_folder(&parent, &name))
 }
 
 #[tauri::command]
-fn folder_rename(app: AppHandle, path: String, name: String) -> Result<Relocated<String>, String> {
+fn folder_rename(app: AppHandle, path: String, name: String) -> Result<Relocated<String>, Refused> {
     relocate(&app, |workspace| workspace.rename_folder(&path, &name))
 }
 
 #[tauri::command]
-fn folder_move(app: AppHandle, path: String, parent: String) -> Result<Relocated<String>, String> {
+fn folder_move(app: AppHandle, path: String, parent: String) -> Result<Relocated<String>, Refused> {
     relocate(&app, |workspace| workspace.move_folder(&path, &parent))
 }
 
@@ -1407,7 +1507,7 @@ fn folder_delete(
     shell: State<'_, Shell>,
     path: String,
     deletion: FolderDeletion,
-) -> Result<FolderDeleted, String> {
+) -> Result<FolderDeleted, Refused> {
     match edit(&shell, |workspace| {
         match workspace.delete_folder(&path, deletion) {
             Err(EditError::FolderNotEmpty { contents, .. }) => Ok(Some(contents)),
@@ -1435,7 +1535,7 @@ fn folder_set_description(
     shell: State<'_, Shell>,
     path: String,
     description: Option<String>,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| {
         workspace.set_folder_description(&path, description.as_deref())
     })
@@ -1447,7 +1547,7 @@ fn folder_save_settings(
     shell: State<'_, Shell>,
     path: String,
     settings: Settings,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     let below = |workspace: &Workspace| hosts_below(workspace, &path);
     // The folder's profile is chosen only when this save changes it: a
     // save of another setting re-stamps nothing, even for a host that
@@ -1472,7 +1572,7 @@ fn folder_set_tags(
     shell: State<'_, Shell>,
     path: String,
     tags: Vec<String>,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.set_folder_tags(&path, &tags))
 }
 
@@ -2121,12 +2221,12 @@ fn hosts_export(
 }
 
 #[tauri::command]
-fn filter_save(shell: State<'_, Shell>, filter: SavedFilter) -> Result<Edited<()>, String> {
+fn filter_save(shell: State<'_, Shell>, filter: SavedFilter) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.save_filter(&filter))
 }
 
 #[tauri::command]
-fn filter_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
+fn filter_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.delete_filter(&name))
 }
 
@@ -2159,7 +2259,7 @@ fn highlight_rule_save(
     shell: State<'_, Shell>,
     previous: Option<String>,
     rule: HighlightRule,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| {
         workspace.save_highlight_rule(previous.as_deref(), &rule)
     })
@@ -2167,7 +2267,7 @@ fn highlight_rule_save(
 
 /// Deletes a workspace highlight rule, or a built-in rule's changes.
 #[tauri::command]
-fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
+fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.delete_highlight_rule(&name))
 }
 
@@ -2180,7 +2280,7 @@ fn platform_save(
     shell: State<'_, Shell>,
     opened: Option<PlatformDefinition>,
     definition: PlatformDefinition,
-) -> Result<Edited<SavedPlatform>, String> {
+) -> Result<Edited<SavedPlatform>, Refused> {
     edit(&shell, |workspace| {
         shell
             .approvals
@@ -2190,7 +2290,7 @@ fn platform_save(
 
 /// Deletes a workspace platform definition, or resets a changed built-in.
 #[tauri::command]
-fn platform_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
+fn platform_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.delete_platform(&name))
 }
 
@@ -2221,14 +2321,14 @@ fn snippet_save(
     shell: State<'_, Shell>,
     previous: Option<String>,
     snippet: Snippet,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| {
         workspace.save_snippet(previous.as_deref(), &snippet)
     })
 }
 
 #[tauri::command]
-fn snippet_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
+fn snippet_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.delete_snippet(&name))
 }
 
@@ -2394,17 +2494,17 @@ fn see_imported(shell: &Shell, workspace: &Workspace, report: &enodix_core::impo
 }
 
 #[tauri::command]
-fn host_rename(app: AppHandle, id: HostId, name: String) -> Result<Relocated<HostId>, String> {
+fn host_rename(app: AppHandle, id: HostId, name: String) -> Result<Relocated<HostId>, Refused> {
     relocate(&app, |workspace| workspace.rename_host(&id, &name))
 }
 
 #[tauri::command]
-fn host_move(app: AppHandle, id: HostId, folder: String) -> Result<Relocated<HostId>, String> {
+fn host_move(app: AppHandle, id: HostId, folder: String) -> Result<Relocated<HostId>, Refused> {
     relocate(&app, |workspace| workspace.move_host(&id, &folder))
 }
 
 #[tauri::command]
-fn host_delete(shell: State<'_, Shell>, id: HostId) -> Result<Edited<()>, String> {
+fn host_delete(shell: State<'_, Shell>, id: HostId) -> Result<Edited<()>, Refused> {
     edit(&shell, |workspace| workspace.delete_host(&id))
 }
 
@@ -2435,7 +2535,7 @@ fn hosts_setting_write(
     shell: State<'_, Shell>,
     ids: Vec<HostId>,
     setting: SettingEdit,
-) -> Result<Edited<SettingWritten>, String> {
+) -> Result<Edited<SettingWritten>, Refused> {
     let chosen = |_: &Workspace| ids.clone();
     let profile = |_: &Workspace| match setting.setting {
         ImportSetting::CredentialProfile => setting.value.clone(),
@@ -2453,13 +2553,16 @@ fn hosts_move(
     app: AppHandle,
     ids: Vec<HostId>,
     folder: String,
-) -> Result<Relocated<Vec<HostFailure>>, String> {
+) -> Result<Relocated<Vec<HostFailure>>, Refused> {
     relocate(&app, |workspace| workspace.move_hosts(&ids, &folder))
 }
 
 /// Deletes the files of the hosts `ids` (#147).
 #[tauri::command]
-fn hosts_delete(shell: State<'_, Shell>, ids: Vec<HostId>) -> Result<Edited<HostsDeleted>, String> {
+fn hosts_delete(
+    shell: State<'_, Shell>,
+    ids: Vec<HostId>,
+) -> Result<Edited<HostsDeleted>, Refused> {
     edit(&shell, |workspace| workspace.delete_hosts(&ids))
 }
 
@@ -2496,7 +2599,7 @@ fn host_save_quick(
 
 /// Saves a host's fields, as edited in the side panel.
 #[tauri::command]
-fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> {
+fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, Refused> {
     let id = host.id.clone();
     let profile = host.settings.credential_profile.clone();
     edit_choosing_profiles(
@@ -3264,7 +3367,7 @@ async fn saved_job_save(
     app: AppHandle,
     previous: Option<String>,
     job: SavedJob,
-) -> Result<Edited<Option<String>>, String> {
+) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
         saved_job_save_now(
             &app.state::<Shell>(),
@@ -3281,7 +3384,7 @@ fn saved_job_save_now(
     schedules: &schedules::Schedules,
     previous: Option<String>,
     job: SavedJob,
-) -> Result<Edited<Option<String>>, String> {
+) -> Result<Edited<Option<String>>, Refused> {
     let workspace = schedules::open_workspace(shell).ok();
     let edited = edit(shell, |workspace| {
         workspace.save_job(previous.as_deref(), &job)
@@ -3308,7 +3411,7 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
 /// schedules in this folder (#329), off the main thread; the result says
 /// so, or why they could not go.
 #[tauri::command]
-async fn saved_job_delete(app: AppHandle, name: String) -> Result<Edited<Option<String>>, String> {
+async fn saved_job_delete(app: AppHandle, name: String) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
         saved_job_delete_now(
             &app.state::<Shell>(),
@@ -3323,7 +3426,7 @@ fn saved_job_delete_now(
     shell: &Shell,
     schedules: &schedules::Schedules,
     name: &str,
-) -> Result<Edited<Option<String>>, String> {
+) -> Result<Edited<Option<String>>, Refused> {
     let workspace = schedules::open_workspace(shell).ok();
     let edited = edit(shell, |workspace| workspace.delete_job(name))?;
     Ok(Edited {
@@ -7555,6 +7658,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 secret_lookups,
                 jumps: shared_jumps,
                 workspace: Mutex::new(None),
+                comments_let_go: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
             if let Err(error) = app.state::<Shell>().copy_logs(&copied) {
@@ -7755,6 +7859,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             folder_set_description,
             folder_save_settings,
             folder_set_tags,
+            comments_let_go,
             settings_resolve,
             workspace_search,
             filter_apply,

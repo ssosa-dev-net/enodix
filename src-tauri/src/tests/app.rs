@@ -315,6 +315,15 @@ impl TestApp {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))
     }
 
+    /// Reads the open workspace again, as its watcher does once files in it
+    /// changed.
+    pub fn reload_workspace(&self) {
+        let shell = self._app.state::<crate::Shell>();
+        let mut workspace = shell.workspace();
+        let workspace = workspace.as_mut().expect("a workspace is open");
+        workspace.refresh().expect("the workspace can be read");
+    }
+
     /// Whether what is deleted from the open workspace goes to the system's
     /// recycle bin (#516).
     pub fn uses_recycle_bin(&self) -> bool {

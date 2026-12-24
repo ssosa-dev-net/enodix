@@ -1317,6 +1317,48 @@ async fn a_value_the_user_changed_after_the_sync_is_not_cleared() {
     );
 }
 
+/// A sync asks nothing: a host whose comment would go stays as it is, and
+/// is named with the reason (#533).
+#[tokio::test]
+async fn an_update_that_would_remove_a_comment_leaves_the_host_as_it_is() {
+    let first = device(1, "r1", "Site A", "10.0.0.1");
+    let mut changed = first.clone();
+    changed["custom_fields"]["owner"] = json!("noc");
+    let file = "Site A/r1.yaml";
+    let (_temp, root) = synced_then_updated(
+        first,
+        |root| {
+            let note = |line: &str| format!("{line}  # see the invoice");
+            for line in ["serial_number: SN123", "owner: net-team"] {
+                set_line(root, file, line, &note(line));
+            }
+        },
+        changed.clone(),
+    )
+    .await;
+    // A value that only changes keeps the comment beside it.
+    let before = fs::read_to_string(root.join(file)).unwrap();
+    assert!(
+        before.contains("owner: noc  # see the invoice\n"),
+        "{before}"
+    );
+
+    let mut cleared = changed;
+    cleared["serial"] = json!("");
+    let report = NetBoxSync::from_devices(Flavor::NetBox, &[cleared], "")
+        .run(&mut Workspace::open(&root).unwrap(), true)
+        .unwrap();
+    assert!(report.updated.is_empty(), "{report:?}");
+    assert_eq!(
+        report.failed[0].reason.as_deref(),
+        Some(
+            "this would remove the comment \"# see the invoice\" from Site A/r1.yaml, \
+             so nothing was saved"
+        )
+    );
+    assert_eq!(fs::read_to_string(root.join(file)).unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_tag_the_user_had_before_the_system_gave_it_stays_the_users() {
     let mut first = device(1, "r1", "Site A", "10.0.0.1");

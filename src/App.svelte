@@ -19,6 +19,8 @@
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmJoin from "./lib/ConfirmJoin.svelte";
   import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
+  import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
+  import { lostComments } from "./lib/lostComments.svelte";
   import ConfirmSwitch from "./lib/ConfirmSwitch.svelte";
   import ConfirmOpenFolder from "./lib/ConfirmOpenFolder.svelte";
   import ConfirmQuit from "./lib/ConfirmQuit.svelte";
@@ -2845,6 +2847,7 @@
     const busy =
       inventory.dialog ||
       inventory.palette ||
+      lostComments.current ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
@@ -3676,6 +3679,15 @@
       onclose={() => (inventory.dialog = null)}
     />
   {/key}
+{/if}
+
+{#if lostComments.current}
+  {@const { lost, answer } = lostComments.current}
+  <ConfirmLostComments
+    {lost}
+    onremove={() => answer(true)}
+    oncancel={() => answer(false)}
+  />
 {/if}
 
 <style>
