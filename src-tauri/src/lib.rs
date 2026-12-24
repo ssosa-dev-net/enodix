@@ -51,9 +51,9 @@ use enodix_core::layout::{
     TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
-    approve_suggestion, check_logs, choose_root, finish_with_the_app, read_copy_settings,
-    wait_until_recorded, LogCheck, LogCopies, LogCopyStatus, LogFolder, LogNameTemplate, LogRoot,
-    Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
+    approve_suggestion, check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings,
+    wait_until_recorded, ActionRecord, LogCheck, LogCopies, LogCopyStatus, LogFolder,
+    LogNameTemplate, LogRoot, Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
 };
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
@@ -312,6 +312,10 @@ struct Shell {
     /// Where else logs are copied (#154): the user's choice on this
     /// computer, never a workspace's.
     log_copies: LogCopies,
+    /// Records what is sent to devices outside a session's log, in the
+    /// record of the logs (#495). It is told the log folder of the
+    /// preferences and the open workspace as they change.
+    actions: ActionRecord,
     /// The keychain, or the vault once its file exists (locked until the
     /// interface's unlock screen unlocks it).
     credentials: Arc<ActiveStore>,
@@ -363,7 +367,11 @@ impl Shell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         HOLDING_WORKSPACE.set(true);
-        WorkspaceGuard(guard)
+        WorkspaceGuard {
+            held: guard,
+            changed: false,
+            actions: &self.actions,
+        }
     }
 
     /// The log folder for sessions of `workspace` (none: a quick connection
@@ -678,25 +686,35 @@ thread_local! {
 /// The open workspace, held: [`Shell::workspace`]'s guard, which notes on
 /// its thread that it is held. Not `Send`, as a `MutexGuard`: a command
 /// cannot hold it across an `await`, so the thread that took it is the one
-/// that lets it go.
-struct WorkspaceGuard<'a>(MutexGuard<'a, Option<Workspace>>);
+/// that lets it go. What was done to it is then told to the record of what is
+/// sent to devices (#495): another workspace, or another log folder suggested.
+struct WorkspaceGuard<'a> {
+    held: MutexGuard<'a, Option<Workspace>>,
+    /// It was taken to change it.
+    changed: bool,
+    actions: &'a ActionRecord,
+}
 
 impl std::ops::Deref for WorkspaceGuard<'_> {
     type Target = Option<Workspace>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.held
     }
 }
 
 impl std::ops::DerefMut for WorkspaceGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        self.changed = true;
+        &mut self.held
     }
 }
 
 impl Drop for WorkspaceGuard<'_> {
     fn drop(&mut self) {
+        if self.changed {
+            self.actions.set_workspace(self.held.as_ref());
+        }
         HOLDING_WORKSPACE.set(false);
     }
 }
@@ -4272,15 +4290,15 @@ fn job_run_export(
 
 /// Deletes a kept run from disk; refused while it runs.
 #[tauri::command]
-fn job_run_delete(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    run: String,
-) -> Result<(), String> {
-    runs.0
-        .delete(&workspace_id(&shell, &workspace)?, &run)
-        .map_err(|error| error.to_string())
+async fn job_run_delete(app: AppHandle, workspace: MadeFor, run: String) -> Result<(), String> {
+    // Off the window's thread: the log folder that is told (#495) can be on
+    // another computer.
+    off_app(app, move |app| {
+        let id = workspace_id(&app.state::<Shell>(), &workspace)?;
+        let runs = app.state::<Runs>();
+        runs.0.delete(&id, &run).map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// The saved jobs of the open workspace, whose newest runs stay whatever
@@ -5052,19 +5070,24 @@ fn log_settings(shell: State<'_, Shell>, preferred: State<'_, UserPreferences>) 
     }
 }
 
-/// Checks the folder logs go to now against the record beside them (#154).
-/// Reads every log, so it runs off the window's thread and holds no lock
-/// meanwhile.
+/// Checks the folder logs go to now, and the job runs kept here (#495),
+/// against the record beside the logs (#154). Reads every log and every run,
+/// so it runs off the window's thread and holds no lock meanwhile.
 #[tauri::command]
 async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
-    off_main(app, |shell| {
+    off_app(app, |app| {
+        let shell = app.state::<Shell>();
         let root = {
             let guard = shell.workspace();
             shell.log_folder(guard.as_ref()).root().to_path_buf()
         };
+        let runs = app.state::<Runs>();
+        // The runs deleted while this folder was away, if logs went to
+        // another one meanwhile (#495).
+        runs.0.tell_deleted();
         // What was logged a moment ago, so that it is not told as added.
         wait_until_recorded(&root, std::time::Duration::from_secs(5));
-        check_logs(&root, None)
+        check_logs_and_runs(&root, None, false, &runs.0)
             .map_err(|error| format!("the logs in {} cannot be checked: {error}", root.display()))
     })
     .await?
@@ -7161,6 +7184,7 @@ fn adopt_preferences(
         .lock()
         .unwrap_or_else(PoisonError::into_inner) =
         (next.log_folder.clone(), next.log_file_name.clone());
+    shell.actions.set_preference(&next.log_folder);
     if copies_changed {
         shell.copy_logs(&next)?;
     }
@@ -8081,18 +8105,28 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     ports,
                 ),
             };
+            // What is sent to devices outside a session's log is recorded with
+            // the logs (#495): from below on, once it is known where they go.
+            let actions = ActionRecord::default();
             let manager = manager
                 // How each device took a stored password before (#488).
                 .with_login_methods(LoginMethods::in_data_folder(&data_folder))
-                .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
+                .with_agent_approvals(
+                    AgentApprovals::in_data_folder(&data_folder).with_record(actions.clone()),
+                )
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
-                .with_remote_forward_approvals(RemoteForwardApprovals::in_data_folder(&data_folder))
+                .with_remote_forward_approvals(
+                    RemoteForwardApprovals::in_data_folder(&data_folder)
+                        .with_record(actions.clone()),
+                )
                 // The user's own forwards, in own_forwards.json (#126).
                 .with_own_forwards(OwnForwards::in_data_folder(&data_folder))
                 // A workspace's CA file for telnet over TLS is approved
                 // in approvals.json (#133).
-                .with_approvals(Approvals::in_data_folder(&data_folder));
+                .with_approvals(
+                    Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
+                );
             // Anti-idle strings are never sent to a multi-send member (#111).
             app.manage(kept_layouts::Keeping::default());
             let tabs = Tabs::new();
@@ -8178,9 +8212,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Job runs are per user, in the local data folder, keyed by
             // workspace id.
             let version = app.package_info().version.to_string();
-            let runs = RunStore::new(folders.jobs.clone()).with_app_version(&version);
+            let runs = RunStore::new(folders.jobs.clone())
+                .with_app_version(&version)
+                .with_record(actions.clone());
             // What was done from this computer, for the day's list (#153).
-            let activity = ActivityLog::new(runs.clone()).with_app_version(&version);
+            let activity = ActivityLog::new(runs.clone())
+                .with_app_version(&version)
+                .with_record(actions.clone());
             app.manage(StepRuns::new().with_activity(activity.clone()));
             app.manage(activity.clone());
             // Runs kept before secret answers were left out are cleaned
@@ -8190,7 +8228,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Config backups likewise.
             // What the user approved of what a workspace sends out of
             // sight (#89): per user, never in a workspace.
-            let approvals = Approvals::in_data_folder(&data_folder);
+            let approvals = Approvals::in_data_folder(&data_folder).with_record(actions.clone());
             app.manage(Configs(
                 ConfigStore::new(folders.configs.clone()),
                 LoginBackupGate::new(approvals.clone()),
@@ -8302,6 +8340,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             let log_copies = LogCopies::default();
             log_copies.tell(activity.clone());
+            // A log that could not be closed is listed in Today (#363).
+            let logs = LogFolder::new(log_folder)
+                .with_app(&product_name(app.handle()), &version)
+                .with_activity(activity.clone())
+                .with_copies(log_copies.clone());
+            actions.start(logs.clone(), &version, approvals.clone());
+            actions.set_preference(&log_preferences.0);
             app.manage(Shell {
                 approvals,
                 places: LoginPlaces::in_data_folder(&data_folder),
@@ -8309,15 +8354,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 data_folder,
                 app_state: Mutex::new(()),
                 log_preferences: Mutex::new(log_preferences),
-                // A log that could not be closed is listed in Today (#363).
-                logs: LogFolder::new(log_folder)
-                    .with_app(
-                        &product_name(app.handle()),
-                        &app.package_info().version.to_string(),
-                    )
-                    .with_activity(activity.clone())
-                    .with_copies(log_copies.clone()),
+                logs,
                 log_copies,
+                actions,
                 credentials,
                 secret_lookups,
                 jumps: shared_jumps,

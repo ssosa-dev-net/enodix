@@ -12,6 +12,7 @@
 //! the device received, and the known hosts left as they were.
 
 use std::fs;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -25,11 +26,13 @@ use enodix_core::credentials::{
 use enodix_core::job::results::RunStore;
 use enodix_core::job::HostState;
 use enodix_core::known_hosts::KnownHosts;
+use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     remembers_key_passphrases, SessionEvent, SessionManager, SessionTarget, SshTarget, TerminalSize,
 };
 use enodix_core::workspace::HostId;
 use serde_json::Value;
+use syslog::{kinds, SyslogServer};
 use tempfile::TempDir;
 
 /// Whether there is a keychain to test against, and the sweep of what
@@ -37,6 +40,10 @@ use tempfile::TempDir;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "../../core/tests/support/keychain.rs"]
 mod keychain_support;
+#[path = "../../core/tests/support/old_runs.rs"]
+mod old_runs;
+#[path = "../../core/tests/support/syslog.rs"]
+mod syslog;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_enodix-cli");
 const SCOPE: &str = "cli-jobs-test";
@@ -266,7 +273,7 @@ fn a_run_logs_in_to_a_jump_host_once_unless_told_not_to_share() {
             ("Site/r3.yaml", behind),
         ]);
         setup.trust(DEVICE_KEY, &[bastion.port, device.port]);
-        let preferences = enodix_core::preferences::Preferences {
+        let preferences = Preferences {
             share_jump_hosts: share,
             ..Default::default()
         };
@@ -1260,6 +1267,200 @@ fn a_run_deletes_the_runs_older_than_the_preference_keeps() {
         .runs()
         .iter()
         .all(|run| !run.started.starts_with("2020")));
+}
+
+/// A run is in the record of the app's logs (#495): a syslog server the user
+/// chose gets a line for its start, each host's result and its end before the
+/// program is done, and `logs check` names what was changed or is missing.
+#[test]
+fn a_run_is_recorded_with_the_logs_and_sent_to_the_syslog_server() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("Site/r2.yaml", host(&device, "")),
+        ("_snippets.yaml", "hello: echo said by the device\n".into()),
+        (
+            "_jobs.yaml",
+            "Hello:\n  snippet: hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let server = SyslogServer::start();
+    let preferences = Preferences {
+        log_syslog: server.address(),
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+
+    // What would run is not what was done.
+    let plan = setup.run("run", &["Hello", "--plan"]);
+    assert!(plan.status.success(), "{}", stderr(&plan));
+    assert!(!setup.data.join("logs").exists());
+
+    let output = setup.run("run", &["Hello"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("warning"), "{}", stderr(&output));
+    let run = setup.runs().remove(0);
+    let name = format!("{SCOPE}/{}", run.id);
+    let lines = server.until_a_job_ended(&["said by the device", "s3cret"]);
+    assert_eq!(
+        kinds(&lines),
+        ["begin", "jobStarted", "jobHost", "jobHost", "jobEnded"]
+    );
+    assert!(lines[1..].iter().all(|line| line["run"] == name.as_str()));
+
+    let check = |args: &[&str]| {
+        let args = [&["logs", "check"], args].concat();
+        setup.command(&args).output().unwrap()
+    };
+    let good = check(&[]);
+    let said = stdout(&good);
+    assert!(good.status.success(), "{said}{}", stderr(&good));
+    assert!(said.contains("1 job run unchanged"), "{said}");
+    let hash = json(&check(&["--json"]))["last"]["hash"].clone();
+    let folder = setup.data.join("jobs").join(SCOPE).join(&run.id);
+    let kept = folder.join("output/Site/r1.txt");
+    let was = fs::read_to_string(&kept).unwrap();
+    fs::write(&kept, was.replace("said by", "never said by")).unwrap();
+    let bad = check(&[]);
+    assert_eq!(bad.status.code(), Some(1));
+    let changed = format!("changed    jobs/{name}/output/Site/r1.txt: ");
+    let said = stdout(&bad);
+    assert!(said.contains(&changed), "{said}");
+    let bad = json(&check(&["--json"]));
+    assert_eq!(bad["format"], 1);
+    assert_eq!(bad["findings"].as_array().unwrap().len(), 1);
+
+    fs::remove_dir_all(&folder).unwrap();
+    let bad = check(&[]);
+    assert_eq!(bad.status.code(), Some(1));
+    let said = stdout(&bad);
+    let missing = format!("missing    jobs/{name}: the job snippet hello on folder Site");
+    assert!(said.contains(&missing), "{said}");
+
+    // One that ran after a kept hash is told by it.
+    assert!(setup.run("run", &["Hello"]).status.success());
+    let said = stdout(&check(&["--expect", hash.as_str().unwrap()]));
+    assert!(said.contains("1 job run started after the entry"), "{said}");
+}
+
+/// The log folder is on a share that is away while a run deletes an old one:
+/// the old run is gone, and the record hears of it from the next run after the
+/// share is back.
+#[test]
+fn a_run_deleted_while_the_log_folder_was_away_is_recorded_by_the_next() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let logs = setup.data.join("share");
+    let preferences = Preferences {
+        log_folder: logs.display().to_string(),
+        run_keep_days: 30,
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let backup = || {
+        let output = setup.run("backup", &[]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        stderr(&output)
+    };
+    let check = || setup.command(&["logs", "check"]).output().unwrap();
+    assert!(!backup().contains("warning"));
+    let runs = setup.data.join("jobs").join(SCOPE);
+    let old = runs.join(&setup.runs()[0].id);
+    // The newest one stays, whatever its age.
+    assert!(!backup().contains("warning"));
+    old_runs::make_old(&old, &logs);
+    assert!(check().status.success(), "{}", stdout(&check()));
+
+    let away = setup.data.join("away");
+    fs::rename(&logs, &away).unwrap();
+    // Nothing can be made there.
+    fs::write(&logs, "").unwrap();
+    assert!(backup().contains("could not be written to the record"));
+    assert!(!old.exists());
+    fs::remove_file(&logs).unwrap();
+    fs::rename(&away, &logs).unwrap();
+    let said = stdout(&check());
+    assert!(said.contains("could not tell the record yet"), "{said}");
+
+    assert!(!backup().contains("warning"));
+    let output = check();
+    assert!(output.status.success(), "{}", stdout(&output));
+    let said = stdout(&output);
+    assert!(said.contains("1 job run deleted by"), "{said}");
+}
+
+/// A syslog server nobody is behind takes nothing from the run: said on
+/// stderr, with the same exit status.
+#[test]
+fn a_run_is_done_when_its_record_cannot_be_sent() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = unused.local_addr().unwrap();
+    drop(unused);
+    let preferences = Preferences {
+        log_syslog: format!("tcp://{address}"),
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let output = setup.run("backup", &["--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["ok"], true);
+    let said = stderr(&output);
+    assert!(said.contains(&address.to_string()), "{said}");
+    let check = setup.command(&["logs", "check"]).output().unwrap();
+    assert!(check.status.success(), "{}", stdout(&check));
+}
+
+/// Ctrl+C while it waits, after the job, for a syslog server that does not
+/// answer: the wait ends, and the job is done all the same.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_the_wait_for_the_record() {
+    use std::process::Stdio;
+
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = unused.local_addr().unwrap();
+    drop(unused);
+    let preferences = Preferences {
+        log_syslog: format!("tcp://{address}"),
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let mut command = setup.command(&["backup", setup.ws(), "--json"]);
+    let mut program = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ended = || setup.runs().iter().any(|run| run.ended.is_some());
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ended() {
+        assert!(std::time::Instant::now() < deadline, "the job never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let since = std::time::Instant::now();
+    // More than once: the first ones may come before it waits.
+    while program.try_wait().unwrap().is_none() {
+        // SAFETY: a signal to the child, which is not waited for yet.
+        unsafe { libc::kill(program.id() as i32, libc::SIGINT) };
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // It would wait 10 seconds.
+    assert!(since.elapsed() < Duration::from_secs(8));
+    let output = program.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["ok"], true);
 }
 
 /// The arguments the app gives the system's scheduler for a schedule

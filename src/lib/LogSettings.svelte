@@ -120,6 +120,20 @@
   }
 
   const logs = (count: number) => (count === 1 ? "1 log" : `${count} logs`);
+  const jobRuns = (count: number) =>
+    count === 1 ? "1 job run" : `${count} job runs`;
+  // The logs, and the job runs if the record tells of any (#495).
+  const unchanged = $derived.by(() => {
+    if (!checked) return "";
+    const runs = checked.runs.unchanged;
+    return logs(checked.unchanged) + (runs > 0 ? ` and ${jobRuns(runs)}` : "");
+  });
+  const runsChanged = $derived(
+    checked?.runs.deleted.filter((run) => run.changed).length ?? 0,
+  );
+  const runsElsewhere = $derived(
+    (checked?.runs.elsewhere ?? []).reduce((sum, { runs }) => sum + runs, 0),
+  );
 
   const suggestion = $derived(settings?.root.suggestion ?? null);
   const source = $derived(
@@ -198,7 +212,7 @@
       <button
         type="button"
         disabled={checking}
-        title="Compares each log with the hashes the app wrote down beside them. Reads every log in the folder."
+        title="Compares each log, and each job run kept here, with the hashes the app wrote down beside the logs. Reads them all."
         data-log-check-run
         onclick={() => void checkNow()}
         >{checking ? "Checking…" : "Check the logs"}</button
@@ -219,16 +233,14 @@
         >
           {#if checked.passed}
             <p>
-              {logs(checked.unchanged)} unchanged since written, and the record holds
-              together.
+              {unchanged} unchanged since written, and the record holds together.
             </p>
           {:else}
             <p class="problem">
               {checked.findings.length === 1
                 ? "1 thing is"
-                : `${checked.findings.length} things are`} not as recorded; {logs(
-                checked.unchanged,
-              )} unchanged.
+                : `${checked.findings.length} things are`} not as recorded; {unchanged}
+              unchanged.
             </p>
             <ul>
               {#each checked.findings.slice(0, SHOWN) as finding, index (index)}
@@ -282,6 +294,38 @@
             <p class="hint">
               {logs(checked.deleted.length)} deleted by the app by age (Keep logs),
               as the record says.
+            </p>
+          {/if}
+          {#if checked.runs.unfinished.length > 0}
+            <p class="hint" data-log-check-runs="unfinished">
+              {jobRuns(checked.runs.unfinished.length)} with no end recorded (still
+              going, or cut short): only the hosts that ended were checked.
+            </p>
+          {/if}
+          {#if checked.runs.notWhole.length > 0}
+            <p class="hint" data-log-check-runs="not-whole">
+              {jobRuns(checked.runs.notWhole.length)} with a file that could not be
+              written at the end: the record has no hash of it, only of the others.
+            </p>
+          {/if}
+          {#if checked.runs.deleted.length > 0}
+            <p class="hint" data-log-check-runs="deleted">
+              {jobRuns(checked.runs.deleted.length)} deleted by hand or by age, as
+              the record says{runsChanged > 0
+                ? `, ${runsChanged} of them after its description was changed`
+                : ""}.
+            </p>
+          {/if}
+          {#if runsElsewhere > 0}
+            <p class="hint" data-log-check-runs="elsewhere">
+              Not checked: {jobRuns(runsElsewhere)} kept on another computer or in
+              another folder.
+            </p>
+          {/if}
+          {#if checked.runs.notRecorded > 0}
+            <p class="hint" data-log-check-runs="not-recorded">
+              Not checked: {jobRuns(checked.runs.notRecorded)} this record does not
+              tell of, from before it did or recorded in another log folder.
             </p>
           {/if}
           {#if checked.last}

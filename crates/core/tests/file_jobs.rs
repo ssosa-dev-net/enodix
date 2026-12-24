@@ -939,6 +939,43 @@ async fn cancel_stops_the_run_removes_the_partial_file_and_marks_hosts_not_start
     let _ = events;
 }
 
+/// The record says what was sent, also of a run that was cancelled later.
+#[tokio::test]
+async fn a_cancelled_run_knows_the_hashes_of_the_file_a_host_got() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local_file(&local, "image.bin", &content(4 * 1024 * 1024));
+    let (first, _f) = sftp_server().await;
+    let (second, _s) = sftp_server().await;
+    let workspace = workspace(
+        &temp,
+        &[
+            ("r1.yaml", host(&first, "imaging", "")),
+            ("r2.yaml", host(&second, "imaging", "")),
+        ],
+    );
+    let store = store(&workspace);
+    let planned = plan(&workspace, &store, &folder(""), &send(&file, "", false));
+    second.sftp_quirks().hold_from(1024 * 1024);
+    let options = JobOptions {
+        parallel: 1,
+        ..support::jobs::approved(&planned)
+    };
+    let mut job = job::start(&support::manager(), planned, options).unwrap();
+    let moving = |event: &JobEvent| matches!(event, JobEvent::Progress { host, done, .. } if *done > 0 && *host == HostId::new("r2.yaml"));
+    tokio::time::timeout(WAIT, async {
+        while !moving(&job.next().await.expect("an event")) {}
+    })
+    .await
+    .expect("the second host sends");
+    job.cancel();
+    second.sftp_quirks().release();
+    let ran = follow(job).await;
+    assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+    assert_eq!(state(&ran.report, "r2.yaml"), HostState::Cancelled);
+    assert!(ran.report.file.unwrap().hashes.is_some());
+}
+
 #[tokio::test]
 async fn the_kept_run_holds_the_file_its_hashes_and_each_host_and_cannot_be_saved() {
     let temp = TempDir::new().unwrap();

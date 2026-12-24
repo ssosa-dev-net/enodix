@@ -11,6 +11,12 @@ use tauri::Manager;
 
 use crate::{off_app, AppHandle, Shell};
 
+/// The approvals of this computer; what is taken back of them is recorded
+/// (#495).
+fn kept(shell: &Shell) -> KeptApprovals {
+    KeptApprovals::in_data_folder(&shell.data_folder).with_record(&shell.actions)
+}
+
 /// Every approval kept on this computer, named with the workspaces it
 /// knows and the open one.
 #[tauri::command]
@@ -22,7 +28,7 @@ pub(crate) async fn approvals_list(app: AppHandle) -> Result<ApprovalList, Strin
         if let Some(open) = shell.workspace().as_ref() {
             names = names.with_open(open);
         }
-        KeptApprovals::in_data_folder(&shell.data_folder).list(&names)
+        kept(&shell).list(&names)
     })
     .await
 }
@@ -44,7 +50,7 @@ pub(crate) async fn approval_take_back(
     id: String,
 ) -> Result<(), NotTakenBack> {
     off_app(app, move |app| {
-        KeptApprovals::in_data_folder(&app.state::<Shell>().data_folder).take_back(kind, &id)
+        kept(&app.state::<Shell>()).take_back(kind, &id)
     })
     .await
     .map_err(|message| NotTakenBack {
@@ -60,8 +66,5 @@ pub(crate) async fn approval_take_back(
 /// Takes every approval back, in every file; which files failed, if any.
 #[tauri::command]
 pub(crate) async fn approvals_take_back_all(app: AppHandle) -> Result<TakenBack, String> {
-    off_app(app, |app| {
-        KeptApprovals::in_data_folder(&app.state::<Shell>().data_folder).take_back_all()
-    })
-    .await
+    off_app(app, |app| kept(&app.state::<Shell>()).take_back_all()).await
 }
