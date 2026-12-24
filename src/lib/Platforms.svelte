@@ -8,7 +8,9 @@
     savePlatform,
     workspaceHere,
   } from "./inventory.svelte";
+  import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
   import { visible } from "./visible";
   import type {
     ListedPlatform,
@@ -210,10 +212,13 @@
     values: Record<Field, string>;
   }
 
-  /** The definition being edited (`opened`: as it was listed when the form
-   * opened, whatever a live reload lists since; null for a new one). */
+  /** The definition being edited (`opened`: the one the form was filled from,
+   * whatever a live reload lists since; null for a new one). `shown` is the
+   * one it is saved over: another one than `opened` once the user kept their
+   * own over a changed file (#521), null for a new one. */
   let editing = $state<{
     opened: PlatformDefinition | null;
+    shown: PlatformDefinition | null;
     builtIn: boolean;
     form: Form;
   } | null>(null);
@@ -227,6 +232,7 @@
         }`,
   );
   let error = $state<string | null>(null);
+  let saving = $state(false);
   /** The last save, and whether it approved the definition (#212). */
   let saved = $state<{ name: string; result: SavedPlatform } | null>(null);
 
@@ -299,6 +305,62 @@
     };
   }
 
+  const listedAs = (name: string) =>
+    platforms.find(
+      (listed) =>
+        listed.definition.name.trim().toLowerCase() ===
+        name.trim().toLowerCase(),
+    ) ?? null;
+
+  const disk = followOnDisk<PlatformDefinition>({
+    shown: () => editing?.shown ?? null,
+    listed: (shown) => listedAs(shown.name)?.definition ?? null,
+    mine: () => fromForm(editing!.form),
+    edited: () =>
+      !!editing?.shown &&
+      JSON.stringify(fromForm(editing.form)) !==
+        JSON.stringify(fromForm(toForm(editing.shown))),
+    saving: () => saving,
+    keep(now) {
+      if (editing) editing.shown = now;
+      error = null;
+    },
+    take(now) {
+      if (!editing) return;
+      if (now === null) return cancel();
+      editing.opened = editing.shown = now;
+      editing.form = toForm(now);
+      error = null;
+    },
+  });
+  /** The definition on disk while the user is to choose (#521). */
+  const other = $derived(editing?.shown ? disk.other : null);
+  /** What differs between the two, by the form's names. */
+  const otherValues = $derived.by(() => {
+    if (!editing || !other?.now) return [];
+    const [mine, theirs] = [toForm(fromForm(editing.form)), toForm(other.now)];
+    return [
+      { label: "Name", mine: mine.name, theirs: theirs.name },
+      {
+        label: "Other names",
+        mine: mine.otherNames,
+        theirs: theirs.otherNames,
+      },
+      { label: "Prompt", mine: mine.prompt, theirs: theirs.prompt },
+      ...FIELDS.map(({ key, label }) => ({
+        label,
+        mine: mine.values[key],
+        theirs: theirs.values[key],
+      })),
+    ]
+      .filter((value) => value.mine !== value.theirs)
+      .map(({ label, mine, theirs }) => ({
+        label,
+        mine: visible(mine) || "not set",
+        theirs: visible(theirs) || "not set",
+      }));
+  });
+
   async function run(change: () => Promise<void>): Promise<boolean> {
     saved = null;
     try {
@@ -306,18 +368,20 @@
       error = null;
       return true;
     } catch (failure) {
-      error = String(failure);
+      error = disk.refused(failure);
       return false;
     }
   }
 
   async function save() {
-    if (!editing) return;
-    const { opened, form } = editing;
+    if (!editing || saving) return;
+    const { opened, shown, form } = editing;
     let result: SavedPlatform | null = null;
+    saving = true;
     const done = await run(async () => {
-      result = await savePlatform(workspace, opened, fromForm(form));
+      result = await savePlatform(workspace, opened, shown, fromForm(form));
     });
+    saving = false;
     if (!done || !result) return;
     editing = null;
     saved = { name: form.name.trim(), result };
@@ -327,8 +391,11 @@
   function edit(listed: ListedPlatform) {
     error = null;
     saved = null;
+    disk.forget();
+    const definition = $state.snapshot(listed.definition);
     editing = {
-      opened: $state.snapshot(listed.definition),
+      opened: definition,
+      shown: definition,
       builtIn: listed.source !== "workspace",
       form: toForm(listed.definition),
     };
@@ -339,6 +406,7 @@
     saved = null;
     editing = {
       opened: null,
+      shown: null,
       builtIn: false,
       form: toForm({
         name: "",
@@ -388,6 +456,15 @@
     </p>
     {#if error}
       <p class="error" role="alert" data-platform-error-message>{error}</p>
+    {/if}
+    {#if editing?.shown && other}
+      <ChangedOnDisk
+        title={other.now === null
+          ? `The platform ${visible(editing.shown.name)} is no longer on disk. Keep yours to save it as a new one, or take theirs to drop it.`
+          : `The platform ${visible(editing.shown.name)} changed on disk since the form was opened. Nothing is saved until you choose.`}
+        changes={[{ id: "platform", label: null, values: otherValues }]}
+        onchoose={(_, keep) => disk.choose(keep)}
+      />
     {/if}
     <div role="status">
       {#if saved}

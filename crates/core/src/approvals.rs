@@ -429,16 +429,14 @@ impl Approvals {
     /// [`Workspace::save_platform`] does, for the user who has every value
     /// of it on screen, and approves it as saved when that adds nothing
     /// they have not read (#212): it is new, or both what the form was
-    /// opened on (`opened`, which it is saved in place of; `None` for a new
-    /// one) and what it takes the place of were already approved on this
-    /// computer or are the built-in one. A definition someone else changed
-    /// is so not approved by an edit to one of its values; pre-flight shows
-    /// it whole and asks.
+    /// opened on (`opened`; `None` for a new one) and what it takes the place
+    /// of (`shown`) were already approved on this computer or are the
+    /// built-in one. A definition someone else changed is so not approved by
+    /// an edit to one of its values; pre-flight shows it whole and asks.
     ///
-    /// The two differ when the file changed while the form was open: what
-    /// the user did not type is `opened`'s, whatever the file holds by now.
-    /// What it takes the place of is what the file held at the save, not
-    /// what was loaded before, and the approval is
+    /// The two differ when the file changed while the form was open and the
+    /// user, shown that, kept their own (#521): what they did not type is
+    /// `opened`'s, whatever the file holds by now. The approval is
     /// [`Self::approve_shown`]'s with the digest of what was saved: another
     /// definition written by someone else before or after the save is never
     /// approved. The save stands whatever comes of the approval.
@@ -446,11 +444,10 @@ impl Approvals {
         &self,
         workspace: &mut Workspace,
         opened: Option<&PlatformDefinition>,
+        shown: Option<&PlatformDefinition>,
         definition: &PlatformDefinition,
     ) -> Result<SavedPlatform, EditError> {
-        let previous = opened.map(|opened| opened.name.as_str());
-        let PlatformSave { saved, replaced } =
-            workspace.save_platform_over(previous, definition)?;
+        let PlatformSave { saved, replaced } = workspace.save_platform_over(shown, definition)?;
         if crate::platform::built_in_platform(&saved.name)
             .is_some_and(|built_in| built_in.definition() == saved)
         {

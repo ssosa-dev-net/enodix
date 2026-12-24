@@ -85,12 +85,12 @@ use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
-    checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError,
-    FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton, HostFailure,
-    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, MadeFor, Moved,
-    NotItsWorkspace, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob, SearchResults,
-    SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable, WatchOptions,
-    Workspace, WorkspaceWatcher, WORKSPACE_FILE,
+    checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, EntryNow,
+    ExpandError, FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton,
+    HostFailure, HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, MadeFor,
+    Moved, NotItsWorkspace, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob,
+    SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable,
+    WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -1300,6 +1300,18 @@ enum Refused {
         loses_comments: Vec<LostComments>,
         asked_at: AskedAt,
     },
+    /// The file holds another version of what the form was shown (#521). The
+    /// form shows both, and saves over that one if told to.
+    ChangedOnDisk { changed_on_disk: ChangedOnDisk },
+}
+
+/// An entry that changed on disk while a form had it open.
+#[derive(Serialize)]
+struct ChangedOnDisk {
+    /// What happened, in words.
+    why: String,
+    /// The entry as the file has it; `None`: it is gone.
+    now: Option<Box<EntryNow>>,
 }
 
 /// The workspace as it was when the user was asked about an edit of it.
@@ -1396,6 +1408,12 @@ fn refused(workspace: &Workspace, error: EditError) -> Refused {
         EditError::LosesComments(loses_comments) => Refused::LosesComments {
             loses_comments,
             asked_at: AskedAt::now(workspace),
+        },
+        EditError::ChangedSinceShown { ref now, .. } => Refused::ChangedOnDisk {
+            changed_on_disk: ChangedOnDisk {
+                why: error.to_string(),
+                now: now.clone(),
+            },
         },
         other => Refused::Because(other.to_string()),
     }
@@ -2406,17 +2424,17 @@ fn highlight_built_in_rules() -> Vec<ListedRule> {
     enodix_core::highlight::built_in_rules()
 }
 
-/// Saves a highlight rule in place of the one called `previous`, or as a
-/// new one.
+/// Saves a highlight rule in place of `shown`, the rule as the window shows
+/// it, or as a new one.
 #[tauri::command]
 fn highlight_rule_save(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    previous: Option<String>,
+    shown: Option<HighlightRule>,
     rule: HighlightRule,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.save_highlight_rule(previous.as_deref(), &rule)
+        workspace.save_highlight_rule(shown.as_ref(), &rule)
     })
 }
 
@@ -2432,21 +2450,23 @@ fn highlight_rule_delete(
     })
 }
 
-/// Saves a platform definition in place of `opened`, the one the form was
-/// opened on as it was listed then, or as a new one, and approves it on this
-/// computer when the core says that adds nothing the user has not read
-/// (#212).
+/// Saves a platform definition in place of `shown`, the one the window last
+/// showed (#521), or as a new one, and approves it on this computer when the
+/// core says that adds nothing the user has not read (#212). `opened` is the
+/// one the form was filled from, as it was listed then: another one than
+/// `shown` once the user kept their own version over a changed file.
 #[tauri::command]
 fn platform_save(
     shell: State<'_, Shell>,
     workspace: MadeFor,
     opened: Option<PlatformDefinition>,
+    shown: Option<PlatformDefinition>,
     definition: PlatformDefinition,
 ) -> Result<Edited<SavedPlatform>, Refused> {
     edit(&shell, &workspace, |workspace| {
         shell
             .approvals
-            .save_platform(workspace, opened.as_ref(), &definition)
+            .save_platform(workspace, opened.as_ref(), shown.as_ref(), &definition)
     })
 }
 
@@ -2483,16 +2503,17 @@ fn snippet_find(shell: State<'_, Shell>, query: String) -> Result<Vec<Snippet>, 
     })
 }
 
-/// Saves a snippet in place of the one called `previous`, or as a new one.
+/// Saves a snippet in place of `shown`, the snippet as the window last showed
+/// it, or as a new one. The result: the snippet as the file holds it.
 #[tauri::command]
 fn snippet_save(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    previous: Option<String>,
+    shown: Option<Snippet>,
     snippet: Snippet,
-) -> Result<Edited<()>, Refused> {
+) -> Result<Edited<Snippet>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.save_snippet(previous.as_deref(), &snippet)
+        workspace.save_snippet(shown.as_ref(), &snippet)
     })
 }
 

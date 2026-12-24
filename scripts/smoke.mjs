@@ -7429,6 +7429,66 @@ async function snippets({
   if (fileText() !== savedText) fail("Discard changed the snippets file");
   step("closing a snippet tab with unsaved text asked first");
 
+  // A git pull changes the snippet while its tab holds an edit (#521): the
+  // tab shows both and saves nothing until told which to keep.
+  const changedOnDisk = "[data-view=snippet] [data-changed-on-disk]";
+  const typeMore = async (line) => {
+    await evaluate(`(() => {
+      const area = document.querySelector("[data-view=snippet] textarea");
+      area.value += ${json(`${line}\n`)};
+      area.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await until("the unsaved mark", () =>
+      exists("[data-view=snippet][data-unsaved]"),
+    );
+  };
+  const textShown = () =>
+    evaluate(`document.querySelector("[data-view=snippet] textarea").value`);
+  const pulled = savedText.replace("snipB", "snipPulled");
+  await clickOn('[data-snippet-edit="Smoke check"]');
+  await until("the snippet's editor tab", () => exists(inTab));
+  await typeMore("mine");
+  writeFileSync(file, pulled);
+  await until("both versions shown", () => exists(changedOnDisk));
+  await screenshot("snippet-changed-on-disk");
+  await clickOn(`${changedOnDisk} [data-changed-keep=theirs]`);
+  await until("the question answered", async () => {
+    const shown = await textShown();
+    return (
+      !(await exists(changedOnDisk)) &&
+      shown.includes("snipPulled") &&
+      !shown.includes("mine")
+    );
+  });
+  await typeMore("mine again");
+  writeFileSync(file, savedText);
+  await until("both versions shown again", () => exists(changedOnDisk));
+  await clickOn(`${changedOnDisk} [data-changed-keep=mine]`);
+  await until(
+    "the question answered",
+    async () => !(await exists(changedOnDisk)),
+  );
+  if (fileText() !== savedText) fail("Keep mine wrote before Save");
+  await clickOn("[data-view=snippet] [data-snippet-save]");
+  await until("the kept text in the file", () => {
+    const written = fileText();
+    return written.includes("mine again") && written.includes("snipPulled");
+  });
+  // Back as it was for what follows: with nothing edited, the tab follows.
+  writeFileSync(file, savedText);
+  await until("the tab showing the file as it is", async () => {
+    const shown = await textShown();
+    return shown.includes("snipB") && !shown.includes("mine again");
+  });
+  await clickOn("[data-snippet-cancel]");
+  await until(
+    "the snippet editor tab closed",
+    async () => !(await exists(inTab)),
+  );
+  step(
+    "a snippet changed on disk while it was edited: both shown, theirs taken once, mine kept once and saved",
+  );
+
   // The steps are written in the editor (#162): a text becomes steps, a
   // step with a bad pattern shows the core's problem beside the field and
   // cannot be saved, and fixed it is written to the snippets file beside

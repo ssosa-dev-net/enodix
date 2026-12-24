@@ -791,6 +791,15 @@ pub enum EditError {
     /// written. Once the workspace is reloaded the edit can be made again.
     #[error("{file} {how} outside the app since it was loaded, so the edit was not saved over it; it shows as it is now once reloaded")]
     ChangedOutside { file: String, how: &'static str },
+    /// The snippet, highlight rule or platform definition is no longer as the
+    /// form that saves it was shown it (#521): someone else changed or
+    /// removed it in the file, and that is not written over. `now` is what the
+    /// file holds, `None` if it is gone. Shown that, the user can save again.
+    #[error("the {what} {how} outside the app since it was shown here, so nothing was saved over it", how = if .now.is_some() { "was changed" } else { "was removed" })]
+    ChangedSinceShown {
+        what: String,
+        now: Option<Box<EntryNow>>,
+    },
     /// Deleting the folder would delete the files in it, and that was not
     /// confirmed.
     #[error("{folder} holds {contents}")]
@@ -809,6 +818,36 @@ pub enum EditError {
         #[source]
         source: io::Error,
     },
+}
+
+/// An entry of a workspace-wide file, as the file holds it now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum EntryNow {
+    Snippet(Snippet),
+    HighlightRule(HighlightRule),
+    Platform(PlatformDefinition),
+}
+
+/// Refuses to save over an entry that is not `shown` any more, the version
+/// the user was shown (#521). `now`: the entry as the file has it, `Err` if
+/// it has one that cannot be read, which nobody can be shown.
+fn still_as_shown<T: Clone + PartialEq>(
+    what: String,
+    shown: &T,
+    now: Result<Option<&T>, ()>,
+    entry: impl FnOnce(T) -> EntryNow,
+) -> Result<(), EditError> {
+    match now {
+        Ok(Some(now)) if now == shown => Ok(()),
+        Ok(now) => Err(EditError::ChangedSinceShown {
+            what,
+            now: now.map(|now| Box::new(entry(now.clone()))),
+        }),
+        Err(()) => Err(EditError::Invalid(format!(
+            "the {what} was changed outside the app and cannot be read any more, so nothing was saved over it: correct it in the file first"
+        ))),
+    }
 }
 
 /// The comments a save would remove from a file (#533).
@@ -1143,47 +1182,49 @@ impl Workspace {
         &self.highlighter
     }
 
-    /// Saves `rule` to the highlights file, in place of the rule called
-    /// `previous` (ignoring case), or as a new rule after the others when
-    /// `previous` is `None`. A built-in rule keeps its name, and only what
-    /// differs from the built-in one is written. A rule without a name, an
-    /// unknown colour, a name another rule has, a new rule with a built-in
-    /// name, or a rule turned on whose pattern cannot be used is refused (a
-    /// rule with a broken pattern can be turned off).
+    /// Saves `rule` to the highlights file, in place of `shown`, the rule as
+    /// the user was shown it, or as a new rule after the others when `shown`
+    /// is `None`. A built-in rule keeps its name, and only what differs from
+    /// the built-in one is written. A rule without a name, an unknown colour,
+    /// a name another rule has, a new rule with a built-in name, or a rule
+    /// turned on whose pattern cannot be used is refused (a rule with a broken
+    /// pattern can be turned off). So is one that is not as shown in the file
+    /// any more ([`EditError::ChangedSinceShown`]).
     pub fn save_highlight_rule(
         &mut self,
-        previous: Option<&str>,
+        shown: Option<&HighlightRule>,
         rule: &HighlightRule,
     ) -> Result<(), EditError> {
         let rule = highlights::clean(rule).map_err(EditError::Invalid)?;
-        let replaced = match previous {
-            Some(previous) => Some(self.highlight_rule(previous).ok_or_else(|| {
-                EditError::NotFound(format!("highlight rule {}", previous.trim()))
-            })?),
-            None => None,
-        };
-        if let Some(old) = replaced {
-            if old.source != HighlightSource::Workspace
-                && !highlights::same(&old.rule.name, &rule.name)
-            {
-                return Err(EditError::Invalid(format!(
-                    "the built-in highlight rule {} cannot be renamed",
-                    old.rule.name
+        self.edit_file(HIGHLIGHTS_FILE.into(), |document| {
+            // Judged by the file as it is, not as it was loaded: someone else
+            // may have written it since.
+            let (rules, _) = highlights::load(document);
+            let mut previous = rule.name.clone();
+            if let Some(shown) = shown {
+                let now = highlights::find(document, &rules, &shown.name);
+                still_as_shown(
+                    format!("highlight rule {}", shown.name.trim()),
+                    shown,
+                    now.map(|now| now.map(|now| &now.rule)),
+                    EntryNow::HighlightRule,
+                )?;
+                previous = shown.name.clone();
+                if crate::highlight::built_in(&previous).is_some()
+                    && !highlights::same(&previous, &rule.name)
+                {
+                    return Err(EditError::Invalid(format!(
+                        "the built-in highlight rule {previous} cannot be renamed"
+                    )));
+                }
+            }
+            let renamed = !highlights::same(&previous, &rule.name);
+            if (shown.is_none() || renamed) && highlights::taken(document, &rules, &rule.name) {
+                return Err(EditError::AlreadyExists(format!(
+                    "highlight rule {}",
+                    rule.name
                 )));
             }
-        }
-        let clash = self.highlights.iter().any(|listed| {
-            highlights::same(&listed.rule.name, &rule.name)
-                && replaced.is_none_or(|old| !highlights::same(&old.rule.name, &listed.rule.name))
-        });
-        if clash {
-            return Err(EditError::AlreadyExists(format!(
-                "highlight rule {}",
-                rule.name
-            )));
-        }
-        let previous = replaced.map_or(rule.name.clone(), |old| old.rule.name.clone());
-        self.edit_file(HIGHLIGHTS_FILE.into(), |document| {
             highlights::write(document, &previous, &rule);
             Ok(())
         })
@@ -1304,19 +1345,20 @@ impl Workspace {
             .collect()
     }
 
-    /// Saves `definition` to the platforms file, in place of the definition
-    /// called `previous` (ignoring case), or as a new one after the others
-    /// when `previous` is `None`. A built-in definition keeps its name, and
+    /// Saves `definition` to the platforms file, in place of `shown`, the
+    /// definition as the user was shown it, or as a new one after the others
+    /// when `shown` is `None`. A built-in definition keeps its name, and
     /// only what differs from the built-in one is written (nothing, when
     /// nothing does). Refused: no name or prompt, a pattern that cannot be
     /// used, a name or other name another definition has, a new definition
-    /// with a built-in name.
+    /// with a built-in name, one that is not as shown in the file any more
+    /// ([`EditError::ChangedSinceShown`]).
     pub fn save_platform(
         &mut self,
-        previous: Option<&str>,
+        shown: Option<&PlatformDefinition>,
         definition: &PlatformDefinition,
     ) -> Result<(), EditError> {
-        self.save_platform_over(previous, definition).map(|_| ())
+        self.save_platform_over(shown, definition).map(|_| ())
     }
 
     /// [`Self::save_platform`], saying what was saved and what it took the
@@ -1325,55 +1367,66 @@ impl Workspace {
     /// file since (#212).
     pub(crate) fn save_platform_over(
         &mut self,
-        previous: Option<&str>,
+        shown: Option<&PlatformDefinition>,
         definition: &PlatformDefinition,
     ) -> Result<PlatformSave, EditError> {
         let definition = platforms::clean(definition).map_err(EditError::Invalid)?;
-        let replaced = match previous {
-            Some(previous) => Some(
-                self.listed_platform(previous)
-                    .ok_or_else(|| EditError::NotFound(format!("platform {}", previous.trim())))?,
-            ),
-            None => None,
-        };
-        if let Some(old) = replaced {
-            if old.source != PlatformSource::Workspace && !old.definition.is_named(&definition.name)
-            {
-                return Err(EditError::Invalid(format!(
-                    "the built-in platform {} cannot be renamed",
-                    old.definition.name
-                )));
-            }
-        }
-        let others = self.platforms.iter().filter(|listed| {
-            replaced.is_none_or(|old| !old.definition.is_named(&listed.definition.name))
-        });
-        for other in others {
-            let taken = std::iter::once(&definition.name)
-                .chain(&definition.other_names)
-                .find(|name| other.definition.is_named(name) || other.definition.answers_to(name));
-            if let Some(name) = taken {
-                return Err(EditError::AlreadyExists(format!(
-                    "the name {name} (platform {})",
-                    other.definition.name
-                )));
-            }
-        }
-        let shown = replaced.cloned();
-        let previous = shown
-            .as_ref()
-            .map_or(definition.name.clone(), |old| old.definition.name.clone());
         let mut replaced = Vec::new();
         self.edit_file(PLATFORMS_FILE.into(), |document| {
+            let (listed, _) = platforms::load(document);
+            let mut previous = definition.name.clone();
+            if let Some(shown) = shown {
+                let now = platforms::find(document, &listed, &shown.name);
+                still_as_shown(
+                    format!("platform {}", shown.name.trim()),
+                    shown,
+                    now.map(|now| now.map(|now| &now.definition)),
+                    EntryNow::Platform,
+                )?;
+                previous = shown.name.clone();
+                if crate::platform::built_in_platform(&previous).is_some()
+                    && !definition.is_named(&previous)
+                {
+                    return Err(EditError::Invalid(format!(
+                        "the built-in platform {previous} cannot be renamed"
+                    )));
+                }
+            }
+            let others = listed.iter().filter(|listed| {
+                shown.is_none_or(|shown| !listed.definition.is_named(&shown.name))
+            });
+            for other in others {
+                let taken = std::iter::once(&definition.name)
+                    .chain(&definition.other_names)
+                    .find(|name| {
+                        other.definition.is_named(name) || other.definition.answers_to(name)
+                    });
+                if let Some(name) = taken {
+                    return Err(EditError::AlreadyExists(format!(
+                        "the name {name} (platform {})",
+                        other.definition.name
+                    )));
+                }
+            }
+            // One that cannot be read is not listed, and not written over.
+            let new_name = shown.is_none() || !definition.is_named(&previous);
+            if new_name && platforms::has(document, &definition.name) {
+                return Err(EditError::AlreadyExists(format!(
+                    "platform {}",
+                    definition.name
+                )));
+            }
             replaced = platforms::replaced(document, &previous, &definition.name);
+            if replaced.is_empty() && shown.is_some() {
+                // Not in the file: built in and unchanged.
+                let built_in = listed
+                    .into_iter()
+                    .find(|listed| listed.definition.is_named(&previous));
+                replaced.extend(built_in.map(Some));
+            }
             platforms::write(document, &previous, &definition);
             Ok(())
         })?;
-        if replaced.is_empty() {
-            // Not in the file: built in and unchanged, or gone from it since
-            // it was loaded. Either way the edit started from what was listed.
-            replaced.extend(shown.map(Some));
-        }
         Ok(PlatformSave {
             saved: definition,
             replaced,
@@ -1433,44 +1486,38 @@ impl Workspace {
         found.into_iter().map(|(_, snippet)| snippet).collect()
     }
 
-    /// Saves `snippet` to the snippets file, in place of the snippet called
-    /// `previous` (ignoring case), or as a new one after the others when
-    /// `previous` is `None`. Its name and group are trimmed (a blank group
-    /// is none). A snippet without a name or text, or with the name of
-    /// another snippet, is refused.
+    /// Saves `snippet` to the snippets file, in place of `shown`, the snippet
+    /// as the user was shown it, or as a new one after the others when `shown`
+    /// is `None`. Returns it as the file holds it: its name and group are
+    /// trimmed (a blank group is none). A snippet without a name or text, or
+    /// with the name of another snippet, is refused, and so is one that is
+    /// not as shown in the file any more ([`EditError::ChangedSinceShown`]).
     pub fn save_snippet(
         &mut self,
-        previous: Option<&str>,
+        shown: Option<&Snippet>,
         snippet: &Snippet,
-    ) -> Result<(), EditError> {
+    ) -> Result<Snippet, EditError> {
         let snippet = snippets::clean(snippet).map_err(|message| {
             EditError::Invalid(format!("the snippet cannot be saved: {message}"))
         })?;
-        let replaced = match previous {
-            Some(previous) => Some(
-                self.snippet(previous)
-                    .ok_or_else(|| EditError::NotFound(format!("snippet {}", previous.trim())))?
-                    .name
-                    .clone(),
-            ),
-            None => None,
-        };
-        let clash = self.snippets.iter().any(|other| {
-            snippets::same(&other.name, &snippet.name)
-                && replaced
-                    .as_deref()
-                    .is_none_or(|old| !snippets::same(old, &other.name))
-        });
-        if clash {
-            return Err(EditError::AlreadyExists(format!(
-                "snippet {}",
-                snippet.name
-            )));
-        }
+        let mut saved = None;
         self.edit_file(SNIPPETS_FILE.into(), |document| {
-            snippets::write(document, replaced.as_deref(), &snippet)
-                .map_err(|name| EditError::AlreadyExists(format!("snippet {name}")))
-        })
+            if let Some(shown) = shown {
+                let now = snippets::find(document, &shown.name);
+                still_as_shown(
+                    format!("snippet {}", shown.name.trim()),
+                    shown,
+                    now.as_ref().map(Option::as_ref).map_err(|()| ()),
+                    EntryNow::Snippet,
+                )?;
+            }
+            let previous = shown.map(|shown| shown.name.as_str());
+            snippets::write(document, previous, &snippet)
+                .map_err(|name| EditError::AlreadyExists(format!("snippet {name}")))?;
+            saved = snippets::find(document, &snippet.name).ok().flatten();
+            Ok(())
+        })?;
+        Ok(saved.unwrap_or(snippet))
     }
 
     /// Deletes the snippet called `name` (ignoring case); the file goes when

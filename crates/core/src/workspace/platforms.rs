@@ -436,6 +436,29 @@ fn names_value(names: &[String]) -> Value {
     Value::Sequence(names.iter().map(|name| name.as_str().into()).collect())
 }
 
+/// The definition called `name` among `listed`, what [`load`] lists of
+/// `document`; `Err` if the file has an entry for it that cannot be read as
+/// one.
+pub(super) fn find<'a>(
+    document: &Mapping,
+    listed: &'a [ListedPlatform],
+    name: &str,
+) -> Result<Option<&'a ListedPlatform>, ()> {
+    let found = listed
+        .iter()
+        .find(|listed| listed.definition.is_named(name));
+    let read = found.is_some_and(|found| found.source != PlatformSource::BuiltIn);
+    if !read && has(document, name) {
+        return Err(());
+    }
+    Ok(found)
+}
+
+/// Whether `document` has an entry called `name`, readable or not.
+pub(super) fn has(document: &Mapping, name: &str) -> bool {
+    document.keys().any(|key| same_key(key, name))
+}
+
 /// Removes the entry called `name` (ignoring case); false if there is none.
 pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
     let key = document.keys().find(|key| same_key(key, name)).cloned();

@@ -147,6 +147,9 @@ it, and the terminals in tabs and split panes.
   its own pre-flight lists, after its own production question. A
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
+  When a host, snippet, platform or highlight rule changes on disk while
+  you edit it, its tab shows both versions, with **Keep mine** and **Take
+  theirs** (see [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
   **Check the logs**, under Session logs in Preferences, compares the session
   logs with the record of hashes beside them
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).

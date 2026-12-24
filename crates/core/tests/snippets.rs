@@ -6,8 +6,11 @@ mod support;
 
 use std::fs;
 
+use enodix_core::steps::{Step, Steps, Wait};
 use enodix_core::template::{MissingVariables, Template, Variables};
-use enodix_core::workspace::{EditError, ExpandError, HostId, Snippet, Workspace, SNIPPETS_FILE};
+use enodix_core::workspace::{
+    EditError, EntryNow, ExpandError, HostId, Snippet, Workspace, SNIPPETS_FILE,
+};
 use support::workspaces::read;
 use tempfile::TempDir;
 
@@ -450,7 +453,7 @@ fn editing_a_snippet_keeps_its_place_and_can_rename_it() {
     let (temp, mut workspace) = workspace_with(Some(SNIPPETS));
     workspace
         .save_snippet(
-            Some("ping"),
+            workspace.snippet("ping").cloned().as_ref(),
             &Snippet::new("Ping from loopback", "ping {{address}} source lo0")
                 .in_group("Diagnostics"),
         )
@@ -468,7 +471,10 @@ fn editing_a_snippet_keeps_its_place_and_can_rename_it() {
     );
     // Moved to another group, same name in another case.
     workspace
-        .save_snippet(Some("Vlan"), &Snippet::new("VLAN", "vlan {{vlan}}"))
+        .save_snippet(
+            workspace.snippet("Vlan").cloned().as_ref(),
+            &Snippet::new("VLAN", "vlan {{vlan}}"),
+        )
         .unwrap();
     assert_eq!(
         workspace.snippets()[2],
@@ -486,16 +492,15 @@ fn snippets_that_cannot_be_saved_are_refused_without_writing() {
         (None, Snippet::new("Blank", " \n ")),
     ];
     for (previous, snippet) in refused {
-        let error = workspace.save_snippet(previous, &snippet).unwrap_err();
+        let shown = previous.and_then(|name| workspace.snippet(name)).cloned();
+        let error = workspace
+            .save_snippet(shown.as_ref(), &snippet)
+            .unwrap_err();
         assert!(
             matches!(error, EditError::AlreadyExists(_) | EditError::Invalid(_)),
             "{snippet:?}: {error:?}"
         );
     }
-    assert!(matches!(
-        workspace.save_snippet(Some("nope"), &Snippet::new("Nope", "x")),
-        Err(EditError::NotFound(_))
-    ));
     assert_eq!(read(temp.path(), SNIPPETS_FILE), SNIPPETS);
 }
 
@@ -503,9 +508,9 @@ fn snippets_that_cannot_be_saved_are_refused_without_writing() {
 fn a_badly_defined_entry_is_never_written_over() {
     let original = "Ping: ping x\nOdd: [a, b]\n";
     let (temp, mut workspace) = workspace_with(Some(original));
-    for previous in [None, Some("Ping")] {
+    for shown in [None, Some(Snippet::new("Ping", "ping x"))] {
         let error = workspace
-            .save_snippet(previous, &Snippet::new("odd", "y"))
+            .save_snippet(shown.as_ref(), &Snippet::new("odd", "y"))
             .unwrap_err();
         assert!(matches!(error, EditError::AlreadyExists(_)), "{error:?}");
     }
@@ -581,4 +586,120 @@ fn the_platform_variable_is_the_one_that_applies() {
     // Inherited from the folder, or the host's own.
     assert_eq!(platform("Madrid/r1.yaml"), "ios");
     assert_eq!(platform("Madrid/r2.yaml"), "nxos");
+}
+
+/// A git pull changes the snippet while its editor is open (#521): the save
+/// writes nothing and says what the file holds, and the user who is shown that
+/// can save over it.
+#[test]
+fn a_snippet_changed_outside_since_it_was_shown_is_not_saved_over() {
+    let (temp, mut workspace) = workspace_with(Some("NTP: ntp server 10.0.0.1\n"));
+    let shown = workspace.snippet("NTP").unwrap().clone();
+    let mine = shown.clone().in_group("Time");
+    let pulled = "NTP: |\n  ntp server 10.0.0.1\n  ntp server 10.0.0.2\n";
+    fs::write(temp.path().join(SNIPPETS_FILE), pulled).unwrap();
+
+    // Before the workspace is read again, and after.
+    let theirs = Snippet::new("NTP", "ntp server 10.0.0.1\nntp server 10.0.0.2\n");
+    for _ in 0..2 {
+        let error = workspace.save_snippet(Some(&shown), &mine).unwrap_err();
+        assert!(
+            error.to_string().contains("the snippet NTP was changed"),
+            "{error}"
+        );
+        let EditError::ChangedSinceShown { now, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(now, Some(Box::new(EntryNow::Snippet(theirs.clone()))));
+        assert_eq!(read(temp.path(), SNIPPETS_FILE), pulled);
+        workspace.refresh().unwrap();
+    }
+
+    workspace.save_snippet(Some(&theirs), &mine).unwrap();
+    assert_eq!(workspace.snippet("NTP"), Some(&mine));
+}
+
+#[test]
+fn a_snippet_removed_outside_is_said_and_can_be_saved_as_new() {
+    let (temp, mut workspace) = workspace_with(Some("A: a\nB: b\n"));
+    let shown = workspace.snippet("A").unwrap().clone();
+    let mine = Snippet::new("A", "aa");
+    fs::write(temp.path().join(SNIPPETS_FILE), "B: b\n").unwrap();
+
+    let error = workspace.save_snippet(Some(&shown), &mine).unwrap_err();
+    assert!(
+        matches!(error, EditError::ChangedSinceShown { now: None, .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("was removed"), "{error}");
+
+    workspace.save_snippet(None, &mine).unwrap();
+    assert_eq!(workspace.snippets(), [Snippet::new("B", "b"), mine]);
+}
+
+#[test]
+fn a_snippet_that_cannot_be_read_any_more_is_not_saved_over() {
+    let (temp, mut workspace) = workspace_with(Some("A: a\n"));
+    let shown = workspace.snippet("A").unwrap().clone();
+    let broken = "A:\n  txet: b\n";
+    fs::write(temp.path().join(SNIPPETS_FILE), broken).unwrap();
+    for shown in [Some(&shown), None] {
+        let error = workspace
+            .save_snippet(shown, &Snippet::new("A", "aa"))
+            .unwrap_err();
+        assert!(
+            matches!(error, EditError::Invalid(_) | EditError::AlreadyExists(_)),
+            "{error:?}"
+        );
+        assert_eq!(read(temp.path(), SNIPPETS_FILE), broken);
+    }
+}
+
+/// Another snippet that a pull changed is no reason to refuse: both stay.
+#[test]
+fn a_change_to_another_snippet_stays_beside_the_edit() {
+    let (temp, mut workspace) = workspace_with(Some("A: a\nB: b\n"));
+    let shown = workspace.snippet("A").unwrap().clone();
+    fs::write(temp.path().join(SNIPPETS_FILE), "A: a\nB: bb\nC: c\n").unwrap();
+    workspace
+        .save_snippet(Some(&shown), &Snippet::new("A", "aa"))
+        .unwrap();
+    assert_eq!(
+        workspace.snippets(),
+        [
+            Snippet::new("A", "aa"),
+            Snippet::new("B", "bb"),
+            Snippet::new("C", "c")
+        ]
+    );
+}
+
+/// What a save returns is what the file holds, so the next save from the same
+/// tab is not taken for one over somebody else's change.
+#[test]
+fn a_saved_snippet_can_be_saved_again_from_what_the_save_returned() {
+    let (_temp, mut workspace) = workspace_with(None);
+    let step = Step {
+        // Written as a pattern, being spelled as a keyword.
+        wait: Wait::For("prompt".into()),
+        ..Step::send("show clock")
+    };
+    let steps = Steps {
+        steps: vec![step],
+        answers: vec![],
+        stops: vec![],
+        timeout_secs: 30,
+    };
+    let edits = [
+        Snippet::new(" Odd ", "a \r\n\tb\n\n").in_group(" G "),
+        Snippet::new("Odd", " 123 "),
+        Snippet::with_steps("odd", steps),
+        Snippet::new("yes", "no"),
+    ];
+    let mut shown = None;
+    for edit in edits {
+        let saved = workspace.save_snippet(shown.as_ref(), &edit).unwrap();
+        assert_eq!(workspace.snippets(), [saved.clone()]);
+        shown = Some(saved);
+    }
 }
