@@ -948,7 +948,11 @@ async fn a_download_through_a_proxy_that_breaks_off_does_not_look_complete() {
         .await
         .expect("the device went on sending")
         .unwrap();
-    let _ = socket.write_all(b"more").await;
+    if let Err(error) = socket.write_all(b"more").await {
+        // Reset already: an error is told once, so not by the read too.
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        return;
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut rest = Vec::new();
     let end = tokio::time::timeout(Duration::from_secs(30), socket.read_to_end(&mut rest))
