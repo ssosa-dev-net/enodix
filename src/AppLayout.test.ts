@@ -1,0 +1,291 @@
+// Opening a kept layout replaces the main window's tabs (#104): what they
+// would lose is asked about first, as on a switch of workspace (#538).
+
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, beforeEach, expect, test } from "vitest";
+import App from "./App.svelte";
+import { setActiveTransfers, setUnsavedEdit } from "./lib/fileTransfers.svelte";
+import { edit, hostsWithUnsaved, revertAll } from "./lib/hostDrafts.svelte";
+import { inventory, setWorkspace } from "./lib/inventory.svelte";
+import type { Layout } from "./lib/layout";
+import { preferences } from "./lib/preferences.svelte";
+import {
+  fakeShell,
+  opened,
+  sessionEvents,
+  settle,
+  type FakeShell,
+  type SessionChannels,
+} from "./test/shell";
+import { findHost } from "./lib/workspace";
+import { workspaceView } from "./test/workspace";
+
+// jsdom lays nothing out: the shown tab scrolls into view as a no-op.
+Element.prototype.scrollIntoView = () => {};
+
+const HOST = "r1.yaml";
+
+/** One pane with a view tab for each of `views`, from tab 1 on. */
+function layout(
+  revision: number,
+  views: { view: string; subject: string | null }[],
+): Layout {
+  const tabs = views.map((_, at) => at + 1);
+  return {
+    root: { kind: "pane", id: 1, tabs, active: tabs[0] ?? null },
+    activePane: 1,
+    group: [],
+    groupSize: 0,
+    groupRevision: 0,
+    kinds: Object.fromEntries(
+      views.map((shows, at) => [String(at + 1), { kind: "view", ...shows }]),
+    ),
+    labels: {},
+    revision,
+  } as unknown as Layout;
+}
+
+let shell: FakeShell;
+let shown: ReturnType<typeof mount> | null = null;
+/** The preferences the core has at first. */
+const DEFAULTS = { ...preferences.current };
+
+beforeEach(() => {
+  shell = fakeShell();
+  // What the window reads as it starts: nothing to show.
+  for (const list of [
+    "config_backed_up",
+    "data_notices",
+    "jobs_live",
+    "reserved_keys",
+    "script_session_grants",
+    "script_session_questions",
+    "session_buttons",
+    "session_windows_list",
+    "snippet_buttons",
+    "workspaces_list",
+  ])
+    shell.answer(list, () => []);
+  shell.answer("profiles_list", () => ({
+    profiles: [],
+    missing: [],
+    secrets: [],
+    proxy_logins: [],
+    needs_vault: false,
+    no_keychain: null,
+  }));
+  shell.answer("workspace_restore", () =>
+    workspaceView("/ws", [{ id: HOST, name: "r1" }]),
+  );
+  shell.answer("preferences_get", () => ({ ...DEFAULTS }));
+  // A focus activates its pane: the layout shown stays.
+  shell.answer("layout_edit", () => ({ layout: layout(0, []), created: null }));
+  shell.answer("layout_names", () => ["Core"]);
+  shell.answer("layout_restore", () => ({
+    layout: layout(9, []),
+    tabs: [],
+    released: [],
+    dropped: 0,
+  }));
+  // Files of a session window stay open: no reason to ask.
+  shell.answer("session_windows_files", () => ({ transfers: 3, edits: 3 }));
+});
+
+afterEach(async () => {
+  if (shown) await unmount(shown);
+  shown = null;
+  setActiveTransfers(HOST, 0);
+  setUnsavedEdit(HOST, false);
+  revertAll();
+  inventory.editError = null;
+  preferences.current = DEFAULTS;
+  setWorkspace(null);
+});
+
+async function settled() {
+  for (let turn = 0; turn < 3; turn += 1) {
+    await settle();
+    flushSync();
+  }
+}
+
+/** The main window with a tab for each of `views`. */
+async function start(...views: { view: string; subject: string | null }[]) {
+  shell.answer("layout_reset", () => layout(1, views));
+  shown = mount(App, { target: document.body });
+  await settled();
+}
+
+const find = <T extends HTMLElement>(selector: string) =>
+  document.body.querySelector<T>(selector);
+
+async function click(selector: string) {
+  const button = find(selector);
+  expect(button, selector).not.toBeNull();
+  button!.click();
+  await settled();
+}
+
+/** Chooses "Open layout: Core" in the command palette. */
+async function openLayout() {
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "k",
+      code: "KeyK",
+      ctrlKey: true,
+      bubbles: true,
+    }),
+  );
+  await settled();
+  const query = find<HTMLInputElement>("[name=palette-query]")!;
+  query.value = "Open layout";
+  query.dispatchEvent(new Event("input", { bubbles: true }));
+  await settled();
+  await click('[data-palette-command="layout-open-Core"]');
+}
+
+const restores = () => shell.called("layout_restore").length;
+const text = (selector: string) =>
+  find(selector)?.textContent?.replace(/\s+/g, " ").trim();
+/** The buttons of the question `selector`, in order. */
+const buttons = (selector: string) =>
+  [...document.body.querySelectorAll(`${selector} button`)].map((button) =>
+    button.textContent?.trim(),
+  );
+
+test("with nothing to lose a layout opens at once", async () => {
+  await start();
+
+  await openLayout();
+
+  expect(shell.called("layout_restore").map((call) => call.args)).toEqual([
+    { workspace: "/ws", source: { kind: "named", name: "Core" } },
+  ]);
+});
+
+/** Starts with a new snippet whose text is not saved. */
+async function startWithSnippet() {
+  await start({ view: "snippet", subject: null });
+  await expect
+    .poll(() => find("[data-view=snippet] textarea"), { timeout: 10_000 })
+    .not.toBeNull();
+  const area = find<HTMLTextAreaElement>("[data-view=snippet] textarea")!;
+  area.value = "show version";
+  area.dispatchEvent(new Event("input", { bubbles: true }));
+  await settled();
+}
+
+test("an unsaved snippet is asked about: Cancel keeps it, Discard opens the layout", async () => {
+  await startWithSnippet();
+
+  await openLayout();
+  expect(text("[data-confirm-unsaved]")).toContain(
+    "Save them before opening the layout, or discard them?",
+  );
+  expect(buttons("[data-confirm-unsaved]")[0]).toBe("Cancel");
+  await click("[data-unsaved=cancel]");
+  expect(restores()).toBe(0);
+  expect(find<HTMLTextAreaElement>("[data-view=snippet] textarea")!.value).toBe(
+    "show version",
+  );
+
+  await openLayout();
+  await click("[data-unsaved=discard]");
+  expect(restores()).toBe(1);
+  expect(find("[data-view=snippet]")).toBeNull();
+});
+
+test("text not saved in the file editor is asked about", async () => {
+  await start();
+  setUnsavedEdit(HOST, true);
+
+  await openLayout();
+  expect(text("[data-confirm-layout]")).toContain(
+    "Open the layout Core? 1 file open in an editor has unsaved changes; " +
+      "opening the layout closes those tabs and drops the text.",
+  );
+  expect(buttons("[data-confirm-layout]")).toEqual(["Cancel", "Open layout"]);
+  expect(document.activeElement).toBe(find("[data-layout-confirm=cancel]"));
+  await click("[data-layout-confirm=cancel]");
+  expect(find("[data-confirm-layout]")).toBeNull();
+  expect(restores()).toBe(0);
+
+  await openLayout();
+  await click("[data-layout-confirm=open]");
+  expect(find("[data-confirm-layout]")).toBeNull();
+  expect(restores()).toBe(1);
+});
+
+test("running transfers are asked about", async () => {
+  await start();
+  setActiveTransfers(HOST, 2);
+
+  await openLayout();
+  expect(text("[data-confirm-layout]")).toContain(
+    "2 transfers in Files tabs are running or waiting; opening the layout " +
+      "closes those tabs and cancels them.",
+  );
+  window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await settled();
+  expect(find("[data-confirm-layout]")).toBeNull();
+  expect(restores()).toBe(0);
+});
+
+test("discarded host edits go only once the layout opened", async () => {
+  await start();
+  setUnsavedEdit(HOST, true);
+  edit(findHost(inventory.workspace!.tree, HOST)!, { address: "10.9.9.9" });
+  await settled();
+
+  // Discarded, then Cancel at the next question: still there.
+  await openLayout();
+  await click("[data-unsaved=discard]");
+  await click("[data-layout-confirm=cancel]");
+  expect(restores()).toBe(0);
+  expect(hostsWithUnsaved()).toEqual([HOST]);
+
+  // A layout that could not be opened replaced nothing.
+  shell.answer("layout_restore", () => {
+    throw "there is no layout named Core";
+  });
+  await openLayout();
+  await click("[data-unsaved=discard]");
+  await click("[data-layout-confirm=open]");
+  expect(restores()).toBe(1);
+  expect(hostsWithUnsaved()).toEqual([HOST]);
+});
+
+test("a session that starts while the question waits is not closed", async () => {
+  await start();
+  setActiveTransfers(HOST, 1);
+  await openLayout();
+
+  const { record, ...session } = opened(7);
+  shell.answer("session_open", () => ({
+    ...session,
+    record: { ...record, host: HOST, workspace: "/ws" },
+  }));
+  shell.answer("layout_edit", () => ({
+    layout: {
+      ...layout(3, []),
+      root: { kind: "pane", id: 1, tabs: [1], active: 1 },
+      kinds: { "1": { kind: "session" } },
+    },
+    created: 1,
+  }));
+  await shell.emit("main-window-request", {
+    kind: "systemSsh",
+    reason: "the agent holds no key it takes",
+    record: null,
+    workspace: "/ws",
+    host: HOST,
+  });
+  await settled();
+  const [open] = shell.called("session_open");
+  sessionEvents(open.args as unknown as SessionChannels).connected();
+  await settled();
+  await click("[data-layout-confirm=open]");
+
+  expect(restores()).toBe(0);
+  expect(inventory.editError).toContain("Close the open sessions first");
+});

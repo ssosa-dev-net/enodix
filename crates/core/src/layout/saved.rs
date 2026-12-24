@@ -309,11 +309,24 @@ impl Layout {
         views: bool,
         host: &dyn Fn(&HostId) -> Option<bool>,
     ) -> Restored {
+        let first_id = Layout::new().next_id;
+        Self::restore_from(saved, views, host, first_id)
+    }
+
+    /// As [`Layout::restore`], its panes and tabs numbered from `first_id`:
+    /// a layout that replaces another shares no id with it (#538).
+    pub(super) fn restore_from(
+        saved: &SavedLayout,
+        views: bool,
+        host: &dyn Fn(&HostId) -> Option<bool>,
+        first_id: u64,
+    ) -> Restored {
         let mut layout = if views {
             Layout::new()
         } else {
             Layout::for_session_window()
         };
+        layout.next_id = first_id;
         let mut tabs = Vec::new();
         let mut dropped = 0;
         let mut panes = Vec::new();

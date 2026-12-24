@@ -27,6 +27,7 @@
   } from "./lib/lostComments.svelte";
   import ConfirmSwitch from "./lib/ConfirmSwitch.svelte";
   import ConfirmOpenFolder from "./lib/ConfirmOpenFolder.svelte";
+  import ConfirmOpenLayout from "./lib/ConfirmOpenLayout.svelte";
   import ConfirmQuit from "./lib/ConfirmQuit.svelte";
   import ConfirmUnsaved from "./lib/ConfirmUnsaved.svelte";
   import {
@@ -1155,21 +1156,55 @@
     });
   }
 
-  /** Brings a kept layout back, its tabs closed. */
+  /** Says that a layout does not open while sessions run; whether they do. */
+  function refusedBySessions(): boolean {
+    if (!sessionsRunning()) return false;
+    inventory.editError =
+      "Close the open sessions first: opening a layout replaces the tabs.";
+    return true;
+  }
+
+  /** A layout about to replace Files tabs with transfers or unsaved text
+   * (#538), waiting for the user's answer. */
+  let replacing = $state<{
+    /** The layout's name; null: the one of the last run. */
+    layout: string | null;
+    transfers: number;
+    edits: number;
+    decide: (open: boolean) => void;
+  } | null>(null);
+
+  /** Brings a kept layout back, its tabs closed. What the tabs it replaces
+   * would lose is asked about first, as on a switch of workspace (#538). */
   async function restoreKept(source: LayoutSource) {
-    if (sessionsRunning()) {
-      inventory.editError =
-        "Close the open sessions first: opening a layout replaces the tabs.";
-      return;
-    }
+    if (refusedBySessions()) return;
     const workspace = workspaceHere();
+    // Session windows keep their tabs: only this window's are replaced.
+    const losing = await beforeTabsClose("opening the layout", false);
+    if (!losing) return requestKeys();
+    const { transfers, edits } = losing;
+    if (transfers + edits > 0) {
+      const go = await new Promise<boolean>((decide) => {
+        replacing = {
+          layout: source.kind === "named" ? source.name : null,
+          transfers,
+          edits,
+          decide,
+        };
+      });
+      replacing = null;
+      if (!go) return requestKeys();
+    }
+    // One may have started while the questions waited.
+    if (refusedBySessions()) return requestKeys();
     let restored;
     try {
       restored = await restoreLayout(workspace, source);
     } catch (error) {
       inventory.editError = `The layout could not be opened: ${error}`;
-      return;
+      return requestKeys();
     }
+    losing.settled();
     layoutOffered = null;
     for (const key of Object.keys(sessions)) {
       const tab = Number(key);
@@ -2012,6 +2047,39 @@
     document.title = value;
   });
 
+  /**
+   * Before every tab of this window closes (quitting, another workspace, a
+   * kept layout opened): asks about the unsaved edits of the host editors
+   * (#10), then of the snippet editors, and counts what the Files tabs would
+   * lose, which the caller asks about in its own question. `everyWindow`:
+   * the session windows' Files tabs close too (#167). Resolves to null to
+   * stay. `settled` drops the host edits the user discarded: called once the
+   * tabs really go, so that a Cancel after this keeps them.
+   */
+  async function beforeTabsClose(
+    doing: string,
+    everyWindow: boolean,
+  ): Promise<{
+    settled: () => void;
+    /** Transfers running or waiting (#106). */
+    transfers: number;
+    /** Files tabs with edited text not saved (#167). */
+    edits: number;
+  } | null> {
+    const settled = await settleUnsaved(hostsWithUnsaved(), doing);
+    if (!settled) return null;
+    if (!(await settleUnsavedSnippets(snippetsWithUnsaved(), doing)))
+      return null;
+    const remote = everyWindow
+      ? await filesInSessionWindows()
+      : { transfers: 0, edits: 0 };
+    return {
+      settled,
+      transfers: activeTransfers() + remote.transfers,
+      edits: unsavedEdits() + remote.edits,
+    };
+  }
+
   /** Closing the main window while sessions are live (#88), transfers
    * (#106) or jobs (#124) run, waiting for the user's answer. */
   let quitting = $state<{
@@ -2033,21 +2101,13 @@
     // field being typed in is committed first, so that it is asked about.
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
-    if (!(await settleUnsaved(hostsWithUnsaved(), `closing ${name}`))) return;
-    // Then the snippet editors' (not asked if the hosts' was cancelled).
-    if (
-      !(await settleUnsavedSnippets(snippetsWithUnsaved(), `closing ${name}`))
-    )
-      return;
+    const losing = await beforeTabsClose(`closing ${name}`, true);
+    if (!losing) return;
+    const { transfers, edits } = losing;
     const elsewhere = await liveInSessionWindows();
     const live = liveSessions + elsewhere;
-    // Files tabs: this window's (#106), and the session windows' (#167).
-    const remote = await filesInSessionWindows();
-    const transfers = activeTransfers() + remote.transfers;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    // And the text edited in a Files tab and not saved (#167).
-    const edits = unsavedEdits() + remote.edits;
     if (live + transfers + jobs + edits === 0) await closeMainWindow();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
@@ -2095,22 +2155,11 @@
     const current = inventory.workspace;
     // The keys go back to the terminal at the end unless moved meanwhile.
     let mark = keyMark();
-    // Unsaved host edits are of this workspace (#10); discarded ones go
-    // only once the other workspace opened.
-    const settled = await settleUnsaved(
-      hostsWithUnsaved(),
-      "opening another workspace",
-    );
-    if (!settled) return null;
-    // Snippet editors close with the workspace: asked about alike. Edits
-    // discarded above are dropped only after this (a Cancel keeps them).
-    if (
-      !(await settleUnsavedSnippets(
-        snippetsWithUnsaved(),
-        "opening another workspace",
-      ))
-    )
-      return null;
+    // Unsaved host edits are of this workspace (#10), and the snippet
+    // editors and Files tabs close with it, in session windows too.
+    const losing = await beforeTabsClose("opening another workspace", true);
+    if (!losing) return null;
+    const { transfers, edits } = losing;
     const tabs = current
       ? Object.keys(sessions)
           .map(Number)
@@ -2119,13 +2168,6 @@
     const live = tabs.filter((tab) => tabState(tab) !== "disconnected");
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
-    // Files tabs close with the workspace, cancelling their transfers.
-    // The session windows' too (#167).
-    const remote = current
-      ? await filesInSessionWindows()
-      : { transfers: 0, edits: 0 };
-    const transfers = current ? activeTransfers() + remote.transfers : 0;
-    const edits = current ? unsavedEdits() + remote.edits : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
     if (current && live.length + elsewhere + transfers + edits > 0) {
       choice = await new Promise((decide) => {
@@ -2164,7 +2206,7 @@
       await closeSessionWindowFiles().catch((error) => {
         inventory.editError = `Cannot close the Files tabs in session windows: ${error}`;
       });
-    settled();
+    losing.settled();
     if (left !== null) {
       // Saved or discarded above; what is left belongs to no host now.
       revertAll();
@@ -3009,6 +3051,7 @@
       ftpPanel ||
       closingJumps.asked !== null ||
       switching ||
+      replacing ||
       adopting ||
       quitting ||
       closingFiles !== null ||
@@ -3807,6 +3850,17 @@
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}
+  />
+{/if}
+
+{#if replacing}
+  {@const { layout, transfers, edits, decide } = replacing}
+  <ConfirmOpenLayout
+    {layout}
+    {transfers}
+    {edits}
+    onopen={() => decide(true)}
+    oncancel={() => decide(false)}
   />
 {/if}
 
