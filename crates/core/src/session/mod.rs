@@ -1316,7 +1316,8 @@ pub enum CloseReason {
     /// often, its USB adapter was unplugged.
     #[error("the serial port {port} stopped working; was the adapter unplugged? ({reason})")]
     PortLost { port: String, reason: String },
-    /// The session never got as far as `Connected`.
+    /// The session never got as far as `Connected`, or no further than that
+    /// ([`OpenError::VaultLocked`], [`OpenError::NotLogged`]).
     #[error("{0}")]
     Failed(OpenError),
 }
@@ -1367,6 +1368,11 @@ pub enum OpenError {
         "the device closed the connection before the login began; all its lines may be in use"
     )]
     ClosedBeforeLogin,
+    /// The policy requires a log of every session (#176), and this one could
+    /// have none: found out before the device was reached or, for a log that
+    /// could not be started then, before anything typed was sent.
+    #[error("your organisation requires a log of every session, and {why}")]
+    NotLogged { why: String },
     #[error("authentication failed")]
     AuthenticationFailed,
     /// The private key to log in with could not be read or decrypted.
@@ -1651,6 +1657,9 @@ impl OpenError {
                 again. If this device has another account of its own, connect to it by itself: \
                 a host you connect to by hand is always tried."
                 .into(),
+            Self::NotLogged { .. } => "See where logs go in Preferences, Session logs, and that \
+                this folder can be written; if your organisation set it, tell your administrator."
+                .into(),
             Self::JumpHost { name, error } => {
                 return error.advice().map(|advice| {
                     let mut chars = advice.chars();
@@ -1911,6 +1920,10 @@ pub struct OpenOptions {
     /// and no window of the system opens. Duplicates and reconnects keep
     /// it.
     pub attended: bool,
+    /// Whether it is a job's, which is recorded beside the logs as a whole
+    /// (#495) and has no log. Any other session to a device that has none is
+    /// refused where the policy requires logs (#176).
+    pub of_a_job: bool,
 }
 
 /// Something done each time a session connects, beside it.
@@ -2547,17 +2560,12 @@ impl SessionManager {
             (entry.target.clone(), of)
         };
         // It carries jobs (the backup on login): never the agent.
+        let options = OpenOptions {
+            of_a_job: true,
+            ..OpenOptions::default()
+        };
         Ok(self
-            .add(
-                target,
-                OpenOptions::default(),
-                None,
-                Some(of),
-                None,
-                size,
-                None,
-                false,
-            )
+            .add(target, options, None, Some(of), None, size, None, false)
             .expect("unchecked"))
     }
 
@@ -3045,8 +3053,15 @@ impl SessionManager {
         // starts, not for a session it was duplicated from (#211).
         if let Some(log) = &mut entry.options.log {
             log.unshare_suggested();
+            log.follow_policy();
         }
         let log = entry.options.log.clone();
+        // A shell on this computer shows no device; a job is recorded as one.
+        let of_a_device = !matches!(entry.target, SessionTarget::Local(_));
+        let required_log = (of_a_device && !entry.options.of_a_job)
+            .then(|| crate::policy::in_force().session_logs())
+            .filter(|logs| logs.are_required())
+            .map(|_| RequiredLog::new());
         let log_details = log
             .as_ref()
             .map(|log| LogDetails::of(&entry.target, log))
@@ -3174,6 +3189,7 @@ impl SessionManager {
                 log,
                 log_details,
                 logger: None,
+                required_log,
                 log_notes,
                 connected,
                 device_address,
@@ -3199,6 +3215,7 @@ impl SessionManager {
                 attended,
             };
             link.state(SessionState::Connecting);
+            let unlogged = link.refused_without_log().await;
             let raw = matches!(target, SessionTarget::Raw(_));
             // What the session answers the device's questions with, if a
             // secret manager keeps it (#177): before connecting. A telnet
@@ -3206,12 +3223,13 @@ impl SessionManager {
             // the device answers (#468).
             let once_reached =
                 matches!(target, SessionTarget::Telnet(_)) && link.asks_once_reached();
-            let answers = if held_by_job || once_reached {
+            let answers = if unlogged.is_some() || held_by_job || once_reached {
                 None
             } else {
                 link.resolve_login_answers().await
             };
             let reason = match target {
+                _ if unlogged.is_some() => unlogged.unwrap_or(CloseReason::ClosedLocally),
                 _ if answers.is_some() => answers.unwrap_or(CloseReason::ClosedLocally),
                 SessionTarget::Ssh(_) if channel => {
                     ssh::run_channel(parent, channel_agent, &mut link).await
@@ -3277,6 +3295,8 @@ impl SessionManager {
             };
             let reason = if link.lock_gate.as_ref().is_some_and(LockGate::was_hit) {
                 CloseReason::Failed(OpenError::VaultLocked)
+            } else if let Some(why) = link.required_log.as_mut().and_then(RequiredLog::ended_by) {
+                CloseReason::Failed(OpenError::NotLogged { why })
             } else {
                 reason
             };
@@ -4106,6 +4126,8 @@ struct Link {
     /// What the log's header says about the connection.
     log_details: LogDetails,
     logger: Option<Logger>,
+    /// Set where the policy requires this session's log (#176).
+    required_log: Option<RequiredLog>,
     /// Shared with the manager's handle: where notes for the log go.
     log_notes: Arc<LogNotes>,
     /// Shared with the manager's handle: set once connected.
@@ -4168,6 +4190,84 @@ const LOGIN_WAIT_SAID_AFTER: Duration = Duration::from_secs(2);
 
 /// Resolves once what carries a session has ended.
 type Gone = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// How long the log of a session that must have one may take to be there: the
+/// log folder may be on a share that does not answer.
+const LOG_THERE_WITHIN: Duration = Duration::from_secs(10);
+
+/// The log of a session that must have one (#176). Until its first file is
+/// there, nothing that is asked of the session reaches the device; if it
+/// cannot be made, the session ends. A log that stops later is told as any
+/// other ([`SessionEvent::LogFailed`]), and the session goes on.
+struct RequiredLog {
+    tells: Arc<watch::Sender<LogStart>>,
+    hears: watch::Receiver<LogStart>,
+    /// What was asked of the session meanwhile, in order.
+    held: std::collections::VecDeque<Command>,
+    /// Why there is no log, once that ended the session.
+    ended: Option<String>,
+}
+
+/// How far the log of a [`RequiredLog`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogStart {
+    /// Not started: the session is not connected.
+    NotYet,
+    /// Its file is being made, which must be done by then.
+    Making(tokio::time::Instant),
+    There,
+    Failed(String),
+}
+
+impl RequiredLog {
+    fn new() -> Self {
+        let (tells, hears) = watch::channel(LogStart::NotYet);
+        Self {
+            tells: Arc::new(tells),
+            hears,
+            held: std::collections::VecDeque::new(),
+            ended: None,
+        }
+    }
+
+    /// The log's file is being made from now on.
+    fn starts(&self) {
+        let until = tokio::time::Instant::now() + LOG_THERE_WITHIN;
+        self.tells.send_replace(LogStart::Making(until));
+    }
+
+    /// What the log's own thread tells how that went with; only the first
+    /// answer counts.
+    fn teller(&self) -> impl Fn(Result<(), &LogFailure>) + Send + Sync + 'static {
+        let tells = self.tells.clone();
+        move |started| {
+            tells.send_if_modified(|start| {
+                let first = matches!(start, LogStart::NotYet | LogStart::Making(_));
+                if first {
+                    *start = match started {
+                        Ok(()) => LogStart::There,
+                        Err(failure) => LogStart::Failed(cannot_be_written(failure)),
+                    };
+                }
+                first
+            });
+        }
+    }
+
+    /// Why the session was ended, if it was for its log.
+    fn ended_by(&mut self) -> Option<String> {
+        self.ended.take()
+    }
+}
+
+/// Why a session has no log, for a sentence.
+fn cannot_be_written(failure: &LogFailure) -> String {
+    format!(
+        "{} cannot be written ({})",
+        failure.path.display(),
+        failure.reason
+    )
+}
 
 /// What ends a session's waits for the user when the vault locks (#355):
 /// its connection holds a stored login it would send once the user has
@@ -4419,19 +4519,10 @@ impl Link {
     /// so does losing its events' reader: a session whose output is paused
     /// (flow control) sends nothing that would tell it otherwise (#118).
     async fn command(&mut self) -> Command {
-        let gone = async {
-            match &mut self.carried_by {
-                Some(gone) => gone.await,
-                None => std::future::pending().await,
-            }
-        };
-        let command = tokio::select! {
-            command = self.commands.recv() => command.unwrap_or(Command::Close),
-            () = self.events.closed() => Command::Close,
-            () = gone => {
-                self.carried_by = None;
-                Command::Close
-            }
+        let command = if self.required_log.is_some() {
+            self.asked_once_logged().await
+        } else {
+            self.asked().await
         };
         match command {
             // What the user types, in the device's encoding.
@@ -4444,6 +4535,101 @@ impl Link {
                 Command::Resize(size)
             }
             command => command,
+        }
+    }
+
+    /// What is asked of the session next, as it is.
+    async fn asked(&mut self) -> Command {
+        let gone = async {
+            match &mut self.carried_by {
+                Some(gone) => gone.await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            command = self.commands.recv() => command.unwrap_or(Command::Close),
+            () = self.events.closed() => Command::Close,
+            () = gone => {
+                self.carried_by = None;
+                Command::Close
+            }
+        }
+    }
+
+    /// [`Self::asked`] for a session that must have a log (#176): once that is
+    /// started, only when its file is there. `Close` if it is not made, or not
+    /// in time. Nothing is lost if this is given up before it returns.
+    async fn asked_once_logged(&mut self) -> Command {
+        loop {
+            let Some(log) = &mut self.required_log else {
+                return self.asked().await;
+            };
+            let start = log.hears.borrow_and_update().clone();
+            let until = match start {
+                LogStart::NotYet => return self.asked().await,
+                LogStart::There => match log.held.pop_front() {
+                    Some(command) => return command,
+                    None => {
+                        // From now on as any other.
+                        self.required_log = None;
+                        return self.asked().await;
+                    }
+                },
+                LogStart::Failed(why) => {
+                    log.ended = Some(why);
+                    return Command::Close;
+                }
+                LogStart::Making(until) => until,
+            };
+            let mut hears = log.hears.clone();
+            let command = tokio::select! {
+                biased;
+                _ = hears.changed() => continue,
+                () = tokio::time::sleep_until(until) => None,
+                command = self.asked() => Some(command),
+            };
+            let Some(log) = &mut self.required_log else {
+                continue;
+            };
+            match command {
+                None => {
+                    log.ended = Some("the log folder does not answer".into());
+                    return Command::Close;
+                }
+                Some(Command::Close) => return Command::Close,
+                Some(command) => log.held.push_back(command),
+            }
+        }
+    }
+
+    /// Why the session ends before it is connected to anything, if the policy
+    /// requires a log of it (#176) and it has none, or nothing can be written
+    /// where its log is to go.
+    async fn refused_without_log(&mut self) -> Option<CloseReason> {
+        self.required_log.as_ref()?;
+        let refused = |why: String| Some(CloseReason::Failed(OpenError::NotLogged { why }));
+        let Some(log) = self.log.clone() else {
+            return refused("this one was opened without one; open it in a new tab".into());
+        };
+        // On a thread of its own: a share may not answer for minutes.
+        let (done, tried) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new()
+            .name("session log try".into())
+            .spawn(move || {
+                let _ = done.send(log.try_out());
+            });
+        if let Err(error) = started {
+            return refused(format!("its log cannot be started ({error})"));
+        }
+        let (_prompter, _asker, replies) = self.askers();
+        tokio::select! {
+            tried = tokio::time::timeout(LOG_THERE_WITHIN, tried) => match tried {
+                Ok(Ok(Ok(()))) => None,
+                Ok(Ok(Err(failure))) => refused(format!("the log folder {}", cannot_be_written(&failure))),
+                Ok(Err(_)) => refused("its log cannot be started".into()),
+                Err(_) => refused("the log folder does not answer".into()),
+            },
+            () = self.close_requested(&replies) => Some(CloseReason::ClosedLocally),
         }
     }
 
@@ -4637,15 +4823,29 @@ impl Link {
     fn start_log(&mut self) {
         if let Some(log) = self.log.take() {
             let events = self.events.clone();
-            let reporter = LogReporter::new(move |failure| {
-                let _ = events.send(SessionEvent::LogFailed(failure));
+            let required = self.required_log.as_ref().map(|required| {
+                required.starts();
+                required.teller()
+            });
+            let reporter = LogReporter::new(move |log: Result<(), LogFailure>| {
+                if let Some(tell) = &required {
+                    tell(log.as_ref().copied());
+                }
+                if let Err(failure) = log {
+                    let _ = events.send(SessionEvent::LogFailed(failure));
+                }
             });
             match Logger::start(&log, reporter, self.log_details.clone(), self.size.cols) {
                 Ok(logger) => {
                     logger.offer_notes(&self.log_notes);
                     self.logger = Some(logger);
                 }
-                Err(failure) => self.log_failed(failure),
+                Err(failure) => {
+                    if let Some(required) = &self.required_log {
+                        required.teller()(Err(&failure));
+                    }
+                    self.log_failed(failure);
+                }
             }
         }
     }

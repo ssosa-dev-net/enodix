@@ -838,11 +838,12 @@ pub async fn run_unattended(
     workspace: &str,
     target: &JobTarget,
     plan: JobPlan,
-    options: JobOptions,
+    mut options: JobOptions,
     stop: impl Future<Output = ()>,
 ) -> Result<UnattendedOutcome, UnattendedRunError> {
     check(&plan, &options)?;
     let mut recorder = runs.begin(workspace, target, &plan)?;
+    options.recorded = recorder.recorded();
     let mut job = start(manager, plan, options)?;
     let run = recorder.id().to_string();
     let mut unkept = None;

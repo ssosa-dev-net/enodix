@@ -658,6 +658,12 @@ struct Waiting {
     running: bool,
     /// The day's activity was told that the record cannot be written.
     told: bool,
+    /// Why the last try to write failed; `None` once one did not.
+    problem: Option<String>,
+    /// How many tries failed.
+    failures: u64,
+    /// Someone waits ([`record_now`]): it is tried again without a pause.
+    hurry: bool,
     to: Outside,
 }
 
@@ -722,6 +728,21 @@ pub(super) fn record(root: &Path, events: Vec<Dated>, to: Outside) {
 /// `root` is in its record; whether it is.
 pub fn wait_until_recorded(root: &Path, limit: Duration) -> bool {
     recorder(root).wait(Instant::now() + limit, |_| true)
+}
+
+/// Waits at most `limit` until everything handed in for the log folder `root`
+/// is in its record. If it is not there now, it is tried at once, and the error
+/// is why that try failed.
+pub(super) fn record_now(root: &Path, limit: Duration) -> Result<(), String> {
+    recorder(root).write_now(Instant::now() + limit)
+}
+
+/// Whether the record of the log folder `root` could be written to now: its
+/// folder can be made, and the file every writer locks be opened to be written.
+pub(super) fn try_out(root: &Path) -> io::Result<()> {
+    let folder = root.join(RECORD_FOLDER);
+    crate::private::make_folders(&folder)?;
+    open_no_link(&folder.join(LOCK_FILE), Access::Create).map(drop)
 }
 
 /// [`wait_until_recorded`] for every log folder of this process, but for what
@@ -796,6 +817,55 @@ impl Recorder {
         true
     }
 
+    /// Waits until nothing waits any more, for as long as `deadline` says; the
+    /// error is why the first try to write from now on failed.
+    fn write_now(&self, deadline: Instant) -> Result<(), String> {
+        let mut waiting = self.lock();
+        // The try that is under way may have begun before what is waited for
+        // was handed in; its failure tells of the folder all the same.
+        let failures = waiting.failures;
+        while waiting.lost > 0 || !waiting.events.is_empty() {
+            if waiting.failures > failures {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(match &waiting.problem {
+                    Some(problem) => problem.clone(),
+                    None => "the folder does not answer".into(),
+                });
+            }
+            waiting.hurry = true;
+            self.changed.notify_all();
+            waiting = self
+                .changed
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if waiting.lost == 0 && waiting.events.is_empty() {
+            return Ok(());
+        }
+        Err(waiting.problem.clone().unwrap_or_default())
+    }
+
+    /// Waits for `pause` before the next try, or until someone cannot wait.
+    fn pause(&self, pause: Duration) {
+        let until = Instant::now() + pause;
+        let mut waiting = self.lock();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || std::mem::take(&mut waiting.hurry) {
+                return;
+            }
+            waiting = self
+                .changed
+                .wait_timeout(waiting, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
     /// Lets go of what waits for a log folder of before if its record is not
     /// there: the notes hold it. Whether so, if any of `events` is such a one.
     /// This looks at the disk, so only the record's own thread does it.
@@ -863,13 +933,22 @@ impl Recorder {
                 Ok(()) => {
                     let mut waiting = self.lock();
                     waiting.told = false;
+                    waiting.problem = None;
+                    waiting.hurry = false;
                     drop(waiting);
                     self.changed.notify_all();
                     pause = Duration::from_secs(1);
                 }
                 Err(error) => {
-                    tell(&self.root, &mut self.lock(), &error.to_string());
-                    thread::sleep(pause);
+                    {
+                        let mut waiting = self.lock();
+                        tell(&self.root, &mut waiting, &error.to_string());
+                        waiting.problem = Some(error.to_string());
+                        waiting.failures += 1;
+                        waiting.hurry = false;
+                    }
+                    self.changed.notify_all();
+                    self.pause(pause);
                     pause = (pause * 2).min(LONGEST_PAUSE);
                 }
             }

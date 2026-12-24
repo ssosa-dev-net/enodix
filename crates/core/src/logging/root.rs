@@ -1,5 +1,6 @@
 //! Where session logs go (#151): the user's own folder, or the one an open
-//! workspace suggests once the user has said yes to it, or the default.
+//! workspace suggests once the user has said yes to it, or the default. If
+//! this computer's policy says where (#176), there and nowhere else.
 //!
 //! A workspace is files anyone may have written, so what it suggests is only
 //! a suggestion: logs can hold what a device shows, secrets included, and
@@ -16,6 +17,8 @@ use crate::workspace::Workspace;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogRootSource {
+    /// This user's folder in the one the policy names.
+    Policy,
     /// The app's own folder.
     Default,
     /// The folder the user set in the preferences.
@@ -43,8 +46,8 @@ pub struct LogRoot {
     pub source: LogRootSource,
     /// Why the user's own folder was not used, if it was not.
     pub problem: Option<String>,
-    /// What the open workspace suggests, unless the user's own folder makes
-    /// it moot. A suggestion not yet approved is not used.
+    /// What the open workspace suggests, unless the policy's folder or the
+    /// user's own makes it moot. A suggestion not yet approved is not used.
     pub suggestion: Option<LogFolderSuggestion>,
 }
 
@@ -68,8 +71,8 @@ impl Suggested {
     }
 }
 
-/// Works out the folder logs go to: the user's `preference` (empty: none),
-/// else the folder `workspace` suggests if the user approved it, else
+/// Works out the folder logs go to: the one the policy says, else the user's
+/// `preference` (empty: none), else the folder `workspace` suggests if the user approved it, else
 /// `default`. Only absolute paths are used, so a log never lands relative
 /// to the process's folder or inside a workspace by accident.
 pub fn choose_root(
@@ -89,6 +92,14 @@ pub(super) fn choose(
     suggested: Option<Suggested>,
     approvals: &Approvals,
 ) -> LogRoot {
+    if let Some(folder) = crate::policy::in_force().log_root() {
+        return LogRoot {
+            folder,
+            source: LogRootSource::Policy,
+            problem: None,
+            suggestion: None,
+        };
+    }
     let preference = preference.trim();
     let mut problem = None;
     if !preference.is_empty() {

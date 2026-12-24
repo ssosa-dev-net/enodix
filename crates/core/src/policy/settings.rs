@@ -7,9 +7,12 @@
 //! (`tests/policy.rs`, `tests/policy_enforcement.rs`) want a row in the
 //! guide and a test that it is enforced.
 
-use serde::Serialize;
+use std::path::Path;
+
+use serde::{Serialize, Serializer};
 
 use super::Policy;
+use crate::logging::SyslogAddress;
 use crate::preferences::Preferences;
 use crate::workspace::Settings;
 
@@ -36,29 +39,67 @@ settings! {
     LegacyCrypto,
     /// Whether the program looks for a newer version of itself.
     UpdateCheck,
+    /// Whether every session to a device has a log, and every job a record.
+    SessionLogs,
+    /// The folder the logs of everybody who uses this computer are in.
+    LogFolder,
+    /// The syslog server the logs are sent to.
+    LogSyslog,
 }
 
 /// What a policy says about a [`Setting`]. No rule at all leaves it to the
 /// user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rule {
     Forbidden,
     Required,
+    /// This value counts, whatever the user chose.
+    Set(String),
 }
 
 impl Rule {
-    /// The word for it, in the file and for the user.
-    pub fn word(self) -> &'static str {
+    /// The word for it: in the file, but for [`Self::Set`], and in what
+    /// programs read.
+    pub fn word(&self) -> &'static str {
         match self {
             Self::Forbidden => "forbidden",
             Self::Required => "required",
+            Self::Set(_) => "set",
         }
+    }
+
+    /// The value the policy sets, if it is one.
+    pub fn value(&self) -> Option<&str> {
+        match self {
+            Self::Forbidden | Self::Required => None,
+            Self::Set(value) => Some(value),
+        }
+    }
+
+    /// What stands for it in the file, and what the user reads.
+    pub fn written(&self) -> &str {
+        self.value().unwrap_or_else(|| self.word())
+    }
+}
+
+/// As its word: a value stands beside it ([`super::AppliedSetting::value`]).
+impl Serialize for Rule {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.word())
     }
 }
 
 /// The word that means "no rule": people will write it.
 const ALLOWED: &str = "allowed";
+
+/// A folder and a server as an administrator may write them, for what is
+/// said about a value that is none.
+const A_FOLDER: &str = if cfg!(windows) {
+    r"D:\Session logs"
+} else {
+    "/srv/session-logs"
+};
+const A_SERVER: &str = "tls://logs.example.com:6514";
 
 impl Setting {
     /// Its key in the policy file.
@@ -66,6 +107,9 @@ impl Setting {
         match self {
             Self::LegacyCrypto => "legacy_crypto",
             Self::UpdateCheck => "update_check",
+            Self::SessionLogs => "session_logs",
+            Self::LogFolder => "log_folder",
+            Self::LogSyslog => "log_syslog",
         }
     }
 
@@ -82,19 +126,25 @@ impl Setting {
         match self {
             Self::LegacyCrypto => "Outdated algorithms",
             Self::UpdateCheck => "Update check",
+            Self::SessionLogs => "Session logs",
+            Self::LogFolder => "Log folder",
+            Self::LogSyslog => "Syslog server",
         }
     }
 
-    /// The rules it can have.
-    pub fn rules(self) -> &'static [Rule] {
+    /// The rules it can have; for one that takes a value, an example.
+    pub fn rules(self) -> Vec<Rule> {
         match self {
-            Self::LegacyCrypto => &[Rule::Forbidden],
-            Self::UpdateCheck => &[Rule::Forbidden, Rule::Required],
+            Self::LegacyCrypto => vec![Rule::Forbidden],
+            Self::UpdateCheck => vec![Rule::Forbidden, Rule::Required],
+            Self::SessionLogs => vec![Rule::Required],
+            Self::LogFolder => vec![Rule::Set(A_FOLDER.into())],
+            Self::LogSyslog => vec![Rule::Set(A_SERVER.into())],
         }
     }
 
     /// What `rule` means for the user, in a few sentences.
-    pub fn explanation(self, rule: Rule) -> &'static str {
+    pub fn explanation(self, rule: &Rule) -> &'static str {
         match (self, rule) {
             (Self::LegacyCrypto, _) => {
                 "SSH connections use modern algorithms only, whatever a workspace says. \
@@ -104,9 +154,22 @@ impl Setting {
             (Self::UpdateCheck, Rule::Forbidden) => {
                 "The program does not look for a newer version and installs none."
             }
-            (Self::UpdateCheck, Rule::Required) => {
+            (Self::UpdateCheck, _) => {
                 "The program looks for a newer version each time it starts. \
                  This cannot be turned off."
+            }
+            (Self::SessionLogs, _) => {
+                "Every session to a device is logged, whatever a workspace says, and does not \
+                 start if its log cannot be written. A job starts only once the record beside \
+                 the logs says so."
+            }
+            (Self::LogFolder, _) => {
+                "Session logs and their record go to this folder, whatever the user or a \
+                 workspace chose. Each user has a folder of their own in it."
+            }
+            (Self::LogSyslog, _) => {
+                "Session logs and their record are sent to this server too, as they are \
+                 written. This cannot be turned off."
             }
         }
     }
@@ -118,6 +181,8 @@ impl Setting {
     pub(super) fn when_wrong(self) -> Option<Rule> {
         match self {
             Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
+            Self::SessionLogs => Some(Rule::Required),
+            Self::LogFolder | Self::LogSyslog => None,
         }
     }
 
@@ -127,24 +192,41 @@ impl Setting {
     pub(super) fn when_kept_from_being_read(self) -> Option<Rule> {
         match self {
             Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
+            Self::SessionLogs => Some(Rule::Required),
+            Self::LogFolder | Self::LogSyslog => None,
         }
     }
 
-    /// The rule `word` stands for; `Ok(None)` is no rule. The error lists
-    /// the words there are.
+    /// The rule `word` stands for; `Ok(None)` is no rule. The error says
+    /// what there is.
     pub(super) fn rule_of(self, word: &str) -> Result<Option<Rule>, String> {
         let word = word.trim();
         if word.eq_ignore_ascii_case(ALLOWED) {
             return Ok(None);
         }
-        let rules = self.rules();
-        if let Some(rule) = rules.iter().find(|r| word.eq_ignore_ascii_case(r.word())) {
-            return Ok(Some(*rule));
-        }
-        let words: Vec<&str> = std::iter::once(ALLOWED)
-            .chain(rules.iter().map(|rule| rule.word()))
-            .collect();
-        Err(words.join(", "))
+        let value = match self {
+            Self::LegacyCrypto | Self::UpdateCheck | Self::SessionLogs => {
+                let rules = self.rules();
+                if let Some(rule) = rules.iter().find(|r| word.eq_ignore_ascii_case(r.word())) {
+                    return Ok(Some(rule.clone()));
+                }
+                let words: Vec<&str> = std::iter::once(ALLOWED)
+                    .chain(rules.iter().map(Rule::word))
+                    .collect();
+                return Err(words.join(", "));
+            }
+            Self::LogFolder => Path::new(word)
+                .is_absolute()
+                .then(|| word.to_owned())
+                .ok_or(format!("a full path such as {A_FOLDER}")),
+            Self::LogSyslog => word
+                .parse()
+                .map(|address: SyslogAddress| address.to_string())
+                .map_err(|_| format!("a server such as {A_SERVER}")),
+        };
+        value
+            .map(|value| Some(Rule::Set(value)))
+            .map_err(|what| format!("{ALLOWED}, or {what}"))
     }
 }
 
@@ -160,10 +242,19 @@ pub struct Held {
     pub field: &'static str,
     pub setting: Setting,
     /// What holds.
-    pub value: bool,
+    pub value: HeldValue,
     /// The user or the workspace chose something else.
     pub overrides: bool,
     pub note: String,
+}
+
+/// What a policy makes of one of the user's own settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum HeldValue {
+    /// On or off.
+    Switch(bool),
+    Text(String),
 }
 
 /// The note beside a locked setting.
@@ -178,14 +269,12 @@ impl Policy {
         let Preferences {
             // Decided by a policy.
             check_for_updates,
+            log_folder,
+            log_syslog,
             // To be decided by one in a later step of #176: how long the
-            // vault stays open, where logs go, and how long runs are kept.
+            // vault stays open.
             vault_lock_minutes: _,
             vault_lock_with_computer: _,
-            log_folder: _,
-            log_copy_folder: _,
-            log_syslog: _,
-            run_keep_days: _,
             // No policy: how the program looks and is used.
             theme: _,
             font_family: _,
@@ -213,6 +302,8 @@ impl Policy {
             keymap: _,
             keymap_resolved: _,
             // No policy: nobody has asked for one.
+            log_copy_folder: _,
+            run_keep_days: _,
             share_jump_hosts: _,
             jump_host_grace_minutes: _,
             config_git_repository: _,
@@ -227,10 +318,25 @@ impl Policy {
             held.push(Held {
                 field: "checkForUpdates",
                 setting: Setting::UpdateCheck,
-                value,
+                value: HeldValue::Switch(value),
                 overrides: *check_for_updates != value,
                 note: SET_BY_ORGANISATION.into(),
             });
+        }
+        for (setting, field, chosen) in [
+            (Setting::LogFolder, "logFolder", log_folder),
+            (Setting::LogSyslog, "logSyslog", log_syslog),
+        ] {
+            if let Some(Rule::Set(value)) = self.rule(setting) {
+                let chosen = chosen.trim();
+                held.push(Held {
+                    field,
+                    setting,
+                    overrides: !chosen.is_empty() && chosen != value,
+                    value: HeldValue::Text(value),
+                    note: SET_BY_ORGANISATION.into(),
+                });
+            }
         }
         held
     }
@@ -244,14 +350,13 @@ impl Policy {
         let Settings {
             // Decided by a policy.
             legacy_crypto,
+            logging,
             // To be decided by one in a later step of #176.
             agent_forwarding: _,
             forwards: _,
             unusable_forwards: _,
             unusable_environment: _,
             unusable_telnet_tls: _,
-            logging: _,
-            log_keep_days: _,
             // No policy: how a device is reached and talked to.
             protocol: _,
             port: _,
@@ -285,7 +390,9 @@ impl Policy {
             web_links: _,
             buttons: _,
             serial: _,
-            // No policy: how a log is written, and config backups.
+            // No policy: how a log is written and how long it is kept, and
+            // config backups.
+            log_keep_days: _,
             log_timestamps: _,
             log_time_zone: _,
             log_header: _,
@@ -303,10 +410,24 @@ impl Policy {
             held.push(Held {
                 field: "legacy_crypto",
                 setting: Setting::LegacyCrypto,
-                value: false,
+                value: HeldValue::Switch(false),
                 overrides,
                 note: if overrides {
                     "This workspace turns it on; your organisation does not allow it".into()
+                } else {
+                    SET_BY_ORGANISATION.into()
+                },
+            });
+        }
+        if self.session_logs().are_required() {
+            let overrides = *logging == Some(false);
+            held.push(Held {
+                field: "logging",
+                setting: Setting::SessionLogs,
+                value: HeldValue::Switch(true),
+                overrides,
+                note: if overrides {
+                    "This workspace turns it off; your organisation requires it".into()
                 } else {
                     SET_BY_ORGANISATION.into()
                 },

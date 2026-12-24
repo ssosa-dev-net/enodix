@@ -8,6 +8,7 @@
   import ForwardsSetting from "./ForwardsSetting.svelte";
   import IconButton from "./IconButton.svelte";
   import {
+    heldOr,
     heldSetting,
     heldSettingsOf,
     policy,
@@ -106,6 +107,9 @@
     unset?: string;
     /** What the user should know about the setting, shown under it. */
     note?: string;
+    /** The note where the organisation's policy decides the setting, if
+     * another fits. */
+    noteHeld?: string;
     /** The note is a warning, shown whenever the setting is. */
     warns?: boolean;
     /** Why a value cannot be used, when that is plain to see. */
@@ -116,6 +120,10 @@
     ["on", "On"],
     ["off", "Off"],
   ];
+  const LOGGED =
+    "Every session is saved as a text file on this computer, outside the workspace. " +
+    "Logs can contain secrets shown on screen, such as passwords, keys or " +
+    "configurations a device prints.";
   const flag = (value: boolean | null) =>
     value === null ? "" : value ? "on" : "off";
   const toFlag = (value: string) => (value === "" ? null : value === "on");
@@ -486,10 +494,8 @@
       own: (s) => flag(s.logging),
       set: (s, v) => ({ ...s, logging: toFlag(v) }),
       effective: (e) => e.logging,
-      note:
-        "Every session is saved as a text file on this computer, outside the workspace. " +
-        "Logs can contain secrets shown on screen, such as passwords, keys or " +
-        "configurations a device prints. Turn logging off for sensitive devices.",
+      note: `${LOGGED} Turn logging off for sensitive devices.`,
+      noteHeld: LOGGED,
     },
     {
       key: "verify_uploads",
@@ -1018,12 +1024,11 @@
       heldHere = [];
       return;
     }
+    type Field = "legacy_crypto" | "logging";
     const applying = Object.fromEntries(
       decided.map(({ field }) => [
         field,
-        settings[field as "legacy_crypto"] ??
-          effective?.[field as "legacy_crypto"]?.value ??
-          null,
+        settings[field as Field] ?? effective?.[field as Field]?.value ?? null,
       ]),
     );
     let current = true;
@@ -1201,7 +1206,7 @@
   {@const warning =
     row.warns === true ||
     (row.key === "logging" &&
-      (own === "" ? applied?.value === true : own === "on"))}
+      heldOr(held, own === "" ? applied?.value === true : own === "on"))}
   {@const describedBy =
     [
       error ? errorId(row) : null,
@@ -1361,7 +1366,7 @@
         hidden={!warning && noteShown[row.key] !== true}
         data-setting-note={row.key}
       >
-        {row.note}
+        {held ? (row.noteHeld ?? row.note) : row.note}
       </p>
     {/if}
     {#each asks.filter((ask) => ask.setting === row.key) as ask (`${ask.kind}-${ask.held}`)}

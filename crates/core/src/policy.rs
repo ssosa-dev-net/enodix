@@ -7,7 +7,8 @@
 //! headless binary, a job, a tunnel. Those functions take a permit
 //! ([`LegacyCrypto`], [`OutdatedClient`], [`UpdatePermit`]) that only this
 //! module can make, so a new way to connect that does not ask does not
-//! compile. A new sink asks [`in_force`].
+//! compile. A new sink asks [`in_force`]. Where logs go is asked in the same
+//! way, where a log folder is worked out and where a log starts.
 //!
 //! **Reading** is done by a thread of its own, at the start and then every
 //! minute ([`Watcher`]). A decision takes the last answer and never waits,
@@ -36,12 +37,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::logging::{user_folder, SyslogAddress};
+
 mod places;
 mod settings;
 mod text;
 
 pub use places::{Account, AskUser, FileRead, Place, Reading, Writers, FILE_NAME};
-pub use settings::{Held, Rule, Setting, SET_BY_ORGANISATION};
+pub use settings::{Held, HeldValue, Rule, Setting, SET_BY_ORGANISATION};
 pub use text::{Mistake, MistakeKind, MAX_FILE_BYTES};
 
 // --- What the policy says ---------------------------------------------------
@@ -82,11 +85,18 @@ impl Policy {
             ..Self::default()
         };
         match text::read(&read.bytes) {
-            Ok(contents) => Self {
-                rules: contents.rules,
-                mistakes: contents.mistakes,
-                ..blank
-            },
+            Ok(contents) => {
+                // The system can take its time to say who the user is: asked
+                // here, where nobody waits for it but the policy.
+                if contents.rules.contains_key(&Setting::LogFolder) {
+                    user_folder();
+                }
+                Self {
+                    rules: contents.rules,
+                    mistakes: contents.mistakes,
+                    ..blank
+                }
+            }
             Err(reason) => Self {
                 state: State::Unreadable {
                     reason,
@@ -126,7 +136,7 @@ impl Policy {
 
     /// What it says about `setting`; `None` leaves it to the user.
     pub fn rule(&self, setting: Setting) -> Option<Rule> {
-        self.rules.get(&setting).copied()
+        self.rules.get(&setting).cloned()
     }
 
     fn forbids(&self, setting: Setting) -> bool {
@@ -177,7 +187,8 @@ impl Policy {
                 kept: false,
             } => notices.push(format!(
                 "Your organisation's policy cannot be read just now. Until it can, everything \
-                 it might forbid is off. Tell your administrator if this stays. \
+                 it might forbid is off and every session is logged. Tell your administrator \
+                 if this stays. \
                  ({file}: {reason})"
             )),
             State::Unreadable { reason, kept: true } | State::KeptAway { reason, kept: true } => {
@@ -264,6 +275,9 @@ pub struct AppliedSetting {
     /// [`Setting::title`].
     pub title: &'static str,
     pub rule: Rule,
+    /// What it is set to ([`Rule::Set`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     /// [`Setting::explanation`].
     pub explanation: &'static str,
 }
@@ -271,10 +285,11 @@ pub struct AppliedSetting {
 fn applied(rules: &BTreeMap<Setting, Rule>) -> Vec<AppliedSetting> {
     rules
         .iter()
-        .map(|(&setting, &rule)| AppliedSetting {
+        .map(|(&setting, rule)| AppliedSetting {
             setting,
             title: setting.title(),
-            rule,
+            rule: rule.clone(),
+            value: rule.value().map(str::to_owned),
             explanation: setting.explanation(rule),
         })
         .collect()
@@ -313,6 +328,18 @@ pub(crate) struct UpdatePermit {
     pub(crate) required: bool,
 }
 
+/// Whether sessions must have a log, and jobs a record of what they do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionLogs {
+    required: bool,
+}
+
+impl SessionLogs {
+    pub(crate) fn are_required(self) -> bool {
+        self.required
+    }
+}
+
 /// Something the policy does not allow, as the user reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Forbidden {
@@ -347,6 +374,31 @@ impl Policy {
             rule => Ok(UpdatePermit {
                 required: rule == Some(Rule::Required),
             }),
+        }
+    }
+
+    /// Asked by what opens a session ([`crate::session`]) and by what starts
+    /// a job ([`crate::job::start`]).
+    pub(crate) fn session_logs(&self) -> SessionLogs {
+        SessionLogs {
+            required: self.rule(Setting::SessionLogs) == Some(Rule::Required),
+        }
+    }
+
+    /// Where this user's logs go if the policy says where: a folder of their
+    /// own in the one it names, as what is logged is for its user alone.
+    pub(crate) fn log_root(&self) -> Option<PathBuf> {
+        match self.rule(Setting::LogFolder) {
+            Some(Rule::Set(folder)) => Some(Path::new(&folder).join(user_folder())),
+            _ => None,
+        }
+    }
+
+    /// The syslog server the policy names.
+    pub(crate) fn log_syslog(&self) -> Option<SyslogAddress> {
+        match self.rule(Setting::LogSyslog) {
+            Some(Rule::Set(address)) => address.parse().ok(),
+            _ => None,
         }
     }
 }

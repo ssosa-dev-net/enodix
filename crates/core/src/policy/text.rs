@@ -113,8 +113,8 @@ impl Contents {
     ) {
         let rule = rule.unwrap_or_else(|WrongValue(what)| {
             let instead = setting.when_wrong();
-            let counts = match instead {
-                Some(rule) => format!("counts as \"{}\"", rule.word()),
+            let counts = match &instead {
+                Some(rule) => format!("counts as \"{}\"", rule.written()),
                 None => "not applied".into(),
             };
             self.mistakes.push(Mistake {
@@ -142,9 +142,21 @@ fn rule_in(setting: Setting, value: &Value) -> Result<Option<Rule>, WrongValue> 
         })
     };
     match value {
+        // A path in double quotes: YAML makes a tab of the `\t` in "D:\temp",
+        // and another line of the `\L` in "D:\Logs".
+        Value::String(word) if word.trim().contains(is_unseen) => Err(WrongValue(
+            "has a character in it that cannot be seen; write it without double quotes, in \
+             which \\ has a meaning of its own"
+                .into(),
+        )),
         Value::String(word) => setting.rule_of(word).map_err(wrong),
         _ => Err(wrong(setting.rule_of("").err().unwrap_or_default())),
     }
+}
+
+/// Whether `c` is one that no value has and YAML makes of a `\` in quotes.
+fn is_unseen(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 /// The file is not valid YAML (`what`, on `line`): each line that starts

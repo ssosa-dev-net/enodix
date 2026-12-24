@@ -99,6 +99,9 @@ struct Inner {
     /// Instead of [`PATIENCE`].
     patience: Option<Duration>,
     syslog: Arc<Sender>,
+    /// The syslog server the user chose, for as long as the policy names
+    /// none ([`LogCopies::syslog`]).
+    chosen_syslog: Mutex<Option<SyslogAddress>>,
     activity: Mutex<Option<ActivityLog>>,
 }
 
@@ -133,7 +136,8 @@ pub struct LogCopyStatus {
 }
 
 /// Reads the two settings: the folder and the syslog server, each `None`
-/// when empty; or why one cannot be used with logs in `logs`.
+/// when empty; or why one cannot be used with logs in `logs`. The server is
+/// not looked at while the policy names one (#176), which is used instead.
 pub fn read_copy_settings(
     logs: &Path,
     folder: &str,
@@ -158,6 +162,7 @@ pub fn read_copy_settings(
     };
     let syslog = match syslog.trim() {
         "" => None,
+        _ if crate::policy::in_force().log_syslog().is_some() => None,
         address => Some(address.parse()?),
     };
     Ok((folder, syslog))
@@ -207,7 +212,8 @@ impl LogCopies {
         *guard(&self.0.activity) = Some(activity);
     }
 
-    /// Copies to `folder` and `syslog` from now on, in open sessions too.
+    /// Copies to `folder` and `syslog` from now on, in open sessions too; not
+    /// to `syslog` while the policy names a server (#176).
     pub fn set(&self, folder: Option<PathBuf>, syslog: Option<SyslogAddress>) {
         let changed = {
             let mut now = guard(&self.0.folder);
@@ -224,7 +230,18 @@ impl LogCopies {
                 self.wake(&root, begins);
             }
         }
-        self.0.syslog.set(syslog);
+        *guard(&self.0.chosen_syslog) = syslog;
+        self.syslog();
+    }
+
+    /// What sends to the syslog server of now: the policy's (#176), else the
+    /// user's. Asked each time, so nobody has to tell of a new policy.
+    fn syslog(&self) -> &Arc<Sender> {
+        // Held meanwhile, so that no older answer comes after a newer one.
+        let chosen = guard(&self.0.chosen_syslog);
+        let of_policy = crate::policy::in_force().log_syslog();
+        self.0.syslog.set(of_policy.or_else(|| chosen.clone()));
+        &self.0.syslog
     }
 
     pub fn status(&self) -> LogCopyStatus {
@@ -247,8 +264,7 @@ impl LogCopies {
                 }
             }),
             syslog: self
-                .0
-                .syslog
+                .syslog()
                 .status()
                 .map(|(address, problem, lost)| LogCopyTarget {
                     target: address.to_string(),
@@ -341,7 +357,7 @@ impl LogCopies {
 
     /// Whether lines of logs are wanted ([`Self::lines`]).
     pub(super) fn wants_lines(&self) -> bool {
-        self.0.syslog.is_on()
+        self.syslog().is_on()
     }
 
     /// Sends `text`, whole lines just written to the log `file`.
