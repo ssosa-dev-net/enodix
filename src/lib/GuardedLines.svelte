@@ -19,7 +19,9 @@
 <div class="guarded" role="note" data-guarded={lines.length}>
   <p class="warning" data-guarded-commands={commands.join(", ")}>
     {lines.length === 1 ? "This line runs" : `These ${lines.length} lines run`} a
-    command that can take a device down ({commands.join(", ")}):
+    command that can take a device down or cut off its traffic ({commands.join(
+      ", ",
+    )}):
   </p>
   <ul>
     {#each lines as hit, index (index)}
@@ -31,6 +33,9 @@
             )}{/if}; matches {hit.command}{#if hit.source === "workspace"}
             (added by the workspace){/if}</span
         >
+        {#if hit.note}
+          <span class="note" data-guarded-note>{hit.note}</span>
+        {/if}
       </li>
     {/each}
   </ul>
@@ -66,6 +71,10 @@
     font-family: var(--font-mono);
     font-size: var(--text-xs);
     overflow-wrap: anywhere;
+  }
+
+  .note {
+    display: block;
   }
 
   .muted {

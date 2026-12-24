@@ -46,6 +46,39 @@ test("the steps question names the line and focuses Cancel", () => {
   expect(document.activeElement?.getAttribute("data-steps")).toBe("cancel");
 });
 
+test("a line whose command does not say what it does is shown with it (#541)", () => {
+  const target = document.body.appendChild(document.createElement("div"));
+  const note = "This replaces the list of allowed VLANs.";
+  component = mount(StepsConfirm, {
+    target,
+    props: {
+      snippet: "trunk",
+      preview: ["1. Send switchport trunk allowed vlan 10", "2. Send reload"],
+      count: 2,
+      target: "sw1",
+      environment: null,
+      guarded: [
+        {
+          number: 1,
+          line: "switchport trunk allowed vlan 10",
+          command: "sw[itchport] tr[unk] al[lowed] vl[an] <number>",
+          source: "platform",
+          note,
+          sessions: [],
+        },
+        { ...ERASE, sessions: [] },
+      ],
+      onrun: () => {},
+      oncancel: () => {},
+    },
+  });
+  flushSync();
+  const notes = target.querySelectorAll("[data-guarded-note]");
+  expect(notes).toHaveLength(1);
+  expect(notes[0].textContent).toBe(note);
+  expect(notes[0].closest("[data-guarded-line='1']")).not.toBeNull();
+});
+
 test("steps with no such line name none and focus Run", () => {
   const target = document.body.appendChild(document.createElement("div"));
   component = mount(StepsConfirm, {

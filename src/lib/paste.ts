@@ -122,6 +122,8 @@ export interface GuardHit {
   /** Where that command comes from: every host's, the host's built-in
    * platform's, or what the workspace's definition adds. */
   source: "everywhere" | "platform" | "workspace";
+  /** What the command does, where its name does not say it (#541). */
+  note?: string;
 }
 
 /** A guarded line as a question names it: in a paste to several sessions,

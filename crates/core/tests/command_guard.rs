@@ -824,12 +824,14 @@ fn nx_os_guards_removing_the_bgp_feature() {
 // --- #354: the shortest forms, and hosts with no built-in platform ---
 
 /// The line made of the shortest form of each word of `command` (a word
-/// in angle brackets becomes `x`).
+/// in angle brackets becomes `x`, a number `1`).
 fn shortest_line(command: &str) -> String {
     command
         .split_whitespace()
         .map(|word| {
-            if word.len() > 2 && word.starts_with('<') && word.ends_with('>') {
+            if word == "<number>" {
+                "1"
+            } else if word.len() > 2 && word.starts_with('<') && word.ends_with('>') {
                 "x"
             } else {
                 word.split('[').next().unwrap()
@@ -1821,4 +1823,88 @@ fn a_tab_that_completes_a_guarded_command_is_guarded() {
             .confirm
     );
     assert!(!gate.plan(R1, "rebo\t", now(LAB, guard), rules).plan.confirm);
+}
+
+// --- #541: a trunk's VLAN list replaced, and `<number>` ---
+
+#[test]
+fn replacing_a_trunks_vlan_list_is_guarded_and_adding_to_it_is_not() {
+    let listed = built_in_platforms();
+    for platform in ["ios", "nxos", "eos"] {
+        let guard = CommandGuard::for_platform(Some(platform), &listed);
+        for line in [
+            "switchport trunk allowed vlan 10",
+            " switchport trunk allowed vlan 10,20-30",
+            "sw tr al vl 10",
+            "SW TRUNK ALL VLAN 1-4094",
+            "interface Gi1/0/1 ; switchport trunk allowed vlan 10",
+            "switchport\ttrunk\tallowed\tvlan\t10",
+            "switchport trunk allowed vlan 10?",
+        ] {
+            let hits = guard.check([line]);
+            assert_eq!(hits.len(), 1, "{platform}: {line:?} passed");
+            assert_eq!(hits[0].source, GuardSource::Platform);
+            let note = hits[0].note.expect("what the line does");
+            assert!(
+                note.contains("replaces the list") && note.contains("write add"),
+                "{note}"
+            );
+        }
+        for line in ["switchport trunk allowed vlan none", "sw tr al vl no"] {
+            let hits = guard.check([line]);
+            assert_eq!(hits.len(), 1, "{platform}: {line:?} passed");
+            let note = hits[0].note.expect("what the line does");
+            assert!(note.contains("every VLAN"), "{note}");
+        }
+        for line in [
+            "switchport trunk allowed vlan add 10",
+            "sw tr al vl ad 10",
+            "switchport\ttrunk\tallowed\tvlan\tadd\t10",
+            "switchport trunk allowed vlan remove 10",
+            "switchport trunk allowed vlan except 10",
+            "switchport trunk allowed vlan all",
+            "switchport trunk allowed vlan",
+            "no switchport trunk allowed vlan",
+            "switchport trunk native vlan 10",
+            "switchport access vlan 10",
+            "show interfaces trunk | include 10",
+        ] {
+            assert_eq!(guard.check([line]), vec![], "{platform}: {line:?}");
+        }
+    }
+    // Where the command is not the platform's, it is not asked about, and
+    // the other commands say no more than their name.
+    for platform in [None, Some("junos"), Some("frr")] {
+        let guard = CommandGuard::for_platform(platform, &listed);
+        assert_eq!(
+            matched(&guard, "switchport trunk allowed vlan 10"),
+            None,
+            "{platform:?}"
+        );
+        assert_eq!(guard.check(["reload"])[0].note, None);
+    }
+}
+
+#[test]
+fn a_workspace_command_can_ask_for_a_number() {
+    let (_temp, workspace) = workspace(
+        "mine:\n  prompt: '>'\n  guarded_commands: ['vlan set <Number>', 'port <name> off']\n",
+        &[("own.yaml", Some("mine"))],
+    );
+    assert!(
+        workspace.problems().is_empty(),
+        "{:?}",
+        workspace.problems()
+    );
+    let guard = guard_of(&workspace, "own.yaml");
+    for line in ["vlan set 7", "vlan set 7,9-12 now", "port uplink off"] {
+        let hits = guard.check([line]);
+        assert_eq!(hits.len(), 1, "{line:?} passed");
+        assert_eq!(hits[0].note, None);
+    }
+    for line in ["vlan set", "vlan set add 7", "vlan set x7", "vlan set -7"] {
+        assert_eq!(matched(&guard, line), None, "{line:?} was guarded");
+    }
+    let first = GuardedCommand::parse("<number> off", GuardSource::Workspace);
+    assert!(first.is_err(), "{first:?}");
 }
