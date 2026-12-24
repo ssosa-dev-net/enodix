@@ -482,7 +482,7 @@ A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never
 - **A `telnet_tls` that cannot be read** in a `_folder.yaml` (`telnet_tls: yes`) counts as `true`, so that a slip in this key never sends a login in clear.
 - **A folder's settings under another name**, such as `_folder.yml`, are not read, and the file is listed as a problem. The name must be `_folder.yaml`.
 
-One problem is about files that load whole: **two hosts with the `netbox_id` (or `nautobot_id`) of one device**, usually because a host file was copied by hand. Both hosts are in the tree and work, but the [NetBox sync](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot) updates neither until you remove the id from one of them.
+One problem is about files that load whole: **two hosts with the `netbox_id` (or `nautobot_id`) of one device**, usually because a host file was copied by hand. They are listed when the sync's record in both files (`netbox_sync`) names the same system. Both hosts are in the tree and work, but the [NetBox sync](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot) updates neither until you remove the id from one of them.
 
 The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder file with a problem and the job's hosts below it.
 

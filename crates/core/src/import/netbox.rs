@@ -884,6 +884,8 @@ pub(crate) fn shared_ids(tree: &Folder) -> Vec<Problem> {
             }
         }
     }
+    // The maps have no order, and a refresh compares the problems.
+    problems.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
     problems
 }
 

@@ -874,7 +874,7 @@ impl Workspace {
         let jobs = load_jobs(&root, &mut problems);
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
-        problems.sort_by(|a, b| (&a.file, &a.message).cmp(&(&b.file, &b.message)));
+        problems.sort_by(|a, b| a.file.cmp(&b.file));
         Ok(Self {
             root,
             id,
@@ -1608,7 +1608,8 @@ impl Workspace {
         Err(ExpandError::Missing(MissingVariables { names }))
     }
 
-    /// Files that could not be loaded, or not whole, ordered by path.
+    /// Files that could not be loaded, or not whole, and hosts that carry the
+    /// device id of another (#534), ordered by path.
     pub fn problems(&self) -> &[Problem] {
         &self.problems
     }

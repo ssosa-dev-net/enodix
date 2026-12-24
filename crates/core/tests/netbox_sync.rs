@@ -1599,7 +1599,9 @@ fn another_device_with_the_name_of_a_shared_ids_host_is_refused() {
     assert!(report
         .failed
         .iter()
-        .any(|entry| refused_as_another_devices_host(entry.reason.as_deref())));
+        .any(|entry| entry.reason.as_deref().is_some_and(|reason| {
+            reason.contains("Site B/r1.yaml") && reason.contains("belongs to NetBox device 1")
+        })));
     assert_eq!(snapshot(&root), before);
 }
 
@@ -1664,4 +1666,31 @@ fn many_copies_are_counted_after_the_first_five() {
         "`netbox_id` 1 is in `Copy/c0.yaml`, `Copy/c1.yaml`, `Copy/c2.yaml`, `Copy/c3.yaml`, \
          `Copy/c4.yaml` and 3 more: remove it from all but one of them"
     );
+}
+
+#[test]
+fn hosts_without_a_record_that_share_an_id_are_refused_by_the_sync() {
+    // One of them, then both, as an earlier version wrote them.
+    for without in [
+        vec!["Branch/b1.yaml"],
+        vec!["Branch/b1.yaml", "Site B/r1.yaml"],
+    ] {
+        let (_temp, root) = workspace();
+        synced_and_copied(&root, Flavor::NetBox, "Branch/b1.yaml");
+        for file in without {
+            let text = read(&root, file);
+            let (kept, _) = text.split_once("netbox_sync:").unwrap();
+            assert!(kept.contains("netbox_id"), "{text}");
+            fs::write(root.join(file), kept).unwrap();
+        }
+        let before = snapshot(&root);
+        let mut workspace = Workspace::open(&root).unwrap();
+        let devices = [site_b_device(Flavor::NetBox, 1, "10.0.0.2")];
+        let report = NetBoxSync::from_devices(Flavor::NetBox, &devices, "")
+            .with_source(A)
+            .run(&mut workspace, true)
+            .unwrap();
+        assert_eq!(report.failed.len(), 1, "{report:?}");
+        assert_eq!(snapshot(&root), before);
+    }
 }

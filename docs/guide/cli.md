@@ -237,7 +237,9 @@ in all is an error: narrow it with a filter.
 
 **Known limits.** Both sides follow the documented APIs (Nautobot 2.x:
 `location`, `role`, `tags`, nested objects) and were tested with made-up
-answers, not a real NetBox or Nautobot. A device that is not in the result of
+answers, not a real NetBox or Nautobot. A copied host file is only noticed
+while the original can be read and is among the hosts the sync looks at: if
+the original's YAML is broken, the copy is taken for the device's host. A device that is not in the result of
 one run is never told apart from one that was deleted.
 
 ## Run saved jobs and config backups without the window
