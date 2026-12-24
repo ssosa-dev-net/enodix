@@ -220,14 +220,19 @@ test("the box left again during a save is saved after it", async () => {
 
 test("the box left again during a save is saved though the details close", async () => {
   const file = { text: "Spain" as string | null };
-  const { component } = description(file);
+  const { props, component } = description(file);
   type("Madrid");
   box().dispatchEvent(new Event("change", { bubbles: true }));
   type("Lisbon");
   box().dispatchEvent(new Event("change", { bubbles: true }));
+  // Another folder is clicked, whose details read the same props.
+  props.path = "Paris";
   mounted.splice(0);
   await unmount(component);
   await vi.waitFor(() => expect(file.text).toBe("Lisbon"));
+  expect(
+    shell.called("folder_set_description").map(({ args }) => args.path),
+  ).toEqual(["Madrid", "Madrid"]);
   expect(inventory.editError).toBeNull();
 });
 

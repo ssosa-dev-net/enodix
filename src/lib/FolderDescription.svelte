@@ -19,8 +19,13 @@
 
   let { workspace, path, description }: Props = $props();
 
+  // Read once: when the details close during a save, the prop is already the
+  // next folder's.
+  // svelte-ignore state_referenced_locally
+  const here = path;
+
   /** A folder without a description has a blank one here, never none. */
-  const entry = (text: string | null) => ({ name: path, text: text ?? "" });
+  const entry = (text: string | null) => ({ name: here, text: text ?? "" });
 
   // svelte-ignore state_referenced_locally
   let shown = $state.raw(entry(description));
@@ -31,7 +36,7 @@
   onDestroy(() => {
     closed = true;
     if (disk.other)
-      inventory.editError = `What you typed as the description of ${path || "the workspace folder"} was not saved: it changed on disk meanwhile.`;
+      inventory.editError = `What you typed as the description of ${here || "the workspace folder"} was not saved: it changed on disk meanwhile.`;
   });
 
   const disk = followOnDisk({
@@ -61,11 +66,11 @@
     saving = true;
     leftAgain = false;
     const sent = text;
-    let saved = await setFolderDescription(workspace, path, shown.text, sent);
+    let saved = await setFolderDescription(workspace, here, shown.text, sent);
     // Another item may be shown by now, or none: nowhere left to choose.
     if (closed) {
       if (saved === true && leftAgain)
-        saved = await setFolderDescription(workspace, path, sent.trim(), text);
+        saved = await setFolderDescription(workspace, here, sent.trim(), text);
       if (saved instanceof Changed) inventory.editError = String(saved);
       return;
     }
