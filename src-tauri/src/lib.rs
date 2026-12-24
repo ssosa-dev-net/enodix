@@ -5768,7 +5768,8 @@ async fn session_input(
 enum LineAnswer {
     /// It went to the session (a pasted line: handed on, or on its way).
     Sent,
-    /// Not sent: its paste was stopped, or the session is being closed.
+    /// Not sent: its paste was stopped, or the session is being closed. A
+    /// key typed: it stopped a paste still being sent (#536).
     Stopped,
     /// Not sent: the core refused it, for `reason` (also said in the
     /// terminal, `paste-refused`).
@@ -5855,11 +5856,57 @@ fn session_paste_stop(stops: State<'_, PasteStops>, id: u64) {
 /// gives up; its plan is forgotten. Every window is told
 /// (`paste-stopped`), so a group paste's members shown elsewhere end their
 /// part, and their bar, at once. The bar's Stop, a key typed during the
-/// paste and closing the session call it.
+/// paste and closing the session call it. `typed_in`: the session in whose
+/// terminal it was a key, which also stops every other paste a key there
+/// does (#536).
 #[tauri::command]
-fn paste_stop(app: AppHandle, gate: State<'_, PasteGate>, token: PasteToken) {
+fn paste_stop(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
+    token: PasteToken,
+    typed_in: Option<u64>,
+) {
     gate.stop(&token);
     let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    if let Some(id) = typed_in {
+        stop_for_key(&app, &manager, &tabs, &gate, id);
+    }
+}
+
+/// Stops every paste that a key typed in the session `id`'s terminal stops
+/// (`PasteGate::stop_for_key`, #536), and tells the windows. Whether there
+/// was one: the key is then not sent.
+fn stop_for_key(
+    app: &AppHandle,
+    manager: &SessionManager,
+    tabs: &Tabs,
+    gate: &PasteGate,
+    id: u64,
+) -> bool {
+    let session = SessionId(id);
+    let (targets, revision) = {
+        let windows = tabs.lock();
+        let targets = windows.input_targets(session, InputOrigin::Typed);
+        (targets, windows.group_revision())
+    };
+    let stopped = gate.stop_for_key(session, &targets, revision, |session| {
+        manager.connected_on(session)
+    });
+    for token in &stopped {
+        let token = token.clone();
+        let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    }
+    !stopped.is_empty()
+}
+
+/// The window is done with the part of the paste `token` for `session`,
+/// though not all of it was sent (#536): what is left of it is not coming,
+/// so a key is typing again once no other part runs.
+#[tauri::command]
+fn paste_part_over(gate: State<'_, PasteGate>, token: PasteToken, session: u64) {
+    gate.part_over(&token, SessionId(session));
 }
 
 /// Sent to every window when a paste is stopped (#353).
@@ -5926,6 +5973,12 @@ fn session_input_now(
         return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
+    // A key typed while a paste of several lines is still being sent to
+    // another session of it, or to one the key would reach, is the user's
+    // Stop (#536): it ends every part, in every window, and goes to nobody.
+    if origin == InputOrigin::Typed && stop_for_key(app, manager, tabs, gate, id) {
+        return LineAnswer::Stopped;
+    }
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
@@ -7848,6 +7901,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_approve,
             paste_forget,
             paste_stop,
+            paste_part_over,
             group_join_check,
             group::group_members,
             group::group_overview,

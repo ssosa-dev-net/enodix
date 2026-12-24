@@ -116,8 +116,8 @@ commit.
 ## Mask secrets
 
 When a configuration leaves the app, the app can replace its secrets with
-`<masked>`. The line stays as it was, so the file still reads and compares
-like the real one: `enable secret 5 <masked>`,
+`<masked>`. The rest of the line stays as far as the app knows it, so the
+file still reads and compares like the real one: `enable secret 5 <masked>`,
 `snmp-server community <masked> RO`. This applies to:
 
 - the **git store** (ticked as it starts);
@@ -138,19 +138,23 @@ SR Linux and FRR), whatever the host's platform says, plus the private keys
 of WireGuard and VyOS. What is masked:
 
 - the value after `password` and `secret` and their types (`0`, `5`, `7`,
-  `8`, `8a`, `9`, `sha512`): `enable`, `username` and line passwords, BGP
-  and OSPF passwords; after type `0` (clear text) and in a bare `enable
+  `8`, `8a`, `9`, `sha512`) or a word that describes it (`clear`, `md5`,
+  `encrypted`, `ENC`, `ciphertext`, `plaintext`, `string`, `key`): `enable`,
+  `username` and line passwords, BGP and OSPF passwords; after type `0` (clear text) and in a bare `enable
   password` or `password` line, the rest of the line, so a password with
   spaces goes whole;
 - `key-string`, `key-octet-string`, `authentication-key`,
   `message-digest-key`, HSRP `standby <n> authentication`, VRRP
-  `authentication text`, SNMP community strings (an SNMP host in a `vrf`
+  `authentication text`, RIP `authentication string`, `ip nhrp
+  authentication`, PIM `hello-authentication`, the IS-IS passwords and
+  keys, OSPFv3 keys after `ipsec spi`, `server-key`, `-cvauth=key,` of
+  TerminAttr, SNMP community strings (an SNMP host in a `vrf`
   too) and SNMPv3 keys, TACACS+ and RADIUS `key` (a `key` line alone in a
   server block too), pre-shared keys (`crypto isakmp key`,
   `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
-  `preshared-key`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
-  `ascii-text`, any `<word>-password` or `-secret`, and a password in a URL
-  (`ftp://user:<masked>@host/`);
+  `preshared-key`, `shared-key` and `passphrase`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
+  `ascii-text`, any `<word>-password` or `-secret`, `password=<value>`, and
+  a password in a URL (`ftp://user:<masked>@host/`);
 - any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
   `$aes1$`;
 - blocks of several lines: everything between a `-----BEGIN ...-----` line
@@ -161,18 +165,42 @@ of WireGuard and VyOS. What is masked:
 - whatever a host's platform adds with `secret_patterns` (see
   [`_platforms.yaml`](inventory.md#_platformsyaml)).
 
-Description, remark and comment lines are left alone.
+Description, remark and comment lines are left alone, and so are a
+neighbor's description and a Junos `set ... description`.
+
+After a secret, only words known to follow one there stay on the line (`RO` and
+its access list, `role network-admin`, `address 203.0.113.1`). From the
+first word the app does not know, the rest of the line is masked too, since
+it may be the secret or more of it.
 
 After the rules, a check reads every line again. A hash form, a type
-followed by a long cipher (`7 0822455D0A16...`), or a `password`, `secret`,
-`key` (or on an SNMP line, `community`) word still followed by an unmasked
-value is masked as well, and for the git store the run's result says which
-lines of which files **may hold a secret**: the rules may be missing a
-command there, worth a look and, if it is one, a `secret_patterns` entry.
+followed by a long cipher (`7 0822455D0A16...`), or a word that names a
+secret (`password`, `secret`, `key`, `server-key`, `community` on an SNMP
+line, `authentication` on a routing protocol's) still followed by an
+unmasked value is masked as well. For the git store, the run's result says
+which lines of which files **may hold a secret**: those the check had to
+mask, and those with an unknown word after a secret. The rules may be
+missing a command there, worth a look and, if it is one, a
+`secret_patterns` entry.
 
-A secret in a command none of this knows, in a banner, or in free text
-stays, and so does the Junos `community public {` of the braces form. Read a
-masked file before you share it. Export of a job run's output is not a
+These are not covered, and a secret in them stays:
+
+- a command none of this knows;
+- a banner, and a description, remark, alias or comment line (a sentence
+  with the word "password" in a banner of several lines may be masked in
+  part and reported);
+- the Junos `community public {` of the braces form;
+- a password in clear text that is, or starts with, a word of the commands
+  themselves (`enable secret policy`);
+- the second half of a password in clear text with a space in it, when a
+  word that may follow a password there comes before it (`username bob
+  password my role x` keeps `role x`).
+
+A platform you added yourself is masked only where it uses the words above,
+as FortiOS (`ENC`), PAN-OS, IOS-XR, AOS-CX (`ciphertext`) and RouterOS
+(`password=`) often do. No whole configuration of those was tried.
+
+Read a masked file before you share it. Export of a job run's output is not a
 configuration and is not masked.
 
 ## Keep fewer versions
