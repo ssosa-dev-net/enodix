@@ -158,8 +158,8 @@ folder.
 
 ### What copies on one computer share
 
-Nothing you save or change in a copy with a data folder of its own reaches
-the installed app or a copy with another data folder:
+The installed app and each copy with a data folder of its own are apart, but
+for the workspaces you open in both:
 
 | What                                            | Shared                                         |
 | ----------------------------------------------- | ---------------------------------------------- |
@@ -183,21 +183,27 @@ the installed app or a copy with another data folder:
   leaves them.
 - The names follow from the file `keychain-names.json` in the data folder.
   It holds no login. Without it a data folder is a new one, and its logins in
-  the keychain are out of its sight.
+  the keychain are out of its sight. Do not copy it into another data folder
+  by itself.
 
-Up to 0.9.0 the installed app and every such copy shared one set of logins,
-and turning on the vault in one took the logins of all into it. The first
-time a later version starts with a data folder that was in use before, it
-copies the logins of the workspaces used there to the folder's own names.
-The installed app keeps its own too, so from then on a password changed in
-one is not changed in the other. When you turn the vault on in such a copy,
-it asks whether to leave the installed app's logins in the keychain, or to
-move them into this vault too.
+**After an update from 0.9.0 or earlier.** Up to then the installed app and
+every such copy shared one set of logins, and turning on the vault in one
+took the logins of all into it. The first time a later version starts with a
+data folder that was in use before, it copies the logins of the workspaces
+used there to the folder's own names, once on each computer you use the
+folder on. The installed app keeps its own too, so from then on a password
+changed in one is not changed in the other. When you turn the vault on in
+such a copy, it asks whether to leave the installed app's logins in the
+keychain, or to move them into this vault too.
+
+An earlier version does not know the folder's own names. Used on the same
+data folder afterwards, it reads and saves the installed app's logins again.
 
 If an earlier version already moved the installed app's logins into the
 vault of a copy, they stay in that vault: set them up in the installed app
-again. Or, before you update that copy, turn its vault off with the earlier
-version: that puts every login back where the installed app finds it.
+again. Or turn that vault off with the earlier version, before you update the
+copy: the earlier version puts every login back where the installed app finds
+it, which a later one does not.
 
 ## Updates
 

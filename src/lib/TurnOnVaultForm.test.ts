@@ -123,13 +123,19 @@ test("a move that fails is said, and the vault is on", async () => {
   flushSync();
   await turnOn();
   expect(said()).toBe(
-    "The vault is on, but moving the other logins went wrong: the keychain refused",
+    "The vault is on, but moving the other logins went wrong: the keychain refused. To try again, turn the vault off and on.",
   );
 });
+
+const warning = () =>
+  target
+    .querySelector("[data-vault-warning]")!
+    .textContent!.replace(/\s+/g, " ");
 
 test("nothing is asked where the keychain holds no others, cannot tell, or is not there", async () => {
   await form(() => ({ profiles: 0, secrets: 0 }));
   expect(question()).toBeNull();
+  expect(warning()).toContain("Every workspace's profiles and secrets move");
   await turnOn();
   unmount(shown!);
 
@@ -138,6 +144,7 @@ test("nothing is asked where the keychain holds no others, cannot tell, or is no
     throw "the keyring is locked";
   });
   expect(question()).toBeNull();
+  expect(warning()).toContain("This copy's profiles and secrets");
   await turnOn();
   unmount(shown!);
 

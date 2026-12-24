@@ -12,13 +12,16 @@
 //! What names a folder uses follows from the file in it, whoever asks (the
 //! app, `enodix-cli`, a script): with none, those of the installed app. Only
 //! the app gives a folder names ([`FolderKeychain::with_own_names`]);
-//! `enodix-cli` looks only.
+//! `enodix-cli` looks only. The installed app's own folders never have names
+//! of their own: a file that got there (with the files of another data
+//! folder) counts for nothing.
 //!
 //! **Logins from before.** Until this version every copy saved its logins
 //! under the installed app's names. When a folder gets names of its own, the
-//! logins of the workspaces used in it until then are copied to them, once,
-//! and the installed app's stay as they are. A folder whose vault is on has
-//! its logins there: nothing is copied. Which workspaces those are is
+//! logins of the workspaces used in it until then are copied to them, once
+//! on each computer (a stick is used on several, each with a keychain of its
+//! own), and the installed app's stay as they are. A folder whose vault is on
+//! has its logins there: nothing is copied. Which workspaces those are is
 //! written down with the id, before any other is opened there, and the copy
 //! is made the first time the keychain is used (on Linux it may answer
 //! later than the app starts). Until it is done nothing is read or saved: a
@@ -27,9 +30,9 @@
 //! **A data folder that was copied** would have the id of the one it was
 //! copied from. The file therefore says which folder it was written in: read
 //! in another one while that one is still there with the same id, this
-//! folder is a copy. It gets an id of its own, and copies of the other's
-//! logins. A folder that was moved (or a stick with another drive letter)
-//! keeps its id.
+//! folder is a copy. The app gives it an id of its own, and copies of the
+//! other's logins. A folder that was moved (or a stick with another drive
+//! letter) keeps its id.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -39,13 +42,15 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::places::LoginPlaces;
 use super::{
-    vault, CredentialProfile, CredentialStore, KeychainStore, ProfileSummary, SecretValue,
-    StoreContents, StoreError,
+    vault, CopiedEntries, CredentialProfile, CredentialStore, KeychainStore, ProfileSummary,
+    SecretValue, StoreContents, StoreError,
 };
 use crate::app_state::{resolved_path, same_folder, AppState};
+use crate::logging::this_computer;
 use crate::workspace::workspace_id_at;
 
 /// The file in a data folder that holds its id in the keychain.
@@ -62,16 +67,20 @@ struct Names {
     /// The data folder this was written in, which tells a folder that was
     /// copied from one that was moved.
     folder: String,
-    /// The logins still to be copied to these names: until they are, the
-    /// names are not used.
+    /// The logins these names start with on a computer. None for a folder
+    /// nothing was used in before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    copying: Option<Copying>,
+    start_with: Option<StartWith>,
+    /// The computers ([`Names::mark`]) whose keychain has got those: on
+    /// another the names are not used yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    copied_on: BTreeSet<String>,
 }
 
 /// Which logins a folder's new names start with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Copying {
+enum StartWith {
     /// Those under the installed app's names of the workspaces used in this
     /// folder: the scopes known, and the folders on the list of workspaces.
     Shared {
@@ -84,12 +93,30 @@ enum Copying {
 }
 
 impl Names {
-    fn new(folder: &Path, copying: Option<Copying>) -> Self {
+    fn new(folder: &Path, start_with: Option<StartWith>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
             folder: written(folder),
-            copying,
+            start_with,
+            copied_on: BTreeSet::new(),
         }
+    }
+
+    /// What stands for `computer` in [`copied_on`](Self::copied_on): not its
+    /// name, which whoever finds a stick has no need of.
+    fn mark(&self, computer: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.id.as_bytes());
+        hash.update(computer.as_bytes());
+        hash.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Whether `computer`'s keychain has the logins these names start with.
+    fn ready_on(&self, computer: &str) -> bool {
+        self.start_with.is_none() || self.copied_on.contains(&self.mark(computer))
     }
 
     /// The names `folder` has; `None` if it has none. A file that cannot be
@@ -168,33 +195,26 @@ impl Drop for Lock {
     }
 }
 
-/// How long, and how often, [`copied_from`] tries the other folder's lock.
-const OTHER_LOCK_TRIES: u32 = 20;
-const OTHER_LOCK_WAIT: Duration = Duration::from_millis(50);
-
-/// Whether `other`, the folder the id `id` was given in, is another folder
-/// that still has it: this one, whose lock is held, is a copy of it then.
-/// The same folder by another name (a mapped drive, a mount) is not another
-/// one: its lock is the one held here, and cannot be had again.
-fn copied_from(other: &Path, id: &str) -> bool {
+/// Whether `folder`, whose names say they were written in `other` with the id
+/// `id`, is a copy of that one: it is another folder, there now, and still
+/// has the id. The same folder by another name (a mapped drive, a mount) is
+/// not another one: a file made in this one shows up in it.
+fn is_copy_of(folder: &Path, other: &Path, id: &str) -> io::Result<bool> {
     if !matches!(Names::read(other), Ok(Some(names)) if names.id == id) {
-        return false;
+        return Ok(false);
     }
-    let Ok(lock) = fs::File::open(other.join(LOCK_FILE)) else {
-        return true;
-    };
-    for _ in 0..OTHER_LOCK_TRIES {
-        match lock.try_lock() {
-            Ok(()) => {
-                let _ = lock.unlock();
-                return true;
-            }
-            // Another copy of the app, for a moment, or this one.
-            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(OTHER_LOCK_WAIT),
-            Err(fs::TryLockError::Error(_)) => return true,
-        }
-    }
-    false
+    let name = format!(
+        "{KEYCHAIN_NAMES_FILE}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    );
+    let made = folder.join(&name);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    crate::private::new_file(&mut options);
+    drop(options.open(&made)?);
+    let there = other.join(&name).exists();
+    let _ = fs::remove_file(&made);
+    Ok(!there)
 }
 
 /// The keychain of the copy of the app whose data is in one folder (module
@@ -204,6 +224,8 @@ pub struct FolderKeychain {
     /// The installed app's names, and what those of a folder start with.
     shared: KeychainStore,
     folder: PathBuf,
+    /// The name of this computer, whose keychain it is.
+    computer: String,
     /// Whether a folder without names of its own is given some.
     gives: bool,
     /// The names in use, once settled: they stay for the run.
@@ -213,31 +235,51 @@ pub struct FolderKeychain {
 impl FolderKeychain {
     /// The keychain of the data folder `folder`, looking only: the names it
     /// has, else (or until the app has copied its logins to them) those of
-    /// the installed app, `<prefix>:...`.
-    pub fn new(prefix: impl Into<String>, folder: impl Into<PathBuf>) -> Self {
+    /// the installed app, `<prefix>:...`. Always those for a folder that is
+    /// one of `installed`, the installed app's own: a copy started from a
+    /// terminal of the installed app is given it (`ENODIX_DATA_DIR`), and is
+    /// the same copy.
+    pub fn new(
+        prefix: impl Into<String>,
+        folder: impl Into<PathBuf>,
+        installed: &[PathBuf],
+    ) -> Self {
+        let (shared, folder) = (KeychainStore::new(prefix), folder.into());
+        let settled = OnceLock::new();
+        if installed.iter().any(|one| same_folder(one, &folder)) {
+            let _ = settled.set(shared.clone());
+        }
         Self {
-            shared: KeychainStore::new(prefix),
-            folder: folder.into(),
+            shared,
+            folder,
+            computer: this_computer(),
             gives: false,
-            settled: OnceLock::new(),
+            settled,
+        }
+    }
+
+    /// The same on the computer named `computer`, for tests: each has a
+    /// keychain of its own, and a stick goes from one to the other.
+    pub fn on_computer(self, computer: &str) -> Self {
+        Self {
+            computer: computer.into(),
+            ..self
         }
     }
 
     /// The same, giving the folder names of its own if it has none: what the
-    /// app does with a data folder it was given. Not one of `installed`, the
-    /// installed app's own folders: a copy started from a terminal of the
-    /// installed app is given those (`ENODIX_DATA_DIR`), and is the same
-    /// copy.
+    /// app does with a data folder it was given.
     ///
     /// The id is made now, before any workspace is opened in the folder, and
     /// the workspaces used in it until now are noted; the keychain is not
     /// asked anything. What fails here is tried again, and said, when the
     /// keychain is used.
-    pub fn with_own_names(mut self, installed: &[PathBuf]) -> Self {
-        self.gives = !installed
-            .iter()
-            .any(|folder| same_folder(folder, &self.folder));
-        if self.gives && matches!(Names::read(&self.folder), Ok(None)) {
+    pub fn with_own_names(mut self) -> Self {
+        if self.settled.get().is_some() {
+            return self;
+        }
+        self.gives = true;
+        if matches!(Names::read(&self.folder), Ok(None)) {
             if let Ok(_lock) = Lock::take(&self.folder) {
                 let _ = self.names();
             }
@@ -246,10 +288,25 @@ impl FolderKeychain {
     }
 
     /// The names `folder` has of its own (one the app has begun to give
-    /// some counts too), looking only: what `enodix-cli clear-keychain`
-    /// empties there.
+    /// some counts too): what `enodix-cli clear-keychain` empties there. An
+    /// error for a copy of another data folder the app was not started with
+    /// yet: the names it has are the other's.
     pub fn own_names(prefix: &str, folder: &Path) -> Result<Option<KeychainStore>, StoreError> {
-        Ok(Names::read(folder)?.map(|names| own(prefix, &names.id)))
+        let Some(names) = Names::read(folder)? else {
+            return Ok(None);
+        };
+        if names.folder != written(folder) {
+            let copy = is_copy_of(folder, Path::new(&names.folder), &names.id)
+                .map_err(|error| cannot_keep(folder, &error))?;
+            if copy {
+                return Err(StoreError(format!(
+                    "{} is a copy of the data folder {} and has no logins of its own in the keychain: those its names stand for are the other's. It gets its own when the app starts with it",
+                    folder.display(),
+                    names.folder
+                )));
+            }
+        }
+        Ok(Some(own(prefix, &names.id)))
     }
 
     /// The folder's names, made (under its lock) if it has none.
@@ -257,17 +314,19 @@ impl FolderKeychain {
         if let Some(names) = Names::read(&self.folder)? {
             return Ok(names);
         }
-        let copying = if self.vault_is_on() {
-            None
-        } else {
-            Some(self.used_until_now().map_err(|error| {
-                StoreError(format!(
-                    "cannot tell which workspaces were used in {}, whose logins are to be copied to its own names in the keychain: {error}",
-                    self.folder.display()
-                ))
-            })?)
+        let start_with = match self.used_until_now() {
+            Ok(used) => used,
+            // Its logins are in the vault: nothing needs to be copied.
+            Err(_) if self.vault_is_on() => None,
+            Err(error) => {
+                return Err(StoreError(format!(
+                    "cannot tell which workspaces were used in the data folder {}, whose logins are to be copied to its own names in the keychain: its {} cannot be read: {error}",
+                    self.folder.display(),
+                    super::places::FILE_NAME,
+                )))
+            }
         };
-        let names = Names::new(&self.folder, copying);
+        let names = Names::new(&self.folder, start_with);
         names.write(&self.folder)?;
         Ok(names)
     }
@@ -281,16 +340,17 @@ impl FolderKeychain {
         )
     }
 
-    /// The workspaces used in this folder until now, as it remembers them.
-    fn used_until_now(&self) -> io::Result<Copying> {
-        Ok(Copying::Shared {
-            scopes: LoginPlaces::in_data_folder(&self.folder).workspaces()?,
-            workspaces: AppState::load(&self.folder)
-                .workspaces
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
-        })
+    /// The workspaces used in this folder until now, as it remembers them;
+    /// `None` for none.
+    fn used_until_now(&self) -> io::Result<Option<StartWith>> {
+        let scopes = LoginPlaces::in_data_folder(&self.folder).workspaces()?;
+        let workspaces: Vec<String> = AppState::load(&self.folder)
+            .workspaces
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        Ok((!scopes.is_empty() || !workspaces.is_empty())
+            .then_some(StartWith::Shared { scopes, workspaces }))
     }
 
     /// The entries this folder's copy of the app uses. An error while they
@@ -304,7 +364,7 @@ impl FolderKeychain {
             self.settle()?
         } else {
             match Names::read(&self.folder)? {
-                Some(names) if names.copying.is_none() => self.own(&names.id),
+                Some(names) if names.ready_on(&self.computer) => self.own(&names.id),
                 _ => self.shared.clone(),
             }
         };
@@ -319,39 +379,41 @@ impl FolderKeychain {
     /// copies to them the logins they start with. Other copies of the app
     /// with this folder wait.
     fn settle(&self) -> Result<KeychainStore, StoreError> {
+        let here = written(&self.folder);
         // Settled by an earlier start, as nearly always: nothing to write,
         // and no one to wait for.
         if let Some(names) = Names::read(&self.folder)? {
-            if names.copying.is_none() && names.folder == written(&self.folder) {
+            if names.folder == here && names.ready_on(&self.computer) {
                 return Ok(self.own(&names.id));
             }
         }
-        let _lock = Lock::take(&self.folder).map_err(|error| cannot_keep(&self.folder, &error))?;
+        let cannot_keep = |error: &io::Error| cannot_keep(&self.folder, error);
+        let _lock = Lock::take(&self.folder).map_err(|error| cannot_keep(&error))?;
         let mut names = self.names()?;
-        let here = written(&self.folder);
         if names.folder != here {
-            if copied_from(Path::new(&names.folder), &names.id) {
-                let copying = if self.vault_is_on() {
-                    None
+            let other = Path::new(&names.folder);
+            if is_copy_of(&self.folder, other, &names.id).map_err(|error| cannot_keep(&error))? {
+                // If the other's own were not copied here yet, the same ones
+                // are wanted.
+                let start_with = if names.ready_on(&self.computer) {
+                    Some(StartWith::Folder { id: names.id })
                 } else {
-                    // Its own were not copied yet: the same ones are wanted.
-                    names.copying.or(Some(Copying::Folder { id: names.id }))
+                    names.start_with
                 };
-                names = Names::new(&self.folder, copying);
+                names = Names::new(&self.folder, start_with);
             } else {
                 names.folder = here;
             }
             names.write(&self.folder)?;
         }
         let own = self.own(&names.id);
-        if let Some(copying) = names.copying.take() {
-            let copied = match copying {
-                Copying::Shared { scopes, workspaces } => {
-                    own.copy_scopes_from(&self.shared, &with_scopes_of(scopes, &workspaces))?
-                }
-                Copying::Folder { id } if valid(&id) => own.copy_entries_from(&self.own(&id))?,
-                Copying::Folder { .. } => Default::default(),
+        if !names.ready_on(&self.computer) {
+            let copied = if self.vault_is_on() {
+                Default::default()
+            } else {
+                self.copy_to(&own, &mut names)?
             };
+            names.copied_on.insert(names.mark(&self.computer));
             names.write(&self.folder)?;
             if copied.copied > 0 {
                 eprintln!(
@@ -363,6 +425,20 @@ impl FolderKeychain {
         }
         Ok(own)
     }
+
+    /// Copies to `own` the logins `names` start with, and notes the
+    /// workspaces' identifiers found on the way: their folders may not be
+    /// there on the next computer.
+    fn copy_to(&self, own: &KeychainStore, names: &mut Names) -> Result<CopiedEntries, StoreError> {
+        match &mut names.start_with {
+            Some(StartWith::Shared { scopes, workspaces }) => {
+                scopes.extend(scopes_of(workspaces));
+                own.copy_scopes_from(&self.shared, scopes)
+            }
+            Some(StartWith::Folder { id }) if valid(id) => own.copy_entries_from(&self.own(id)),
+            _ => Ok(CopiedEntries::default()),
+        }
+    }
 }
 
 /// The entries of the data folder with the id `id`.
@@ -370,10 +446,11 @@ fn own(prefix: &str, id: &str) -> KeychainStore {
     KeychainStore::new(format!("{prefix}.data-{id}"))
 }
 
-/// `scopes`, and those of the workspaces in the folders `workspaces`: the
-/// identifier of each that is there now, and its path (what profiles were
-/// kept under before workspaces had identifiers).
-fn with_scopes_of(mut scopes: BTreeSet<String>, workspaces: &[String]) -> BTreeSet<String> {
+/// The scopes of the workspaces in the folders `workspaces`: the identifier
+/// of each that is there now, and its path (what profiles were kept under
+/// before workspaces had identifiers).
+fn scopes_of(workspaces: &[String]) -> BTreeSet<String> {
+    let mut scopes = BTreeSet::new();
     for path in workspaces {
         scopes.extend(workspace_id_at(Path::new(path)));
         scopes.insert(written(Path::new(path)));

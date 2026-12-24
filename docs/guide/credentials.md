@@ -481,9 +481,9 @@ own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
 moves its own logins only. When Credential Manager also holds logins of the
 installed app, the form says how many and asks: **Leave them there** (chosen
 as it starts), or **Move them into this vault too**, after which the
-installed app no longer finds them. One that has the same name in both with
-another value stays in both places. Unlocking the vault later never takes
-them.
+installed app no longer finds them: turning this vault off later puts them
+back for this copy only. One that has the same name in both with another
+value stays in both places. Unlocking the vault later never takes any.
 
 ### Locking and unlocking
 

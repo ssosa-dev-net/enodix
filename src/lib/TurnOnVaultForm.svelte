@@ -30,11 +30,11 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let first = $state<HTMLInputElement>();
-  /** The logins in the keychain that are not this copy's; "" for none, or
-   * while they cannot be told. */
-  let others = $state("");
+  /** The logins in the keychain that are not this copy's; "" for none, null
+   * when they cannot be told. */
+  let others = $state<string | null>("");
   let takeOthers = $state(false);
-  let product = $state("the app");
+  let product = $state("app");
 
   $effect(() => {
     first?.focus();
@@ -44,7 +44,7 @@
     if (!keychain) return;
     otherLogins().then(
       (count) => (others = count ? loginCount(count) : ""),
-      () => {},
+      () => (others = null),
     );
     appName().then(
       (name) => (product = name || product),
@@ -81,7 +81,7 @@
         ? "The vault is on, and holds the other logins of the keychain too."
         : `The vault is on, and holds the other logins of the keychain too, but for ${left} that this copy has under the same name with another value: they are still in the keychain.`;
     } catch (failure) {
-      return `The vault is on, but moving the other logins went wrong: ${vaultFailure(failure).message}`;
+      return `The vault is on, but moving the other logins went wrong: ${vaultFailure(failure).message}. To try again, turn the vault off and on.`;
     }
   }
 
@@ -124,10 +124,10 @@
     If you forget the master password, nobody can recover it: the profiles and
     secrets in the vault are lost.
     {#if keychain}
-      {others
-        ? "This copy's profiles and secrets, of every workspace,"
-        : "Every workspace's profiles and secrets"} move out of the keychain into
-      the vault.
+      {others === ""
+        ? "Every workspace's profiles and secrets"
+        : "This copy's profiles and secrets, of every workspace,"} move out of the
+      keychain into the vault.
     {/if}
   </p>
   {#if others}

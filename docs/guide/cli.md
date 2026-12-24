@@ -705,10 +705,12 @@ vault is not touched. The uninstaller runs it when you tick the data box (see [U
 The logins of a [data folder of your
 own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
 are under names of its own, and stay. To remove those, run the command with
-`ENODIX_DATA_DIR` set to that folder: it then removes only them, and none of
-the installed app's. A data folder the app has not given names yet (one never
-started with a version after 0.9.0) shares the installed app's: there the
-command removes those.
+`ENODIX_DATA_DIR` set to that folder: it then removes only them, none of the
+installed app's, and says which folder's they are. It removes nothing and
+ends with status 1 when that folder has no logins of its own: a folder that
+is not there, one the app was never started with in a version after 0.9.0, or
+a copy of another data folder that the app was not started with yet (the
+logins are the other's then).
 
 ## Remove the scheduled tasks
 

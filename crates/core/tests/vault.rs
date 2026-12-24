@@ -892,6 +892,35 @@ fn logins_of_another_copy_the_keychain_cannot_give_up_are_in_the_vault_and_said(
     assert!(theirs.held().is_empty());
 }
 
+/// What another copy saves while its logins are moved is nowhere else: it is
+/// not removed with them.
+#[test]
+fn a_login_another_copy_saves_while_its_logins_are_moved_stays() {
+    // After the listing that is moved, and after the one the removal reads.
+    for listing in [0, 1] {
+        let data = DataFolder::new();
+        let theirs = FailingStore::new(Failures::default()).saved_into_after(
+            listing,
+            SCOPE_A,
+            password_profile("theirs", "changed since"),
+        );
+        for name in ["theirs", "too"] {
+            theirs
+                .put(SCOPE_A, &password_profile(name, "before"))
+                .unwrap();
+        }
+        let store = vault_on_beside(&data, &theirs);
+        store.take_in_others().unwrap();
+        let left = theirs.held();
+        assert_eq!(left.profiles.len(), 1, "listing {listing}: {left:?}");
+        assert_eq!(
+            left.profiles[0].profile,
+            password_profile("theirs", "changed since")
+        );
+        assert_eq!(store.contents().unwrap().profiles.len(), 3);
+    }
+}
+
 #[test]
 fn turning_on_needs_the_same_password_twice_and_not_an_empty_one() {
     let data = DataFolder::new();

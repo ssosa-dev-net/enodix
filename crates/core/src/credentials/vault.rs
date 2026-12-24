@@ -1855,12 +1855,34 @@ impl ActiveStore {
             if !removal.again(left.0.profiles.len() + left.0.secrets.len()) {
                 return refused.map_or_else(|| super::left_over(&left.0), Err);
             }
-            refused = Self::remove_each(others, &left.0).err();
+            refused = Self::remove_unchanged(others, &left.0).err();
             if let (Some(error), false) = (&refused, removal.retries()) {
                 return Err(error.clone());
             }
             removal.settle();
         }
+    }
+
+    /// Removes each of `entries` from `others` that is still as it was
+    /// listed: another copy of the app may save there at any time, and what
+    /// it saves is nowhere else.
+    fn remove_unchanged(
+        others: &dyn CredentialStore,
+        entries: &StoreContents,
+    ) -> Result<(), StoreError> {
+        for entry in &entries.profiles {
+            let there = others.get(&entry.scope, &entry.profile.name)?;
+            if there.as_ref() == Some(&entry.profile) {
+                others.delete(&entry.scope, &entry.profile.name)?;
+            }
+        }
+        for entry in &entries.secrets {
+            let there = others.get_secret(&entry.scope, &entry.name)?;
+            if there.as_ref() == Some(&entry.value) {
+                others.delete_secret(&entry.scope, &entry.name)?;
+            }
+        }
+        Ok(())
     }
 
     /// Removes `moved`, which the vault holds, from `keychain` and lists it

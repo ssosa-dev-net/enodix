@@ -20,7 +20,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use enodix_core::app_state::resolved_path;
+use enodix_core::app_state::{resolved_path, same_folder};
 use enodix_core::credentials::{
     vault_file, vault_missing, vault_record_file, AgentApproval, AgentEndpoint, AgentStore,
     CredentialStore, FolderKeychain, HostCredentials, KeychainStore, LoginPlaces, NamedSecret,
@@ -310,9 +310,9 @@ pub fn secret(args: &[String]) -> Result<(), Failure> {
 
 /// `clear-keychain --yes`: removes every credential profile and named
 /// secret this app keeps in the system keychain, of every workspace, under
-/// its identifier and its former ones (#185), and says how many. For a data
-/// folder with names of its own there (`ENODIX_DATA_DIR`, #519) those, and
-/// nothing of the installed app's; else those of such folders stay. Without
+/// its identifier and its former ones (#185), and says how many. With a data
+/// folder given (`ENODIX_DATA_DIR`, #519) those that folder has of its own,
+/// and nothing of the installed app's; else those of such folders stay. Without
 /// `--yes` it says what it would remove, removes nothing and fails (status
 /// 1). The uninstaller runs it with `--yes` when the app's data is deleted.
 /// Neither the running app nor the vault is asked: the vault is a file in
@@ -338,7 +338,11 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
         ));
     }
     let failed = |error: StoreError| Failure::Error(error.to_string());
-    let stores = keychains().map_err(failed)?;
+    let (stores, folder) =
+        keychains().map_err(|error| Failure::Error(format!("nothing was removed: {}", error.0)))?;
+    let whose = folder.map_or_else(String::new, |folder| {
+        format!(" (those of the data folder {})", folder.display())
+    });
     if !confirmed {
         let mut found = RemovedEntries::default();
         for store in &stores {
@@ -347,14 +351,14 @@ pub fn clear_keychain(args: &[String]) -> Result<(), Failure> {
             found.secrets += of_store.secrets;
         }
         return Err(Failure::Error(format!(
-            "this would remove {} and {} from the keychain, of every workspace; nothing was removed: run it with --yes to remove them",
+            "this would remove {} and {} from the keychain{whose}, of every workspace; nothing was removed: run it with --yes to remove them",
             counted(found.profiles, "credential profile"),
             counted(found.secrets, "named secret"),
         )));
     }
     let removed = KeychainStore::remove_all_of(&stores).map_err(failed)?;
     print(&format!(
-        "removed {} and {} from the keychain\n",
+        "removed {} and {} from the keychain{whose}\n",
         counted(removed.profiles, "credential profile"),
         counted(removed.secrets, "named secret"),
     ))
@@ -481,26 +485,42 @@ fn prefixes() -> (String, Vec<String>) {
     }
 }
 
-/// The entries `clear-keychain` removes: those of a data folder given with
-/// `ENODIX_DATA_DIR` that has names of its own (#519); else the installed
-/// app's, under every name (and its folder's own, should it have any).
-fn keychains() -> Result<Vec<KeychainStore>, StoreError> {
+/// The entries `clear-keychain` removes: the installed app's, under every
+/// name, or, with a data folder given (`ENODIX_DATA_DIR`) that is not the
+/// installed app's, that folder's own (#519), and which folder that is. A
+/// folder that has none is refused: whoever names a folder does not ask for
+/// the installed app's.
+fn keychains() -> Result<(Vec<KeychainStore>, Option<PathBuf>), StoreError> {
     let (current, former) = prefixes();
-    let own = match data_folder() {
-        Ok(folder) => FolderKeychain::own_names(&current, &folder)?,
-        Err(_) => None,
+    let given = std::env::var_os(DATA_DIR_VARIABLE)
+        .map(PathBuf::from)
+        .filter(|given| {
+            !installed_folders()
+                .iter()
+                .any(|installed| same_folder(installed, given))
+        });
+    let Some(folder) = given else {
+        let every = std::iter::once(current)
+            .chain(former)
+            .map(KeychainStore::new);
+        return Ok((every.collect(), None));
     };
-    if own.is_some() && std::env::var_os(DATA_DIR_VARIABLE).is_some() {
-        return Ok(own.into_iter().collect());
+    match FolderKeychain::own_names(&current, &folder)? {
+        Some(own) => Ok((vec![own], Some(folder))),
+        None => Err(StoreError(format!(
+            "the data folder {} ({DATA_DIR_VARIABLE}) has no logins of its own in the keychain. Unset {DATA_DIR_VARIABLE} to remove those of the installed {PRODUCT}",
+            folder.display()
+        ))),
     }
-    Ok(own
-        .into_iter()
-        .chain(
-            std::iter::once(current)
-                .chain(former)
-                .map(KeychainStore::new),
-        )
-        .collect())
+}
+
+/// The installed app's own data folders, under every name.
+fn installed_folders() -> Vec<PathBuf> {
+    let Some(settings) = platform_data_folder() else {
+        return Vec::new();
+    };
+    let local = platform_local_folder().unwrap_or_else(|| settings.clone());
+    NameFolders::installed(&settings, &local, IDENTIFIER)
 }
 
 /// The entries in the keychain of the data folder `data`: under names of its
@@ -513,7 +533,7 @@ fn keychain(data: &Path) -> FolderKeychain {
         Some(NameInUse::Former(index)) if index < formers.len() => formers.swap_remove(index),
         _ => current,
     };
-    FolderKeychain::new(prefix, data)
+    FolderKeychain::new(prefix, data, &installed_folders())
 }
 
 /// `<workspace> <value>`; after `--`, an argument that starts with `-` is

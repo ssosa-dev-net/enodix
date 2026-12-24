@@ -2,14 +2,15 @@ Changed
 
 - A copy of the app started with a data folder of its own (`ENODIX_DATA_DIR`: a
   portable copy, a separate profile) now has saved logins of its own in the
-  keychain. The first start with a data folder used before copies the logins of
-  the workspaces used there; the installed app keeps its own. From then on a
-  login changed or removed in one is not changed or removed in the other, and
-  a new data folder starts with none. The install guide says what copies on
-  one computer share [519].
+  keychain. The first start with a data folder used before, on each computer,
+  copies the logins of the workspaces used there; the installed app keeps its
+  own. From then on a login changed or removed in one is not changed or removed
+  in the other, and a new data folder starts with none. The install guide says
+  what copies on one computer share [519].
 - `enodix-cli clear-keychain`, and uninstalling with your data deleted, leave
-  the logins of such copies. Run it with `ENODIX_DATA_DIR` set to a copy's data
-  folder to remove that copy's, and only those [519].
+  the logins of such copies. Run with `ENODIX_DATA_DIR` set to a data folder it
+  removes that folder's own, and only those; for a folder that has none it now
+  removes nothing and fails, where it removed the installed app's before [519].
 
 Fixed
 

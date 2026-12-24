@@ -54,15 +54,20 @@ impl Computer {
         self.folder("installed")
     }
 
+    /// The keychain of the data folder `folder`, looking only.
+    fn looking(&self, folder: PathBuf) -> FolderKeychain {
+        FolderKeychain::new(&self.prefix, folder, &[self.installed_folder()])
+            .on_computer(&self.prefix)
+    }
+
     /// The keychain of the installed app, given no data folder.
     fn installed(&self) -> FolderKeychain {
-        FolderKeychain::new(&self.prefix, self.installed_folder())
+        self.looking(self.installed_folder())
     }
 
     /// The keychain of a copy started with the data folder `name`.
     fn copy(&self, name: &str) -> FolderKeychain {
-        FolderKeychain::new(&self.prefix, self.folder(name))
-            .with_own_names(&[self.installed_folder()])
+        self.looking(self.folder(name)).with_own_names()
     }
 
     /// The store of a copy whose keychain is `keychain`, started now.
@@ -457,7 +462,7 @@ fn looking_only_uses_a_folders_names_once_its_logins_are_there() {
         .installed()
         .put(&scope, &login("core", "before"))
         .unwrap();
-    let looking = || FolderKeychain::new(&computer.prefix, computer.folder("stick"));
+    let looking = || computer.looking(computer.folder("stick"));
     assert!(looking().get(&scope, "core").unwrap().is_some());
     assert!(
         computer.own_names("stick").is_none(),
@@ -481,8 +486,9 @@ fn looking_only_uses_a_folders_names_once_its_logins_are_there() {
 #[test]
 fn the_installed_apps_folder_gets_no_names_of_its_own() {
     let computer = Computer::new();
-    let given = FolderKeychain::new(&computer.prefix, computer.installed_folder().join("."))
-        .with_own_names(&[computer.installed_folder()]);
+    let given = computer
+        .looking(computer.installed_folder().join("."))
+        .with_own_names();
     assert!(computer.own_names("installed").is_none());
     if ready() {
         computer
@@ -491,6 +497,113 @@ fn the_installed_apps_folder_gets_no_names_of_its_own() {
             .unwrap();
         assert_eq!(logins(&given), [format!("{SCOPE}/core=installed")]);
     }
+}
+
+/// The files of another data folder put in the installed app's do not make
+/// the two share their logins.
+#[test]
+fn a_names_file_in_the_installed_apps_folder_counts_for_nothing() {
+    if !ready() {
+        return;
+    }
+    let computer = Computer::new();
+    computer
+        .installed()
+        .put(SCOPE, &login("core", "installed"))
+        .unwrap();
+    let stick = computer.copy("stick");
+    stick.put(SCOPE, &login("core", "stick")).unwrap();
+    fs::copy(
+        computer.names_file("stick"),
+        computer.names_file("installed"),
+    )
+    .unwrap();
+    let installed = computer.started("installed", computer.installed());
+    installed.turn_on(MASTER, MASTER).unwrap();
+    assert_eq!(logins(&installed), [format!("{SCOPE}/core=installed")]);
+    assert_eq!(logins(&stick), [format!("{SCOPE}/core=stick")]);
+    fs::remove_file(computer.names_file("installed")).unwrap();
+}
+
+/// A stick used on two computers before, each with its own keychain: on
+/// each the logins of its workspaces are copied, once.
+#[test]
+fn a_stick_used_on_two_computers_finds_its_logins_on_each() {
+    if !ready() {
+        return;
+    }
+    let (office, home) = (Computer::new(), Computer::new());
+    let scope = office.workspace("used", "stick").credential_scope();
+    let stick = |computer: &Computer| {
+        computer
+            .looking(office.folder("stick"))
+            .with_own_names()
+            .on_computer(&computer.prefix)
+    };
+    for (computer, password) in [(&office, "office"), (&home, "home")] {
+        computer
+            .installed()
+            .put(&scope, &login("core", password))
+            .unwrap();
+        computer
+            .installed()
+            .put(OTHER_SCOPE, &login("else", password))
+            .unwrap();
+    }
+    let there = |password: &str| [format!("{scope}/core={password}")];
+    assert_eq!(logins(&stick(&office)), there("office"));
+    // `enodix-cli` finds them before the app has started there.
+    let looking = home.looking(office.folder("stick"));
+    assert_eq!(
+        looking.get(&scope, "core").unwrap(),
+        Some(login("core", "home"))
+    );
+    assert_eq!(logins(&stick(&home)), there("home"));
+
+    // Once: what is removed on one stays removed there, and only there.
+    assert!(stick(&home).delete(&scope, "core").unwrap());
+    assert_eq!(logins(&stick(&home)), [] as [&str; 0]);
+    assert_eq!(logins(&stick(&office)), there("office"));
+    let names = fs::read_to_string(office.names_file("stick")).unwrap();
+    assert!(!names.contains(&office.prefix) && !names.contains(&home.prefix));
+    let own = FolderKeychain::own_names(&home.prefix, &office.folder("stick"));
+    own.unwrap().unwrap().remove_all().unwrap();
+}
+
+/// A copy is one also while the app is busy in the folder it was copied
+/// from, and has no logins of its own before the app starts with it.
+#[test]
+fn a_copied_data_folder_is_told_while_the_first_is_in_use() {
+    if !ready() {
+        return;
+    }
+    let computer = Computer::new();
+    let first = computer.copy("first");
+    first.put(SCOPE, &login("core", "first")).unwrap();
+    let mut lock = computer.names_file("first").into_os_string();
+    lock.push(".lock");
+    let busy = fs::File::open(lock).unwrap();
+    busy.lock().unwrap();
+    fs::copy(computer.names_file("first"), {
+        computer.folder("second");
+        computer.names_file("second")
+    })
+    .unwrap();
+
+    let refused = FolderKeychain::own_names(&computer.prefix, &computer.folder("second"));
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("is a copy of"), "{refused}");
+    assert_eq!(
+        fs::read_dir(computer.folder("second")).unwrap().count(),
+        1,
+        "nothing is left there by looking"
+    );
+
+    let second = computer.copy("second");
+    second.put(SCOPE, &login("core", "second")).unwrap();
+    assert_eq!(logins(&first), [format!("{SCOPE}/core=first")]);
+    assert_eq!(logins(&second), [format!("{SCOPE}/core=second")]);
+    assert!(computer.own_names("second").is_some());
 }
 
 /// A names file that cannot be read is said, and left as it is: new names
@@ -516,7 +629,7 @@ fn a_damaged_names_file_is_said_and_never_replaced() {
         fs::write(computer.names_file("stick"), damaged).unwrap();
         for keychain in [
             computer.copy("stick"),
-            FolderKeychain::new(&computer.prefix, computer.folder("stick")),
+            computer.looking(computer.folder("stick")),
         ] {
             let error = keychain.list(SCOPE).unwrap_err().to_string();
             assert!(error.contains("is damaged"), "{error}");

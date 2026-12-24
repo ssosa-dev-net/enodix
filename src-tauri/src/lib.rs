@@ -6980,19 +6980,13 @@ fn updater_plugin<R: tauri::Runtime>(
     }
 }
 
-/// The data folders of the installed app, under its identifier and its
-/// former ones: those of a copy that is given no other.
-fn installed_folders<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<Vec<PathBuf>> {
-    let folders = [app.path().app_data_dir()?, app.path().app_local_data_dir()?];
-    Ok(folders
-        .iter()
-        .flat_map(|folder| {
-            data_folders::FORMER_IDENTIFIERS
-                .iter()
-                .map(|name| beside(folder, name))
-                .chain(std::iter::once(folder.clone()))
-        })
-        .collect())
+/// The data folders of the installed app, under every name; none where the
+/// system does not say where they are.
+fn installed_folders<R: tauri::Runtime>(app: &tauri::App<R>) -> Vec<PathBuf> {
+    let (Ok(settings), Ok(local)) = (app.path().data_dir(), app.path().local_data_dir()) else {
+        return Vec::new();
+    };
+    data_folders::NameFolders::installed(&settings, &local, &app.config().identifier)
 }
 
 /// What `run` reads from the environment and the app's configuration
@@ -7063,9 +7057,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let keychain_wanted = credential_store.is_none() && cfg!(windows);
             // A scheduled run is given the same data folder (#329).
             let given_data_folder = data_folder.clone();
-            // The installed app's own folders, whose logins are under the
-            // identifier alone (#519).
-            let installed_folders = installed_folders(app)?;
+            let installed_folders = installed_folders(app);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -7193,13 +7185,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let vault = vault_file(&data_folder);
             // The logins in the keychain that are this data folder's: a
             // folder this copy was given has names of its own there, given
-            // before anything is opened in it (#519).
-            let keychain = |prefix: String| {
-                let keychain = FolderKeychain::new(prefix, data_folder.clone());
-                match &given_data_folder {
-                    Some(_) => keychain.with_own_names(&installed_folders),
-                    None => keychain,
-                }
+            // before anything is opened in it, whichever store this run
+            // uses (#519).
+            let keychain =
+                FolderKeychain::new(keychain_prefix, data_folder.clone(), &installed_folders);
+            let keychain = match &given_data_folder {
+                Some(_) => keychain.with_own_names(),
+                None => keychain,
             };
             let credentials = Arc::new(
                 match credential_store.as_deref() {
@@ -7213,18 +7205,15 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     // never waits for the Secret Service (#97), and asked
                     // again while there is none: a keyring that starts
                     // after the app is used without a restart (#356).
-                    _ => {
-                        let keychain = keychain(keychain_prefix);
-                        ActiveStore::deciding(
-                            move || {
-                                KeychainStore::is_supported().then(|| {
-                                    Box::new(keychain.clone())
-                                        as Box<dyn enodix_core::credentials::CredentialStore>
-                                })
-                            },
-                            vault,
-                        )
-                    }
+                    _ => ActiveStore::deciding(
+                        move || {
+                            KeychainStore::is_supported().then(|| {
+                                Box::new(keychain.clone())
+                                    as Box<dyn enodix_core::credentials::CredentialStore>
+                            })
+                        },
+                        vault,
+                    ),
                 }
                 // Its record in the local folder, apart from the vault,
                 // which roams (#98).

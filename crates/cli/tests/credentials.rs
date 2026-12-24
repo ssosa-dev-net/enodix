@@ -86,6 +86,31 @@ impl Setup {
         command
     }
 
+    /// The system's per-user folders, of this test's own.
+    fn system(&self) -> PathBuf {
+        self.data.parent().unwrap().join("system")
+    }
+
+    /// [`command`](Self::command) given no data folder, as the uninstaller
+    /// runs it: the installed app's, in [`system`](Self::system).
+    fn installed_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command(args);
+        command
+            .env_remove("ENODIX_DATA_DIR")
+            .env("APPDATA", self.system())
+            .env("LOCALAPPDATA", self.system())
+            .env("XDG_DATA_HOME", self.system());
+        without_terminal(&mut command);
+        command
+    }
+
+    /// Runs [`installed_command`](Self::installed_command).
+    fn run_installed(&self, args: &[&str]) -> Output {
+        self.installed_command(args)
+            .output()
+            .expect("the binary starts")
+    }
+
     /// Runs the binary with no terminal to ask on.
     fn run(&self, args: &[&str]) -> Output {
         let mut command = self.command(args);
@@ -627,7 +652,7 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     let _app = setup.serve(memory_store());
 
     // Without --yes it says what it would remove, and removes nothing.
-    let asked = setup.run(&["clear-keychain"]);
+    let asked = setup.run_installed(&["clear-keychain"]);
     refused(
         &asked,
         "this would remove 4 credential profiles and 1 named secret from the keychain",
@@ -640,7 +665,7 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     assert_eq!(keychain.0.contents().unwrap().profiles.len(), 4);
     assert_eq!(keychain.0.contents().unwrap().secrets.len(), 1);
 
-    let output = setup.run(&["clear-keychain", "--yes"]);
+    let output = setup.run_installed(&["clear-keychain", "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -649,7 +674,7 @@ fn clear_keychain_removes_every_saved_login_and_only_those() {
     assert!(keychain.0.contents().unwrap().is_empty());
     assert_eq!(other.0.contents().unwrap().sorted(), contents().sorted());
 
-    let again = setup.run(&["clear-keychain", "--yes"]);
+    let again = setup.run_installed(&["clear-keychain", "--yes"]);
     assert_eq!(
         String::from_utf8_lossy(&again.stdout),
         "removed 0 credential profiles and 0 named secrets from the keychain\n"
@@ -690,22 +715,14 @@ fn a_data_folder_with_names_of_its_own_in_the_keychain_is_apart_from_the_install
     assert!(own(&setup).unwrap().is_none());
 
     // The app starts with the folder.
-    let app = FolderKeychain::new(setup.keychain_prefix.clone(), &setup.data).with_own_names(&[]);
+    let app = FolderKeychain::new(setup.keychain_prefix.clone(), &setup.data, &[]).with_own_names();
     let own = Cleanup(own(&setup).unwrap().expect("names of its own"));
     fill(&app);
     assert_eq!(username(), "admin");
     check_everything_served(&setup);
 
-    // The uninstaller's run, with an installed app's folders of this test's.
-    let system = setup.data.parent().unwrap().join("system");
-    let mut uninstall = setup.command(&["clear-keychain", "--yes"]);
-    uninstall
-        .env_remove("ENODIX_DATA_DIR")
-        .env("APPDATA", system.join("Roaming"))
-        .env("LOCALAPPDATA", system.join("Local"))
-        .env("XDG_DATA_HOME", &system);
-    without_terminal(&mut uninstall);
-    let output = uninstall.output().expect("the binary starts");
+    // The uninstaller's run.
+    let output = setup.run_installed(&["clear-keychain", "--yes"]);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         "removed 1 credential profile and 0 named secrets from the keychain\n",
@@ -716,12 +733,45 @@ fn a_data_folder_with_names_of_its_own_in_the_keychain_is_apart_from_the_install
     assert_eq!(own.0.contents().unwrap().sorted(), contents().sorted());
 
     installed.0.put(SCOPE, &theirs).unwrap();
+    // A copy of the folder the app was not started with has none of its own:
+    // those its names stand for are the first one's.
+    let copy = setup.data.with_file_name("copy");
+    fs::create_dir(&copy).unwrap();
+    fs::copy(
+        setup.data.join(KEYCHAIN_NAMES_FILE),
+        copy.join(KEYCHAIN_NAMES_FILE),
+    )
+    .unwrap();
+    let clear_in = |folder: &Path| {
+        let mut command = setup.command(&["clear-keychain", "--yes"]);
+        command.env("ENODIX_DATA_DIR", folder);
+        without_terminal(&mut command);
+        command.output().expect("the binary starts")
+    };
+    refused(&clear_in(&copy), "nothing was removed");
+    refused(&clear_in(&copy), "is a copy of the data folder");
+    // Nor has one the app never gave any, a folder that is not there say:
+    // the installed app's are not removed in their place.
+    refused(
+        &clear_in(&setup.data.with_file_name("dta")),
+        "has no logins of its own in the keychain",
+    );
+    assert_eq!(own.0.contents().unwrap().sorted(), contents().sorted());
+    assert_eq!(installed.0.contents().unwrap().profiles.len(), 1);
+
+    let whose = format!("(those of the data folder {})", setup.data.display());
     refused(
         &setup.run(&["clear-keychain"]),
-        "this would remove 3 credential profiles and 1 named secret from the keychain",
+        &format!(
+            "this would remove 3 credential profiles and 1 named secret from the keychain {whose}"
+        ),
     );
     let output = setup.run(&["clear-keychain", "--yes"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("removed 3 credential profiles and 1 named secret from the keychain {whose}\n")
+    );
     assert!(own.0.contents().unwrap().is_empty());
     assert_eq!(installed.0.contents().unwrap().profiles.len(), 1);
 
@@ -734,6 +784,14 @@ fn a_data_folder_with_names_of_its_own_in_the_keychain_is_apart_from_the_install
         refused(&setup.run(args), "is damaged");
     }
     assert_eq!(installed.0.contents().unwrap().profiles.len(), 1);
+
+    // A terminal of the installed app names the installed app's folder.
+    let folder = setup.system().join(identifier());
+    fs::create_dir_all(&folder).unwrap();
+    let mut command = setup.installed_command(&["clear-keychain", "--yes"]);
+    let output = command.env("ENODIX_DATA_DIR", folder).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(installed.0.contents().unwrap().is_empty());
 }
 
 /// Without a keychain (on Linux, no Secret Service in the session):
@@ -1044,9 +1102,8 @@ fn clear_keychain_removes_the_saved_logins_under_every_name() {
     }
     fill(&other.0);
     let run = |args: &[&str]| {
-        let mut command = setup.command(args);
+        let mut command = setup.installed_command(args);
         command.env("ENODIX_FORMER_KEYCHAIN_PREFIXES", former_prefixes.join(","));
-        without_terminal(&mut command);
         command.output().expect("the binary starts")
     };
 
@@ -1102,9 +1159,8 @@ fn clear_keychain_goes_on_after_a_name_it_cannot_empty() {
         UndeletableEntry::written(&former_prefixes[1]),
     ];
 
-    let mut command = setup.command(&["clear-keychain", "--yes"]);
+    let mut command = setup.installed_command(&["clear-keychain", "--yes"]);
     command.env("ENODIX_FORMER_KEYCHAIN_PREFIXES", former_prefixes.join(","));
-    without_terminal(&mut command);
     let output = command.output().expect("the binary starts");
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
