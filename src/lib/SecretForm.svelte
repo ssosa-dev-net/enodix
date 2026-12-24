@@ -1,15 +1,19 @@
 <script lang="ts">
+  import type { WorkspaceRoot } from "./madeFor";
   import { untrack } from "svelte";
   import { saveSecret } from "./profiles.svelte";
 
   interface Props {
+    /** The workspace the secret is of, by its root: the one open when the
+     * form was opened. */
+    workspace: WorkspaceRoot;
     /** The secret whose value is replaced; null adds one. */
     replacing: string | null;
     onsaved: () => void;
     oncancel: () => void;
   }
 
-  let { replacing, onsaved, oncancel }: Props = $props();
+  let { workspace, replacing, onsaved, oncancel }: Props = $props();
 
   const fixed = untrack(() => replacing);
   let name = $state(fixed ?? "");
@@ -23,7 +27,13 @@
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
-    error = await saveSecret(fixed ?? name, value, fixed !== null, proxyLogin);
+    error = await saveSecret(
+      workspace,
+      fixed ?? name,
+      value,
+      fixed !== null,
+      proxyLogin,
+    );
     busy = false;
     if (error === null) {
       value = "";

@@ -24,6 +24,7 @@ import {
   controlLinesOf,
   forgetPaste,
   guardedLines,
+  pastePartOver,
   planGroupPaste,
   planSessionsPaste,
   type ShownControlLine,
@@ -33,6 +34,7 @@ import type { PasteMember } from "./PasteConfirm.svelte";
 import type { Environment, PasteSafety } from "./workspace";
 import { expandSnippetForGroup } from "./workspace";
 import { MAIN_WINDOW_ID, thisSessionWindow } from "./windows";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A member of the group as the pasting window sees it, from the app's
  * record of its session, whichever window shows it. */
@@ -209,6 +211,7 @@ export class GroupPaste {
   }: GroupPasteLines) {
     const terminal = this.#terminal(tab, session);
     if (!terminal) {
+      pastePartOver(token, session);
       this.hooks.failed(
         "a member moved away as the paste arrived and did not get it",
       );
@@ -345,6 +348,7 @@ export class GroupPaste {
     for (const [index, each] of sessions.entries()) {
       const terminal = this.#terminal(each.tab, each.session);
       if (!terminal) {
+        pastePartOver(plan.token, each.session);
         failed(`${each.name} closed before it got the paste`);
         continue;
       }
@@ -478,9 +482,11 @@ export class GroupPaste {
   }
 }
 
-/** The snippet `name` filled for each of `members` from its own host and
- * `answers`: each member's text by session, or the variables to ask. */
+/** The snippet `name` of the workspace at `workspace`, filled for each of
+ * `members` from its own host and `answers`: each member's text by session,
+ * or the variables to ask. */
 export async function expandForMembers(
+  workspace: WorkspaceRoot,
   name: string,
   members: GroupMember[],
   answers: Record<string, string>,
@@ -489,6 +495,7 @@ export async function expandForMembers(
   | { kind: "texts"; texts: Map<number, string> }
 > {
   const expansion = await expandSnippetForGroup(
+    workspace,
     name,
     members.map((member) => member.host),
     answers,

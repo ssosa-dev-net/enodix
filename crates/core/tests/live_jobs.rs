@@ -118,6 +118,7 @@ fn events_are_kept_and_numbered_from_one() {
                 host: host("Madrid/r1.yaml"),
                 outcome: SaveOutcome::Saved {
                     version: "2026-11-15_10-00-01".into(),
+                    shrunk: None
                 },
                 retention: None,
             },
@@ -131,7 +132,8 @@ fn events_are_kept_and_numbered_from_one() {
     assert_eq!(
         job.backups[&host("Madrid/r1.yaml")],
         SaveOutcome::Saved {
-            version: "2026-11-15_10-00-01".into()
+            version: "2026-11-15_10-00-01".into(),
+            shrunk: None
         }
     );
     assert!(!job.finished);
@@ -171,6 +173,7 @@ fn finishing_takes_the_report_as_it_is() {
                 script,
             ],
             file: None,
+            logins: Vec::new(),
         }),
     );
     let job = &jobs.jobs()[0];
@@ -210,6 +213,7 @@ fn forgetting_finished_jobs_keeps_running_ones_and_the_one_asked_for() {
             &JobEvent::Finished(JobReport {
                 hosts: Vec::new(),
                 file: None,
+                logins: Vec::new(),
             }),
         );
     }

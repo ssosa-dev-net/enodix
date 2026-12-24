@@ -22,7 +22,9 @@ use enodix_core::session::{
     SessionTarget, TerminalSize,
 };
 use enodix_core::workspace::{HostId, Workspace};
-use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
+use support::{
+    log_begun, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME,
+};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -776,6 +778,7 @@ async fn a_suggested_folder_taken_back_is_not_used_by_the_tab_s_next_connection(
         let target = SessionTarget::Ssh(server.target());
         let (id, mut events) = manager.open_logged(target, SIZE, Some(log));
         started(&mut events).await;
+        log_begun(&below(&suggested)).await;
         let kept = KeptApprovals::new(
             &approvals,
             &AgentApprovals::in_memory(),

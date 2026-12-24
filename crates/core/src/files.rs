@@ -36,6 +36,7 @@
 //! what happened in the app's words.
 
 mod browser;
+mod failed_uploads;
 mod local;
 mod scp;
 mod sftp;
@@ -46,14 +47,15 @@ pub use crate::session::connection::{
     ConnectError, FileConnection, Lost, Opening, OpeningEvent, VAULT_LOCKED_LOGIN,
 };
 pub use browser::{
-    existing_locally, follow, join_path, parent_folder, resolve_path, sweep_edit_scratch, Added,
-    BrowseError, BrowseSettings, BrowserEvent, BrowserId, EditError, EditFormat, EditOpened,
-    FileBrowsers, FileVersion, FolderFailure, FolderPlan, FolderRunId, FolderStarted,
-    FolderSummary, LineEnding, Listing, NotEnoughSpace, Permissions, PlanId, SaveOptions,
-    SaveOutcome, Side, Skipped, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason, TextEncoding,
-    TransferState, EDIT_MAX_BYTES, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SCRATCH_KEPT, SHOWN_MAX,
+    follow, join_path, parent_folder, resolve_path, sweep_edit_scratch, Added, BrowseError,
+    BrowseSettings, BrowserEvent, BrowserId, EditError, EditFormat, EditOpened, FileBrowsers,
+    FileVersion, FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, LineEnding,
+    Listing, NotEnoughSpace, Permissions, PlanId, SaveOptions, SaveOutcome, Side, Skipped,
+    SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason, TextEncoding, TransferState,
+    EDIT_MAX_BYTES, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SCRATCH_KEPT, SHOWN_MAX,
     VAULT_LOCKED_WHILE_LOGGING_IN,
 };
+pub use failed_uploads::Device;
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,
 };
@@ -71,6 +73,7 @@ pub use transfer::{
     TransferError, TransferId, TransferWatch, Transfers, CANCEL_REMOVE_WAIT, PARALLEL_DEFAULT,
     PARALLEL_MAX,
 };
+pub(crate) use verify::check;
 pub use verify::{
     command_line, parse_checksum, Algorithm, ChecksumCommand, ChecksumMismatch, UploadCheck,
     Verification, DEFAULT_CHECK_LIMIT, PATH_PLACEHOLDER,

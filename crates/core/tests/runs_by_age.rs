@@ -1,0 +1,349 @@
+//! Job runs deleted by age (#510): only once the user chose a number of
+//! days, never the newest run of a saved job or a schedule, never one that
+//! still runs, and never one a schedule's hold on a refused password
+//! rests on. The runs are written as the store writes them, with the
+//! times of days ago.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::{Duration, Local};
+use enodix_core::job::results::by_age::KnownJobs;
+use enodix_core::job::results::{RunStore, StoredRun, RUN_FILE};
+use enodix_core::job::{JobStep, JobTarget, ProfileLogin, RefusedLogin};
+use enodix_core::workspace::Workspace;
+use tempfile::TempDir;
+
+const WS: &str = "ws-1";
+
+struct Kept {
+    temp: TempDir,
+    store: RunStore,
+}
+
+fn snippet(name: &str, answers: &[(&str, &str)]) -> JobStep {
+    JobStep::Snippet {
+        name: name.into(),
+        answers: answers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect::<BTreeMap<_, _>>(),
+        carry_on: false,
+    }
+}
+
+fn folder(path: &str) -> JobTarget {
+    JobTarget::Folder { path: path.into() }
+}
+
+fn accepted(profile: &str) -> ProfileLogin {
+    ProfileLogin {
+        profile: profile.into(),
+        refused: None,
+    }
+}
+
+fn refused(profile: &str) -> ProfileLogin {
+    ProfileLogin {
+        profile: profile.into(),
+        refused: Some(RefusedLogin {
+            host: "r1".into(),
+            at: Local::now().to_rfc3339(),
+        }),
+    }
+}
+
+impl Kept {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let store = RunStore::new(temp.path().join("jobs"));
+        Self { temp, store }
+    }
+
+    fn folder(&self, workspace: &str, run: &str) -> PathBuf {
+        self.store.root().join(workspace).join(run)
+    }
+
+    /// Keeps a run of `step` on `Site` in the workspace `workspace` that
+    /// ended `days` days ago, changed by `change`; its id.
+    fn run_in(
+        &self,
+        workspace: &str,
+        days: i64,
+        step: &JobStep,
+        change: impl FnOnce(&mut StoredRun),
+    ) -> String {
+        let made = self
+            .store
+            .keep_not_run(workspace, &folder("Site"), step, "made for a test")
+            .unwrap();
+        let mut run = self.store.run(workspace, &made).unwrap();
+        let at = Local::now() - Duration::days(days);
+        run.id = at.format("%Y-%m-%d_%H-%M-%S").to_string();
+        run.started = at.to_rfc3339();
+        run.ended = Some(at.to_rfc3339());
+        run.not_run = None;
+        change(&mut run);
+        let to = self.folder(workspace, &run.id);
+        fs::rename(self.folder(workspace, &made), &to).unwrap();
+        fs::create_dir_all(to.join("output")).unwrap();
+        fs::write(to.join("output/r1.txt"), "secret output\n").unwrap();
+        fs::write(to.join(RUN_FILE), serde_norway::to_string(&run).unwrap()).unwrap();
+        run.id
+    }
+
+    fn run(&self, days: i64, step: &JobStep) -> String {
+        self.run_in(WS, days, step, |_| {})
+    }
+
+    /// The runs of `workspace` still there.
+    fn left(&self, workspace: &str) -> BTreeSet<String> {
+        let list = self.store.list(workspace).unwrap();
+        assert!(list.damaged.is_empty(), "{:?}", list.damaged);
+        list.runs.into_iter().map(|run| run.id).collect()
+    }
+
+    /// The saved jobs of a workspace with the id [`WS`] and this jobs file.
+    fn known(&self, jobs: &str) -> Option<KnownJobs> {
+        let root = self.temp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("_workspace.yaml"), format!("id: {WS}\n")).unwrap();
+        fs::write(root.join("_jobs.yaml"), jobs).unwrap();
+        let workspace = Workspace::open(&root).unwrap();
+        assert_eq!(workspace.id(), Some(WS));
+        KnownJobs::of(&workspace)
+    }
+
+    /// Deletes with 30 days kept, and checks that the count asked first
+    /// was the number deleted.
+    fn delete(&self, known: Option<&KnownJobs>) -> usize {
+        let counted = self.store.count_older_than(30, known);
+        let done = self.store.delete_older_than(30, known);
+        assert!(done.failed.is_empty(), "{:?}", done.failed);
+        assert_eq!(done.deleted, counted);
+        done.deleted
+    }
+}
+
+fn set(ids: &[&String]) -> BTreeSet<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+#[test]
+fn with_30_days_older_runs_go_and_the_newest_of_each_saved_job_stays() {
+    let kept = Kept::new();
+    let known = kept.known("Versions:\n  snippet: show\n  folder: Site\n");
+    let oldest = kept.run(90, &snippet("show", &[]));
+    let newest_of_job = kept.run(60, &snippet("show", &[]));
+    let by_hand = kept.run(50, &snippet("other", &[]));
+    let recent = kept.run(29, &snippet("other", &[]));
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+
+    assert_eq!(kept.left(WS), set(&[&newest_of_job, &recent]));
+    // Gone from the disk, output and all: nothing is left aside.
+    for gone in [&oldest, &by_hand] {
+        assert!(!kept.folder(WS, gone).exists());
+    }
+    assert_eq!(fs::read_dir(kept.store.root().join(WS)).unwrap().count(), 2);
+    assert_eq!(kept.delete(known.as_ref()), 0);
+}
+
+#[test]
+fn without_the_setting_nothing_is_deleted() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    let old = kept.run(4000, &snippet("show", &[]));
+    let done = kept.store.delete_older_than(0, known.as_ref());
+    assert_eq!(done.deleted, 0);
+    assert_eq!(kept.store.count_older_than(0, known.as_ref()), 0);
+    assert_eq!(kept.left(WS), set(&[&old]));
+}
+
+/// Each schedule keeps its newest run and, when that one did not run at
+/// all, the newest that did.
+#[test]
+fn the_newest_run_of_each_schedule_stays() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    let step = JobStep::ConfigBackup;
+    let scheduled = |days: i64, name: &str, not_run: bool| {
+        kept.run_in(WS, days, &step, |run| {
+            run.schedule = Some(name.into());
+            run.not_run = not_run.then(|| "the vault is locked".to_string());
+        })
+    };
+    scheduled(80, "Nightly", false);
+    let ran = scheduled(70, "Nightly", false);
+    scheduled(60, "Nightly", true);
+    let not_run = scheduled(50, "Nightly", true);
+    scheduled(55, "Weekly", false);
+    let weekly = scheduled(45, "Weekly", false);
+    kept.run(40, &step);
+
+    kept.delete(known.as_ref());
+    assert_eq!(kept.left(WS), set(&[&ran, &not_run, &weekly]));
+}
+
+/// Two saved jobs of one snippet differ in their answers; a run holds more
+/// answers than its job when some were typed. A job whose folder moved has
+/// runs only on the old one.
+#[test]
+fn a_saved_job_is_told_by_its_answers_and_found_after_its_folder_moved() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "One:\n  snippet: port\n  answers:\n    port: '1'\n  folder: Site\n\
+         Two:\n  snippet: port\n  answers:\n    port: '2'\n  folder: Site\n\
+         Moved:\n  snippet: show\n  folder: New/Site\n",
+    );
+    let one = kept.run(70, &snippet("port", &[("port", "1"), ("typed", "x")]));
+    kept.run(65, &snippet("port", &[("port", "2")]));
+    let two = kept.run(60, &snippet("port", &[("port", "2")]));
+    kept.run(58, &snippet("show", &[]));
+    let moved = kept.run(56, &snippet("show", &[]));
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+    assert_eq!(kept.left(WS), set(&[&one, &two, &moved]));
+}
+
+/// A job that asks for its answers fits every run of its snippet; one that
+/// holds them is the closer fit, and does not cost the first its own run.
+#[test]
+fn a_job_that_asks_for_its_answers_keeps_its_own_newest_run() {
+    let kept = Kept::new();
+    let known = kept.known(
+        "Asks:\n  snippet: port\n  folder: Site\n\
+         Two:\n  snippet: port\n  answers:\n    port: '2'\n  folder: Site\n",
+    );
+    kept.run(70, &snippet("port", &[("port", "7")]));
+    let asks = kept.run(60, &snippet("port", &[("port", "1")]));
+    kept.run(50, &snippet("port", &[("port", "2")]));
+    let two = kept.run(40, &snippet("port", &[("port", "2")]));
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+    assert_eq!(kept.left(WS), set(&[&asks, &two]));
+}
+
+/// Another workspace's runs go too, but which jobs it has saved is not
+/// known: the newest run of everything run there stays. The same for a
+/// workspace whose jobs file cannot be read (a merge left half done).
+#[test]
+fn where_the_saved_jobs_are_not_known_the_newest_of_everything_stays() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    kept.run_in("ws-2", 80, &snippet("show", &[]), |_| {});
+    let show = kept.run_in("ws-2", 70, &snippet("show", &[]), |_| {});
+    let other = kept.run_in("ws-2", 60, &snippet("other", &[]), |_| {});
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left("ws-2"), set(&[&show, &other]));
+
+    let broken = kept.known("<<<<<<< HEAD\nVersions:\n  snippet: [\n");
+    assert!(broken.is_none());
+    let one_bad = kept.known("Good:\n  snippet: show\n  folder: a\nBad:\n  snippet: show\n");
+    assert!(one_bad.is_none());
+}
+
+/// A run still going is never deleted, whichever process records it; one
+/// cut short is as old as its start. One that cannot be read stays.
+#[test]
+fn a_run_still_going_and_a_damaged_one_stay() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    let step = snippet("show", &[]);
+    let going = kept.run_in(WS, 60, &step, |run| run.ended = None);
+    let cut_short = kept.run_in(WS, 50, &step, |run| run.ended = None);
+    let lock = fs::File::create(kept.folder(WS, &going).join(".running.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let damaged = kept.folder(WS, "2020-01-01_00-00-00");
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join(RUN_FILE), "hosts: [").unwrap();
+
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert!(kept.folder(WS, &going).exists());
+    assert!(!kept.folder(WS, &cut_short).exists());
+    assert!(damaged.exists());
+
+    drop(lock);
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert!(!kept.folder(WS, &going).exists());
+}
+
+/// What a deletion cut short left behind is finished by the next one, and
+/// was no run any more meanwhile.
+#[test]
+fn a_deletion_cut_short_is_finished_the_next_time() {
+    let kept = Kept::new();
+    let run = kept.run(60, &snippet("show", &[]));
+    let aside = kept.folder(WS, &format!(".deleted-{run}"));
+    fs::rename(kept.folder(WS, &run), &aside).unwrap();
+    fs::remove_file(aside.join(RUN_FILE)).unwrap();
+    assert!(kept.left(WS).is_empty());
+    // Even with the setting turned off since.
+    kept.store.delete_older_than(0, None);
+    assert!(!aside.exists());
+}
+
+/// Which profiles a schedule of `step` must not log in with (#488).
+fn held(kept: &Kept, step: &JobStep) -> Vec<String> {
+    let profiles = ["lab", "core"].map(String::from).into();
+    kept.store
+        .held_logins(WS, &folder("Site"), step, &profiles, |_| None)
+        .into_iter()
+        .map(|held| held.profile)
+        .collect()
+}
+
+/// A schedule held after a refused password adds runs that tried no login.
+/// The run that was refused stays, or the schedule would send the password
+/// again and lock the account.
+#[test]
+fn deleting_by_age_never_lets_a_held_schedule_log_in_again() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    let step = JobStep::ConfigBackup;
+    let nightly = |days: i64, logins: Vec<ProfileLogin>| {
+        kept.run_in(WS, days, &step, |run| {
+            run.schedule = Some("Nightly".into());
+            run.logins = logins;
+        })
+    };
+    nightly(80, vec![refused("lab")]);
+    let refusal = nightly(70, vec![refused("lab")]);
+    nightly(60, vec![]);
+    let newest = nightly(50, vec![]);
+    assert_eq!(held(&kept, &step), ["lab"]);
+
+    assert_eq!(kept.delete(known.as_ref()), 2);
+    assert_eq!(kept.left(WS), set(&[&refusal, &newest]));
+    assert_eq!(held(&kept, &step), ["lab"]);
+}
+
+/// The other way round: a schedule whose last run was refused is let go by
+/// another job's accepted login. That run stays as long as the refusal
+/// does, or the schedule would be held again for no reason.
+#[test]
+fn deleting_by_age_never_holds_a_schedule_that_was_let_go() {
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    let step = JobStep::ConfigBackup;
+    let refusal = kept.run_in(WS, 90, &step, |run| {
+        run.schedule = Some("Nightly".into());
+        run.logins = vec![refused("lab")];
+    });
+    let other = snippet("other", &[]);
+    // It accepted the one login and was refused another, which a later
+    // run accepted in its turn.
+    let let_go = kept.run_in(WS, 80, &other, |run| {
+        run.logins = vec![accepted("lab"), refused("core")];
+    });
+    let core = kept.run_in(WS, 70, &other, |run| run.logins = vec![accepted("core")]);
+    kept.run_in(WS, 60, &other, |run| run.logins = vec![]);
+    assert!(held(&kept, &step).is_empty());
+    assert!(held(&kept, &other).is_empty());
+
+    assert_eq!(kept.delete(known.as_ref()), 1);
+    assert_eq!(kept.left(WS), set(&[&refusal, &let_go, &core]));
+    assert!(held(&kept, &step).is_empty());
+    assert!(held(&kept, &other).is_empty());
+}

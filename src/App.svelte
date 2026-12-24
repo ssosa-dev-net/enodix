@@ -19,8 +19,15 @@
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmJoin from "./lib/ConfirmJoin.svelte";
   import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
+  import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
+  import {
+    letNoneGo,
+    lostComments,
+    lostWords,
+  } from "./lib/lostComments.svelte";
   import ConfirmSwitch from "./lib/ConfirmSwitch.svelte";
   import ConfirmOpenFolder from "./lib/ConfirmOpenFolder.svelte";
+  import ConfirmOpenLayout from "./lib/ConfirmOpenLayout.svelte";
   import ConfirmQuit from "./lib/ConfirmQuit.svelte";
   import ConfirmUnsaved from "./lib/ConfirmUnsaved.svelte";
   import {
@@ -167,6 +174,7 @@
     targetFolder,
     trackFilterView,
     workspaceChanged,
+    workspaceHere,
     type Item,
   } from "./lib/inventory.svelte";
   import {
@@ -176,7 +184,15 @@
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
   import {
+    NO_WORKSPACE,
+    belongsElsewhere,
+    type WorkspaceRoot,
+  } from "./lib/madeFor";
+  import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
+  import {
     followProfiles,
+    forgetProfiles,
     profiles,
     refreshProfiles,
   } from "./lib/profiles.svelte";
@@ -279,6 +295,8 @@
     | { kind: "quick" }
     | {
         kind: "prompt";
+        /** The workspace the host is in, by its root (#518). */
+        workspace: WorkspaceRoot;
         host: Host;
         /** The protocol the user chose; null: the host's own. */
         protocol: Protocol | null;
@@ -290,6 +308,7 @@
         /** Its stored password would go to a new address (#93): asked
          * in the pane before anything is sent. */
         kind: "moved";
+        workspace: WorkspaceRoot;
         host: Host;
         protocol: Protocol | null;
         changes: AddressChange[];
@@ -313,7 +332,7 @@
      * Host ids only mean something in their own workspace, so a session
      * kept open after switching to another uses what it opened with.
      */
-    workspace: string | null;
+    workspace: WorkspaceRoot | null;
     /**
      * The host's environment and paste line delay when the session was
      * opened; kept for when the host is no longer in the open workspace.
@@ -326,9 +345,10 @@
     /**
      * A tab brought back by a restored layout (#104), not connected: it
      * shows its closed bar until the user connects it. Whether its host is
-     * production is the core's word.
+     * production is the core's word. `workspace`: the one whose layout it
+     * is of, by its root.
      */
-    restored?: { production: boolean };
+    restored?: { production: boolean; workspace: WorkspaceRoot };
   }
 
   let name = $state("");
@@ -406,6 +426,8 @@
     name: string;
     names: string[];
     group: boolean;
+    /** The workspace whose snippet it is, by its root (#518). */
+    workspace: WorkspaceRoot;
   } | null>(null);
   /** Tabs waiting for the user's yes before joining the group (#36). */
   let joining = $state<{
@@ -573,7 +595,12 @@
   /** Shows `view` in a tab (its own if open). */
   function openViewTab(view: ViewRef) {
     requestKeys();
-    void edit({ kind: "openView", view: view.view, subject: view.subject });
+    void edit({
+      kind: "openView",
+      view: view.view,
+      subject: view.subject,
+      workspace: inventory.workspace?.root ?? null,
+    });
   }
   setViewOpener(openViewTab);
 
@@ -588,7 +615,8 @@
   $effect(() =>
     onHostsMoved((moves, root) => {
       untrack(() => {
-        const tree = inventory.workspace?.tree;
+        const shown = inventory.workspace;
+        const tree = shown?.root === root ? shown.tree : null;
         for (const session of Object.values(sessions)) {
           if (session.workspace !== root || session.hostId === null) continue;
           const moved = moves.find((move) => move.from === session.hostId);
@@ -597,6 +625,8 @@
           const host = tree ? findHost(tree, moved.to) : null;
           if (session.profileLogin && host) session.profileLogin.host = host;
         }
+        // The view tabs are of the workspace shown.
+        if (inventory.workspace?.root !== root) return;
         for (const item of viewTabs) {
           if (
             (item.view !== "configs" &&
@@ -964,7 +994,9 @@
   let layoutOffered = $state<OfferedLayout | null>(null);
   /** The names of the layouts saved for the open workspace. */
   let savedLayouts = $state<string[]>([]);
-  let savingLayout = $state(false);
+  /** The workspace the layout being named is saved for, by its root; null:
+   * none is. */
+  let savingLayout = $state<WorkspaceRoot | null>(null);
   let saveLayoutError = $state<string | null>(null);
 
   // The offer is the open workspace's: asked again when it changes.
@@ -1010,14 +1042,16 @@
    * it left closed shows as production from then on.
    */
   async function connectClosed(tabs: TabId[], named: TabId | null) {
+    // The core releases none whose workspace is not open any more (#518).
+    const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
     try {
-      result = await connectRestored(tabs, named);
+      result = await connectRestored(workspace, tabs, named);
     } catch (error) {
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
     }
-    result.released.forEach(openRestored);
+    openAllRestored(result.released, named === null);
     for (const tab of tabs) {
       const session = sessions[tab];
       if (session?.restored && !result.released.includes(tab)) {
@@ -1026,19 +1060,30 @@
     }
   }
 
+  /** Opens the closed tabs `tabs`, which the core released. `together`:
+   * the user asked for no one of them, so that one finds out whether a
+   * stored password is right before the others send it (#488). */
+  function openAllRestored(tabs: TabId[], together: boolean) {
+    const at = together ? Date.now() : undefined;
+    for (const tab of tabs) openRestored(tab, at);
+  }
+
   /** Opens the session of the closed tab `tab`, which the core released:
    * it connects as its target says. */
-  function openRestored(tab: TabId) {
+  function openRestored(tab: TabId, together: number | undefined) {
     const session = sessions[tab];
     if (!session?.restored) return;
     session.restored = undefined;
     if (session.source.kind === "target")
-      session.source = { ...session.source, restored: true };
+      session.source = { ...session.source, restored: true, together };
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
       if (throughJumpHost(target)) {
         const hostId = session.hostId;
-        resolveSettings({ kind: "host", id: hostId }).then(
+        resolveSettings(session.workspace ?? NO_WORKSPACE, {
+          kind: "host",
+          id: hostId,
+        }).then(
           (settings) => {
             const jump = jumpHostOf(hostId, settings);
             if (sessions[tab]) sessions[tab].jumpHost = jump;
@@ -1050,19 +1095,19 @@
     requestKeys();
   }
 
-  /** The tab as a session of this page, closed. */
-  function closedSession(restored: RestoredTab): OpenSession | null {
+  /** The tab as a session of this page, closed; `workspace`: the one whose
+   * layout it is of, by its root. */
+  function closedSession(
+    restored: RestoredTab,
+    workspace: WorkspaceRoot,
+  ): OpenSession | null {
     const saved = restored.saved;
     if (saved.kind === "host") {
-      const root = inventory.workspace?.root ?? null;
+      const id = saved.host;
       const target: ConnectTarget =
-        saved.protocol === "telnet"
-          ? { kind: "telnet", id: saved.host }
-          : saved.protocol === "raw"
-            ? { kind: "raw", id: saved.host }
-            : saved.protocol === "serial"
-              ? { kind: "serial", id: saved.host }
-              : { kind: "host", id: saved.host, credentials: null };
+        saved.protocol === "own"
+          ? { kind: "host", workspace, id, credentials: null }
+          : { kind: saved.protocol, workspace, id };
       const host = inventory.workspace
         ? findHost(inventory.workspace.tree, saved.host)
         : null;
@@ -1074,10 +1119,10 @@
         address: host ? addressBesides(host, title) : null,
         jumpHost: null,
         hostId: saved.host,
-        workspace: root,
+        workspace,
         safety: hostSafety(saved.host) ?? NO_SAFETY,
         role: hostRole(saved.host),
-        restored: { production: restored.production },
+        restored: { production: restored.production, workspace },
       };
     }
     if (saved.kind === "local") {
@@ -1097,7 +1142,7 @@
         workspace: null,
         safety: NO_SAFETY,
         role: null,
-        restored: { production: false },
+        restored: { production: false, workspace },
       };
     }
     return null;
@@ -1111,20 +1156,55 @@
     });
   }
 
-  /** Brings a kept layout back, its tabs closed. */
+  /** Says that a layout does not open while sessions run; whether they do. */
+  function refusedBySessions(): boolean {
+    if (!sessionsRunning()) return false;
+    inventory.editError =
+      "Close the open sessions first: opening a layout replaces the tabs.";
+    return true;
+  }
+
+  /** A layout about to replace Files tabs with transfers or unsaved text
+   * (#538), waiting for the user's answer. */
+  let replacing = $state<{
+    /** The layout's name; null: the one of the last run. */
+    layout: string | null;
+    transfers: number;
+    edits: number;
+    decide: (open: boolean) => void;
+  } | null>(null);
+
+  /** Brings a kept layout back, its tabs closed. What the tabs it replaces
+   * would lose is asked about first, as on a switch of workspace (#538). */
   async function restoreKept(source: LayoutSource) {
-    if (sessionsRunning()) {
-      inventory.editError =
-        "Close the open sessions first: opening a layout replaces the tabs.";
-      return;
+    if (refusedBySessions()) return;
+    const workspace = workspaceHere();
+    // Session windows keep their tabs: only this window's are replaced.
+    const losing = await beforeTabsClose("opening the layout", false);
+    if (!losing) return requestKeys();
+    const { transfers, edits } = losing;
+    if (transfers + edits > 0) {
+      const go = await new Promise<boolean>((decide) => {
+        replacing = {
+          layout: source.kind === "named" ? source.name : null,
+          transfers,
+          edits,
+          decide,
+        };
+      });
+      replacing = null;
+      if (!go) return requestKeys();
     }
+    // One may have started while the questions waited.
+    if (refusedBySessions()) return requestKeys();
     let restored;
     try {
-      restored = await restoreLayout(source);
+      restored = await restoreLayout(workspace, source);
     } catch (error) {
       inventory.editError = `The layout could not be opened: ${error}`;
-      return;
+      return requestKeys();
     }
+    losing.settled();
     layoutOffered = null;
     for (const key of Object.keys(sessions)) {
       const tab = Number(key);
@@ -1133,7 +1213,7 @@
       delete sizes[tab];
     }
     for (const tab of restored.tabs) {
-      const session = closedSession(tab);
+      const session = closedSession(tab, workspace);
       if (session) sessions[tab.tab] = session;
     }
     adopt(restored.layout);
@@ -1143,7 +1223,7 @@
     }
     // Only what the user chose connects by itself, and never a production
     // host (the core leaves those out of `released`).
-    restored.released.forEach(openRestored);
+    openAllRestored(restored.released, true);
   }
 
   function dismissOffer() {
@@ -1151,14 +1231,14 @@
     void dismissLayoutOffer().catch(() => {});
   }
 
-  async function saveLayoutAs(name: string) {
+  async function saveLayoutAs(workspace: WorkspaceRoot, name: string) {
     try {
-      await saveLayoutNamed(name);
+      await saveLayoutNamed(workspace, name);
     } catch (error) {
       saveLayoutError = String(error);
       return;
     }
-    savingLayout = false;
+    savingLayout = null;
     saveLayoutError = null;
     savedLayouts = await layoutNames().catch(() => savedLayouts);
     requestKeys();
@@ -1166,7 +1246,7 @@
 
   async function forgetLayout(name: string) {
     try {
-      await deleteLayoutNamed(name);
+      await deleteLayoutNamed(workspaceHere(), name);
     } catch (error) {
       inventory.editError = `The layout could not be deleted: ${error}`;
     }
@@ -1253,7 +1333,7 @@
             icon: Save,
             run: () => {
               saveLayoutError = null;
-              savingLayout = true;
+              savingLayout = workspaceHere();
             },
           },
           ...savedLayouts.flatMap((name) => [
@@ -1967,6 +2047,39 @@
     document.title = value;
   });
 
+  /**
+   * Before every tab of this window closes (quitting, another workspace, a
+   * kept layout opened): asks about the unsaved edits of the host editors
+   * (#10), then of the snippet editors, and counts what the Files tabs would
+   * lose, which the caller asks about in its own question. `everyWindow`:
+   * the session windows' Files tabs close too (#167). Resolves to null to
+   * stay. `settled` drops the host edits the user discarded: called once the
+   * tabs really go, so that a Cancel after this keeps them.
+   */
+  async function beforeTabsClose(
+    doing: string,
+    everyWindow: boolean,
+  ): Promise<{
+    settled: () => void;
+    /** Transfers running or waiting (#106). */
+    transfers: number;
+    /** Files tabs with edited text not saved (#167). */
+    edits: number;
+  } | null> {
+    const settled = await settleUnsaved(hostsWithUnsaved(), doing);
+    if (!settled) return null;
+    if (!(await settleUnsavedSnippets(snippetsWithUnsaved(), doing)))
+      return null;
+    const remote = everyWindow
+      ? await filesInSessionWindows()
+      : { transfers: 0, edits: 0 };
+    return {
+      settled,
+      transfers: activeTransfers() + remote.transfers,
+      edits: unsavedEdits() + remote.edits,
+    };
+  }
+
   /** Closing the main window while sessions are live (#88), transfers
    * (#106) or jobs (#124) run, waiting for the user's answer. */
   let quitting = $state<{
@@ -1988,21 +2101,13 @@
     // field being typed in is committed first, so that it is asked about.
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
-    if (!(await settleUnsaved(hostsWithUnsaved(), `closing ${name}`))) return;
-    // Then the snippet editors' (not asked if the hosts' was cancelled).
-    if (
-      !(await settleUnsavedSnippets(snippetsWithUnsaved(), `closing ${name}`))
-    )
-      return;
+    const losing = await beforeTabsClose(`closing ${name}`, true);
+    if (!losing) return;
+    const { transfers, edits } = losing;
     const elsewhere = await liveInSessionWindows();
     const live = liveSessions + elsewhere;
-    // Files tabs: this window's (#106), and the session windows' (#167).
-    const remote = await filesInSessionWindows();
-    const transfers = activeTransfers() + remote.transfers;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    // And the text edited in a Files tab and not saved (#167).
-    const edits = unsavedEdits() + remote.edits;
     if (live + transfers + jobs + edits === 0) await closeMainWindow();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
@@ -2050,22 +2155,11 @@
     const current = inventory.workspace;
     // The keys go back to the terminal at the end unless moved meanwhile.
     let mark = keyMark();
-    // Unsaved host edits are of this workspace (#10); discarded ones go
-    // only once the other workspace opened.
-    const settled = await settleUnsaved(
-      hostsWithUnsaved(),
-      "opening another workspace",
-    );
-    if (!settled) return null;
-    // Snippet editors close with the workspace: asked about alike. Edits
-    // discarded above are dropped only after this (a Cancel keeps them).
-    if (
-      !(await settleUnsavedSnippets(
-        snippetsWithUnsaved(),
-        "opening another workspace",
-      ))
-    )
-      return null;
+    // Unsaved host edits are of this workspace (#10), and the snippet
+    // editors and Files tabs close with it, in session windows too.
+    const losing = await beforeTabsClose("opening another workspace", true);
+    if (!losing) return null;
+    const { transfers, edits } = losing;
     const tabs = current
       ? Object.keys(sessions)
           .map(Number)
@@ -2074,13 +2168,6 @@
     const live = tabs.filter((tab) => tabState(tab) !== "disconnected");
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
-    // Files tabs close with the workspace, cancelling their transfers.
-    // The session windows' too (#167).
-    const remote = current
-      ? await filesInSessionWindows()
-      : { transfers: 0, edits: 0 };
-    const transfers = current ? activeTransfers() + remote.transfers : 0;
-    const edits = current ? unsavedEdits() + remote.edits : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
     if (current && live.length + elsewhere + transfers + edits > 0) {
       choice = await new Promise((decide) => {
@@ -2103,28 +2190,81 @@
     } catch (error) {
       return String(error);
     }
-    // Reopening the same workspace leaves its sessions where they are.
-    if (choice === "close" && current && next.root !== current.root) {
+    // Reopening the same workspace leaves everything where it is.
+    const left = current && next.root !== current.root ? current.root : null;
+    const closing = left === null ? [] : closingWithWorkspace();
+    if (choice === "close" && left !== null) {
       for (const tab of tabs)
         await edit({ kind: "closeTab", tab }, undefined, false);
-      await closeWorkspaceSessionsElsewhere(current.root).catch((error) => {
+      await closeWorkspaceSessionsElsewhere(left).catch((error) => {
         inventory.editError = `Cannot close the sessions in session windows: ${error}`;
       });
     }
     // The Files tabs of session windows name hosts of the workspace left:
     // they close whatever was chosen about the sessions (#167).
-    if (current && next.root !== current.root)
+    if (left !== null)
       await closeSessionWindowFiles().catch((error) => {
         inventory.editError = `Cannot close the Files tabs in session windows: ${error}`;
       });
-    settled();
-    // Saved or discarded above; what is left belongs to no host now.
-    if (current && next.root !== current.root) revertAll();
+    losing.settled();
+    if (left !== null) {
+      // Saved or discarded above; what is left belongs to no host now.
+      revertAll();
+      for (const tab of closedTabs)
+        await edit({ kind: "closeTab", tab }, undefined, false);
+      // Until here the page showed the workspace left, and could open a
+      // form for it: nothing is waited for from here on.
+      const closed = [...new Set([...closing, ...closingWithWorkspace()])];
+      closeLeftBehind();
+      leftBehind.current =
+        closed.length > 0 ? { left, opened: next.root, closed } : null;
+    }
     setWorkspace(next);
     inventory.openError = null;
     switcher = false;
     requestKeys(mark);
     return null;
+  }
+
+  /** What closes with the workspace shown, as the notice names it. */
+  function closingWithWorkspace(): string[] {
+    const closing: string[] = [];
+    if (closedTabs.length === 1)
+      closing.push(`the closed tab ${sessions[closedTabs[0]].name}`);
+    else if (closedTabs.length > 1)
+      closing.push(`${closedTabs.length} closed tabs`);
+    // The connect view shows in the active pane alone.
+    if (activePane?.active === null) {
+      if (view.kind === "prompt")
+        closing.push(`the login form of ${view.host.name}`);
+      if (view.kind === "moved")
+        closing.push(`the question about the address of ${view.host.name}`);
+    }
+    if (asking) closing.push(`the question about the snippet ${asking.name}`);
+    if (lostComments.current)
+      closing.push(
+        `the question whether ${lostWords(lostComments.current.lost)} may go`,
+      );
+    return [...closing, ...openForms()];
+  }
+
+  /**
+   * Closes what was made for the workspace just left (#518), once the
+   * closed tabs of its restored layout are: the login form in the connect
+   * view, the question or the menu open. They name hosts and logins that
+   * the one opened can have too, for other devices. The forms of the side
+   * view and of the Platforms and Highlight rules tabs start afresh as it
+   * shows (`{#key}`); the core refuses what slips through.
+   */
+  function closeLeftBehind() {
+    view = { kind: "quick" };
+    asking = null;
+    tabMenu = null;
+    savingLayout = null;
+    inventory.dialog = null;
+    inventory.palette = false;
+    letNoneGo();
+    forgetProfiles();
   }
 
   /**
@@ -2188,14 +2328,19 @@
     if (target.kind !== "quick" && target.kind !== "quickTelnet")
       return undefined;
     return () =>
-      saveQuickHost(targetFolder(), target.host, {
-        address: target.host,
-        protocol: target.protocol,
-        port: target.port,
-        jumpHost: target.jumpHost,
-        legacyCrypto: target.kind === "quick" && target.legacyCrypto,
-        terminalType: target.terminalType,
-      });
+      saveQuickHost(
+        targetFolder(),
+        target.host,
+        {
+          address: target.host,
+          protocol: target.protocol,
+          port: target.port,
+          jumpHost: target.jumpHost,
+          legacyCrypto: target.kind === "quick" && target.legacyCrypto,
+          terminalType: target.terminalType,
+        },
+        target.workspace,
+      );
   }
 
   /** A serial console on `port`, without an inventory host. */
@@ -2221,19 +2366,25 @@
     title: string,
     profileLogin?: { host: Host; username: string },
     mark?: number,
+    together?: number,
   ) {
     const hostId = "id" in target ? target.id : null;
-    const workspace = hostId ? (inventory.workspace?.root ?? null) : null;
+    const workspace = "id" in target ? target.workspace : null;
+    const shown = inventory.workspace;
     const host =
-      hostId && inventory.workspace
-        ? findHost(inventory.workspace.tree, hostId)
+      hostId && shown && shown.root === workspace
+        ? findHost(shown.tree, hostId)
         : null;
     askForKeys(mark);
     void edit(
-      { kind: "openTab", saved: savedOf(target, name) ?? undefined },
+      {
+        kind: "openTab",
+        saved: savedOf(target, name) ?? undefined,
+        workspace,
+      },
       (tab) => {
         sessions[tab] = {
-          source: { kind: "target", target, name, title },
+          source: { kind: "target", target, name, title, together },
           name,
           title,
           address: host ? addressBesides(host, title) : null,
@@ -2245,8 +2396,8 @@
           profileLogin,
         };
         // Serial and a local shell never go through one (`throughJumpHost`).
-        if (hostId && throughJumpHost(target)) {
-          resolveSettings({ kind: "host", id: hostId }).then(
+        if (hostId && workspace !== null && throughJumpHost(target)) {
+          resolveSettings(workspace, { kind: "host", id: hostId }).then(
             (settings) => {
               const jump = jumpHostOf(hostId, settings);
               if (sessions[tab]) sessions[tab].jumpHost = jump;
@@ -2386,38 +2537,47 @@
    * terminal); otherwise at once with its credential profile, else after
    * asking for credentials (or for the profile to set up).
    *
-   * `quiet` (several hosts at once, #147): the selection stays, and a host
-   * whose credentials would have to be asked is not opened and not asked
-   * about (one connect view cannot hold several); the answer is false then.
+   * `together` (one of several hosts at once, #147, and when they were
+   * asked for, #488): the selection stays, and a host whose credentials
+   * would have to be asked is not opened and not asked about (one connect
+   * view cannot hold several); the answer is false then.
+   * `workspace`: the one the host is in, by its root.
    */
   async function prompt(
     host: Host,
     protocol: Protocol | null = null,
-    quiet = false,
+    together: number | null = null,
+    workspace: WorkspaceRoot = workspaceHere(),
   ): Promise<boolean> {
+    // Several at once: nothing is selected, and nothing asked for here.
+    const quiet = together !== null;
     if (!quiet) select({ kind: "host", id: host.id });
     const mark = keyMark();
     let login;
     try {
-      login = await hostLogin(host.id, protocol);
+      login = await hostLogin(workspace, host.id, protocol);
     } catch (error) {
       // The profiles cannot be read (the keychain refused, say): say so,
       // and let the user log in by hand meanwhile.
       inventory.editError = `Cannot read the credential profiles: ${error}`;
       login = { kind: "prompt" } as const;
     }
+    // Another workspace opened meanwhile: nothing is asked for a host it
+    // does not have, or has as another device (#518).
+    if (leftMeanwhile(workspace, host.name)) return false;
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;
       void showConnectView({
         kind: "moved",
+        workspace,
         host,
         protocol,
         changes: login.changes,
       });
       return true;
     }
-    const connection = hostConnection(host, login);
+    const connection = hostConnection(workspace, host, login);
     if (connection) {
       const { target, title, username } = connection;
       connect(
@@ -2426,12 +2586,28 @@
         title,
         username === null ? undefined : { host, username },
         mark,
+        together ?? undefined,
       );
       return true;
     }
     if (quiet) return false;
     const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-    void showConnectView({ kind: "prompt", host, protocol, missingProfile });
+    void showConnectView({
+      kind: "prompt",
+      workspace,
+      host,
+      protocol,
+      missingProfile,
+    });
+    return true;
+  }
+
+  /** Whether another workspace than `workspace` is open, where `what` is
+   * another device or none (#518); it is said then. */
+  function leftMeanwhile(workspace: WorkspaceRoot, what: string): boolean {
+    const shown = inventory.workspace?.root ?? null;
+    if (shown === workspace) return false;
+    inventory.editError = belongsElsewhere(what, workspace, shown);
     return true;
   }
 
@@ -2456,13 +2632,16 @@
    * after the profile (its SSH agent, or its security key) could not log in.
    */
   function passwordLogin(tab: TabId, session: OpenSession) {
-    const login = session.profileLogin;
+    const { profileLogin: login, workspace } = session;
     // Its host can only be reached through its own workspace.
-    if (!login || liveHost(session) === null) return undefined;
+    if (!login || workspace === null || liveHost(session) === null)
+      return undefined;
     return async (reason: string) => {
       await dismiss(tab);
+      if (leftMeanwhile(workspace, login.host.name)) return;
       view = {
         kind: "prompt",
+        workspace,
         host: login.host,
         // Only SSH sessions log in with an agent or a key.
         protocol: "ssh",
@@ -2479,14 +2658,15 @@
    * host of the open workspace.
    */
   function systemSsh(tab: TabId, session: OpenSession) {
+    const { workspace } = session;
     const id = liveHost(session);
     const tree = inventory.workspace?.tree;
     const host = id !== null && tree ? findHost(tree, id) : null;
-    if (!host) return undefined;
+    if (!host || workspace === null) return undefined;
     return async () => {
       await dismiss(tab);
       connect(
-        { kind: "systemSsh", id: host.id },
+        { kind: "systemSsh", workspace, id: host.id },
         host.name,
         `${host.name} (system ssh)`,
       );
@@ -2505,7 +2685,7 @@
       return;
     }
     try {
-      await sendSnippetTo(target, name);
+      await sendSnippetTo(workspaceHere(), target, name);
     } catch (error) {
       inventory.editError = `Cannot send ${name} to ${target.name}: ${error}`;
     }
@@ -2515,8 +2695,12 @@
   // details sheet on a session's host, or the password login after its
   // SSH agent did not work. Only for a host of the open workspace.
   void onMainWindowRequest(async (request) => {
+    const { workspace } = request;
+    // Asked before another workspace opened: its host of that id is
+    // another device (#518).
+    if (leftMeanwhile(workspace, request.record?.name ?? request.host)) return;
     const tree = inventory.workspace?.tree;
-    const host = tree ? findHost(tree, request.host) : null;
+    const host = tree && findHost(tree, request.host);
     if (!host) {
       inventory.editError = `${request.record?.name ?? "The session"}: its host is not in the open workspace.`;
       return;
@@ -2529,7 +2713,7 @@
     // here; that window closes its own tab.
     if (request.kind === "systemSsh") {
       connect(
-        { kind: "systemSsh", id: host.id },
+        { kind: "systemSsh", workspace, id: host.id },
         host.name,
         `${host.name} (system ssh)`,
       );
@@ -2543,13 +2727,15 @@
     }
     let username: string | null = null;
     try {
-      const login = await hostLogin(host.id, "ssh");
+      const login = await hostLogin(workspace, host.id, "ssh");
       if (login.kind === "profile") username = login.username;
     } catch {
       // The profiles cannot be read: log in by hand.
     }
+    if (leftMeanwhile(workspace, host.name)) return;
     await showConnectView({
       kind: "prompt",
+      workspace,
       host,
       protocol: "ssh",
       missingProfile: null,
@@ -2565,13 +2751,15 @@
    * lines go through the terminal's paste path, one by one. `group`:
    * whether it goes to the multi-send group, decided when it is first sent
    * (#123): a snippet begun outside the group stays the tab's, and one
-   * begun in it is the group's.
+   * begun in it is the group's. `workspace`: the one whose snippet it is,
+   * by its root, likewise.
    */
   async function sendSnippet(
     name: string,
     answers: Record<string, string> = {},
     tab: TabId | null = snippetTab,
     group: boolean = tab !== null && inGroup(tab),
+    workspace: WorkspaceRoot = workspaceHere(),
   ) {
     const session = tab === null ? undefined : sessions[tab];
     if (tab === null || !session || states[tab] !== "connected") {
@@ -2579,20 +2767,31 @@
       return;
     }
     if (group) {
-      await sendSnippetToGroup(name, answers, tab);
+      await sendSnippetToGroup(workspace, name, answers, tab);
       return;
     }
     const mark = keyMark();
     let expansion;
     try {
       // A host of another workspace gives no values: all are asked for.
-      expansion = await expandSnippet(name, liveHost(session), answers);
+      expansion = await expandSnippet(
+        workspace,
+        name,
+        liveHost(session),
+        answers,
+      );
     } catch (error) {
       inventory.editError = `Cannot send ${name}: ${error}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: false };
+      asking = {
+        tab,
+        name,
+        names: expansion.names,
+        group: false,
+        workspace,
+      };
       return;
     }
     if (expansion.kind === "steps") {
@@ -2601,7 +2800,7 @@
       // (`??` took the null for one, and every run said it could not start).
       const terminal = terminals[tab];
       const refused = terminal
-        ? await terminal.runSteps(name, answers)
+        ? await terminal.runSteps(workspace, name, answers)
         : "the session is no longer connected";
       if (refused) inventory.editError = `Cannot run ${name}: ${refused}.`;
       return;
@@ -2622,6 +2821,7 @@
    * through the group's paste path.
    */
   async function sendSnippetToGroup(
+    workspace: WorkspaceRoot,
     name: string,
     answers: Record<string, string>,
     tab: TabId,
@@ -2632,13 +2832,24 @@
     try {
       // Refused (called off) if the tab is no longer a member.
       receiving = await groupPaste.receiving(tab);
-      expansion = await expandForMembers(name, receiving.members, answers);
+      expansion = await expandForMembers(
+        workspace,
+        name,
+        receiving.members,
+        answers,
+      );
     } catch (error) {
       inventory.editError = `Cannot send ${name}: ${error}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: true };
+      asking = {
+        tab,
+        name,
+        names: expansion.names,
+        group: true,
+        workspace,
+      };
       return;
     }
     groupPaste.pasteEach(tab, receiving, expansion.texts);
@@ -2833,12 +3044,14 @@
     const busy =
       inventory.dialog ||
       inventory.palette ||
+      lostComments.current ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
       ftpPanel ||
       closingJumps.asked !== null ||
       switching ||
+      replacing ||
       adopting ||
       quitting ||
       closingFiles !== null ||
@@ -2900,34 +3113,38 @@
         data-side-view={sideView}
         bind:offsetWidth={shownLeft}
       >
-        {#if sideView === "hosts"}
-          <div class="hosts-area" class:under-sheet={detailsShown}>
-            <HostsView
-              onopen={() => (switcher = true)}
-              onconnect={prompt}
-              ondetails={showDetails}
+        <!-- Shown afresh for another workspace (#518): its forms, menus and
+             lists are for the one they were opened in. -->
+        {#key inventory.workspace?.root}
+          {#if sideView === "hosts"}
+            <div class="hosts-area" class:under-sheet={detailsShown}>
+              <HostsView
+                onopen={() => (switcher = true)}
+                onconnect={prompt}
+                ondetails={showDetails}
+              />
+            </div>
+            {#if detailsShown}
+              <DetailsSheet
+                {host}
+                {folder}
+                onconnect={prompt}
+                onclose={closeDetails}
+              />
+            {/if}
+          {:else if sideView === "snippets"}
+            <SnippetsView
+              target={snippetTarget}
+              onsend={(snippet) => void sendSnippetFromView(snippet)}
             />
-          </div>
-          {#if detailsShown}
-            <DetailsSheet
-              {host}
-              {folder}
-              onconnect={prompt}
-              onclose={closeDetails}
-            />
+          {:else if sideView === "jobs"}
+            <JobsSideView />
+          {:else if sideView === "credentials"}
+            <CredentialsView />
+          {:else}
+            <BackupsView />
           {/if}
-        {:else if sideView === "snippets"}
-          <SnippetsView
-            target={snippetTarget}
-            onsend={(snippet) => void sendSnippetFromView(snippet)}
-          />
-        {:else if sideView === "jobs"}
-          <JobsSideView />
-        {:else if sideView === "credentials"}
-          <CredentialsView />
-        {:else}
-          <BackupsView />
-        {/if}
+        {/key}
       </aside>
     {/if}
 
@@ -2987,6 +3204,7 @@
                 title={session.title}
                 address={session.address}
                 jumpHost={session.jumpHost}
+                workspace={session.workspace}
                 onsize={(size) => (sizes[tab] = size)}
                 role={roleOf(session)}
                 safety={safetyOf(session)}
@@ -3034,16 +3252,22 @@
               />
             {/if}
             {#if asking?.tab === tab}
-              {@const { name: snippet, names, group } = asking}
+              {@const { name: snippet, names, group, workspace } = asking}
               <SnippetVariables
                 {snippet}
                 target={group ? groupName() : session.name}
                 {names}
                 onsend={(answers) => {
                   // Read before clearing `asking`, which these come from.
-                  const send = { snippet, tab, group };
+                  const send = { snippet, tab, group, workspace };
                   asking = null;
-                  void sendSnippet(send.snippet, answers, send.tab, send.group);
+                  void sendSnippet(
+                    send.snippet,
+                    answers,
+                    send.tab,
+                    send.group,
+                    send.workspace,
+                  );
                 }}
                 oncancel={() => {
                   asking = null;
@@ -3155,12 +3379,17 @@
                 }}
               />
             {:else if item.view === "platforms" && inventory.workspace}
-              <Lazy
-                load={views.loadPlatforms}
-                props={{ onclose: () => closeViewTab(item.tab, true) }}
-              />
+              <!-- Its form is for this workspace's definitions (#518). -->
+              {#key inventory.workspace.root}
+                <Lazy
+                  load={views.loadPlatforms}
+                  props={{ onclose: () => closeViewTab(item.tab, true) }}
+                />
+              {/key}
             {:else if item.view === "highlights"}
-              <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+              {#key inventory.workspace?.root}
+                <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+              {/key}
             {:else if item.view === "enrich" && item.subject && inventory.workspace}
               <Lazy
                 load={views.loadEnrichReview}
@@ -3280,15 +3509,16 @@
             style:height="{connectRect.height}px"
           >
             {#if view.kind === "moved"}
-              {@const host = view.host}
-              {@const protocol = view.protocol}
-              {@const changes = view.changes}
-              {#key host.id}
+              {@const { workspace, host, protocol, changes } = view}
+              {#key `${workspace}\n${host.id}`}
                 <AddressCheck
                   {changes}
                   ongo={() =>
-                    void acceptLoginAddress({ host: host.id, changes }).then(
-                      () => prompt(host, protocol),
+                    void acceptLoginAddress(workspace, {
+                      host: host.id,
+                      changes,
+                    }).then(
+                      () => prompt(host, protocol, null, workspace),
                       (error) => {
                         inventory.editError = `The new address of ${host.name} could not be kept: ${error}`;
                         view = { kind: "quick" };
@@ -3298,21 +3528,21 @@
                 />
               {/key}
             {:else if view.kind === "prompt"}
-              {@const host = view.host}
-              {@const protocol = view.protocol}
-              {#key host.id}
+              {@const { workspace, host, protocol } = view}
+              {#key `${workspace}\n${host.id}`}
                 <CredentialsPrompt
+                  {workspace}
                   {host}
                   missingProfile={view.missingProfile}
                   fallback={view.fallback}
                   oncancel={() => (view = { kind: "quick" })}
                   onconnect={(credentials) =>
                     connect(
-                      { kind: "host", id: host.id, credentials },
+                      { kind: "host", workspace, id: host.id, credentials },
                       host.name,
                       `${credentials.username}@${host.name}`,
                     )}
-                  onprofile={() => prompt(host, protocol)}
+                  onprofile={() => prompt(host, protocol, null, workspace)}
                 />
               {/key}
             {:else if !inventory.workspace}
@@ -3328,6 +3558,7 @@
               <QuickConnect
                 {name}
                 jumpHosts={quickJumpHosts}
+                workspace={inventory.workspace.root}
                 onpalette={() => (inventory.palette = true)}
                 onconnect={quickConnect}
                 onserial={quickSerial}
@@ -3408,9 +3639,9 @@
   <SaveLayout
     taken={savedLayouts}
     error={saveLayoutError}
-    onsave={(name) => void saveLayoutAs(name)}
+    onsave={(name) => void saveLayoutAs(savingLayout ?? NO_WORKSPACE, name)}
     oncancel={() => {
-      savingLayout = false;
+      savingLayout = null;
       requestKeys();
     }}
   />
@@ -3447,6 +3678,7 @@
       >
     </JobNotice>
   {/if}
+  <LeftBehindNotice />
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>
@@ -3621,6 +3853,17 @@
   />
 {/if}
 
+{#if replacing}
+  {@const { layout, transfers, edits, decide } = replacing}
+  <ConfirmOpenLayout
+    {layout}
+    {transfers}
+    {edits}
+    onopen={() => decide(true)}
+    oncancel={() => decide(false)}
+  />
+{/if}
+
 {#if adopting}
   {@const { path, decide } = adopting}
   <ConfirmOpenFolder
@@ -3664,6 +3907,15 @@
       onclose={() => (inventory.dialog = null)}
     />
   {/key}
+{/if}
+
+{#if lostComments.current}
+  {@const { lost, answer } = lostComments.current}
+  <ConfirmLostComments
+    {lost}
+    onremove={() => answer(true)}
+    oncancel={() => answer(false)}
+  />
 {/if}
 
 <style>

@@ -145,7 +145,7 @@ async fn an_sftp_download_gives_the_local_file_the_devices_time() {
     let (_server, browsers, id, _events) = sftp(remote.path()).await;
 
     let mut added = browsers
-        .download(id, "/", vec!["running.cfg".into()], local.path())
+        .download(id, "/", vec!["running.cfg".into()], local.path(), &[])
         .unwrap();
     assert_done_keeping(last(added.remove(0).1).await);
 
@@ -172,7 +172,7 @@ async fn with_the_choice_off_the_new_file_has_the_time_of_the_transfer() {
     let mut up = browsers.upload(id, "/", vec![file]).unwrap();
     assert_done_keeping(last(up.remove(0).1).await);
     let mut down = browsers
-        .download(id, "/", vec!["b.cfg".into()], local.path())
+        .download(id, "/", vec!["b.cfg".into()], local.path(), &[])
         .unwrap();
     assert_done_keeping(last(down.remove(0).1).await);
 
@@ -208,7 +208,7 @@ async fn an_scp_upload_and_fetch_keep_the_time_when_asked() {
     let other = then - Duration::from_secs(3 * 24 * 3600);
     stamp(&remote.path().join("a.cfg"), other);
     let into = TempDir::new().unwrap();
-    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path()).unwrap();
+    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path(), false).unwrap();
     assert_done_keeping(last(watch).await);
     assert_eq!(
         seconds(&into.path().join("a.cfg")),
@@ -237,7 +237,7 @@ async fn over_scp_by_default_no_flag_is_sent_either_way() {
     let (_, watch) = browsers.send(id, file, "/a.cfg").unwrap();
     assert_done_keeping(last(watch).await);
     let into = TempDir::new().unwrap();
-    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path()).unwrap();
+    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path(), false).unwrap();
     assert_done_keeping(last(watch).await);
 
     assert!(
@@ -263,12 +263,12 @@ async fn fetch_after(preamble: &[u8]) -> (TransferState, TransferState, TempDir)
     server.scp_fetch_preamble(Some(preamble.to_vec()));
 
     let into = TempDir::new().unwrap();
-    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path()).unwrap();
+    let (_, watch) = browsers.fetch(id, "/a.cfg", into.path(), false).unwrap();
     let first = last(watch).await;
 
     server.scp_fetch_preamble(None);
     let again = TempDir::new().unwrap();
-    let (_, watch) = browsers.fetch(id, "/a.cfg", again.path()).unwrap();
+    let (_, watch) = browsers.fetch(id, "/a.cfg", again.path(), false).unwrap();
     let next = last(watch).await;
     assert_done_keeping(next.clone());
     assert_eq!(

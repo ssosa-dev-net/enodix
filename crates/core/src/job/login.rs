@@ -37,10 +37,12 @@ use tokio::sync::oneshot;
 use super::run::Allowed;
 use super::{given, BackupWork, EnableSecret, HostWork, PlannedHost, DEFAULT_COMMAND_TIMEOUT};
 use crate::approvals::{Approvals, LoginBackupKey};
-use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
+use crate::configs::{ConfigStore, GitOutcome, SaveOutcome, Shrunk};
 use crate::credentials::{HostLogin, Profiles};
 use crate::platform::PlatformInUse;
-use crate::session::{ConnectedSession, SessionId, SshTarget, WhenConnected};
+use crate::session::{
+    login_needing_person, ConnectedSession, Passphrases, SessionId, SshTarget, WhenConnected,
+};
 use crate::workspace::{HostId, Protocol, Workspace};
 
 /// How often a backup waiting for its question's answer looks whether its
@@ -82,7 +84,12 @@ pub enum LoginBackupOutcome {
     Started,
     /// The configuration changed (or is the host's first): kept as
     /// `version`.
-    Saved { version: String },
+    Saved {
+        version: String,
+        /// Set when it is far smaller than the version before it (#512).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shrunk: Option<Shrunk>,
+    },
     /// The configuration is the same as the latest version, `version`.
     Unchanged { version: String },
     /// No configuration was kept, for `reason`.
@@ -95,7 +102,7 @@ pub enum LoginBackupOutcome {
 impl From<SaveOutcome> for LoginBackupOutcome {
     fn from(outcome: SaveOutcome) -> Self {
         match outcome {
-            SaveOutcome::Saved { version } => Self::Saved { version },
+            SaveOutcome::Saved { version, shrunk } => Self::Saved { version, shrunk },
             SaveOutcome::Unchanged { version } => Self::Unchanged { version },
         }
     }
@@ -292,10 +299,9 @@ impl LoginBackup {
         // would. Whether a jump host's would is looked at when it runs: the
         // first session through one has just logged in to it (#125).
         let target = match login {
-            SessionLogin::Profile => profiles
-                .profile_target(id)
-                .ok()
-                .filter(|target| crate::session::login_needing_person(&target.auth).is_none()),
+            SessionLogin::Profile => profiles.profile_target(id).ok().filter(|target| {
+                login_needing_person(&target.auth, Passphrases::GivenHere).is_none()
+            }),
             SessionLogin::Typed => None,
         };
         let secrets = Arc::new(Mutex::new(Secrets {
@@ -325,12 +331,11 @@ impl LoginBackup {
             steps: None,
             error_patterns: None,
             pace: super::Pace::of(definition),
-            backup: Some(BackupWork {
+            backup: Some(BackupWork::of(
+                definition,
                 command,
-                ignored_lines: given(&definition.ignored_lines),
-                retention: super::retention_of(&host.settings),
-                secret_patterns: given(&definition.secret_patterns),
-            }),
+                super::retention_of(&host.settings),
+            )),
             napalm_driver: None,
             remote: None,
             fetch: None,
@@ -348,6 +353,7 @@ impl LoginBackup {
                 name: host.host.name.clone(),
                 address: host.host.address.clone(),
                 protocol: Some(Protocol::Ssh),
+                legacy_crypto: false,
                 tls: false,
                 serial_port: None,
                 logout: None,

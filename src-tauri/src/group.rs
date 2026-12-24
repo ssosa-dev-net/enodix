@@ -20,9 +20,15 @@
 //! the tab pasted in is no longer a member (`group_paste_check` lets the
 //! window close its question as soon as it sees the change).
 //!
+//! While a member still has lines of it to get, a key typed in any member
+//! stops it for all, and is sent to nobody (#536, `session_input`); a
+//! window says when a part ended early (`paste_part_over`), so that one
+//! does not count as still being sent.
+//!
 //! What is decided is the core's: the members and their order and the
 //! revision (`Windows::group_paste_members`), whether the paste may go and
 //! where each member's lines go (`Windows::group_paste_targets`), whether
+//! it is still being sent (`PasteGate::stop_for_key`), whether
 //! the group changed (`Windows::group_revision`), a member's safety
 //! (`SessionRecords::paste_safety`) and host (`SessionRecord::host_in`).
 
@@ -215,7 +221,12 @@ pub(super) fn group_paste_send(
                 mapped_key,
             },
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            // The members after this one get no lines: neither does anyone
+            // from now on, and no key is taken for its Stop (#536).
+            gate.stop(&token);
+            error.to_string()
+        })?;
     }
     Ok(())
 }

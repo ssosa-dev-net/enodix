@@ -1,0 +1,91 @@
+# Rules every change keeps
+
+What must stay true in the code, whatever a pull request changes. The review
+of each pull request checks these
+([Review of every pull request](releasing.md#review-of-every-pull-request-before-it-merges)).
+How to build, test and send a change is in
+[CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+## Where things go
+
+- **Behaviour lives in the core**, `crates/core`. The Tauri shell
+  (`src-tauri`) and the headless binary (`crates/cli`) are thin adapters over
+  its public API, and the interface (`src`) only renders. The one exception is
+  the Nornir mapping of the Python package (`python`).
+- **The core runs on Windows and Linux.** Code for one system is behind
+  `cfg(windows)`, `cfg(unix)` or `cfg(target_os = "linux")`.
+- **The arguments and JSON output of `enodix-cli` are a contract**
+  (`"format": 1`) that the Python package and people's scripts build on. If a
+  breaking change cannot be avoided, `python/` changes with it.
+- **The app's name is set in one place**, `productName` in
+  `src-tauri/tauri.conf.json`. New code asks for it (the shell's `app_name`)
+  and does not write it out.
+- **Styles use the design tokens** of `src/app.css`: no raw colours or
+  spacing made up for one component.
+- **New calls from the interface to the shell go in helpers** in `src/lib/*.ts`, not
+  from a component directly.
+
+## Sessions and logins
+
+- **Whoever reads a session's output acknowledges it**
+  (`SessionManager::acknowledge`), or reading from the device stops. The output
+  goes to the interface over a Tauri `Channel`, never as events.
+- **An SSH connection to a saved host starts from `Profiles::profile_target` or
+  `Profiles::prompted_target`**, never from the host's address alone: they add
+  its jump hosts and its proxy. A tab that runs the system's `ssh` client is
+  the exception (`crates/core/src/session/system_ssh.rs`).
+- **What an administrator can forbid asks the policy first**
+  (`policy::in_force()`, `crates/core/src/policy.rs`): outdated algorithms and
+  the update check, today.
+- **Secrets stay out of logs and error messages**, and out of environment
+  variables, command lines and temporary files. This holds for passwords, keys
+  and the approval the app hands out (`crates/cli` and `python` pass that on
+  standard input). A script job's token in `ENODIX_AGENT_TOKEN` is only for
+  asking the app with, and is no approval.
+- **The Python package gives an SSH login only to a plugin that checks the host
+  key**, and only when the app trusts a key for that host. The one way around
+  it is `allow_unchecked_host_keys`, which the user sets. A host behind a proxy
+  is never connected to directly instead.
+
+## What is sent to a device
+
+- **Every paste, and every snippet with text, goes through `pasteText`** in
+  `src/lib/TerminalSession.svelte`, one sent by a key too. One for several
+  sessions at once goes through `src/lib/groupPaste.ts`. That is where the
+  questions about production hosts, several lines and guarded commands are
+  asked.
+- **A snippet with steps is run by the core** (`crates/core/src/steps.rs`),
+  which has its own checks. Its lines are never sent any other way.
+- **What a script sends to an open session is checked by the core** as a paste
+  is (`crates/core/src/script_sessions.rs`).
+
+## The shell
+
+- **Never lock the workspace twice.** While a function holds
+  `shell.workspace()`, it calls nothing that takes that lock: the second call
+  never returns. `src-tauri/src/tests/workspace_lock.rs` looks for it.
+
+## Tests
+
+- **They check what a user would see**, through the core's public API, with
+  the servers of `crates/core/tests/support` and no mocks of internals.
+- **They leave the computer alone**: not the user's SSH agent, not a real
+  serial port, and in the keychain only entries under a random `enodix-test-`
+  prefix. The containerlab suite, which you start yourself, may use the agent.
+- **A changed or new screen has its steps in the smoke test**
+  (`scripts/smoke.mjs`), in the same pull request.
+
+## Dependencies
+
+- **`russh` and `russh-sftp` are pinned to exact versions** and move together,
+  in a pull request of their own.
+- **TLS is `rustls`.** Nothing that needs OpenSSL to build is added.
+- **`python/constraints.txt` is written by `npm run python:pins`** from
+  `python/constraints.in`, never by hand.
+
+## Documents
+
+- **A document or comment names only documents that are in the repository.**
+  `npm run docs:check` fails otherwise.
+- **The user guide follows the change**, `docs/guide/interface.md` too when a
+  feature moves or is renamed.

@@ -64,6 +64,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # YAML for workspace files; maintained fork of the deprecated serde_yaml.
 serde_norway = "0.9"
+# The parser below it, which also says where in the file each value stands,
+# so that a save changes only the lines edited (#533).
+unsafe-libyaml-norway = "0.2"
 serialport = "4"
 # TCP keepalive on telnet sockets (#133): its time, interval and count per
 # socket (`all` has the count); already in the tree through tokio.
@@ -163,6 +166,9 @@ signature = "3"
 # The certificates of the in-process TLS telnet device (#133), made at run
 # time: a test authority, device certificates it signs, self-signed ones.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+# The RSA keys of its old certificates, of a size `ring` neither makes nor
+# signs with (#498). Already in the tree through russh.
+rsa = "0.10"
 
 # Items written by another program, or before the app's attribute, in the
 # keychain tests (#97): the same crate the store uses.

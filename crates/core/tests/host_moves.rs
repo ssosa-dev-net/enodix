@@ -22,7 +22,9 @@ use enodix_core::session::{
     Transport,
 };
 use enodix_core::workspace::{HostId, HostMove, Workspace};
-use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
+use support::{
+    log_begun, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME,
+};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -177,7 +179,7 @@ fn renaming_a_jump_host_rewrites_the_settings_that_name_it_and_nothing_else() {
     );
     assert_eq!(
         read(&root, "Sites/Madrid/r2.yaml"),
-        R2.replace("'Bastion.yaml'", "gw.yaml")
+        R2.replace("Bastion.yaml", "gw.yaml")
     );
     untouched_but(
         &root,
@@ -326,7 +328,7 @@ Mid:
 }
 
 #[test]
-fn a_reference_on_no_line_of_its_own_is_rewritten_with_the_whole_file() {
+fn a_reference_on_no_line_of_its_own_is_rewritten_too() {
     let mut files = lab_files();
     files.push((
         "Lab/flow.yaml",
@@ -339,7 +341,7 @@ fn a_reference_on_no_line_of_its_own_is_rewritten_with_the_whole_file() {
     assert!(moved.rewritten.contains(&"Lab/flow.yaml".to_string()));
     assert_eq!(
         read(&root, "Lab/flow.yaml"),
-        "address: 10.2.0.3\njump_host: gw.yaml\n"
+        "{address: 10.2.0.3, jump_host: gw.yaml}\n"
     );
     assert_eq!(chain(&workspace, "Lab/flow.yaml"), ["gw.yaml"]);
 }
@@ -650,6 +652,7 @@ async fn a_session_open_during_the_rename_carries_on_logging_in_the_new_place() 
     manager.write(session, b"lines 1\r".to_vec()).unwrap();
     output_ending_with(&mut events, PROMPT).await;
     let old_folder = kept.logs.host_folder(&workspace, &old).unwrap();
+    log_begun(&old_folder).await;
     let workspace_before = workspace.clone();
 
     let moved = workspace.rename_host(&old, "edge-1").unwrap();

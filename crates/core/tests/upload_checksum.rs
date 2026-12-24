@@ -2,7 +2,8 @@
 //! server answering checksum commands: the Files tab over SFTP and over
 //! SCP, and the file job. Verified, failed (the checksum differs), not
 //! verified (the device's error, no checksum to read, a command that would
-//! not run), switched off per host and per folder, the path quoted as SCP
+//! not run), a failed one never counted as sent nor copied back (#522: the
+//! temporary name, the file job run again, Synchronise), switched off per host and per folder, the path quoted as SCP
 //! quotes it, what each built-in platform runs and how its answer is read,
 //! the definition's keys and digest, and pre-flight.
 
@@ -16,14 +17,14 @@ use enodix_core::approvals::{Approvals, KeptApprovals};
 use enodix_core::credentials::{MemoryStore, Profiles};
 use enodix_core::files::{
     command_line, follow, parse_checksum, Algorithm, BrowserEvent, BrowserId, FileBrowsers,
-    TransferState, TransferWatch, UploadCheck, Verification,
+    SyncMode, SyncPlan, SyncReason, TransferState, TransferWatch, UploadCheck, Verification,
 };
 use enodix_core::job::{
     self, HostState, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
     UploadVerification,
 };
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
-use enodix_core::session::{AgentApprovals, RemoteForwardApprovals};
+use enodix_core::session::{AgentApprovals, HostKeyDecision, RemoteForwardApprovals};
 use enodix_core::workspace::{HostId, Workspace};
 use sha2::Digest;
 use support::checksum::{Answer, Format};
@@ -119,6 +120,17 @@ fn checks(server: &TestSshServer) -> Vec<String> {
         .collect()
 }
 
+/// `command`, which asks about the temporary name of an upload
+/// (`/.a.bin.part-0123456789`), as it would ask about the file itself.
+fn of_the_file(command: &str) -> String {
+    let (before, rest) = command
+        .split_once("/.")
+        .unwrap_or_else(|| panic!("not a temporary name: {command}"));
+    let (name, token) = rest.split_once(".part-").expect("a temporary name");
+    assert!(token[..10].chars().all(|c| c.is_ascii_hexdigit()));
+    format!("{before}/{name}{}", &token[10..])
+}
+
 const BYTES: &[u8] = b"hostname r1\nend\n";
 
 #[tokio::test]
@@ -176,7 +188,9 @@ async fn each_built_in_platform_runs_its_own_command_and_reads_its_own_answer() 
             }
             other => panic!("{platform}: expected done, got {other:?}"),
         }
-        assert_eq!(checks(&server), [command], "{platform}");
+        // Under its temporary name, before it gets its own (#522).
+        let ran: Vec<String> = checks(&server).iter().map(|c| of_the_file(c)).collect();
+        assert_eq!(ran, [command], "{platform}");
     }
 }
 
@@ -231,13 +245,603 @@ async fn a_checksum_that_differs_fails_the_transfer_with_both_values() {
             let first = if sent.starts_with('0') { '1' } else { '0' };
             let device = format!("{first}{}", &sent[1..]);
             assert!(reason.contains(&device), "the device's value: {reason}");
-            assert!(partial.contains("on the device"), "{partial}");
+            assert!(partial.contains("removed from the device"), "{partial}");
             assert!(!resumable);
         }
         other => panic!("expected failed, got {other:?}"),
     }
-    // What was sent is left where it was put.
+    // It never got the file's name, and nothing is left of it (#522).
+    assert_eq!(listed(remote.path()), [""; 0]);
+}
+
+/// The names in `folder`, hidden ones too.
+fn listed(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Sends `bytes` over the file `name` of the device.
+async fn send_over(
+    browsers: &FileBrowsers,
+    id: BrowserId,
+    name: &str,
+    bytes: &[u8],
+) -> (enodix_core::files::TransferId, TransferWatch, TempDir) {
+    let local = TempDir::new().unwrap();
+    fs::write(local.path().join(name), bytes).unwrap();
+    let (added, watch) = browsers
+        .send(id, local.path().join(name), &format!("/{name}"))
+        .unwrap();
+    (added.id, watch, local)
+}
+
+/// #522: the file that was there stays while the new one is checked, and
+/// when the check fails.
+#[tokio::test]
+async fn a_checksum_that_differs_leaves_the_file_that_was_there() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("a.bin"), b"the old file\n").unwrap();
+    let check = UploadCheck::of(Some(&built_in("eos")), true);
+    let (_server, browsers, id, _events) =
+        connected(remote.path(), Answer::Wrong(Format::Coreutils), check).await;
+    let (_, watch, _local) = send_over(&browsers, id, "a.bin", BYTES).await;
+    match last(watch).await {
+        TransferState::Failed { checksum, .. } => assert!(checksum.is_some()),
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(listed(remote.path()), ["a.bin"]);
+    let kept = fs::read(remote.path().join("a.bin")).unwrap();
+    assert_eq!(kept, b"the old file\n");
+}
+
+/// #522: cancelled while the device works the checksum out, the new file
+/// does not get the name; what was sent is kept to go on from, as for any
+/// transfer of the tab.
+#[tokio::test]
+async fn an_upload_cancelled_while_it_is_checked_is_not_put_in_place() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("a.bin"), b"the old file\n").unwrap();
+    let check = UploadCheck::of(Some(&built_in("eos")), true);
+    let (server, browsers, id, _events) = connected(remote.path(), Answer::Silent, check).await;
+    let (transfer, watch, _local) = send_over(&browsers, id, "a.bin", BYTES).await;
+    tokio::time::timeout(WAIT, async {
+        while checks(&server).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the check starts");
+    browsers.cancel_transfer(transfer);
+    match last(watch).await {
+        TransferState::Cancelled { resumable, .. } => assert!(resumable),
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+    let kept = fs::read(remote.path().join("a.bin")).unwrap();
+    assert_eq!(kept, b"the old file\n");
+
+    server.serve_checksums(remote.path(), Answer::Correct(Format::Coreutils));
+    let (_, watch) = browsers.resume(transfer).unwrap();
+    match last(watch).await {
+        TransferState::Done { verification, .. } => assert!(
+            matches!(verification, Verification::Verified { .. }),
+            "{verification:?}"
+        ),
+        other => panic!("expected done, got {other:?}"),
+    }
+    assert_eq!(listed(remote.path()), ["a.bin"]);
     assert_eq!(fs::read(remote.path().join("a.bin")).unwrap(), BYTES);
+}
+
+/// #522: a device whose command cannot open the temporary name is asked
+/// again about the file once it is in place, so it stays as verified as it
+/// was.
+#[tokio::test]
+async fn a_device_that_cannot_read_the_temporary_name_is_asked_about_the_file() {
+    for good in [true, false] {
+        let remote = TempDir::new().unwrap();
+        let check = UploadCheck::of(Some(&built_in("eos")), true);
+        let answer = match good {
+            true => Answer::NotHidden(Format::Coreutils),
+            false => Answer::NotHiddenWrong(Format::Coreutils),
+        };
+        let (server, browsers, id, _events) = connected(remote.path(), answer, check).await;
+        match (good, upload(&browsers, id, "a.bin", BYTES).await) {
+            (true, TransferState::Done { verification, .. }) => assert!(
+                matches!(verification, Verification::Verified { .. }),
+                "{verification:?}"
+            ),
+            (false, TransferState::Failed { partial, .. }) => {
+                assert_eq!(partial, "the file as it was sent is on the device")
+            }
+            (_, other) => panic!("good {good}: {other:?}"),
+        }
+        let ran = checks(&server);
+        assert_eq!(ran.len(), 2, "{ran:?}");
+        assert_eq!(of_the_file(&ran[0]), "bash sha256sum /a.bin");
+        assert_eq!(ran[1], "bash sha256sum /a.bin");
+        assert_eq!(listed(remote.path()), ["a.bin"]);
+    }
+}
+
+/// #522: a file whose upload failed its checksum where it could only be
+/// written to its own name. Synchronise never brings it back: not both ways
+/// (its time is the newer one), not as a mirror down, not once the local
+/// file is gone, not from a plan made before. It is sent again, and is a
+/// file like any other once that went through.
+#[tokio::test]
+async fn synchronise_never_copies_back_a_file_whose_upload_failed_its_checksum() {
+    for keep_times in [true, false] {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let good = local.path().join("a.bin");
+        fs::write(&good, BYTES).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&good)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(5000))
+            .unwrap();
+        let check = UploadCheck::of(Some(&built_in("eos")), true);
+        let (server, browsers, id, _events) =
+            connected(remote.path(), Answer::Wrong(Format::Coreutils), check).await;
+        server.sftp_quirks().refuse_rename();
+        browsers.set_keep_times(id, keep_times);
+        // A plan from before the upload, that would fetch the file.
+        fs::write(remote.path().join("a.bin"), vec![b'x'; BYTES.len()]).unwrap();
+        let sync = |mode| browsers.plan_sync(id, local.path(), "/", mode, false);
+        let before = sync(SyncMode::Both).await.unwrap();
+        assert_eq!(before.down_count, 1, "{before:?}");
+        fs::remove_file(remote.path().join("a.bin")).unwrap();
+
+        let (_, watch) = browsers.send(id, good.clone(), "/a.bin").unwrap();
+        match last(watch).await {
+            TransferState::Failed { partial, .. } => {
+                assert_eq!(partial, "the file as it was sent is on the device")
+            }
+            other => panic!("expected failed, got {other:?}"),
+        }
+        // The bytes it damaged.
+        let on_device = remote.path().join("a.bin");
+        let time = fs::metadata(&on_device).unwrap().modified().unwrap();
+        fs::write(&on_device, vec![b'x'; BYTES.len()]).unwrap();
+        let written = fs::OpenOptions::new().write(true).open(&on_device).unwrap();
+        written.set_modified(time).unwrap();
+
+        let (started, _) = browsers
+            .start_sync(before.id, false, false, false)
+            .await
+            .unwrap();
+        let summary = browsers.folder_summary(started.run).await.unwrap();
+        assert_eq!((summary.done, summary.skipped_count), (0, 1), "{summary:?}");
+        assert_eq!(fs::read(&good).unwrap(), BYTES);
+
+        let left_alone = |plan: &SyncPlan| {
+            assert_eq!((plan.down_count, plan.up_count, plan.same), (0, 0, 0));
+            assert_eq!(plan.skipped.len(), 1, "{plan:?}");
+            let reason = &plan.skipped[0].reason;
+            assert!(reason.contains("failed its checksum"), "{reason}");
+        };
+        left_alone(&sync(SyncMode::Down).await.unwrap());
+        let up = sync(SyncMode::Up).await.unwrap();
+        assert_eq!((up.up_count, up.down_count), (1, 0));
+        assert_eq!(up.up[0].reason, SyncReason::FailedCheck);
+
+        // Another time on the device: written since, by nobody knows whom.
+        let since = std::time::SystemTime::now() - Duration::from_secs(1000);
+        written.set_modified(since).unwrap();
+        left_alone(&sync(SyncMode::Both).await.unwrap());
+        written.set_modified(time).unwrap();
+
+        // Gone here: still not fetched.
+        let aside = TempDir::new().unwrap();
+        fs::rename(&good, aside.path().join("a.bin")).unwrap();
+        left_alone(&sync(SyncMode::Both).await.unwrap());
+        left_alone(&sync(SyncMode::Down).await.unwrap());
+        fs::rename(aside.path().join("a.bin"), &good).unwrap();
+
+        // Both ways sends it again: over it, as the device cannot rename.
+        server.serve_checksums(remote.path(), Answer::Correct(Format::Coreutils));
+        let both = sync(SyncMode::Both).await.unwrap();
+        assert_eq!((both.up_count, both.down_count), (1, 0), "{both:?}");
+        assert_eq!(both.up[0].reason, SyncReason::FailedCheck);
+        let (started, _) = browsers
+            .start_sync(both.id, false, false, false)
+            .await
+            .unwrap();
+        let summary = browsers.folder_summary(started.run).await.unwrap();
+        assert_eq!(summary.done, 1, "{summary:?}");
+        assert_eq!(fs::read(&on_device).unwrap(), BYTES);
+        assert_eq!(sync(SyncMode::Both).await.unwrap().same, 1);
+    }
+}
+
+/// A device that cannot rename, so that an upload has its own name before it
+/// is checked, a Files tab on it, and a local folder with an older `a.bin`
+/// to synchronise with its `/`.
+struct Direct {
+    server: TestSshServer,
+    remote: TempDir,
+    local: TempDir,
+    browsers: FileBrowsers,
+    id: BrowserId,
+    _events: UnboundedReceiver<BrowserEvent>,
+}
+
+impl Direct {
+    async fn new(answer: Answer, bytes: &[u8]) -> Self {
+        let remote = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let check = UploadCheck::of(Some(&built_in("eos")), true);
+        let (server, browsers, id, _events) = connected(remote.path(), answer, check).await;
+        server.sftp_quirks().refuse_rename();
+        browsers.set_keep_times(id, false);
+        let device = Self {
+            server,
+            remote,
+            local,
+            browsers,
+            id,
+            _events,
+        };
+        fs::write(device.here(), bytes).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(5000);
+        let file = fs::OpenOptions::new().write(true).open(device.here());
+        file.unwrap().set_modified(old).unwrap();
+        device
+    }
+
+    fn answer(&self, answer: Answer) {
+        self.server.serve_checksums(self.remote.path(), answer);
+    }
+
+    fn here(&self) -> std::path::PathBuf {
+        self.local.path().join("a.bin")
+    }
+
+    fn there(&self) -> std::path::PathBuf {
+        self.remote.path().join("a.bin")
+    }
+
+    /// Sends `a.bin`, over the one on the device if there is one.
+    fn send(&self) -> (enodix_core::files::TransferId, TransferWatch) {
+        let sent = self.browsers.send_in_place(self.id, self.here(), "/a.bin");
+        let (added, watch) = sent.unwrap();
+        (added.id, watch)
+    }
+
+    async fn plan(&self, mode: SyncMode) -> SyncPlan {
+        let plan = self
+            .browsers
+            .plan_sync(self.id, self.local.path(), "/", mode, false);
+        plan.await.unwrap()
+    }
+
+    /// A plan made before the upload, that fetches `a.bin` from the device,
+    /// where one of `size` bytes was.
+    async fn plan_that_fetches(&self, size: usize) -> SyncPlan {
+        fs::write(self.there(), vec![b'x'; size]).unwrap();
+        let plan = self.plan(SyncMode::Both).await;
+        assert_eq!((plan.down_count, plan.skipped_count), (1, 0), "{plan:?}");
+        plan
+    }
+
+    /// Waits until the device was asked for `count` checksums in all.
+    async fn asked(&self, count: usize) {
+        tokio::time::timeout(WAIT, async {
+            while checks(&self.server).len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the check starts");
+    }
+
+    /// The plan `plan` run: how many files it copied, and why it left some.
+    async fn run(&self, plan: SyncPlan) -> (usize, Vec<String>) {
+        let started = self.browsers.start_sync(plan.id, false, false, false);
+        let run = started.await.unwrap().0.run;
+        let summary = self.browsers.folder_summary(run).await.unwrap();
+        assert_eq!(summary.failed_count, 0, "{summary:?}");
+        let skipped = summary.skipped.into_iter().map(|skipped| skipped.reason);
+        (summary.done, skipped.collect())
+    }
+
+    /// Asserts that `a.bin` is left alone in `mode`, and that `words` say why.
+    async fn left_alone(&self, mode: SyncMode, words: &str) {
+        let plan = self.plan(mode).await;
+        let copied = (plan.down_count, plan.up_count, plan.same);
+        assert_eq!(copied, (0, 0, 0), "{plan:?}");
+        assert_eq!(plan.skipped.len(), 1, "{plan:?}");
+        assert!(plan.skipped[0].reason.contains(words), "{plan:?}");
+    }
+
+    /// Asserts that `a.bin` would be sent again in `mode`.
+    async fn sent_again(&self, mode: SyncMode) {
+        let plan = self.plan(mode).await;
+        assert_eq!((plan.down_count, plan.up_count), (0, 1), "{plan:?}");
+        assert_eq!(plan.up[0].reason, SyncReason::FailedCheck);
+    }
+}
+
+const FAILED: &str = "last upload failed its checksum";
+const CHECKING: &str = "is still being checked";
+
+/// #522: while the device works out the checksum of a file that has its name
+/// already, nobody knows whether it is good: Synchronise leaves it alone, in
+/// every direction and from a plan made before.
+#[tokio::test]
+async fn a_file_whose_upload_is_being_checked_is_left_alone() {
+    let device = Direct::new(Answer::Silent, BYTES).await;
+    let before = device.plan_that_fetches(BYTES.len()).await;
+    let (transfer, watch) = device.send();
+    device.asked(1).await;
+
+    let (copied, skipped) = device.run(before).await;
+    assert_eq!((copied, skipped.len()), (0, 1), "{skipped:?}");
+    assert!(skipped[0].contains(CHECKING), "{skipped:?}");
+    for mode in [SyncMode::Both, SyncMode::Down, SyncMode::Up] {
+        device.left_alone(mode, CHECKING).await;
+    }
+    let aside = device.local.path().with_extension("aside");
+    fs::rename(device.here(), &aside).unwrap();
+    device.left_alone(SyncMode::Down, CHECKING).await;
+    fs::rename(&aside, device.here()).unwrap();
+
+    // Nor does a file job that cannot check it count it as there.
+    let temp = TempDir::new().unwrap();
+    let host = host_file(&device.server, "checked", "verify_uploads: off\n");
+    let files = [
+        ("_platforms.yaml", PLATFORMS.to_string()),
+        ("Site/r1.yaml", host),
+    ];
+    let workspace = make_workspace(&temp, &files);
+    let job = plan_with(&workspace, "/", &device.here(), false);
+    match &run_job(&workspace, job).await.hosts[0].state {
+        HostState::Failed { reason } => {
+            assert!(reason.contains("never checked to its end"), "{reason}")
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+
+    // The check is cut short: a file like any other that was not verified.
+    device.browsers.cancel_transfer(transfer);
+    match last(watch).await {
+        TransferState::Done { verification, .. } => assert!(
+            matches!(verification, Verification::NotVerified { .. }),
+            "{verification:?}"
+        ),
+        other => panic!("expected done, got {other:?}"),
+    }
+    assert_eq!(device.plan(SyncMode::Down).await.skipped_count, 0);
+}
+
+/// #522: a copy that waited in the list, or was half-way, while the upload
+/// failed its check: it is not put in place.
+#[tokio::test]
+async fn a_copy_started_before_the_upload_failed_its_check_is_not_put_in_place() {
+    // In the list behind the upload.
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), BYTES).await;
+    let before = device.plan_that_fetches(BYTES.len()).await;
+    device.browsers.set_parallel(device.id, 1);
+    device.server.sftp_quirks().hold_from(0);
+    let (_, watch) = device.send();
+    let running = device.run(before);
+    tokio::pin!(running);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut running).await;
+    assert!(waited.is_err(), "the copy waits for the upload");
+    device.server.sftp_quirks().release();
+    let (copied, skipped) = running.await;
+    assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+    assert_eq!((copied, skipped.len()), (0, 1), "{skipped:?}");
+    assert!(skipped[0].contains(FAILED), "{skipped:?}");
+    assert_eq!(fs::read(device.here()).unwrap(), BYTES);
+
+    // Under way when another tab sends the file.
+    let bytes = vec![b'g'; 100_000];
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), &bytes).await;
+    let (other, mut events) = device.browsers.open_checking(
+        "r2",
+        device.server.target(),
+        known_hosts(),
+        Some("/".into()),
+        None,
+        UploadCheck::of(Some(&built_in("eos")), true),
+        Vec::new(),
+    );
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::Connected { .. }
+    ));
+    let before = device.plan_that_fetches(bytes.len()).await;
+    device.server.sftp_quirks().throttle(30_000);
+    let running = device.run(before);
+    tokio::pin!(running);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut running).await;
+    assert!(waited.is_err(), "the copy is under way");
+    device.server.sftp_quirks().throttle(1_000_000_000);
+    let sent = device
+        .browsers
+        .send_in_place(other, device.here(), "/a.bin")
+        .unwrap();
+    assert!(matches!(last(sent.1).await, TransferState::Failed { .. }));
+    let (copied, skipped) = running.await;
+    assert_eq!((copied, skipped.len()), (0, 1), "{skipped:?}");
+    assert!(skipped[0].contains(FAILED), "{skipped:?}");
+    assert_eq!(fs::read(device.here()).unwrap(), bytes);
+    assert_eq!(listed(device.local.path()), ["a.bin"], "no part is left");
+}
+
+/// #522: a damaged file that is sent again stays known as damaged until that
+/// went through: not when it is cut half-way (another size is no better), nor
+/// when its check is cut short.
+#[tokio::test]
+async fn a_damaged_file_stays_known_until_it_is_sent_again_and_checked() {
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), &vec![b'g'; 600_000]).await;
+    let (_, watch) = device.send();
+    assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+    device.sent_again(SyncMode::Both).await;
+
+    device.server.sftp_quirks().full_after(300_000);
+    device.server.sftp_quirks().refuse_remove();
+    let (_, watch) = device.send();
+    assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+    let left = fs::metadata(device.there()).unwrap().len();
+    assert!(left < 600_000, "{left} bytes there");
+    device.left_alone(SyncMode::Both, FAILED).await;
+    device.left_alone(SyncMode::Down, FAILED).await;
+    device.sent_again(SyncMode::Up).await;
+
+    // Synchronise sends it over what is left, on a device that gives no
+    // checksum: still not known to be good, and still as it was left.
+    device.server.sftp_quirks().full_after(u64::MAX);
+    device.server.sftp_quirks().remove_again();
+    device.answer(Answer::NoChecksum);
+    for mode in [SyncMode::Up, SyncMode::Both] {
+        let plan = device.plan(mode).await;
+        assert_eq!(device.run(plan).await, (1, Vec::new()));
+        assert_eq!(fs::metadata(device.there()).unwrap().len(), 600_000);
+        device.left_alone(SyncMode::Down, FAILED).await;
+        device.sent_again(SyncMode::Both).await;
+    }
+
+    device.answer(Answer::Silent);
+    let asked = checks(&device.server).len();
+    let (transfer, watch) = device.send();
+    device.asked(asked + 1).await;
+    device.browsers.cancel_transfer(transfer);
+    assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    device.left_alone(SyncMode::Down, FAILED).await;
+    device.sent_again(SyncMode::Both).await;
+
+    device.answer(Answer::Correct(Format::Coreutils));
+    let (_, watch) = device.send();
+    assert!(matches!(last(watch).await, TransferState::Done { .. }));
+    assert_eq!(device.plan(SyncMode::Down).await.skipped_count, 0);
+}
+
+/// #522: a damaged file deleted on the device, in the Files tab or by
+/// Synchronise, is gone: another one of its name is a file like any other.
+#[tokio::test]
+async fn a_damaged_file_deleted_on_the_device_is_forgotten() {
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), BYTES).await;
+    for by_hand in [true, false] {
+        let (_, watch) = device.send();
+        assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+        device.left_alone(SyncMode::Down, FAILED).await;
+        let (browsers, id) = (&device.browsers, device.id);
+        if by_hand {
+            let kind = enodix_core::files::EntryKind::File;
+            browsers.delete(id, "/", "a.bin", kind).await.unwrap();
+        } else {
+            let empty = TempDir::new().unwrap();
+            let plan = browsers.plan_sync(id, empty.path(), "/", SyncMode::Up, true);
+            let plan = plan.await.unwrap();
+            assert_eq!(plan.delete_count, 1, "{plan:?}");
+            let started = browsers.start_sync(plan.id, false, true, false).await;
+            let run = started.unwrap().0.run;
+            let summary = browsers.folder_summary(run).await.unwrap();
+            assert_eq!(summary.deleted, 1, "{summary:?}");
+        }
+        assert!(!device.there().exists());
+        device.plan_that_fetches(BYTES.len()).await;
+        fs::remove_file(device.there()).unwrap();
+    }
+}
+
+/// #522: a link to a damaged file is not the file: deleting it leaves the
+/// file there, and known.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deleted_link_to_a_damaged_file_leaves_it_known() {
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), BYTES).await;
+    let (_, watch) = device.send();
+    assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+    let link = device.remote.path().join("latest.bin");
+    std::os::unix::fs::symlink(device.there(), &link).unwrap();
+    let kind = enodix_core::files::EntryKind::Link;
+    let deleted = device.browsers.delete(device.id, "/", "latest.bin", kind);
+    deleted.await.unwrap();
+    assert!(!link.exists() && device.there().exists());
+    device.left_alone(SyncMode::Down, FAILED).await;
+}
+
+/// #522: a connection lost while the device works out the checksum says so,
+/// and how to do without. The copy is kept, not put in place.
+#[tokio::test]
+async fn a_connection_lost_during_the_check_says_what_it_was_doing() {
+    let remote = TempDir::new().unwrap();
+    let check = UploadCheck::of(Some(&built_in("eos")), true);
+    let (server, browsers, id, _events) = connected(remote.path(), Answer::Silent, check).await;
+    let (_, watch, _local) = send_over(&browsers, id, "a.bin", BYTES).await;
+    tokio::time::timeout(WAIT, async {
+        while checks(&server).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the check starts");
+    server.sever_connections();
+    match last(watch).await {
+        TransferState::Failed {
+            reason, resumable, ..
+        } => {
+            assert!(reason.contains("worked out the checksum"), "{reason}");
+            assert!(reason.contains("Check uploads on the device"), "{reason}");
+            assert!(resumable);
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert!(!remote.path().join("a.bin").exists());
+}
+
+/// #522: a damaged file that cannot be noted is said to be so, and without
+/// the notes nothing is compared.
+#[tokio::test]
+async fn a_damaged_file_that_cannot_be_noted_is_said() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    // A folder where the notes would be.
+    fs::create_dir(data.path().join("failed_uploads")).unwrap();
+    let server = TestSshServer::start().await;
+    server.serve_sftp(remote.path());
+    server.serve_checksums(remote.path(), Answer::Wrong(Format::Coreutils));
+    server.sftp_quirks().refuse_rename();
+    let _ = known_hosts();
+    let hosts = enodix_core::known_hosts::KnownHosts::in_data_folder(data.path());
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = browsers.open_checking(
+        HOST,
+        server.target(),
+        hosts,
+        Some("/".into()),
+        None,
+        UploadCheck::of(Some(&built_in("eos")), true),
+        Vec::new(),
+    );
+    loop {
+        match next(&mut events).await {
+            BrowserEvent::Connected { .. } => break,
+            BrowserEvent::HostKey { .. } => {
+                browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
+            }
+            other => panic!("expected a listing, got {other:?}"),
+        }
+    }
+    match upload(&browsers, id, "a.bin", BYTES).await {
+        TransferState::Failed { partial, .. } => {
+            assert!(partial.contains("could not be noted"), "{partial}");
+            assert!(partial.contains("do not copy it back"), "{partial}");
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    let plan = browsers.plan_sync(id, local.path(), "/", SyncMode::Down, false);
+    let refused = plan.await.unwrap_err().to_string();
+    assert!(refused.contains("nothing is compared"), "{refused}");
 }
 
 #[tokio::test]
@@ -334,7 +938,9 @@ async fn only_a_bare_safe_path_goes_into_the_command_and_any_other_is_not_checke
         }
         other => panic!("expected done, got {other:?}"),
     }
-    assert_eq!(checks(&server), ["bash sha256sum /ok.bin"]);
+    let ran = checks(&server);
+    assert_eq!(ran.len(), 1);
+    assert_eq!(of_the_file(&ran[0]), "bash sha256sum /ok.bin");
 }
 
 #[tokio::test]
@@ -350,7 +956,9 @@ async fn frr_checks_a_shell_login_and_a_vtysh_login_is_not_verified() {
         ),
         other => panic!("expected done, got {other:?}"),
     }
-    assert_eq!(checks(&server), ["sha256sum /a.bin"]);
+    let ran = checks(&server);
+    assert_eq!(ran.len(), 1);
+    assert_eq!(of_the_file(&ran[0]), "sha256sum /a.bin");
 
     let remote = TempDir::new().unwrap();
     let check = UploadCheck::of(Some(&built_in("frr")), true);
@@ -752,6 +1360,10 @@ async fn run_job(workspace: &Workspace, plan: JobPlan) -> JobReport {
 }
 
 fn plan(workspace: &Workspace, destination: &str, file: &Path) -> JobPlan {
+    plan_with(workspace, destination, file, true)
+}
+
+fn plan_with(workspace: &Workspace, destination: &str, file: &Path, overwrite: bool) -> JobPlan {
     let store = store(workspace);
     job::plan(
         workspace,
@@ -762,7 +1374,7 @@ fn plan(workspace: &Workspace, destination: &str, file: &Path) -> JobPlan {
         &JobStep::SendFile {
             file: file.to_string_lossy().into_owned(),
             destination: destination.into(),
-            overwrite: true,
+            overwrite,
         },
     )
     .unwrap()
@@ -872,12 +1484,12 @@ async fn a_file_job_checks_each_host_and_pre_flight_says_which_can_be_checked() 
         HostState::Failed { reason } => {
             assert!(reason.contains(&hash), "{reason}");
             assert!(reason.contains("is not the file's"), "{reason}");
-            assert!(reason.contains("on the device"), "{reason}");
+            assert!(reason.contains("removed from the device"), "{reason}");
         }
         other => panic!("expected failed, got {other:?}"),
     }
-    // What was sent stays where it was put.
-    assert!(servers[1].1.path().join("images/image.bin").exists());
+    // It never got the file's name (#522).
+    assert_eq!(listed(&servers[1].1.path().join("images")), [""; 0]);
     // Off: sent, nothing run, nothing said.
     assert_eq!(host("Site/off.yaml").state, HostState::Done);
     assert!(!host("Site/off.yaml").output.contains("erified"));
@@ -982,7 +1594,7 @@ async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
         let local = TempDir::new().unwrap();
         server.sftp_quirks().hold_from(2 * 1024 * 1024);
         let (added, _watch) = browsers
-            .download(id, "/", vec!["big.bin".into()], local.path())
+            .download(id, "/", vec!["big.bin".into()], local.path(), &[])
             .unwrap()
             .pop()
             .unwrap();
@@ -1083,4 +1695,160 @@ async fn an_open_files_tab_runs_no_check_once_the_definition_is_taken_back() {
         other => panic!("expected no check, got {other:?}"),
     }
     assert_eq!(checks(&server), before);
+}
+
+/// #522: a file job run again after a checksum failed. On a device that
+/// renames, the damaged copy is gone and the file is sent again; on one that
+/// can only write to the file's own name it is there with the right size,
+/// and never counts as done: not when its checksum can be asked, and not
+/// when it cannot.
+#[tokio::test]
+async fn a_file_job_run_again_never_counts_a_damaged_file_as_done() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let bytes = b"configuration\n".repeat(1000);
+    let file = local.path().join("image.bin");
+    fs::write(&file, &bytes).unwrap();
+    let mut servers = Vec::new();
+    for renames in [true, false] {
+        let server = TestSshServer::start().await;
+        let folder = TempDir::new().unwrap();
+        fs::create_dir(folder.path().join("images")).unwrap();
+        server.serve_sftp(folder.path());
+        server.serve_checksums(folder.path(), Answer::Wrong(Format::Coreutils));
+        if !renames {
+            server.sftp_quirks().refuse_rename();
+        }
+        servers.push((server, folder));
+    }
+    let files = |extra: &str| {
+        vec![
+            ("_platforms.yaml", PLATFORMS.to_string()),
+            (
+                "Site/renames.yaml",
+                host_file(&servers[0].0, "checked", extra),
+            ),
+            (
+                "Site/direct.yaml",
+                host_file(&servers[1].0, "checked", extra),
+            ),
+        ]
+    };
+    let workspace = make_workspace(&temp, &files(""));
+    let unchecked_folder = TempDir::new().unwrap();
+    let unchecked = make_workspace(&unchecked_folder, &files("verify_uploads: off\n"));
+    let run = |workspace, overwrite| run_job(workspace, plan_with(workspace, "", &file, overwrite));
+    let state = |report: &JobReport, id: &str| {
+        let host = report.hosts.iter().find(|host| host.id.as_str() == id);
+        host.unwrap().state.clone()
+    };
+    let reason = |report: &JobReport, id: &str| match state(report, id) {
+        HostState::Failed { reason } => reason,
+        other => panic!("{id}: expected failed, got {other:?}"),
+    };
+    let image = |at: usize| servers[at].1.path().join("images/image.bin");
+
+    for _ in 0..3 {
+        let report = run(&workspace, false).await;
+        let renames = reason(&report, "Site/renames.yaml");
+        assert!(
+            renames.contains("did not arrive as it was sent"),
+            "{renames}"
+        );
+        assert!(!image(0).exists());
+        assert!(reason(&report, "Site/direct.yaml").contains("SHA-256"));
+        assert!(image(1).exists());
+    }
+    let direct = reason(&run(&workspace, false).await, "Site/direct.yaml");
+    assert!(direct.contains("is not the file to send"), "{direct}");
+    assert!(direct.contains("tick overwrite"), "{direct}");
+
+    // Its checksum cannot be asked: what is known of it still counts.
+    servers[1]
+        .0
+        .serve_checksums(servers[1].1.path(), Answer::Text("% Invalid input".into()));
+    let direct = reason(&run(&workspace, false).await, "Site/direct.yaml");
+    assert!(
+        direct.contains("last upload failed its checksum"),
+        "{direct}"
+    );
+    assert!(direct.contains("% Invalid input"), "{direct}");
+    let direct = reason(&run(&unchecked, false).await, "Site/direct.yaml");
+    assert!(
+        direct.contains("last upload failed its checksum"),
+        "{direct}"
+    );
+
+    // Found to be the file after all, or sent again: done, and forgotten.
+    fs::remove_file(image(0)).unwrap();
+    for (server, folder) in &servers {
+        server.serve_checksums(folder.path(), Answer::Correct(Format::Coreutils));
+    }
+    let report = run(&workspace, false).await;
+    assert_eq!(state(&report, "Site/renames.yaml"), HostState::Done);
+    assert_eq!(state(&report, "Site/direct.yaml"), HostState::AlreadyThere);
+    let report = run(&unchecked, false).await;
+    assert_eq!(state(&report, "Site/direct.yaml"), HostState::AlreadyThere);
+
+    // Another file of the same size is not the file.
+    fs::write(image(0), vec![b'x'; bytes.len()]).unwrap();
+    let other = reason(&run(&workspace, false).await, "Site/renames.yaml");
+    assert!(other.contains("is not the file to send"), "{other}");
+    assert_eq!(fs::read(image(0)).unwrap(), vec![b'x'; bytes.len()]);
+    let report = run(&workspace, true).await;
+    assert_eq!(state(&report, "Site/renames.yaml"), HostState::Done);
+    assert_eq!(fs::read(image(0)).unwrap(), bytes);
+}
+
+/// #522: a file already there says in the host's output whether it was
+/// checked, and why not.
+#[tokio::test]
+async fn a_file_already_there_says_whether_it_was_verified() {
+    let temp = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    let file = local.path().join("image.bin");
+    fs::write(&file, BYTES).unwrap();
+    let server = TestSshServer::start().await;
+    let folder = TempDir::new().unwrap();
+    fs::create_dir(folder.path().join("images")).unwrap();
+    fs::write(folder.path().join("images/image.bin"), BYTES).unwrap();
+    server.serve_sftp(folder.path());
+    server.serve_checksums(folder.path(), Answer::Correct(Format::Coreutils));
+    let workspace = make_workspace(
+        &temp,
+        &[
+            ("_platforms.yaml", PLATFORMS.to_string()),
+            ("Site/checked.yaml", host_file(&server, "checked", "")),
+            ("Site/bare.yaml", host_file(&server, "nocheck", "")),
+            (
+                "Site/off.yaml",
+                host_file(&server, "checked", "verify_uploads: off\n"),
+            ),
+        ],
+    );
+    let report = run_job(&workspace, plan_with(&workspace, "", &file, false)).await;
+    let not_verified = format!(
+        "same size ({} bytes), not verified. Nothing sent.",
+        BYTES.len()
+    );
+    for (id, expected) in [
+        (
+            "Site/checked.yaml",
+            vec!["nothing sent", "Verified on the device: its SHA-256"],
+        ),
+        (
+            "Site/bare.yaml",
+            vec![&not_verified, "nocheck has no checksum command"],
+        ),
+        (
+            "Site/off.yaml",
+            vec![&not_verified, "checking uploads is off"],
+        ),
+    ] {
+        let host = report.hosts.iter().find(|h| h.id.as_str() == id).unwrap();
+        assert_eq!(host.state, HostState::AlreadyThere, "{id}: {}", host.output);
+        for words in expected {
+            assert!(host.output.contains(words), "{id}: {}", host.output);
+        }
+    }
 }

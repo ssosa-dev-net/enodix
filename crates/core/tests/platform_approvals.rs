@@ -43,7 +43,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
     let base = eos();
     assert_eq!(base.digest(), eos().digest());
     assert_eq!(base.digest().len(), 64);
-    let changes: [fn(&mut PlatformDefinition); 11] = [
+    let changes: [fn(&mut PlatformDefinition); 23] = [
         |d| d.name = "eos2".into(),
         |d| d.other_names.push("mine".into()),
         |d| d.prompt.push('x'),
@@ -54,6 +54,18 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
         |d| d.ignored_lines = None,
         |d| d.file_folder = Some("/tmp".into()),
         |d| d.error_patterns = Some("^oops".into()),
+        |d| d.pager_pattern = Some("another".into()),
+        |d| d.quiet_timeout = Some("another".into()),
+        |d| d.command_timeout = Some("another".into()),
+        |d| d.checksum_command = Some("another".into()),
+        |d| d.checksum_algorithm = Some("another".into()),
+        |d| d.guarded_commands = Some("another".into()),
+        |d| d.username_prompt = Some("another".into()),
+        |d| d.password_prompt = Some("another".into()),
+        |d| d.logout_command = Some("another".into()),
+        |d| d.secret_patterns = Some("another".into()),
+        |d| d.config_end = Some("another".into()),
+        |d| d.config_min_lines = Some("another".into()),
         // A value moved from one field to another is another definition.
         |d| {
             d.privilege_command = d.disable_paging.take();
@@ -67,6 +79,70 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
         assert!(!seen.contains(&digest), "change {index} kept a digest");
         seen.push(digest);
     }
+}
+
+/// Approvals are kept by digest: a version of the app that worked it out
+/// another way would ask again for every definition approved before (#504).
+/// These are the digests as version 0.9.0 has them.
+#[test]
+fn a_definition_s_digest_stays_the_same_from_one_version_to_the_next() {
+    let bare = PlatformDefinition {
+        name: "mine".into(),
+        other_names: Vec::new(),
+        prompt: "[>#]".into(),
+        disable_paging: None,
+        privilege_command: None,
+        privilege_prompt: None,
+        show_config: None,
+        ignored_lines: None,
+        error_patterns: None,
+        pager_pattern: None,
+        quiet_timeout: None,
+        command_timeout: None,
+        checksum_command: None,
+        checksum_algorithm: None,
+        file_folder: None,
+        guarded_commands: None,
+        username_prompt: None,
+        password_prompt: None,
+        logout_command: None,
+        secret_patterns: None,
+        config_end: None,
+        config_min_lines: None,
+    };
+    assert_eq!(
+        bare.digest(),
+        "cd79a182175cc70de678687aec82859a18a8e83554947946ea43a967c56fd457"
+    );
+    let set = |key: &str| Some(format!("a {key}"));
+    let full = PlatformDefinition {
+        name: "mine".into(),
+        other_names: vec!["one".into(), "two".into()],
+        prompt: "[>#]".into(),
+        disable_paging: set("disable_paging"),
+        privilege_command: set("privilege_command"),
+        privilege_prompt: set("privilege_prompt"),
+        show_config: set("show_config"),
+        ignored_lines: set("ignored_lines"),
+        file_folder: set("file_folder"),
+        error_patterns: set("error_patterns"),
+        pager_pattern: set("pager_pattern"),
+        quiet_timeout: set("quiet_timeout"),
+        command_timeout: set("command_timeout"),
+        checksum_command: set("checksum_command"),
+        checksum_algorithm: set("checksum_algorithm"),
+        guarded_commands: set("guarded_commands"),
+        username_prompt: set("username_prompt"),
+        password_prompt: set("password_prompt"),
+        logout_command: set("logout_command"),
+        secret_patterns: set("secret_patterns"),
+        config_end: set("config_end"),
+        config_min_lines: set("config_min_lines"),
+    };
+    assert_eq!(
+        full.digest(),
+        "725be92b0ed701edf643c945b4b88c6925f384675f36cc4cb75edb86a9dacca4"
+    );
 }
 
 #[test]

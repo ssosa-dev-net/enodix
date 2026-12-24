@@ -117,6 +117,9 @@ pub struct FailingStore {
     refused_a_delete: Arc<AtomicBool>,
     undone: Arc<Mutex<Vec<UndonePut>>>,
     gate: Option<Gate>,
+    others: Option<Arc<FailingStore>>,
+    listings: Arc<AtomicUsize>,
+    saved_after: Option<Arc<(usize, String, CredentialProfile)>>,
 }
 
 /// A put to undo ([`Failures::put_undone`]).
@@ -138,6 +141,18 @@ impl FailingStore {
             refused_a_delete: Arc::default(),
             undone: Arc::default(),
             gate: None,
+            others: None,
+            listings: Arc::default(),
+            saved_after: None,
+        }
+    }
+
+    /// The store of a copy of the app that shares its keychain with
+    /// `others` ([`CredentialStore::others`]).
+    pub fn beside(self, others: &FailingStore) -> Self {
+        Self {
+            others: Some(Arc::new(others.clone())),
+            ..self
         }
     }
 
@@ -146,6 +161,15 @@ impl FailingStore {
         Self {
             gate: Some(gate),
             ..Self::new(failures)
+        }
+    }
+
+    /// A store into which another program saves `profile` right after the
+    /// listing numbered `listing` (counting from 0).
+    pub fn saved_into_after(self, listing: usize, scope: &str, profile: CredentialProfile) -> Self {
+        Self {
+            saved_after: Some(Arc::new((listing, scope.into(), profile))),
+            ..self
         }
     }
 
@@ -304,6 +328,12 @@ impl CredentialStore for FailingStore {
         if let Some(gate) = &self.gate {
             gate.pass();
         }
+        let listing = self.listings.fetch_add(1, Ordering::SeqCst);
+        if let Some((after, scope, profile)) = self.saved_after.as_deref() {
+            if *after == listing {
+                self.inner.put(scope, profile)?;
+            }
+        }
         listed
     }
 
@@ -322,5 +352,11 @@ impl CredentialStore for FailingStore {
 
     fn settles_within(&self) -> Duration {
         self.failures.settles_within
+    }
+
+    fn others(&self) -> Option<&dyn CredentialStore> {
+        self.others
+            .as_deref()
+            .map(|others| others as &dyn CredentialStore)
     }
 }

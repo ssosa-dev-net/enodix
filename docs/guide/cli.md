@@ -213,6 +213,14 @@ so two NetBox (or Nautobot) instances synced into one folder still share one
 id namespace for them: give each its own `--folder`. `--status` takes what the system's API takes: the name for
 Nautobot (`Active`), the lowercase value for NetBox (`active`).
 
+A host file copied by hand keeps the `netbox_id` of the original. While two
+or more hosts carry the id of one device, the sync cannot tell which is the
+device's, so it updates none of them: the device is a `fail` that names the
+files, in the preview and in the report of `apply`, with or without
+`--update`. Remove `netbox_id` (and the `netbox_sync` record) from the copy.
+The **Hosts** view lists such files as a [problem](inventory.md#problems-in-files)
+as soon as the workspace is opened, when their records name the same system.
+
 The filters `--site`, `--role`, `--tag` and `--status` (each can be repeated:
 any of them matches) narrow the devices, with the slugs NetBox shows; for
 Nautobot `--site` is its location. `--folder <path>` is the workspace folder
@@ -229,7 +237,9 @@ in all is an error: narrow it with a filter.
 
 **Known limits.** Both sides follow the documented APIs (Nautobot 2.x:
 `location`, `role`, `tags`, nested objects) and were tested with made-up
-answers, not a real NetBox or Nautobot. A device that is not in the result of
+answers, not a real NetBox or Nautobot. A copied host file is only noticed
+while the original can be read and is among the hosts the sync looks at: if
+the original's YAML is broken, the copy is taken for the device's host. A device that is not in the result of
 one run is never told apart from one that was deleted.
 
 ## Run saved jobs and config backups without the window
@@ -245,11 +255,11 @@ enodix-cli run C:\Work\inventory "Madrid versions"
 enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.yaml --json
 ```
 
-- `run` takes a saved job by name (the **Jobs** view saves them): a
-  snippet, sending a file or fetching one. A job that runs a Python script
-  is refused for now. Without a limit it runs on the job's own folder,
-  filter or host; `--folder`, `--filter` or `--host` narrow it to those of
-  its hosts they also name.
+- `run` takes a saved job by name (the **Jobs** view saves them). It runs a
+  job that holds a snippet, with lines or with steps; one that holds a
+  Python script is refused for now. Without a limit it runs on the job's
+  own folder, filter or host; `--folder`, `--filter` or `--host` narrow it
+  to those of its hosts they also name.
 - `backup` backs up the hosts in `--folder`, `--filter` or `--host`, or
   every host of the workspace without one.
 - Both keep the run with the app's runs (the **Jobs** view lists it) and
@@ -280,25 +290,33 @@ decided up front:
   While the app is running, the app asks you to give the logins out, as
   for any program. A scheduled run suits logins kept in the keychain (the
   vault off) best.
-- A snippet with steps is refused, as in a job from the app, and so is a
-  job whose snippet needs a value nobody filled in.
+- **A wrong password**: one host is sent a credential profile's password
+  first. If it refuses it, the other hosts with that password are not tried,
+  as in the app ([Jobs](jobs.md#a-wrong-password)), because a wrong password
+  sent to all of them can lock a shared account. Add `--go-on-anyway` when
+  the devices each have an account of their own: every host is logged in to.
+  It cannot be combined with `--scheduled`.
+- A job whose snippet needs a value nobody filled in is refused.
 
 ### Look first: `--plan` and `--expect-digest`
 
 `--plan` is a dry run: it prints each host that would run with every line
-it would be sent (guarded ones marked), the hosts left out and why, and the
-plan's **digest**, and connects to nothing (it reads the logins, to know who
-can run). The digest names exactly what would be done: the step, the hosts
-with their addresses, and how each is reached and logged in to (SSH,
-telnet or serial; the port; telnet over TLS or in the clear and the
-certificate authorities it trusts; the serial line's speed, bits, parity
-and flow control; every jump host with its address, port, login name and
-kind of login; the proxy or proxy command; the credential profile and
-login name; legacy algorithms and agent forwarding; the connect,
-keepalive, quiet and longest-command times), every line,
-where a file goes or comes from and how an upload is checked, and for a
-file job the file's name, size, time and content (its SHA-256: the run
-refuses to send other bytes, even at the same size and time). It is the same from one run to the next until something changes.
+it would be sent (guarded ones marked), the hosts left out and why, and
+the plan's **digest**, and connects to nothing (it reads the logins, to
+know who can run). The digest names exactly what would be done: the step,
+how many hosts run at once (a saved job's `parallel`), the hosts with
+their addresses, and how each is reached and logged in to (SSH, telnet or
+serial; the port; telnet over TLS or in the clear and the certificate
+authorities it trusts; the serial line's speed, bits, parity and flow
+control; every jump host with its address, port, login name and kind of
+login; the proxy or proxy command; the credential profile and login name;
+legacy algorithms and agent forwarding; the connect, keepalive, quiet and
+longest-command times; the terminal type), what the run waits for (the
+platform's prompt, privilege question, error and pager patterns, the pause
+between a snippet's steps), the secret patterns (for a backup) and guarded
+commands (for a snippet with steps) the workspace adds to the platform,
+and every line. It is the same from one run to the next until something
+changes.
 
 ```powershell
 enodix-cli run C:\Work\inventory "Reset BGP" --plan --confirm-guarded
@@ -308,35 +326,41 @@ enodix-cli run C:\Work\inventory "Reset BGP" --confirm-guarded --expect-digest 3
 With `--expect-digest <digest>` the run is refused (exit 1, nothing sent,
 both digests printed) when its plan has another digest: a teammate changed
 the snippet or the saved job in the shared workspace, a host was added to
-the folder, a host's platform changed, a host's port, TLS, jump host or
-proxy changed. Look at it again with `--plan` and
-take the new digest if it is what you want. Give `--expect-digest` to every
-scheduled run, so that a change made in the workspace is never sent unseen
-at night; the price is that a host added to a backed-up folder stops the
-backup until you take the new digest.
+the folder, the number of hosts at once changed, a host's platform
+changed, a host's port, TLS, jump host or proxy changed. Look at it again
+with `--plan` and take the new digest if it is what you want. Give
+`--expect-digest` to every scheduled run, so that a change made in the
+workspace is never sent unseen at night; the price is that a host added to
+a backed-up folder stops the backup until you take the new digest.
 
 A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
-new digest. Version 0.9.0 does so: its digest also covers how
-each host is reached.
+new digest. Version 0.9.0 did so: its digest also covers how each host is
+reached. The version after it does so again, for the number of hosts at
+once, what the run waits for, what a backup masks and what the workspace
+guards.
 
 ### What it prints
 
-It prints a summary: each host done (for a backup, the version saved or
-"unchanged since"), failed with the reason, or skipped with why. `--json`
+It prints a summary: each host done (for a backup, the version saved, with a
+word if it is [far smaller](config-backups.md#what-is-not-kept) than the one
+before, or "unchanged since"), failed with the reason, not tried because
+another host refused the password (`notTried` in the JSON), or skipped with why. `--json`
 prints the same as one JSON document (`format`, `digest`, `run`, `hosts`
 with their `state` and `backup`, `skipped` with their `reason`, `git`,
 `ok`); a failure before the summary is printed as `{"format": 1, "error":
 ...}`; `ok` is true when every host that ran finished, and `unkept` says
-why the run could not be kept whole, if it could not. The exit status:
+why the run could not be kept whole, if it could not. A `backup` that is far
+smaller than the version before has `shrunk`, with the lines `from` and `to`.
+The exit status:
 
 | Status | When |
 | --- | --- |
 | 0 | Every host ran and finished |
-| 1 | A host failed or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
+| 1 | A host failed, was not tried or was cancelled (the others still run), the git store could not take the backup, nothing could run, the digest differs, or the job could not start |
 | 2 | The command line is not understood |
-| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login, a platform not approved...). `--allow-skipped` makes this 0 |
+| 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
 | 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
 
@@ -387,10 +411,23 @@ skipped night shows where you look for the backups. That is when:
   the one you reviewed (the job was changed too), and then needs reviewing
   again with `--plan`;
 - the plan is not the one you reviewed: review it again with `--plan`;
+- the saved job is gone (renamed or deleted since, or its entry in
+  `_jobs.yaml` cannot be read): the run names it, as what it would have run
+  is no longer known;
 - it cannot be planned (the saved job's folder, snippet or filter is gone,
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
 - it cannot start: no host can run (the reason lists the hosts left out and
   why), a variable has no value, or the saved job now runs a Python script.
+
+A run with `--scheduled` does not send a password again that a host refused
+in the last run of the same job: the hosts with that credential profile are
+not tried, and it exits with 1. It goes on once the profile is changed in the
+app, or once you run the job without `--scheduled` (or from the app) and a
+host accepts the password.
+
+If the app's **Delete job runs after** is set, `run` and `backup` also delete
+the kept runs older than that, except with `--plan`
+([Deleting old runs](jobs.md#deleting-old-runs)).
 
 A login kept in a secret manager is asked for when the run connects, with
 nobody there to unlock the manager or touch a key: its client has 30
@@ -401,9 +438,8 @@ another item of the manager, or the same one in another account, is another
 plan, to be reviewed again.
 
 A few cases cannot be kept with the app's runs, and exit with 1 and the
-reason on stderr only: the saved job itself is gone (there is nothing to
-say what would have run), the workspace is missing or has no id yet, the
-data folder cannot be found, and the run cannot be written (a full disk, a
+reason on stderr only: the workspace is missing or has no id yet, the data
+folder cannot be found, and the run cannot be written (a full disk, a
 folder it cannot write to).
 
 The name is 1 to 100 characters once the blanks at its ends are dropped
@@ -705,6 +741,18 @@ ends with status 1, saying for each name how many are left. If the keychain
 does not answer, it stops there and says which names it did not look at. The
 vault is not touched. The uninstaller runs it when you tick the data box (see [Uninstall](install.md#uninstall)).
 
+The logins of a [data folder of your
+own](install.md#a-data-folder-of-your-own-portable-installs-separate-profiles)
+are under names of its own, and stay. To remove those, run the command with
+`ENODIX_DATA_DIR` set to that folder: it then removes only them, none of the
+installed app's, and says which folder's they are. It removes nothing and
+ends with status 1 when that folder has no logins of its own (it is not there,
+or the app was never started with it in a version after 0.9.0), and when the
+folder was moved or copied since the app was last started with it. A copy or a
+backup you can just delete then: the logins it names are those of the folder it
+was copied from. If you moved the folder, start the app with it once, then run
+the command again.
+
 ## Remove the scheduled tasks
 
 `enodix-cli unregister-schedules --yes` removes every task enodix
@@ -753,8 +801,10 @@ status stay the same.
 ## The environment it reads
 
 - `ENODIX_DATA_DIR`: the data folder, in place of the per-user one, as for
-  the app (a portable install, a separate profile). The app sets it for the
-  local shells and scripts it starts, so that `enodix-cli` finds it.
+  the app (a portable install, a separate profile). Logins are read from the
+  keychain under the names the app gave that folder (or the installed app's,
+  while it has given it none). The app sets it for the local shells and
+  scripts it starts, so that `enodix-cli` finds it.
 - `ENODIX_JOB_TARGETS` and `ENODIX_AGENT_TOKEN`: set by the app for a
   script job. The first limits every command to the job's hosts; the
   second is the job's token, which the app checks (for logins and for the

@@ -36,7 +36,7 @@
     /** The view the side view shows (or would show, when folded). */
     view: SideView;
     folded: boolean;
-    /** Workspace files could not be loaded. */
+    /** The problems in the workspace's files. */
     problems: number;
     /** Credential profiles the workspace names but are not set up here. */
     missingProfiles: number;
@@ -62,7 +62,7 @@
     const open = each.view === view && !folded;
     let text = `${each.name} (Ctrl+Shift+${each.key})${open ? ": click to fold the side view" : ""}`;
     if (each.view === "hosts" && problems > 0) {
-      text += ` · ${problems === 1 ? "1 file" : `${problems} files`} could not be loaded`;
+      text += ` · ${problems === 1 ? "1 problem" : `${problems} problems`} in the workspace's files`;
     }
     if (each.view === "jobs" && running > 0) {
       text += ` · ${running} running`;

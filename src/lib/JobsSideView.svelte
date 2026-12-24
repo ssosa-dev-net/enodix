@@ -81,16 +81,17 @@
     // A file already there needed nothing: it counts as done.
     const done = count("done") + count("alreadyThere");
     const failed = count("failed");
+    const notTried = count("notTried");
     const cancelled = count("cancelled");
     const state = runState(entry);
     if (state === "running") {
-      const ended = done + failed + cancelled;
+      const ended = done + failed + notTried + cancelled;
       return `running, ${ended} of ${states.length} finished${failed ? `, ${failed} failed` : ""}`;
     }
     if (state === "interrupted") return "interrupted";
     // A scheduled run that could not run (#329).
     if (entry.not_run) return "not run";
-    return `${done} done${failed ? `, ${failed} failed` : ""}${cancelled ? `, ${cancelled} cancelled` : ""}`;
+    return `${done} done${failed ? `, ${failed} failed` : ""}${notTried ? `, ${notTried} not tried` : ""}${cancelled ? `, ${cancelled} cancelled` : ""}`;
   }
 
   function when(stamp: string) {
@@ -171,7 +172,8 @@
         <p class="hint" data-runs-empty>
           No job has run in this workspace yet. Run a snippet, a script or a
           backup on a folder, a saved filter or a host from its menu in Hosts;
-          every run is kept here until you delete it.
+          every run is kept here until you delete it, or for the days set in
+          Preferences.
         </p>
       {:else}
         <ul aria-label="Runs, newest first">

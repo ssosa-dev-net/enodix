@@ -8,6 +8,7 @@
     compareOutputs,
     deleteRun,
     exportRun,
+    gitOutcomeText,
     isFinal,
     listRuns,
     planAgain,
@@ -20,11 +21,19 @@
     type RunList,
     type SearchHit,
     type StoredRun,
+    notTriedText,
+    stateReason,
     stateText,
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
-  import { inventory, openJob } from "./inventory.svelte";
+  import {
+    goOnAnyway,
+    inventory,
+    jobTargetLabel,
+    openJob,
+    workspaceHere,
+  } from "./inventory.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -46,6 +55,8 @@
   }
 
   let { run: selected, onclose, detached = false }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   let list = $state<RunList | null>(null);
   /** Runs the shell says are still running (by id). */
@@ -136,7 +147,7 @@
       return;
     }
     void liveJobs.revision;
-    runOutput({ run: id, host: shown }).then(
+    runOutput(workspace, { run: id, host: shown }).then(
       (text) => {
         if (selected === id && host === shown) output = text;
       },
@@ -152,7 +163,7 @@
   }
 
   function counts(entry: StoredRun) {
-    const count = { done: 0, failed: 0, cancelled: 0 };
+    const count = { done: 0, failed: 0, notTried: 0, cancelled: 0 };
     for (const h of entry.hosts) {
       // Already there is done too: nothing needed sending.
       const kind =
@@ -170,7 +181,7 @@
     return entry.ended ? "ended" : "interrupted";
   }
 
-  /** A run's title: its snippet, its script, or "Config backup". */
+  /** A run's title (see `stepTitle`). */
   function runTitle(entry: StoredRun) {
     return stepTitle(entry.step);
   }
@@ -184,6 +195,7 @@
     if (entry.target.kind === "filter") {
       return `the hosts of ${entry.target.name}`;
     }
+    if (entry.target.ids.length === 0) return jobTargetLabel(entry.target);
     const names = (entry.targets ?? entry.hosts).map((h) => h.name);
     const all = names.length + entry.skipped.length;
     return all <= 3 && names.length === all ? names.join(", ") : `${all} hosts`;
@@ -202,6 +214,7 @@
     done: "Done",
     alreadyThere: "Already there",
     failed: "Failed",
+    notTried: "Not tried",
     cancelled: "Cancelled",
   };
 
@@ -236,7 +249,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      hits = query.trim() ? await searchRun(id, query) : null;
+      hits = query.trim() ? await searchRun(workspace, id, query) : null;
     });
   }
 
@@ -274,6 +287,7 @@
     const id = run.id;
     return attempt(async () => {
       diff = await compareOutputs(
+        workspace,
         { run: id, host: compareOld },
         { run: otherRun, host: otherHost },
       );
@@ -289,7 +303,7 @@
     const id = selected;
     if (!id || !exportFolder.trim()) return;
     return attempt(async () => {
-      const copy = await exportRun(id, exportFolder.trim());
+      const copy = await exportRun(workspace, id, exportFolder.trim());
       notice = `Saved to ${copy}`;
     });
   }
@@ -298,7 +312,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await deleteRun(id);
+      await deleteRun(workspace, id);
       confirmingDelete = false;
       // The Jobs side view lists it no more.
       liveJobs.revision += 1;
@@ -311,8 +325,8 @@
     const entry = run;
     if (!id || !entry) return;
     return attempt(async () => {
-      const { target, plan } = await planAgain(id);
-      openJob(target, targetLabel(entry), plan);
+      const { target, plan } = await planAgain(workspace, id);
+      openJob(target, targetLabel(entry), plan, workspace);
     });
   }
 
@@ -320,7 +334,7 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      await detachRun(id);
+      await detachRun(workspace, id);
       onclose();
     });
   }
@@ -356,6 +370,8 @@
               ? "not run"
               : `${counts(run).done} done`}{counts(run).failed
           ? `, ${counts(run).failed} failed`
+          : ""}{counts(run).notTried
+          ? `, ${counts(run).notTried} not tried`
           : ""}{counts(run).cancelled
           ? `, ${counts(run).cancelled} cancelled`
           : ""}</span
@@ -373,11 +389,35 @@
           Did not run: {run.not_run}.
         </p>
       {/if}
+      {#if run.git_store}
+        <p
+          class={run.git_store.kind === "failed" ? "error" : "note"}
+          data-run-git-store={run.git_store.kind}
+        >
+          {gitOutcomeText(run.git_store)}
+        </p>
+      {/if}
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>
           Cancelled: {run.cancel_reason}.
         </p>
+      {/if}
+      {#if !isRunning(run.id) && counts(run).notTried > 0}
+        {@const id = run.id}
+        <div class="not-tried" data-run-not-tried={counts(run).notTried}>
+          <p class="note">{notTriedText(counts(run).notTried)}</p>
+          {#if !detached}
+            <button
+              type="button"
+              data-run-action="anyway"
+              title="Plan the job again for the hosts that were not tried"
+              disabled={busy}
+              onclick={() => attempt(() => goOnAnyway(workspace, id))}
+              >Go on anyway…</button
+            >
+          {/if}
+        </div>
       {/if}
       <div class="actions">
         {#if isRunning(run.id) && live}
@@ -417,7 +457,7 @@
             }}>Review…</button
           >
         {/if}
-        {#if !detached}
+        {#if !detached && run.step.kind !== "goneJob"}
           <button
             type="button"
             data-run-action="again"
@@ -519,8 +559,12 @@
                 : stateLabel(run, state)}</span
             >
             <span>{entry.name}</span>
-            {#if state.kind === "failed"}
-              <span class="reason" data-run-reason>{state.reason}</span>
+            {#if stateReason(state) !== null}
+              <span
+                class="reason"
+                class:quiet={state.kind === "notTried"}
+                data-run-reason>{stateReason(state)}</span
+              >
             {/if}
             {#if entry.destination}
               <span class="backup" data-run-destination={entry.destination}
@@ -555,8 +599,10 @@
             {/if}
             {#if live?.backups[entry.id] ?? entry.backup}
               {@const outcome = (live?.backups[entry.id] ?? entry.backup)!}
-              <span class="backup" data-run-backup={outcome.kind}
-                >{outcomeText(outcome)}</span
+              <span
+                class="backup"
+                class:shrunk={outcome.kind === "saved" && outcome.shrunk}
+                data-run-backup={outcome.kind}>{outcomeText(outcome)}</span
               >
             {/if}
           </button>
@@ -707,7 +753,8 @@
   {/if}
   <p class="note">
     Runs are kept on this computer, outside the workspace, until you delete
-    them. Device output can hold secrets the device shows.
+    them, or for the days set in Preferences. Device output can hold secrets the
+    device shows.
   </p>
 </div>
 
@@ -847,12 +894,25 @@
     color: var(--muted);
   }
 
-  .skipped .reason {
+  .backup.shrunk {
+    color: var(--warning);
+  }
+
+  .skipped .reason,
+  .reason.quiet {
     color: var(--muted);
   }
 
+  .state.notTried,
   .state.cancelled {
     color: var(--warning);
+  }
+
+  .not-tried {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: center;
   }
 
   pre {

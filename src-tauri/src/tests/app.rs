@@ -62,6 +62,8 @@ pub struct TestApp {
     main: WebviewWindow,
     _app: tauri::App<MockRuntime>,
     routes: Routes,
+    /// The root of the workspace opened last, as the interface shows it.
+    shown: Mutex<Option<String>>,
     _data: TempDir,
 }
 
@@ -146,13 +148,15 @@ impl TestApp {
             main,
             _app: app,
             routes,
+            shown: Mutex::default(),
             _data: data,
         }
     }
 
     /// Calls `command` and returns where its answer will arrive, without
     /// waiting for it: for a command that is meant to wait.
-    pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
+    pub fn invoke_later(&self, command: &str, mut args: Value) -> Receiver<InvokeResponse> {
+        self.say_made_for(command, &mut args);
         let url = if cfg!(windows) {
             "https://tauri.localhost/"
         } else {
@@ -182,6 +186,25 @@ impl TestApp {
         answered
     }
 
+    /// What names something of a workspace says which one it was made for
+    /// (#518), as the interface does: the one opened last, unless the test
+    /// says another.
+    fn say_made_for(&self, command: &str, args: &mut Value) {
+        // These name the workspace left, not one something was made for.
+        if command.starts_with("session_windows_") {
+            return;
+        }
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let shown = json!(shown.as_deref().unwrap_or_default());
+        let args = match command {
+            "session_open" | "log_ticket_needed" => &mut args["target"],
+            _ => args,
+        };
+        if let Some(args) = args.as_object_mut() {
+            args.entry("workspace").or_insert(shown);
+        }
+    }
+
     /// Calls `command` from the main window with `args` (named as the
     /// interface names them), and returns what it answered. Panics if it
     /// has not answered within [`COMMAND_WAIT`], or ended without
@@ -189,7 +212,16 @@ impl TestApp {
     pub fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
         let answered = self.invoke_later(command, args);
         match answered.recv_timeout(COMMAND_WAIT) {
-            Ok(InvokeResponse::Ok(body)) => Ok(body.deserialize::<Value>().unwrap()),
+            Ok(InvokeResponse::Ok(body)) => {
+                let answer = body.deserialize::<Value>().unwrap();
+                if command.starts_with("workspace_") {
+                    if let Some(root) = answer["root"].as_str() {
+                        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(root.into());
+                    }
+                }
+                Ok(answer)
+            }
             Ok(InvokeResponse::Err(error)) => Err(error.0),
             Err(RecvTimeoutError::Timeout) => panic!(
                 "{command} did not answer within {COMMAND_WAIT:?}: a lock it waits for is never \
@@ -270,6 +302,26 @@ impl TestApp {
         layout.open_view(files).expect("Files opens there");
     }
 
+    /// The main window's tab that shows the session `id`.
+    pub fn tab_of(&self, id: u64) -> Value {
+        let tabs = self._app.state::<crate::Tabs>();
+        let tab = tab_showing(&tabs.lock(), id);
+        serde_json::to_value(tab).unwrap()
+    }
+
+    /// Moves the session `id` to a new session window, as the core keeps it
+    /// (no page runs there).
+    pub fn session_to_a_window(&self, id: u64) {
+        use enodix_core::layout::WindowId;
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let tab = tab_showing(&windows, id);
+        let window = windows.open_session_window();
+        windows
+            .move_session(WindowId::MAIN, tab, window)
+            .expect("the session moves");
+    }
+
     /// Tells the app the computer locked or is going to sleep, as the
     /// system would (#96). Whether the vault was locked.
     pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
@@ -293,6 +345,26 @@ impl TestApp {
     /// Opens the workspace folder `root`, as the workspace switcher does.
     pub fn open_workspace(&self, root: &Path) -> Value {
         self.call("workspace_open", json!({ "path": root, "confirmed": true }))
+    }
+
+    /// Reads the open workspace again, as its watcher does once files in it
+    /// changed.
+    pub fn reload_workspace(&self) {
+        let shell = self._app.state::<crate::Shell>();
+        let mut workspace = shell.workspace();
+        let workspace = workspace.as_mut().expect("a workspace is open");
+        workspace.refresh().expect("the workspace can be read");
+    }
+
+    /// Whether what is deleted from the open workspace goes to the system's
+    /// recycle bin (#516).
+    pub fn uses_recycle_bin(&self) -> bool {
+        let shell = self._app.state::<crate::Shell>();
+        let workspace = shell.workspace();
+        workspace
+            .as_ref()
+            .expect("a workspace is open")
+            .uses_recycle_bin()
     }
 
     /// Opens a tab in the main window and returns its id.
@@ -378,6 +450,16 @@ impl TestApp {
         };
         (args, channels)
     }
+}
+
+/// The main window's tab that shows the session `id`.
+fn tab_showing(windows: &enodix_core::layout::Windows, id: u64) -> enodix_core::layout::TabId {
+    windows
+        .session_tabs(enodix_core::layout::WindowId::MAIN)
+        .into_iter()
+        .find(|(_, session)| session.0 == id)
+        .map(|(tab, _)| tab)
+        .expect("the main window shows the session")
 }
 
 /// The channels of a session a test reads.

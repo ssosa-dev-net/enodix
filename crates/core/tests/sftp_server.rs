@@ -21,7 +21,10 @@ use enodix_core::session::{
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
-use support::sftp_device::{SftpDevice, Unreached};
+use russh_sftp::protocol::{
+    Close, FSetStat, FileAttributes, Open, OpenFlags, Packet, Read, StatusCode, Write,
+};
+use support::sftp_device::{RawSftp, SftpDevice, Takes, Unreached};
 use support::telnet::TestTelnetServer;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,6 +50,13 @@ fn folder() -> Folder {
         served,
         _temp: temp,
     }
+}
+
+/// Puts `image.bin`, `len` bytes of zeros, in the folder. It is closed
+/// again: on Windows the server does not open a file open for writing.
+fn image_of(folder: &Folder, len: u64) {
+    let image = fs::File::create(folder.served.join("image.bin")).unwrap();
+    image.set_len(len).unwrap();
 }
 
 fn options(folder: &Folder, peers: Peers) -> SftpOptions {
@@ -218,6 +228,32 @@ async fn a_wrong_password_user_name_or_any_key_is_refused() {
     assert!(refused(&last_for(&status, SftpOperation::Login, "admin"))
         .contains("wrong user name or password"));
     assert!(status.barred.is_empty());
+}
+
+/// A device has three passwords to try, whatever else it asks before (as
+/// OpenSSH asks how it may log in), and no fourth.
+#[tokio::test]
+async fn the_third_password_of_a_connection_still_counts() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let status = server.status();
+    let (user, password) = (status.username.as_str(), status.password.as_str());
+
+    let mut device = SftpDevice::connect(server.address()).await.unwrap();
+    assert!(!device.log_in_with_nothing(user).await);
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    assert!(!device.log_in_with_key(user, key).await);
+    assert!(!device.log_in(user, "first").await);
+    assert!(!device.log_in(user, "second").await);
+    assert!(device.log_in(user, password).await);
+
+    let mut device = SftpDevice::connect(server.address()).await.unwrap();
+    for guess in ["first", "second", "third"] {
+        assert!(!device.log_in(user, guess).await);
+    }
+    assert!(!device.log_in(user, password).await);
+    assert!(device.closed_within(Duration::from_secs(5)).await);
+    assert_eq!(server.status().failed_logins, 5);
 }
 
 #[tokio::test]
@@ -851,6 +887,706 @@ async fn connections_not_logged_in_cannot_take_the_places_of_devices_that_did() 
     }
     let other = self::device(&server).await;
     assert!(other.sftp().await.is_ok());
+}
+
+/// A device logged in to `server` that takes what it is sent as `takes`
+/// says.
+async fn device_taking(server: &SftpServer, takes: Takes) -> SftpDevice {
+    device_at(server.address(), server, takes).await
+}
+
+/// The same, connected to `address` (what forwards to `server`).
+async fn device_at(address: std::net::SocketAddr, server: &SftpServer, takes: Takes) -> SftpDevice {
+    let status = server.status();
+    let mut device = SftpDevice::connect_taking(address, takes).await.unwrap();
+    assert!(device.log_in(&status.username, &status.password).await);
+    device
+}
+
+fn open(path: &str, pflags: OpenFlags) -> Packet {
+    Packet::Open(Open {
+        id: 1,
+        filename: path.into(),
+        pflags,
+        attrs: FileAttributes::default(),
+    })
+}
+
+/// Opens `path` as the first thing on `sftp`; its handle.
+async fn opened(sftp: &mut RawSftp, path: &str, pflags: OpenFlags) -> String {
+    assert!(matches!(sftp.answer().await, Packet::Version(_)));
+    sftp.send(vec![open(path, pflags)]).await;
+    match sftp.answer().await {
+        Packet::Handle(handle) => handle.handle,
+        other => panic!("not opened: {other:?}"),
+    }
+}
+
+/// The handle the server gives first, for a device that does not read it.
+const FIRST_HANDLE: &str = "1";
+
+/// The requests that read `count` pieces of `len` bytes, from the start.
+fn reads(handle: &str, count: u32, len: u32) -> Vec<Packet> {
+    (0..count)
+        .map(|piece| {
+            Packet::Read(Read {
+                id: piece,
+                handle: handle.into(),
+                offset: u64::from(piece) * u64::from(len),
+                len,
+            })
+        })
+        .collect()
+}
+
+/// Waits until `server` has no connection.
+async fn no_connections(server: &SftpServer, wait: Duration) {
+    let until = Instant::now() + wait;
+    while server.status().connections > 0 {
+        assert!(
+            Instant::now() < until,
+            "it kept its place: {:?}",
+            server.status().log
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Paramiko asks for a whole file ahead (#526): each request in a message
+/// of its own, before it reads the first answer.
+#[tokio::test]
+async fn a_whole_file_may_be_asked_for_before_the_first_answer_is_read() {
+    const PIECES: u32 = 5000;
+    const PIECE: u32 = 4096;
+    let folder = folder();
+    let image: Vec<u8> = (0..PIECES * PIECE).map(|at| (at / 1000) as u8).collect();
+    fs::write(folder.served.join("image.bin"), &image).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device_taking(&server, Takes::Everything).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+
+    for read in reads(&handle, PIECES, PIECE) {
+        sftp.send(vec![read]).await;
+    }
+    let mut fetched = Vec::new();
+    for piece in 0..PIECES {
+        match sftp.answer().await {
+            Packet::Data(data) => {
+                assert_eq!(data.id, piece);
+                fetched.extend(data.data);
+            }
+            other => panic!("piece {piece}: {other:?}"),
+        }
+    }
+    assert!(fetched == image, "the file came changed");
+    sftp.send(vec![Packet::Close(Close { id: 1, handle })])
+        .await;
+    assert!(matches!(sftp.answer().await, Packet::Status(_)));
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "/image.bin").await,
+        SftpOutcome::Sent {
+            bytes: u64::from(PIECES * PIECE)
+        }
+    );
+}
+
+fn close(handle: String) -> Packet {
+    Packet::Close(Close { id: 1, handle })
+}
+
+/// The status the server answers next on `sftp`.
+async fn status(sftp: &mut RawSftp) -> StatusCode {
+    match sftp.answer().await {
+        Packet::Status(status) => status.status_code,
+        other => panic!("no status: {other:?}"),
+    }
+}
+
+/// Closing a file half read (`sftp` does when stopped with Ctrl+C) is no
+/// file sent (#527).
+#[tokio::test]
+async fn a_fetch_broken_off_says_how_much_of_the_file_was_read() {
+    let folder = folder();
+    image_of(&folder, 100_000);
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+    sftp.send(reads(&handle, 3, 10_000)).await;
+    for _ in 0..3 {
+        assert!(matches!(sftp.answer().await, Packet::Data(_)));
+    }
+    sftp.send(vec![close(handle)]).await;
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "/image.bin").await,
+        SftpOutcome::Failed {
+            reason: "the device closed the file with 30000 of 100000 bytes read".into(),
+            bytes: 30_000
+        }
+    );
+}
+
+/// A device that resumes reads only the rest (`sftp`'s `reget`): that is
+/// the file sent. One that reads the same part twice has not read it all.
+#[tokio::test]
+async fn a_resumed_fetch_is_sent_and_a_part_read_twice_is_not() {
+    let folder = folder();
+    image_of(&folder, 100_000);
+    let server = start(options(&folder, Peers::Any)).await;
+    for (offsets, outcome) in [
+        (vec![80_000, 90_000], SftpOutcome::Sent { bytes: 20_000 }),
+        // It has all of it already.
+        (vec![100_000], SftpOutcome::Sent { bytes: 0 }),
+        (
+            vec![0, 0],
+            SftpOutcome::Failed {
+                reason: "the device closed the file with 50000 of 100000 bytes read".into(),
+                bytes: 50_000,
+            },
+        ),
+    ] {
+        let device = device(&server).await;
+        let mut sftp = device.raw_sftp().await;
+        let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+        for offset in offsets {
+            sftp.send(vec![Packet::Read(Read {
+                id: 2,
+                handle: handle.clone(),
+                offset,
+                len: 50_000,
+            })])
+            .await;
+            match sftp.answer().await {
+                Packet::Data(_) => {}
+                Packet::Status(end) if offset == 100_000 => {
+                    assert_eq!(end.status_code, StatusCode::Eof)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        sftp.send(vec![close(handle)]).await;
+        assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+        assert_eq!(
+            settled(&server, SftpOperation::Fetch, "/image.bin").await,
+            outcome
+        );
+    }
+}
+
+/// A session may end with its file open: read whole, it was sent.
+#[tokio::test]
+async fn a_file_read_whole_and_never_closed_is_sent() {
+    let folder = folder();
+    image_of(&folder, 100_000);
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+    sftp.send(reads(&handle, 10, 10_000)).await;
+    assert_eq!(sftp.exit_status().await, Some(0));
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "/image.bin").await,
+        SftpOutcome::Sent { bytes: 100_000 }
+    );
+}
+
+/// An offset no file can have stands in for a disk that fails.
+#[tokio::test]
+async fn a_read_that_failed_is_in_the_log() {
+    let folder = folder();
+    image_of(&folder, 100_000);
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+    let mut requests = reads(&handle, 1, 10_000);
+    requests.push(Packet::Read(Read {
+        id: 2,
+        handle: handle.clone(),
+        offset: u64::MAX,
+        len: 10_000,
+    }));
+    requests.push(close(handle));
+    sftp.send(requests).await;
+    assert!(matches!(sftp.answer().await, Packet::Data(_)));
+    assert_eq!(status(&mut sftp).await, StatusCode::Failure);
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    match settled(&server, SftpOperation::Fetch, "/image.bin").await {
+        SftpOutcome::Failed { reason, bytes } => {
+            assert_eq!(bytes, 10_000);
+            assert!(
+                reason.starts_with("the file could not be read: "),
+                "{reason}"
+            );
+            assert!(reason.ends_with("10000 of 100000 bytes read"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A file asked for and closed before its answers were taken is not sent
+/// if they never go.
+#[tokio::test]
+async fn a_file_closed_before_its_answers_went_is_not_logged_as_sent() {
+    // Whether the device ends its session in order, or its connection.
+    for in_order in [true, false] {
+        let folder = folder();
+        fs::write(folder.served.join("r1.cfg"), vec![b'!'; 100_000]).unwrap();
+        let server = start(options(&folder, Peers::Any)).await;
+        let device = device_taking(&server, Takes::OneByte).await;
+        let mut sftp = device.raw_sftp().await;
+        sftp.send(vec![open("/r1.cfg", OpenFlags::READ)]).await;
+        sftp.send(reads(FIRST_HANDLE, 10, 10_000)).await;
+        sftp.send(vec![close(FIRST_HANDLE.into())]).await;
+        // Closed, as far as the server can tell with all of it read.
+        settled(&server, SftpOperation::Fetch, "/r1.cfg").await;
+        if in_order {
+            sftp.finish().await;
+        } else {
+            drop(sftp);
+            drop(device);
+        }
+
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            match last_for(&server.status(), SftpOperation::Fetch, "/r1.cfg") {
+                SftpOutcome::Failed { bytes, .. } => {
+                    assert_eq!(bytes, 0);
+                    break;
+                }
+                other => assert!(Instant::now() < until, "{in_order}: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// What OpenSSH's `scp` sends (9.0 and later, over SFTP): it writes the
+/// file, sets the size it has already, closes it, ends the session, and
+/// ends itself with the exit status the server gives (#527).
+#[tokio::test]
+async fn scp_ends_well_both_ways() {
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+
+    let mut sftp = device.raw_sftp().await;
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+    let handle = opened(&mut sftp, "/one.bin", flags).await;
+    let sized = |attrs: FileAttributes| {
+        Packet::FSetStat(FSetStat {
+            id: 3,
+            handle: handle.clone(),
+            attrs,
+        })
+    };
+    let size = |size: u64| FileAttributes {
+        size: Some(size),
+        ..FileAttributes::empty()
+    };
+    sftp.send(vec![Packet::Write(Write {
+        id: 2,
+        handle: handle.clone(),
+        offset: 0,
+        data: vec![7; 5000],
+    })])
+    .await;
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    sftp.send(vec![sized(size(5000))]).await;
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    // Any other size, or anything else with it, is a change.
+    let mode = FileAttributes {
+        permissions: Some(0o777),
+        ..size(5000)
+    };
+    for changed in [size(0), size(4999), size(5001), mode] {
+        sftp.send(vec![sized(changed)]).await;
+        assert_eq!(status(&mut sftp).await, StatusCode::PermissionDenied);
+    }
+    sftp.send(vec![close(handle.clone())]).await;
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    assert_eq!(sftp.exit_status().await, Some(0));
+    assert_eq!(
+        fs::read(folder.served.join("one.bin")).unwrap(),
+        vec![7; 5000]
+    );
+
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/one.bin", OpenFlags::READ).await;
+    sftp.send(reads(&handle, 1, 5000)).await;
+    assert!(matches!(sftp.answer().await, Packet::Data(_)));
+    // A size is set on an upload only.
+    sftp.send(vec![Packet::FSetStat(FSetStat {
+        id: 3,
+        handle: handle.clone(),
+        attrs: size(5000),
+    })])
+    .await;
+    assert_eq!(status(&mut sftp).await, StatusCode::PermissionDenied);
+    sftp.send(vec![close(handle)]).await;
+    assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+    assert_eq!(sftp.exit_status().await, Some(0));
+    assert_eq!(
+        settled(&server, SftpOperation::Fetch, "/one.bin").await,
+        SftpOutcome::Sent { bytes: 5000 }
+    );
+}
+
+/// A device that takes no more answers loses its place, and the log says
+/// why; whether its channel has no room left (its keepalives still
+/// answered) or it no longer reads its connection.
+#[tokio::test]
+async fn a_device_that_takes_no_answers_loses_its_place() {
+    for takes in [Takes::OneByte, Takes::NothingUnread] {
+        let folder = folder();
+        image_of(&folder, 64 * 1024 * 1024);
+        let mut options = options(&folder, Peers::Any);
+        options.answer_wait = Duration::from_secs(2);
+        let server = start(options).await;
+        let device = device_taking(&server, takes).await;
+        let mut sftp = device.raw_sftp().await;
+        sftp.send(vec![open("/image.bin", OpenFlags::READ)]).await;
+        sftp.send(reads(FIRST_HANDLE, 1024, 64 * 1024)).await;
+
+        no_connections(&server, Duration::from_secs(20)).await;
+        let status = server.status();
+        assert_eq!(
+            refused(&last_for(&status, SftpOperation::Other, "")),
+            "it took none of its answers for 2 seconds: its connection is closed",
+            "{takes:?}"
+        );
+        match settled(&server, SftpOperation::Fetch, "/image.bin").await {
+            SftpOutcome::Failed { bytes, .. } => assert!(bytes < 64 * 1024 * 1024),
+            other => panic!("{takes:?}: {other:?}"),
+        }
+    }
+}
+
+/// Only answers that wait count: a device with none to take keeps its
+/// place.
+#[tokio::test]
+async fn a_device_idle_between_two_files_is_not_closed_for_it() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.answer_wait = Duration::from_secs(1);
+    let server = start(options).await;
+    let device = device(&server).await;
+    let sftp = device.sftp().await.unwrap();
+    assert_eq!(sftp.read("r1.cfg").await.unwrap(), b"hostname r1\n");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(sftp.read("r1.cfg").await.unwrap(), b"hostname r1\n");
+}
+
+#[tokio::test]
+async fn a_device_that_asked_ahead_and_went_leaves_its_place() {
+    let folder = folder();
+    image_of(&folder, 64 * 1024 * 1024);
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/image.bin", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 16 * 1024, 4096)).await;
+    // The server reads the file for it, until too many answers wait.
+    let until = Instant::now() + Duration::from_secs(20);
+    while !server
+        .status()
+        .log
+        .iter()
+        .any(|entry| matches!(entry.outcome, SftpOutcome::InProgress { bytes } if bytes > 100_000))
+    {
+        assert!(Instant::now() < until, "{:?}", server.status().log);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sftp);
+    drop(device);
+
+    // Long before the wait for its answers (a minute) is over.
+    no_connections(&server, Duration::from_secs(20)).await;
+    match settled(&server, SftpOperation::Fetch, "/image.bin").await {
+        SftpOutcome::Failed { bytes, .. } => {
+            assert!(bytes < 8 * 1024 * 1024, "{bytes} counted as sent")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A session closed before all its answers were taken (Paramiko's
+/// `prefetch`, given up) is no reason to close the connection.
+#[tokio::test]
+async fn a_session_closed_with_answers_left_does_not_end_the_connection() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), vec![b'!'; 100_000]).unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.answer_wait = Duration::from_secs(1);
+    let server = start(options).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/r1.cfg", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 10, 10_000)).await;
+    sftp.finish().await;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let status = server.status();
+    assert_eq!(status.connections, 1, "{:?}", status.log);
+    // Nor was the file sent.
+    assert!(matches!(
+        last_for(&status, SftpOperation::Fetch, "/r1.cfg"),
+        SftpOutcome::Failed { bytes: 0, .. }
+    ));
+    assert!(!device.closed_within(Duration::ZERO).await);
+}
+
+/// What was read for a device and never went to it was not sent.
+#[tokio::test]
+async fn a_file_whose_answers_did_not_go_is_not_logged_as_sent() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), vec![b'!'; 100_000]).unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/r1.cfg", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 10, 10_000)).await;
+    let until = Instant::now() + Duration::from_secs(20);
+    while !server
+        .status()
+        .log
+        .iter()
+        .any(|entry| matches!(entry.outcome, SftpOutcome::InProgress { bytes } if bytes == 100_000))
+    {
+        assert!(Instant::now() < until, "{:?}", server.status().log);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sftp);
+    drop(device);
+
+    match settled(&server, SftpOperation::Fetch, "/r1.cfg").await {
+        SftpOutcome::Failed { bytes, .. } => assert_eq!(bytes, 0),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A script may write a file, close it and then its session, and wait for
+/// no answer (Paramiko does so for a file it was not told to close): the
+/// file is taken.
+#[tokio::test]
+async fn an_upload_closed_just_before_its_session_is_taken_whole() {
+    const PIECES: u32 = 400;
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device(&server).await;
+    let mut sftp = device.raw_sftp().await;
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+    let handle = opened(&mut sftp, "/r1.cfg", flags).await;
+    let mut requests: Vec<Packet> = (0..PIECES)
+        .map(|piece| {
+            Packet::Write(Write {
+                id: piece,
+                handle: handle.clone(),
+                offset: u64::from(piece) * 1000,
+                data: vec![piece as u8; 1000],
+            })
+        })
+        .collect();
+    requests.push(Packet::Close(Close { id: 1, handle }));
+    sftp.send(requests).await;
+    sftp.close().await;
+    assert_eq!(
+        settled(&server, SftpOperation::Upload, "/r1.cfg").await,
+        SftpOutcome::Received {
+            bytes: u64::from(PIECES) * 1000,
+            saved_as: "r1.cfg".into()
+        }
+    );
+}
+
+/// A stop does not wait for the requests a device has waiting, even if its
+/// session closed since, and nothing of them is done after it.
+#[tokio::test]
+async fn a_stop_drops_the_requests_that_wait() {
+    for leaves in [false, true] {
+        let folder = folder();
+        let mut options = options(&folder, Peers::Any);
+        options.allow_write = true;
+        let server = start(options).await;
+        let device = device_taking(&server, Takes::OneByte).await;
+        let mut sftp = device.raw_sftp().await;
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+        sftp.send(vec![open("/slow.bin", flags)]).await;
+        for first in (0..150_000).step_by(1000) {
+            let writes = (first..first + 1000)
+                .map(|at| {
+                    Packet::Write(Write {
+                        id: at,
+                        handle: FIRST_HANDLE.into(),
+                        offset: u64::from(at),
+                        data: vec![1],
+                    })
+                })
+                .collect();
+            sftp.send(writes).await;
+        }
+        if leaves {
+            sftp.close().await;
+            // Heard, as the session goes on without its answers.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+
+        server.stop().await;
+        match last_for(&server.status(), SftpOperation::Upload, "/slow.bin") {
+            SftpOutcome::Failed { bytes, .. } => {
+                assert!(bytes < 150_000, "all of it was done")
+            }
+            other => panic!("still going on after the stop: {other:?}"),
+        }
+        assert!(names_in(&folder.served).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_device_that_asks_for_too_much_ahead_is_closed() {
+    let folder = folder();
+    image_of(&folder, 64 * 1024 * 1024);
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = device.raw_sftp().await;
+    sftp.send(vec![open("/image.bin", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 1024, 64 * 1024)).await;
+    // Requests as long as they may be, unanswered: 12 MB in all.
+    let long = "x".repeat(200 * 1024);
+    let flooding = async {
+        for _ in 0..60 {
+            if sftp.try_send(reads(&long, 1, 1)).await.is_err() {
+                break;
+            }
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! {
+        () = flooding => {}
+        () = no_connections(&server, Duration::from_secs(15)) => {}
+    }
+    assert_eq!(
+        refused(&last_for(&server.status(), SftpOperation::Other, "")),
+        "more than 8 MB of requests waited for an answer: its connection is closed"
+    );
+}
+
+/// An upload that comes faster than it is written is slowed down, not
+/// ended for the requests that wait.
+#[tokio::test]
+async fn an_upload_faster_than_it_is_written_is_taken_whole() {
+    const PIECE: usize = 512;
+    const PIECES: u32 = 40_000;
+    let folder = folder();
+    let mut options = options(&folder, Peers::Any);
+    options.allow_write = true;
+    let server = start(options).await;
+    let device = device_taking(&server, Takes::Everything).await;
+    let mut sftp = device.raw_sftp().await;
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE;
+    let handle = opened(&mut sftp, "/big.bin", flags).await;
+
+    let write = |piece: u32| {
+        Packet::Write(Write {
+            id: piece,
+            handle: handle.clone(),
+            offset: u64::from(piece) * PIECE as u64,
+            data: vec![piece as u8; PIECE],
+        })
+    };
+    for first in (0..PIECES).step_by(50) {
+        sftp.send((first..first + 50).map(write).collect()).await;
+    }
+    sftp.send(vec![Packet::Close(Close { id: 1, handle })])
+        .await;
+    for _ in 0..=PIECES {
+        assert!(matches!(sftp.answer().await, Packet::Status(_)));
+    }
+
+    assert_eq!(
+        settled(&server, SftpOperation::Upload, "/big.bin").await,
+        SftpOutcome::Received {
+            bytes: u64::from(PIECES) * PIECE as u64,
+            saved_as: "big.bin".into()
+        }
+    );
+    let taken = fs::read(folder.served.join("big.bin")).unwrap();
+    assert!(taken
+        .chunks(PIECE)
+        .enumerate()
+        .all(|(piece, bytes)| bytes.iter().all(|byte| *byte == piece as u8)));
+}
+
+/// What comes on a session that serves nothing (yet) holds up nothing.
+#[tokio::test]
+async fn messages_on_a_session_not_started_do_not_hold_up_the_connection() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    let _session = device.talk_on_a_session(2000).await;
+    let sftp = device.sftp().await.unwrap();
+    assert_eq!(sftp.read("r1.cfg").await.unwrap(), b"hostname r1\n");
+}
+
+/// Forwards one connection to `server` at about 800 KB a second, with
+/// little room on the way; where it listens.
+#[cfg(target_os = "linux")]
+async fn slow_line(server: std::net::SocketAddr) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind(LOOPBACK).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (device, _) = listener.accept().await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        // Small segments too: the system keeps less for the server then.
+        socket.set_recv_buffer_size(16 * 1024).unwrap();
+        socket2::SockRef::from(&socket).set_tcp_mss(200).unwrap();
+        let server = socket.connect(server).await.unwrap();
+        let (mut from_device, mut to_device) = device.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_device, &mut to_server).await });
+        let mut buffer = vec![0u8; 16 * 1024];
+        while let Ok(count @ 1..) = from_server.read(&mut buffer).await {
+            to_device.write_all(&buffer[..count]).await.unwrap();
+            tokio::time::sleep(Duration::from_micros(count as u64 * 1000 / 800)).await;
+        }
+    });
+    address
+}
+
+/// On a slow line the connection sends megabytes in one go, and takes no
+/// more answers till they are gone: no reason to close it, as the line
+/// moves. (Linux only: elsewhere the system may hold most of it itself.)
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_line_is_no_device_that_takes_no_answers() {
+    const PIECES: u32 = 200;
+    let folder = folder();
+    let image = vec![9u8; PIECES as usize * 32_000];
+    fs::write(folder.served.join("image.bin"), &image).unwrap();
+    let mut options = options(&folder, Peers::Any);
+    options.answer_wait = Duration::from_millis(1200);
+    let server = start(options).await;
+    let line = slow_line(server.address()).await;
+    let device = device_at(line, &server, Takes::Everything).await;
+    let mut sftp = device.raw_sftp().await;
+    let handle = opened(&mut sftp, "/image.bin", OpenFlags::READ).await;
+    sftp.send(reads(&handle, PIECES, 32_000)).await;
+    let mut fetched = Vec::new();
+    for _ in 0..PIECES {
+        match sftp.answer().await {
+            Packet::Data(data) => fetched.extend(data.data),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(fetched == image, "the file came changed");
 }
 
 /// Of `names`, those the folder has as 8.3 short names of its files: a

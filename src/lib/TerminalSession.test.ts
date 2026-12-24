@@ -26,6 +26,7 @@ import {
   type SessionChannels,
 } from "../test/shell";
 import { CARD_HOLD_MS } from "./cardHold.svelte";
+import { rootAt } from "../test/workspace";
 
 const PLANS = plans as {
   text: string;
@@ -157,6 +158,8 @@ async function openTab(
     /** The record's break sequence (#136). */
     breakSequence?: string;
     onpasswordlogin?: (reason: string) => void;
+    /** It is one of several opened in one go, at that time (#488). */
+    together?: number;
   } = {},
 ) {
   const answer = () => {
@@ -184,11 +187,18 @@ async function openTab(
     props: {
       source: {
         kind: "target",
-        target: { kind: "host", id: "edge-1", credentials: null },
+        target: {
+          kind: "host",
+          workspace: rootAt("/ws"),
+          id: "edge-1",
+          credentials: null,
+        },
         name: "edge-1",
         title: "admin@edge-1",
+        together: props.together,
       },
       tab: 1,
+      workspace: rootAt("/ws"),
       groupSize: props.groupSize ?? null,
       ongrouppaste: props.ongrouppaste ?? (() => {}),
       onpasswordlogin: props.onpasswordlogin,
@@ -2658,6 +2668,10 @@ describe("a paste in flight", () => {
     expect(pasted()).toHaveLength(2);
     expect(bar()).toBeNull();
     expect(ended()!.dataset.pasteEnded).toBe("timedOut");
+    // The core no longer waits for its last line (#536).
+    expect(shell.called("paste_part_over").map((call) => call.args)).toEqual([
+      { token: "token-wait", session: ID },
+    ]);
     expect(ended()!.textContent).toContain("after line 2");
     expect(screenText()).toContain("after line 2");
     ended()!.querySelector<HTMLButtonElement>("[data-paste-dismiss]")!.click();
@@ -2684,6 +2698,34 @@ describe("a paste in flight", () => {
     await settle();
     expect(members_sent()).toHaveLength(1);
     expect(bar()).toBeNull();
+  });
+
+  test("a key that stopped the paste other members were still being sent is said here (#536)", async () => {
+    // This member has all its lines, so no bar shows: the key goes to the
+    // core, which takes it as Stop while another member's part runs.
+    const tab = await openTab({ groupSize: 2 });
+    await tab.connect();
+    const members = tab.terminal as unknown as {
+      pasteLines(l: string[], d: number, t: string): Promise<void>;
+    };
+    await members.pasteLines(THREE, 0, "group-done");
+    await settle();
+    expect(bar()).toBeNull();
+    let running = true;
+    shell.answer("session_input", () => {
+      const stopped = running;
+      running = false;
+      return stopped ? STOPPED : SENT;
+    });
+    const NOTE = "key not sent: it stopped a paste still being sent";
+    tab.press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true });
+    await settle();
+    expect(screenText().split(NOTE)).toHaveLength(2);
+    // The next key is typing: nothing is said about it.
+    tab.press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true });
+    await settle();
+    expect(sent().filter((each) => each.origin === "typed")).toHaveLength(2);
+    expect(screenText().split(NOTE)).toHaveLength(2);
   });
 
   test("a stopped group paste is forgotten here once no part of it is left (#353)", async () => {
@@ -2811,7 +2853,10 @@ describe("a paste in flight", () => {
       expect(bar()).not.toBeNull();
       tab.press({ key: "c", code: "KeyC", keyCode: 67, ctrlKey: true });
       await settle();
-      expect(shell.called("paste_stop")).toHaveLength(1);
+      // As a key, which stops every other paste a key there does (#536).
+      expect(shell.called("paste_stop").map((call) => call.args)).toEqual([
+        { token: "token-wait", typedIn: ID },
+      ]);
       expect(pasted()).toHaveLength(1);
       expect(bar()).toBeNull();
       expect(sent().filter((each) => each.origin === "typed")).toEqual([]);
@@ -2993,7 +3038,7 @@ describe("a host whose address changed (#93)", () => {
     // What was shown is what is confirmed, and the reconnect says so.
     expect(
       shell.called("login_address_accept").map((call) => call.args),
-    ).toEqual([{ id: "r1.yaml", changes: [change] }]);
+    ).toEqual([{ workspace: "/ws", id: "r1.yaml", changes: [change] }]);
     expect(
       shell.called("session_reconnect").map((call) => call.args.confirmed),
     ).toEqual([[], [change]]);
@@ -3594,6 +3639,36 @@ describe("keys typed while a paste is planned (#376)", () => {
     expect(sent().map((each) => each.text)).toEqual(["show clock\r", "x"]);
   });
 
+  // Review of #536: the tab's own part is sent, a slower member's is not.
+  test("in the group, keys released while a member is still being sent the paste go nowhere after the one that stops it", async () => {
+    const tab = await openTab({
+      groupSize: 2,
+      ongrouppaste: () => Promise.resolve({ token: "group", own: true }),
+    });
+    await tab.connect();
+    // The core takes the first key as Stop, and any later one as typing.
+    let running = true;
+    shell.answer("session_input", (args) => {
+      if (args.origin !== "typed" || !running) return SENT;
+      running = false;
+      return STOPPED;
+    });
+
+    tab.terminal.pasteKeys("conf t\nend\n", "F5");
+    tab.terminal.typeKeys(["e", "x", "\r"]);
+    await tab.terminal.pasteLines(["conf t\n", "end\n"], 0, "group");
+    await settle();
+
+    expect(sent().map((each) => each.text)).toEqual(["conf t\r", "end\r", "e"]);
+    expect(screenNow()).toContain(
+      "--- 3 keys not sent: the first one stopped a paste still being sent ---",
+    );
+    // What is typed next goes out.
+    tab.terminal.typeKeys(["q"]);
+    await settle();
+    expect(sent().at(-1)!.text).toBe("q");
+  });
+
   test("a group paste called off drops the keys behind it", async () => {
     const tab = await openTab({
       groupSize: 2,
@@ -3953,6 +4028,12 @@ describe("a login answered from the credential profile (#131)", () => {
   });
 });
 
+test("a tab opened with others says when they were asked for (#488)", async () => {
+  const asked = Date.now() - 1500;
+  await openTab({ together: asked });
+  expect(shell.called("session_open")[0].args.together).toBe(asked);
+});
+
 describe("a session over a shared connection to a jump host (#125)", () => {
   const marker = () =>
     document.querySelector<HTMLElement>("[data-session-shared-jump]");
@@ -3973,6 +4054,7 @@ describe("a session over a shared connection to a jump host (#125)", () => {
     expect(marker()?.textContent?.trim()).toBe("shared connection");
     expect(marker()?.title).toContain("bastion as admin, logged in at");
     expect(shell.called("session_open")[0].args.restored).toBe(false);
+    expect(shell.called("session_open")[0].args.together).toBeNull();
 
     // Its menu closes them, asking first.
     shell.answer("shared_jumps_in_use", () => ({

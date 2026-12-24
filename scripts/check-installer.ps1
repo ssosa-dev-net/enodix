@@ -35,7 +35,9 @@ $identifier = $tauri.identifier
 $oldVendor = $identifier.Split(".")[1]
 $cargo = Get-Content (Join-Path $root "Cargo.toml") -Raw
 $version = [regex]::Match($cargo, '\[workspace\.package\][^\[]*?\nversion\s*=\s*"([^"]+)"').Groups[1].Value
-$wheel = "$product-$version-py3-none-any.whl"
+# The app's own wheel and pyeapi's (scripts/pyeapi-wheel.mjs), sorted.
+$pyeapi = [regex]::Match((Get-Content (Join-Path $root "scripts\pyeapi-wheel.mjs") -Raw), 'VERSION = "([^"]+)"').Groups[1].Value
+$wheels = "$product-$version-py3-none-any.whl", "pyeapi-$pyeapi-py3-none-any.whl"
 
 if (-not $New) {
   foreach ($folder in "$version-unsigned", $version) {
@@ -183,7 +185,8 @@ function CheckClearKeychain([string]$folder) {
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $start.CreateNoWindow = $true
-    $start.EnvironmentVariables["ENODIX_DATA_DIR"] = Join-Path $scratch "data"
+    # As the uninstaller does: a data folder given is another copy's (#519).
+    $start.EnvironmentVariables.Remove("ENODIX_DATA_DIR")
     $start.EnvironmentVariables["ENODIX_KEYCHAIN_PREFIX"] = "enodix-test-installer-check-$PID"
     $process = [System.Diagnostics.Process]::Start($start)
     $said = ($process.StandardOutput.ReadToEnd() + $process.StandardError.ReadToEnd()).Trim()
@@ -199,8 +202,8 @@ function ResetVendorKeys {
 }
 
 function CheckUpgrade([string]$folder) {
-  $wheels = @(Get-ChildItem (Join-Path $folder "python") -Filter "*.whl" -ErrorAction SilentlyContinue | ForEach-Object Name)
-  Write-Output "wheels in python\: $($wheels -join ', ') (expected only $wheel): $(($wheels.Count -eq 1) -and ($wheels[0] -eq $wheel))"
+  $found = @(Get-ChildItem (Join-Path $folder "python") -Filter "*.whl" -ErrorAction SilentlyContinue | ForEach-Object Name | Sort-Object)
+  Write-Output "wheels in python\: $($found -join ', ') (expected only $($wheels -join ', ')): $(($found -join '|') -eq ($wheels -join '|'))"
   Write-Output "LICENSE beside the program: $(Test-Path (Join-Path $folder 'LICENSE'))"
   Write-Output "THIRD-PARTY-NOTICES.txt beside the program: $(Test-Path (Join-Path $folder 'THIRD-PARTY-NOTICES.txt'))"
 }

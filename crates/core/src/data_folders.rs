@@ -66,6 +66,7 @@ use serde::Serialize;
 use crate::python::{self, PythonChoice};
 
 mod former_name;
+pub(crate) use former_name::rename_new;
 pub use former_name::{
     name_in_use, stub_text, take_over, Former, NameFolders, NameInUse, NameStep, TakenOver,
     Takeover, FOLDERS, FORMER_IDENTIFIERS, KEYCHAIN, MARKER, WEBVIEW_FOLDER,

@@ -31,7 +31,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-mod edit;
+pub(super) mod edit;
 mod folder;
 mod permissions;
 mod sync;
@@ -273,6 +273,9 @@ pub struct Added {
     pub remote: String,
     /// The local file.
     pub local: PathBuf,
+    /// The name a download gets here when its own was taken, by a file it
+    /// may not replace or by another download on its way (#524).
+    pub saved_as: Option<String>,
     /// What to tell the user when the transfer fails or is cancelled and
     /// cannot go on from where it stopped: over SCP, that it starts again
     /// (#164). `None` over SFTP.
@@ -400,7 +403,10 @@ impl From<&Status> for TransferState {
                     }),
                     _ => None,
                 },
-                left_out: matches!(error, TransferError::TargetChanged { .. }),
+                left_out: matches!(
+                    error,
+                    TransferError::TargetChanged { .. } | TransferError::UploadUnproven { .. }
+                ),
             },
             Status::Finished(Outcome::Cancelled { partial }) => Self::Cancelled {
                 partial: partial.to_string(),
@@ -432,17 +438,11 @@ pub async fn follow(
     }
 }
 
-/// Which of `names` are already in the local folder `folder`.
-pub fn existing_locally(folder: &Path, names: &[String]) -> Vec<String> {
-    names
-        .iter()
-        .filter(|name| {
-            // Any entry counts, a link that points nowhere included: the
-            // download would put its file over it.
-            local_path(folder, name).is_ok_and(|path| std::fs::symlink_metadata(path).is_ok())
-        })
-        .cloned()
-        .collect()
+/// The numbered name a download asked to be saved as `wanted` got, when it
+/// is not `wanted` (#524).
+fn saved_as(wanted: &Path, local: &Path) -> Option<String> {
+    let name = local.file_name().filter(|_| local != wanted)?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// Where a file the device names `name` goes in the local folder `into`,
@@ -1198,7 +1198,8 @@ impl FileBrowsers {
 
     /// As [`Self::add_keeping`]; `times` says whether the browser's
     /// [`Self::keep_times`] choice applies (the editor's scratch files
-    /// have no time worth keeping).
+    /// have no time worth keeping). A transfer that asks for its source's
+    /// time itself (a synchronisation's) keeps it either way.
     fn add_with(
         &self,
         id: BrowserId,
@@ -1213,7 +1214,7 @@ impl FileBrowsers {
             (slot.check.clone(), slot.owner.unwrap_or(u64::MAX))
         };
         let scp = link.protocol() == Protocol::Scp;
-        // SFTP sets the time after the transfer; SCP only sends it, with
+        // SFTP sets the time as part of the transfer; SCP only sends it, with
         // `-p`, which is its own choice (a device may refuse it).
         let times = times
             && match scp {
@@ -1231,20 +1232,22 @@ impl FileBrowsers {
             .into_iter()
             .map(|(name, transfer)| {
                 // The tab keeps a partial file to go on from (#164).
+                let times = times || transfer.keep_time;
                 let transfer = transfer.keep_part(keep).keeping_time(times);
                 // An upload is checked on the device once sent; a download
                 // only when it went on from a part (#359).
                 let transfer = transfer.checking(check.clone());
                 let direction = transfer.direction;
                 let remote = transfer.remote.clone();
-                let local = transfer.local.clone();
-                let (transfer_id, watch) = self.transfers.add(&host, transfer);
+                let wanted = transfer.local.clone();
+                let (transfer_id, watch, local) = self.transfers.add_landing(&host, transfer);
                 self.own((window, host.clone()), transfer_id);
                 let added = Added {
                     id: transfer_id,
                     direction,
                     name,
                     remote,
+                    saved_as: saved_as(&wanted, &local),
                     local,
                     resume_note: scp.then(|| ResumeError::Scp.to_string()),
                 };
@@ -1326,14 +1329,35 @@ impl FileBrowsers {
         self.add(id, transfers)
     }
 
+    /// Which of `names` a download into the local folder `folder` would
+    /// replace: what the user is asked about first. Not a name that another
+    /// download is on its way to (#524): that one gets a numbered name.
+    pub fn existing_locally(&self, folder: &Path, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| {
+                // Any entry counts, a link that points nowhere included: the
+                // download would put its file over it.
+                local_path(folder, name).is_ok_and(|path| {
+                    !self.transfers.is_landing(&path) && std::fs::symlink_metadata(path).is_ok()
+                })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Downloads the files `names` in `folder` into the local folder
-    /// `into`, under their own names, replacing files there.
+    /// `into`, under their own names. Only the files of `replace` (names the
+    /// user said yes to) are replaced; a file whose name is taken otherwise,
+    /// now or by the time it is whole, or that another download is on its
+    /// way to, gets a numbered name (#524).
     pub fn download(
         &self,
         id: BrowserId,
         folder: &str,
         names: Vec<String>,
         into: &Path,
+        replace: &[String],
     ) -> Result<Vec<(Added, TransferWatch)>, BrowseError> {
         let transfers = names
             .into_iter()
@@ -1341,7 +1365,9 @@ impl FileBrowsers {
                 listed_name(&name)?;
                 let remote = join_path(folder, &name);
                 let local = local_path(into, &name)?;
-                Ok((name, Transfer::download(remote, local)))
+                let agreed = replace.contains(&name);
+                let download = Transfer::download(remote, local).replacing_only(agreed);
+                Ok((name, download))
             })
             .collect::<Result<Vec<_>, BrowseError>>()?;
         self.add(id, transfers)
@@ -1413,18 +1439,21 @@ impl FileBrowsers {
     }
 
     /// Fetches the file at `remote` into the local folder `into`, under
-    /// its own name, replacing a file there.
+    /// its own name, replacing a file there only with the user's yes,
+    /// `replace` (as [`Self::download`]).
     pub fn fetch(
         &self,
         id: BrowserId,
         remote: &str,
         into: &Path,
+        replace: bool,
     ) -> Result<(Added, TransferWatch), BrowseError> {
         let name = listed_name(remote_name(remote))
             .map_err(|_| bad_name("a path to a file on the device is needed"))?
             .to_owned();
         let local = local_path(into, &name)?;
-        let mut added = self.add(id, vec![(name, Transfer::download(remote, local))])?;
+        let download = Transfer::download(remote, local).replacing_only(replace);
+        let mut added = self.add(id, vec![(name, download)])?;
         Ok(added.pop().expect("one added"))
     }
 
@@ -1489,7 +1518,7 @@ impl FileBrowsers {
             .ok_or(ResumeError::Nothing)?;
         // No rename between taking it and adding it again (#463).
         let moving = self.moving();
-        let (id, watch) = self.transfers.resume_with(transfer, ignore_space)?;
+        let (id, watch, local) = self.transfers.resume_landing(transfer, ignore_space)?;
         drop(moving);
         // The resumed transfer belongs to the tab the old one did.
         if let Some(own) = self
@@ -1501,14 +1530,15 @@ impl FileBrowsers {
         }
         let name = match old.direction {
             Direction::Upload => remote_name(&old.remote).to_owned(),
-            Direction::Download => local_name(&old.local)?,
+            Direction::Download => local_name(old.wanted())?,
         };
         let added = Added {
             id,
             direction: old.direction,
             name,
+            saved_as: saved_as(old.wanted(), &local),
             remote: old.remote,
-            local: old.local,
+            local,
             resume_note: None,
         };
         Ok((added, watch))
@@ -1563,7 +1593,10 @@ impl FileBrowsers {
         let path = join_path(folder, name);
         match kind {
             EntryKind::Folder => browser.sftp.delete_folder(&path).await?,
-            _ => browser.sftp.delete_file(&path).await?,
+            _ => {
+                let (_, link) = self.link(id)?;
+                delete_file(&link, &browser.sftp, &path).await?;
+            }
         }
         Ok(listing(&browser.sftp, folder).await?)
     }
@@ -1580,6 +1613,24 @@ impl FileBrowsers {
         browser.sftp.make_folder(&join_path(folder, name)).await?;
         Ok(listing(&browser.sftp, folder).await?)
     }
+}
+
+/// Deletes the file or link at `path` on the device, and the note that the
+/// file's upload failed its check (#522). A note is of the file a link leads
+/// to, which stays when the link goes, and so does its note.
+async fn delete_file(link: &Link, sftp: &Sftp, path: &str) -> Result<(), FileError> {
+    // Read first: a device may not say the path of a file that is gone.
+    let mut note = link.upload_note(path).await.ok().flatten();
+    if note.is_some()
+        && !matches!(sftp.lstat(path).await, Ok(entry) if entry.kind == EntryKind::File)
+    {
+        note = None;
+    }
+    sftp.delete_file(path).await?;
+    if let Some(note) = note {
+        link.forget_upload(&note.path).await;
+    }
+    Ok(())
 }
 
 /// Takes the browser `id` off `slots`, to close it. The login kept to
@@ -1855,6 +1906,10 @@ impl Connect for Asking {
 
     fn no_sftp(&self) -> Option<super::NoSftp> {
         Some(self.scp.no_sftp())
+    }
+
+    fn device(&self) -> Option<super::Device> {
+        Some(self.scp.device())
     }
 }
 

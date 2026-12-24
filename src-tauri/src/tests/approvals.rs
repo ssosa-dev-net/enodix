@@ -159,7 +159,14 @@ fn a_new_definition_saved_in_the_editor_is_listed_as_approved() {
 
     // Someone else's, edited here: saved, and not approved.
     let opened = mine(&saved);
-    fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: x\n").unwrap();
+    // Put in place whole: the app, still reading the save before, could
+    // find the file empty in the middle of a write.
+    fs::write(temp.path().join("theirs.yaml"), "mine:\n  prompt: x\n").unwrap();
+    fs::rename(
+        temp.path().join("theirs.yaml"),
+        root.join("_platforms.yaml"),
+    )
+    .unwrap();
     edited["showConfig"] = json!("show clock");
     let saved = app.call(
         "platform_save",

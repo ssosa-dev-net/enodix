@@ -22,7 +22,7 @@ use enodix_core::session::{
     RemoteForwardQuestion, SessionManager, TypedLogin, REMOTE_CONNECTIONS_MAX,
 };
 use enodix_core::workspace::{ForwardSetting, HostId};
-use support::forwards::banner;
+use support::forwards::{banner, is_waiting};
 use support::jobs::{host, host_at, Lab};
 use support::proxy::LinkProxy;
 use support::tcp::TcpService;
@@ -138,14 +138,18 @@ impl<'a> Tab<'a> {
             .decide_forward(id, question.id, &question.spec, decision);
     }
 
-    /// Opens them all for this tab, answering `count` questions.
+    /// Opens them all for this tab, answering `count` questions, and waits
+    /// until the device has answered for the remote ones.
     async fn approved(&self, count: usize) -> (ForwardConnectionId, Events, Vec<ForwardStatus>) {
         let (id, mut events) = self.open();
         for _ in 0..count {
             let question = question(&mut events).await;
             self.decide(id, &question, RemoteForwardDecision::OpenThisSession);
         }
-        let forwards = connected(&mut events).await;
+        let mut forwards = connected(&mut events).await;
+        if forwards.iter().any(is_waiting) {
+            forwards = until(&mut events, |now| !now.iter().any(is_waiting)).await;
+        }
         (id, events, forwards)
     }
 }
@@ -689,10 +693,17 @@ async fn each_forward_is_listed_as_it_opens_and_kept_when_the_link_drops_meanwhi
         tab.decide(id, &asked, RemoteForwardDecision::OpenThisSession);
     }
 
-    // The proxy listens while the device says nothing about the other one.
+    // Connected, and the proxy listens, while the device says nothing about
+    // the other one (#528).
     let forwards = until(&mut events, |now| now.iter().any(|f| f.is_listening())).await;
     assert_eq!(port_of(&forwards, "proxy"), port);
-    assert_eq!(state_of(&forwards, "web"), &ForwardState::Stopped);
+    let forwards = until(&mut events, |now| now.iter().any(is_waiting)).await;
+    assert_eq!(state_of(&forwards, "web"), &ForwardState::Waiting);
+    assert_eq!(port_of(&forwards, "proxy"), port);
+    match next(&mut events).await {
+        ForwardConnectionEvent::Connected { kept } => assert!(kept),
+        other => panic!("expected it to connect, got {other:?}"),
+    }
     tokio::time::timeout(WAIT, async {
         while server.remote_forward_requests() == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -701,9 +712,17 @@ async fn each_forward_is_listed_as_it_opens_and_kept_when_the_link_drops_meanwhi
     .await
     .expect("the device was asked for the remote forward");
 
+    // Meanwhile the others stop and start; the one that waits is not asked
+    // for twice.
+    tab.tabs.start_forward(id, "web");
+    assert!(tab.tabs.stop_forward(id, "proxy").await);
+    assert!(is_free(port).await);
+    tab.tabs.start_forward(id, "proxy");
+    until(&mut events, |now| now[0].is_listening()).await;
+    assert_eq!(server.remote_forward_requests(), 1);
+
     server.sever_connections();
     let (_, forwards, kept) = lost_keeping(&mut events).await;
-    // It never said it was connected: the tab hears of the login now.
     assert!(kept && tab.again(id).is_some());
     let names: Vec<&str> = forwards.iter().map(|f| f.name.as_str()).collect();
     assert_eq!(names, ["proxy", "web"], "every forward is still listed");

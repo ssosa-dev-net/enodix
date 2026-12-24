@@ -45,6 +45,8 @@ Click the workspace name at the top of the **Hosts** view, or press **Ctrl+Shift
 - create a new empty workspace in a folder (the folder is created if it does not exist);
 - open an existing folder, such as a git clone of your team's inventory.
 
+Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules and platform definitions, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
+
 **Remove** takes a workspace off the list; it never deletes the folder. On a first start, with no workspace open, the same choices are on the welcome screen.
 
 ## A host file
@@ -93,6 +95,8 @@ custom:
 | `tags` | A list of tags. Folders can add more (see [Inheritance](#folders-and-inheritance)). |
 | `custom` | Your own fields, a mapping of names to text. |
 
+A number, `true` or `false` needs no quotes to keep its form: `asn: 65000.10` is `65000.10`, never `65000.1`, and saving the host leaves it as you wrote it. Only a whole number of 20 digits or more must be in quotes, or the file may not load. When you type such a value in the app, it is written with quotes (`'65000.10'`), which mean the same here and keep it text for other programs that read the file.
+
 ### Connection settings
 
 These keys can be written in a host file or in a `_folder.yaml`, and the nearest one wins.
@@ -135,7 +139,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `backup_on_login` | `true` or `false`: save the configuration to the config history when an SSH session connects | `false` |
 | `environment` | `production`, `staging` or `lab` | none |
 | `backup_keep_versions` | How many versions of the configuration the config history keeps, 0 to 100000; 0 keeps all | `0` |
-| `backup_keep_days` | Config history versions saved longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version always stays) | `0` |
+| `backup_keep_days` | Config history versions replaced by a newer one longer ago than this many days are deleted, 0 to 36500; 0 keeps all (the newest version and the one before it never go for their age) | `0` |
 | `paste_line_delay` | Milliseconds to wait between pasted lines, 0 to 10000, for devices that drop fast input | 0 |
 | `paste_wait_prompt` | Seconds a paste waits, at most, for the device's prompt after each line before it stops, 0 to 3600; `paste_line_delay` is the least wait. 0 does not wait for the prompt | 0 |
 | `terminal_type` | The terminal type the session announces to the device: `xterm-256color`, `xterm`, `vt100`, `ansi` or `linux`. It also decides what the function keys, Home, End and the keypad send ([Keys of the terminal type](sessions.md#keys-of-the-terminal-type)) | `xterm-256color` |
@@ -242,9 +246,15 @@ the host or the forward changed underneath (the workspace reloaded, another
 window) is refused and the list shown again. The forwards list of a session
 marks them **(yours)**.
 
-### Keys the app does not know
+### Comments, and keys the app does not know
 
-Keys that enodix does not know are kept as they are when the app saves a host, so you can add your own annotations or comments. Saving a host with nothing changed leaves the file untouched, and changes touch only the lines that changed, so git diffs stay small.
+A save in the app changes only the lines of what you edited. In the rest of the file your comments, blank lines, quotes, lists written on one line, the order of the keys and the line ends stay as they are, and so do keys that enodix does not know, so git diffs stay small. A save with nothing changed leaves the file untouched. This holds for every file of the workspace that the app writes: hosts, `_folder.yaml`, snippets, saved jobs, saved filters, platforms and highlight rules.
+
+- A new value goes where the old one was, and a comment at the end of its line stays.
+- Clearing a field removes its lines, and with them a comment on one of them. A comment on a line of its own above the field stays. The same goes for a tag that you remove or replace by another.
+- Deleting a snippet, a rule or another entry of a file removes the lines from its name to its end, comments among them included.
+- Before a save removes a comment, the app asks, and shows which: **Cancel** saves nothing. If the workspace changes on disk while it asks (a git pull), your answer does not count: nothing is saved, and you make the change again. **Fill in from devices**, imports and the NetBox sync, which write many hosts at once, do not ask: they leave such a host as it is and list it with the reason.
+- A file that uses YAML anchors (`&name` and `*name`) is written anew when an edit cannot be made on its own lines. The app asks first here too if that would remove a comment.
 
 ## Folders and inheritance
 
@@ -381,7 +391,7 @@ eos:
   disable_paging: terminal pager 0
 ```
 
-The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines`, `error_patterns`, `pager_pattern`, `quiet_timeout`, `command_timeout`, `checksum_command`, `checksum_algorithm`, `file_folder`, `guarded_commands`, `username_prompt`, `password_prompt`, `logout_command` and `secret_patterns`. `secret_patterns` is a regular expression for secrets the built-in masking rules do not know (see [Mask secrets](config-backups.md#mask-secrets)): on every line of a configuration that leaves the app masked, the text of its first group in brackets, or the whole match if it has none, becomes `<masked>` (`auth-token (\S+)`); it only adds to the built-in rules. `guarded_commands` adds commands that ask before a paste, a snippet or the command window sends them on that platform's hosts (a list, or text with the commands separated by commas): each is words, and a word may give its shortest form with the rest in brackets, so `sys[tem] res[et]` also matches `sys res`, and a word in angle brackets stands for any one word (`no rou[ter] bgp <asn>`), but not as its first. It only adds: the commands the app always guards (see [commands that take a device down](sessions.md#commands-that-take-a-device-down)) are not part of the definition, and `guarded_commands: ''` on a built-in platform clears only what the workspace added. A definition adds at most 1000 commands, each of at most 256 bytes; one with more is reported and not used, and its first 1000 are guarded all the same. A definition from the workspace that adds commands is approved again like any other change. `username_prompt` and `password_prompt` match the whole last line of a telnet or serial login's questions, answered from the credential profile when the host's `answer_login` is on (`Username:`/`login:`/`User:` and `Password:` unless set). `logout_command` is the line a job sends at the end of a host it reached on a serial console, since closing the port does not log out (see [Jobs](jobs.md#serial-consoles)); unset, the built-in `ios`, `eos` and `nxos` use `exit` (a default in the app, not part of the definition), and `logout_command: ''` clears that; without one the console is left logged in, and the job says so. `checksum_command` is run on the device after an upload to check it, with `{path}` where the file goes, and `checksum_algorithm` (`md5`, the default, or `sha256`) says which checksum it prints (see [Files](files.md)). `pager_pattern` matches the whole last line of a pager waiting for a key (`--More--`): jobs answer it with a space and keep nothing of it. `quiet_timeout` and `command_timeout` are whole seconds (1 to 86400): how long a host may stay quiet without its prompt (60 unless set) and how long one command may take (1800 unless set), unless the job sets its own. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
+The optional keys are `other_names`, `disable_paging`, `privilege_command`, `privilege_prompt`, `show_config`, `ignored_lines`, `error_patterns`, `pager_pattern`, `quiet_timeout`, `command_timeout`, `checksum_command`, `checksum_algorithm`, `file_folder`, `guarded_commands`, `username_prompt`, `password_prompt`, `logout_command`, `secret_patterns`, `config_end` and `config_min_lines`. `config_end` is a pattern for the last line of a whole configuration (`^end$`) and `config_min_lines` the least number of lines one has: a config backup that does not fit keeps nothing (see [What is not kept](config-backups.md#what-is-not-kept)). `secret_patterns` is a regular expression for secrets the built-in masking rules do not know (see [Mask secrets](config-backups.md#mask-secrets)): on every line of a configuration that leaves the app masked, the text of its first group in brackets, or the whole match if it has none, becomes `<masked>` (`auth-token (\S+)`); it only adds to the built-in rules. `guarded_commands` adds commands that ask before a paste, a snippet or the command window sends them on that platform's hosts (a list, or text with the commands separated by commas): each is words, and a word may give its shortest form with the rest in brackets, so `sys[tem] res[et]` also matches `sys res`, and a word in angle brackets stands for any one word (`no rou[ter] bgp <asn>`), but not as its first. It only adds: the commands the app always guards (see [commands that take a device down](sessions.md#commands-that-take-a-device-down)) are not part of the definition, and `guarded_commands: ''` on a built-in platform clears only what the workspace added. A definition adds at most 1000 commands, each of at most 256 bytes; one with more is reported and not used, and its first 1000 are guarded all the same. A definition from the workspace that adds commands is approved again like any other change. `username_prompt` and `password_prompt` match the whole last line of a telnet or serial login's questions, answered from the credential profile when the host's `answer_login` is on (`Username:`/`login:`/`User:` and `Password:` unless set). `logout_command` is the line a job sends at the end of a host it reached on a serial console, since closing the port does not log out (see [Jobs](jobs.md#serial-consoles)); unset, the built-in `ios`, `eos` and `nxos` use `exit` (a default in the app, not part of the definition), and `logout_command: ''` clears that; without one the console is left logged in, and the job says so. `checksum_command` is run on the device after an upload to check it, with `{path}` where the file goes, and `checksum_algorithm` (`md5`, the default, or `sha256`) says which checksum it prints (see [Files](files.md)). `pager_pattern` matches the whole last line of a pager waiting for a key (`--More--`): jobs answer it with a space and keep nothing of it. `quiet_timeout` and `command_timeout` are whole seconds (1 to 86400): how long a host may stay quiet without its prompt (60 unless set) and how long one command may take (1800 unless set), unless the job sets its own. The **Platform definitions** button at the top of the Hosts view lists everything that applies, with the reason for any definition that cannot be used.
 
 A `file_folder` must be a path SCP can take, even on a device that offers SFTP, because the same definition is used for devices with SCP only: letters and digits (A-Z, a-z, 0-9), spaces and `` . _ : / - # $ ( ) * + , ; = ? @ [ ] ` { } ~ ``, not starting with `-`. A folder with any other character, a letter outside ASCII included, makes the definition unusable, and the reason names the character. A definition that changes a built-in one is unusable as a whole: the hosts on that platform get neither the built-in definition nor your change (a config backup included), and a job says that the definition is refused, with the reason, when it skips them. The folder is checked without the spaces around it, as a job uses it (see [Files on a device](files.md#a-device-with-scp-only)).
 
@@ -446,7 +456,7 @@ The same menu acts on the hosts themselves:
 - **Connect** opens each selected host in a tab of its own, as clicking **Connect** on each would. On a folder, **Connect to all hosts** does the same for every host in it and below it. More than 5 sessions ask first; production hosts among them ask once more, naming them. Nothing joins multi-send by itself.
 - **Edit setting…** writes one setting (protocol, port, credential profile, jump host, environment, legacy crypto, terminal type, logging or a serial line setting) to every selected host. A second window lists the files that will change before anything is written; hosts that already have the value are left alone. A blank value removes the setting from each host, which then inherits it again. A value no host file could hold, or a file changed outside the app since it was loaded, stops the whole edit with nothing written.
 - **Move to…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
-- **Delete…** asks, naming the number of hosts and listing their files, then deletes them. Deleting cannot be undone.
+- **Delete…** asks, naming the number of hosts and listing their files, then deletes them (see [Deleting](#deleting)).
 
 If the file system refuses one host after the checks, the others are still done and the Hosts view names the host and the reason.
 
@@ -457,6 +467,17 @@ Everything in a host file can be changed in the app, and the app writes the YAML
 - **New host…** and **New folder…** are in the **+** menu at the top of the view and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
 - Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
+
+### Deleting
+
+A host always asks before it is deleted. A folder asks when there is any file in it or below it, and says what it holds: "12 files, 8 of them hosts that could not be read". The tree does not show every file: a host file with a merge conflict in it, or a script, only shows up in that count. A folder that holds nothing but folders, their `_folder.yaml` files and empty `.gitkeep` files goes at once.
+
+What you delete goes to the system's recycle bin (the trash on Linux), and you can restore it from there. Where that is not possible it is deleted for good:
+
+- On Windows: on a network share or a memory stick, for a path of 260 characters or more (inside the folder too), for what is too large for the recycle bin, and when you turned the recycle bin off.
+- On Linux: on another drive than your home folder's, when you may not create files at the top of that drive.
+
+If the recycle bin is there but does not take a file, for example because another program has it open or the disk is full, nothing is deleted for good instead: the file stays and the app says why.
 
 ## Edit files by hand, and keep them in git
 
@@ -472,7 +493,17 @@ Because the files are the only source of truth, a workspace fits git well:
 
 ### Problems in files
 
-A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never stops the rest of the workspace from loading. The **Hosts** view shows a line at the foot with the number of problems; open it to see each file with what is wrong.
+A file enodix cannot use (invalid YAML, a missing `address`, a bad `port`) never stops the rest of the workspace from loading. The **Hosts** view shows a line at the foot with the number of problems; open it to see each file with what is wrong. What is lost meanwhile depends on the file:
+
+- **A host file** with a value that cannot be used is left out whole: the host is not in the tree until the file is put right. Only a forward is left out alone.
+- **A `_folder.yaml`** loses only the keys that cannot be used (`keepalive: 30s`, `port: ssh`), and the problem names each one. The rest of the file still counts for the hosts below: its environment, jump host, credential profile, tags. A key left out is as if it were not written, so a folder further up, or the default, decides it.
+- **An `environment` that cannot be read** in a `_folder.yaml` (`environment: Production`, with a capital), or a `_folder.yaml` that cannot be read at all (invalid YAML, the marks a git merge leaves behind), makes the hosts below count as **production** until it is put right: jobs, pastes and the [command guard](sessions.md#commands-that-take-a-device-down) ask as they do for production. A host or a nearer folder that sets its own `environment` keeps it. When the whole file cannot be read, its jump host, credential profile and other settings do not apply either.
+- **A `telnet_tls` that cannot be read** in a `_folder.yaml` (`telnet_tls: yes`) counts as `true`, so that a slip in this key never sends a login in clear.
+- **A folder's settings under another name**, such as `_folder.yml`, are not read, and the file is listed as a problem. The name must be `_folder.yaml`.
+
+One problem is about files that load whole: **two hosts with the `netbox_id` (or `nautobot_id`) of one device**, usually because a host file was copied by hand. They are listed when the sync's record in both files (`netbox_sync`) names the same system. Both hosts are in the tree and work, but the [NetBox sync](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot) updates neither until you remove the id from one of them.
+
+The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder file with a problem and the job's hosts below it.
 
 ## Import hosts
 
@@ -536,13 +567,13 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 ![The preview of an SSH config import: new hosts, two of them behind a jump host](../images/ssh-config-import.png)
 
-- Each name on a `Host` line becomes a host, unless it has a wildcard (`*`, `?`) or a `!`. Its values are worked out as `ssh` does: the lines before the first `Host`, then every `Host` block that matches the name, in order, with the first value of each keyword winning.
+- Each name on a `Host` line becomes a host, unless it has a wildcard (`*`, `?`) or a `!`. Its values are worked out as `ssh` does: the lines before the first `Host`, then every `Host` block that matches the name, in order, with the first value of each keyword winning. A comment at the end of a line (`Host sw1 # core switch`) is left out.
 - `HostName` becomes the address (the name itself when there is none, as for `ssh`; `%h` in it stands for the name). `Port` becomes the port.
 - `ProxyJump` becomes the jump host chain: the last hop is the host's jump host, and each hop goes through the one before it (`ProxyJump a,b` makes `b` the jump host and `b` goes through `a`). A hop is a `Host` of the file; one that is not (`ops@gw.example.net:2222`) becomes a host of its own, named after its address, which the preview marks as made for the jump. A hop that is not a `Host` gets the lines `ssh` would apply to that name (the global lines and the wildcard blocks that match it, such as `Host bastion*` with a `HostName %h.corp.net`). A user or port on a hop is what `ssh` uses for that hop: when it differs from the host's own, the import makes a jump host entry of its own for it (`jump@bastion`, `bastion-2200`), with its own proposed profile, and the host itself stays as it is. A hop user on a host that has an `IdentityFile` and no `User` logs in with that key. A hop that is not an SSH address, a hop naming the host itself, a loop of jump hosts and `ProxyCommand` are listed, for you to set the jump host by hand.
 - `User` becomes a **credential profile** the preview proposes: with the `IdentityFile` of the host when it has one (the profile refers to the key file where it is: no key is copied; a relative path starts in `~/.ssh` (OpenSSH itself starts it in the folder `ssh` runs in, which the app cannot know), and a UNC path is followed as written, which is untested). A user with no key uses the SSH agent only when the config shows it (`IdentityAgent` other than `none`, or `ForwardAgent yes`); otherwise its login is left to set up, since the agent rarely logs in to password-only network gear. The import creates the profiles you named in your credential store; a profile that already has that name is never overwritten. Hosts with the same user and key share a proposal; a user with a key and the same user on the agent are two. Name each one in the preview (empty means none). The import then makes the profiles you named, with no password: a key with a passphrase asks for it when you connect. Only the first `IdentityFile` is used, and an `IdentityFile` with no `User` is listed, since a profile needs a username.
 - `KexAlgorithms`, `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms` that name an old algorithm (`+ssh-rsa`, `+diffie-hellman-group1-sha1`) turn **Legacy crypto** on for the host.
 - `LocalForward` and `DynamicForward` become the host's port forwards (`local-8443`, `socks-1080`). One that would listen on a non-loopback address is listed and left out, as the workspace allows only loopback.
-- `ServerAliveInterval` becomes the **keepalive** setting (`0` is off) and `ServerAliveCountMax` the unanswered keepalives allowed.
+- `ServerAliveInterval` becomes the **keepalive** setting (`0` is off, and `1m` or `2h30m` is a time as in `ssh`) and `ServerAliveCountMax` the unanswered keepalives allowed.
 - `Include` lines are followed: a relative path starts in `~/.ssh`, `~` is your home folder, and `*` and `?` match file names. Up to 16 levels are read, and a file that includes one being read is not read again. The preview and the report list each included file, and why one was not read (not found, a cycle, too deep). A `Host` in an included file is a host of the import; lines of an included file inside a `Host` block belong to it.
 - `Match` blocks are listed once each and their lines are not applied (an `Include` inside one is listed and not followed), since they test things `ssh` finds out when it connects. Other keywords are listed once each too.
 

@@ -1535,8 +1535,8 @@ fn the_current_name_among_the_former_ones_is_left_as_it_is() {
     assert!(names.current.settings.is_dir() && names.current.local.is_dir());
 }
 
-// The move as a state machine (`former_name.rs` and the area note list its
-// states and transitions): one test per transition not covered above, the
+// The move as a state machine (`former_name.rs` lists its states and
+// transitions): one test per transition not covered above, the
 // interruption points being those of the helper tests. And the review's
 // attacks (#194): a linked former folder, a name in both folders, a start
 // after the commit that may only go forward.

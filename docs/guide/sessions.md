@@ -167,18 +167,34 @@ What happens at connect depends on the host:
   login asks only for the password again and refuses it, the connection
   fails as a wrong password, without a card.
 
-  How many attempts a connection makes, for an account that locks after
-  failures: the app itself sends at most one try of the password method and
-  one keyboard-interactive login. A wrong password, stored or typed, is
+  How many attempts a connection you open makes, for an account that locks
+  after failures: the app itself sends at most one try of the password method
+  and one keyboard-interactive login. A wrong password, stored or typed, is
   therefore seen twice by a device that offers both methods: two failures
   on its count, where it used to be one. A device that offers only one of
   the two sees it once. If you answer a card yourself, that answer is one
   more attempt, of your choosing. So a device that locks an account after
   three failures is locked during your second connection with a wrong
-  password (its third failure), where it used to take the third connection. A job that logs in to
-  many devices with one wrong password costs the account two failures per
-  device, which matters when they all check one RADIUS or TACACS+ account.
+  password (its third failure), where it used to take the third connection.
   The app never reconnects by itself after a refused login.
+
+  Many hosts at once do not multiply that. When you connect to a folder or a
+  selection, or to all the tabs of a restored layout, one host is sent a
+  stored password first and the others wait, their tabs saying for which
+  host. Once it accepts the password, the others log in at the same time. If
+  it refuses it, they are not tried: each tab closes with "not tried: r1
+  refused the password", so that an account that all of them check on one
+  RADIUS or TACACS+ server is not locked. Press Enter in a tab to connect to
+  its host by itself: a host you connect to on its own is always tried.
+  A telnet or serial tab is connected already when it waits: a line in the
+  terminal says for which host, and when the password was refused, that the
+  login was not answered. You can type it yourself then. The device has
+  accepted the password when it shows a prompt: one its platform's pattern
+  matches, or a last line that ends in `>`, `#` or `$`. A menu after the
+  login does not say so. A device that says nothing for 30 seconds after the
+  password is no longer waited for, unless you are being asked something for
+  its login; after two such devices, the others are not tried either. Jobs
+  do the same ([A wrong password](jobs.md#a-wrong-password)).
 - **A password after a key.** A server that wants both (OpenSSH's
   `AuthenticationMethods publickey,password`) accepts the profile's key or
   agent key first; the pane then asks for the password the same way.
@@ -320,8 +336,10 @@ does not stop the next start from offering the old one.
 
 To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
 a name (say "Core routers"), and later choose **Open layout: Core routers**.
-Opening one replaces the tabs, so close the open sessions first. **Delete
-layout** forgets it.
+Opening one replaces the tabs, so close the open sessions first. It asks before
+it closes a host or snippet editor with unsaved changes, or a Files tab with
+unsaved text or a transfer running or waiting; **Cancel** keeps your tabs as
+they are. **Delete layout** forgets it.
 
 **Duplicate** in the session menu opens a second session to the same host.
 Closing a tab with a live session asks first.
@@ -588,8 +606,9 @@ the lines sent ("2 of 5 lines sent") and has **Stop**. Each line is sent
 once the one before it was handed to the connection (the SSH channel,
 the network socket or the serial port driver), so the bar stays as long
 as lines wait for room there. Typing a key in the terminal (Ctrl+C too)
-stops it, and that key is not sent; so does disconnecting or closing the
-tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
+stops it, and that key is not sent; so does a key typed in another member of
+its [multi-send group](multi-send.md#type-once), and disconnecting or closing
+the tab. The dim line "Paste stopped: 2 of 5 lines were sent." says how far
 it got. "Sent" means handed to the connection, not run by the device:
 what the connection or the device has already buffered still runs, and
 lines already sent cannot be taken back (see [Limits](#limits)). If the
@@ -610,8 +629,8 @@ without a prompt (banner `motd` text, a `[confirm]` or `[yes/no]` question,
 `load merge terminal`, a heredoc) times out and stops the paste: a known
 limit, so leave the setting at 0 for such text. A paste to the
 [multi-send](multi-send.md) group keeps only the line delay; its Stop, or a
-key typed in a member's terminal, stops every member's paste, also members
-shown in another window.
+key typed in any member's terminal (also one that has all its lines), stops
+every member's paste, also members shown in another window.
 
 Text of more than one line that the system enters for you (an input method,
 dictation, clipboard history, a tool that types) is a paste too, with the
@@ -837,9 +856,11 @@ moved to the wrong one: move them by hand into the folder of the workspace they
 belong to. Renaming a host still takes its logs along.
 
 The log has the text the terminal showed, line by line, without control
-sequences. A password you type is not echoed by the device, so it is not in
-the log; anything a device does print is, including configurations with
-secrets. [Trust](../trust.md) lists where every file is kept.
+sequences. A line longer than the window is wide is one line in the log, so a
+long command is there as you sent it. A password you type is not echoed by the
+device, so it is not in the log; anything a device does print is, including
+configurations with secrets. [Trust](../trust.md) lists where every file is
+kept.
 
 Each log starts with a few `#` lines that say what it is: the host's name and
 id, its address and port, the protocol, the jump hosts, the user name on the
@@ -854,16 +875,20 @@ and saying it is insecure. It ends with the end time and why
 the session ended: closed by you (or when the app quit), closed by the device, or lost. Never a
 password or a key. A reconnection starts a new file with its own header.
 
-If the disk or share is too slow to keep up, or a write fails, the log gives
-up: the session goes on, says **Not logging**, and the rest of it is not
-logged. The log then has no footer; instead its last line says so, as soon
-as the disk answers again: `§ --- the log gave up at <time>: <why>; <n>
-bytes of output waiting to be written were dropped, and nothing after them
-is in this log ---`. A log the disk had not finished writing when the
-session closed (it waits 3 seconds) is also listed under **Today** in the
-Jobs view, with its file, as a session log not closed; if the disk never
-answers, that file just stops. Turn the header and footer off for a host or a
-folder with the **Log header and footer** setting (`log_header`).
+A session opens and works without waiting for its log: if the disk or share
+takes long to create the file, the output is kept and written once the file is
+there, unless the session closes first (it waits 3 seconds for its log). If the
+disk or share is too slow to keep up, the file cannot be created, or a write
+fails, the log gives up: the session goes on, says **Not logging**, and the
+rest of it is not logged. The log, if there is one, then has no footer; instead
+its last line says so, as soon as the disk answers again: `§ --- the log gave
+up at <time>: <why>; <n> bytes of output waiting to be written were dropped,
+and nothing after them is in this log ---`. A log the disk had not finished
+writing when the session closed (it waits 3 seconds) is also listed under
+**Today** in the Jobs view, with its file (or its folder, if the file was not
+created yet), as a session log not closed; if the disk never answers, that file
+just stops. Turn the header and footer off for a host or a folder with the
+**Log header and footer** setting (`log_header`).
 
 A session that runs for days does not make one huge file. A log starts a new
 file at midnight (**Log: new file at midnight**, `log_rotate_daily`, on by
@@ -1414,12 +1439,29 @@ hosts, with no second login), and closes them when it ends.
   (or the host the forward names, as this computer reaches it). Use it to
   let a device fetch a file from a web server on your computer.
 
+A program may read more slowly than the device sends: what it has not read
+yet waits in the app, and it gets all of it. The app cannot slow the device
+down meanwhile, so there is a limit. A connection ends when more than 32 MiB
+wait (8 MiB for a remote forward) and the program reads nothing for a minute,
+or when more than 256 MiB wait, however it reads. When more than 512 MiB wait
+over all of the session's forwards, those past their first limit end too. The
+program then sees a connection reset, never an ordinary end, and the list
+under **Forwarding n** says why.
+
 While a forward is open the header shows **Forwarding n**. Clicking it lists
 every open forward of every session, where each one listens, and why the last
 connection through it failed if one did ("the device could not reach
 10.0.0.1 port 443 (it does not allow forwarding)"); **Stop** closes one, and it
 opens again when the session reconnects. A port another program holds fails
 that forward alone, and says so.
+
+The forwards hold up neither the prompt nor each other. Local and dynamic
+ones listen as soon as the session connects. A remote one needs the device's
+answer, and is listed as **Waiting for the device to answer** until it comes;
+while none is open the header shows **Forwards waiting**, or **Forwards not
+open** once one has failed. When the device has not answered within the
+host's connect timeout, the list says that the forward is not open and why.
+It is asked for again when the session reconnects.
 
 Local and dynamic forwards listen on `127.0.0.1` (or `::1`) only, never on
 the network. While one is open, **any program on this computer can use its
@@ -1503,7 +1545,8 @@ Once connected, each forward is listed with where it listens, how many
 connections it carries and why the last one failed, if one did. **Stop**
 closes one and ends its connections; **Start** opens one that is stopped or
 failed, and asks first if you had left it closed. A remote forward opens only
-once the device answers; the others are listed, and work, meanwhile.
+once the device answers, and says that it waits for that; the others are
+listed, and work, meanwhile.
 
 The connection sends keepalives even when the host's settings turn them
 off, since you type nothing that would show a dead link. When it is lost,
@@ -1959,7 +2002,7 @@ The device's certificate is checked before anything is sent:
 
 - It must be signed by a certificate authority this computer trusts and be
   for the host's address as the workspace writes it (a name, or an IP
-  address the certificate lists). Only TLS 1.2 and 1.3 are used.
+  address the certificate lists).
 - **TLS CA file** (`tls_ca_file`) names a PEM file of your own certificate
   authorities, for console servers whose certificates a private authority
   signs: only those authorities are trusted for the host then. A relative
@@ -1983,6 +2026,44 @@ The device's certificate is checked before anything is sent:
 - Anything else wrong with a certificate an authority signed (another name,
   expired) refuses the connection with the reason. There is no switch to
   ignore certificate errors. See [Trust](../trust.md#telnet-over-tls).
+
+Old console servers may not get that far. The app refuses these, says so,
+and has no setting to allow them:
+
+- A certificate with an RSA key under 2048 bits. It is refused without a
+  question, also when you trusted it before.
+- A certificate that is not X.509 version 3, as very old tools made them.
+- A device with only TLS 1.1 or older, or with TLS 1.2 and only RSA key
+  exchange (`AES128-SHA` and the like): TLS 1.2 needs ECDHE.
+
+Give the device a new certificate, or update it. If it has an SSH port, use
+that instead.
+
+If you can do neither, a [proxy command](#proxy-commands) can speak TLS in
+the app's place, with OpenSSL on this computer. Turn **Telnet over TLS** off
+for the host, set its **Port** to the device's TLS port, and set **Proxy
+command** to:
+
+    openssl s_client -quiet -verify_quiet -connect %h:%p
+
+Write `[%h]:%p` for an IPv6 address.
+
+**This does not check the certificate**: anyone on the path to the device
+could stand in for it and read the password you type. To accept only the
+device's own self-signed certificate:
+
+1. Save the certificate to a PEM file and compare its fingerprint with the
+   device's.
+2. Put `-verify 1 -verify_return_error -CAfile` and the file's full path
+   before `-connect`.
+
+This check also refuses a certificate that has expired. If the certificate
+has an RSA key under 2048 bits, or the device stops at TLS 1.0 or 1.1, also
+add `-cipher DEFAULT@SECLEVEL=0`, which lets weak encryption through.
+
+The header says **Unencrypted**, as the app cannot see the TLS. This was
+tried with OpenSSL 3.0 on Linux, against OpenSSL's own test server and not a
+real console server.
 
 ## Old equipment
 

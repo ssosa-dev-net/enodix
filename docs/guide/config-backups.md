@@ -24,6 +24,53 @@ command. Hosts whose platform has no show-config command are skipped in the
 pre-flight list, with that reason. The platforms are described in
 [Jobs](jobs.md#platform-definitions).
 
+### What is not kept
+
+A device may answer the show-config command with something else than its
+configuration: an error, because a TACACS+ server no longer allows the backup
+account that command, or only the first part, because something cut it off.
+Such an answer never becomes a version. The host fails with the reason, and
+the versions you have stay as they are. That is when:
+
+- **The device refused.** Every line it showed is a `%` message, or the first
+  or last line is one that the platform's **Error patterns** match, such as
+  `Command authorization failed.`, `% Permission denied for the role` or
+  `error: permission denied: configuration`. The reason quotes the device.
+  Lines the platform ignores (below) do not count, and a line further in,
+  such as one of a banner, is part of the configuration.
+- **It is not whole.** `ios`, `eos` and `frr` end every configuration with a
+  line `end`: one that ends with another line was cut off (log messages the
+  device showed after it do not count). `nxos` has no such line, so there a
+  configuration has at least 6 lines, without blank and ignored ones. `junos` and `srlinux` have neither check.
+- **It cannot be told where it ended**: the device showed nothing, never came
+  back to its prompt, showed something other than a log message after it and
+  not the prompt again, or showed more than the app keeps of a host's output.
+
+If your devices end their configurations otherwise (an ASA that uses the `ios`
+platform ends with `: end`), or your show-config command prints something else
+(`show running-config | json`), say so under **Platform definitions** in the
+Hosts view (**End of a configuration** and **Least configuration lines**), or
+in `_platforms.yaml`. An empty value turns a built-in check off. A definition
+counts for every host that uses it: if IOS devices and an ASA share `ios`, give
+the ASA a platform of its own, or take both with `^(: )?end$`.
+
+```yaml
+huawei:
+  prompt: '[<\[][\w.\-]+[>\]]'
+  show_config: display current-configuration
+  config_end: '^return$' # a pattern for the last line
+eos:
+  show_config: show running-config | json
+  config_end: ''
+nxos:
+  config_min_lines: 200 # none of yours is shorter
+```
+
+A version with less than half the lines of the one before it (and at least 10
+fewer) is kept, but the job tab, the run and `enodix-cli` say so: "far smaller
+than the version before it: 80 lines, was 412". Look at it if you did not
+remove that much yourself.
+
 ## Back up on login
 
 To capture the state before you touch anything, turn on **Back up on
@@ -71,8 +118,9 @@ When you rename or move a host, or a folder above it, its history follows it.
 If your team keeps device configurations in git, name a repository and every
 backup run is committed there. Open **Preferences**, type the folder of a git
 repository on this computer in **Config git store** (or press **Browse…**) and
-leave it empty to turn it off, which is how it starts. The choice is yours on
-this computer: a shared workspace never picks a folder on someone's disk.
+leave it empty to turn it off, which is how it starts. The choice counts for
+the workspace that is open, and is yours on this computer: a shared workspace
+never picks a folder on someone's disk.
 
 After each config backup job, and after each back up on login, the newest
 version of every host backed up is written to the repository as one file per
@@ -84,6 +132,10 @@ commit.
 - Only those files are committed. Other changes in the repository, staged or
   not, stay as they are. Your own git configuration applies: your name and
   email for the commit, your hooks and signing.
+- The repository's hooks are programs that run as you at each commit, also in
+  a scheduled backup. Use a repository that only you can write to, and share
+  it with `git push` (see
+  [What a config backup runs in your git repository](../trust.md#what-a-config-backup-runs-in-your-git-repository)).
 - The app never pushes, pulls or changes branches; pushing is your own git
   business. The folder must already be a repository (`git init`), named by
   its full path and at its top: a subfolder of another repository is
@@ -93,13 +145,35 @@ commit.
   folders, is a symbolic link, a junction or a file with other hard links
   (something a collaborator could commit), that host's file is not written
   and the run's result says why; the other hosts are committed as usual.
-- Each git call may take 60 seconds: a hook that hangs or a signing prompt
-  that waits for you is stopped and reported, and the next backup goes on.
+- Each git call may take 60 seconds. A git that takes longer, because a hook
+  hangs or a signing prompt waits for you, is stopped and reported, and the
+  next backup goes on. A git that does not stop when asked, and on Windows
+  every one, is killed; the app then removes the lock files it left (such as
+  `.git/index.lock`), never those of another git. On Linux the hook itself may
+  go on. On Windows the hook is ended too, even halfway: one that sets your own
+  changes aside for a while may not have put them back.
+- A lock file from before (an earlier version of the app, or a computer that
+  was switched off during a commit) stays: git names it in the reason, and you
+  delete it once.
 - If the repository cannot be used (no git, not a repository, a hook that
-  refuses, git too slow), the backup itself still succeeds and keeps its version; the job
-  tab, or a bar under the terminal for a backup on login, says why the
-  repository was not updated.
-- One repository per workspace: file names do not carry the workspace.
+  refuses, git too slow), the backup itself still succeeds and keeps its
+  version; the job tab and the kept run's, or a bar under the terminal for a
+  backup on login, say why the repository was not updated, and the list of
+  schedules says that the git store failed.
+- One repository per workspace: file names do not carry the workspace, so
+  two workspaces with a host `Site/fw1` would overwrite each other's file.
+  The first workspace that is backed up into a repository keeps it, and
+  another one is refused with the reason. The app notes whose it is in the
+  file `enodix-workspace` in git's own folder (`.git`), which is never
+  committed. To use the repository for another workspace, delete that file.
+- Versions up to 0.9 had one repository for every workspace. It still counts
+  for each workspace you have not chosen one for, new ones too. If you use
+  several, the first to be backed up keeps it, and the others are refused even
+  where no two hosts have the same name: choose another repository for each of
+  them, or clear the field there. For a scheduled backup, the list of schedules
+  says that the git store failed, and the run's tab says why. To be rid of the
+  old choice, close the app and delete the line `config_git_repository` in
+  `preferences.yaml`.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
   kept forever, and a password committed once stays in git's history even
@@ -116,8 +190,8 @@ commit.
 ## Mask secrets
 
 When a configuration leaves the app, the app can replace its secrets with
-`<masked>`. The line stays as it was, so the file still reads and compares
-like the real one: `enable secret 5 <masked>`,
+`<masked>`. The rest of the line stays as far as the app knows it, so the
+file still reads and compares like the real one: `enable secret 5 <masked>`,
 `snmp-server community <masked> RO`. This applies to:
 
 - the **git store** (ticked as it starts);
@@ -138,19 +212,23 @@ SR Linux and FRR), whatever the host's platform says, plus the private keys
 of WireGuard and VyOS. What is masked:
 
 - the value after `password` and `secret` and their types (`0`, `5`, `7`,
-  `8`, `8a`, `9`, `sha512`): `enable`, `username` and line passwords, BGP
-  and OSPF passwords; after type `0` (clear text) and in a bare `enable
+  `8`, `8a`, `9`, `sha512`) or a word that describes it (`clear`, `md5`,
+  `encrypted`, `ENC`, `ciphertext`, `plaintext`, `string`, `key`): `enable`,
+  `username` and line passwords, BGP and OSPF passwords; after type `0` (clear text) and in a bare `enable
   password` or `password` line, the rest of the line, so a password with
   spaces goes whole;
 - `key-string`, `key-octet-string`, `authentication-key`,
   `message-digest-key`, HSRP `standby <n> authentication`, VRRP
-  `authentication text`, SNMP community strings (an SNMP host in a `vrf`
+  `authentication text`, RIP `authentication string`, `ip nhrp
+  authentication`, PIM `hello-authentication`, the IS-IS passwords and
+  keys, OSPFv3 keys after `ipsec spi`, `server-key`, `-cvauth=key,` of
+  TerminAttr, SNMP community strings (an SNMP host in a `vrf`
   too) and SNMPv3 keys, TACACS+ and RADIUS `key` (a `key` line alone in a
   server block too), pre-shared keys (`crypto isakmp key`,
   `pre-shared-key`, MACsec `cak`), `private-key`, `secret-key`,
-  `preshared-key`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
-  `ascii-text`, any `<word>-password` or `-secret`, and a password in a URL
-  (`ftp://user:<masked>@host/`);
+  `preshared-key`, `shared-key` and `passphrase`, WireGuard's `PrivateKey`, Junos `encrypted-password` and
+  `ascii-text`, any `<word>-password` or `-secret`, `password=<value>`, and
+  a password in a URL (`ftp://user:<masked>@host/`);
 - any hash: `$1$`, `$5$`, `$6$`, `$8$`, `$9$`, `$y$`, `$2b$`, SR Linux
   `$aes1$`;
 - blocks of several lines: everything between a `-----BEGIN ...-----` line
@@ -161,18 +239,42 @@ of WireGuard and VyOS. What is masked:
 - whatever a host's platform adds with `secret_patterns` (see
   [`_platforms.yaml`](inventory.md#_platformsyaml)).
 
-Description, remark and comment lines are left alone.
+Description, remark and comment lines are left alone, and so are a
+neighbor's description and a Junos `set ... description`.
+
+After a secret, only words known to follow one there stay on the line (`RO` and
+its access list, `role network-admin`, `address 203.0.113.1`). From the
+first word the app does not know, the rest of the line is masked too, since
+it may be the secret or more of it.
 
 After the rules, a check reads every line again. A hash form, a type
-followed by a long cipher (`7 0822455D0A16...`), or a `password`, `secret`,
-`key` (or on an SNMP line, `community`) word still followed by an unmasked
-value is masked as well, and for the git store the run's result says which
-lines of which files **may hold a secret**: the rules may be missing a
-command there, worth a look and, if it is one, a `secret_patterns` entry.
+followed by a long cipher (`7 0822455D0A16...`), or a word that names a
+secret (`password`, `secret`, `key`, `server-key`, `community` on an SNMP
+line, `authentication` on a routing protocol's) still followed by an
+unmasked value is masked as well. For the git store, the run's result says
+which lines of which files **may hold a secret**: those the check had to
+mask, and those with an unknown word after a secret. The rules may be
+missing a command there, worth a look and, if it is one, a
+`secret_patterns` entry.
 
-A secret in a command none of this knows, in a banner, or in free text
-stays, and so does the Junos `community public {` of the braces form. Read a
-masked file before you share it. Export of a job run's output is not a
+These are not covered, and a secret in them stays:
+
+- a command none of this knows;
+- a banner, and a description, remark, alias or comment line (a sentence
+  with the word "password" in a banner of several lines may be masked in
+  part and reported);
+- the Junos `community public {` of the braces form;
+- a password in clear text that is, or starts with, a word of the commands
+  themselves (`enable secret policy`);
+- the second half of a password in clear text with a space in it, when a
+  word that may follow a password there comes before it (`username bob
+  password my role x` keeps `role x`).
+
+A platform you added yourself is masked only where it uses the words above,
+as FortiOS (`ENC`), PAN-OS, IOS-XR, AOS-CX (`ciphertext`) and RouterOS
+(`password=`) often do. No whole configuration of those was tried.
+
+Read a masked file before you share it. Export of a job run's output is not a
 configuration and is not masked.
 
 ## Keep fewer versions
@@ -182,16 +284,19 @@ folder or the workspace root like the others, limit a history:
 
 - **Keep backup versions** (`backup_keep_versions`): at most this many
   versions, the newest ones.
-- **Keep backup versions (days)** (`backup_keep_days`): versions saved
-  longer ago than this many days are deleted.
+- **Keep backup versions (days)** (`backup_keep_days`): versions replaced by
+  a newer one longer ago than this many days are deleted. The days count from
+  when the next version was saved, not from when the version itself was, and
+  the version just before the newest is never deleted for its age: right after
+  a change you can always compare with what was there before.
 
 0, or nothing, keeps everything. With both set, a version is deleted when
-either says so. Older versions are deleted right after a backup (including
-one that found nothing changed), and the newest version is never deleted,
-however old. A host can set 0 to keep everything under a folder that limits.
-Only the version files are touched: other files in a history folder stay.
-If a version cannot be deleted, the backup still succeeds and the version
-stays.
+either says so, so **Keep backup versions** at 1 leaves nothing to compare
+with. Older versions are deleted right after a backup (including one that found
+nothing changed), and the newest version is never deleted, however old. A host
+can set 0 to keep everything under a folder that limits. Only the version files
+are touched: other files in a history folder stay. If a version cannot be
+deleted, the backup still succeeds and the version stays.
 
 These settings live in the workspace, so whoever can change its files (a
 colleague, a `git pull`) could set them. A value deletes nothing on your
@@ -208,8 +313,8 @@ deleted. Preferences lists what you allowed and
 Deleting by days also stops by itself, and the job tab says why, when one pass
 would delete more than half of a host's versions (and more than one), or when
 the newest version is older than the days kept: a computer clock set ahead
-would otherwise delete every version but one. The number of versions kept
-still applies. The host's settings then ask once more, with the exact number
+would otherwise delete every version but the newest two. The number of versions
+kept still applies. The host's settings then ask once more, with the exact number
 ("Keeping 30 days now would delete 37 versions ..."), and **Delete these 37**
 deletes exactly those. If the history changed in the meantime, nothing is
 deleted and the question shows the new number. Until you answer, nothing is
@@ -229,11 +334,14 @@ version that is kept still holds every line, ignored ones included.
 The built-in platforms already ignore their usual noise, for example:
 
 - `ios`: `Building configuration`, `Current configuration :`, the last-change
-  and NVRAM comments, `ntp clock-period`;
+  (or `! No configuration change since last restart`) and NVRAM comments,
+  `ntp clock-period`, and the `Load for five secs` and `Time source is` (or
+  `No time source`) lines that `exec prompt timestamp` adds;
 - `eos`: the `! Command`, `! Time` and `! device` comments;
 - `nxos`: the `!Command`, `!Running configuration last done at` and `!Time`
   lines;
-- `junos`: `## Last commit:` and `{master…` lines;
+- `junos`: `## Last commit:` and the line with the member's role, such as
+  `{master:0}` or `{primary:node0}`;
 - `frr`: `Building configuration`;
 - `srlinux`: the `--{ running }--` line.
 
@@ -243,7 +351,7 @@ Each line is matched on its own, and the pattern is a regular expression:
 
 ```yaml
 ios:
-  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! NVRAM config last updated|ntp clock-period|! Last commit)'
+  ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|No time source,|! Last commit)'
 ```
 
 ## The Config backups view

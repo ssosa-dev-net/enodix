@@ -42,6 +42,8 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         password_prompt: None,
         logout_command: None,
         secret_patterns: None,
+        config_end: None,
+        config_min_lines: None,
     }
 }
 
@@ -182,6 +184,34 @@ fn invalid_patterns_are_listed_with_their_error_and_not_used() {
     assert_eq!(matched(&workspace, "junos"), None);
     assert_eq!(matched(&workspace, "juniper_junos"), None);
     assert_eq!(listed(&workspace, "eos").error, None);
+}
+
+/// The pattern for a configuration's last line and the least number of its
+/// lines (#512) are read, cleared and checked as the other values.
+#[test]
+fn what_a_whole_configuration_looks_like_is_part_of_a_definition() {
+    let (_temp, workspace) = workspace_with(concat!(
+        "ios:\n  config_end: ''\n",
+        "nxos:\n  config_min_lines: 20\n",
+        "mine:\n  prompt: x\n  config_end: '^return$'\n",
+        "pattern:\n  prompt: x\n  config_end: '('\n",
+        "none:\n  prompt: x\n  config_min_lines: 0\n",
+        "words:\n  prompt: x\n  config_min_lines: a few\n",
+    ));
+    let of = |name: &str| listed(&workspace, name).definition.clone();
+    assert_eq!(of("eos").config_end.as_deref(), Some("^end$"));
+    assert_eq!(of("ios").config_end, None);
+    assert_eq!(of("nxos").config_min_lines.as_deref(), Some("20"));
+    assert_eq!(of("mine").config_end.as_deref(), Some("^return$"));
+    for (name, key) in [
+        ("pattern", "config_end"),
+        ("none", "config_min_lines"),
+        ("words", "config_min_lines"),
+    ] {
+        let error = listed(&workspace, name).error.clone().unwrap_or_default();
+        assert!(error.contains(key), "{name}: {error}");
+        assert_eq!(matched(&workspace, name), None, "{name} is used");
+    }
 }
 
 /// A command is one line: a platforms file (a shared workspace's, say) whose
@@ -589,9 +619,8 @@ fn a_definition_with_an_invalid_pattern_can_be_fixed_in_the_app() {
         host_platform(&workspace, "b1.yaml").as_deref(),
         Some("broken")
     );
-    assert!(
-        read(&root, PLATFORMS_FILE).contains("broken:\n  prompt: \\S+#\n  show_config: show run\n")
-    );
+    assert!(read(&root, PLATFORMS_FILE)
+        .contains("broken:\n  prompt: '\\S+#'\n  show_config: show run\n"));
     drop(dir);
 }
 

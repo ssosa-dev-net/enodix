@@ -18,10 +18,19 @@
 //! time is left alone and listed (it is not for the tool to say which is
 //! right).
 //!
+//! A file on the device whose upload failed its checksum
+//! (`super::super::failed_uploads`, #522) is not a copy of anything, whatever
+//! its size and time say, until it is sent again or found to be right: it is
+//! sent again, or left alone and listed, and never copied from the device.
+//! One whose check is under way is left alone too, and as a check may begin
+//! after the plan, the engine looks once more as each copy starts and before
+//! it is put in place.
+//!
 //! A file is the same when its size is and its time is within
 //! [`TIME_TOLERANCE`] (devices keep seconds, some file systems two). A file
-//! that is copied is given the time of its source afterwards, or the next
-//! comparison would see it as changed and copy it back.
+//! that is copied is given the time of its source, or the next comparison
+//! would see it as changed and copy it back; the engine sets it before the
+//! copy gets its name, so that a later edit keeps its own time (#523).
 //!
 //! Deletion is a yes of its own: `start_sync`'s `delete` is separate from
 //! the plan being confirmed, and without it the copies are made and nothing
@@ -45,10 +54,12 @@ use super::folder::{
 use super::{
     bad_name, join_path, local_path, BrowseError, BrowserId, FileBrowsers, NotEnoughSpace, PlanId,
 };
-use crate::files::sftp::{EntryKind, FileError};
-use crate::files::transfer::{Direction, Expected, Seen, Transfer, TransferWatch};
+use crate::files::failed_uploads::seconds;
+use crate::files::sftp::{EntryKind, FileError, Sftp};
+use crate::files::transfer::{Direction, Expected, Link, Seen, Transfer, TransferWatch};
 use crate::files::{Protocol, Skipped};
 use crate::files::{FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX};
+use crate::known_hosts::FailedUpload;
 
 /// How far apart two times may be and still be the same: a device keeps
 /// seconds, a FAT disk two.
@@ -104,6 +115,9 @@ pub enum SyncReason {
     /// A mirror overwrites a file whose time is newer than the source's:
     /// shown apart because it may not be expected.
     TargetNewer,
+    /// The device's file is there, but its last upload failed its checksum
+    /// (#522).
+    FailedCheck,
 }
 
 /// A file the plan would copy.
@@ -180,8 +194,6 @@ pub(super) struct SyncCopy {
     direction: Direction,
     size: u64,
     reason: SyncReason,
-    /// The source's time, given to the copy.
-    modified: Option<SystemTime>,
     /// What the target was when compared: `None` when it was not there.
     target: Option<Entry>,
 }
@@ -225,8 +237,6 @@ pub(super) struct StoredSync {
 #[derive(Clone)]
 pub(super) struct SyncRun {
     browser: BrowserId,
-    /// Per started transfer, in order: what to give the copy.
-    stamps: Vec<Stamp>,
     /// Deletions the user said yes to (none when not).
     deletes: Vec<StoredDelete>,
     local_root: PathBuf,
@@ -236,14 +246,6 @@ pub(super) struct SyncRun {
     /// Copies left out at the start because their target changed since
     /// the comparison (#359).
     changed: usize,
-}
-
-#[derive(Clone)]
-struct Stamp {
-    direction: Direction,
-    local: PathBuf,
-    remote: String,
-    modified: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -392,6 +394,62 @@ fn compare(mode: SyncMode, local: &Entry, remote: &Entry) -> Verdict {
     }
 }
 
+/// The uploads to the device that failed their check or are being checked, by
+/// path (#522).
+struct FailedChecks(HashMap<String, FailedUpload>);
+
+impl FailedChecks {
+    /// Those on the device of `link`; with none, it is asked nothing.
+    /// `root` is the folder compared, `canonical` as the device names it.
+    async fn of(link: &Link, sftp: &Sftp, root: &str) -> Result<(Self, String), BrowseError> {
+        let failed = link.failed_uploads().await.map_err(|error| {
+            bad_name(&format!(
+                "which uploads failed their checksum is not known, so nothing is compared: {error}"
+            ))
+        })?;
+        let canonical = match failed.is_empty() {
+            true => None,
+            false => sftp.canonical(root).await.ok(),
+        };
+        let by_path = failed.into_iter().map(|each| (each.path.clone(), each));
+        Ok((
+            Self(by_path.collect()),
+            canonical.unwrap_or_else(|| root.to_owned()),
+        ))
+    }
+
+    /// The note of the file at `path`, whatever is there now: a later upload
+    /// that was cut short leaves another size, and is no better.
+    fn at(&self, path: &str) -> Option<&FailedUpload> {
+        self.0.get(path)
+    }
+}
+
+/// Whether the device's file is what the noted upload left there.
+fn as_left(note: &FailedUpload, remote: &Entry) -> bool {
+    let same_time = match (note.modified, remote.modified.and_then(seconds)) {
+        (Some(then), Some(now)) => then == now,
+        _ => true,
+    };
+    same_time && remote.size.is_none_or(|size| size == note.size)
+}
+
+/// What to do about a file on both sides that has a `note`. One that failed
+/// its checksum is sent again by a mirror up, and by both ways while the
+/// device's file is as that upload left it: one written since may be good or
+/// not, and is left alone, as in a mirror down. One that is being checked is
+/// left alone in every mode.
+fn compare_noted(mode: SyncMode, note: &FailedUpload, remote: &Entry) -> Verdict {
+    match mode {
+        _ if note.checking => Verdict::Conflict(note.why_left_alone()),
+        SyncMode::Up => Verdict::Copy(Direction::Upload, SyncReason::FailedCheck),
+        SyncMode::Both if as_left(note, remote) => {
+            Verdict::Copy(Direction::Upload, SyncReason::FailedCheck)
+        }
+        SyncMode::Both | SyncMode::Down => Verdict::Conflict(note.why_left_alone()),
+    }
+}
+
 /// Whether a name only on `side` goes to the other side in `mode`.
 fn goes_across(mode: SyncMode, side: Side) -> bool {
     match mode {
@@ -511,6 +569,8 @@ impl FileBrowsers {
         if root.kind != EntryKind::Folder {
             return Err(bad_name(&format!("{remote} is not a folder on the device")));
         }
+
+        let (failed, noted_root) = FailedChecks::of(&link, &browser.sftp, remote).await?;
 
         let mut found = Found::default();
         let mut pending = vec![Pending {
@@ -654,12 +714,16 @@ impl FileBrowsers {
                                     found.far_apart += 1;
                                 }
                             }
-                            match compare(mode, &l, &r) {
+                            let verdict = match failed.at(&join_path(&noted_root, &shown)) {
+                                Some(note) => compare_noted(mode, note, &r),
+                                None => compare(mode, &l, &r),
+                            };
+                            match verdict {
                                 Verdict::Same => found.same += 1,
                                 Verdict::Copy(direction, reason) => {
-                                    let (size, modified, target) = match direction {
-                                        Direction::Upload => (l.size, l.modified, r.clone()),
-                                        Direction::Download => (r.size, r.modified, l.clone()),
+                                    let (size, target) = match direction {
+                                        Direction::Upload => (l.size, r.clone()),
+                                        Direction::Download => (r.size, l.clone()),
                                     };
                                     found.copy(SyncCopy {
                                         rel: shown,
@@ -668,7 +732,6 @@ impl FileBrowsers {
                                         direction,
                                         size: size.unwrap_or(0),
                                         reason,
-                                        modified,
                                         target: Some(target),
                                     })?;
                                 }
@@ -705,7 +768,6 @@ impl FileBrowsers {
                                     direction: Direction::Upload,
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
-                                    modified: entry.modified,
                                     target: None,
                                 })?;
                             }
@@ -732,7 +794,11 @@ impl FileBrowsers {
                     }
                     (None, Some(entry)) => {
                         let folder = matches!(entry.kind, Kind::Folder);
-                        if goes_across(mode, Side::Remote) {
+                        let note = failed.at(&join_path(&noted_root, &shown));
+                        let across = goes_across(mode, Side::Remote);
+                        if let (true, false, Some(note)) = (across, folder, note) {
+                            found.walk.skip(shown, note.why_left_alone());
+                        } else if across {
                             if folder {
                                 if at.depth + 1 >= MAX_DEPTH {
                                     found
@@ -755,7 +821,6 @@ impl FileBrowsers {
                                     direction: Direction::Download,
                                     size: entry.size.unwrap_or(0),
                                     reason: SyncReason::New,
-                                    modified: entry.modified,
                                     target: None,
                                 })?;
                             }
@@ -953,6 +1018,10 @@ impl FileBrowsers {
             });
         }
         let browser = self.browser(stored.browser)?;
+        // An upload may have failed its check since the comparison (#522).
+        let (_, link) = self.link(stored.browser)?;
+        let (failed, noted_root) =
+            FailedChecks::of(&link, &browser.sftp, &stored.remote_root).await?;
         match tokio::fs::symlink_metadata(&stored.local_root).await {
             Ok(metadata) if !is_link(&metadata) && metadata.is_dir() => {}
             _ => {
@@ -992,7 +1061,6 @@ impl FileBrowsers {
             })
             .collect();
         let mut transfers = Vec::new();
-        let mut stamps = Vec::new();
         let mut remote_cache: RemoteCache = HashMap::new();
         let mut skipped = stored.skipped;
         let mut skipped_count = stored.skipped_count;
@@ -1014,6 +1082,23 @@ impl FileBrowsers {
                 });
                 continue;
             }
+            let note = failed.at(&join_path(&noted_root, &copy.rel));
+            if let Some(note) =
+                note.filter(|note| note.checking || copy.direction == Direction::Download)
+            {
+                changed += 1;
+                skipped_count += 1;
+                if skipped.len() < SHOWN_MAX {
+                    skipped.push(Skipped {
+                        path: copy.rel,
+                        reason: note.why_left_alone().to_owned(),
+                    });
+                }
+                continue;
+            }
+            // A damaged file is nothing to keep, nor is what a cut upload made
+            // of it: on a device that cannot rename it is written over.
+            let over_damaged = note.is_some();
             // The target must still be what the comparison saw; the engine
             // looks again just before the copy starts (#359).
             match target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
@@ -1045,16 +1130,13 @@ impl FileBrowsers {
                     modified: entry.modified,
                 }),
             };
-            stamps.push(Stamp {
-                direction: copy.direction,
-                local: copy.local.clone(),
-                remote: copy.remote.clone(),
-                modified: copy.modified,
-            });
             let transfer = match copy.direction {
                 Direction::Upload => Transfer::upload(copy.local, copy.remote),
                 Direction::Download => Transfer::download(copy.remote, copy.local),
             };
+            // Whatever the tab's choice about times is: without its source's
+            // time the copy would differ at the next comparison.
+            let transfer = transfer.in_place(over_damaged).keeping_time(true);
             transfers.push((copy.rel, transfer.ignore_space(anyway).expecting(expected)));
         }
         let added = if transfers.is_empty() {
@@ -1079,7 +1161,6 @@ impl FileBrowsers {
                 skipped_count,
                 sync: Some(SyncRun {
                     browser: stored.browser,
-                    stamps,
                     deletes: if delete { stored.deletes } else { Vec::new() },
                     local_root: stored.local_root.clone(),
                     remote_root: stored.remote_root.clone(),
@@ -1101,35 +1182,6 @@ impl FileBrowsers {
         ))
     }
 
-    /// Gives the finished copy number `index` the time of its source.
-    pub(super) async fn stamp(&self, sync: &SyncRun, index: usize) {
-        let Some(stamp) = sync.stamps.get(index) else {
-            return;
-        };
-        let Some(time) = stamp.modified else {
-            return;
-        };
-        // A device or file system that refuses leaves the copy with its own
-        // time; the next comparison then copies it again.
-        match stamp.direction {
-            Direction::Upload => {
-                if let Ok(browser) = self.browser(sync.browser) {
-                    let _ = browser.sftp.set_modified(&stamp.remote, time).await;
-                }
-            }
-            Direction::Download => {
-                let path = stamp.local.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(path)
-                        .and_then(|file| file.set_modified(time))
-                })
-                .await;
-            }
-        }
-    }
-
     /// Makes the deletions the user said yes to, once every copy went
     /// through; otherwise says why they were held back. `changed` copies
     /// were left out during the run because their target changed: they
@@ -1145,8 +1197,8 @@ impl FileBrowsers {
         }
         if sync.changed + changed > 0 {
             summary.deletes_held = Some(
-                "nothing was deleted: some files changed since the comparison and were not \
-                 copied, and deleting waits until every copy has gone through"
+                "nothing was deleted: some files were left out, as they changed since the \
+                 comparison or their last upload is not known to be good, and deleting waits until every copy has gone through"
                     .to_owned(),
             );
             return;
@@ -1167,6 +1219,7 @@ impl FileBrowsers {
             return;
         }
         let browser = self.browser(sync.browser).ok();
+        let link = self.link(sync.browser).ok().map(|(_, link)| link);
         // Both roots must still be what they were: a folder moved away and a
         // link left in its place would take the deletions elsewhere.
         let root_moved = match tokio::fs::symlink_metadata(&sync.local_root).await {
@@ -1197,7 +1250,7 @@ impl FileBrowsers {
                 remote_root: &sync.remote_root,
             };
             match delete_one(
-                browser.as_deref(),
+                browser.as_deref().zip(link.as_ref()),
                 delete,
                 &way,
                 &mut local_checked,
@@ -1403,7 +1456,7 @@ fn clock_warning(found: &Found) -> Option<String> {
 /// Deletes one planned file or (empty) folder, if it is still as planned and
 /// nothing on its way is a link now.
 async fn delete_one(
-    browser: Option<&super::Browser>,
+    device: Option<(&super::Browser, &Link)>,
     delete: &StoredDelete,
     way: &Way<'_>,
     local_checked: &mut HashMap<String, Option<String>>,
@@ -1434,7 +1487,8 @@ async fn delete_one(
             done.map_err(|error| error.to_string())
         }
         Target::Remote(path) => {
-            let sftp = &browser.ok_or("not connected")?.sftp;
+            let (browser, link) = device.ok_or("not connected")?;
+            let sftp = &browser.sftp;
             let entry = remote_walk(sftp, way.remote_root, &delete.rel, remote_cache)
                 .await?
                 .ok_or_else(changed)?;
@@ -1451,7 +1505,7 @@ async fn delete_one(
             let done = if delete.folder {
                 sftp.delete_folder(path).await
             } else {
-                sftp.delete_file(path).await
+                super::delete_file(link, sftp, path).await
             };
             done.map_err(|error| error.to_string())
         }

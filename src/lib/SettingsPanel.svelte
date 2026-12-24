@@ -19,6 +19,7 @@
     isOwn,
     platformDefinition,
     type Item,
+    workspaceHere,
   } from "./inventory.svelte";
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
@@ -71,6 +72,8 @@
 
   let { item, settings, saved, effective, hostIds, onchange, part }: Props =
     $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const uid = $props.id();
   /** Which groups of inherited settings are shown, by group. */
@@ -683,8 +686,9 @@
       set: (s, v) => ({ ...s, backup_keep_days: toNumber(v) }),
       effective: (e) => e.backup_keep_days,
       note:
-        "Versions saved longer ago than this are deleted after each backup, " +
-        "never the newest. 0 keeps all (the default). With both settings, a " +
+        "Versions replaced by a newer one longer ago than this are deleted " +
+        "after each backup, never the newest or the one before it. 0 keeps all " +
+        "(the default). With both settings, a " +
         "version goes when either says so. Deleting by age stops, and says " +
         "why, when it would delete more than half the versions at once or the " +
         "newest is older than the days kept. " +
@@ -967,7 +971,7 @@
   );
   async function refreshAsks(host: string) {
     try {
-      asks = (await retentionAsks(host)) ?? [];
+      asks = (await retentionAsks(workspace, host)) ?? [];
       askError = null;
     } catch (error) {
       asks = [];
@@ -987,9 +991,14 @@
     if (item.kind !== "host") return;
     try {
       if (ask.held) {
-        await deleteHeldRetention(item.id, ask.value, ask.wouldDelete);
+        await deleteHeldRetention(
+          workspace,
+          item.id,
+          ask.value,
+          ask.wouldDelete,
+        );
       } else {
-        await approveRetention(item.id, ask.kind, ask.value);
+        await approveRetention(workspace, item.id, ask.kind, ask.value);
         approvalsChanged();
       }
     } catch (error) {
@@ -1060,10 +1069,27 @@
     return null;
   }
 
-  /** What an overridden setting starts from: what applies now. */
+  /**
+   * Whether the folder's file sets `row` to something the app cannot read,
+   * and what applies is assumed in its place (#514): it comes from the
+   * folder itself, which holds no value for it. A host with such a value is
+   * not loaded at all.
+   */
+  function unread(row: Row): boolean {
+    const applied = effective ? row.effective(effective) : null;
+    return (
+      item.kind === "folder" &&
+      applied !== null &&
+      isOwn(applied.origin, item) &&
+      row.own(saved ?? settings) === ""
+    );
+  }
+
+  /** What an overridden setting starts from: what applies now, unless it is
+   * only assumed (choosing that very value must count as a change). */
   function prefill(row: Row): string {
     const applied = effective ? row.effective(effective) : null;
-    return applied ? show(applied.value) : "";
+    return applied && !unread(row) ? show(applied.value) : "";
   }
 
   /** The control of `row`. */
@@ -1209,7 +1235,11 @@
               <span class="chip-value">…</span>
             {:else if applied}
               <span class="chip-value">{show(applied.value)}</span>
-              <span class="chip-origin">{inheritedFrom(applied.origin)}</span>
+              <span class="chip-origin"
+                >{unread(row)
+                  ? "Assumed: the file's value cannot be read"
+                  : inheritedFrom(applied.origin)}</span
+              >
             {:else}
               <span class="chip-value">{row.unset ?? "not set"}</span>
             {/if}
@@ -1375,6 +1405,7 @@
   <!-- A retention question (#357) is never folded away. -->
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
+    unread(row) ||
     asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}

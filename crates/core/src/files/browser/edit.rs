@@ -16,7 +16,8 @@
 //! offers a choice is asked first. Save also asks when the file changed on
 //! the device since it was opened ([`SaveOutcome::Changed`]): by size and
 //! modified time over SFTP, by reading it again over SCP, which cannot
-//! stat.
+//! stat. The upload may wait behind others, so it looks itself when its turn
+//! comes, and over SFTP once more just before it replaces the file (#525).
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
-use crate::files::sftp::{EntryKind, FileError};
-use crate::files::transfer::{Outcome, Status, Transfer, TransferError, TransferWatch};
+use crate::files::sftp::{EntryKind, FileError, RemoteEntry};
+use crate::files::transfer::{Expected, Outcome, Status, Transfer, TransferError, TransferWatch};
 use crate::files::Protocol;
 
 /// The largest file the editor opens, in bytes.
@@ -97,6 +98,35 @@ pub struct FileVersion {
     pub modified: Option<u64>,
     /// SHA-256 of the bytes, in lower-case hex.
     pub sha256: String,
+}
+
+/// Why a file that was opened is another now, when it is gone.
+pub(crate) const NO_LONGER_THERE: &str = "it is no longer on the device";
+
+impl FileVersion {
+    /// Why `now`, what the device says of the file, is not this version,
+    /// when it is not: by size and modified time (whole seconds). A change
+    /// that keeps the size and lands in the same second is missed.
+    pub(crate) fn changed(&self, now: &RemoteEntry) -> Option<String> {
+        if let Some(size) = now.size.filter(|size| *size != self.size) {
+            return Some(self.other_size(size));
+        }
+        // A version with no modified time (the stat after a save failed, or
+        // the device does not say) is judged by size alone, never called
+        // changed for want of one.
+        (self.modified.is_some() && seconds(now) != self.modified).then(|| {
+            "its modified time on the device is not the one it had when you opened it".into()
+        })
+    }
+
+    /// The words for a file that has `size` bytes now, and not this
+    /// version's.
+    pub(crate) fn other_size(&self, size: u64) -> String {
+        format!(
+            "it is {size} bytes on the device now and was {} bytes when you opened it",
+            self.size
+        )
+    }
 }
 
 /// A file opened for editing.
@@ -266,7 +296,7 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn seconds(entry: &crate::files::sftp::RemoteEntry) -> Option<u64> {
+fn seconds(entry: &RemoteEntry) -> Option<u64> {
     entry
         .modified
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
@@ -438,7 +468,14 @@ impl FileBrowsers {
             .to_owned();
         let (_, link) = self.link(id)?;
         if !options.overwrite {
-            if let Some(reason) = self.changed_since(id, remote, &name, opened).await? {
+            // Asked at once where the device can say, not after the
+            // transfers the save waits for.
+            let reason = match link.stat(remote).await {
+                Ok(entry) => entry.and_then(|entry| opened.changed(&entry)),
+                Err(FileError::NotFound { .. }) => Some(NO_LONGER_THERE.into()),
+                Err(error) => return Err(error.into()),
+            };
+            if let Some(reason) = reason {
                 return Ok(SaveOutcome::Changed { reason });
             }
         }
@@ -447,9 +484,12 @@ impl FileBrowsers {
         std::fs::write(scratch.file(), &bytes).map_err(|error| {
             EditError::Transfer(format!("could not write the scratch file: {error}"))
         })?;
-        let upload = Transfer::upload(scratch.file(), remote)
+        let mut upload = Transfer::upload(scratch.file(), remote)
             .in_place(options.direct)
             .write_in_place(options.direct);
+        if !options.overwrite {
+            upload = upload.expecting(Expected::Opened(opened.clone()));
+        }
         let (_, watch) = self
             .add_with(id, vec![(name, upload)], false, false)?
             .remove(0);
@@ -475,55 +515,12 @@ impl FileBrowsers {
             } => Ok(SaveOutcome::DirectOnly {
                 reason: error.to_string(),
             }),
+            Outcome::Failed {
+                error: TransferError::ChangedSinceOpened { reason },
+                ..
+            } => Ok(SaveOutcome::Changed { reason }),
             Outcome::Failed { error, .. } => Err(EditError::Transfer(error.to_string())),
             Outcome::Cancelled { .. } => Err(EditError::Transfer("the save was cancelled".into())),
-        }
-    }
-
-    /// Why the file on the device is not the one opened as `opened`, when
-    /// it is not. Over SFTP this is size and modified time (whole seconds):
-    /// a change that keeps the size and lands in the same second as the
-    /// open is missed.
-    async fn changed_since(
-        &self,
-        id: BrowserId,
-        remote: &str,
-        name: &str,
-        opened: &FileVersion,
-    ) -> Result<Option<String>, EditError> {
-        let (_, link) = self.link(id)?;
-        match link.stat(remote).await {
-            Ok(Some(entry)) => {
-                if entry.size.is_some_and(|size| size != opened.size) {
-                    return Ok(Some(format!(
-                        "it is {} bytes on the device now and was {} bytes when you opened it",
-                        entry.size.unwrap_or_default(),
-                        opened.size
-                    )));
-                }
-                // A version with no modified time (the stat after a save
-                // failed, or the device does not say) is judged by size
-                // alone, never called changed for want of one.
-                if opened.modified.is_some() && seconds(&entry) != opened.modified {
-                    return Ok(Some(
-                        "its modified time on the device is not the one it had when you opened it"
-                            .into(),
-                    ));
-                }
-                Ok(None)
-            }
-            Ok(None) => match self.read_remote(id, remote, name).await {
-                Ok(bytes) if sha256(&bytes) == opened.sha256 => Ok(None),
-                Ok(_) => Ok(Some(
-                    "its contents on the device are not the ones you opened".into(),
-                )),
-                Err(EditError::TooLarge { .. }) => Ok(Some(
-                    "it is larger on the device now than the editor opens".into(),
-                )),
-                Err(error) => Err(error),
-            },
-            Err(FileError::NotFound { .. }) => Ok(Some("it is no longer on the device".into())),
-            Err(error) => Err(error.into()),
         }
     }
 

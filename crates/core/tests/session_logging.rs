@@ -8,6 +8,8 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use enodix_core::activity::{ActivityKind, ActivityLog};
 use enodix_core::job::results::RunStore;
@@ -110,10 +112,12 @@ fn files_below(folder: &Path) -> Vec<String> {
     found
 }
 
-/// The log files in `folder`, by name.
+/// The log files in `folder`, by name; none while it is not there (it is
+/// created with its first log).
 fn logs_in(folder: &Path) -> Vec<PathBuf> {
     let mut files: Vec<_> = fs::read_dir(folder)
-        .unwrap()
+        .into_iter()
+        .flatten()
         .map(|entry| entry.unwrap().path())
         .collect();
     files.sort();
@@ -447,13 +451,18 @@ async fn a_log_that_cannot_be_written_is_reported_and_the_session_goes_on() {
         failure.path.display(),
         blocked.display()
     );
+    // The folder: there is no file to name.
+    assert_eq!(
+        Some(&failure.path),
+        logs.host_folder(&workspace, &HostId::new("r1.yaml"))
+            .as_ref()
+    );
     assert!(failure.to_string().contains("not logged"), "{failure}");
 
-    // The session works as before.
-    output_ending_with(&mut events, PROMPT).await;
+    // The session works as before. Its first prompt may have come before the
+    // failure.
     manager.write(id, b"lines 2\r".to_vec()).unwrap();
-    let output = output_ending_with(&mut events, PROMPT).await;
-    assert!(String::from_utf8_lossy(&output).contains("line 2"));
+    output_ending_with(&mut events, &[b"line 2\r\n", PROMPT].concat()).await;
     manager.write(id, b"exit\r".to_vec()).unwrap();
     assert_eq!(
         closed(&mut events).await,
@@ -498,6 +507,21 @@ impl Gate {
         let (open, opened) = &*self.0;
         *open.lock().unwrap() = true;
         opened.notify_all();
+    }
+
+    /// A disk or share that does not give a log its file until the gate
+    /// opens; what is written to the file then is not held up. `created`
+    /// counts the files given. Gives way by itself in the end, so that a
+    /// session that waits for it fails its test instead of hanging it.
+    fn creation(&self, log: SessionLog, created: &Arc<AtomicUsize>) -> SessionLog {
+        let (gate, created) = (self.clone(), created.clone());
+        log.with_sink(move |file| {
+            let (open, opened) = &*gate.0;
+            let open = open.lock().unwrap();
+            drop(opened.wait_timeout_while(open, 3 * WAIT, |open| !*open));
+            created.fetch_add(1, Ordering::SeqCst);
+            Box::new(file)
+        })
     }
 
     fn disk(&self, log: SessionLog) -> SessionLog {
@@ -767,6 +791,112 @@ async fn a_disk_that_never_finishes_writing_does_not_keep_the_session_from_closi
     );
 }
 
+/// A log folder on a file server that answers late holds up no session (#492):
+/// neither the one whose log it is nor the others, which share its threads
+/// (here all of them, and the test, are on one).
+#[tokio::test]
+async fn sessions_open_and_work_while_the_files_of_their_logs_are_being_created() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let host = HostId::new("r1.yaml");
+    let gate = Gate::default();
+    let created = Arc::new(AtomicUsize::new(0));
+
+    const SESSIONS: usize = 6;
+    let mut sessions = Vec::new();
+    for _ in 0..SESSIONS {
+        let target = workspace
+            .resolve_host(&host)
+            .unwrap()
+            .ssh_target(USERNAME.into(), PASSWORD.into());
+        let log = gate.creation(logs.host_log(&workspace, &host).unwrap(), &created);
+        sessions.push(manager.open_logged(SessionTarget::Ssh(target), SIZE, Some(log)));
+    }
+    let mut failures = Vec::new();
+    for (id, events) in &mut sessions {
+        assert_eq!(next_state(events).await, SessionState::Connecting);
+        assert_eq!(next_state(events).await, SessionState::Connected);
+        output_and_failures(events, PROMPT, &mut failures).await;
+        manager.write(*id, b"lines 3\r".to_vec()).unwrap();
+        output_and_failures(events, &[b"line 3\r\n", PROMPT].concat(), &mut failures).await;
+    }
+    assert_eq!(
+        created.load(Ordering::SeqCst),
+        0,
+        "the sessions waited for the files of their logs"
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+
+    // Once the files are there, the logs have everything from the start.
+    gate.open();
+    for (id, events) in &mut sessions {
+        manager.write(*id, b"exit\r".to_vec()).unwrap();
+        closed(events).await;
+    }
+    let files = logs_in(&logs.host_folder(&workspace, &host).unwrap());
+    assert_eq!(files.len(), SESSIONS, "{files:?}");
+    for file in files {
+        let log = fs::read_to_string(&file).unwrap();
+        assert!(log.starts_with("# Session log\n"), "{log}");
+        assert_eq!(
+            support::log_body(&log),
+            "test-ssh$ lines 3\nline 1\nline 2\nline 3\ntest-ssh$ exit\n"
+        );
+        assert!(
+            log.ends_with("# Reason: closed by the device (exit status 0)\n"),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_log_whose_file_is_never_created_does_not_keep_the_session_from_closing() {
+    let gate = Gate::default();
+    let created = Arc::new(AtomicUsize::new(0));
+    let (_server, folders, manager, id, mut events) =
+        open_on_disk(|log| gate.creation(log, &created)).await;
+    let mut failures = Vec::new();
+    output_and_failures(&mut events, PROMPT, &mut failures).await;
+    assert!(failures.is_empty(), "{failures:?}");
+
+    manager.write(id, b"exit\r".to_vec()).unwrap();
+    assert_eq!(
+        closed_despite_the_disk(&mut events, &mut failures).await,
+        CloseReason::RemoteExited {
+            exit_status: Some(0)
+        }
+    );
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let why = "its file was not created by the time the session closed";
+    assert_eq!(failures[0].reason, why);
+    // The folder: the file has no name yet.
+    let root = folders.2.path();
+    let folder = LogFolder::new(root)
+        .host_folder(&folders.1, &HostId::new("r1.yaml"))
+        .unwrap();
+    assert_eq!(failures[0].path, folder);
+
+    // Listed in today's activity, as any log that could not be closed.
+    let today = listed_today(root).await;
+    assert_eq!(today.len(), 1, "{today:?}");
+    assert_eq!(today[0].kind, ActivityKind::Log);
+    assert_eq!(today[0].what, format!("session log not closed: {why}"));
+
+    // A file created after all says that nothing is in it, and why.
+    gate.open();
+    let log = log_once_it_holds(root, "the log gave up").await;
+    assert!(log.starts_with("# Session log\n"), "{log}");
+    let line = gave_up_line(&log);
+    assert!(line.contains(why), "{line}");
+    assert!(line.contains("were dropped"), "{line}");
+    assert!(!log.contains("test-ssh$"), "{log}");
+    assert!(!log.contains("# Ended: "), "{log}");
+}
+
 #[tokio::test]
 async fn a_disk_that_keeps_up_gets_every_byte_in_order_and_is_complete_at_close() {
     let server = TestSshServer::start().await;
@@ -946,6 +1076,17 @@ fn plain_text_survives_huge_cursor_moves_and_endless_lines() {
 }
 
 #[test]
+fn plain_text_survives_the_largest_count_a_device_can_send() {
+    for last in ['A', 'B', 'C', 'D', 'G', 'P', 'X', '@'] {
+        for columns in [0, 2, 80] {
+            let text = format!("abc\r\x1b[C\x1b[{}{last}\r\nend\r\n", usize::MAX);
+            let text = plain_at(columns, &[text.as_bytes()]);
+            assert!(text.ends_with("end\n"), "{last}: {text:?}");
+        }
+    }
+}
+
+#[test]
 fn plain_text_handles_sequences_and_characters_split_across_reads() {
     assert_eq!(
         plain(&[
@@ -970,6 +1111,254 @@ fn plain_text_gives_complete_lines_and_the_rest_at_the_end() {
     assert_eq!(text.finish(), "");
     // Blank lines are kept.
     assert_eq!(plain(&[b"a\r\n\r\nb\r\n"]), "a\n\nb\n");
+}
+
+// Lines longer than the terminal is wide (#540). What the shells sent is
+// captured from bash 5.2 and zsh 5.9 in a terminal of the width given.
+
+/// [`plain`], in a terminal `columns` wide.
+fn plain_at(columns: u32, chunks: &[&[u8]]) -> String {
+    let mut text = PlainText::with_columns(columns);
+    let mut out: String = chunks.iter().map(|chunk| text.push(chunk)).collect();
+    out.push_str(&text.finish());
+    out
+}
+
+/// The prompt and the command of the captures, as typed.
+const TYPED: &str = "r1# echo interface GigabitEthernet1/0/24 description uplink to core-r1 port 12 VLAN 100 circuit ABC-12345 contact noc";
+
+/// What bash sent as [`TYPED`] was typed at 80 columns, up to Enter.
+const TYPED_AT_80: &[u8] = b"\x1b[?2004hr1# echo interface GigabitEthernet1/0/24 description uplink to core-r1 port 12 V \rLAN 100 circuit ABC-12345 contact noc";
+
+/// What it sent on Enter: the command's output and the next prompt.
+const ENTER: &[u8] = b"\r\n\x1b[?2004l\rinterface GigabitEthernet1/0/24 description uplink to core-r1 port 12 VLAN 100 circuit ABC-12345 contact noc\r\n\x1b[?2004hr1# ";
+
+/// The log of [`TYPED`] and [`ENTER`].
+fn typed_log() -> String {
+    let output = TYPED.strip_prefix("r1# echo ").unwrap();
+    format!("{TYPED}\n{output}\nr1#\n")
+}
+
+#[test]
+fn a_command_longer_than_the_terminal_is_wide_is_logged_as_typed() {
+    assert_eq!(plain_at(80, &[TYPED_AT_80, ENTER]), typed_log());
+    // At 200 columns it fits.
+    let typed = format!("\x1b[?2004h{TYPED}");
+    assert_eq!(plain_at(200, &[typed.as_bytes(), ENTER]), typed_log());
+    // Read a byte at a time.
+    let bytes: Vec<&[u8]> = TYPED_AT_80.chunks(1).chain(ENTER.chunks(1)).collect();
+    assert_eq!(plain_at(80, &bytes), typed_log());
+}
+
+#[test]
+fn a_wrapped_command_edited_before_enter_is_logged_as_it_was_sent() {
+    // `XYZ ` typed after `echo `, back in the first row; Enter goes down to
+    // the last row first.
+    let inserted = plain_at(
+        80,
+        &[
+            TYPED_AT_80,
+            b"\x1b[A\r\x1b[C\x1b[C\x1b[C\x1b[C",
+            b"\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C",
+            b"XYZ interface GigabitEthernet1/0/24 description uplink to core-r1 port 1\x1b[4@2 VL\x1b[A\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C",
+            b"\r\n\r\r\n\x1b[?2004l\rXYZ\r\n",
+        ],
+    );
+    let expected = TYPED.replacen("echo ", "echo XYZ ", 1);
+    assert_eq!(inserted, format!("{expected}\nXYZ\n"));
+
+    // Wiped with Ctrl-U and typed anew: the row below, blank now, is not
+    // part of the line that Enter ends.
+    let wiped = plain_at(
+        80,
+        &[
+            TYPED_AT_80,
+            b"\x1b[A\r\x1b[C\x1b[C\x1b[C\x1b[C\x1b[K\r\n\r\x1b[K\x1b[A\x1b[C\x1b[C\x1b[C\x1b[C",
+            b"echo hi",
+            b"\r\n\x1b[?2004l\rhi\r\n\x1b[?2004hr1# ",
+        ],
+    );
+    assert_eq!(wiped, "r1# echo hi\nhi\nr1#\n");
+
+    // zsh at 40 columns, 14 characters taken back: it ends the line with a
+    // cursor down, not a line feed.
+    let zsh = plain_at(
+        40,
+        &[
+            b"r1# \x1b[K\x1b[?2004he\x08echo interface GigabitEthernet1/0/24 \r\x1b[K \r up",
+            b"\x08 \x08\r  \x08\r\x1b[K\x1b[A\x1b[39C\x1b[K\x1b[1B\r\x1b[K\x1b[A\x1b[39C\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08",
+            b"\x1b[?2004l\x1b[1B\rinterface GigabitEth\r\n",
+        ],
+    );
+    assert_eq!(zsh, "r1# echo interface GigabitEth\ninterface GigabitEth\n");
+}
+
+#[test]
+fn a_command_goes_on_in_the_log_after_the_terminal_became_narrower_or_wider() {
+    // bash goes up by the rows it had and writes its line again.
+    let command = &TYPED["r1# ".len()..];
+    let mut text = PlainText::with_columns(80);
+    let mut log = text.push(TYPED_AT_80);
+    text.set_columns(60);
+    log += &text.push(format!("\r\x1b[K\r\x1b[A\x1b[K\rr1# {command}zz").as_bytes());
+    text.set_columns(120);
+    log += &text.push(format!("\r\x1b[K\r\x1b[A\x1b[K\rr1# {command}zz").as_bytes());
+    log += &text.push(b"yy\r\n\x1b[?2004l\rdone\r\n");
+    assert_eq!(log, format!("{TYPED}zzyy\ndone\n"));
+}
+
+#[test]
+fn a_program_that_does_not_know_the_width_takes_back_what_it_wrapped() {
+    // `cat` reading a line at 40 columns: the system's own line editing,
+    // which backs over the start of a row. 45 typed, 10 taken back.
+    let typed = "a".repeat(45);
+    let back = "\x08 \x08".repeat(10);
+    let kept = format!("{}bcdefghijk", "a".repeat(35));
+    let text = format!("{typed}{back}bcdefghijk\r\n{kept}\r\n");
+    assert_eq!(
+        plain_at(40, &[text.as_bytes()]),
+        format!("{kept}\n{kept}\n")
+    );
+    // Enter pressed in the first row ends the line, wherever it is.
+    let text = format!("{typed}{}\r\nok\r\n", "\x08".repeat(20));
+    assert_eq!(plain_at(40, &[text.as_bytes()]), format!("{typed}\nok\n"));
+}
+
+#[test]
+fn a_line_of_exactly_the_width_is_one_line() {
+    let line = "a".repeat(40);
+    let text = format!("{line}\r\n{line}\r\n\r\nend\r\n");
+    assert_eq!(
+        plain_at(40, &[text.as_bytes()]),
+        format!("{line}\n{line}\n\nend\n")
+    );
+    // Written over from its start, before the terminal wraps.
+    let text = format!("{line}\rbbb\r\n");
+    assert_eq!(
+        plain_at(40, &[text.as_bytes()]),
+        format!("bbb{}\n", "a".repeat(37))
+    );
+}
+
+#[test]
+fn moves_and_erasing_stay_within_the_row_and_the_wrapped_line() {
+    // To the right and left end of the second row, and no further.
+    let first = "a".repeat(10);
+    let shown = |then: &str| plain_at(10, &[format!("{first}bcdef{then}\r\n").as_bytes()]);
+    assert_eq!(shown("\x1b[99Cx"), format!("{first}bcdef    x\n"));
+    assert_eq!(shown("\x1b[99Dx"), format!("{first}xcdef\n"));
+    assert_eq!(shown("\x1b[2Gx"), format!("{first}bxdef\n"));
+    assert_eq!(shown("\x1b[99Ax\x1b[99B"), "aaaaaxaaaabcdef\n");
+    // Erasing in the first row leaves the second where it is.
+    assert_eq!(shown("\x1b[A\x1b[K\x1b[B"), "aaaaa     bcdef\n");
+    assert_eq!(shown("\x1b[A\x1b[2K\rxyz\x1b[B"), "xyz       bcdef\n");
+    assert_eq!(shown("\x1b[A\r\x1b[8P\x1b[B"), "aa        bcdef\n");
+    assert_eq!(shown("\x1b[A\r\x1b[2@\x1b[B"), "  aaaaaaaabcdef\n");
+    // To the end of the screen: the rows below, too.
+    assert_eq!(shown("\x1b[A\x1b[J"), "aaaaa\n");
+}
+
+#[test]
+fn a_line_taken_unfinished_goes_on_where_it_was() {
+    // As when the app's note comes between a prompt and a long command: the
+    // text still wraps where the terminal does.
+    let mut text = PlainText::with_columns(80);
+    let (prompt, command) = TYPED_AT_80.split_at(b"\x1b[?2004hr1# ".len());
+    assert_eq!(text.push(prompt), "");
+    assert_eq!(text.take_unfinished(), "r1#\n");
+    assert_eq!(text.take_unfinished(), "");
+    assert_eq!(text.push(command), "");
+    let log = text.push(ENTER) + &text.finish();
+    assert_eq!(log, typed_log().strip_prefix("r1# ").unwrap());
+    // Written again from its start, it is all there again.
+    let mut text = PlainText::with_columns(80);
+    text.push(b"r1# sh");
+    text.take_unfinished();
+    assert_eq!(text.push(b"\r\x1b[Kr1# show\r\n"), "r1# show\n");
+}
+
+#[test]
+fn a_wrapped_line_does_not_grow_without_bound() {
+    for columns in [1, 7, 80, 4095, 4096, 100_000, 0] {
+        let long = "a".repeat(20_000);
+        let text = plain_at(columns, &[format!("{long}\r\n").as_bytes()]);
+        assert_eq!(text.replace('\n', ""), long, "{columns} columns");
+        assert!(text.lines().all(|line| line.len() <= 4096));
+        let text = plain_at(
+            columns,
+            &[b"a\x1b[999999999Bx\x1b[999999999Cy\x1b[999999999Az\x1b[999999999@\r\n"],
+        );
+        assert!(text.len() < 20_000, "{} bytes", text.len());
+    }
+}
+
+#[tokio::test]
+async fn a_character_cut_short_at_the_end_comes_before_the_footer() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let (session, mut events) = open(&manager, &logs, &workspace, "r1.yaml");
+    connected(&mut events).await;
+    // Typed, so echoed: the first of the two bytes of a character.
+    manager.write(session, b"abc\xc3".to_vec()).unwrap();
+    output_ending_with(&mut events, b"abc\xc3").await;
+    manager.close(session).unwrap();
+    closed(&mut events).await;
+
+    let log = the_log_in(
+        &logs
+            .host_folder(&workspace, &HostId::new("r1.yaml"))
+            .unwrap(),
+    );
+    let body = support::log_body(&log);
+    assert_eq!(body, "test-ssh$ abc\u{fffd}\n");
+    assert!(log.ends_with("(or when the app quit)\n"), "{log}");
+}
+
+#[tokio::test]
+async fn the_log_wraps_at_the_width_of_the_session() {
+    let server = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[("r1.yaml", host(&server, ""))]);
+    let log_root = TempDir::new().unwrap();
+    let logs = LogFolder::new(log_root.path());
+    let manager = support::manager();
+    let (session, mut events) = open(&manager, &logs, &workspace, "r1.yaml");
+    connected(&mut events).await;
+
+    // The shell shows what bash sent at 80 columns, the session's width.
+    let raw = |bytes: &[u8]| format!("raw {}", support::hex(bytes));
+    run(&manager, session, &mut events, &raw(TYPED_AT_80)).await;
+
+    // At 50 columns, bash wraps elsewhere.
+    let narrower = TerminalSize { cols: 50, rows: 24 };
+    manager.resize(session, narrower).unwrap();
+    run(&manager, session, &mut events, "size").await;
+    let (first, rest) = TYPED.split_at(50);
+    let (second, third) = rest.split_at(50);
+    let at_50 = format!("\r\n{first} \r{second} \r{third}\r\n");
+    run(&manager, session, &mut events, &raw(at_50.as_bytes())).await;
+
+    // The app's note comes after the prompt; what is typed then goes on in
+    // the column after it, and the last 5 of these are in the second row.
+    assert!(manager.log_note(session, "a note"));
+    let typed = format!("{}\x1b[99Db\r", "a".repeat(55 - PROMPT.len()));
+    manager.write(session, typed.into_bytes()).unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    manager.close(session).unwrap();
+    closed(&mut events).await;
+
+    let log = the_log_in(
+        &logs
+            .host_folder(&workspace, &HostId::new("r1.yaml"))
+            .unwrap(),
+    );
+    let body = support::log_body(&log);
+    assert!(body.contains("\n50x24\n"), "{body}");
+    assert_eq!(body.matches(TYPED).count(), 2, "{body}");
+    let after = format!("a note\n{}baaaa\n", "a".repeat(50 - PROMPT.len()));
+    assert!(body.contains(&after), "{body}");
 }
 
 // A header and a footer (#150): who was at this computer, where the

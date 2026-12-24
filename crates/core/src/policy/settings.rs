@@ -179,12 +179,13 @@ impl Policy {
             // Decided by a policy.
             check_for_updates,
             // To be decided by one in a later step of #176: how long the
-            // vault stays open, and where logs go.
+            // vault stays open, where logs go, and how long runs are kept.
             vault_lock_minutes: _,
             vault_lock_with_computer: _,
             log_folder: _,
             log_copy_folder: _,
             log_syslog: _,
+            run_keep_days: _,
             // No policy: how the program looks and is used.
             theme: _,
             font_family: _,
@@ -215,6 +216,7 @@ impl Policy {
             share_jump_hosts: _,
             jump_host_grace_minutes: _,
             config_git_repository: _,
+            config_git_repositories: _,
             config_git_mask_secrets: _,
             config_export_mask_secrets: _,
             secret_manager_programs: _,
@@ -246,6 +248,8 @@ impl Policy {
             agent_forwarding: _,
             forwards: _,
             unusable_forwards: _,
+            unusable_environment: _,
+            unusable_telnet_tls: _,
             logging: _,
             log_keep_days: _,
             // No policy: how a device is reached and talked to.

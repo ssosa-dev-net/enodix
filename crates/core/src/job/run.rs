@@ -13,19 +13,24 @@ use tokio::time::Instant;
 use super::script::{self, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
-    fetch, file, held::JobLogins, BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps,
-    PlannedHost, TimeoutSource,
+    fetch, file,
+    gated::{self, Place},
+    held::JobLogins,
+    BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps, PlannedHost, ProfileLogin,
+    TimeoutSource,
 };
 use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::PlainText;
+use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HostKeyDecision, HostKeyQuestion, HostSession, JumpUse,
-    LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
+    AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
+    JumpUse, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
+    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
+use crate::steps::JobRun;
 use crate::workspace::HostId;
 
 /// How many hosts run at once when nothing says otherwise.
@@ -106,6 +111,13 @@ pub struct JobOptions {
     /// ([`super::HOST_VAULT_LOCKED`]). `None`: read when the job starts
     /// (for a plan worked out just before, as the headless binary does).
     pub logins_as_of: Option<u64>,
+    /// Log in to every host even after one refused the password (#488): the
+    /// user knows that some devices have an account of their own.
+    pub go_on_anyway: bool,
+    /// The credential profiles a schedule must not log in with
+    /// ([`super::results::RunStore::held_logins`], #488): their hosts are
+    /// [`HostState::NotTried`].
+    pub held_logins: Vec<HeldLogin>,
 }
 
 impl Default for JobOptions {
@@ -120,6 +132,8 @@ impl Default for JobOptions {
             approvals: Approvals::in_memory(),
             previewed: None,
             logins_as_of: None,
+            go_on_anyway: false,
+            held_logins: Vec::new(),
         }
     }
 }
@@ -145,6 +159,10 @@ pub enum HostState {
     AlreadyThere,
     /// It could not be reached, logged in to, or driven: `reason` says why.
     Failed { reason: String },
+    /// Its password was not sent, because another host with the same
+    /// credentials refused it (#488): `reason` says which. Nothing was sent
+    /// to the host.
+    NotTried { reason: String },
     /// The job was cancelled before the host finished.
     Cancelled,
 }
@@ -154,7 +172,11 @@ impl HostState {
     pub fn is_final(&self) -> bool {
         matches!(
             self,
-            Self::Done | Self::AlreadyThere | Self::Failed { .. } | Self::Cancelled
+            Self::Done
+                | Self::AlreadyThere
+                | Self::Failed { .. }
+                | Self::NotTried { .. }
+                | Self::Cancelled
         )
     }
 }
@@ -205,6 +227,9 @@ pub struct JobReport {
     /// For a file job: the file sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<SentFile>,
+    /// What the logins with each credential profile came to (#488).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<ProfileLogin>,
 }
 
 /// The file a file job sent.
@@ -224,7 +249,7 @@ pub struct SentFile {
 pub struct HostResult {
     pub id: HostId,
     pub name: String,
-    /// Final: done, failed or cancelled.
+    /// Final: done, failed, not tried or cancelled.
     pub state: HostState,
     /// Everything the host's session showed, as plain text.
     pub output: String,
@@ -414,8 +439,14 @@ pub fn start(
             cancel: JobCanceller(Arc::new(cancel_tx)),
         });
     }
+    // One host tries each password first, the likeliest to be let in (#488).
+    let run = manager
+        .login_gate()
+        .job(options.go_on_anyway, manager.lock_gate(as_of))
+        .holding(options.held_logins.clone());
+    jumps.log_in_through(run.clone());
     // The hosts' logins wait where a lock wipes them, until each connects.
-    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts);
+    let logins = JobLogins::hold(manager, as_of, &mut plan.hosts, run);
     if let JobStep::SendFile { overwrite, .. } = plan.step {
         file::spawn(
             plan,
@@ -468,10 +499,9 @@ pub fn start(
         .map(|host| (host.id.clone(), super::masking_of(&host.work)))
         .collect();
     let patterns = Arc::new(SharedPatterns::default());
-    let tasks: Vec<_> = plan
-        .hosts
+    let mut tasks: Vec<_> = logins
+        .likeliest_first(plan.hosts)
         .into_iter()
-        .enumerate()
         .map(|(index, host)| {
             let named = (host.id.clone(), host.name.clone());
             let mut runner = HostRunner::new(
@@ -482,18 +512,26 @@ pub fn start(
                 configs.clone(),
             );
             runner.logins_as_of = Some(logins.as_of());
-            runner.jumps = JumpUse::of_job(&jumps);
+            runner.jumps =
+                JumpUse::of_job(&jumps).for_host(&host.name, host.work.profile.as_deref());
             runner.patterns = patterns.clone();
             let login = (logins.clone(), index);
+            let on_a_port = host.work.console.as_ref().and_then(Console::serial_port);
+            let place = match on_a_port {
+                Some(_) => Place::later_in(&room),
+                None => Place::next_in(&room),
+            };
             (
+                index,
                 named,
-                tokio::spawn(runner.run(host, login, room.clone(), cancel.clone())),
+                tokio::spawn(runner.run(host, login, place, cancel.clone())),
             )
         })
         .collect();
+    tasks.sort_by_key(|(index, ..)| *index);
     tokio::spawn(async move {
         let mut hosts = Vec::with_capacity(tasks.len());
-        for ((id, name), task) in tasks {
+        for (_, (id, name), task) in tasks {
             // A host whose task failed still gets its final state.
             let result = task.await.unwrap_or_else(|error| {
                 let state = failed(format!("the job stopped on this host: {error}"));
@@ -539,7 +577,11 @@ pub fn start(
                 }
             }
         }
-        let _ = events_tx.send(JobEvent::Finished(JobReport { hosts, file: None }));
+        let _ = events_tx.send(JobEvent::Finished(JobReport {
+            hosts,
+            file: None,
+            logins: logins.outcomes(),
+        }));
     });
     Ok(Job {
         events,
@@ -569,6 +611,8 @@ struct HostRunner {
     /// variable (#94): the device's echo of it is kept as the line shown
     /// (the answer as [`HIDDEN_SECRET`]). See [`Echo`].
     echo: Option<Echo>,
+    /// The patterns the host is driven by, once it is.
+    driven_by: Option<Arc<Patterns>>,
     /// The prompt line the device last came back to (trimmed): the one the
     /// next line is typed at. `None` before the first prompt.
     at: Option<String>,
@@ -584,6 +628,14 @@ struct HostRunner {
     session: Option<SessionId>,
     /// The line last sent, trimmed: a pager line is never the echo of it.
     last_sent: String,
+    /// Whether the device wrote past its prompt since then (#513).
+    past: PastPrompt,
+    /// Whether Enter was pressed for the last line sent, to see the prompt
+    /// the device wrote past again (#513).
+    pressed_enter: bool,
+    /// A snippet's steps are sending the lines, or stopped with no prompt
+    /// the device wrote past: `past` cannot tell, not knowing their lines.
+    in_steps: bool,
     /// The host logs in by the session's answers to the device's own
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
@@ -612,6 +664,10 @@ struct HostRunner {
 /// How long a pager line must stay the last thing shown before it is
 /// answered, so that a line merely passing through it is not.
 pub const PAGER_SETTLE: Duration = Duration::from_millis(200);
+
+/// How long a console whose login question waits for another host's login
+/// is given at most (#488): the login gate ends that wait long before.
+const LONGEST_HELD_BACK: Duration = Duration::from_secs(10 * 60);
 
 /// The watch for error lines in the output after one snippet line.
 struct ErrorWatch {
@@ -684,6 +740,7 @@ struct PatternSources {
     prompt: String,
     privilege_prompt: Option<String>,
     errors: Option<String>,
+    config_end: Option<String>,
     pager: Option<String>,
 }
 
@@ -715,8 +772,11 @@ struct Patterns {
     prompt_line: Regex,
     /// The privilege password question, at the end of the line.
     privilege_prompt: Option<Regex>,
-    /// The platform's error lines, for a snippet that stops at them.
+    /// The platform's error lines, for a snippet that stops at them and a
+    /// backup, which is no configuration if it begins or ends with one.
     errors: Option<Regex>,
+    /// The last line of a whole configuration (#512).
+    config_end: Option<Regex>,
     /// The platform's pager line, as the whole line being shown (#157).
     pager: Option<Regex>,
 }
@@ -744,6 +804,10 @@ impl Patterns {
             },
             errors: match &sources.errors {
                 Some(pattern) => Some(compile(pattern.clone(), "error")?),
+                None => None,
+            },
+            config_end: match &sources.config_end {
+                Some(pattern) => Some(compile(pattern.clone(), "last configuration line")?),
                 None => None,
             },
             pager: match &sources.pager {
@@ -889,7 +953,7 @@ fn retention_note(
     }
     if let (Some(days), None) = (asked.keep_days, allowed.keep_days) {
         notes.push(format!(
-            "The workspace asks to keep versions only {}: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
+            "The workspace asks to keep versions only {} after a newer one replaces them: not approved on this computer, so none was deleted by age (approve it in the host's settings).",
             plural(days, "day", "days")
         ));
     }
@@ -969,11 +1033,15 @@ impl HostRunner {
             backup: None,
             typed_secret: None,
             echo: None,
+            driven_by: None,
             at: None,
             whole_lines: false,
             watch: None,
             session: None,
             last_sent: String::new(),
+            past: PastPrompt::default(),
+            pressed_enter: false,
+            in_steps: false,
             answered_login: false,
             login_secret: None,
             logins_as_of: None,
@@ -988,7 +1056,7 @@ impl HostRunner {
         mut self,
         mut host: PlannedHost,
         (logins, index): (Arc<JobLogins>, usize),
-        room: Arc<Semaphore>,
+        place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
         let cancelled = async move {
@@ -1018,14 +1086,18 @@ impl HostRunner {
             .and_then(Console::serial_port)
             .map(str::to_string);
         let state = tokio::select! {
+            // The cancel first: it also breaks off the login that other
+            // hosts wait for, and they would end as not tried.
+            biased;
+            () = cancelled => HostState::Cancelled,
             state = async {
                 if let Some(port) = &port {
                     self.state(HostState::WaitingForPort { port: port.clone() });
                     claim = Some(self.manager.claim_serial_port(port).await);
                 }
-                match room.acquire_owned().await {
-                    Ok(room) => permit = Some(room),
-                    Err(_) => return HostState::Cancelled,
+                match place.taken().await {
+                    Some(place) => permit = Some(place),
+                    None => return HostState::Cancelled,
                 }
                 // Just before the port is opened: a terminal's session on
                 // it (one open since the claim is refused; the job's own
@@ -1055,7 +1127,6 @@ impl HostRunner {
                 }
                 self.drive(&host, &mut session, Open::Connect).await
             } => state,
-            () = cancelled => HostState::Cancelled,
         };
         let result = self.finish(host, session, state).await;
         drop(permit);
@@ -1130,7 +1201,9 @@ impl HostRunner {
         let Some(port) = console.serial_port() else {
             return;
         };
-        if self.at.is_none() {
+        // A first prompt it wrote past says too that the login is over.
+        let past = self.past.prompt(&self.text.current_line()).is_some();
+        if self.at.is_none() && !past {
             return;
         }
         let Some(command) = &console.logout else {
@@ -1147,6 +1220,16 @@ impl HostRunner {
         let Ok(patterns) = self.patterns(host) else {
             return;
         };
+        // Behind a log message: the prompt is asked for once more (#513).
+        if past && !self.in_steps {
+            let expect = if self.at.is_none() {
+                Expect::First
+            } else {
+                Expect::Change
+            };
+            let shown = self.wait_for(events, &patterns, false, expect);
+            let _ = tokio::time::timeout(PAST_PROMPT_SETTLE + LOGOUT_WAIT, shown).await;
+        }
         let line = self.text.current_line();
         let at_prompt = !line.trim().is_empty()
             && !self.pager_shown(&patterns)
@@ -1171,12 +1254,7 @@ impl HostRunner {
             self.note(console_may_be_logged_in(port, &why));
             return;
         }
-        self.last_sent = command.trim().to_string();
-        if self
-            .manager
-            .write(id, format!("{command}\r").into_bytes())
-            .is_err()
-        {
+        if !self.write_line(id, command) {
             return;
         }
         let until = Instant::now() + LOGOUT_WAIT;
@@ -1191,7 +1269,11 @@ impl HostRunner {
                 Ok(Some(_)) => {}
             }
         }
-        let after = self.text.current_line();
+        let mut after = self.text.current_line();
+        // Leaving a configuration mode logs a message after the prompt.
+        if let Some(prompt) = self.past.prompt(&after) {
+            after = prompt.to_string();
+        }
         let after = after.trim();
         let still = !after.is_empty()
             && (login_question(after)
@@ -1254,6 +1336,7 @@ impl HostRunner {
             Ok(patterns) => patterns,
             Err(reason) => return failed(reason),
         };
+        self.driven_by = Some(patterns.clone());
         self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
         if self.answered_login {
             self.login_secret = work
@@ -1265,8 +1348,8 @@ impl HostRunner {
                 .map(|password| EnableSecret::Known(password.to_string()));
         }
         self.state(HostState::Connecting);
-        if let Err(reason) = self.open(host, session, open).await {
-            return failed(reason);
+        if let Err(state) = self.open(host, session, open).await {
+            return state;
         }
         let Some((id, events)) = session.as_mut() else {
             unreachable!("opened")
@@ -1307,6 +1390,10 @@ impl HostRunner {
                         host.platform
                     ),
                     NoPrompt::Closed(reason) => {
+                        // A console whose login question was left as it was.
+                        if let held @ HostState::NotTried { .. } = gated::not_connected(&reason) {
+                            return held;
+                        }
                         format!("the session ended before the first prompt: {reason}")
                     }
                     NoPrompt::NotSent => unreachable!("nothing was sent"),
@@ -1422,6 +1509,7 @@ impl HostRunner {
             steps.line_delay,
         );
         tokio::pin!(run);
+        self.in_steps = true;
         let mut closed = None;
         let ended = loop {
             tokio::select! {
@@ -1437,10 +1525,15 @@ impl HostRunner {
                 },
             }
         };
-        let (end, at_the_end) = match ended {
+        let JobRun {
+            end,
+            at_the_end,
+            past_prompt,
+        } = match ended {
             Ok(ended) => ended,
             Err(reason) => return failed(self.hide_step_secrets(reason)),
         };
+        self.in_steps = !past_prompt;
         if matches!(end, crate::steps::RunEnd::SessionEnded { .. }) && at_the_end {
             // How it ended may come just after the run saw it.
             if closed.is_none() {
@@ -1556,10 +1649,26 @@ impl HostRunner {
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
-        if let Some(error) = only_an_error(&config) {
+        // What came after the prompt was no log message it knows, or the
+        // prompt was a line of a configuration that paused there.
+        if self.pressed_enter && config.lines().any(|line| line.trim() == prompt.trim()) {
+            return Err(format!(
+                "the device showed more after the prompt that followed {command:?}, so where the configuration ends is not known; nothing was backed up"
+            ));
+        }
+        let answer = Answer::of(&config, ignored.as_ref(), &prompt);
+        if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
                 "{command:?} showed only an error, not a configuration: {error:?}"
             ));
+        }
+        if let Some(why) = answer.not_whole(
+            &host.platform,
+            patterns.config_end.as_ref(),
+            backup.config_min_lines,
+            &super::masking_of(&host.work),
+        ) {
+            return Err(format!("{command:?} {why}; nothing was backed up"));
         }
         let Some((store, workspace)) = &self.configs else {
             unreachable!("a config backup starts only with a store and a workspace id")
@@ -1601,7 +1710,14 @@ impl HostRunner {
             platform: host.platform.clone(),
             prompt: work.prompt.clone(),
             privilege_prompt: work.privilege_prompt.clone(),
-            errors: work.error_patterns.clone(),
+            errors: match &work.backup {
+                Some(backup) => backup.error_patterns.clone(),
+                None => work.error_patterns.clone(),
+            },
+            config_end: work
+                .backup
+                .as_ref()
+                .and_then(|backup| backup.config_end.clone()),
             pager: work.pace.pager.clone(),
         })
     }
@@ -1630,7 +1746,7 @@ impl HostRunner {
         match self.send(id, events, command, patterns, Expect::Change).await {
             Ok(Shown::Prompt) => {
                 let after = self.text.current_line().trim().to_string();
-                let said = said_after(&self.output.text[start..], command);
+                let said = said_after(&self.output.text[start..], command, &before);
                 if after != before || said.is_empty() {
                     return Ok(());
                 }
@@ -1673,6 +1789,7 @@ impl HostRunner {
         if !typed.trim().is_empty() {
             self.typed_secret = Some(secret.clone());
         }
+        self.past.sent(&self.text.current_line());
         let shown = if self
             .manager
             .write(id, format!("{typed}\r").into_bytes())
@@ -1709,15 +1826,20 @@ impl HostRunner {
         patterns: &Patterns,
         expect: Expect,
     ) -> Result<Shown, NoPrompt> {
-        self.last_sent = line.trim().to_string();
-        if self
-            .manager
-            .write(id, format!("{line}\r").into_bytes())
-            .is_err()
-        {
+        if !self.write_line(id, line) {
             return Err(NoPrompt::NotSent);
         }
         self.wait_for(events, patterns, true, expect).await
+    }
+
+    /// Sends `line` and Enter; `false` if the session had ended.
+    fn write_line(&mut self, id: SessionId, line: &str) -> bool {
+        self.last_sent = line.trim().to_string();
+        self.pressed_enter = false;
+        self.past.sent(&self.text.current_line());
+        self.manager
+            .write(id, format!("{line}\r").into_bytes())
+            .is_ok()
     }
 
     /// Why the host failed when `what` (a quoted line, or a description
@@ -1738,13 +1860,13 @@ impl HostRunner {
     }
 
     /// Opens the host's session into `session` and follows it until it is
-    /// connected; why not, if it does not get there.
+    /// connected; the host's final state, if it does not get there.
     async fn open(
         &mut self,
         host: &PlannedHost,
         session: &mut Opened,
         open: Open,
-    ) -> Result<(), String> {
+    ) -> Result<(), HostState> {
         let connect = |runner: &Self, target: &SshTarget| {
             // A job never forwards the agent (#26) and never types anti-idle
             // text (#111): only a terminal the user works in does.
@@ -1762,7 +1884,7 @@ impl HostRunner {
                 }
                 None => Ok(runner.manager.open_with(target, JOB_TERMINAL_SIZE, options)),
             }
-            .map_err(|_| HOST_VAULT_LOCKED.to_string())
+            .map_err(|_| failed(HOST_VAULT_LOCKED.into()))
         };
         let Open::Channel { of } = open else {
             if let Some(console) = &host.work.console {
@@ -1791,7 +1913,7 @@ impl HostRunner {
                     self.open_options(),
                     as_of,
                 )
-                .map_err(|_| HOST_VAULT_LOCKED.to_string())?;
+                .map_err(|_| failed(HOST_VAULT_LOCKED.into()))?;
                 let (id, events) = session.insert(opened);
                 let id = *id;
                 self.connect(id, events).await?;
@@ -1800,12 +1922,14 @@ impl HostRunner {
                 if console.serial_port().is_some()
                     && self.manager.write(id, b"\r".to_vec()).is_err()
                 {
-                    return Err("the console's port closed before it could be woken".into());
+                    return Err(failed(
+                        "the console's port closed before it could be woken".into(),
+                    ));
                 }
                 return Ok(());
             }
             let Some(target) = &host.work.target else {
-                return Err("there is nothing to connect it with".into());
+                return Err(failed("there is nothing to connect it with".into()));
             };
             let (id, events) = session.insert(connect(self, target)?);
             return self.connect(*id, events).await;
@@ -1813,7 +1937,7 @@ impl HostRunner {
         let (id, mut events) = self
             .manager
             .open_channel(of, JOB_TERMINAL_SIZE)
-            .map_err(|error| format!("no second channel could be opened: {error}"))?;
+            .map_err(|error| failed(format!("no second channel could be opened: {error}")))?;
         let refused = match self.channel_ready(&mut events).await {
             Ok(()) => {
                 *session = Some((id, events));
@@ -1822,7 +1946,7 @@ impl HostRunner {
             Err(CloseReason::Failed(OpenError::ChannelRefused { reason })) => reason,
             Err(reason) => {
                 self.manager.discard(id);
-                return Err(format!("the second channel closed: {reason}"));
+                return Err(failed(format!("the second channel closed: {reason}")));
             }
         };
         self.manager.discard(id);
@@ -1833,14 +1957,17 @@ impl HostRunner {
                 !super::routes::asks_now(&target.jump_hosts, target.proxy.as_ref())
             });
         let Some(target) = target else {
-            return Err(format!(
+            return Err(failed(format!(
                 "the device refused a second channel ({refused}), and the login was typed or asked for, so a second connection would have to ask for it again"
-            ));
+            )));
         };
         let (id, events) = session.insert(connect(self, target)?);
         self.connect(*id, events)
             .await
-            .map_err(|reason| format!("the device refused a second channel ({refused}), and a second connection failed: {reason}"))
+            .map_err(|state| match state {
+                HostState::Failed { reason } => failed(format!("the device refused a second channel ({refused}), and a second connection failed: {reason}")),
+                state => state,
+            })
     }
 
     /// How its sessions are opened.
@@ -1865,17 +1992,21 @@ impl HostRunner {
         }
     }
 
-    /// Follows the session `id` until it is connected; why not, if it does
-    /// not get there. Host keys that are not trusted are refused and login
+    /// Follows the session `id` until it is connected; the host's final
+    /// state, if it does not get there. Host keys that are not trusted are refused and login
     /// questions are not answered: the host fails, naming what was asked.
-    async fn connect(&mut self, id: SessionId, events: &mut SessionEvents) -> Result<(), String> {
+    async fn connect(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+    ) -> Result<(), HostState> {
         let mut refused = None;
         loop {
             match events.next().await {
                 Some(SessionEvent::Output(bytes)) => self.take(events, &bytes),
                 Some(SessionEvent::State(SessionState::Connected)) => return Ok(()),
                 Some(SessionEvent::State(SessionState::Closed(reason))) => {
-                    return Err(refused.unwrap_or_else(|| reason.to_string()))
+                    return Err(refused.map_or_else(|| gated::not_connected(&reason), failed))
                 }
                 Some(SessionEvent::State(SessionState::Connecting)) => {}
                 Some(SessionEvent::HostKey(question)) => {
@@ -1911,7 +2042,11 @@ impl HostRunner {
                     | SessionEvent::Waiting(_)
                     | SessionEvent::SharedJumps(_),
                 ) => {}
-                None => return Err(refused.unwrap_or_else(|| "the session went away".into())),
+                None => {
+                    return Err(failed(
+                        refused.unwrap_or_else(|| "the session went away".into()),
+                    ))
+                }
             }
         }
     }
@@ -1926,6 +2061,10 @@ impl HostRunner {
     /// (counted from the last output) or, while output keeps arriving,
     /// once the command limit has passed since it started waiting. A settle
     /// longer than what is left of the command timeout ends with it.
+    ///
+    /// When the device wrote past the prompt (a console's log message) and
+    /// stays quiet for [`PAST_PROMPT_SETTLE`], it presses Enter, once, to
+    /// see the prompt again (#513).
     async fn wait_for(
         &mut self,
         events: &mut SessionEvents,
@@ -1934,9 +2073,13 @@ impl HostRunner {
         expect: Expect,
     ) -> Result<Shown, NoPrompt> {
         let started = Instant::now();
-        let limit = started + self.options.command_limit;
+        let mut limit = started + self.options.command_limit;
         let mut quiet_until = started + self.options.command_timeout;
         let mut answered = !after_input;
+        // Its login question waits for another host's login (#488): that
+        // time is not the device's.
+        let mut held_back = false;
+        let mut pressed_enter = false;
         loop {
             let deadline = quiet_until.min(limit);
             let shown = if answered {
@@ -1945,9 +2088,11 @@ impl HostRunner {
                 None
             };
             let pager = answered && shown.is_none() && self.pager_shown(patterns);
+            let past = !pressed_enter && !held_back && shown.is_none() && self.wrote_past(expect);
             let until = match shown {
                 Some((_, settle)) => (Instant::now() + settle).min(deadline),
                 None if pager => (Instant::now() + PAGER_SETTLE).min(deadline),
+                None if past => (Instant::now() + PAST_PROMPT_SETTLE).min(deadline),
                 None => deadline,
             };
             match tokio::time::timeout_at(until, events.next()).await {
@@ -1961,6 +2106,19 @@ impl HostRunner {
                         return Err(NoPrompt::NotSent);
                     }
                     self.text.clear_line();
+                    quiet_until = Instant::now() + self.options.command_timeout;
+                }
+                // At its prompt, which it wrote past.
+                Err(_) if past && Instant::now() < limit => {
+                    pressed_enter = true;
+                    self.pressed_enter = true;
+                    self.past.sent(&self.text.current_line());
+                    if self
+                        .session
+                        .is_none_or(|id| self.manager.write(id, b"\r".to_vec()).is_err())
+                    {
+                        return Err(NoPrompt::NotSent);
+                    }
                     quiet_until = Instant::now() + self.options.command_timeout;
                 }
                 // Quiet at the prompt (even if only just in time).
@@ -1984,10 +2142,23 @@ impl HostRunner {
                 Ok(Some(SessionEvent::Output(bytes))) => {
                     self.take(events, &bytes);
                     answered = true;
-                    quiet_until = Instant::now() + self.options.command_timeout;
+                    if !held_back {
+                        quiet_until = Instant::now() + self.options.command_timeout;
+                    }
                 }
                 Ok(Some(SessionEvent::State(SessionState::Closed(reason)))) => {
                     return Err(NoPrompt::Closed(reason))
+                }
+                Ok(Some(SessionEvent::Waiting(what))) => {
+                    held_back = what.is_some();
+                    let (quiet, longest) = if held_back {
+                        (LONGEST_HELD_BACK, LONGEST_HELD_BACK)
+                    } else {
+                        (self.options.command_timeout, self.options.command_limit)
+                    };
+                    let now = Instant::now();
+                    quiet_until = now + quiet;
+                    limit = now + longest;
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(NoPrompt::Closed(CloseReason::ClosedLocally)),
@@ -2003,6 +2174,14 @@ impl HostRunner {
             pager.is_match(&line)
                 && (self.last_sent.is_empty() || !line.trim().ends_with(&self.last_sent))
         })
+    }
+
+    /// Whether the device wrote past the prompt a wait for `expect` is for
+    /// (#513), so that it may be at it with nothing on its last line.
+    fn wrote_past(&self, expect: Expect) -> bool {
+        self.past
+            .prompt(&self.text.current_line())
+            .is_some_and(|prompt| expect != Expect::Only || self.at.as_deref() == Some(prompt))
     }
 
     /// What `line`, the line being shown, is (the prompt, or the privilege
@@ -2064,6 +2243,16 @@ impl HostRunner {
             let prompt = self.at.as_deref().unwrap_or("");
             watch.lines(&lines, prompt);
         }
+        // Another prompt than the last is told by a pattern that matches
+        // whole prompt lines only.
+        let at = self.at.as_deref();
+        let pattern = self
+            .driven_by
+            .as_ref()
+            .filter(|_| at.is_none() || self.whole_lines);
+        self.past.completed(&lines, at, |line| {
+            pattern.is_some_and(|patterns| patterns.prompt_line.is_match(line))
+        });
         self.add_output(lines);
     }
 
@@ -2256,10 +2445,11 @@ impl Echo {
 
 /// The configuration in `shown`, the plain-text output of `command` typed
 /// at `prompt`: without the echo (the first line, if it is the prompt and
-/// the command), without blank lines at either end, and without the lines
-/// at its end that match the `ignored` lines pattern (the first lines of a
-/// prompt of several, such as SR Linux's `--{ running }--[  ]--`); every
-/// line ends with a line break.
+/// the command), without a prompt that log messages came after and those
+/// ([`cut_past_prompt`]), without blank lines at either end, and without the
+/// lines at its end that match the `ignored` lines pattern (the first lines
+/// of a prompt of several, such as SR Linux's `--{ running }--[  ]--`);
+/// every line ends with a line break.
 fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex>) -> String {
     let mut lines = crate::diff::lines(shown);
     if lines.first().is_some_and(|echo| {
@@ -2268,6 +2458,7 @@ fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex
     }) {
         lines.remove(0);
     }
+    cut_past_prompt(&mut lines, prompt, ignored);
     while lines.first().is_some_and(|line| line.trim().is_empty()) {
         lines.remove(0);
     }
@@ -2279,10 +2470,37 @@ fn config_shown(shown: &str, prompt: &str, command: &str, ignored: Option<&Regex
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
+/// Cuts `lines`, the answer to a command, at a prompt the device wrote past
+/// (#513): the first line that is `prompt` with nothing after it but log
+/// messages, the prompt again, and blank and `ignored` lines. Anything else
+/// after it may still be the answer, which is never cut short.
+fn cut_past_prompt(lines: &mut Vec<&str>, prompt: &str, ignored: Option<&Regex>) {
+    let prompt = prompt.trim();
+    if prompt.is_empty() {
+        return;
+    }
+    let answer = lines
+        .iter()
+        .rposition(|line| {
+            !(line.trim().is_empty()
+                || line.trim() == prompt
+                || log_message(line)
+                || ignored.is_some_and(|ignored| ignored.is_match(line)))
+        })
+        .map_or(0, |last| last + 1);
+    if let Some(at) = lines[answer..]
+        .iter()
+        .position(|line| line.trim() == prompt)
+    {
+        lines.truncate(answer + at);
+    }
+}
+
 /// What the device said in `shown`, the plain-text output (complete lines)
-/// after `command` was typed: its lines without the echo (a first line
-/// ending with the command) and without blank ones, joined by spaces.
-fn said_after(shown: &str, command: &str) -> String {
+/// after `command` was typed at `prompt`: its lines without the echo (a
+/// first line ending with the command), without a prompt it wrote past
+/// ([`cut_past_prompt`]) and without blank ones, joined by spaces.
+fn said_after(shown: &str, command: &str, prompt: &str) -> String {
     let mut lines = crate::diff::lines(shown);
     if lines
         .first()
@@ -2290,6 +2508,7 @@ fn said_after(shown: &str, command: &str) -> String {
     {
         lines.remove(0);
     }
+    cut_past_prompt(&mut lines, prompt, None);
     lines
         .iter()
         .map(|line| line.trim())
@@ -2298,24 +2517,105 @@ fn said_after(shown: &str, command: &str) -> String {
         .join(" ")
 }
 
-/// The device's error, when `config` (what the show-config command showed)
-/// is nothing but one: every line a `%` message, or the `^` marker IOS
-/// puts above one. Such a text is never a configuration.
-fn only_an_error(config: &str) -> Option<String> {
-    let lines: Vec<&str> = config
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let messages: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|line| line.starts_with('%'))
-        .collect();
-    let all = lines
-        .iter()
-        .all(|line| line.starts_with('%') || line.chars().all(|c| c == '^'));
-    (all && !messages.is_empty()).then(|| messages.join(" "))
+/// The lines of what the show-config command showed that count when asking
+/// whether it is a configuration (#512): trimmed, without blank and ignored
+/// ones (the time and load some devices put above every answer), and without
+/// the log messages a device showed after it (a console logs to itself, and
+/// holds a message back until the output ends) with the prompt drawn again.
+struct Answer<'a> {
+    lines: Vec<&'a str>,
+    /// With those log messages: every line is a `%` message.
+    all_messages: Option<String>,
+}
+
+impl<'a> Answer<'a> {
+    /// An answer of at most this many lines and bytes is quoted in the
+    /// reason it is refused for, the secrets the app knows masked: any
+    /// longer, it is likelier a configuration than a message.
+    const QUOTED: (usize, usize) = (3, 200);
+
+    fn of(config: &'a str, ignored: Option<&Regex>, prompt: &str) -> Self {
+        let mut lines: Vec<&str> = config
+            .lines()
+            .filter(|line| !ignored.is_some_and(|ignored| ignored.is_match(line)))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let said = || lines.iter().filter(|line| !is_marker(line)).copied();
+        let all_messages = (said().next().is_some() && said().all(|line| line.starts_with('%')))
+            .then(|| said().collect::<Vec<_>>().join(" "));
+        while lines
+            .last()
+            .is_some_and(|line| *line == prompt.trim() || log_message(line))
+        {
+            lines.pop();
+        }
+        Self {
+            lines,
+            all_messages,
+        }
+    }
+
+    /// The device's error, when the answer is one: every line a `%`
+    /// message, or the `^` marker devices put above one; or its first or
+    /// last line (markers aside) one the platform's error patterns
+    /// (`errors`) match. A line further in is never taken for an error: a
+    /// banner may hold any text.
+    fn refusal(&self, errors: Option<&Regex>) -> Option<String> {
+        if let Some(messages) = &self.all_messages {
+            return Some(messages.clone());
+        }
+        let mut said = self.lines.iter().filter(|line| !is_marker(line));
+        let first = said.next()?;
+        [first, said.next_back().unwrap_or(first)]
+            .into_iter()
+            .find(|line| errors.is_some_and(|errors| errors.is_match(line)))
+            .map(|line| line.to_string())
+    }
+
+    /// Why the answer is no whole configuration of `platform`, if it is not
+    /// (follows the command): its last line is not one `end` matches, or it
+    /// has fewer than `least` lines.
+    fn not_whole(
+        &self,
+        platform: &str,
+        end: Option<&Regex>,
+        least: Option<usize>,
+        masking: &MaskRules,
+    ) -> Option<String> {
+        let count = self.lines.len();
+        let text = self.lines.join("\n");
+        let showed = match count {
+            0 => return Some("showed no line of a configuration".to_string()),
+            1 => "showed 1 line".to_string(),
+            _ => format!("showed {count} lines"),
+        };
+        let showed = if count <= Self::QUOTED.0 && text.len() <= Self::QUOTED.1 {
+            let masked = crate::configs::mask_config(&text, masking).text;
+            format!("showed only {:?}", masked.trim().replace('\n', " "))
+        } else {
+            showed
+        };
+        if let Some(end) = end {
+            if !self.lines.last().is_some_and(|last| end.is_match(last)) {
+                return Some(format!(
+                    "{showed} and stopped before the end of the configuration: the last line of one matches {:?} (config_end of the platform {platform})",
+                    end.as_str()
+                ));
+            }
+        }
+        if let Some(least) = least.filter(|least| count < *least) {
+            return Some(format!(
+                "{showed}: a configuration has at least {least} lines (config_min_lines of the platform {platform})"
+            ));
+        }
+        None
+    }
+}
+
+/// Whether `line` is the `^` marker that points at a refused word.
+fn is_marker(line: &str) -> bool {
+    line.chars().all(|c| c == '^')
 }
 
 /// Why a host stopped at the line `found`, which the device printed after

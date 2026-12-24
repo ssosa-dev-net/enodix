@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { otherWays, ownWayBlocked, throughJumpHost } from "./ways";
 import type { EffectiveSettings } from "./workspace";
+import { rootAt } from "../test/workspace";
 
 function settings(
   protocol: string,
@@ -38,16 +39,41 @@ describe("the host's own way in", () => {
 
 describe("which tabs name the host's jump host in their header", () => {
   it("the system ssh tab does, as SSH, telnet and raw (#129)", () => {
-    expect(throughJumpHost({ kind: "systemSsh", id: "r1.yaml" })).toBe(true);
-    expect(throughJumpHost({ kind: "telnet", id: "r1.yaml" })).toBe(true);
-    expect(throughJumpHost({ kind: "raw", id: "r1.yaml" })).toBe(true);
     expect(
-      throughJumpHost({ kind: "host", id: "r1.yaml", credentials: null }),
+      throughJumpHost({
+        kind: "systemSsh",
+        workspace: rootAt("/ws"),
+        id: "r1.yaml",
+      }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({
+        kind: "telnet",
+        workspace: rootAt("/ws"),
+        id: "r1.yaml",
+      }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({ kind: "raw", workspace: rootAt("/ws"), id: "r1.yaml" }),
+    ).toBe(true);
+    expect(
+      throughJumpHost({
+        kind: "host",
+        workspace: rootAt("/ws"),
+        id: "r1.yaml",
+        credentials: null,
+      }),
     ).toBe(true);
   });
 
   it("serial and a local shell do not", () => {
-    expect(throughJumpHost({ kind: "serial", id: "r1.yaml" })).toBe(false);
+    expect(
+      throughJumpHost({
+        kind: "serial",
+        workspace: rootAt("/ws"),
+        id: "r1.yaml",
+      }),
+    ).toBe(false);
     expect(throughJumpHost({ kind: "local", shell: null })).toBe(false);
   });
 });

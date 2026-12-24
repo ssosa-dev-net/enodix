@@ -61,7 +61,10 @@ it, and the terminals in tabs and split panes.
   notice, the script session cards, the vault card and the restore bar's
   card are laid out in one
   column, one above the other, so none covers another at any window width.
-  The column scrolls when they outgrow the window.
+  The column scrolls when they outgrow the window. After a switch to
+  another workspace, one says what closed with the one you left, if
+  something did (see
+  [Switching workspaces](inventory.md#opening-creating-and-switching-workspaces)).
 - **Command window** (under the terminals, over the button bar; Ctrl+Shift+Y
   or "Command window" in the palette): a field for a line, or several, written
   and corrected before it is sent, and where it goes: **This session**, the
@@ -98,7 +101,10 @@ it, and the terminals in tabs and split panes.
   file…, Back up configs, Fill in from devices), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
-  menu has Connect to all hosts. A plain
+  menu has Connect to all hosts. Of the hosts opened in one go, one tries
+  a stored password first, and the tabs of the others say so while they
+  wait; if it is refused, they close as not tried, or leave a telnet or
+  serial login to you ([Logins](sessions.md#logins)). A plain
   click, a drag, a right-click on another row or another workspace ends
   the selection; a host removed from the workspace leaves it. Folders are
   not part of it: Ctrl or Shift on a folder is a plain click.
@@ -122,7 +128,7 @@ it, and the terminals in tabs and split panes.
   prompts seen; the header then shows **Recording** with **Stop**, which
   opens the steps as a new unsaved snippet in a snippet tab, and
   **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
-  shows **Forwarding n**; clicking it lists every open forward of every
+  shows **Forwarding n** (**Forwards waiting** while a remote one waits for the device and none is open, **Forwards not open** when none is and one failed); clicking it lists every open forward of every
   session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
@@ -146,6 +152,8 @@ it, and the terminals in tabs and split panes.
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
+  **Job runs** there says after how many days job runs are deleted
+  ([Deleting old runs](jobs.md#deleting-old-runs)).
   Preferences also holds **Approvals on this computer**: what you allowed
   for good, each with **Take back**, and **Take all back…**
   ([Taking an approval back](sessions.md#taking-an-approval-back)).
@@ -171,6 +179,12 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **Not tried** (a job's results, a past run): the hosts that were sent
+  nothing because another one refused the password, each with which one.
+  **Go on anyway…** above the list opens a pre-flight of only those hosts
+  with **Go on anyway if a host refuses the password** ticked, the same box
+  that any pre-flight of several hosts has
+  ([Jobs](jobs.md#a-wrong-password)).
 - **Schedules** (the Jobs view, under Saved jobs): the workspace's
   schedules on this computer, each with what it runs, when, when it is
   next due and how its last run went (click it to open that run); **New…**
@@ -279,7 +293,9 @@ it, and the terminals in tabs and split panes.
   Closing the window while its Files tabs have transfers running or text
   edited and not saved asks too (with only those to ask about, "Close this
   window?" with Cancel and Close). Switching workspace closes the Files tabs
-  of session windows. Its
+  of session windows, and "Files" on a session kept from another workspace
+  opens nothing: it says which workspace to open in the main window first.
+  Its
   title names the session of its active tab. Duplicate there opens the
   new session beside the original, in that window. "Dock back" (its
   menu, Ctrl+Shift+N) returns one session to a tab of the main window;

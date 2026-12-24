@@ -53,13 +53,16 @@ use crate::template::{MissingVariables, Variables};
 mod bulk;
 mod buttons;
 pub(crate) mod depth;
+mod discard;
 mod filters;
 mod highlights;
 mod identity;
 pub(crate) mod import;
+mod in_place;
 mod jobs;
 mod jumps;
 mod kind;
+mod made_for;
 mod moves;
 mod no_replace;
 mod patterns;
@@ -72,6 +75,7 @@ mod settings;
 mod snippets;
 mod watch;
 mod web_links;
+mod written;
 
 use crate::paste::PasteSafety;
 pub use bulk::{
@@ -79,6 +83,7 @@ pub use bulk::{
     SettingWritten, CONNECT_ASK_ABOVE,
 };
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
+pub use discard::FolderContents;
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
 pub(crate) use identity::read_workspace_id;
@@ -86,6 +91,7 @@ pub use identity::{workspace_id_at, WORKSPACE_FILE};
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
 pub use jumps::JumpChainError;
 pub use kind::{folder_kind, FolderKind};
+pub use made_for::{MadeFor, NotItsWorkspace};
 pub use moves::{HostMove, Moved};
 pub use platforms::PLATFORMS_FILE;
 pub use reach::Unavailable;
@@ -94,8 +100,8 @@ pub use scripts::{ScriptError, SCRIPT_EXTENSION};
 use search::SearchIndex;
 pub use search::{FieldMatch, FilterView, SearchHit, SearchResults};
 use settings::{
-    apply_settings, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN, ANTI_IDLE,
-    ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BREAK_SEQUENCE, BUTTONS,
+    apply_settings, folder_settings_read, settings_read, Level, AGENT_FORWARDING, ANSWER_LOGIN,
+    ANTI_IDLE, ANTI_IDLE_SEND, AUTO_RECONNECT, BACKSPACE, BACKUP_ON_LOGIN, BREAK_SEQUENCE, BUTTONS,
     CONNECT_TIMEOUT, CREDENTIAL_PROFILE, DELETE_KEY, ENCODING, ENTER_ENABLE, ENTER_SENDS,
     ENVIRONMENT, FORWARDS, JUMP_HOST, KEEPALIVE, KEEPALIVE_MAX, LEGACY_CRYPTO, LOCAL_ECHO, LOGGING,
     LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY,
@@ -114,6 +120,7 @@ pub use settings::{
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
 pub use web_links::{web_url, HostWebLink, WebLinkError};
+use written::{plain, scalar_text};
 
 /// The settings file a directory may hold: its description, tags and
 /// inherited settings.
@@ -295,6 +302,10 @@ pub struct Workspace {
     outside_pending: bool,
     /// See [`Workspace::set_unwatched`].
     unwatched: bool,
+    /// See [`Workspace::set_recycle_bin`].
+    recycle_bin: bool,
+    /// See [`Workspace::letting_comments_go`].
+    comments_let_go: Vec<LostComments>,
 }
 
 /// Where each folder and host sits in the tree, so that finding one by its
@@ -732,7 +743,8 @@ impl ResolvedHost {
     }
 }
 
-/// A file that could not be loaded, and why.
+/// A file that could not be loaded, or something in it that could not be
+/// used, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     /// The file (or directory) relative to the workspace root, `/`-separated.
@@ -779,9 +791,17 @@ pub enum EditError {
     /// written. Once the workspace is reloaded the edit can be made again.
     #[error("{file} {how} outside the app since it was loaded, so the edit was not saved over it; it shows as it is now once reloaded")]
     ChangedOutside { file: String, how: &'static str },
-    /// Deleting the folder would delete hosts, and that was not confirmed.
-    #[error("{folder} contains {hosts} {}", if *.hosts == 1 { "host" } else { "hosts" })]
-    FolderHasHosts { folder: String, hosts: usize },
+    /// Deleting the folder would delete the files in it, and that was not
+    /// confirmed.
+    #[error("{folder} holds {contents}")]
+    FolderNotEmpty {
+        folder: String,
+        contents: FolderContents,
+    },
+    /// The save would remove comments from these files, and nobody said that
+    /// they may go ([`Workspace::letting_comments_go`]): nothing is written.
+    #[error("{}", loses_comments(.0))]
+    LosesComments(Vec<LostComments>),
     /// The file system refused.
     #[error("cannot write {file}: {source}")]
     Io {
@@ -789,6 +809,26 @@ pub enum EditError {
         #[source]
         source: io::Error,
     },
+}
+
+/// The comments a save would remove from a file (#533).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostComments {
+    /// The file, from the workspace's root.
+    pub file: String,
+    /// Each from its `#` on, in the order of the file.
+    pub comments: Vec<String>,
+}
+
+fn loses_comments(lost: &[LostComments]) -> String {
+    let what = match lost {
+        [LostComments { file, comments }] => match comments.as_slice() {
+            [comment] => format!("the comment \"{comment}\" from {file}"),
+            comments => format!("{} comments from {file}", comments.len()),
+        },
+        files => format!("comments from {} files", files.len()),
+    };
+    format!("this would remove {what}, so nothing was saved")
 }
 
 /// An empty name is said plainly, not quoted as `""` (#116).
@@ -813,14 +853,15 @@ pub(crate) struct PlatformSave {
     pub(crate) replaced: Vec<Option<ListedPlatform>>,
 }
 
-/// Whether deleting a folder may delete the hosts inside it.
+/// Whether deleting a folder may delete the files inside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FolderDeletion {
-    /// Refuse with [`EditError::FolderHasHosts`] if it holds any host.
-    IfNoHosts,
+    /// Refuse with [`EditError::FolderNotEmpty`] if it holds any file but
+    /// folder settings (and the empty `.gitkeep` that keeps a folder in git).
+    IfEmpty,
     /// The user confirmed: delete it with everything in it.
-    IncludingHosts,
+    WithContents,
 }
 
 /// Refuses a workspace root that is not there, is a file or cannot be
@@ -860,6 +901,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
+        problems.extend(crate::import::netbox::shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -890,6 +932,8 @@ impl Workspace {
             unavailable: None,
             outside_pending: false,
             unwatched: false,
+            recycle_bin: false,
+            comments_let_go: Vec::new(),
         })
     }
 
@@ -1604,9 +1648,21 @@ impl Workspace {
         Err(ExpandError::Missing(MissingVariables { names }))
     }
 
-    /// Files that could not be loaded, ordered by path.
+    /// Files that could not be loaded, or not whole, and hosts that carry the
+    /// device id of another (#534), ordered by path.
     pub fn problems(&self) -> &[Problem] {
         &self.problems
+    }
+
+    /// The [`Self::problems`] of folder settings files, each with the path
+    /// of its folder: what they should set for the hosts below is not, or
+    /// not all, in effect (#514).
+    pub(crate) fn folder_problems(&self) -> impl Iterator<Item = (&str, &Problem)> {
+        self.problems.iter().filter_map(|problem| {
+            let (folder, file_name) = split_path(&problem.file);
+            (file_name == FOLDER_SETTINGS_FILE || is_misnamed_folder_file(file_name))
+                .then_some((folder, problem))
+        })
     }
 
     /// The host with this id, if the workspace has it.
@@ -1733,17 +1789,23 @@ impl Workspace {
     }
 
     /// Deletes the folder at `path` and everything in it, files the app does
-    /// not show included. A folder holding hosts is only deleted with
-    /// [`FolderDeletion::IncludingHosts`].
+    /// not show included, to the recycle bin if so set
+    /// ([`Self::set_recycle_bin`]). A folder holding any file but folder
+    /// settings is only deleted with [`FolderDeletion::WithContents`]: hosts
+    /// that could not be read, or a folder of scripts, are not in the tree
+    /// (#516).
     pub fn delete_folder(&mut self, path: &str, deletion: FolderDeletion) -> Result<(), EditError> {
-        let hosts = self.existing_subfolder(path, "deleted")?.host_count();
-        if hosts > 0 && deletion == FolderDeletion::IfNoHosts {
-            return Err(EditError::FolderHasHosts {
-                folder: path.to_string(),
-                hosts,
-            });
+        self.existing_subfolder(path, "deleted")?;
+        if deletion == FolderDeletion::IfEmpty {
+            let contents = self.folder_contents(path)?;
+            if !contents.nothing_to_lose {
+                return Err(EditError::FolderNotEmpty {
+                    folder: path.to_string(),
+                    contents,
+                });
+            }
         }
-        fs::remove_dir_all(self.root.join(path)).map_err(io_error(path))?;
+        self.discard_one(path)?;
         self.reload()
     }
 
@@ -1809,7 +1871,7 @@ impl Workspace {
 
     /// Changes the mapping in `file` (relative to the root; a missing file
     /// is an empty mapping): it is written if the change made a difference,
-    /// and removed if left empty.
+    /// and removed if nothing is left in it, comments included.
     fn edit_file(
         &mut self,
         file: String,
@@ -1826,17 +1888,89 @@ impl Workspace {
         };
         let mut document = original.clone();
         change(&mut document)?;
-        if document == original {
+        if in_place::same(&document, &original) {
             return Ok(());
         }
-        if document.is_empty() {
-            if full.exists() {
-                fs::remove_file(&full).map_err(io_error(&file))?;
-            }
-        } else {
-            write_mapping(&self.root, &file, &document)?;
-        }
+        self.write_mapping(&file, &document)?;
         self.reload()
+    }
+
+    /// Writes `document` to `file` (relative to the root). Of a file that is
+    /// there, only the lines that hold what differs are changed
+    /// ([`in_place`], #533); a file that says nothing after that is removed.
+    /// Refuses with [`EditError::LosesComments`] if a comment would go that
+    /// may not.
+    fn write_mapping(&self, file: &str, document: &Mapping) -> Result<(), EditError> {
+        let Some(new) = self.rewritten(file, document)? else {
+            return new_mapping(&self.root, file, document, Put::Replace);
+        };
+        if !self.may_go(&new) {
+            return Err(EditError::LosesComments(vec![new.loss]));
+        }
+        if document.is_empty() && !new.has_comments {
+            return fs::remove_file(self.root.join(file)).map_err(io_error(file));
+        }
+        write_text(&self.root, file, &new.text)
+    }
+
+    /// The text `file` gets to hold `document`; `None` if it is not there.
+    fn rewritten(&self, file: &str, document: &Mapping) -> Result<Option<NewText>, EditError> {
+        let text = match fs::read_to_string(self.root.join(file)) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(file)(error)),
+        };
+        let new = in_place::rewrite(&text, document).map_err(|message| {
+            EditError::Invalid(format!("{file} cannot be updated: {message}"))
+        })?;
+        Ok(Some(NewText {
+            has_comments: new.has_comments(),
+            text: new.text,
+            loss: LostComments {
+                file: file.to_string(),
+                comments: new.lost,
+            },
+        }))
+    }
+
+    /// Whether every comment `new` leaves out may go.
+    fn may_go(&self, new: &NewText) -> bool {
+        let LostComments { file, comments } = &new.loss;
+        let mut allowed: HashMap<&str, usize> = HashMap::new();
+        let let_go = self.comments_let_go.iter();
+        for comment in let_go
+            .filter(|let_go| let_go.file == *file)
+            .flat_map(|let_go| &let_go.comments)
+        {
+            *allowed.entry(comment).or_default() += 1;
+        }
+        comments
+            .iter()
+            .all(|comment| match allowed.get_mut(comment.as_str()) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    true
+                }
+                _ => false,
+            })
+    }
+
+    /// Makes `edit`, which was refused with [`EditError::LosesComments`],
+    /// again, now that the user lets the comments go that it named (`lost`).
+    /// That counts for these comments of these files and for this edit only,
+    /// whether it is made or refused.
+    ///
+    /// The edit must be the one that was refused, on the workspace as it was
+    /// then: who asks the user in between compares [`Self::revision`].
+    pub fn letting_comments_go<T>(
+        &mut self,
+        lost: Vec<LostComments>,
+        edit: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.comments_let_go = lost;
+        let result = edit(self);
+        self.comments_let_go.clear();
+        result
     }
 
     /// Creates host `name` with its management address in the folder at
@@ -1869,7 +2003,7 @@ impl Workspace {
         let mut document = Mapping::new();
         document.insert(ADDRESS.into(), address.into());
         apply_settings(&mut document, &Settings::default(), settings, set_key)?;
-        write_mapping(&self.root, &file, &document)?;
+        self.write_mapping(&file, &document)?;
         self.reload()?;
         Ok(HostId::new(file))
     }
@@ -1901,7 +2035,7 @@ impl Workspace {
         if rewrites_name {
             let mut document = host.document;
             document.insert(NAME.into(), name.into());
-            write_mapping(&self.root, id.as_str(), &document)?;
+            self.write_mapping(id.as_str(), &document)?;
         }
         if new_id != *id {
             if let Err(error) =
@@ -1948,10 +2082,11 @@ impl Workspace {
         moved
     }
 
-    /// Deletes the host `id`'s file.
+    /// Deletes the host `id`'s file, to the recycle bin if so set
+    /// ([`Self::set_recycle_bin`]).
     pub fn delete_host(&mut self, id: &HostId) -> Result<(), EditError> {
         self.existing_host(id)?;
-        fs::remove_file(self.root.join(id.as_str())).map_err(io_error(id.as_str()))?;
+        self.discard_one(id.as_str())?;
         self.reload()
     }
 
@@ -1960,9 +2095,11 @@ impl Workspace {
     ///
     /// Text is trimmed and blank text clears a field; blank and repeated
     /// tags and empty custom rows are dropped. Keys of the file that the
-    /// host does not model are kept, in their original order, and unchanged
-    /// fields keep their exact value; comments are not kept. If nothing
-    /// changed, the file is not touched at all.
+    /// host does not model are kept, and only the lines of the fields that
+    /// changed are written (#533): the comments, blank lines and quotes of
+    /// the rest stay. If nothing changed, the file is not touched at all. A
+    /// save that would remove a comment is refused until it may go
+    /// ([`EditError::LosesComments`]).
     ///
     /// A file changed, broken or removed outside the app since it was loaded
     /// is not written over ([`EditError::ChangedOutside`]).
@@ -1975,11 +2112,11 @@ impl Workspace {
     pub fn write_host(&mut self, host: &Host) -> Result<(), EditError> {
         let current = self.existing_host(&host.id)?;
         let document = updated_document(current, host)?;
-        if document == current.document {
+        if in_place::same(&document, &current.document) {
             return Ok(());
         }
         self.unchanged_on_disk(current)?;
-        write_mapping(&self.root, host.id.as_str(), &document)?;
+        self.write_mapping(host.id.as_str(), &document)?;
         // Changes from outside that are reported but not yet read, or that
         // nothing reports, must not be left out by taking in this one file:
         // the whole workspace is read again, with them.
@@ -2084,7 +2221,7 @@ impl Workspace {
             return Err(changed("was removed or moved"));
         }
         match read_mapping(&path) {
-            Ok(document) if document == host.document => Ok(()),
+            Ok(document) if in_place::same(&document, &host.document) => Ok(()),
             Ok(_) => Err(changed("was changed")),
             Err(_) => Err(changed("was changed and cannot be read now")),
         }
@@ -2107,7 +2244,7 @@ impl Workspace {
             && changed.iter().all(|file| {
                 self.host(&HostId::new(file.as_str())).is_some_and(|host| {
                     read_mapping(&self.root.join(file))
-                        .is_ok_and(|document| document == host.document)
+                        .is_ok_and(|document| in_place::same(&document, &host.document))
                 })
             })
     }
@@ -2174,6 +2311,10 @@ impl Workspace {
             || fresh.problems != self.problems;
         if changed {
             self.replace_with(fresh);
+        } else {
+            // The order of the keys in a host's file may differ all the same,
+            // and a save compares it.
+            self.tree = fresh.tree;
         }
         // `fresh` was loaded after the changes noted: they are read.
         self.outside_pending = false;
@@ -2193,9 +2334,14 @@ impl Workspace {
     fn replace_with(&mut self, fresh: Self) {
         let revision = self.revision + 1;
         let unwatched = self.unwatched;
+        let recycle_bin = self.recycle_bin;
+        // An edit may read what it wrote and go on.
+        let comments_let_go = std::mem::take(&mut self.comments_let_go);
         *self = Self {
             revision,
             unwatched,
+            recycle_bin,
+            comments_let_go,
             ..fresh
         };
     }
@@ -2485,13 +2631,18 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
     }
 
     let tags = clean_tags(&edit.tags);
-    if tags != current.tags {
+    // Only trimming them is not an edit of the user's.
+    if edit.tags != current.tags && tags != current.tags {
         write_tags(&mut document, tags, set_key);
     }
 
     let mut custom: Vec<CustomField> = Vec::new();
     for field in &edit.custom {
-        let field = CustomField::new(field.key.trim(), field.value.trim());
+        let field = if current.custom.contains(field) {
+            field.clone()
+        } else {
+            CustomField::new(field.key.trim(), field.value.trim())
+        };
         if field.key.is_empty() {
             if field.value.is_empty() {
                 continue;
@@ -2516,13 +2667,17 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
             let mapping = custom
                 .into_iter()
                 .map(|field| {
+                    // By its text: a name written as a number is one too.
+                    let entry = old
+                        .into_iter()
+                        .flatten()
+                        .find(|(key, _)| scalar_text(key).as_ref() == Some(&field.key));
                     let unchanged = current.custom.contains(&field);
-                    let value = old
-                        .filter(|_| unchanged)
-                        .and_then(|old| old.get(field.key.as_str()))
-                        .cloned()
-                        .unwrap_or_else(|| field.value.into());
-                    (field.key.into(), value)
+                    match entry {
+                        Some((key, value)) if unchanged => (key.clone(), value.clone()),
+                        Some((key, _)) => (key.clone(), field.value.into()),
+                        None => (field.key.into(), field.value.into()),
+                    }
                 })
                 .collect();
             set_key(&mut document, CUSTOM, Value::Mapping(mapping));
@@ -2544,12 +2699,23 @@ fn clean_tags(tags: &[String]) -> Vec<String> {
     clean
 }
 
-/// Writes `tags`, or removes the key if there are none.
+/// Writes `tags`, or removes the key if there are none. A tag that was there
+/// keeps its form.
 fn write_tags(document: &mut Mapping, tags: Vec<String>, set: fn(&mut Mapping, &str, Value)) {
     if tags.is_empty() {
         document.shift_remove(TAGS);
     } else {
-        let list = tags.into_iter().map(Value::from).collect();
+        let old = document.get(TAGS).and_then(Value::as_sequence);
+        let list = tags
+            .into_iter()
+            .map(|tag| {
+                old.into_iter()
+                    .flatten()
+                    .find(|item| scalar_text(item).as_ref() == Some(&tag))
+                    .cloned()
+                    .unwrap_or_else(|| tag.into())
+            })
+            .collect();
         set(document, TAGS, Value::Sequence(list));
     }
 }
@@ -2596,17 +2762,18 @@ fn set_key_in(document: &mut Mapping, key: &str, value: Value, order: &[&str]) {
     *document = entries.into_iter().collect();
 }
 
-/// Writes a YAML mapping to `file` (relative to `root`): beside the file
-/// first, then over it, so a failure never leaves a half-written file.
-fn write_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
-    put_mapping(root, file, document, Put::Replace)
+/// What a file that is there gets instead of its text.
+struct NewText {
+    text: String,
+    has_comments: bool,
+    loss: LostComments,
 }
 
-/// [`write_mapping`] for a new file: put in place only if nothing is at
-/// `file` yet, else an [`io::ErrorKind::AlreadyExists`] error and nothing
-/// written (#412). Imports create hosts this way.
+/// Writes a YAML mapping to a new `file` (relative to `root`): put in place
+/// only if nothing is there yet, else an [`io::ErrorKind::AlreadyExists`]
+/// error and nothing written (#412). Imports create hosts this way.
 fn create_mapping(root: &Path, file: &str, document: &Mapping) -> Result<(), EditError> {
-    put_mapping(root, file, document, Put::New)
+    new_mapping(root, file, document, Put::New)
 }
 
 /// How a file written beside its target is put in place.
@@ -2618,8 +2785,8 @@ enum Put {
     New,
 }
 
-fn put_mapping(root: &Path, file: &str, document: &Mapping, put: Put) -> Result<(), EditError> {
-    let text = serde_norway::to_string(document).map_err(|error| EditError::Io {
+fn new_mapping(root: &Path, file: &str, document: &Mapping, put: Put) -> Result<(), EditError> {
+    let text = written::to_text(document).map_err(|error| EditError::Io {
         file: file.to_string(),
         source: io::Error::other(error),
     })?;
@@ -2877,23 +3044,17 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             let child = load_folder(&entry.path(), entry_name, entry_path, problems);
             folder.folders.push(child);
         } else if entry_name == FOLDER_SETTINGS_FILE {
-            match read_mapping(&entry.path()).and_then(|document| {
-                Ok((
-                    optional_text(&document, DESCRIPTION)?,
-                    read_tags(&document)?,
-                    settings_read(&document)?,
-                ))
-            }) {
-                Ok((description, tags, (settings, dropped))) => {
-                    folder.description = description;
-                    folder.tags = tags;
-                    folder.settings = settings;
-                    for message in dropped {
-                        problems.push(problem(&entry_path, message));
-                    }
-                }
-                Err(message) => problems.push(problem(&entry_path, message)),
+            for message in read_folder_file(&entry.path(), &mut folder) {
+                problems.push(problem(&entry_path, message));
             }
+        } else if is_misnamed_folder_file(&entry_name) {
+            problems.push(problem(
+                &entry_path,
+                format!(
+                    "a folder's settings are only read from `{FOLDER_SETTINGS_FILE}`: nothing in \
+                     this file counts until it has that name"
+                ),
+            ));
         } else if entry_name.starts_with('_') {
             // Reserved for workspace-wide definitions.
         } else if let Some(stem) = yaml_stem(&entry_name) {
@@ -2917,6 +3078,43 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
         .sort_by(|a, b| by_name(&a.name, &b.name).then_with(|| a.id.cmp(&b.id)));
     two_forms_of_one_name(&folder, problems);
     folder
+}
+
+/// Reads the folder settings file at `path` into `folder`; returns what is
+/// wrong with it. Each key counts by itself: one that cannot be used is
+/// left out alone (#514). A file that cannot be read at all may have said
+/// anything, so the hosts below count as production.
+fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
+    let document = match read_mapping(path) {
+        Ok(document) => document,
+        Err(message) => {
+            folder.settings.unusable_environment = true;
+            return vec![format!(
+                "{message}; none of its settings count, and {}",
+                settings::COUNTS_AS_PRODUCTION
+            )];
+        }
+    };
+    let mut problems = Vec::new();
+    folder.description = optional_text(&document, DESCRIPTION).unwrap_or_else(|message| {
+        problems.push(settings::left_out(&message));
+        None
+    });
+    folder.tags = read_tags(&document).unwrap_or_else(|message| {
+        problems.push(settings::left_out(&message));
+        Vec::new()
+    });
+    let (settings, unusable) = folder_settings_read(&document);
+    folder.settings = settings;
+    problems.extend(unusable);
+    problems
+}
+
+/// Whether `file_name` was meant as a folder settings file but is not read
+/// as one: `_folder.yml`, or another case.
+fn is_misnamed_folder_file(file_name: &str) -> bool {
+    file_name != FOLDER_SETTINGS_FILE
+        && yaml_stem(file_name).is_some_and(|stem| stem.eq_ignore_ascii_case("_folder"))
 }
 
 /// Adds a problem for each host file and folder of `folder` whose name is
@@ -2972,12 +3170,19 @@ fn yaml_stem(file_name: &str) -> Option<&str> {
     (is_yaml && !stem.is_empty()).then_some(stem)
 }
 
-/// Reads a YAML file whose top level must be a mapping. An empty file is an
-/// empty mapping.
+/// Reads a YAML file whose top level must be a mapping (see
+/// [`parse_mapping`]).
 fn read_mapping(path: &Path) -> Result<Mapping, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("cannot read file: {error}"))?;
+    parse_mapping(&text)
+}
+
+/// Reads YAML text whose top level must be a mapping, keeping how its
+/// numbers and booleans are written ([`written`]). An empty text is an
+/// empty mapping.
+fn parse_mapping(text: &str) -> Result<Mapping, String> {
     // A byte order mark (some Windows editors write one) is not content.
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.trim().is_empty() {
         return Ok(Mapping::new());
     }
@@ -2989,7 +3194,7 @@ fn read_mapping(path: &Path) -> Result<Mapping, String> {
             depth::MAX_NESTING
         ));
     }
-    match serde_norway::from_str::<Value>(text) {
+    match written::parse(text) {
         Ok(Value::Mapping(mapping)) => Ok(mapping),
         Ok(Value::Null) => Ok(Mapping::new()),
         Ok(_) => Err("expected a mapping of keys to values at the top level".into()),
@@ -3062,13 +3267,14 @@ fn read_tags(document: &Mapping) -> Result<Vec<String>, String> {
 }
 
 /// A key whose value, when present, must be non-empty text (a number is
-/// taken as its text).
+/// taken as its text, as written).
 fn optional_text(document: &Mapping, key: &str) -> Result<Option<String>, String> {
-    match document.get(key) {
+    let value = document.get(key);
+    match value.map(plain) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text.trim().to_string())),
         Some(Value::String(_)) => Err(format!("`{key}` is empty")),
-        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(Value::Number(_)) => Ok(value.and_then(scalar_text)),
         Some(_) => Err(format!("`{key}` must be text")),
     }
 }
@@ -3081,15 +3287,5 @@ fn detail_text(document: &Mapping, key: &str) -> Result<Option<String>, String> 
         Some(value) => scalar_text(value)
             .map(|text| normalize(Some(&text)))
             .ok_or_else(|| format!("`{key}` must be text")),
-    }
-}
-
-/// The text of a scalar YAML value.
-fn scalar_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        Value::Bool(flag) => Some(flag.to_string()),
-        _ => None,
     }
 }

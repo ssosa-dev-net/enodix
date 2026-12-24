@@ -135,6 +135,37 @@ fn a_policy_is_shown_in_words_and_as_json() {
     );
 }
 
+/// The inventory tells the Python package what to have a script's libraries
+/// leave out (#496), only where the policy says so.
+#[test]
+fn the_inventory_names_the_algorithms_a_policy_forbids() {
+    let workspace = workspace();
+    let list = |policy: Option<&Path>| {
+        let folder = workspace.path().to_str().unwrap();
+        let listed = match policy {
+            Some(policy) => run_under(policy, &["inventory", folder]),
+            None => run(None, &["inventory", folder]),
+        };
+        assert_eq!(status(&listed), 0, "{}", stderr(&listed));
+        serde_json::from_slice::<Value>(&listed.stdout).unwrap()
+    };
+    assert_eq!(list(None).get("forbidden_algorithms"), None);
+    let (_folder, allowed) = file("legacy_crypto: allowed\nupdate_check: forbidden\n");
+    assert_eq!(list(Some(&allowed)).get("forbidden_algorithms"), None);
+
+    let (_folder, policy) = file("legacy_crypto: forbidden\n");
+    let forbidden = &list(Some(&policy))["forbidden_algorithms"];
+    for (kind, name) in [
+        ("key_exchange", "diffie-hellman-group14-sha1"),
+        ("host_key", "ssh-rsa"),
+        ("cipher", "aes128-cbc"),
+        ("mac", "hmac-md5"),
+    ] {
+        let names = forbidden[kind].as_array().unwrap();
+        assert!(names.contains(&json!(name)), "{kind}: {names:?}");
+    }
+}
+
 /// A mistake makes `policy` fail, and every other command says it on
 /// standard error, does its work and keeps its exit status.
 #[test]

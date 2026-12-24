@@ -5,7 +5,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
-import type { GitOutcome } from "./jobs";
+import type { GitOutcome, Shrunk } from "./jobs";
 import {
   adoptSessionJumps,
   sessionJumpsFollowed,
@@ -21,6 +21,7 @@ import type {
   Role,
   TerminalType,
 } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** How a quick SSH connection logs in (#132): the password typed, a private
  * key file (its passphrase is asked for while connecting), or the keys the
@@ -31,8 +32,8 @@ export type QuickLogin =
   | { kind: "agent" };
 
 /** What the quick-connect form gives: a device that is not in the
- * inventory, by SSH or telnet. `jumpHost` is the id of a host of the open
- * workspace. */
+ * inventory, by SSH or telnet. `jumpHost` is the id of a host of the
+ * workspace at `workspace` (null without one). */
 export type QuickConnectTarget =
   | {
       protocol: "ssh";
@@ -41,6 +42,7 @@ export type QuickConnectTarget =
       username: string;
       login: QuickLogin;
       jumpHost: string | null;
+      workspace: WorkspaceRoot | null;
       legacyCrypto: boolean;
       terminalType: TerminalType;
     }
@@ -49,6 +51,7 @@ export type QuickConnectTarget =
       host: string;
       port: number;
       jumpHost: string | null;
+      workspace: WorkspaceRoot | null;
       terminalType: TerminalType;
     };
 
@@ -108,7 +111,9 @@ export function ownShellProblem(name: string): Promise<string | null> {
   return invoke<string | null>("own_shell_problem", { name });
 }
 
-/** What a session connects to. */
+/** What a session connects to. A host is one of the workspace at
+ * `workspace`, the one it was chosen in: refused while another is open,
+ * which can have the same id for another device (#518). */
 export type ConnectTarget =
   | (Extract<QuickConnectTarget, { protocol: "ssh" }> & { kind: "quick" })
   | (Extract<QuickConnectTarget, { protocol: "telnet" }> & {
@@ -116,26 +121,27 @@ export type ConnectTarget =
     })
   | {
       kind: "host";
-      /** The host's id in the open workspace. */
+      workspace: WorkspaceRoot;
+      /** The host's id in that workspace. */
       id: string;
       /** What the user typed; null logs in with the host's profile. */
       credentials: { username: string; password: string } | null;
     }
-  /** A host of the open workspace by telnet, whatever its protocol. */
-  | { kind: "telnet"; id: string }
-  /** A host of the open workspace over raw TCP, whatever its protocol. */
-  | { kind: "raw"; id: string }
-  /** A host of the open workspace on its serial console. */
-  | { kind: "serial"; id: string }
+  /** A host by telnet, whatever its protocol. */
+  | { kind: "telnet"; workspace: WorkspaceRoot; id: string }
+  /** A host over raw TCP, whatever its protocol. */
+  | { kind: "raw"; workspace: WorkspaceRoot; id: string }
+  /** A host on its serial console. */
+  | { kind: "serial"; workspace: WorkspaceRoot; id: string }
   /** Any serial port, without an inventory host. */
   | { kind: "quickSerial"; port: string; parameters: SerialParameters }
   /** A shell on this computer: `shell` is one of `localShells`' ids, null
    * the one the preference names. */
   | { kind: "local"; shell: string | null }
-  /** A host of the open workspace through the system's ssh client in a
+  /** A host through the system's ssh client in a
    * local shell: for a device the app's own SSH cannot negotiate with.
    * Marked insecure in the header. */
-  | { kind: "systemSsh"; id: string };
+  | { kind: "systemSsh"; workspace: WorkspaceRoot; id: string };
 
 export interface TerminalSize {
   cols: number;
@@ -469,13 +475,16 @@ export interface Session {
    * and only while its tab is a member; anything else to this session
    * only. Resolves once the shell has answered it (#353): a pasted line
    * once the connection took it (handed on), or at once when its paste is
-   * stopped or the session is being closed (it is on its way).
+   * stopped or the session is being closed (it is on its way). A typed key
+   * answered "stopped" went nowhere: it stopped a paste still being sent
+   * (#536). `run`: the keys it is sent with, if any.
    */
   input(
     data: Uint8Array,
     origin: SessionInputOrigin,
     paste?: number,
     token?: string,
+    run?: KeyRun,
   ): Promise<LineAnswer>;
   /** Input for this session alone (the terminal's replies, mouse reports). */
   write(data: Uint8Array): void;
@@ -615,7 +624,7 @@ export interface SessionRecord {
    * it; null: none. */
   proxy?: string | null;
   host: string | null;
-  workspace: string | null;
+  workspace: WorkspaceRoot | null;
   safety: PasteSafety;
   role: Role | null;
   /** Why the session is not safe, when it is the system's ssh client with
@@ -720,7 +729,7 @@ export type LoginBackupOutcome =
   /** "Always" could not be kept on this computer: it runs this once. */
   | { kind: "notKept"; reason: string }
   | { kind: "started" }
-  | { kind: "saved"; version: string }
+  | { kind: "saved"; version: string; shrunk?: Shrunk }
   | { kind: "unchanged"; version: string }
   | { kind: "failed"; reason: string }
   /** After saved or unchanged: what writing it to the git store did (#163). */
@@ -753,6 +762,10 @@ export type SessionSource =
       /** A restored layout's tab (#104): a jump host's login that was just
        * refused for another of them is not tried again (#125). */
       restored?: boolean;
+      /** One of many tabs the user opened in one go, and when that was
+       * (`Date.now()`): one of them finds out whether a stored
+       * password is right before the others send it (#488). */
+      together?: number;
     }
   /** A second connection like the open session with this id. */
   | { kind: "duplicate"; of: number }
@@ -914,11 +927,18 @@ const isPasted = (args: Record<string, unknown>) =>
 
 /**
  * How a line of input went, as the shell answers it (#353): sent; not
- * sent because its paste was stopped or the session is being closed; or
- * refused by the core, and why.
+ * sent because its paste was stopped or the session is being closed (a
+ * typed key: it stopped a paste still being sent, #536); or refused by the
+ * core, and why.
  */
 export type LineAnswer =
   { kind: "sent" } | { kind: "stopped" } | { kind: "refused"; reason: string };
+
+/** Keys sent together (typed while a paste was on its way, #376): once
+ * one of them stopped a paste, the ones after it are not sent (#536). */
+export interface KeyRun {
+  stopped: boolean;
+}
 
 const SENT: LineAnswer = { kind: "sent" };
 
@@ -938,21 +958,27 @@ function lineAnswer(answer: unknown): LineAnswer {
  * out of the order they were made in, and on a device that is `l0i0n0es`
  * for `lines`. The calls of one session keep the order they were made in,
  * whatever their origin, so the multi-send group's members too get a typed
- * line in order. Resolves to how the shell answered it (#353); other
- * input than a pasted line resolves as sent once answered.
+ * line in order. Resolves to how the shell answered it (#353): a typed key
+ * is answered "stopped" when it stopped a paste (#536). Once one of `run`
+ * was, those of it still queued are not sent either.
  */
 function sendInOrder(
   id: number,
   command: string,
   args: Record<string, unknown>,
+  run?: KeyRun,
 ): Promise<LineAnswer> {
   const connection = connections.get(id) ?? 0;
   const pasted = isPasted(args);
   const start = (): Promise<LineAnswer> => {
     // Queued for a connection that has ended: never sent to the next.
     if ((connections.get(id) ?? 0) !== connection) return dropped();
-    if (!pasted) return invoke(command, { id, ...args }).then(() => SENT);
-    return invoke<unknown>(command, { id, ...args }).then(lineAnswer);
+    if (run?.stopped) return Promise.resolve({ kind: "stopped" });
+    return invoke<unknown>(command, { id, ...args }).then((answer) => {
+      const went = lineAnswer(answer);
+      if (run && went.kind === "stopped") run.stopped = true;
+      return went;
+    });
   };
   const dropped = (): Promise<LineAnswer> => {
     if (pasted) droppedPasted.set(id, (droppedPasted.get(id) ?? 0) + 1);
@@ -1064,6 +1090,7 @@ export async function openSession(
             size,
             ticket,
             restored: source.restored ?? false,
+            together: source.together ?? null,
             ...eventsOf(current),
           })
         : await invoke<Opened>("session_duplicate", {
@@ -1098,15 +1125,20 @@ export async function openSession(
       for (let queued = writing.get(id); queued; queued = writing.get(id))
         await queued;
     },
-    input: (data, origin, paste, token) =>
-      sendInOrder(id, "session_input", {
-        data: Array.from(data),
-        origin,
-        paste: paste ?? null,
-        // A pasted line's plan token (#116): without one the core sends
-        // no pasted line.
-        token: token ?? null,
-      }),
+    input: (data, origin, paste, token, run) =>
+      sendInOrder(
+        id,
+        "session_input",
+        {
+          data: Array.from(data),
+          origin,
+          paste: paste ?? null,
+          // A pasted line's plan token (#116): without one the core sends
+          // no pasted line.
+          token: token ?? null,
+        },
+        run,
+      ),
     write: (data) =>
       sendInOrder(id, "session_write", { data: Array.from(data) }),
     async sendBreak(approval) {

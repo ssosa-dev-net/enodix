@@ -227,9 +227,23 @@ export function forgetPaste(token: string) {
  * Stops the paste of `token` in flight (#353): the core sends none of its
  * lines not yet sent, to any session, gives up a line of it waiting for
  * room, and forgets its plan. Every window hears of it (`onPasteStopped`).
+ * `typedIn`: the session in whose terminal it was a key that stopped it,
+ * which stops every other paste a key there does (#536).
  */
-export function stopPasteInCore(token: string) {
-  return invoke<void>("paste_stop", { token });
+export function stopPasteInCore(token: string, typedIn?: number) {
+  return invoke<void>("paste_stop", {
+    token,
+    ...(typedIn === undefined ? {} : { typedIn }),
+  });
+}
+
+/**
+ * This window is done with the part of the paste `token` for `session`,
+ * though not all of it was sent (#536): it must not count as still being
+ * sent, or the next key typed would be taken as its Stop.
+ */
+export function pastePartOver(token: string, session: number) {
+  void invoke<void>("paste_part_over", { token, session }).catch(() => {});
 }
 
 /** Calls `stopped` with the token of each paste stopped, in any window;

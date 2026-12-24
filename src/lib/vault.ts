@@ -35,9 +35,37 @@ export function unlockVault(password: string) {
   return invoke<void>("vault_unlock", { password });
 }
 
-/** Moves every workspace's profiles and secrets into a new vault. */
+/** Moves every workspace's profiles and secrets into a new vault: this
+ * copy's, not those `otherLogins` counts. */
 export function turnOnVault(password: string, repeated: string) {
   return invoke<VaultStatus>("vault_turn_on", { password, repeated });
+}
+
+/** How many logins there are. */
+export interface LoginCount {
+  profiles: number;
+  secrets: number;
+}
+
+/** "3 profiles and 1 secret"; only what there is, and "" for none. */
+export function loginCount({ profiles, secrets }: LoginCount): string {
+  const counted = (count: number, one: string) =>
+    count === 0 ? [] : [`${count} ${one}${count === 1 ? "" : "s"}`];
+  return [...counted(profiles, "profile"), ...counted(secrets, "secret")].join(
+    " and ",
+  );
+}
+
+/** The logins in the keychain that are not this copy's (#519): the
+ * installed app's, seen from a copy with a data folder of its own. */
+export function otherLogins() {
+  return invoke<LoginCount>("vault_other_logins");
+}
+
+/** Moves those into the unlocked vault too. Resolves to how many stay in
+ * the keychain, as the vault has another login of the same name. */
+export function takeInOtherLogins() {
+  return invoke<LoginCount>("vault_take_in_others");
 }
 
 /** Changes the master password; `current` must open the vault. */

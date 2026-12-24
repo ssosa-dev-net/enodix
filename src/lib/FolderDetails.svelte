@@ -36,6 +36,7 @@
     saveFolderSettings,
     setFolderDescription,
     setFolderTags,
+    workspaceHere,
   } from "./inventory.svelte";
   import { allHosts, type Folder } from "./workspace";
 
@@ -44,6 +45,8 @@
   }
 
   let { folder }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const item = $derived({ kind: "folder" as const, path: folder.path });
   const isRoot = $derived(folder.path === "");
@@ -61,6 +64,16 @@
     );
   }
   const hosts = $derived(countHosts(folder));
+
+  /**
+   * Saves the description typed in `box`; afterwards that shows what the
+   * file holds, which is the old one if the edit was refused.
+   */
+  async function saveDescription(box: HTMLTextAreaElement) {
+    await setFolderDescription(workspace, folder.path, box.value);
+    // Another item may be shown by now, or none.
+    if (box.isConnected) box.value = folder.description ?? "";
+  }
 </script>
 
 <div class="details" aria-label="Folder details">
@@ -200,7 +213,8 @@
             name="folder-name"
             value={folder.name}
             spellcheck="false"
-            onchange={(event) => renameTo(item, event.currentTarget.value)}
+            onchange={(event) =>
+              renameTo(workspace, item, event.currentTarget.value)}
           />
           <CopyButton value={folder.name} what="name" />
         </span>
@@ -212,7 +226,7 @@
       settings={folder.settings}
       effective={effective.current}
       {hostIds}
-      onchange={(change) => saveFolderSettings(folder.path, change)}
+      onchange={(change) => saveFolderSettings(workspace, folder.path, change)}
     />
   </section>
 
@@ -224,7 +238,7 @@
       settings={folder.settings}
       effective={effective.current}
       {hostIds}
-      onchange={(change) => saveFolderSettings(folder.path, change)}
+      onchange={(change) => saveFolderSettings(workspace, folder.path, change)}
     />
   </section>
 
@@ -233,7 +247,7 @@
       tags={folder.tags}
       effective={effective.current?.tags ?? null}
       {item}
-      onchange={(change) => setFolderTags(folder.path, change)}
+      onchange={(change) => setFolderTags(workspace, folder.path, change)}
     />
   </div>
 
@@ -245,9 +259,7 @@
         aria-label="Description"
         rows="4"
         value={folder.description ?? ""}
-        onchange={(event) =>
-          setFolderDescription(folder.path, event.currentTarget.value)}
-      ></textarea>
+        onchange={(event) => saveDescription(event.currentTarget)}></textarea>
       <CopyButton value={folder.description ?? ""} what="description" />
     </span>
   </section>

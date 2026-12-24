@@ -7,6 +7,7 @@ import { schedulesChanged } from "./scheduleNotice.svelte";
 import { untrack } from "svelte";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  planAgain,
   planSavedJob,
   type JobSettings,
   type JobStep,
@@ -15,7 +16,8 @@ import {
   type SavedJob,
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
-import { kindOf } from "./jobTabs.svelte";
+import { kindOf, type JobKind } from "./jobTabs.svelte";
+import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -117,6 +119,18 @@ export const inventory = $state({
   exportNotice: null as string | null,
 });
 
+/**
+ * The root of the workspace shown now, for what is made from it: a form, a
+ * question, a tab. Whatever it asks for later names that workspace, not the
+ * one shown by then, whose `core-sw1` is another device; the core refuses it
+ * while another is open (#518). So take it as the form or the question is
+ * made (a component's setup), never as its button is pressed. Empty with no
+ * workspace open, which the core refuses too.
+ */
+export function workspaceHere(): WorkspaceRoot {
+  return untrack(() => inventory.workspace?.root ?? NO_WORKSPACE);
+}
+
 /** What a rename or move of `item` (its new path) could not bring along. */
 export interface MoveReport {
   item: string;
@@ -124,7 +138,7 @@ export interface MoveReport {
   notRewritten: api.Problem[];
 }
 
-type HostsMovedListener = (moves: api.HostMove[], root: string) => void;
+type HostsMovedListener = (moves: api.HostMove[], root: WorkspaceRoot) => void;
 const hostsMovedListeners = new Set<HostsMovedListener>();
 
 /**
@@ -139,18 +153,44 @@ export function onHostsMoved(listener: HostsMovedListener): () => void {
 
 /**
  * Opens a job tab running a snippet on `target`, called `label`; at the
- * pre-flight of `planned` if given (whatever its step).
+ * pre-flight of `planned` if given (whatever its step), planned in the
+ * workspace `workspace`.
  */
 export function openJob(
   target: JobTarget,
   label: string,
   planned: ShownPlan | null = null,
+  workspace: WorkspaceRoot = workspaceHere(),
 ) {
   openJobTab({
     kind: planned ? kindOf(planned) : "snippet",
+    workspace,
     target,
     label,
     planned,
+  });
+}
+
+/** Opens a job tab of `kind`, not planned yet, for the workspace open now. */
+function openNewJob(kind: JobKind, target: JobTarget, label: string) {
+  const workspace = workspaceHere();
+  openJobTab({ kind, workspace, target, label, planned: null });
+}
+
+/**
+ * "Go on anyway" (#488): opens a job tab at the pre-flight of the kept run
+ * `run` of the workspace `workspace` again, on the hosts it did not try,
+ * which are all logged in to.
+ */
+export async function goOnAnyway(workspace: WorkspaceRoot, run: string) {
+  const { target, plan } = await planAgain(workspace, run, true);
+  openJobTab({
+    kind: kindOf(plan),
+    workspace,
+    target,
+    label: jobTargetLabel(target),
+    planned: plan,
+    goOnAnyway: true,
   });
 }
 
@@ -159,27 +199,27 @@ export function openJob(
  * of `target`'s hosts from their devices.
  */
 export function openEnrich(target: JobTarget, label: string) {
-  openJobTab({ kind: "enrich", target, label, planned: null });
+  openNewJob("enrich", target, label);
 }
 
 /** Opens a job tab running a Python script for `target`'s hosts. */
 export function openScript(target: JobTarget, label: string) {
-  openJobTab({ kind: "script", target, label, planned: null });
+  openNewJob("script", target, label);
 }
 
 /** Opens a job tab sending a local file to `target`'s hosts. */
 export function openSendFile(target: JobTarget, label: string) {
-  openJobTab({ kind: "file", target, label, planned: null });
+  openNewJob("file", target, label);
 }
 
 /** Opens a job tab fetching a file from each of `target`'s hosts. */
 export function openFetchFile(target: JobTarget, label: string) {
-  openJobTab({ kind: "fetch", target, label, planned: null });
+  openNewJob("fetch", target, label);
 }
 
 /** Opens a job tab backing up the configs of `target`'s hosts. */
 export function openBackup(target: JobTarget, label: string) {
-  openJobTab({ kind: "backup", target, label, planned: null });
+  openNewJob("backup", target, label);
 }
 
 /** What a job tab calls `target` (a folder, a saved filter, a host). */
@@ -194,6 +234,8 @@ export function jobTargetLabel(target: JobTarget): string {
     const host = workspace ? api.findHost(workspace.tree, target.ids[0]) : null;
     return host?.name ?? target.ids[0];
   }
+  // A saved job that is gone (#532): which hosts it had is not known.
+  if (target.ids.length === 0) return "its own hosts";
   return `${target.ids.length} hosts`;
 }
 
@@ -202,16 +244,18 @@ export function jobTargetLabel(target: JobTarget): string {
  * see `renameJob`); rejects with why not.
  */
 export async function saveJobAs(
+  workspace: WorkspaceRoot,
   name: string,
   step: JobStep,
   target: JobTarget,
   settings: JobSettings = {},
 ) {
-  apply(await api.saveJob(null, { name, step, target, settings }));
+  apply(await api.saveJob(workspace, null, { name, step, target, settings }));
 }
 
 /** Asks for a new name for the saved job `job`. */
 export function renameJob(job: SavedJob) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "Rename saved job",
     fields: [{ name: "name", label: "Name", value: job.name }],
@@ -220,7 +264,7 @@ export function renameJob(job: SavedJob) {
       inDialog(async () => {
         schedulesChanged(
           apply(
-            await api.saveJob(job.name, {
+            await api.saveJob(workspace, job.name, {
               name: values.name,
               step: job.step,
               target: job.target,
@@ -234,6 +278,7 @@ export function renameJob(job: SavedJob) {
 
 /** Asks before deleting the saved job `name` from the workspace. */
 export function removeJob(name: string) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "Delete saved job",
     message: `Delete the saved job ${name} from the workspace? Its past runs stay; its schedules on this computer are removed.`,
@@ -242,7 +287,7 @@ export function removeJob(name: string) {
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        schedulesChanged(apply(await api.deleteJob(name)));
+        schedulesChanged(apply(await api.deleteJob(workspace, name)));
       }),
   };
 }
@@ -253,8 +298,9 @@ export function removeJob(name: string) {
  * step or target no longer exists.
  */
 export async function runSavedJob(name: string) {
-  const { target, plan } = await planSavedJob(name);
-  openJob(target, jobTargetLabel(target), plan);
+  const workspace = workspaceHere();
+  const { target, plan } = await planSavedJob(workspace, name);
+  openJob(target, jobTargetLabel(target), plan, workspace);
 }
 
 /** Opens the config history of the host `id` in its tab (one per host). */
@@ -285,6 +331,7 @@ export function openCsvImport(folder: string) {
  * reloaded workspace; returns the report. Errors propagate.
  */
 export async function runCsvImport(
+  workspace: WorkspaceRoot,
   mapping: api.ColumnTarget[],
   target: string,
   splitPort: boolean,
@@ -292,7 +339,14 @@ export async function runCsvImport(
   replace: string[],
 ): Promise<api.ImportReport> {
   return apply(
-    await api.importCsv(mapping, target, splitPort, profiles, replace),
+    await api.importCsv(
+      workspace,
+      mapping,
+      target,
+      splitPort,
+      profiles,
+      replace,
+    ),
   );
 }
 
@@ -302,10 +356,11 @@ export async function runCsvImport(
  * the report. Errors propagate.
  */
 export async function applyEnrich(
+  workspace: WorkspaceRoot,
   run: string,
   replace: string[],
 ): Promise<api.EnrichReport> {
-  return apply(await api.applyEnrich(run, replace));
+  return apply(await api.applyEnrich(workspace, run, replace));
 }
 
 /** Opens the Nornir import tab (or brings it forward) with `folder` as
@@ -337,11 +392,12 @@ export function openSessionImport(tool: SessionTool, folder: string) {
  * and shows the reloaded workspace; returns the report. Errors propagate.
  */
 export async function runSessionImport(
+  workspace: WorkspaceRoot,
   target: string,
   profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importSessions(target, profiles, replace));
+  return apply(await api.importSessions(workspace, target, profiles, replace));
 }
 
 /**
@@ -350,10 +406,11 @@ export async function runSessionImport(
  * report. Errors propagate.
  */
 export async function runSshConfigImport(
+  workspace: WorkspaceRoot,
   profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importSshConfig(profiles, replace));
+  return apply(await api.importSshConfig(workspace, profiles, replace));
 }
 
 /**
@@ -362,9 +419,10 @@ export async function runSshConfigImport(
  * Errors propagate.
  */
 export async function runNornirImport(
+  workspace: WorkspaceRoot,
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importNornir(replace));
+  return apply(await api.importNornir(workspace, replace));
 }
 
 export function setWorkspace(workspace: WorkspaceView | null) {
@@ -604,7 +662,7 @@ function shownConditions(
   return [
     ...(filter ? $state.snapshot(filter.conditions) : []),
     ...(words ? [{ field: "text", value: words }] : []),
-  ] as Parameters<typeof api.applyFilter>[0]["conditions"];
+  ] as Parameters<typeof api.applyFilter>[1]["conditions"];
 }
 
 /**
@@ -613,6 +671,7 @@ function shownConditions(
  * CSV in the import's columns or, for a `.json` name, as the inventory.
  */
 export async function exportHosts() {
+  const workspace = workspaceHere();
   inventory.exportNotice = null;
   try {
     const path = await save({
@@ -625,6 +684,7 @@ export async function exportHosts() {
     });
     if (path === null) return;
     const saved = await api.exportHostsTo(
+      workspace,
       {
         name: "",
         conditions: shownConditions(
@@ -688,11 +748,12 @@ export function trackFilterView() {
       expandedBeforeFilter ??= { ...inventory.expanded };
     });
     const shown = `${filter?.name ?? ""}|${words}`;
+    const workspace = inventory.workspace?.root ?? NO_WORKSPACE;
     let stale = false;
     const match = () => {
       matching = true;
       api
-        .applyFilter({ name: filter?.name ?? "", conditions })
+        .applyFilter(workspace, { name: filter?.name ?? "", conditions })
         .then((view: FilterView) => {
           if (stale) return;
           inventory.filterView = {
@@ -770,6 +831,7 @@ const FILTER_FIELDS: [string, string][] = [
  * field, and the field is cleared once saved.
  */
 export function newFilter(words = "") {
+  const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
   const custom = [
@@ -821,7 +883,12 @@ export function newFilter(words = "") {
       if ("error" in made) return made.error;
       return inDialog(async () => {
         const name = values["filter-name"].trim();
-        apply(await api.saveFilter({ name, conditions: [made.condition] }));
+        apply(
+          await api.saveFilter(workspace, {
+            name,
+            conditions: [made.condition],
+          }),
+        );
         const saved = inventory.workspace?.filters.find(
           (filter) => filter.name.toLowerCase() === name.toLowerCase(),
         );
@@ -836,6 +903,7 @@ export function newFilter(words = "") {
 
 /** Asks before deleting the saved filter `name` from the workspace. */
 export function removeFilter(name: string) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "Delete filter",
     message: `Delete the saved filter ${name}? Its hosts are not touched.`,
@@ -844,7 +912,7 @@ export function removeFilter(name: string) {
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        apply(await api.deleteFilter(name));
+        apply(await api.deleteFilter(workspace, name));
         if (inventory.activeFilter === name) viewThrough(null);
       }),
   };
@@ -852,15 +920,19 @@ export function removeFilter(name: string) {
 
 /** Saves a highlight rule (in place of `previous`); rejects with why not. */
 export async function saveHighlightRule(
+  workspace: WorkspaceRoot,
   previous: string | null,
   rule: api.HighlightRule,
 ) {
-  apply(await api.saveHighlightRule(previous, rule));
+  apply(await api.saveHighlightRule(workspace, previous, rule));
 }
 
 /** Deletes a workspace highlight rule, or resets a built-in one. */
-export async function deleteHighlightRule(name: string) {
-  apply(await api.deleteHighlightRule(name));
+export async function deleteHighlightRule(
+  workspace: WorkspaceRoot,
+  name: string,
+) {
+  apply(await api.deleteHighlightRule(workspace, name));
 }
 
 /**
@@ -868,17 +940,18 @@ export async function deleteHighlightRule(name: string) {
  * opened on); rejects with why not. The result: whether that approved it on this computer (#212).
  */
 export async function savePlatform(
+  workspace: WorkspaceRoot,
   opened: api.PlatformDefinition | null,
   definition: api.PlatformDefinition,
 ): Promise<api.SavedPlatform> {
-  const edited = await api.savePlatform(opened, definition);
+  const edited = await api.savePlatform(workspace, opened, definition);
   apply(edited);
   return edited.result;
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
-export async function deletePlatform(name: string) {
-  apply(await api.deletePlatform(name));
+export async function deletePlatform(workspace: WorkspaceRoot, name: string) {
+  apply(await api.deletePlatform(workspace, name));
 }
 
 /**
@@ -895,14 +968,16 @@ export function platformDefinition(
 
 /** Saves a snippet (in place of `previous`); rejects with why not. */
 export async function saveSnippet(
+  workspace: WorkspaceRoot,
   previous: string | null,
   snippet: api.Snippet,
 ) {
-  apply(await api.saveSnippet(previous, snippet));
+  apply(await api.saveSnippet(workspace, previous, snippet));
 }
 
 /** Asks before deleting the snippet `name` from the workspace. */
 export function removeSnippet(name: string) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "Delete snippet",
     message: `Delete the snippet ${name} from the workspace?`,
@@ -911,7 +986,7 @@ export function removeSnippet(name: string) {
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        apply(await api.deleteSnippet(name));
+        apply(await api.deleteSnippet(workspace, name));
       }),
   };
 }
@@ -931,14 +1006,14 @@ function itemName(item: Item) {
 
 /**
  * Shows `workspace` unless a newer view is already shown (a reload from
- * disk can overtake an edit's answer, and already includes the edit).
+ * disk can overtake an edit's answer, and already includes the edit), or
+ * another workspace is: the answer to an edit of the one left behind (#518).
  * Returns whether it is shown.
  */
 function adopt(workspace: WorkspaceView): boolean {
   const shown = inventory.workspace;
-  if (shown?.root === workspace.root && workspace.revision < shown.revision) {
-    return false;
-  }
+  if (shown && shown.root !== workspace.root) return false;
+  if (shown && workspace.revision < shown.revision) return false;
   inventory.workspace = workspace;
   keepSelectedIn(workspace.tree);
   return true;
@@ -1030,6 +1105,7 @@ function moved(from: string, to: string) {
 }
 
 export function newFolder(parent: string) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "New folder",
     message: parent ? `In ${parent}` : "At the top of the workspace",
@@ -1037,7 +1113,7 @@ export function newFolder(parent: string) {
     confirm: "Create",
     onconfirm: ({ name }) =>
       inDialog(async () => {
-        const path = apply(await api.createFolder(parent, name));
+        const path = apply(await api.createFolder(workspace, parent, name));
         reveal(path);
         select({ kind: "folder", path });
       }),
@@ -1045,6 +1121,7 @@ export function newFolder(parent: string) {
 }
 
 export function newHost(folder: string) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: "New host",
     message: folder ? `In ${folder}` : "At the top of the workspace",
@@ -1055,7 +1132,9 @@ export function newHost(folder: string) {
     confirm: "Create",
     onconfirm: ({ name, address }) =>
       inDialog(async () => {
-        const id = apply(await api.createHost(folder, name, address));
+        const id = apply(
+          await api.createHost(workspace, folder, name, address),
+        );
         reveal(id);
         select({ kind: "host", id });
       }),
@@ -1064,12 +1143,15 @@ export function newHost(folder: string) {
 
 /** "Save as host…" on a quick connection (#132): a host in `folder` with
  * what the session used. No username, password or key goes into it: the
- * host logs in through a credential profile, chosen as for any host. */
+ * host logs in through a credential profile, chosen as for any host.
+ * `through`: the workspace the session's jump host is in, if it has one. */
 export function saveQuickHost(
   folder: string,
   suggested: string,
-  quick: Parameters<typeof api.saveQuickHost>[2],
+  quick: Parameters<typeof api.saveQuickHost>[3],
+  through: WorkspaceRoot | null,
 ) {
+  const workspace = through ?? workspaceHere();
   inventory.dialog = {
     title: "Save as host",
     message:
@@ -1085,7 +1167,10 @@ export function saveQuickHost(
     onconfirm: ({ name, address }) =>
       inDialog(async () => {
         const id = apply(
-          await api.saveQuickHost(folder, name, { ...quick, address }),
+          await api.saveQuickHost(workspace, folder, name, {
+            ...quick,
+            address,
+          }),
         );
         reveal(id);
         select({ kind: "host", id });
@@ -1097,12 +1182,14 @@ export function saveQuickHost(
  * moved, and the report of what did not. */
 function relocated(from: string, relocation: api.Relocated<string>) {
   const to = apply(relocation);
-  moved(from, to);
   const root = relocation.workspace.root;
+  const shown = inventory.workspace?.root === root;
+  if (shown) moved(from, to);
   if (relocation.moved.length > 0) {
     for (const listener of hostsMovedListeners)
       listener(relocation.moved, root);
   }
+  if (!shown) return;
   inventory.moveReport =
     relocation.left.length > 0 || relocation.notRewritten.length > 0
       ? {
@@ -1113,41 +1200,43 @@ function relocated(from: string, relocation: api.Relocated<string>) {
       : null;
 }
 
-async function renameItem(item: Item, name: string) {
+async function renameItem(workspace: WorkspaceRoot, item: Item, name: string) {
   relocated(
     itemPath(item),
     item.kind === "host"
-      ? await api.renameHost(item.id, name)
-      : await api.renameFolder(item.path, name),
+      ? await api.renameHost(workspace, item.id, name)
+      : await api.renameFolder(workspace, item.path, name),
   );
 }
 
-async function moveItem(item: Item, folder: string) {
+async function moveItem(workspace: WorkspaceRoot, item: Item, folder: string) {
   relocated(
     itemPath(item),
     item.kind === "host"
-      ? await api.moveHost(item.id, folder)
-      : await api.moveFolder(item.path, folder),
+      ? await api.moveHost(workspace, item.id, folder)
+      : await api.moveFolder(workspace, item.path, folder),
   );
 }
 
 /** Renames without a dialog (from the side panel). */
-export function renameTo(item: Item, name: string) {
-  return attempt(() => renameItem(item, name));
+export function renameTo(workspace: WorkspaceRoot, item: Item, name: string) {
+  return attempt(() => renameItem(workspace, item, name));
 }
 
 export function rename(item: Item) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: item.kind === "host" ? "Rename host" : "Rename folder",
     fields: [{ name: "name", label: "Name", value: itemName(item) }],
     confirm: "Rename",
-    onconfirm: ({ name }) => inDialog(() => renameItem(item, name)),
+    onconfirm: ({ name }) => inDialog(() => renameItem(workspace, item, name)),
   };
 }
 
 /** Moves an item into a folder (drag and drop, or the move dialog). */
 export function moveInto(item: Item, folder: string) {
-  return attempt(() => moveItem(item, folder));
+  const workspace = workspaceHere();
+  return attempt(() => moveItem(workspace, item, folder));
 }
 
 /** Whether `item` may be dropped into the folder at `folder`. */
@@ -1161,6 +1250,7 @@ export function canMoveInto(item: Item, folder: string) {
 }
 
 export function move(item: Item) {
+  const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
   const options = api
@@ -1180,7 +1270,8 @@ export function move(item: Item) {
       { name: "folder", label: "To folder", value: options[0].value, options },
     ],
     confirm: "Move",
-    onconfirm: ({ folder }) => inDialog(() => moveItem(item, folder)),
+    onconfirm: ({ folder }) =>
+      inDialog(() => moveItem(workspace, item, folder)),
   };
 }
 
@@ -1194,41 +1285,47 @@ function afterDelete(path: string) {
   }
 }
 
+/** Where what is deleted goes, said in each question before a delete. */
+const WHERE_DELETED_GOES =
+  "It goes to the recycle bin where that is possible; otherwise it cannot be brought back.";
+
 export function remove(item: Item) {
+  const workspace = workspaceHere();
   const name = itemName(item);
   if (item.kind === "host") {
     inventory.dialog = {
       title: "Delete host",
-      message: `Delete ${name}? Its file ${item.id} is deleted.`,
+      message: `Delete ${name} and its file ${item.id}? ${WHERE_DELETED_GOES}`,
       fields: [],
       confirm: "Delete",
       danger: true,
       onconfirm: () =>
         inDialog(async () => {
-          apply(await api.deleteHost(item.id));
+          apply(await api.deleteHost(workspace, item.id));
           afterDelete(item.id);
         }),
     };
     return;
   }
-  // A folder without hosts goes at once; one with hosts asks first.
+  // An empty folder goes at once; one with files in it asks first, hosts or
+  // not: the tree does not show them all (#516).
   attempt(async () => {
-    const answer = await api.deleteFolder(item.path, false);
+    const answer = await api.deleteFolder(workspace, item.path, false);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
       afterDelete(item.path);
       return;
     }
-    const hosts = answer.hosts === 1 ? "1 host" : `${answer.hosts} hosts`;
+    const files = answer.files === 1 ? "1 file" : `${answer.files} files`;
     inventory.dialog = {
       title: "Delete folder",
-      message: `${name} contains ${hosts}. Delete the folder and everything in it?`,
+      message: `${name} holds ${answer.holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
       fields: [],
-      confirm: `Delete ${hosts}`,
+      confirm: `Delete ${files}`,
       danger: true,
       onconfirm: () =>
         inDialog(async () => {
-          const confirmed = await api.deleteFolder(item.path, true);
+          const confirmed = await api.deleteFolder(workspace, item.path, true);
           if (confirmed.kind === "deleted") {
             apply({ workspace: confirmed.workspace, result: null });
             afterDelete(item.path);
@@ -1275,9 +1372,10 @@ export async function connectHosts(
   selection: api.HostSelection,
   open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
+  const workspace = workspaceHere();
   let plan: api.ConnectPlan;
   try {
-    plan = await api.connectPlan(selection);
+    plan = await api.connectPlan(workspace, selection);
   } catch (error) {
     inventory.editError = String(error);
     return;
@@ -1293,6 +1391,17 @@ export async function connectHosts(
     const needLogin: string[] = [];
     let gone = plan.missing.length;
     for (const id of plan.hosts) {
+      // Another workspace opened meanwhile: its hosts of those ids are not
+      // the ones asked about (#518).
+      const shown = inventory.workspace?.root ?? null;
+      if (shown !== workspace) {
+        inventory.editError = belongsElsewhere(
+          `${hostLabel(id)}, not connected yet,`,
+          workspace,
+          shown,
+        );
+        return;
+      }
       const outcome = await open(id);
       if (outcome === "needs-login") needLogin.push(id);
       else if (outcome === "gone") gone++;
@@ -1375,6 +1484,7 @@ const SETTING_LABELS: [api.ImportSetting, string][] = [
  * value, then lists the files that will change and asks to confirm.
  */
 export function editSettingOf(ids: string[]) {
+  const workspace = workspaceHere();
   inventory.dialog = {
     title: `Edit a setting of ${countOf(ids.length)}`,
     fields: [
@@ -1400,7 +1510,7 @@ export function editSettingOf(ids: string[]) {
           setting: setting as api.ImportSetting,
           value: value.trim() === "" ? null : value.trim(),
         };
-        const plan = await api.settingPlan(ids, edit);
+        const plan = await api.settingPlan(workspace, ids, edit);
         if (plan.willChange.length === 0) {
           throw new Error(
             "No file would change: every host already has this setting.",
@@ -1425,7 +1535,9 @@ export function editSettingOf(ids: string[]) {
           confirm: `Write ${plan.willChange.length} ${files}`,
           onconfirm: () =>
             inDialog(async () => {
-              const written = apply(await api.writeSetting(ids, edit));
+              const written = apply(
+                await api.writeSetting(workspace, ids, edit),
+              );
               reportFailures(
                 "The setting could not be written",
                 written.failed,
@@ -1438,6 +1550,7 @@ export function editSettingOf(ids: string[]) {
 
 /** Moves the hosts `ids` into a folder the user picks. */
 export function moveHostsOf(ids: string[]) {
+  const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
   const options = api.allFolders(tree).map((folder) => ({
@@ -1453,20 +1566,24 @@ export function moveHostsOf(ids: string[]) {
     onconfirm: ({ folder }) =>
       inDialog(async () => {
         const selected = inventory.several;
-        const relocation = await api.moveHosts(ids, folder);
+        const relocation = await api.moveHosts(workspace, ids, folder);
         apply(relocation);
+        const root = relocation.workspace.root;
+        const shown = inventory.workspace?.root === root;
         // The selection follows its hosts (taking in the workspace drops the
         // ids it no longer has, so it is put back under the new ones).
-        const to = new Map(
-          relocation.moved.map((host) => [host.from, host.to]),
-        );
-        selectHosts(selected.map((id) => to.get(id) ?? id));
-        for (const host of relocation.moved) moved(host.from, host.to);
-        const root = relocation.workspace.root;
+        if (shown) {
+          const to = new Map(
+            relocation.moved.map((host) => [host.from, host.to]),
+          );
+          selectHosts(selected.map((id) => to.get(id) ?? id));
+          for (const host of relocation.moved) moved(host.from, host.to);
+        }
         if (relocation.moved.length > 0) {
           for (const listener of hostsMovedListeners)
             listener(relocation.moved, root);
         }
+        if (!shown) return;
         inventory.moveReport =
           relocation.left.length > 0 || relocation.notRewritten.length > 0
             ? {
@@ -1482,17 +1599,18 @@ export function moveHostsOf(ids: string[]) {
 
 /** Asks, naming the count, before deleting the hosts `ids`. */
 export function removeHostsOf(ids: string[]) {
+  const workspace = workspaceHere();
   const count = countOf(ids.length);
   inventory.dialog = {
     title: `Delete ${count}`,
-    message: `Delete ${count}? Their files are deleted:`,
+    message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
     list: ids.map(hostLabel),
     fields: [],
     confirm: `Delete ${count}`,
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        const answer = apply(await api.deleteHosts(ids));
+        const answer = apply(await api.deleteHosts(workspace, ids));
         clearSelection();
         reportFailures("The files could not be deleted", answer.failed);
       }),
@@ -1503,23 +1621,32 @@ export function removeHostsOf(ids: string[]) {
 // it, so a quick second edit never sends a copy that undoes the first.
 let saving: Promise<void> = Promise.resolve();
 
+/** The tree of the workspace at `workspace`, to save `what` of it: throws
+ * while another is open, whose host of that id is another device (#518). */
+function treeOf(workspace: WorkspaceRoot, what: string): Folder {
+  const shown = inventory.workspace;
+  if (shown?.root !== workspace)
+    throw new Error(belongsElsewhere(what, workspace, shown?.root ?? null));
+  return shown.tree;
+}
+
 /**
  * Saves some fields of the host `id`, given as values or as a function of
  * the host as last saved; resolves once saved (or failed).
  */
 export function saveHost(
+  workspace: WorkspaceRoot,
   id: string,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
   saving = saving.then(() =>
     attempt(async () => {
-      const tree = inventory.workspace?.tree;
-      const found = tree ? api.findHost(tree, id) : null;
+      const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
       const current = $state.snapshot(found);
       const changed =
         typeof changes === "function" ? changes(current) : changes;
-      apply(await api.saveHost({ ...current, ...changed }));
+      apply(await api.saveHost(workspace, { ...current, ...changed }));
     }),
   );
   return saving;
@@ -1531,17 +1658,17 @@ export function saveHost(
  * in the Hosts view: the host editor's Save shows it by its fields.
  */
 export function saveHostOrSay(
+  workspace: WorkspaceRoot,
   id: string,
   changes: (current: Host) => Partial<Host>,
 ): Promise<string | null> {
   let failure: string | null = null;
   saving = saving.then(async () => {
     try {
-      const tree = inventory.workspace?.tree;
-      const found = tree ? api.findHost(tree, id) : null;
+      const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
       const current = $state.snapshot(found);
-      apply(await api.saveHost({ ...current, ...changes(current) }));
+      apply(await api.saveHost(workspace, { ...current, ...changes(current) }));
     } catch (error) {
       failure = String(error);
     }
@@ -1550,18 +1677,26 @@ export function saveHostOrSay(
 }
 
 /** Renames the host `id`, answering why it failed (or null). */
-export function renameHostOrSay(id: string, name: string) {
+export function renameHostOrSay(
+  workspace: WorkspaceRoot,
+  id: string,
+  name: string,
+) {
   // Queued with the saves, so that none writes the host's old path.
   const run = saving.then(() =>
-    inDialog(() => renameItem({ kind: "host", id }, name)),
+    inDialog(() => renameItem(workspace, { kind: "host", id }, name)),
   );
   saving = run.then(() => undefined);
   return run;
 }
 
-export function setFolderDescription(path: string, description: string) {
+export function setFolderDescription(
+  workspace: WorkspaceRoot,
+  path: string,
+  description: string,
+) {
   return attempt(async () => {
-    apply(await api.setFolderDescription(path, description));
+    apply(await api.setFolderDescription(workspace, path, description));
   });
 }
 
@@ -1570,16 +1705,17 @@ export function setFolderDescription(path: string, description: string) {
  * sets as last saved; queued with the host saves.
  */
 export function saveFolderSettings(
+  workspace: WorkspaceRoot,
   path: string,
   change: (current: Settings) => Settings,
 ) {
   saving = saving.then(() =>
     attempt(async () => {
-      const tree = inventory.workspace?.tree;
-      const found = tree ? api.findFolder(tree, path) : null;
+      const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
       apply(
         await api.saveFolderSettings(
+          workspace,
           path,
           change($state.snapshot(found.settings)),
         ),
@@ -1591,15 +1727,21 @@ export function saveFolderSettings(
 
 /** Saves the tags of the folder at `path`, as a function of its last tags. */
 export function setFolderTags(
+  workspace: WorkspaceRoot,
   path: string,
   change: (current: string[]) => string[],
 ) {
   saving = saving.then(() =>
     attempt(async () => {
-      const tree = inventory.workspace?.tree;
-      const found = tree ? api.findFolder(tree, path) : null;
+      const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
-      apply(await api.setFolderTags(path, change($state.snapshot(found.tags))));
+      apply(
+        await api.setFolderTags(
+          workspace,
+          path,
+          change($state.snapshot(found.tags)),
+        ),
+      );
     }),
   );
   return saving;
@@ -1608,16 +1750,21 @@ export function setFolderTags(
 /**
  * The settings that apply to `item`, kept up to date as the workspace
  * changes; null until the core has answered. Call during component setup.
+ * `of`: the workspace the item is in, when it is not the one shown.
  */
-export function effectiveSettings(item: () => Item) {
+export function effectiveSettings(
+  item: () => Item,
+  of: WorkspaceRoot | null = null,
+) {
   const state = $state({ current: null as EffectiveSettings | null });
   $effect(() => {
     const target = item();
     // Any edit can change what is inherited.
+    const workspace = of ?? inventory.workspace?.root ?? NO_WORKSPACE;
     void inventory.workspace;
     let stale = false;
     api
-      .resolveSettings(target)
+      .resolveSettings(workspace, target)
       .then((settings) => {
         if (!stale) state.current = settings;
       })

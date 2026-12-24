@@ -58,6 +58,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { wheelName } from "./build-wheel.mjs";
+import { buildPyeapiWheel, WHEEL as pyeapi } from "./pyeapi-wheel.mjs";
 import {
   addToLatest,
   ARCHITECTURES,
@@ -233,6 +234,14 @@ if (npmVersion !== version) {
 }
 /** The Python bridge's wheel, of the same version. */
 const wheel = wheelName(version);
+/** The wheels the app's Python setup installs from, in the resource folder's
+ * `python`: the bridge's, and pyeapi's (scripts/pyeapi-wheel.mjs). */
+const wheels = Object.fromEntries(
+  [wheel, pyeapi].map((name) => [
+    `../target/release/python/${name}`,
+    `python/${name}`,
+  ]),
+);
 /** The publisher, who is also the copyright holder: set once, as
  * `bundle.publisher` in tauri.conf.json (the headless binary's build.rs
  * makes the same copyright line for enodix-cli.exe). */
@@ -373,6 +382,7 @@ function writeInstallerHooks() {
     ENODIX_OLD_VENDOR: formers[0].split(".")[1],
     ENODIX_CLI: CLI_EXE,
     ENODIX_WHEEL: wheel,
+    ENODIX_PYEAPI_WHEEL: pyeapi,
     // The former identifiers (#185), for the uninstaller's message.
     ENODIX_FORMER_IDENTIFIERS: formers.join(" or "),
   };
@@ -424,11 +434,11 @@ function windows() {
       // The installer's licence page.
       licenseFile: join(ROOT, "LICENSE"),
       // The headless binary and the Python bridge's wheel (both built by
-      // `beforeBuildCommand`), the licence and the third-party notices,
-      // installed beside the app.
+      // `beforeBuildCommand`), pyeapi's wheel, the licence and the
+      // third-party notices, installed beside the app.
       resources: {
         [`../target/release/${CLI_EXE}`]: CLI_EXE,
-        [`../target/release/python/${wheel}`]: `python/${wheel}`,
+        ...wheels,
         "../LICENSE": "LICENSE",
         [`../target/release/${NOTICES_FILE}`]: NOTICES_FILE,
       },
@@ -498,8 +508,8 @@ function windows() {
   }
 
   // The portable zip: the program, the headless binary, the Python bridge's
-  // wheel, the marker that makes it portable (it only announces updates), the
-  // README, the licence and the third-party notices.
+  // wheel and pyeapi's, the marker that makes it portable (it only announces
+  // updates), the README, the licence and the third-party notices.
   const exeName = `${tauriConfig.mainBinaryName ?? "enodix"}.exe`;
   const portableName = `${productName}_${version}_${ARCH.windows}-portable`;
   const stage = join(ROOT, "target", "dist", "stage", portableName);
@@ -508,10 +518,11 @@ function windows() {
   copyFileSync(join(ROOT, "target", "release", exeName), join(stage, exeName));
   copyFileSync(join(ROOT, "target", "release", CLI_EXE), join(stage, CLI_EXE));
   mkdirSync(join(stage, "python"));
-  copyFileSync(
-    join(ROOT, "target", "release", "python", wheel),
-    join(stage, "python", wheel),
-  );
+  for (const name of [wheel, pyeapi])
+    copyFileSync(
+      join(ROOT, "target", "release", "python", name),
+      join(stage, "python", name),
+    );
   writeFileSync(
     join(stage, PORTABLE_MARKER),
     `This file makes this copy of ${productName} portable: it tells you when a new\r\n` +
@@ -565,7 +576,7 @@ function linux() {
     rmSync(join(bundles, folder), { recursive: true, force: true });
   // The headless binary goes to /usr/bin, beside the app's own program
   // (where the app looks for it) and on the PATH (where the Python bridge
-  // finds it); the wheel to /usr/lib/<product>/python, the resource folder;
+  // finds it); the wheels to /usr/lib/<product>/python, the resource folder;
   // the GPL where each kind of package keeps its licence (LINUX_LICENCE),
   // and the third-party notices beside it (LINUX_NOTICES).
   const cli = { [`/usr/bin/${CLI_LINUX}`]: `../target/release/${CLI_LINUX}` };
@@ -613,9 +624,7 @@ function linux() {
     bundle: {
       active: true,
       targets: Object.keys(formats),
-      resources: {
-        [`../target/release/python/${wheel}`]: `python/${wheel}`,
-      },
+      resources: wheels,
       linux: {
         deb: { files: packaged("deb") },
         rpm: { files: packaged("rpm"), postRemoveScript: rpmPostRemove },
@@ -749,13 +758,14 @@ function linuxPackageFiles(format, file) {
   );
 }
 
-/** Fails unless the package holds the headless binary, the wheel and the
+/** Fails unless the package holds the headless binary, the wheels and the
  * licence where they are meant to be. */
 function checkLinuxPackage(format, file) {
   const files = linuxPackageFiles(format, file);
   const expected = [
     `/usr/bin/${CLI_LINUX}`,
     `/usr/lib/${productName}/python/${wheel}`,
+    `/usr/lib/${productName}/python/${pyeapi}`,
     LINUX_LICENCE[format],
     LINUX_NOTICES[format],
   ];
@@ -773,6 +783,11 @@ function checkLinuxPackage(format, file) {
 }
 
 if (!ARCH) fail(`releases are not built on ${process.arch}`);
+try {
+  await buildPyeapiWheel();
+} catch (error) {
+  fail(`pyeapi's wheel: ${error.message}`);
+}
 if (process.platform === "win32") windows();
 else if (process.platform === "linux") linux();
 else fail(`releases are not built on ${process.platform}`);

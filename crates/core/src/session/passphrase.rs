@@ -181,17 +181,27 @@ fn encrypted(key_file: &Path) -> bool {
     )
 }
 
-/// The key file `auth` logs in with, if it is encrypted, has no passphrase
-/// stored and none given in this run of the app: a login that would have to
-/// ask.
-pub(super) fn login_needing_passphrase(auth: &SshAuth) -> Option<PathBuf> {
+/// Which passphrases a login can count on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Passphrases {
+    /// The stored ones, and those given in this run of the app.
+    #[default]
+    GivenHere,
+    /// The stored ones only: the login is another process's, which knows
+    /// none that was typed here (a schedule's run, #532).
+    StoredOnly,
+}
+
+/// The key file `auth` logs in with, if it is encrypted and `known` holds
+/// no passphrase for it: a login that would have to ask.
+pub(super) fn login_needing_passphrase(auth: &SshAuth, known: Passphrases) -> Option<PathBuf> {
     match auth {
         SshAuth::PrivateKey {
             key_file,
             passphrase,
             ..
         } if passphrase.as_deref().is_none_or(str::is_empty)
-            && !has_remembered(key_file)
+            && !(known == Passphrases::GivenHere && has_remembered(key_file))
             && encrypted(key_file) =>
         {
             Some(key_file.clone())

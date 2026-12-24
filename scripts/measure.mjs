@@ -737,7 +737,7 @@ async function measureHosts(workspace, size) {
     for (let i = 0; i < 3; i++) {
       await new Promise((resolve) => setTimeout(resolve, 2500));
       const start = performance.now();
-      await invoke("host_save", { host: { ...host, description: "measured " + i } });
+      await invoke("host_save", { workspace: view.root, host: { ...host, description: "measured " + i } });
       times.push(performance.now() - start);
     }
     times.sort((a, b) => a - b);

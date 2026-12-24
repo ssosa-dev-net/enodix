@@ -48,10 +48,10 @@ Usage:
                 [--update [--rename]] [--expect-digest <digest>]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
   {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
                 [--json]
   {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
@@ -129,8 +129,8 @@ netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             into. The address must be https (plain http only for this
             computer) and its certificate is always checked: --ca-file adds a
             PEM file of certificates to trust.
-run         runs a saved job of the workspace (a snippet, sending or fetching
-            a file; not a Python script) as {PRODUCT} would, with no window:
+run         runs a saved job of the workspace (a snippet, with lines or with
+            steps; not a Python script) as {PRODUCT} would, with no window:
             on its own target, or on those of its hosts the limit names.
 backup      backs up the configuration of the hosts in the limit (all of
             them without one), as {PRODUCT}'s config backup does.
@@ -139,15 +139,20 @@ backup      backs up the configuration of the hosts in the limit (all of
             is asked anything: production hosts are left out unless
             --production is given, and hosts the command guard would ask about
             unless --confirm-guarded is, which is only taken with
-            --expect-digest; a host whose key {PRODUCT} has not trusted, or
+            --expect-digest. One host is sent a profile's password first: if
+            it refuses it, the others with that profile are not tried, as a
+            wrong password sent to all of them can lock a shared account;
+            --go-on-anyway tries every host (for devices that each have an
+            account of their own). A host whose key {PRODUCT} has not trusted, or
             whose key changed, fails with the reason. --plan only shows what
             would run (each host's lines) and the plan's digest, connecting to
             nothing; --expect-digest <digest> refuses a run whose plan has
             another (a snippet, the job, the hosts or how any of them is
             reached changed): give it to every scheduled run. Exit status:
               0  every host ran and finished
-              1  a host failed or was cancelled, nothing could run, the git
-                 store failed, the digest differs, or the run was refused
+              1  a host failed, was not tried or was cancelled, nothing could
+                 run, the git store failed, the digest differs, or the run
+                 was refused
               2  the command line is not understood
               3  every host that ran finished, but hosts were left out
                  (skipped, as the summary says why); --allow-skipped makes
@@ -156,16 +161,19 @@ backup      backs up the configuration of the hosts in the limit (all of
                  whole with {PRODUCT}'s runs (not changed by --allow-skipped)
               5  with --scheduled: nothing ran, because the logins are in the
                  vault (nobody is there to unlock it) or none can be read,
-                 the digest differs, or it could not be planned or started;
-                 kept with {PRODUCT}'s runs as a run that did not run,
-                 saying why (a saved job that is gone, or a run that cannot
-                 be written, is 1 with nothing kept)
+                 the digest differs, or it could not be planned (its saved
+                 job is gone, say) or started; kept with {PRODUCT}'s runs as
+                 a run that did not run, saying why (a run that cannot be
+                 written is 1 with nothing kept)
             The first that applies, in the order 5, 1, 4, 3. --plan exits 0
             (or 1 when the digest differs).
             --scheduled <name> is for a run a schedule starts: it needs
             --expect-digest, names the schedule in the kept run, and never
             asks anyone: logins come from the keychain only, never from the
-            running {PRODUCT} or the vault.
+            running {PRODUCT} or the vault. When a host refused a profile's
+            password in the job's last run, no host is logged in to with it
+            until the profile is changed, or until the job is started by hand
+            and lets it in.
 logins      the stored logins that wait for a yes before they go anywhere
             (as {PRODUCT}'s card of them shows them): a host file this
             computer has not seen, a changed address, port, proxy, way
@@ -239,7 +247,11 @@ clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how
             many it removed. Without --yes it only says how many it would
-            remove, and removes nothing. The vault is not touched.
+            remove, and removes nothing. The vault is not touched. The
+            logins of a data folder of its own (ENODIX_DATA_DIR) have
+            names of their own there and stay; run with that folder, it
+            removes those only, or nothing if the folder has none or was
+            moved or copied and {PRODUCT} not started with it since.
             Uninstalling {PRODUCT} with its data deleted runs it.
 unregister-schedules
             removes from the system's scheduler (Task Scheduler on Windows,

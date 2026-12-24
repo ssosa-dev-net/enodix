@@ -9,7 +9,8 @@
 //! profiles per workspace ([`Workspace::credential_scope`], its stable
 //! identifier; see [`prepare_workspace`]) and matches
 //! names ignoring case. [`KeychainStore`] is the operating system's
-//! keychain (Windows Credential Manager); [`Vault`] is the app's own
+//! keychain (Windows Credential Manager), [`FolderKeychain`] the part of it
+//! that belongs to one data folder; [`Vault`] is the app's own
 //! encrypted file behind a master password; [`MemoryStore`] keeps them in
 //! memory, for tests. [`ActiveStore`] is the one the app uses: the keychain,
 //! or the vault when its file exists.
@@ -38,6 +39,7 @@ use crate::workspace::{Folder, HostId, JumpChainError, Protocol, ResolvedHost, W
 
 mod access;
 mod agent;
+mod folder_keychain;
 mod keychain;
 mod locker;
 mod managers;
@@ -58,6 +60,7 @@ pub use agent::{
     AgentEndpoint, AgentError, AgentServer, AgentSessions, AgentStore, AgentTunnels,
     HostCredentials, NamedSecret, AGENT_SOCKET,
 };
+pub use folder_keychain::{FolderKeychain, KEYCHAIN_NAMES_FILE};
 pub use keychain::{CopiedEntries, KeychainStore, RemovedEntries};
 pub use locker::{Moment, VaultLocker, MAX_IDLE_LOCK_MINUTES};
 pub(crate) use managers::Wanted;
@@ -73,8 +76,8 @@ pub use places::{
 pub(crate) use secrets::validate_name as validate_secret_name;
 pub use secrets::{SecretError, SecretValue, Secrets, MAX_SECRET_NAME};
 pub use vault::{
-    vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile, Vault,
-    VaultError, VaultStatus, VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
+    vault_file, vault_missing, vault_record_file, ActiveStore, KdfParams, OlderVaultFile,
+    OtherLogins, Vault, VaultError, VaultStatus, VAULT_FILE, VAULT_LOCK_FILE, VAULT_RECORD_FILE,
 };
 
 /// The longest profile name accepted, in characters.
@@ -359,6 +362,14 @@ pub trait CredentialStore: Send + Sync {
     /// Windows' Credential Manager is the one that needs it (#464).
     fn settles_within(&self) -> Duration {
         Duration::ZERO
+    }
+
+    /// What the same keychain holds that is not this store's, where that is
+    /// known: for a data folder with names of its own ([`FolderKeychain`]),
+    /// the entries under the installed app's. None of the calls above ever
+    /// changes them.
+    fn others(&self) -> Option<&dyn CredentialStore> {
+        None
     }
 }
 
@@ -1255,11 +1266,22 @@ impl<'a> Profiles<'a> {
     }
 
     /// The profile `name` is another now, or gone: nothing new goes over a
-    /// jump host's connection that logged in with it (#125).
+    /// jump host's connection that logged in with it (#125), and a schedule
+    /// held because of its password tries it again (#488).
     fn no_longer_as(&self, name: &str) {
         if let Some((jumps, _)) = &self.shared_jumps {
             jumps.profile_changed(&self.scope, name);
         }
+        if let Some(places) = &self.places {
+            // Not kept: the schedule stays held until it is started by hand.
+            let _ = places.profile_changed(&self.scope, name);
+        }
+    }
+
+    /// When the profile `name` was last saved, renamed or deleted on this
+    /// computer, as far as that is kept ([`Self::with_places`]; #488).
+    pub fn changed_at(&self, name: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.places.as_ref()?.profile_changed_at(&self.scope, name)
     }
 
     /// How the host `id` logs in over the protocol its settings resolve

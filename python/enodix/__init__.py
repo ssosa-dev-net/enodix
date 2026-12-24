@@ -29,6 +29,7 @@ import os
 from os import PathLike, fspath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
+from ._algorithms import disabled_algorithms
 from ._cli import (
     EXIT_FAILED,
     EXIT_NOT_KEPT,
@@ -75,6 +76,7 @@ __all__ = [
     "VersionWarning",
     "credentials",
     "default_location",
+    "disabled_algorithms",
     "endpoint",
     "job_workspace",
     "find_cli",

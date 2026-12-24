@@ -79,6 +79,7 @@
 
 mod fetch;
 mod file;
+mod gated;
 mod held;
 mod kept;
 mod live;
@@ -105,8 +106,8 @@ use crate::guard::{CommandGuard, GuardHit};
 use crate::known_hosts::KnownHosts;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformInUse};
 use crate::session::{
-    login_needing_person, HostOrigin, HostWay, JumpHost, KeyNeeds, SerialTarget, SessionTarget,
-    SshAuth, SshTarget, TelnetTarget,
+    login_needing_person, HostOrigin, HostWay, JumpHost, KeyNeeds, Passphrases, SerialTarget,
+    SessionTarget, SshAuth, SshTarget, TelnetTarget,
 };
 use crate::steps::StepsPlan;
 use crate::template::{Template, Variables};
@@ -116,7 +117,9 @@ use crate::workspace::{
     ScriptError, Workspace,
 };
 
+pub use crate::past_prompt::PAST_PROMPT_SETTLE;
 pub use fetch::folder_name as fetch_folder_name;
+pub use gated::{ProfileLogin, RefusedLogin};
 pub use held::HOST_VAULT_LOCKED;
 pub use kept::{GuardAnswer, KeptPlan, KeptPlans, PlanId, PlanRefused, MAX_KEPT_PLANS};
 pub use live::{LiveJob, LiveJobs, NewLiveJob};
@@ -215,6 +218,10 @@ pub enum JobStep {
         #[serde(default)]
         overwrite: bool,
     },
+    /// What the saved job `name` did, which the workspace no longer has:
+    /// only in the kept run of a schedule that found it gone (#532,
+    /// [`results::StoredRun::not_run`]). It cannot be planned.
+    GoneJob { name: String },
 }
 
 impl JobStep {
@@ -267,9 +274,51 @@ pub struct JobPlan {
     /// The ways through jump hosts its hosts are reached by (#125), in the
     /// order they were found; `[]` when all are reached directly.
     pub routes: Vec<JobRoute>,
+    /// What is wrong with the settings files of the folders its hosts are
+    /// in, skipped hosts included (#514): a host may run without a setting
+    /// its folder means to give it. Advice only.
+    pub folder_problems: Vec<FolderProblem>,
     /// Keeps the open ones it counts on.
     #[serde(skip)]
     jumps: PlanJumps,
+}
+
+/// A problem of a folder's settings file, and the hosts of a job below it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderProblem {
+    /// The file, relative to the workspace root.
+    pub file: String,
+    /// What is wrong with it, for the user.
+    pub message: String,
+    /// The names of the job's hosts in that folder or below it, in target
+    /// order.
+    pub hosts: Vec<String>,
+}
+
+/// The problems of the folders `hosts` (id and name) are in or below.
+fn folder_problems(workspace: &Workspace, hosts: &[(HostId, String)]) -> Vec<FolderProblem> {
+    workspace
+        .folder_problems()
+        .filter_map(|(folder, problem)| {
+            let hosts: Vec<String> = hosts
+                .iter()
+                .filter(|(id, _)| {
+                    folder.is_empty()
+                        || id
+                            .as_str()
+                            .strip_prefix(folder)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .map(|(_, name)| name.clone())
+                .collect();
+            (!hosts.is_empty()).then(|| FolderProblem {
+                file: problem.file.clone(),
+                message: problem.message.clone(),
+                hosts,
+            })
+        })
+        .collect()
 }
 
 /// The local file a file job sends, as planned.
@@ -529,6 +578,12 @@ pub struct PlannedHost {
     /// in or file job (the script picks its own way; files go over SSH).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// For a script or fill in job, whose Python libraries make their own
+    /// SSH connection: the host is reached over SSH and has legacy crypto on
+    /// (#496). Pre-flight names it, since those libraries no longer have the
+    /// algorithms the switch is for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_crypto: bool,
     /// Telnet runs over TLS for it (#133): encrypted, so pre-flight does
     /// not mark it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -856,8 +911,29 @@ impl JobPlan {
             hash.update(&(text.len() as u64).to_le_bytes());
             hash.update(text.as_bytes());
         };
-        let missing = !self.missing_variables.is_empty();
-        for host in &self.hosts {
+        // Every field of the plan by name, without `..`: one added later
+        // does not compile until somebody decided whether it goes in (#504).
+        // What a host is sent is [`PlannedHost::sent`]'s to say. This
+        // digest is of what is sent; what is only shown, or decides who runs
+        // and how, stays out.
+        let Self {
+            hosts,
+            missing_variables,
+            step: _,
+            skipped: _,
+            production: _,
+            workspace: _,
+            script: _,
+            file: _,
+            unapproved_platforms: _,
+            default_parallel: _,
+            settings: _,
+            routes: _,
+            folder_problems: _,
+            jumps: _,
+        } = self;
+        let missing = !missing_variables.is_empty();
+        for host in hosts {
             field("\0host");
             field(&host.id.to_string());
             for (kind, _, text) in host.sent(missing) {
@@ -1229,6 +1305,30 @@ struct BackupWork {
     /// The definition's secret patterns, added to the masking rules of
     /// what the git store commits (#346).
     secret_patterns: Option<String>,
+    /// The definition's error patterns: an answer that begins or ends with
+    /// such a line is a refusal, never a configuration (#512).
+    error_patterns: Option<String>,
+    /// The definition's pattern for the last line of a whole configuration.
+    config_end: Option<String>,
+    /// The least number of lines the definition says one has.
+    config_min_lines: Option<usize>,
+}
+
+impl BackupWork {
+    /// The backup by `definition`, whose show-config command is `command`.
+    fn of(definition: &PlatformDefinition, command: String, retention: Retention) -> Self {
+        Self {
+            command,
+            ignored_lines: given(&definition.ignored_lines),
+            retention,
+            secret_patterns: given(&definition.secret_patterns),
+            error_patterns: given(&definition.error_patterns),
+            config_end: given(&definition.config_end),
+            // One that cannot be read makes the definition unusable.
+            config_min_lines: given(&definition.config_min_lines)
+                .and_then(|lines| crate::platform::parse_config_lines(&lines).ok()),
+        }
+    }
 }
 
 /// An enable secret, kept out of `Debug` and wiped when dropped.
@@ -1489,8 +1589,18 @@ pub enum SkipReason {
     /// Its private key is encrypted, no passphrase is stored and none was
     /// given in this run of the app (#121): a job cannot ask for one.
     /// Opening the host in a terminal asks, and can remember the answer.
-    #[error("its private key {key_file} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one")]
-    KeyNeedsPassphrase { key_file: String },
+    #[error("{}", key_needs_passphrase(.key_file, .jump_host, *.unattended))]
+    KeyNeedsPassphrase {
+        key_file: String,
+        /// The jump host whose login it is; `None`: the host's own.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        jump_host: Option<String>,
+        /// The run is one with nobody to ask (#159, #532): only a stored
+        /// passphrase counts, not one given in this run of the app. Not
+        /// serialised: the message says it.
+        #[serde(skip)]
+        unattended: bool,
+    },
     /// Its login uses the file of a security key (#124), which signs only
     /// once it is touched; or `jump_host`'s does, and the app is not logged
     /// in to that one already (#125). Also a key made without the touch
@@ -1557,6 +1667,20 @@ fn quoted(lines: &[String]) -> String {
 }
 
 impl SkipReason {
+    /// The key file `key_file` is encrypted and `known` has no passphrase
+    /// for it: the host's own login, or `jump_host`'s.
+    fn key_needs_passphrase(
+        key_file: &std::path::Path,
+        jump_host: Option<String>,
+        known: Passphrases,
+    ) -> Self {
+        Self::KeyNeedsPassphrase {
+            key_file: key_file.display().to_string(),
+            jump_host,
+            unattended: known == Passphrases::StoredOnly,
+        }
+    }
+
     fn address_changed(changes: &crate::credentials::AddressChanges) -> Self {
         let said: Vec<String> = changes.changes.iter().map(ToString::to_string).collect();
         Self::AddressChanged {
@@ -1590,6 +1714,26 @@ fn no_destination(platform: &Option<String>) -> String {
         Some(platform) => {
             format!("its platform {platform} has no file folder, and no destination was typed")
         }
+    }
+}
+
+fn key_needs_passphrase(key_file: &str, jump_host: &Option<String>, unattended: bool) -> String {
+    let key = match jump_host {
+        None => format!("its private key {key_file}"),
+        Some(jump_host) => format!("the private key {key_file} of its jump host {jump_host}"),
+    };
+    if unattended {
+        let profile = match jump_host {
+            None => "its credential profile",
+            Some(_) => "that host's credential profile",
+        };
+        format!(
+            "{key} is encrypted and the passphrase is not saved in {profile}: save it there, as nobody is there to type it when the job runs (one given in the app until it closes does not count)"
+        )
+    } else {
+        format!(
+            "{key} is encrypted and no passphrase is stored or given in this run of the app, and a job cannot ask for one"
+        )
     }
 }
 
@@ -1677,7 +1821,18 @@ pub fn plan(
     target: &JobTarget,
     step: &JobStep,
 ) -> Result<JobPlan, PlanError> {
-    let mut planned = plan_hosts(workspace, profiles, target, step)?;
+    plan_knowing(workspace, profiles, target, step, Passphrases::GivenHere)
+}
+
+/// [`plan`], counting on the `passphrases` named.
+fn plan_knowing(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    target: &JobTarget,
+    step: &JobStep,
+    passphrases: Passphrases,
+) -> Result<JobPlan, PlanError> {
+    let mut planned = plan_hosts(workspace, profiles, target, step, passphrases)?;
     planned.fill_lines();
     Ok(planned)
 }
@@ -1687,7 +1842,11 @@ fn plan_hosts(
     profiles: &Profiles<'_>,
     target: &JobTarget,
     step: &JobStep,
+    passphrases: Passphrases,
 ) -> Result<JobPlan, PlanError> {
+    if let JobStep::GoneJob { name } = step {
+        return Err(PlanError::NoSuchJob(name.clone()));
+    }
     if let JobStep::Snippet { name, .. } = step {
         if workspace.snippet(name).is_none() {
             return Err(PlanError::NoSuchSnippet(name.clone()));
@@ -1739,9 +1898,11 @@ fn plan_hosts(
         unapproved_platforms: Vec::new(),
         settings: JobSettings::default(),
         routes: Vec::new(),
+        folder_problems: Vec::new(),
         jumps: PlanJumps::default(),
     };
-    let mut routes = Routes::default();
+    let mut targeted = Vec::new();
+    let mut routes = Routes::counting_on(passphrases);
     for id in target_hosts(workspace, target)? {
         let Some(host) = workspace.resolve_host(&id) else {
             plan.skipped.push(SkippedHost {
@@ -1752,6 +1913,7 @@ fn plan_hosts(
             });
             continue;
         };
+        targeted.push((id.clone(), host.host.name.clone()));
         let runs = match step {
             JobStep::Script { .. } => script_runnable(workspace, profiles, &host, &mut routes),
             JobStep::Enrich => enrich_runnable(workspace, profiles, &host, &mut routes),
@@ -1778,6 +1940,9 @@ fn plan_hosts(
                     address: host.host.address.clone(),
                     protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
                         .then_some(host.settings.protocol.value),
+                    legacy_crypto: step.runs_script()
+                        && host.settings.protocol.value == Protocol::Ssh
+                        && host.settings.legacy_crypto.value,
                     tls: host.settings.protocol.value == Protocol::Telnet
                         && host.settings.telnet_tls.value,
                     serial_port: work
@@ -1826,6 +1991,7 @@ fn plan_hosts(
         }
     }
 
+    plan.folder_problems = folder_problems(workspace, &targeted);
     routes.finish(&mut plan);
     if let Some(script) = &mut plan.script {
         script.profiles = script_profiles(workspace, &plan.hosts);
@@ -2105,15 +2271,19 @@ fn runnable(
         | JobStep::Script { .. }
         | JobStep::Enrich
         | JobStep::SendFile { .. }
-        | JobStep::FetchFile { .. } => None,
-        JobStep::ConfigBackup => Some(BackupWork {
-            command: given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
-                platform: definition.name.clone(),
-            })?,
-            ignored_lines: given(&definition.ignored_lines),
-            retention: retention_of(&host.settings),
-            secret_patterns: given(&definition.secret_patterns),
-        }),
+        | JobStep::FetchFile { .. }
+        | JobStep::GoneJob { .. } => None,
+        JobStep::ConfigBackup => {
+            let command =
+                given(&definition.show_config).ok_or_else(|| SkipReason::NoShowConfig {
+                    platform: definition.name.clone(),
+                })?;
+            Some(BackupWork::of(
+                definition,
+                command,
+                retention_of(&host.settings),
+            ))
+        }
     };
     let profile = match profiles
         .login_with(id, protocol)
@@ -2159,7 +2329,7 @@ fn runnable(
         (None, Some(console), keys)
     } else {
         let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-        no_person_needed(&target.auth)?;
+        no_person_needed(&target.auth, routes.passphrases)?;
         let keys = KeyPlace::of(&target);
         (Some(target), None, keys)
     };
@@ -2452,7 +2622,7 @@ fn fetch_runnable(
     let definition = listed.map(|listed| listed.definition.clone());
     let platform = host.settings.platform.as_ref().map(|p| p.value.clone());
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    no_person_needed(&target.auth)?;
+    no_person_needed(&target.auth, routes.passphrases)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2535,7 +2705,7 @@ fn file_runnable(
             })?
     };
     let target = profiles.profile_target(id).map_err(SkipReason::from)?;
-    no_person_needed(&target.auth)?;
+    no_person_needed(&target.auth, routes.passphrases)?;
     let work = HostWork {
         keys: KeyPlace::of(&target),
         target: Some(target),
@@ -2640,7 +2810,7 @@ fn way_in(
     let id = &host.host.id;
     if host.settings.protocol.value == Protocol::Ssh {
         let own = profiles.profile_target(id).ok();
-        let own = own.and_then(|target| no_person_needed(&target.auth).err());
+        let own = own.and_then(|target| no_person_needed(&target.auth, routes.passphrases).err());
         if let Some(own @ SkipReason::KeyNeedsTouch { .. }) = own {
             routes.forget(id);
             return Err(own);
@@ -2652,17 +2822,16 @@ fn way_in(
 /// Leaves out a host whose own login needs a person each time: to type a
 /// passphrase or touch a security key. Its jump hosts' are looked at with
 /// its way ([`ways_through`]).
-fn no_person_needed(auth: &SshAuth) -> Result<(), SkipReason> {
-    let Some((key_file, needs)) = login_needing_person(auth) else {
+fn no_person_needed(auth: &SshAuth, known: Passphrases) -> Result<(), SkipReason> {
+    let Some((key_file, needs)) = login_needing_person(auth, known) else {
         return Ok(());
     };
-    let key_file = key_file.display().to_string();
     Err(match needs {
         KeyNeeds::Touch => SkipReason::KeyNeedsTouch {
-            key_file,
+            key_file: key_file.display().to_string(),
             jump_host: None,
         },
-        KeyNeeds::Passphrase => SkipReason::KeyNeedsPassphrase { key_file },
+        KeyNeeds::Passphrase => SkipReason::key_needs_passphrase(&key_file, None, known),
     })
 }
 

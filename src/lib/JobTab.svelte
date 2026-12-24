@@ -31,8 +31,11 @@
     allLinesText,
     guardAsks,
     hostLinesText,
+    hostsBelowText,
     jobGuardedLines,
     lineLabel,
+    notTriedText,
+    stateReason,
     stateText,
     type UploadVerification,
   } from "./jobs";
@@ -42,7 +45,7 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
-  import { inventory } from "./inventory.svelte";
+  import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
   import { preferences } from "./preferences.svelte";
@@ -52,6 +55,7 @@
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
+  import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
   import { stepsText } from "./steps";
 
@@ -63,8 +67,9 @@
   }
 
   let { subject, onclose }: Props = $props();
-
   const draft = untrack(() => jobDrafts[subject]);
+  /** The workspace it was asked for in (#518). */
+  const workspace = draft.workspace;
   const target = draft.target;
   const label = draft.label;
 
@@ -180,6 +185,9 @@
   let productionConfirmed = $state(false);
   /** The user's yes to the lines that can take a device down (#120). */
   let guardedConfirmed = $state(false);
+  /** Whether every host is logged in to, also once one refused the password
+   * (#488). */
+  let anyway = $state(draft.goOnAnyway ?? false);
   /** Whether the shell refused to start the plan shown (then it can be
    * planned again from here). */
   let refused = $state(false);
@@ -312,7 +320,7 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(target, jobStep(), settings);
+      const planned = await planJob(workspace, target, jobStep(), settings);
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
@@ -360,6 +368,7 @@
           label,
           parallel ?? plan.defaultParallel,
           guardedConfirmed,
+          anyway,
         );
       } catch (reason) {
         refused = true;
@@ -377,7 +386,11 @@
   async function approve(platform: PlatformInUse) {
     let approved = false;
     await attempt(async () => {
-      await approvePlatform(platform.definition.name, platform.digest);
+      await approvePlatform(
+        workspace,
+        platform.definition.name,
+        platform.digest,
+      );
       approved = true;
       approvalsChanged();
     });
@@ -422,6 +435,12 @@
     return "";
   }
 
+  /** The hosts a script's libraries may not reach, by name (#496). */
+  const legacyHosts = $derived(
+    (plan?.hosts ?? [])
+      .filter((host) => host.legacyCrypto)
+      .map((host) => host.name),
+  );
   /** Planned hosts the run would refuse for a host key (#129). */
   const untrustedKeys = $derived(
     plan?.hosts.filter((host) => host.hostKeys).length ?? 0,
@@ -469,6 +488,7 @@
     done: sending ? "Sent" : fetching ? "Fetched" : "Done",
     alreadyThere: "Already there",
     failed: "Failed",
+    notTried: "Not tried",
     cancelled: "Cancelled",
   };
 
@@ -480,7 +500,13 @@
   }
 
   const counts = $derived.by(() => {
-    const count = { done: 0, alreadyThere: 0, failed: 0, cancelled: 0 };
+    const count = {
+      done: 0,
+      alreadyThere: 0,
+      failed: 0,
+      notTried: 0,
+      cancelled: 0,
+    };
     for (const state of Object.values(states)) {
       if (state.kind in count) count[state.kind as keyof typeof count] += 1;
     }
@@ -855,6 +881,37 @@
         >
       {/if}
     </p>
+    {#if legacyHosts.length > 0}
+      <p class="folder-problem" data-job-legacy-crypto={legacyHosts.length}>
+        {legacyHosts.length === 1
+          ? "1 host has"
+          : `${legacyHosts.length} hosts have`} Legacy crypto on:
+        <strong data-job-legacy-crypto-hosts
+          >{visible(hostsBelowText(legacyHosts))}</strong
+        >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
+        over them) cannot reach a device that has only SHA-1 key exchanges or
+        <code>ssh-rsa</code> host keys.
+        {#if policyRule("legacy_crypto") === "forbidden"}
+          Your organisation does not allow those algorithms, so no other job
+          reaches it either.
+        {:else if enriching}
+          Such a device reports nothing here: fill in its fields by hand.
+        {:else}
+          A snippet job reaches it as a terminal does, and so does a script that
+          types into a session you have open.
+        {/if}
+      </p>
+    {/if}
+    {#each plan.folderProblems ?? [] as problem, index (index)}
+      <p class="folder-problem" data-job-folder-problem={problem.file}>
+        <strong>{visible(problem.file)}</strong>: {visible(problem.message)}.
+        <span data-job-folder-problem-hosts
+          >Hosts of this job below it: {visible(
+            hostsBelowText(problem.hosts),
+          )}.</span
+        >
+      </p>
+    {/each}
     <JobRoutes
       plan={plan.id}
       routes={plan.routes ?? []}
@@ -1101,6 +1158,22 @@
         />
         <span class="hint">1 to {MAX_PARALLEL}</span>
       </label>
+      {#if plan.hosts.length > 1}
+        <label class="check" data-job-anyway>
+          <input
+            type="checkbox"
+            name="job-go-on-anyway"
+            bind:checked={anyway}
+          />
+          <span>
+            Go on anyway if a host refuses the password
+            <span class="hint"
+              >otherwise the other hosts with that password are not tried, so
+              that it does not lock the account</span
+            >
+          </span>
+        </label>
+      {/if}
     {/if}
     {#if timed}
       <div class="times" data-job-times>
@@ -1260,7 +1333,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button
@@ -1282,9 +1355,25 @@
       {sending ? "sent" : fetching ? "fetched" : "done"}{counts.alreadyThere
         ? `, ${counts.alreadyThere} already there`
         : ""}, {counts.failed}
-      failed{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
+      failed{counts.notTried
+        ? `, ${counts.notTried} not tried`
+        : ""}{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""} of
       {plan.hosts.length}.
     </p>
+    {#if finished && live !== null && counts.notTried > 0}
+      {@const run = live.run}
+      <div class="not-tried" data-job-not-tried={counts.notTried}>
+        <p class="note">{notTriedText(counts.notTried)}</p>
+        <button
+          type="button"
+          data-job="anyway"
+          title="Plan the job again for the hosts that were not tried"
+          disabled={busy}
+          onclick={() => attempt(() => goOnAnyway(workspace, run))}
+          >Go on anyway…</button
+        >
+      </div>
+    {/if}
     {#if gitStore}
       <p
         class={gitStore.kind === "failed" ? "note error" : "note"}
@@ -1306,15 +1395,20 @@
               >{stateText(state, STATE_LABELS)}</span
             >
             <span>{host.name}</span>
-            {#if state.kind === "failed"}
-              <span class="reason" data-job-reason>{state.reason}</span>
+            {#if stateReason(state) !== null}
+              <span
+                class="reason"
+                class:quiet={state.kind === "notTried"}
+                data-job-reason>{stateReason(state)}</span
+              >
             {/if}
             {#if backups[host.id]}
+              {@const outcome = backups[host.id]}
               <span
                 class="backup"
-                data-job-backup={backups[host.id].kind}
-                data-version={backups[host.id].version}
-                >{outcomeText(backups[host.id])}</span
+                class:shrunk={outcome.kind === "saved" && outcome.shrunk}
+                data-job-backup={outcome.kind}
+                data-version={outcome.version}>{outcomeText(outcome)}</span
               >
             {/if}
             {#if filing && state.kind === "running" && progress[host.id]}
@@ -1375,7 +1469,7 @@
           data-job="detach"
           title="Show the run in a window of its own; this tab closes"
           onclick={() =>
-            detachRun(run).then(
+            detachRun(workspace, run).then(
               () => close(true),
               (reason) => (error = String(reason)),
             )}>Open in window</button
@@ -1559,6 +1653,12 @@
     color: var(--warning);
   }
 
+  .folder-problem {
+    margin: 0;
+    color: var(--warning);
+    overflow-wrap: anywhere;
+  }
+
   .untrusted {
     color: var(--warning);
   }
@@ -1698,6 +1798,10 @@
     color: var(--muted);
   }
 
+  .backup.shrunk {
+    color: var(--warning);
+  }
+
   .retention {
     margin: var(--space-1) 0;
     padding-left: var(--space-1-5);
@@ -1705,8 +1809,20 @@
     font-size: var(--text-xs);
   }
 
+  .reason.quiet {
+    color: var(--muted);
+  }
+
+  .state.notTried,
   .state.cancelled {
     color: var(--warning);
+  }
+
+  .not-tried {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    align-items: center;
   }
 
   .note {

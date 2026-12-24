@@ -9,6 +9,7 @@
 ;                        (the identifier's second part, Tauri's default)
 ;   ENODIX_CLI          the headless binary beside the app
 ;   ENODIX_WHEEL        this version's Python wheel, in python\
+;   ENODIX_PYEAPI_WHEEL  the wheel of pyeapi (NAPALM's) beside it
 ;   ENODIX_FORMER_IDENTIFIERS  the former identifiers (#185), which the
 ;                        data folders and saved logins were named after,
 ;                        as the uninstaller's message names them
@@ -76,19 +77,25 @@ FunctionEnd
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${ENODIX_CLI}" "${ENODIX_CLI}"
 !macroend
 
-; After the files are in place: the wheels of other versions go (their
-; names change with the version, so Tauri's uninstaller would never remove
-; them); the old vendor key goes, the folder being remembered under the
-; new one now.
-!macro NSIS_HOOK_POSTINSTALL
-  FindFirst $R8 $R9 "$INSTDIR\python\${ENODIX_PRODUCT}-*-py3-none-any.whl"
+; Deletes the wheels of the package NAME in python\ but KEEP ("" for none).
+!macro ENODIX_DELETE_WHEELS NAME KEEP
+  FindFirst $R8 $R9 "$INSTDIR\python\${NAME}-*-py3-none-any.whl"
   ${DoWhile} $R9 != ""
-    ${If} $R9 != "${ENODIX_WHEEL}"
+    ${If} $R9 != "${KEEP}"
       Delete "$INSTDIR\python\$R9"
     ${EndIf}
     FindNext $R8 $R9
   ${Loop}
   FindClose $R8
+!macroend
+
+; After the files are in place: the wheels of other versions go (their
+; names change with the version, so Tauri's uninstaller would never remove
+; them); the old vendor key goes, the folder being remembered under the
+; new one now.
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro ENODIX_DELETE_WHEELS "${ENODIX_PRODUCT}" "${ENODIX_WHEEL}"
+  !insertmacro ENODIX_DELETE_WHEELS "pyeapi" "${ENODIX_PYEAPI_WHEEL}"
   WriteRegStr SHCTX "${UNINSTKEY}" "Comments" "${ENODIX_DESCRIPTION}"
   !if "${ENODIX_OLD_VENDOR}" != "${MANUFACTURER}"
     DeleteRegKey HKCU "Software\${ENODIX_OLD_VENDOR}\${PRODUCTNAME}"
@@ -143,9 +150,12 @@ FunctionEnd
     ; program's saved logins. The binary honours it only with --test-run
     ; (#98), and without it clear-keychain refuses to run while it is set,
     ; so both variables are taken out of the environment the binary
-    ; inherits: only the app's entries go.
+    ; inherits: only the app's entries go. ENODIX_DATA_DIR too: with it the
+    ; binary would remove the logins of that data folder in place of the
+    ; installed app's (#519).
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_KEYCHAIN_PREFIX", p 0)'
     System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_FORMER_KEYCHAIN_PREFIXES", p 0)'
+    System::Call 'kernel32::SetEnvironmentVariable(t "ENODIX_DATA_DIR", p 0)'
     nsExec::ExecToLog '"$INSTDIR\${ENODIX_CLI}" clear-keychain --yes'
     Pop $0
     ${If} $0 != "0"
@@ -155,8 +165,8 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; After Tauri's files are removed: every wheel of the product left in
-; python\ (only those: other files there are not touched), then the folder,
+; After Tauri's files are removed: every wheel of the product and of pyeapi
+; left in python\ (only those: other files there are not touched), then the folder,
 ; then the install folder if it is empty. With "Delete the application
 ; data" ticked (never on an update), what is left under the former
 ; identifiers goes too (#185): the note the app leaves in place of each
@@ -166,12 +176,8 @@ FunctionEnd
   ${AndIf} $UpdateMode <> 1
     !insertmacro ENODIX_REMOVE_FORMER_FOLDERS
   ${EndIf}
-  FindFirst $R8 $R9 "$INSTDIR\python\${ENODIX_PRODUCT}-*-py3-none-any.whl"
-  ${DoWhile} $R9 != ""
-    Delete "$INSTDIR\python\$R9"
-    FindNext $R8 $R9
-  ${Loop}
-  FindClose $R8
+  !insertmacro ENODIX_DELETE_WHEELS "${ENODIX_PRODUCT}" ""
+  !insertmacro ENODIX_DELETE_WHEELS "pyeapi" ""
   RMDir "$INSTDIR\python"
   RMDir "$INSTDIR"
 !macroend

@@ -9,7 +9,6 @@
 //! each host that failed and why, and what was done is read back once.
 
 use std::collections::BTreeSet;
-use std::fs;
 
 use serde::{Deserialize, Serialize};
 use serde_norway::Mapping;
@@ -17,9 +16,7 @@ use serde_norway::Mapping;
 use super::import::{overlay, settings_from_text};
 use super::moves::Moved;
 use super::settings::apply_settings;
-use super::{
-    io_error, set_key, write_mapping, EditError, Entry, Folder, HostId, Settings, Workspace,
-};
+use super::{set_key, EditError, Entry, Folder, HostId, Settings, Workspace};
 use crate::import::csv::{path_of, ImportSetting};
 
 /// How many sessions a selection may open without asking first: more than
@@ -268,7 +265,8 @@ impl Workspace {
     /// that setting changed would: the file keeps its key order, and only
     /// the files the setting changes are touched. Nothing is written when
     /// the edit is refused for any host, or a file was changed outside the
-    /// app since it was loaded ([`EditError::ChangedOutside`]); a write
+    /// app since it was loaded ([`EditError::ChangedOutside`]), or a comment
+    /// would go that may not ([`EditError::LosesComments`]); a write
     /// that the file system refuses after that fails that host only, and
     /// is named in [`SettingWritten::failed`].
     pub fn write_setting(
@@ -281,10 +279,25 @@ impl Workspace {
             let host = self.existing_host(id)?;
             self.unchanged_on_disk(host)?;
         }
+        let mut lost = Vec::new();
+        let mut may_go = true;
+        for (id, document) in &prepared.writes {
+            if let Some(new) = self.rewritten(id.as_str(), document)? {
+                may_go &= self.may_go(&new);
+                if !new.loss.comments.is_empty() {
+                    lost.push(new.loss);
+                }
+            }
+        }
+        // All of them, those that may go too: who is asked again answers for
+        // the whole edit.
+        if !may_go {
+            return Err(EditError::LosesComments(lost));
+        }
         let mut written = Vec::new();
         let mut failed = Vec::new();
         for (id, document) in prepared.writes {
-            match write_mapping(&self.root, id.as_str(), &document) {
+            match self.write_mapping(id.as_str(), &document) {
                 Ok(()) => written.push(id),
                 Err(error) => failed.push(HostFailure {
                     host: id,
@@ -372,8 +385,10 @@ impl Workspace {
         }
         let mut deleted = Vec::new();
         let mut failed = Vec::new();
-        for id in hosts {
-            match fs::remove_file(self.root.join(id.as_str())).map_err(io_error(id.as_str())) {
+        let paths: Vec<&str> = hosts.iter().map(HostId::as_str).collect();
+        let answers = self.discard(&paths);
+        for (id, answer) in hosts.into_iter().zip(answers) {
+            match answer {
                 Ok(()) => deleted.push(id),
                 Err(error) => failed.push(HostFailure {
                     host: id,

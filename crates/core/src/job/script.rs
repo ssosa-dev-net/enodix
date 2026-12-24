@@ -263,6 +263,7 @@ impl Runner {
                 fetched: None,
             }],
             file: None,
+            logins: Vec::new(),
         };
         let _ = self.events.send(JobEvent::Finished(report));
     }
@@ -366,18 +367,18 @@ impl Runner {
             .stderr(writer);
         // The script and what it starts end when it is cancelled, when it
         // has ended (what it left behind), and when this process ends,
-        // however it ends (`crate::process`).
-        let started = process::start(&mut command);
+        // however it ends (`crate::process`). Its processes, and only they,
+        // may ask with the token from now until the grant is dropped as this
+        // returns.
+        let started = match &grant {
+            Some(grant) => grant.start(&mut command),
+            None => process::start(&mut command),
+        };
         // The command holds this process's copies of the pipe's writing
         // end: gone, the pipe ends once the script (and what it started)
         // closed theirs.
         drop(command);
         let mut tree = started.map_err(not_started)?;
-        // Its processes, and only they, may ask with the token from now
-        // until the grant is dropped as this returns.
-        if let Some(grant) = &grant {
-            grant.admit(tree.members());
-        }
         self.state(HostState::Running);
 
         // Bounded: a script writing faster than its output is taken waits

@@ -69,6 +69,7 @@
 //! time, [`TestSshServer::set_config_stall`] pauses it half way through a
 //! line; [`TestSshServer::set_shell_start`] replaces each shell's first
 //! prompt with pieces sent after pauses (a banner, a log message);
+//! [`TestSshServer::set_answer`] replaces the answer to a command;
 //! [`TestSshServer::ask_password_at_login`] makes every shell ask
 //! [`LOGIN_QUESTION`] in-band before its first prompt.
 //! [`TestSshServer::connections_open`] and
@@ -517,6 +518,9 @@ pub struct ServerQuirks {
     /// Remote forward requests are never answered
     /// ([`TestSshServer::never_answer_remote_forwards`]).
     hold_remote_forwards: AtomicBool,
+    /// The next remote forward request is never answered (the shell's
+    /// `remote silent`).
+    hold_next_remote_forward: AtomicBool,
     /// A device wipes its `--More--` as IOS does (backspaces, blanks,
     /// backspaces) instead of with an escape sequence.
     ios_erase: AtomicBool,
@@ -778,6 +782,9 @@ struct Device {
     config_stall: Arc<Mutex<Option<(String, Duration)>>>,
     /// What every shell shows in place of its first prompt.
     shell_start: Arc<Mutex<Option<Pieces>>>,
+    /// The start of a line typed, and what such a line shows whatever it
+    /// would do; the latest that matches counts.
+    answers: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Output in pieces, each sent after its pause.
@@ -1175,6 +1182,13 @@ impl TestSshServer {
         self.remote_forwards.active.lock().unwrap().clone()
     }
 
+    /// How many times its clients have told it to listen no more for a
+    /// remote forward, ever.
+    #[allow(dead_code)]
+    pub fn remote_forward_cancels(&self) -> usize {
+        self.remote_forwards.cancelled.load(Ordering::SeqCst)
+    }
+
     /// How many remote forwards its clients have asked for, ever.
     #[allow(dead_code)]
     pub fn remote_forward_requests(&self) -> usize {
@@ -1220,12 +1234,22 @@ impl TestSshServer {
 
     /// From now on, a request for a remote forward is counted
     /// ([`Self::remote_forward_requests`]) and never answered, and nor is
-    /// anything its connection sends after it.
+    /// anything its connection sends after it, until
+    /// [`Self::answer_remote_forwards`].
     #[allow(dead_code)]
     pub fn never_answer_remote_forwards(&self) {
         self.quirks
             .hold_remote_forwards
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the requests for remote forwards again, the ones that wait
+    /// included, and then what came after them.
+    #[allow(dead_code)]
+    pub fn answer_remote_forwards(&self) {
+        self.quirks
+            .hold_remote_forwards
+            .store(false, Ordering::SeqCst);
     }
 
     /// How many shells its clients have asked for.
@@ -1334,6 +1358,15 @@ impl TestSshServer {
     pub fn set_config_stall(&self, line: &str, pause: Duration) {
         let device = self.device.as_ref().expect("a device-mode server");
         *device.config_stall.lock().unwrap() = Some((line.to_string(), pause));
+    }
+
+    /// From now on, a device-mode server only shows `text` (LF line breaks)
+    /// for every line typed that starts with `command`, and does nothing
+    /// else: a device that refuses it (every line for an empty one).
+    pub fn set_answer(&self, command: &str, text: &str) {
+        let device = self.device.as_ref().expect("a device-mode server");
+        let answer = (command.to_string(), text.replace('\n', "\r\n"));
+        device.answers.lock().unwrap().push(answer);
     }
 
     /// From now on, every shell of a device-mode server shows `pieces`, each
@@ -1629,6 +1662,8 @@ struct RemoteForwards {
     active: Mutex<Vec<(String, u32)>>,
     /// How many were asked for, ever.
     asked: AtomicUsize,
+    /// How many were cancelled, ever.
+    cancelled: AtomicUsize,
 }
 
 /// What the shell's `remote` command prints: a forwarded-tcpip channel for
@@ -1727,6 +1762,7 @@ impl Device {
             echo_secret: Arc::default(),
             config_stall: Arc::default(),
             shell_start: Arc::default(),
+            answers: Arc::default(),
         }
     }
 
@@ -2065,6 +2101,15 @@ impl ScriptedShell {
         let device = self.device.is_some();
         let state = self.channels.entry(channel).or_default();
         let line = String::from_utf8_lossy(&std::mem::take(&mut state.line)).into_owned();
+        let answer = self.device.as_ref().and_then(|device| {
+            let answers = device.answers.lock().unwrap();
+            let found = answers.iter().rev().find(|(of, _)| line.starts_with(of));
+            found.map(|(_, text)| text.clone())
+        });
+        if let Some(text) = answer {
+            session.data(channel, text.into_bytes())?;
+            return session.data(channel, self.prompt(channel));
+        }
         let mut words = line.split_whitespace();
         match words.next() {
             Some("size") => {
@@ -2107,7 +2152,15 @@ impl ScriptedShell {
             // the echo) as `remote: <banner> <echo>`, or `remote: refused`;
             // `remote: not forwarded` if the client asked for none there.
             // `remote unasked PORT` opens one anyway, as a hostile device
-            // would.
+            // would. `remote silent` leaves the next request for a remote
+            // forward unanswered, and all that its connection sends after
+            // it (#528).
+            Some("remote") if line.split_whitespace().nth(1) == Some("silent") => {
+                self.quirks
+                    .hold_next_remote_forward
+                    .store(true, Ordering::SeqCst);
+                session.data(channel, &b"remote: silent\r\n"[..])?;
+            }
             Some("remote") => {
                 let mut next = words.next();
                 let unasked = next == Some("unasked");
@@ -3150,8 +3203,15 @@ impl Handler for ScriptedShell {
         _session: &mut Session,
     ) -> Result<bool, Self::Error> {
         let asked = self.remote_forwards.asked.fetch_add(1, Ordering::SeqCst);
-        if self.quirks.hold_remote_forwards.load(Ordering::SeqCst) {
+        if self
+            .quirks
+            .hold_next_remote_forward
+            .swap(false, Ordering::SeqCst)
+        {
             std::future::pending::<()>().await;
+        }
+        while self.quirks.hold_remote_forwards.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         if *port == 0 {
             *port = 41000 + u32::try_from(asked).unwrap_or(0);
@@ -3173,6 +3233,9 @@ impl Handler for ScriptedShell {
         let mut active = self.remote_forwards.active.lock().unwrap();
         let before = active.len();
         active.retain(|(a, p)| !(a == address && *p == port));
+        self.remote_forwards
+            .cancelled
+            .fetch_add(1, Ordering::SeqCst);
         Ok(active.len() != before)
     }
 
@@ -3714,6 +3777,31 @@ pub fn log_body(log: &str) -> String {
         Some(at) => text[..at].to_owned(),
         None => text.to_owned(),
     }
+}
+
+/// Waits until `folder` holds a session log that was begun: its file is there,
+/// with its header, and the record knows of it. A session does not wait for
+/// that (#492), so its prompt can come first.
+pub async fn log_begun(folder: &std::path::Path) {
+    logs_begun(folder, 1).await;
+}
+
+/// [`log_begun`], for `count` logs in one folder.
+pub async fn logs_begun(folder: &std::path::Path, count: usize) {
+    let begun = || {
+        let holds_text = |entry: &std::fs::DirEntry| {
+            std::fs::metadata(entry.path()).is_ok_and(|file| file.len() > 0)
+        };
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.filter(holds_text).count() >= count
+    };
+    tokio::time::timeout(WAIT, async {
+        while !begun() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} logs were not begun in {}", folder.display()));
 }
 
 /// A program in `folder` that does nothing for a minute, whatever it is

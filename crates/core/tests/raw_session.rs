@@ -274,6 +274,9 @@ async fn local_echo_shows_and_logs_nothing_typed_at_a_password_question() {
     }
 }
 
+// The passwords typed in these tests start with a letter: a log names the
+// device's port, and one like 50815 would hold a password of digits.
+
 /// The definition of [`own_questions`]: its password and privilege
 /// questions hold none of the default words.
 const OWN_QUESTIONS: &str = "mine:
@@ -495,13 +498,13 @@ async fn local_echo_hides_what_is_typed_at_the_platforms_own_questions() {
     let steps = [
         ("", "r1> "),
         ("\r", "PIN: "),
-        ("4711\r", "Token: "),
-        ("0815\r", "r1# "),
+        ("k4711\r", "Token: "),
+        ("k0815\r", "r1# "),
     ];
     let approved = (OWN_QUESTIONS, Definition::Approved);
     let told = own_questions(&device, approved, Some("stored"), &steps).await;
-    told.kept_out("4711", "password");
-    told.kept_out("0815", "privilege");
+    told.kept_out("k4711", "password");
+    told.kept_out("k0815", "privilege");
     told.shows_the_command("privilege");
 }
 
@@ -523,7 +526,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             password: Some("stored"),
             greeting: b"r1> ",
             answers: &[b"Token: ", b"\r\nr1# "],
-            steps: &[("", "r1> "), ("enable\r", "Token: "), ("0815\r", "r1# ")],
+            steps: &[("", "r1> "), ("enable\r", "Token: "), ("k0815\r", "r1# ")],
         },
         Case {
             // The profile has no password: the PIN is the user's to type.
@@ -531,7 +534,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             password: None,
             greeting: b"Username: ",
             answers: &[b"PIN: ", b"\r\nr1> "],
-            steps: &[("", "PIN: "), ("0815\r", "r1> ")],
+            steps: &[("", "PIN: "), ("k0815\r", "r1> ")],
         },
         Case {
             name: "an empty Enter at the question",
@@ -542,7 +545,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
                 ("", "r1> "),
                 ("enable\r", "Token: "),
                 ("\r", "\r\n"),
-                ("0815\r", "r1# "),
+                ("k0815\r", "r1# "),
             ],
         },
         Case {
@@ -553,8 +556,8 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             steps: &[
                 ("", "r1> "),
                 ("enable\r", "Token: "),
-                ("0815\r", "Token: "),
-                ("0815\r", "r1# "),
+                ("k0815\r", "Token: "),
+                ("k0815\r", "r1# "),
             ],
         },
         Case {
@@ -566,7 +569,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             steps: &[
                 ("", "r1> "),
                 ("dir\renable\r", "Token: "),
-                ("0815\r", "r1# "),
+                ("k0815\r", "r1# "),
             ],
         },
         Case {
@@ -577,8 +580,8 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             steps: &[
                 ("", "r1> "),
                 ("enable\r", "Token: "),
-                ("0815\r", "Bad token. Token: "),
-                ("0815\r", "r1# "),
+                ("k0815\r", "Bad token. Token: "),
+                ("k0815\r", "r1# "),
             ],
         },
     ];
@@ -586,7 +589,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
         let device = RawDevice::answering(case.greeting, case.answers).await;
         let approved = (OWN_QUESTIONS, Definition::Approved);
         let told = own_questions(&device, approved, case.password, case.steps).await;
-        told.kept_out("0815", case.name);
+        told.kept_out("k0815", case.name);
         told.shows_the_command(case.name);
     }
 
@@ -606,12 +609,12 @@ async fn local_echo_hides_what_is_typed_at_a_question_after_an_enter_the_device_
             let steps = [
                 ("", "r1> "),
                 ("enable\r", "Token: "),
-                ("0815\r", "Bad token. Token: "),
-                ("0815\r", "r1# "),
+                ("k0815\r", "Bad token. Token: "),
+                ("k0815\r", "r1# "),
             ];
             let definition = (definition.as_str(), approved);
             let told = own_questions(&device, definition, Some("stored"), &steps).await;
-            told.kept_out("0815", question);
+            told.kept_out("k0815", question);
             told.shows_the_command(question);
         }
     }
@@ -629,12 +632,12 @@ async fn local_echo_hides_what_is_typed_at_a_question_in_the_hosts_encoding() {
     ] {
         for approved in [Definition::Approved, Definition::NotApproved] {
             let device = RawDevice::answering(b"r1> ", &[asks, b"\r\nr1> "]).await;
-            let steps = [("", "r1> "), ("\r", "Contraseña: "), ("0815\r", "r1> ")];
+            let steps = [("", "r1> "), ("\r", "Contraseña: "), ("k0815\r", "r1> ")];
             let definition = (definition.as_str(), approved);
             let told =
                 own_questions_in(encoding, &device, definition, Some("stored"), &steps).await;
             let case = format!("{encoding:?}, {approved:?}");
-            told.kept_out("0815", &case);
+            told.kept_out("k0815", &case);
             told.shows_the_command(&case);
         }
     }
@@ -679,7 +682,7 @@ async fn local_echo_hides_what_is_typed_at_a_question_right_after_a_file_transfe
         socket
             .write_all(&[&[ACK][..], b"\r\nContrase\xf1a: "].concat())
             .unwrap();
-        until(&mut socket, b"0815\r\n");
+        until(&mut socket, b"k0815\r\n");
         socket.write_all(b"\r\nr1> ").unwrap();
         until(&mut socket, b"show\r\n");
         // Open until the session closes it.
@@ -713,14 +716,14 @@ async fn local_echo_hides_what_is_typed_at_a_question_right_after_a_file_transfe
     })
     .await
     .expect("the question after the transfer");
-    let (shown, logged) = tab.typing(&[("0815\r", "r1> ")]).await;
+    let (shown, logged) = tab.typing(&[("k0815\r", "r1> ")]).await;
     let received = tokio::time::timeout(WAIT, device).await.unwrap().unwrap();
     let told = Told {
         shown,
         logged,
         received,
     };
-    told.kept_out("0815", "after a transfer");
+    told.kept_out("k0815", "after a transfer");
     told.shows_the_command("after a transfer");
 }
 
@@ -741,14 +744,14 @@ async fn an_unapproved_definition_hides_what_is_typed_and_sends_nothing() {
         .await;
         let steps = [
             ("", "PIN: "),
-            ("4711\r", "r1> "),
+            ("k4711\r", "r1> "),
             ("enable\r", "Token: "),
-            ("0815\r", "r1# "),
+            ("k0815\r", "r1# "),
         ];
         let definition = (OWN_QUESTIONS, unapproved);
         let told = own_questions(&device, definition, Some("stored"), &steps).await;
-        told.kept_out("4711", "password");
-        told.kept_out("0815", "privilege");
+        told.kept_out("k4711", "password");
+        told.kept_out("k0815", "privilege");
         told.shows_the_command("privilege");
         assert!(told.received.contains("admin"), "{:?}", told.received);
         assert!(!told.received.contains("stored"), "{:?}", told.received);
@@ -763,22 +766,22 @@ async fn an_unapproved_definition_hides_what_is_typed_and_sends_nothing() {
     let steps = [
         ("", "r1> "),
         ("\r", "PIN: "),
-        ("4711\r", "Token: "),
-        ("0815\r", "r1# "),
+        ("k4711\r", "Token: "),
+        ("k0815\r", "r1# "),
     ];
     let unreadable = (OWN_QUESTIONS, Definition::Unreadable);
     let told = own_questions(&device, unreadable, Some("stored"), &steps).await;
-    told.kept_out("4711", "unreadable, password");
-    told.kept_out("0815", "unreadable, privilege");
+    told.kept_out("k4711", "unreadable, password");
+    told.kept_out("k0815", "unreadable, privilege");
     told.shows_the_command("unreadable");
     assert!(!told.received.contains("stored"), "{:?}", told.received);
 
     let hiding_all = OWN_QUESTIONS.replace("PIN:", ".*");
     let device = RawDevice::answering(b"r1> ", &[b"\r\nr1# "]).await;
-    let steps = [("", "r1> "), ("0815\r", "r1# ")];
+    let steps = [("", "r1> "), ("k0815\r", "r1# ")];
     let unapproved = (hiding_all.as_str(), Definition::NotApproved);
     let told = own_questions(&device, unapproved, Some("stored"), &steps).await;
-    told.kept_out("0815", "everything");
+    told.kept_out("k0815", "everything");
     assert!(!told.received.contains("stored"), "{:?}", told.received);
 }
 

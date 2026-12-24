@@ -4,7 +4,7 @@
   // value (only on the hosts ticked), then the report. Nothing is written
   // before "Fill in". Cancel and Close close the tab.
   import { untrack } from "svelte";
-  import { applyEnrich, revealHost } from "./inventory.svelte";
+  import { applyEnrich, revealHost, workspaceHere } from "./inventory.svelte";
   import {
     previewEnrich,
     type EnrichField,
@@ -21,6 +21,8 @@
   }
 
   let { run, onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const FIELD_LABELS: Record<EnrichField, string> = {
     vendor: "Vendor",
@@ -64,7 +66,7 @@
   );
 
   untrack(() => {
-    previewEnrich(run)
+    previewEnrich(workspace, run)
       .then((found) => (preview = found))
       .catch((reason) => (error = String(reason)));
   });
@@ -75,6 +77,7 @@
     error = null;
     try {
       report = await applyEnrich(
+        workspace,
         run,
         Object.keys(replace).filter((id) => replace[id]),
       );

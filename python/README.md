@@ -11,9 +11,9 @@ plugin needs Nornir, which you install yourself (with the libraries you
 use).
 
 The app's own Python environment (Preferences → Python), which installs
-the package and the libraries you tick, needs Python 3.11 or newer when it
-is made from a Windows ARM64 Python: `cryptography`, which Netmiko and
-NAPALM need, has Windows ARM64 builds only from 3.11. Elsewhere, and in an
+the package and the libraries you tick, needs Python 3.12 or newer when it
+is made from a Windows ARM64 Python: PyYAML, which Netmiko and NAPALM
+need, has Windows ARM64 builds only from 3.12. Elsewhere, and in an
 environment of your own, 3.10 is enough for the package itself.
 
 ## Installing
@@ -402,6 +402,51 @@ Other limits: the libraries keep their own host-key handling for hosts
 reached directly (they do not read the app's known hosts); telnet and
 serial hosts are exported as they are (see `enodix.settings.protocol`),
 with no telnet-specific driver names.
+
+## Devices that need outdated algorithms
+
+Some old devices speak only SSH algorithms that are no longer considered
+safe. The app reaches them with **Legacy crypto** on
+([Legacy crypto](../docs/guide/legacy-crypto.md)). A script does not, whatever
+that setting says: the library makes its own SSH connection, through a tunnel
+too, and Paramiko 5, which the app installs and Netmiko and NAPALM connect
+with, no longer has the SHA-1 key exchanges and the `ssh-rsa` host keys. No
+option brings them back. The error reads `Incompatible ssh peer (no
+acceptable kex algorithm)`. scrapli runs the computer's own `ssh` by
+default, which does not offer them by itself either (on Windows scrapli needs
+another transport).
+
+`enodix.settings.legacy_crypto` in the host data says for which hosts the
+setting is on, so `nr.filter(filter_func=lambda host:
+not host["enodix"]["settings"]["legacy_crypto"])` leaves them out. Pre-flight
+of a script job names them. To reach such a device today:
+
+- use a snippet job, a config backup or a file job of the app instead, or let
+  the script [drive a session open in the app](#drive-a-session-open-in-the-app).
+  Both go over the app's own connection;
+- or choose an interpreter of your own in Preferences → Python, with Paramiko
+  4.0.0 (`pip install "paramiko==4.0.0"`), which still has those key
+  exchanges and host keys. An old version also misses later security fixes:
+  use it only for the scripts that need these devices.
+
+**Where your organisation forbids outdated algorithms**
+([policy](../docs/guide/policy.md)), the Nornir plugin and **Fill in from
+devices** have Paramiko, Netmiko and the NAPALM drivers that go through
+Netmiko (`ios`, `nxos_ssh`, `iosxr`) leave them out too, with the libraries'
+`disabled_algorithms` option. NAPALM gets it only for the hosts whose login the
+plugin gives NAPALM. A script that connects without Nornir, gives NAPALM a login
+of its own, or sets connection options on Nornir's groups or defaults, adds it
+itself;
+`None` is the libraries' default:
+
+```python
+exported = enodix.inventory(hosts=["Madrid/r1.yaml"])
+ConnectHandler(..., disabled_algorithms=enodix.disabled_algorithms(exported))
+```
+
+scrapli has no such option, whatever its transport, and NAPALM's other drivers
+(`junos`, `iosxr_netconf`) are not given one: they offer what they offer. This
+keeps a script to the rule; it cannot hold a script that goes round it.
 
 ## Script jobs
 

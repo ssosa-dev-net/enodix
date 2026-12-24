@@ -1,4 +1,5 @@
-//! Job results: every run kept on disk until the user deletes it.
+//! Job results: every run kept on disk until the user deletes it, or until
+//! it is older than the user chose to keep runs ([`by_age`], #510).
 //!
 //! A [`RunStore`] lives under the app's data area, never in a workspace,
 //! and keeps each workspace's runs apart by its id:
@@ -10,8 +11,8 @@
 //! `.txt` for its extension. [`RunStore::begin`] writes them before the job
 //! starts and the [`RunRecorder`] it returns keeps them up to date from the
 //! job's events, so a run interrupted by the app closing is still listed
-//! (without an end). Nothing is pruned and nothing is encrypted: device
-//! output can hold secrets the device shows.
+//! (without an end). Nothing is encrypted: device output can hold secrets
+//! the device shows.
 //!
 //! A script run has one output instead of one per host: its `hosts` hold
 //! the script alone (id [`super::SCRIPT_OUTPUT`], its output in
@@ -28,12 +29,15 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, SentFile, SCRIPT_OUTPUT,
+    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, SentFile,
+    SCRIPT_OUTPUT,
 };
-use crate::configs::SaveOutcome;
+use crate::configs::{GitOutcome, SaveOutcome};
 use crate::diff::{diff_lines, DiffLine};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE};
 use crate::workspace::HostId;
+
+pub mod by_age;
 
 /// The description file of a run.
 pub const RUN_FILE: &str = "run.yaml";
@@ -94,11 +98,22 @@ pub struct StoredRun {
     pub schedule: Option<String>,
     /// Why a scheduled run did not run at all (#329): nobody can unlock the
     /// vault its logins are in, its plan is no longer the one reviewed, or
-    /// it could not be planned or started.
+    /// it could not be planned or started (its saved job is gone, say:
+    /// [`JobStep::GoneJob`]).
     /// Such a run has no hosts and ended when it started
     /// ([`RunStore::keep_not_run`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_run: Option<String>,
+    /// Once it ended, what its logins with each credential profile came to
+    /// (#488): a schedule whose last run was refused is held by it
+    /// ([`RunStore::held_logins`]). Empty for a run kept before that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<ProfileLogin>,
+    /// For a config backup with a git store: what was committed, or why
+    /// nothing could be (#532). `None` for a run kept before it was
+    /// recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_store: Option<GitOutcome>,
 }
 
 /// Who ran something, as the operating system and the app say (#153): what
@@ -150,6 +165,18 @@ impl StoredRun {
     /// Whether the run got to its end.
     pub fn ended(&self) -> bool {
         self.ended.is_some()
+    }
+
+    /// The hosts that were not tried, since another one refused the password
+    /// (#488): what "Go on anyway" runs. `None`: every host was tried.
+    pub fn not_tried(&self) -> Option<JobTarget> {
+        let ids: Vec<HostId> = self
+            .hosts
+            .iter()
+            .filter(|host| matches!(host.state, HostState::NotTried { .. }))
+            .map(|host| host.id.clone())
+            .collect();
+        (!ids.is_empty()).then_some(JobTarget::Hosts { ids })
     }
 
     /// The host `id` of the run.
@@ -425,6 +452,8 @@ impl RunStore {
             operator: Some(Operator::here(&self.app_version)),
             schedule: self.schedule.clone(),
             not_run: Some(reason.to_string()),
+            logins: Vec::new(),
+            git_store: None,
         };
         if let Err(error) = write_description(&folder, &run) {
             let _ = fs::remove_dir_all(&folder);
@@ -563,6 +592,8 @@ impl RunStore {
             operator: Some(Operator::here(&self.app_version)),
             schedule: self.schedule.clone(),
             not_run: None,
+            logins: Vec::new(),
+            git_store: None,
         };
         let mut recorder = RunRecorder {
             folder,
@@ -647,6 +678,35 @@ impl RunStore {
         });
         list.damaged.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(list)
+    }
+
+    /// Shows `look` the runs kept for `workspace`, newest first (by their
+    /// ids, which are their local start times), until it has seen enough
+    /// (`false`) or `most` of them. A run that cannot be read is left out.
+    pub(super) fn newest_first(
+        &self,
+        workspace: &str,
+        most: usize,
+        look: &mut dyn FnMut(&StoredRun) -> bool,
+    ) {
+        let Ok(parent) = self.workspace_folder(workspace) else {
+            return;
+        };
+        let mut ids: Vec<String> = fs::read_dir(&parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|id| is_plain_name(id))
+            .collect();
+        ids.sort_by(|a, b| natural(b).cmp(&natural(a)));
+        for id in ids.iter().take(most) {
+            if let Ok(run) = read_run(&parent.join(id), id) {
+                if !look(&run) {
+                    return;
+                }
+            }
+        }
     }
 
     /// The runs of every workspace that started on `day` (`YYYY-MM-DD`,
@@ -999,8 +1059,11 @@ impl RunRecorder {
                 }
                 self.save_now_and_then()
             }
-            // The git store's outcome is live only.
-            JobEvent::GitStore { .. } => Ok(()),
+            JobEvent::GitStore { outcome } => {
+                self.run.git_store = Some(outcome.clone());
+                self.unsaved = true;
+                self.save_now_and_then()
+            }
             // Progress is live only.
             JobEvent::Progress { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {
@@ -1058,6 +1121,7 @@ impl RunRecorder {
                 if report.file.is_some() {
                     self.run.file.clone_from(&report.file);
                 }
+                self.run.logins.clone_from(&report.logins);
                 if report
                     .hosts
                     .iter()

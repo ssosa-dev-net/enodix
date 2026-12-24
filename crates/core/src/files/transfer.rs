@@ -16,9 +16,10 @@
 //!   after a download the local file's size is compared with what the
 //!   device said (SFTP's stat, SCP's header); an SCP upload cannot be
 //!   checked, and its outcome says so;
-//! - an SFTP upload is written under a temporary name beside the target
-//!   and renamed over it when whole, so a failure or a cancel leaves the
-//!   file that was there (#168). Where the device cannot rename over an
+//! - an SFTP upload is written under a temporary name beside the target,
+//!   checked there ([`Transfer::check`], #522) and renamed over it when
+//!   whole, so a failure or a cancel leaves the file that was there
+//!   (#168). Where the device cannot rename over an
 //!   existing file, the old file is renamed aside first, the new one
 //!   renamed into place, and only then the old one deleted; any failure
 //!   in between puts the old file back, or names where both are. A
@@ -60,9 +61,11 @@ use sha2::Digest;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
+use super::browser::edit::{FileVersion, NO_LONGER_THERE};
+use super::failed_uploads::{Device, Verdict};
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
-use super::verify::{verify_upload, Algorithm, UploadCheck, Verification};
+use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
 use super::{
     FileConnection, FileError, Files, Lost, NoSftp, Protocol, RemoteEntry, Scp, ScpError, Sftp,
     Space,
@@ -124,7 +127,8 @@ pub struct Transfer {
     /// [`Transfers::resume`] can go on from it. Without it the partial file
     /// is removed.
     pub keep_part: bool,
-    /// How an upload is checked on the device once it is sent (#166), and
+    /// How an upload is checked on the device once it is sent (#166),
+    /// before it is renamed into place where it is (#522), and
     /// a download that went on from a part once it is whole (#359).
     /// Nothing by default.
     pub check: UploadCheck,
@@ -145,6 +149,23 @@ pub struct Transfer {
     /// synchronisation's copy, checked again just before it runs, since
     /// its plan may be hours old by then.
     expect: Option<Expected>,
+    /// What a download does when something has its local name (#524):
+    /// `None` replaces it, whatever it is.
+    landing: Option<Landing>,
+}
+
+/// Where a download that replaces nothing without a yes goes (#524).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Landing {
+    /// The name asked for. While that is taken the file gets a number:
+    /// `startup (2).cfg`.
+    wanted: PathBuf,
+    /// Something that may not be replaced had the name when it was asked
+    /// for.
+    taken: bool,
+    /// The file at the name that the user said may be replaced, as it was
+    /// then.
+    replaces: Option<Seen>,
 }
 
 /// A file's size and modification time, as seen at one moment.
@@ -155,6 +176,14 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// What `metadata` says of a local file.
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            size: Some(metadata.len()),
+            modified: metadata.modified().ok(),
+        }
+    }
+
     /// Whether `now` is the same file state as this, on the fields both
     /// give: a device may give fewer attributes in a listing than for a
     /// single file (#359), and a field one side lacks says nothing.
@@ -170,12 +199,15 @@ impl Seen {
 }
 
 /// What a transfer's target must be when it starts ([`Transfer::expect`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Expected {
     /// Nothing at the name.
     Absent,
     /// A plain file (not a link) of this size and time.
     File(Seen),
+    /// The file the editor opened (#525), through a link too: by size and
+    /// time over SFTP, by its contents over SCP, which cannot stat.
+    Opened(FileVersion),
 }
 
 impl Transfer {
@@ -194,6 +226,7 @@ impl Transfer {
             resume: None,
             source: None,
             expect: None,
+            landing: None,
         }
     }
 
@@ -241,9 +274,11 @@ impl Transfer {
         self
     }
 
-    /// Starts only while the target is still `target` (#359); otherwise
-    /// fails with [`TransferError::TargetChanged`], moving nothing. SFTP
-    /// only (a synchronisation's copies).
+    /// Starts only while the target is still `target` (#359), and looks
+    /// again just before the file is put in place. Otherwise it fails with
+    /// [`TransferError::TargetChanged`] (a synchronisation's copies, SFTP
+    /// only) or [`TransferError::ChangedSinceOpened`] (the editor's save),
+    /// and the target stays as it is.
     pub(crate) fn expecting(mut self, target: Expected) -> Self {
         self.expect = Some(target);
         self
@@ -265,7 +300,36 @@ impl Transfer {
             resume: None,
             source: None,
             expect: None,
+            landing: None,
         }
+    }
+
+    /// The download replaces nothing without a yes (#524). `replace` is
+    /// that yes, for the file that has the name now; anything else that has
+    /// the name when the download is added, or by the time it is whole,
+    /// stays, and the file is saved beside it under a numbered name
+    /// ([`Placed::SavedAs`]). So is one whose name another download is on its
+    /// way to. Looks at the disk.
+    pub(crate) fn replacing_only(mut self, replace: bool) -> Self {
+        let there = std::fs::symlink_metadata(&self.local).ok();
+        let replaces = there
+            .as_ref()
+            .filter(|there| replace && !there.is_dir())
+            .map(Seen::of);
+        self.landing = Some(Landing {
+            wanted: self.local.clone(),
+            taken: there.is_some() && replaces.is_none(),
+            replaces,
+        });
+        self
+    }
+
+    /// The local name a download was asked to have, which is not its
+    /// [`Self::local`] when that was taken (#524).
+    pub(crate) fn wanted(&self) -> &Path {
+        self.landing
+            .as_ref()
+            .map_or(&self.local, |landing| &landing.wanted)
     }
 }
 
@@ -364,6 +428,9 @@ pub enum Placed {
     /// It is in place, but the old file could not be deleted afterwards:
     /// it is kept under this name.
     OldKept { name: String },
+    /// A download whose local name `wanted` was taken (#524): it was saved
+    /// as `path`, and what has the name stays.
+    SavedAs { wanted: PathBuf, path: PathBuf },
 }
 
 impl Placed {
@@ -381,8 +448,29 @@ impl Placed {
             Self::OldKept { name } => Some(format!(
                 "the new file is in place, but the old one could not be deleted: it is kept as {name}"
             )),
+            Self::SavedAs { wanted, path } => Some(format!(
+                "{} was taken here, or another download was on its way to it: this file was saved as {}",
+                name_of(wanted),
+                name_of(path)
+            )),
         }
     }
+
+    /// Where a finished download to `local` is.
+    pub(crate) fn at<'a>(&'a self, local: &'a Path) -> &'a Path {
+        match self {
+            Self::SavedAs { path, .. } => path,
+            _ => local,
+        }
+    }
+}
+
+/// The last part of a local path, for words.
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// A file's hashes, in lower-case hex.
@@ -435,10 +523,13 @@ pub enum Partial {
     /// device or the `.part` file beside the target, to go on from.
     #[error("the partial file was kept as {part}: the transfer can go on from it")]
     Kept { part: String },
-    /// An upload whose checksum on the device differs (#166): the whole
-    /// file is there, as it was sent.
-    #[error("the file as it was sent is on the device")]
-    SentWhole,
+    /// An upload written to its own name whose checksum on the device
+    /// differs (#166): the whole file is there, as it was sent.
+    #[error("the file as it was sent is on the device{}", not_noted(.unnoted))]
+    SentWhole {
+        /// Why Synchronise and file jobs will not know of it (#522).
+        unnoted: Option<String>,
+    },
     #[error("the partial local file was removed")]
     RemovedLocally,
     /// The transfer stopped on a fault in the app before it could say
@@ -463,6 +554,10 @@ pub enum TransferError {
     Scp(ScpError),
     #[error("the connection was lost: {0}")]
     Lost(Lost),
+    /// Lost while the device worked out an SFTP upload's checksum, before
+    /// the file got its name (#522).
+    #[error("the connection was lost while the device worked out the checksum, before the file was put in place: {0}. If this happens each time, turn \"Check uploads on the device\" off for the host")]
+    LostWhileChecked(Lost),
     /// No byte moved for the stall limit (three connect timeouts).
     #[error("no byte moved for {} s: the device stopped answering", .after.as_secs())]
     Stalled { after: Duration },
@@ -485,6 +580,11 @@ pub enum TransferError {
     /// ([`Transfer::in_place`]). Nothing was sent or changed.
     #[error("this device cannot rename files, so {path} could only be overwritten in place: a failure part-way would leave a partial file in the old one's place. Nothing was sent and the old file is as it was")]
     OnlyInPlace { path: String },
+    /// The name an upload was to have is a folder's on the device, or a link
+    /// to one (#524): looked at before a byte is sent, and again before what
+    /// has the name is moved aside. The folder is where it was.
+    #[error("a folder with that name is there: {path}. The file was not put in its place, and the folder is as it was")]
+    FolderThere { path: String },
     /// The copy beside the old file could not be written, with a file at
     /// the name: the device may have no room for a second copy. The old
     /// file is untouched.
@@ -511,6 +611,19 @@ pub enum TransferError {
     /// was moved.
     #[error("{path} changed since the comparison: not copied")]
     TargetChanged { path: String },
+    /// A synchronisation's copy from the device of a file whose last upload
+    /// failed its checksum, or is still being checked (#522): looked at just
+    /// before it starts and again before it is put in place. Nothing here was
+    /// changed.
+    #[error("{reason}")]
+    UploadUnproven { reason: &'static str },
+    /// The file on the device is not the one the editor opened (#525): why.
+    /// Looked at when the save starts and again before it is put in place.
+    /// The file there is as it was.
+    #[error(
+        "the file changed on the device since it was opened: {reason}. It was not overwritten"
+    )]
+    ChangedSinceOpened { reason: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -532,6 +645,16 @@ pub enum TransferError {
     /// The host's next transfer goes on (#347).
     #[error("the transfer stopped on a fault in the app ({0})")]
     Fault(String),
+}
+
+/// The words for a damaged file that could not be noted.
+fn not_noted(reason: &Option<String>) -> String {
+    match reason {
+        None => String::new(),
+        Some(reason) => format!(
+            "; that could not be noted ({reason}), so do not copy it back: a later Synchronise will not know that it is damaged"
+        ),
+    }
 }
 
 /// The words for what other transfers under way want of the free room.
@@ -560,7 +683,11 @@ impl TransferError {
     fn connection_gone(&self) -> bool {
         matches!(
             self,
-            Self::Lost(_) | Self::Connect(_) | Self::SessionRefused(_) | Self::NoLogin(_)
+            Self::Lost(_)
+                | Self::LostWhileChecked(_)
+                | Self::Connect(_)
+                | Self::SessionRefused(_)
+                | Self::NoLogin(_)
         )
     }
 }
@@ -648,6 +775,12 @@ pub trait Connect: Send + Sync + 'static {
         None
     }
 
+    /// The device it connects to, for the note of an upload that failed its
+    /// check (#522). `None`: nothing is noted.
+    fn device(&self) -> Option<Device> {
+        None
+    }
+
     /// Wipes and drops the login it connects with (#96: the vault was
     /// locked); its later connections are refused. Nothing by default.
     fn forget_login(&self) {}
@@ -656,6 +789,10 @@ pub trait Connect: Send + Sync + 'static {
 impl Connect for Scp {
     fn no_sftp(&self) -> Option<NoSftp> {
         Some(Scp::no_sftp(self))
+    }
+
+    fn device(&self) -> Option<Device> {
+        Some(Scp::device(self))
     }
 
     fn forget_login(&self) {
@@ -897,6 +1034,92 @@ impl TransferWatch {
 #[derive(Clone, Default)]
 pub struct Transfers {
     state: Arc<Mutex<State>>,
+    /// Never locked while waiting for `state`.
+    names: Arc<LocalNames>,
+}
+
+/// The local names that downloads are on their way to, waiting ones
+/// included, over every host (#524).
+#[derive(Default)]
+struct LocalNames(Mutex<HashMap<PathBuf, usize>>);
+
+impl LocalNames {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes `path`; `None` when `only_free` and a download is on its way
+    /// to it.
+    fn take(self: &Arc<Self>, path: &Path, only_free: bool) -> Option<NameTaken> {
+        let key = local_key(path);
+        let mut held = self.held();
+        let count = held.entry(key.clone()).or_default();
+        if only_free && *count > 0 {
+            return None;
+        }
+        *count += 1;
+        Some(NameTaken {
+            names: self.clone(),
+            key,
+        })
+    }
+
+    /// Takes the local name of the download `transfer`, giving it a
+    /// numbered one when its own is taken and it may not replace what has
+    /// it ([`Transfer::replacing_only`]). A name that is taken on the disk
+    /// after this is seen when the file is put in place.
+    fn land(self: &Arc<Self>, transfer: &mut Transfer) -> Option<NameTaken> {
+        let Some(landing) = &mut transfer.landing else {
+            return self.take(&transfer.local, false);
+        };
+        if !landing.taken {
+            if let Some(name) = self.take(&transfer.local, true) {
+                return Some(name);
+            }
+        }
+        for copy in 2..NUMBERS_TRIED {
+            let path = numbered(&landing.wanted, copy);
+            if std::fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            if let Some(name) = self.take(&path, true) {
+                transfer.local = path;
+                landing.taken = false;
+                landing.replaces = None;
+                return Some(name);
+            }
+        }
+        // No name is free: putting it in place says so.
+        self.take(&transfer.local, false)
+    }
+}
+
+/// A download's local name, free again when this is dropped.
+struct NameTaken {
+    names: Arc<LocalNames>,
+    key: PathBuf,
+}
+
+impl Drop for NameTaken {
+    fn drop(&mut self) {
+        let mut held = self.names.held();
+        if let Some(count) = held.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// How many numbered names are tried for one download.
+const NUMBERS_TRIED: u32 = 10_000;
+
+/// `path` with ` (copy)` before its extension.
+fn numbered(path: &Path, copy: u32) -> PathBuf {
+    path.with_file_name(crate::names::numbered(&name_of(path), copy))
 }
 
 #[derive(Default)]
@@ -1041,6 +1264,8 @@ struct Queued {
     id: TransferId,
     transfer: Transfer,
     status: watch::Sender<Status>,
+    /// A download's local name, held until it has ended (#524).
+    name: Option<NameTaken>,
 }
 
 /// How a host's tab is told something that ends nothing.
@@ -1189,6 +1414,28 @@ impl Transfers {
     /// Adds `transfer` to the end of `host`'s waiting list. It starts when
     /// it comes first and the host has a link.
     pub fn add(&self, host: &str, transfer: Transfer) -> (TransferId, TransferWatch) {
+        let (id, watch, _) = self.add_landing(host, transfer);
+        (id, watch)
+    }
+
+    /// Whether a download is on its way to the local file `local` (#524).
+    pub(crate) fn is_landing(&self, local: &Path) -> bool {
+        self.names.held().contains_key(&local_key(local))
+    }
+
+    /// As [`Transfers::add`], with the local file the transfer has now: a
+    /// download may have been given a numbered name
+    /// ([`Transfer::replacing_only`]).
+    pub(crate) fn add_landing(
+        &self,
+        host: &str,
+        mut transfer: Transfer,
+    ) -> (TransferId, TransferWatch, PathBuf) {
+        let name = match transfer.direction {
+            Direction::Download => self.names.land(&mut transfer),
+            Direction::Upload => None,
+        };
+        let local = transfer.local.clone();
         let (status, watch) = watch::channel(Status::Waiting);
         let mut gone = Vec::new();
         let id = {
@@ -1216,12 +1463,13 @@ impl Transfers {
                 id,
                 transfer,
                 status,
+                name,
             });
             id
         };
         self.discard(gone);
         self.pump(host);
-        (id, TransferWatch { status: watch })
+        (id, TransferWatch { status: watch }, local)
     }
 
     /// `host`'s waiting transfers, in the order they will run.
@@ -1317,6 +1565,7 @@ impl Transfers {
         for host in state.hosts.values_mut() {
             if let Some(at) = host.waiting.iter().position(|queued| queued.id == id) {
                 let queued = host.waiting.remove(at).expect("just found");
+                drop(queued.name);
                 queued
                     .status
                     .send_replace(Status::Finished(Outcome::Cancelled {
@@ -1610,6 +1859,17 @@ impl Transfers {
         id: TransferId,
         ignore_space: bool,
     ) -> Result<(TransferId, TransferWatch), ResumeError> {
+        let (id, watch, _) = self.resume_landing(id, ignore_space)?;
+        Ok((id, watch))
+    }
+
+    /// As [`Transfers::resume_with`], with the local file the transfer has
+    /// now ([`Transfers::add_landing`]).
+    pub(crate) fn resume_landing(
+        &self,
+        id: TransferId,
+        ignore_space: bool,
+    ) -> Result<(TransferId, TransferWatch, PathBuf), ResumeError> {
         let (host, transfer) = {
             let mut state = self.state.lock().unwrap();
             let Some(at) = state.ended.iter().position(|(ended, _)| *ended == id) else {
@@ -1630,7 +1890,7 @@ impl Transfers {
             let (_, ended) = state.ended.remove(at).expect("just found");
             (ended.host, transfer)
         };
-        Ok(self.add(&host, transfer))
+        Ok(self.add_landing(&host, transfer))
     }
 
     /// Starts the waiting transfers of `host` while it runs fewer than its
@@ -1762,6 +2022,7 @@ impl Transfers {
                                 id: queued.id,
                                 transfer: queued.transfer,
                                 status: queued.status,
+                                name: queued.name,
                             },
                         );
                     }
@@ -1804,6 +2065,7 @@ impl Transfers {
                             id: queued.id,
                             transfer: queued.transfer,
                             status: queued.status,
+                            name: queued.name,
                         });
                     }
                     drop(state);
@@ -1852,6 +2114,8 @@ impl Transfers {
                         }
                     }
                 }
+                // Whoever sees the outcome finds the name free (#524).
+                drop(queued.name);
                 // Sent under the lock, so that a caller who sees the
                 // outcome sees the next transfer started (or the host
                 // waiting for a link).
@@ -1939,11 +2203,16 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 /// Whether two local paths name the same file: on Windows without regard to
 /// case or the kind of slash.
 fn same_local(a: &Path, b: &Path) -> bool {
+    local_key(a) == local_key(b)
+}
+
+/// `path` as local paths are compared ([`same_local`]).
+fn local_key(path: &Path) -> PathBuf {
     if cfg!(windows) {
-        let fold = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
-        fold(a) == fold(b)
+        let fold = path.to_string_lossy().replace('/', "\\").to_lowercase();
+        PathBuf::from(fold)
     } else {
-        a == b
+        path.to_path_buf()
     }
 }
 
@@ -1974,79 +2243,155 @@ async fn run(
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
     // A synchronisation's copy starts only while its target is what the
-    // plan saw (#359): a file edited since then is not overwritten.
-    if let (Some(expected), LinkInner::Sftp { sftp, .. }) = (transfer.expect, &link.inner) {
-        if let Err(error) = target_as_expected(sftp, transfer, expected).await {
-            return Outcome::Failed {
-                error,
-                partial: Partial::Nothing,
-            };
+    // plan saw (#359), and the editor's save while the file is the one it
+    // opened (#525): a file edited since then is not overwritten.
+    let as_expected = match (&transfer.expect, &link.inner) {
+        (Some(_), LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
+        (Some(Expected::Opened(opened)), LinkInner::Scp(connect)) => {
+            let reading =
+                scp_as_opened(connect.as_ref(), remote, opened, &progress, cancel.clone());
+            match reading.await {
+                Some(read) => read,
+                None => {
+                    return Outcome::Cancelled {
+                        partial: Partial::Nothing,
+                    }
+                }
+            }
         }
+        _ => Ok(()),
+    };
+    if let Err(error) = as_expected {
+        return Outcome::Failed {
+            error,
+            partial: Partial::Nothing,
+        };
     }
     let checking = cancel.clone();
+    // Boxed: in a debug build their frames together all but fill a thread's
+    // stack.
     let transferring = async {
         match (&link.inner, transfer.direction) {
             (LinkInner::Sftp { sftp, .. }, Direction::Upload) => {
-                sftp_upload(sftp, local, remote, transfer, &progress, cancel).await
+                Box::pin(sftp_upload(
+                    link, sftp, local, remote, transfer, &progress, cancel,
+                ))
+                .await
             }
             (LinkInner::Sftp { sftp, .. }, Direction::Download) => {
-                sftp_download(link, sftp, remote, local, transfer, &progress, cancel).await
+                Box::pin(sftp_download(
+                    link, sftp, remote, local, transfer, &progress, cancel,
+                ))
+                .await
             }
             (LinkInner::Scp(connect), Direction::Upload) => {
                 let keep = transfer.keep_time;
-                scp_upload(connect.as_ref(), local, remote, keep, &progress, cancel).await
+                Box::pin(scp_upload(
+                    connect.as_ref(),
+                    local,
+                    remote,
+                    keep,
+                    &progress,
+                    cancel,
+                ))
+                .await
             }
             (LinkInner::Scp(connect), Direction::Download) => {
-                let keep = transfer.keep_time;
-                scp_download(connect.as_ref(), remote, local, keep, &progress, cancel).await
+                Box::pin(scp_download(
+                    connect.as_ref(),
+                    remote,
+                    local,
+                    transfer,
+                    &progress,
+                    cancel,
+                ))
+                .await
             }
         }
     };
     let outcome = transferring.await;
-    // Over SFTP the time is set once the file is in place; over SCP the
-    // protocol carried it (an upload) or it is set from what came (a
-    // download), inside the functions above.
-    let outcome = match (outcome, &link.inner) {
-        (Outcome::Done(mut done), LinkInner::Sftp { sftp, .. }) if transfer.keep_time => {
-            done.time = match transfer.direction {
-                Direction::Upload => keep_time_up(sftp, local, remote).await,
-                Direction::Download => keep_time_down(sftp, remote, local).await,
-            };
-            Outcome::Done(done)
-        }
-        (outcome, _) => outcome,
-    };
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
-            if matches!(transfer.check, UploadCheck::Command(_)) {
-                progress.verifying();
+            let asked = matches!(transfer.check, UploadCheck::Command(_));
+            // Checked already when it was before it got its name (#522).
+            let checked = done.verification != Verification::Off;
+            let began = link
+                .check_begins(remote, done.bytes, asked && !checked)
+                .await;
+            let mut outcome = if checked {
+                Outcome::Done(done)
+            } else {
+                if asked {
+                    progress.verifying();
+                }
+                verify_upload(link, &transfer.check, remote, done, checking).await
+            };
+            let verdict = match &outcome {
+                Outcome::Done(done) => match done.verification {
+                    Verification::NotVerified { .. } if asked => Verdict::Unknown,
+                    _ => Verdict::Good,
+                },
+                _ => Verdict::Bad,
+            };
+            let noted = link.check_ended(began, verdict).await;
+            if let Outcome::Failed {
+                partial: Partial::SentWhole { unnoted },
+                ..
+            } = &mut outcome
+            {
+                *unnoted = noted.err();
             }
-            verify_upload(link, &transfer.check, remote, done, checking).await
+            outcome
         }
         outcome => outcome,
     }
 }
 
-/// Whether the target of `transfer` is still what its synchronisation
-/// expects ([`Transfer::expect`]; `Ok` when it expects nothing), looked at
-/// again just before the copy is put in place (#359): an edit made during
-/// a long copy is not overwritten.
-async fn still_as_expected(sftp: &Sftp, transfer: &Transfer) -> Result<(), TransferError> {
-    match transfer.expect {
-        Some(expected) => target_as_expected(sftp, transfer, expected).await,
+/// Whether the target of `transfer` is still what it expects
+/// ([`Transfer::expect`]; `Ok` when it expects nothing), looked at just
+/// before it starts and again just before the copy is put in place (#359):
+/// an edit made during a long copy is not overwritten.
+async fn still_as_expected(
+    link: &Link,
+    sftp: &Sftp,
+    transfer: &Transfer,
+) -> Result<(), TransferError> {
+    match &transfer.expect {
+        Some(Expected::Opened(opened)) => {
+            let reason = match device_step(sftp, sftp.stat(&transfer.remote)).await {
+                Ok(entry) => opened.changed(&entry),
+                Err(TransferError::Device(FileError::NotFound { .. })) => {
+                    Some(NO_LONGER_THERE.into())
+                }
+                Err(error) => return Err(error),
+            };
+            match reason {
+                Some(reason) => Err(TransferError::ChangedSinceOpened { reason }),
+                None => Ok(()),
+            }
+        }
+        Some(expected) => target_as_expected(link, sftp, transfer, expected).await,
         None => Ok(()),
     }
 }
 
-/// Whether the target of `transfer` is still `expected`, looked at just
-/// before it starts and again before the copy is put in place (#359),
+/// Whether the target of a synchronisation's `transfer` is still `expected`,
 /// without following a link: the device's file for an upload, the local
-/// file for a download.
+/// file for a download. A download's source must not be an upload that
+/// failed its check or is being checked (#522).
 async fn target_as_expected(
+    link: &Link,
     sftp: &Sftp,
     transfer: &Transfer,
-    expected: Expected,
+    expected: &Expected,
 ) -> Result<(), TransferError> {
+    if transfer.direction == Direction::Download {
+        if let Some(note) = link.upload_note(&transfer.remote).await? {
+            return Err(TransferError::UploadUnproven {
+                reason: note.why_left_alone(),
+            });
+        }
+    }
     let now = match transfer.direction {
         Direction::Upload => match device_step(sftp, sftp.lstat(&transfer.remote)).await {
             Ok(entry) => Some((
@@ -2088,20 +2433,19 @@ async fn target_as_expected(
     }
 }
 
-/// Gives the uploaded `remote` the modification time of `local` (setstat).
-async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
-    let time = match tokio::fs::metadata(local)
-        .await
-        .and_then(|metadata| metadata.modified())
-    {
-        Ok(time) => time,
-        Err(error) => {
-            return TimeKept::NotKept {
-                reason: format!("the local file's time could not be read ({error})"),
-            }
-        }
+/// Gives the whole copy of an SFTP upload the time its source had when the
+/// copy began ([`Progress::source_time`]). `copy` is its name on the device
+/// now: the time is set before the copy gets its own name, so that an edit
+/// made there afterwards keeps the time of the edit (#523). Written in
+/// place, the copy has its name already: its time is set right after the
+/// last byte.
+async fn keep_time_up(sftp: &Sftp, copy: &str, time: Option<std::time::SystemTime>) -> TimeKept {
+    let Some(time) = time else {
+        return TimeKept::NotKept {
+            reason: "the local file's time could not be read".into(),
+        };
     };
-    match device_step(sftp, sftp.set_modified(remote, time)).await {
+    match device_step(sftp, sftp.set_modified(copy, time)).await {
         Ok(()) => TimeKept::Kept,
         Err(error) => TimeKept::NotKept {
             reason: format!("the device refused it ({error})"),
@@ -2109,18 +2453,10 @@ async fn keep_time_up(sftp: &Sftp, local: &Path, remote: &str) -> TimeKept {
     }
 }
 
-/// Gives the downloaded `local` the modification time `remote` has.
-async fn keep_time_down(sftp: &Sftp, remote: &str, local: &Path) -> TimeKept {
-    let time = match device_step(sftp, sftp.stat(remote)).await {
-        Ok(entry) => entry.modified,
-        Err(error) => {
-            return TimeKept::NotKept {
-                reason: format!("the device's answer was an error ({error})"),
-            }
-        }
-    };
+/// The same for a download, whose whole copy is the local file `copy`.
+async fn keep_time_down(copy: &Path, time: Option<std::time::SystemTime>) -> TimeKept {
     match time {
-        Some(time) => set_local_time(local, time).await,
+        Some(time) => set_local_time(copy, time).await,
         None => TimeKept::NotKept {
             reason: "the device did not say the file's time".into(),
         },
@@ -2163,6 +2499,12 @@ impl Progress<'_> {
     /// Records what the source was when the part was started.
     fn saw(&self, seen: Seen) {
         *self.seen.lock().unwrap() = Some(seen);
+    }
+
+    /// The source's time as [`Self::saw`] recorded it: a source edited while
+    /// it was copied is newer than its copy, and a comparison shows it.
+    fn source_time(&self) -> Option<std::time::SystemTime> {
+        self.seen.lock().unwrap().and_then(|seen| seen.modified)
     }
 
     /// Whether a stop now keeps the partial file.
@@ -2463,6 +2805,18 @@ async fn place_upload(
         Err(TransferError::Device(FileError::AlreadyExists { .. })) => {}
         Err(error) => return fail(error, remove_remote(sftp, temp).await),
     }
+    // Only a file is moved aside: a folder stays where the device's own
+    // programs look for it (#524).
+    let error = match Box::pin(is_folder(sftp, remote)).await {
+        Ok(false) => None,
+        Ok(true) => Some(TransferError::FolderThere {
+            path: remote.to_owned(),
+        }),
+        Err(error) => Some(error),
+    };
+    if let Some(error) = error {
+        return fail(error, remove_remote(sftp, temp).await);
+    }
     let aside = aside_name(temp);
     if let Err(error) = device_step(sftp, sftp.rename(remote, &aside)).await {
         // Nothing was moved: the old file is at its name.
@@ -2483,6 +2837,32 @@ async fn place_upload(
     match device_step(sftp, sftp.delete_file(&aside)).await {
         Ok(()) => Ok(Placed::Renamed),
         Err(_) => Ok(Placed::OldKept { name: aside }),
+    }
+}
+
+/// Whether `remote` is a folder on the device, or a link to one (#524). A
+/// device that does not say what kind of entry it is (its mode has no type)
+/// is asked to list it.
+async fn is_folder(sftp: &Sftp, remote: &str) -> Result<bool, TransferError> {
+    match device_step(sftp, sftp.stat(remote)).await {
+        Ok(entry) if entry.kind == super::EntryKind::Other => {
+            match device_step(sftp, sftp.list(remote)).await {
+                Ok(_)
+                | Err(TransferError::Device(
+                    FileError::TooManyEntries { .. }
+                    | FileError::EndlessListing { .. }
+                    | FileError::ListingTooLarge { .. },
+                )) => Ok(true),
+                Err(TransferError::Device(
+                    FileError::Refused { .. } | FileError::NotFound { .. },
+                )) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        Ok(entry) => Ok(entry.kind == super::EntryKind::Folder),
+        // Gone since, or a link that points nowhere.
+        Err(TransferError::Device(FileError::NotFound { .. })) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -2718,6 +3098,23 @@ async fn leave_upload(sftp: &Sftp, keep: bool, temp: &str, worth_keeping: bool) 
     }
 }
 
+/// Checks the upload to `remote` while it is still at its temporary name
+/// `temp` (#522). A name the command cannot be given is refused as it is
+/// for the file itself, in the words about that name.
+async fn check_unplaced(
+    link: &Link,
+    command: &super::verify::ChecksumCommand,
+    remote: &str,
+    temp: &str,
+    hashes: &Hashes,
+    cancel: watch::Receiver<bool>,
+) -> Checked {
+    match super::verify::command_line(&command.template, remote) {
+        Ok(_) => super::verify::ask(link, command, temp, Some(hashes), cancel).await,
+        Err(reason) => Checked::Is(Verification::NotVerified { reason }),
+    }
+}
+
 /// The folder part of a path on the device.
 fn remote_folder(remote: &str) -> &str {
     match remote.rfind('/') {
@@ -2728,6 +3125,7 @@ fn remote_folder(remote: &str) -> &str {
 }
 
 async fn sftp_upload(
+    link: &Link,
     sftp: &Sftp,
     local: &Path,
     remote: &str,
@@ -2814,8 +3212,20 @@ async fn sftp_upload(
         Some(part) => part.clone(),
         None => free_remote_temp(sftp, remote).await,
     };
-    let old_mode = match device_step(sftp, sftp.mode(remote)).await {
-        Ok(mode) => Some(mode),
+    let old_mode = match device_step(sftp, sftp.attributes(remote)).await {
+        // Nothing is sent to a folder's name, which it could not take (#524).
+        Ok(there) if there.is_dir() => {
+            return Outcome::Failed {
+                error: TransferError::FolderThere {
+                    path: remote.to_owned(),
+                },
+                partial: match resumed {
+                    Some(part) => Partial::Kept { part },
+                    None => Partial::Nothing,
+                },
+            }
+        }
+        Ok(there) => Some(there.permissions.map(|mode| mode & 0o7777)),
         Err(TransferError::Device(_)) => None,
         Err(error) => {
             let partial = if resumed.is_some() {
@@ -2893,6 +3303,16 @@ async fn sftp_upload(
                 let (error, partial) = *failure;
                 return Outcome::Failed { error, partial };
             }
+        }
+    }
+    // Written over the file itself, there is no later moment to look: the
+    // checks above took time, and opening it empties it (#525).
+    if in_place {
+        if let Err(error) = still_as_expected(link, sftp, options).await {
+            return Outcome::Failed {
+                error,
+                partial: left_partial(probe_left),
+            };
         }
     }
     // Only a temporary file beside the target is kept: never one written in
@@ -3007,7 +3427,7 @@ async fn sftp_upload(
     };
     let stat = tokio::select! {
         biased;
-        () = cancelled(cancel) => None,
+        () = cancelled(cancel.clone()) => None,
         stat = while_connected(sftp, stat) => Some(stat),
     };
     let size = match stat {
@@ -3026,6 +3446,52 @@ async fn sftp_upload(
             partial: remove_remote(sftp, &temp).await,
         },
         found => {
+            let hashes = hasher.finish();
+            let time = if options.keep_time {
+                Box::pin(keep_time_up(sftp, &temp, progress.source_time())).await
+            } else {
+                TimeKept::NotAsked
+            };
+            // Lost meanwhile: the copy is whole, but not at its name.
+            if let (Some(lost), false) = (sftp.lost_reason(), in_place) {
+                let keep = progress.keeping();
+                return Outcome::Failed {
+                    error: TransferError::Lost(lost),
+                    partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
+                };
+            }
+            // Checked before it gets its name (#522): a copy that did not
+            // arrive as it was sent never replaces anything. What stays
+            // `Off` here is checked at its name (`run`).
+            let mut verification = Verification::Off;
+            if let (UploadCheck::Command(command), false) = (&options.check, in_place) {
+                progress.verifying();
+                match check_unplaced(link, command, remote, &temp, &hashes, cancel).await {
+                    Checked::Is(checked) => verification = checked,
+                    Checked::Unread(_) => {}
+                    Checked::Differs(error) => {
+                        return Outcome::Failed {
+                            error,
+                            partial: remove_remote(sftp, &temp).await,
+                        }
+                    }
+                    Checked::Cancelled if progress.keeping() && worth_keeping => {
+                        return Outcome::Cancelled {
+                            partial: Partial::Kept { part: temp },
+                        }
+                    }
+                    Checked::Cancelled => return cancelled_upload(sftp, &temp).await,
+                }
+                // Lost while it was checked: the copy is whole, but not at
+                // its name.
+                if let Some(lost) = sftp.lost_reason() {
+                    let keep = progress.keeping();
+                    return Outcome::Failed {
+                        error: TransferError::LostWhileChecked(lost),
+                        partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
+                    };
+                }
+            }
             // Not cancellable from here: the file is whole. It keeps the
             // permissions of the file it replaces (not its owner).
             let placed = if in_place {
@@ -3034,7 +3500,7 @@ async fn sftp_upload(
                     None => Placed::InPlace,
                 })
             } else {
-                if let Err(error) = still_as_expected(sftp, options).await {
+                if let Err(error) = still_as_expected(link, sftp, options).await {
                     return Outcome::Failed {
                         error,
                         partial: remove_remote(sftp, &temp).await,
@@ -3052,15 +3518,15 @@ async fn sftp_upload(
                 }
                 Ok(placed) => Outcome::Done(Done {
                     bytes: sent,
-                    hashes: Some(hasher.finish()),
+                    hashes: Some(hashes),
                     size: if found.is_some() {
                         SizeCheck::Checked
                     } else {
                         SizeCheck::NotChecked
                     },
                     placed,
-                    verification: Verification::Off,
-                    time: TimeKept::NotAsked,
+                    verification,
+                    time,
                     restarted,
                 }),
             }
@@ -3269,10 +3735,14 @@ async fn sftp_download(
             }
         }
     }
+    let time = match &copied {
+        Some(Ok(_)) if options.keep_time => keep_time_down(&part, progress.source_time()).await,
+        _ => TimeKept::NotAsked,
+    };
     // The local file is looked at again before the part replaces it.
     let mut changed = None;
     if let Some(Ok(_)) = &copied {
-        changed = still_as_expected(sftp, options).await.err();
+        changed = still_as_expected(link, sftp, options).await.err();
     }
     let outcome = match copied {
         None => Outcome::Cancelled {
@@ -3287,7 +3757,7 @@ async fn sftp_download(
             partial: remove_local(&part).await,
         },
         Some(Ok(received)) => match announced {
-            Some(announced) => finish_download(&part, local, announced, received).await,
+            Some(announced) => finish_download(&part, local, options, announced, received).await,
             None => {
                 let done = Done {
                     bytes: received,
@@ -3298,13 +3768,14 @@ async fn sftp_download(
                     time: TimeKept::NotAsked,
                     restarted: None,
                 };
-                place_download(&part, local, done).await
+                place_download(&part, local, options, done).await
             }
         },
     };
     match outcome {
         Outcome::Done(mut done) => {
             done.verification = verification;
+            done.time = time;
             done.restarted = restarted;
             Outcome::Done(done)
         }
@@ -3385,18 +3856,63 @@ fn free_part(local: &Path) -> io::Result<PathBuf> {
 }
 
 /// A finished download: `part` checked for the size the device announced,
-/// then renamed over `local`. Any failure removes `part` and leaves the
-/// file that was at `local`.
-async fn finish_download(part: &Path, local: &Path, announced: u64, received: u64) -> Outcome {
+/// then put at `local` ([`place_download`]). Any failure removes `part` and
+/// leaves the file that was at `local`.
+async fn finish_download(
+    part: &Path,
+    local: &Path,
+    options: &Transfer,
+    announced: u64,
+    received: u64,
+) -> Outcome {
     match checked_on_disk(part, announced, received).await {
-        Outcome::Done(done) => place_download(part, local, done).await,
+        Outcome::Done(done) => place_download(part, local, options, done).await,
         other => other,
     }
 }
 
-/// `part` renamed over `local` (replacing a file there, as the platform
-/// does: atomically where it can).
-async fn place_download(part: &Path, local: &Path, done: Done) -> Outcome {
+/// `part` put at `local`. A download that may replace what is there is
+/// renamed over it, as the platform does (atomically where it can). One that
+/// replaces nothing without a yes ([`Transfer::replacing_only`]) looks again:
+/// only the file the yes was for, as it was then, is replaced; beside
+/// anything else it gets a numbered name (#524).
+async fn place_download(part: &Path, local: &Path, options: &Transfer, mut done: Done) -> Outcome {
+    let there = tokio::fs::symlink_metadata(local).await.ok();
+    if let Some(landing) = &options.landing {
+        let agreed = match (landing.replaces, &there) {
+            // An empty file that is still empty holds nothing to lose: some
+            // shares change its time after it is made.
+            (Some(then), Some(there)) => {
+                let empty = then.size == Some(0) && there.is_file() && there.len() == 0;
+                empty || (!there.is_dir() && then.agrees(Seen::of(there)))
+            }
+            _ => false,
+        };
+        if !agreed {
+            let (from, to, wanted) = (
+                part.to_path_buf(),
+                local.to_path_buf(),
+                landing.wanted.clone(),
+            );
+            let placing =
+                tokio::task::spawn_blocking(move || place_beside(&from, to, &wanted)).await;
+            return match placing.unwrap_or_else(|error| Err(io::Error::other(error))) {
+                Ok(path) => {
+                    if path != landing.wanted {
+                        done.placed = Placed::SavedAs {
+                            wanted: landing.wanted.clone(),
+                            path,
+                        };
+                    }
+                    Outcome::Done(done)
+                }
+                Err(error) => Outcome::Failed {
+                    error: local_error("save", local, error),
+                    partial: remove_local(part).await,
+                },
+            };
+        }
+    }
     // The file it replaces keeps its permissions (not its owner).
     #[cfg(unix)]
     if let Ok(old) = tokio::fs::metadata(local).await {
@@ -3409,6 +3925,29 @@ async fn place_download(part: &Path, local: &Path, done: Done) -> Outcome {
             partial: remove_local(part).await,
         },
     }
+}
+
+/// Renames `part` to `to`, or to the first numbered name of `wanted` that is
+/// free when something has that name; never over anything. Returns the name
+/// it has.
+fn place_beside(part: &Path, mut to: PathBuf, wanted: &Path) -> io::Result<PathBuf> {
+    for copy in 2..NUMBERS_TRIED {
+        match crate::data_folders::rename_new(part, &to) {
+            Ok(()) => return Ok(to),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // A file system that has no such rename, nor hard links, or a
+            // path too long for it: a plain one, right after a look.
+            Err(error) => match std::fs::symlink_metadata(&to) {
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound => {
+                    return std::fs::rename(part, &to).map(|()| to);
+                }
+                Ok(_) => {}
+                Err(_) => return Err(error),
+            },
+        }
+        to = numbered(wanted, copy);
+    }
+    Err(io::Error::other("too many files of that name"))
 }
 
 /// A download that went through, once the local file holds the size the
@@ -3475,6 +4014,57 @@ async fn scp_error(connection: &FileConnection, error: ScpError) -> TransferErro
         ScpError::Local(reason) => TransferError::Local(reason),
         error => TransferError::Scp(error),
     }
+}
+
+/// Whether the device's file `remote` still has the contents the editor
+/// opened (#525): read over a connection of its own, as SCP cannot stat, and
+/// given up at the size it announces when that is another. `None` when the
+/// transfer was cancelled.
+async fn scp_as_opened(
+    connect: &dyn Connect,
+    remote: &str,
+    opened: &FileVersion,
+    progress: &Progress<'_>,
+    cancel: watch::Receiver<bool>,
+) -> Option<Result<(), TransferError>> {
+    // Before a connection is made (#91).
+    if let Err(refused) = checked(remote, connect.no_sftp()) {
+        return Some(Err(TransferError::Scp(refused)));
+    }
+    let connection = match scp_connection(connect, progress, cancel.clone()).await? {
+        Ok(connection) => connection,
+        Err(error) => return Some(Err(error)),
+    };
+    let size = std::sync::OnceLock::new();
+    let mut contents = Comparing {
+        hasher: sha2::Sha256::new(),
+        size: &size,
+        wanted: opened.size,
+    };
+    let fetching = connection.scp_fetch_announcing(remote, &mut contents, false, |announced| {
+        let _ = size.set(announced);
+    });
+    let fetched = tokio::select! {
+        biased;
+        () = cancelled(cancel) => None,
+        fetched = fetching => Some(fetched),
+    };
+    let contents = hex(&contents.hasher.finalize());
+    let read = match (fetched, size.get()) {
+        (None, _) => None,
+        (Some(_), Some(size)) if *size != opened.size => {
+            Some(Err(TransferError::ChangedSinceOpened {
+                reason: opened.other_size(*size),
+            }))
+        }
+        (Some(Ok(_)), _) if contents == opened.sha256 => Some(Ok(())),
+        (Some(Ok(_)), _) => Some(Err(TransferError::ChangedSinceOpened {
+            reason: "its contents on the device are not the ones you opened".into(),
+        })),
+        (Some(Err(error)), _) => Some(Err(scp_error(&connection, error).await)),
+    };
+    connection.close().await;
+    read
 }
 
 async fn scp_upload(
@@ -3554,10 +4144,11 @@ async fn scp_download(
     connect: &dyn Connect,
     remote: &str,
     local: &Path,
-    keep_time: bool,
+    options: &Transfer,
     progress: &Progress<'_>,
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
+    let keep_time = options.keep_time;
     // Before a connection is made (#91).
     if let Err(refused) = checked(remote, connect.no_sftp()) {
         return Outcome::Failed {
@@ -3628,10 +4219,12 @@ async fn scp_download(
                 create_new(&part).await.map(drop)
             };
             match made {
-                Ok(()) => match finish_download(&part, local, bytes, bytes).await {
+                Ok(()) => match finish_download(&part, local, options, bytes, bytes).await {
                     Outcome::Done(mut done) if keep_time => {
                         done.time = match modified {
-                            DeviceTime::Given(time) => set_local_time(local, time).await,
+                            DeviceTime::Given(time) => {
+                                set_local_time(done.placed.at(local), time).await
+                            }
                             DeviceTime::NotSent => TimeKept::NotKept {
                                 reason: "the device did not send the file's time".into(),
                             },
@@ -3689,6 +4282,36 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reading<'_, '_, R> {
             }
         }
         polled
+    }
+}
+
+/// Where a file read only to compare it goes: hashed, not kept. It refuses
+/// the first byte of a file that announced another size than `wanted`.
+struct Comparing<'a> {
+    hasher: sha2::Sha256,
+    size: &'a std::sync::OnceLock<u64>,
+    wanted: u64,
+}
+
+impl AsyncWrite for Comparing<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.size.get() != Some(&self.wanted) {
+            return Poll::Ready(Err(io::Error::other("the file has another size")));
+        }
+        self.hasher.update(buf);
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 

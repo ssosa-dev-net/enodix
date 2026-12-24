@@ -8,8 +8,8 @@ use std::io;
 use serde_norway::{Mapping, Value};
 
 use super::{
-    check_name, create_mapping, io_error, join, updated_document, write_mapping, yaml_stem,
-    CustomField, EditError, Host, HostId, Settings, Workspace, HOST_EXTENSION,
+    check_name, create_mapping, io_error, join, updated_document, yaml_stem, CustomField,
+    EditError, Host, HostId, Settings, Workspace, HOST_EXTENSION,
 };
 use crate::import::{SyncClears, SyncMark};
 use crate::names;
@@ -216,7 +216,7 @@ impl Host {
 
     /// A hash of the host file as loaded: any edit changes it.
     pub(crate) fn content_hash(&self) -> String {
-        value_hash(&serde_norway::to_string(&self.document).unwrap_or_default())
+        value_hash(&super::written::to_text(&self.document).unwrap_or_default())
     }
 
     /// The value of the built-in text field `key` (`serial_number`).
@@ -541,7 +541,7 @@ impl Workspace {
             return Ok(false);
         }
         self.unchanged_on_disk(current)?;
-        write_mapping(&self.root, id.as_str(), &document)?;
+        self.write_mapping(id.as_str(), &document)?;
         Ok(true)
     }
 }

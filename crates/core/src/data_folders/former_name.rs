@@ -123,6 +123,23 @@ impl NameFolders {
         }
     }
 
+    /// Every folder that is the installed app's own, named `identifier` or
+    /// one of [`FORMER_IDENTIFIERS`]: its logins are under those names
+    /// alone (#519).
+    pub fn installed(
+        settings_parent: &Path,
+        local_parent: &Path,
+        identifier: &str,
+    ) -> Vec<PathBuf> {
+        std::iter::once(identifier)
+            .chain(FORMER_IDENTIFIERS.iter().copied())
+            .flat_map(|name| {
+                let folders = Self::named(settings_parent, local_parent, name);
+                [folders.settings, folders.local]
+            })
+            .collect()
+    }
+
     /// The pairs of folders, the local one left out when it is the
     /// settings folder.
     fn each(&self) -> Vec<(&'static str, &Path)> {
@@ -1230,7 +1247,7 @@ fn write_marker(path: &Path, phase: Phase, former: &NameFolders) -> io::Result<(
 
 /// Renames `from` to `to` unless `to` is there: never replaces
 /// ([`io::ErrorKind::AlreadyExists`] then).
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;

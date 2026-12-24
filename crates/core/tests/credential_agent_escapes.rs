@@ -22,7 +22,7 @@
 //! (`required-features` in its manifest): this binary starts processes
 //! through WMI and names a false parent for one, as malware does, and
 //! antivirus programs quarantine it. `cargo test --workspace` leaves it
-//! out; CI runs it on both runners (`testing.md`).
+//! out; CI runs it on both runners.
 
 mod support;
 

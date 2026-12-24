@@ -618,7 +618,8 @@ fn malformed_settings_are_reported_for_that_file() {
     assert_eq!(
         problems,
         [
-            "Site/_folder.yaml: `port` must be a number from 1 to 65535",
+            "Site/_folder.yaml: `port` must be a number from 1 to 65535; it is left out, the rest \
+             of the file counts",
             "a.yaml: `protocol` must be one of ssh, telnet, raw, serial",
             "b.yaml: `legacy_crypto` must be true or false",
             "c.yaml: `environment` must be one of production, staging, lab",
@@ -629,7 +630,7 @@ fn malformed_settings_are_reported_for_that_file() {
             "h.yaml: `serial.port` must be the name of a serial port, such as COM3 or /dev/ttyUSB0",
         ]
     );
-    // The host under the bad folder file still loads, without its settings.
+    // The host under the bad folder file still loads, without that setting.
     assert_eq!(resolved(&workspace, "Site/r1.yaml").settings.port, None);
 }
 
@@ -889,4 +890,300 @@ fn agent_forwarding_is_off_by_default_inherits_and_reaches_the_target() {
     workspace.write_host(&core).unwrap();
     assert!(read(&root, "Core/core-r1.yaml").ends_with("port: 22\nagent_forwarding: false\n"));
     assert_eq!(forwarding(&workspace), from(false, Origin::Host));
+}
+
+// --- One bad value in a folder's settings file (#514) ---
+
+/// A workspace with `folder_file` as `Site/_folder.yaml`, the jump host
+/// `gw.yaml` and, in `Site`, `r1` with no settings, `lab1` marked lab and
+/// `Rack/sw1` a folder further down.
+fn site(folder_file: &str) -> (TempDir, Workspace) {
+    let temp = TempDir::new().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = temp.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    write("gw.yaml", "address: 10.0.0.1\n");
+    write("Site/_folder.yaml", folder_file);
+    write("Site/r1.yaml", "address: 10.0.0.2\n");
+    write(
+        "Site/lab1.yaml",
+        "address: 10.0.0.3\nenvironment: lab\njump_host: gw.yaml\n",
+    );
+    write("Site/Rack/sw1.yaml", "address: 10.0.0.4\n");
+    let workspace = Workspace::open(temp.path()).unwrap();
+    (temp, workspace)
+}
+
+fn said(workspace: &Workspace) -> Vec<String> {
+    workspace.problems().iter().map(|p| p.to_string()).collect()
+}
+
+#[test]
+fn a_bad_value_in_a_folder_file_is_left_out_alone() {
+    for bad in [
+        "keepalive: 30s",
+        "port: ssh",
+        "anti_idle: yes",
+        "terminal_type: ghostty",
+        "serial: COM3",
+        "web_links: [https://x/]",
+        "tags: spain",
+        "description: [a]",
+    ] {
+        let (_temp, workspace) = site(&format!(
+            "environment: production\njump_host: gw.yaml\ncredential_profile: ops\n{bad}\n"
+        ));
+
+        let key = bad.split(':').next().unwrap();
+        let problems = said(&workspace);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with(&format!("Site/_folder.yaml: `{key}` must "))
+                && problems[0].ends_with("; it is left out, the rest of the file counts"),
+            "{problems:?}"
+        );
+        for id in ["Site/r1.yaml", "Site/Rack/sw1.yaml"] {
+            let settings = resolved(&workspace, id).settings;
+            assert_eq!(
+                settings.environment,
+                Some(from(Environment::Production, folder("Site"))),
+                "{bad}"
+            );
+            assert_eq!(
+                settings.jump_host,
+                Some(from("gw.yaml".to_string(), folder("Site")))
+            );
+            assert_eq!(
+                settings.credential_profile,
+                Some(from("ops".to_string(), folder("Site")))
+            );
+        }
+    }
+}
+
+#[test]
+fn each_bad_value_of_a_folder_file_is_named() {
+    let (_temp, workspace) = site(
+        "port: ssh\nkeepalive: 30s\nserial:\n  baud_rate: 19200\n  parity: sometimes\n  \
+         data_bits: 4\nforwards:\n  gui: L 8443:10.0.0.9:443\n  bad: L x\n  5: D 1080\n\
+         proxy: socks5://p:1080\nproxy_command: nc %h %p\n",
+    );
+    let problems = said(&workspace);
+    for key in [
+        "`port`",
+        "`keepalive`",
+        "`serial.parity`",
+        "`serial.data_bits`",
+        "`forwards`",
+        "forward `bad`",
+        "`proxy` and `proxy_command`",
+    ] {
+        assert_eq!(
+            problems
+                .iter()
+                .filter(|p| p.starts_with(&format!("Site/_folder.yaml: {key} ")))
+                .count(),
+            1,
+            "{key} in {problems:?}"
+        );
+    }
+    assert_eq!(problems.len(), 7, "{problems:?}");
+    // What can be used of them is.
+    let settings = resolved(&workspace, "Site/r1.yaml").settings;
+    assert_eq!(settings.serial.baud_rate, from(19200, folder("Site")));
+    let forwards: Vec<&str> = settings
+        .forwards
+        .iter()
+        .map(|forward| forward.value.name.as_str())
+        .collect();
+    assert_eq!(forwards, ["gui"]);
+    assert!(
+        problems.iter().any(|p| p.contains("`forwards` must ")
+            && p.ends_with("; what is not one is left out, the rest of the file counts")),
+        "{problems:?}"
+    );
+    assert_eq!((settings.proxy, settings.proxy_command), (None, None));
+    // Nothing is wrong with the environment, which it does not set.
+    assert_eq!(settings.environment, None);
+}
+
+#[test]
+fn an_environment_that_cannot_be_read_counts_as_production() {
+    let merge = "<<<<<<< HEAD\nenvironment: lab\n=======\nenvironment: staging\n>>>>>>> theirs\n";
+    for bad in [
+        "environment: Production\njump_host: gw.yaml\n",
+        "environment: [production]\n",
+        "environment: ''\n",
+        merge,
+        "- a list\n",
+        "environment: lab\nenvironment: lab\n",
+    ] {
+        let (_temp, workspace) = site(bad);
+        let problems = said(&workspace);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("Site/_folder.yaml: ")
+                && problems[0]
+                    .ends_with("until it is put right, the hosts below count as production"),
+            "{problems:?}"
+        );
+        for id in ["Site/r1.yaml", "Site/Rack/sw1.yaml"] {
+            let host = resolved(&workspace, id);
+            assert_eq!(
+                host.settings.environment,
+                Some(from(Environment::Production, folder("Site"))),
+                "{bad}"
+            );
+            assert_eq!(
+                host.paste_safety().environment,
+                Some(Environment::Production)
+            );
+        }
+        // A host with an environment of its own keeps it, as it would if
+        // the file could be read; hosts elsewhere have nothing to do with it.
+        let lab = resolved(&workspace, "Site/lab1.yaml").settings;
+        assert_eq!(lab.environment, Some(from(Environment::Lab, Origin::Host)));
+        assert_eq!(resolved(&workspace, "gw.yaml").settings.environment, None);
+    }
+    // The rest of a file whose environment is wrong still counts.
+    let (_temp, workspace) = site("environment: Production\njump_host: gw.yaml\n");
+    assert_eq!(
+        resolved(&workspace, "Site/r1.yaml").settings.jump_host,
+        Some(from("gw.yaml".to_string(), folder("Site")))
+    );
+}
+
+#[test]
+fn putting_the_folder_file_right_ends_it() {
+    let (temp, mut workspace) = site("environment: Lab\n");
+    fs::write(temp.path().join("Site/_folder.yaml"), "environment: lab\n").unwrap();
+    assert!(workspace.refresh().unwrap());
+    assert!(workspace.problems().is_empty());
+    assert_eq!(
+        resolved(&workspace, "Site/r1.yaml").settings.environment,
+        Some(from(Environment::Lab, folder("Site")))
+    );
+}
+
+#[test]
+fn a_folder_file_under_another_name_is_a_problem() {
+    for name in ["_folder.yml", "_Folder.YAML"] {
+        let temp = TempDir::new().unwrap();
+        fs::create_dir(temp.path().join("Site")).unwrap();
+        fs::write(temp.path().join("Site/r1.yaml"), "address: 10.0.0.2\n").unwrap();
+        fs::write(
+            temp.path().join("Site").join(name),
+            "environment: production\n",
+        )
+        .unwrap();
+        let workspace = Workspace::open(temp.path()).unwrap();
+        assert_eq!(
+            said(&workspace),
+            [format!(
+                "Site/{name}: a folder's settings are only read from `_folder.yaml`: nothing in \
+                 this file counts until it has that name"
+            )]
+        );
+    }
+}
+
+#[test]
+fn saving_a_folders_settings_keeps_what_could_not_be_used_as_written() {
+    let text = "environment: Production\nkeepalive: 30s\nserial:\n  baud_rate: 9600\n  \
+                parity: sometimes\nforwards:\n  gui: L 8443:10.0.0.9:443\n  odd: [1]\n";
+    let (temp, mut workspace) = site(text);
+    let file = || fs::read_to_string(temp.path().join("Site/_folder.yaml")).unwrap();
+
+    let mut settings = workspace.folder("Site").unwrap().settings.clone();
+    workspace.write_folder_settings("Site", &settings).unwrap();
+    assert_eq!(file(), text);
+
+    settings.serial.baud_rate = Some(19200);
+    settings.jump_host = Some("gw.yaml".into());
+    settings.forwards.clear();
+    workspace.write_folder_settings("Site", &settings).unwrap();
+    let saved = file();
+    for kept in [
+        "environment: Production\n",
+        "keepalive: 30s\n",
+        "  parity: sometimes\n",
+        "  odd: [1]\n",
+        "  baud_rate: 19200\n",
+        "jump_host: gw.yaml\n",
+    ] {
+        assert!(saved.contains(kept), "{kept:?} in {saved}");
+    }
+    assert!(!saved.contains("gui"), "{saved}");
+    // It still counts as production, until the environment is set.
+    let environment =
+        |workspace: &Workspace| resolved(workspace, "Site/r1.yaml").settings.environment;
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Production, folder("Site")))
+    );
+    let mut settings = workspace.folder("Site").unwrap().settings.clone();
+    settings.environment = Some(Environment::Lab);
+    workspace.write_folder_settings("Site", &settings).unwrap();
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Lab, folder("Site")))
+    );
+}
+
+#[test]
+fn a_telnet_tls_that_cannot_be_read_never_sends_the_login_in_clear() {
+    let (_temp, workspace) =
+        site("protocol: telnet\ntelnet_tls: yes\nanswer_login: true\ncredential_profile: ops\n");
+    let host = resolved(&workspace, "Site/r1.yaml");
+    assert_eq!(host.settings.telnet_tls, from(true, folder("Site")));
+    let target = host.telnet_target();
+    assert!(target.tls.is_some());
+    assert_eq!(target.port, 992);
+    assert_eq!(
+        said(&workspace),
+        [
+            "Site/_folder.yaml: `telnet_tls` must be true or false; until it is put right, it \
+          counts as true"
+        ]
+    );
+}
+
+#[test]
+fn a_nearer_folder_file_that_breaks_overrides_the_environment_further_up() {
+    let (temp, mut workspace) = site("environment: lab\n");
+    let environment = |workspace: &Workspace| {
+        resolved(workspace, "Site/Rack/sw1.yaml")
+            .settings
+            .environment
+    };
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Lab, folder("Site")))
+    );
+    // It breaks while the workspace is open.
+    fs::write(
+        temp.path().join("Site/Rack/_folder.yaml"),
+        "<<<<<<< HEAD\nport: 22\n",
+    )
+    .unwrap();
+    assert!(workspace.refresh().unwrap());
+    assert_eq!(
+        environment(&workspace),
+        Some(from(Environment::Production, folder("Site/Rack")))
+    );
+}
+
+#[test]
+fn renaming_the_jump_host_of_a_folder_file_with_a_bad_value_rewrites_it() {
+    let (temp, mut workspace) = site("jump_host: gw.yaml\nkeepalive: 30s # slow line\n");
+    let moved = workspace
+        .rename_host(&HostId::new("gw.yaml"), "bastion")
+        .unwrap();
+    assert!(moved.rewritten.contains(&"Site/_folder.yaml".to_string()));
+    assert_eq!(
+        fs::read_to_string(temp.path().join("Site/_folder.yaml")).unwrap(),
+        "jump_host: bastion.yaml\nkeepalive: 30s # slow line\n"
+    );
 }

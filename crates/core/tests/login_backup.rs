@@ -284,7 +284,8 @@ async fn a_session_backs_up_over_a_second_channel_with_a_single_login() {
     // The terminal is usable at once, whatever the backup is doing.
     terminal_answers(&manager, id, &mut events, &server, &mut seen).await;
 
-    let LoginBackupOutcome::Saved { version } = backup_outcome(&mut events, &mut seen).await else {
+    let LoginBackupOutcome::Saved { version, .. } = backup_outcome(&mut events, &mut seen).await
+    else {
         panic!("the backup did not save");
     };
     assert_eq!(site.versions(), std::slice::from_ref(&version));
@@ -331,7 +332,8 @@ async fn a_configuration_shown_slowly_is_backed_up_whole() {
     );
     let mut seen = Seen::default();
     connected(&mut events, &server, &mut seen).await;
-    let LoginBackupOutcome::Saved { version } = backup_outcome(&mut events, &mut seen).await else {
+    let LoginBackupOutcome::Saved { version, .. } = backup_outcome(&mut events, &mut seen).await
+    else {
         panic!("the slow configuration was not saved");
     };
     assert_eq!(
@@ -364,7 +366,8 @@ async fn a_pause_after_a_configuration_line_like_a_prompt_is_backed_up_whole() {
     );
     let mut seen = Seen::default();
     connected(&mut events, &server, &mut seen).await;
-    let LoginBackupOutcome::Saved { version } = backup_outcome(&mut events, &mut seen).await else {
+    let LoginBackupOutcome::Saved { version, .. } = backup_outcome(&mut events, &mut seen).await
+    else {
         panic!("the configuration was not saved");
     };
     assert_eq!(
@@ -396,7 +399,7 @@ async fn it_runs_again_after_a_reconnect() {
     let mut events = manager.reconnect(id, SIZE).unwrap();
     let mut seen = Seen::default();
     connected(&mut events, &server, &mut seen).await;
-    let LoginBackupOutcome::Saved { version } = first else {
+    let LoginBackupOutcome::Saved { version, .. } = first else {
         unreachable!()
     };
     assert_eq!(
@@ -413,8 +416,9 @@ async fn it_runs_again_after_a_reconnect() {
     let mut events = manager.reconnect(id, SIZE).unwrap();
     let mut seen = Seen::default();
     connected(&mut events, &server, &mut seen).await;
-    let LoginBackupOutcome::Saved { version: second } =
-        backup_outcome(&mut events, &mut seen).await
+    let LoginBackupOutcome::Saved {
+        version: second, ..
+    } = backup_outcome(&mut events, &mut seen).await
     else {
         panic!("the changed configuration was not saved");
     };
@@ -484,7 +488,8 @@ async fn the_terminal_shows_the_login_banner_and_the_backup_does_not_keep_it() {
         assert_eq!(next_state(&mut events).await, SessionState::Connected);
         output_ending_with(&mut events, &server.prompt(), &mut seen).await;
 
-        let LoginBackupOutcome::Saved { version } = backup_outcome(&mut events, &mut seen).await
+        let LoginBackupOutcome::Saved { version, .. } =
+            backup_outcome(&mut events, &mut seen).await
         else {
             panic!("the backup did not save");
         };

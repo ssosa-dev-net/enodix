@@ -12,6 +12,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { Layout, TabId } from "./layout";
 import type { SessionRecord } from "./session";
 import type { HostMove, WorkspaceView } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 const RUN_WINDOW_PREFIX = "run-";
 const CONFIG_WINDOW_PREFIX = "config-";
@@ -57,14 +58,14 @@ export function detachedView(): DetachedView | null {
 }
 
 /** Shows the run `run` in a window of its own (its window if open). */
-export function detachRun(run: string) {
-  return invoke<void>("window_detach_run", { run });
+export function detachRun(workspace: WorkspaceRoot, run: string) {
+  return invoke<void>("window_detach_run", { workspace, run });
 }
 
 /** Shows the host `host`'s config history in a window of its own (its
  * window if open). */
-export function detachConfigs(host: string) {
-  return invoke<void>("window_detach_configs", { host });
+export function detachConfigs(workspace: WorkspaceRoot, host: string) {
+  return invoke<void>("window_detach_configs", { workspace, host });
 }
 
 /** Docks this detached window back: what it shows opens as a tab in the
@@ -310,8 +311,13 @@ export function onSnippetTarget(
 
 /** Sends the snippet `name` to the terminal `target` in a session window,
  * which fills it in, asks what it must over that pane and comes forward. */
-export function sendSnippetTo(target: SnippetTarget, name: string) {
+export function sendSnippetTo(
+  workspace: WorkspaceRoot,
+  target: SnippetTarget,
+  name: string,
+) {
   return invoke<void>("snippet_send_to", {
+    workspace,
     target: target.window,
     tab: target.tab,
     id: target.session,
@@ -319,12 +325,20 @@ export function sendSnippetTo(target: SnippetTarget, name: string) {
   });
 }
 
+/** A snippet the main window sends to a session window's tab: the one of
+ * that name in the workspace at `workspace`. */
+export interface SentSnippet {
+  tab: TabId;
+  workspace: WorkspaceRoot;
+  name: string;
+}
+
 /** Calls `handler` with each snippet the main window sends to one of
  * this session window's tabs. */
 export function onSnippetSend(
-  handler: (send: { tab: TabId; name: string }) => void,
+  handler: (send: SentSnippet) => void,
 ): Promise<UnlistenFn> {
-  return getCurrentWebviewWindow().listen<{ tab: TabId; name: string }>(
+  return getCurrentWebviewWindow().listen<SentSnippet>(
     "snippet-send",
     (event) => handler(event.payload),
   );
@@ -347,9 +361,11 @@ export function askMainWindow(tab: TabId, request: MainRequest) {
 }
 
 /** A session window's request as the main window is told it: with the
- * session's record, and its host while it is in the open workspace. */
+ * session's record, and its host in the workspace at `workspace`, the one
+ * open when it was asked. */
 export type MainRequested = MainRequest & {
   record: SessionRecord | null;
+  workspace: WorkspaceRoot;
   host: string;
 };
 
@@ -366,15 +382,15 @@ export function onMainWindowRequest(
 /** Asks the main window to connect the host `host`, asking its
  * credentials there (#88: from a session window's palette, for a host
  * without a profile); it comes forward. */
-export function connectFromMain(host: string) {
-  return invoke<void>("main_window_connect", { host });
+export function connectFromMain(workspace: WorkspaceRoot, host: string) {
+  return invoke<void>("main_window_connect", { workspace, host });
 }
 
 /** How many sessions of the session windows are live (#88), only those
  * to hosts of the workspace at `workspace` when given; 0 if it cannot be
  * told (then only the main window's own are asked about). */
 export async function liveInSessionWindows(
-  workspace: string | null = null,
+  workspace: WorkspaceRoot | null = null,
 ): Promise<number> {
   try {
     return await invoke<number>("session_windows_live", { workspace });
@@ -422,7 +438,7 @@ export function inSessionWindows(live: number, elsewhere: number): string {
 
 /** Closes, in every session window, the sessions to hosts of the
  * workspace at `workspace` (#88: switched away from, closing them). */
-export function closeWorkspaceSessionsElsewhere(workspace: string) {
+export function closeWorkspaceSessionsElsewhere(workspace: WorkspaceRoot) {
   return invoke<void>("session_windows_close_workspace", { workspace });
 }
 

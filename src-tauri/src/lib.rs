@@ -17,10 +17,10 @@ use enodix_core::configs::{
 };
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_record_file, ActiveStore, AddressChange, AddressChanges,
-    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess, HostLogin,
-    KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment, OlderVaultFile, ProfileDraft,
-    ProfileError, ProfileSummary, Profiles, SecretLookups, SecretPrograms, Secrets, VaultError,
-    VaultLocker, VaultStatus,
+    AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer, FolderAccess,
+    FolderKeychain, HostLogin, KeychainStore, LoginPlaces, ManagedDraft, MemoryStore, Moment,
+    OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary, Profiles,
+    SecretLookups, SecretPrograms, Secrets, VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -38,6 +38,7 @@ use enodix_core::import::securecrt::SecureCrt;
 use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
 use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
 use enodix_core::import::ImportReport;
+use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
 use enodix_core::job::{
     self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
@@ -71,13 +72,13 @@ use enodix_core::session::{
     system_ssh_target_asking, AgentApprovals, AgentForwardingDecision, AgentForwardingQuestion,
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardConnections, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards,
-    HostSession, HostWay, LoginAnswered, LoginPrompt, NegotiatedAlgorithms, OpenOptions,
-    OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused, Reconnection,
-    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SerialParameters,
-    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
-    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
-    TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    HostSession, HostWay, LoginAnswered, LoginMethods, LoginPrompt, NegotiatedAlgorithms,
+    OpenOptions, OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused,
+    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
+    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
+    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
+    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
+    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -86,10 +87,10 @@ use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus
 use enodix_core::workspace::{
     checked_forwards, folder_kind, ConnectPlan, EditError, EffectiveSettings, ExpandError,
     FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host, HostButton, HostFailure,
-    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, Moved, Problem, Protocol,
-    ResolvedHost, Role, SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan,
-    SettingWritten, Settings, Snippet, Unavailable, WatchOptions, Workspace, WorkspaceWatcher,
-    WORKSPACE_FILE,
+    HostId, HostMove, HostSelection, HostWebLink, HostsDeleted, LostComments, MadeFor, Moved,
+    NotItsWorkspace, Problem, Protocol, ResolvedHost, Role, SavedFilter, SavedJob, SearchResults,
+    SettingEdit, SettingPlan, SettingWritten, Settings, Snippet, Unavailable, WatchOptions,
+    Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -172,6 +173,10 @@ const PREFERENCES_CHANGED_EVENT: &str = "preferences-changed";
 /// The event that brings every window a job that has just started (its
 /// record, `LiveJob`).
 const JOB_STARTED_EVENT: &str = "job-started";
+
+/// The event that tells every window how many job runs were deleted by age
+/// (#510): the lists of runs are read again.
+const RUNS_DELETED_EVENT: &str = "runs-deleted";
 
 /// The event that brings every window a job's event, numbered
 /// (`JobBroadcast`).
@@ -315,6 +320,8 @@ struct Shell {
     /// The connections to jump hosts its sessions share (#125).
     jumps: SharedJumps,
     workspace: Mutex<Option<Workspace>>,
+    /// What the user answered for the next edit ([`comments_let_go`]).
+    comments_let_go: Mutex<Option<CommentsLetGo>>,
     /// Reports changes to the open workspace's files; replaced with it.
     watcher: Mutex<Option<WorkspaceWatcher>>,
 }
@@ -481,12 +488,15 @@ impl Shell {
                 app.state::<Shell>().migrate_logs(&for_logs);
             });
         }
+        delete_old_runs(app);
         // The plans on screen were the other workspace's (#121).
         if let Some(plans) = app.try_state::<JobPlans>() {
             plans.lock().clear();
         }
         let app = app.clone();
         let watched = root.clone();
+        // A test run leaves nothing in the user's own recycle bin.
+        let recycle_bin = !app.state::<TestRun>().smoke;
         let watcher = WorkspaceWatcher::start(&root, WatchOptions::default(), move |changes| {
             app.state::<Shell>()
                 .reload_from_disk(&app, &watched, &changes.files);
@@ -502,6 +512,7 @@ impl Shell {
         let workspace = guard.as_mut().expect("the workspace was just opened");
         // Without a watcher, a save reads every change from outside itself.
         workspace.set_unwatched(unwatched);
+        workspace.set_recycle_bin(recycle_bin);
         // What changed between loading and watching would otherwise only
         // show with the next change.
         if let Err(error) = workspace.refresh() {
@@ -686,7 +697,9 @@ impl Drop for WorkspaceGuard<'_> {
     }
 }
 
-/// What to connect to, as the interface sends it.
+/// What to connect to, as the interface sends it. What names a host says
+/// which workspace it was made for (#518): a tab, a form or a question can
+/// outlive a switch to another workspace, which may have a host of that id.
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",
@@ -700,8 +713,10 @@ enum ConnectTarget {
         port: u16,
         username: String,
         login: QuickLoginArg,
-        /// A host of the open workspace to connect through.
+        /// A host of `workspace` to connect through.
         jump_host: Option<HostId>,
+        /// The workspace `jump_host` is in; none without one.
+        workspace: Option<MadeFor>,
         legacy_crypto: bool,
         terminal_type: TerminalType,
     },
@@ -710,23 +725,25 @@ enum ConnectTarget {
         host: String,
         port: u16,
         jump_host: Option<HostId>,
+        workspace: Option<MadeFor>,
         terminal_type: TerminalType,
     },
     /// A host of the open workspace: with the credentials prompted for, or
     /// without, to log in with its credential profile.
     Host {
+        workspace: MadeFor,
         id: HostId,
         credentials: Option<Prompted>,
     },
     /// A host of the open workspace, by telnet (whatever its protocol
     /// setting): the device asks for the login in the terminal.
-    Telnet { id: HostId },
+    Telnet { workspace: MadeFor, id: HostId },
     /// A host of the open workspace, over raw TCP (whatever its protocol
     /// setting; #133).
-    Raw { id: HostId },
+    Raw { workspace: MadeFor, id: HostId },
     /// A host of the open workspace, on its serial console (whatever its
     /// protocol setting), with its serial settings.
-    Serial { id: HostId },
+    Serial { workspace: MadeFor, id: HostId },
     /// The quick-connect form's serial console: any port, no host.
     QuickSerial {
         port: String,
@@ -738,7 +755,7 @@ enum ConnectTarget {
     /// A host of the open workspace through the system's ssh client in a
     /// local shell (#27): for a device the app's own SSH cannot negotiate
     /// with. Marked insecure; logged like the host's other sessions (#151).
-    SystemSsh { id: HostId },
+    SystemSsh { workspace: MadeFor, id: HostId },
 }
 
 /// How the quick-connect form logs in over SSH.
@@ -784,6 +801,9 @@ struct WorkspaceView {
     /// view older than the one it shows.
     revision: u64,
     root: String,
+    /// `Workspace::id`: what this computer's own choices for the workspace
+    /// are kept under (#531). `None` while it could not be given one.
+    id: Option<String>,
     tree: Folder,
     /// The roles a host can be given.
     roles: Vec<Role>,
@@ -839,6 +859,7 @@ impl From<&Workspace> for WorkspaceView {
         Self {
             revision: workspace.revision(),
             root: workspace.root().display().to_string(),
+            id: workspace.id().map(str::to_string),
             tree: workspace.tree().clone(),
             roles: workspace.roles().to_vec(),
             host_roles: workspace.host_roles(),
@@ -1202,12 +1223,17 @@ struct Relocated<T> {
 /// sessions to them.
 fn relocate<T>(
     app: &AppHandle,
+    made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<Moved<T>, EditError>,
-) -> Result<Relocated<T>, String> {
+) -> Result<Relocated<T>, Refused> {
     let shell = app.state::<Shell>();
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let moved = change(workspace).map_err(|error| error.to_string())?;
+    let answer = take_answer(&shell);
+    let workspace = made_for.among_mut(guard.as_mut())?;
+    let let_go = let_go_now(answer, workspace)?;
+    let moved = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     // Where their logins went stays theirs under their new ids (#343).
     let carried: Vec<(HostId, HostId)> = moved
         .hosts
@@ -1261,6 +1287,120 @@ fn relocate<T>(
     Ok(relocated)
 }
 
+/// Why an edit was refused, as the interface receives it.
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Refused {
+    /// In words.
+    Because(String),
+    /// It would remove these comments from their files (#533). The window
+    /// asks whether they may go, says so ([`comments_let_go`]) and makes the
+    /// same edit again.
+    LosesComments {
+        loses_comments: Vec<LostComments>,
+        asked_at: AskedAt,
+    },
+}
+
+/// The workspace as it was when the user was asked about an edit of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AskedAt {
+    root: String,
+    /// [`Workspace::revision`], which starts anew with each one opened.
+    revision: u64,
+}
+
+impl AskedAt {
+    fn now(workspace: &Workspace) -> Self {
+        Self {
+            root: workspace.root().display().to_string(),
+            revision: workspace.revision(),
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self::Because(why)
+    }
+}
+
+impl From<NotItsWorkspace> for Refused {
+    fn from(why: NotItsWorkspace) -> Self {
+        Self::Because(why.to_string())
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        Self::Because(why.to_owned())
+    }
+}
+
+/// The comments the user lets go for one edit.
+struct CommentsLetGo {
+    lost: Vec<LostComments>,
+    asked_at: AskedAt,
+}
+
+/// The user lets the comments `lost` go, for which an edit was refused
+/// ([`Refused::LosesComments`]): the same edit can be made now. The next edit
+/// is the one they answered for, whatever becomes of it.
+#[tauri::command]
+fn comments_let_go(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    lost: Vec<LostComments>,
+    asked_at: AskedAt,
+) -> Result<(), String> {
+    // Not for another workspace: the answer would wait there for an edit
+    // that is not the one asked about.
+    let guard = shell.workspace();
+    workspace.among(guard.as_ref())?;
+    *shell
+        .comments_let_go
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(CommentsLetGo { lost, asked_at });
+    Ok(())
+}
+
+/// Takes the user's answer for the edit made now, if there is one. First of
+/// all: an edit that is refused before it gets to its workspace leaves none
+/// to the next one.
+fn take_answer(shell: &Shell) -> Option<CommentsLetGo> {
+    shell
+        .comments_let_go
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+}
+
+/// The comments that `answer` lets go in the edit of `workspace` made now:
+/// none, mostly. An edit they answered for is not made if the workspace
+/// changed since, or another was opened: it was worked out from what the
+/// window showed then, and would undo that change.
+fn let_go_now(
+    answer: Option<CommentsLetGo>,
+    workspace: &Workspace,
+) -> Result<Vec<LostComments>, Refused> {
+    match answer {
+        None => Ok(Vec::new()),
+        Some(answer) if answer.asked_at == AskedAt::now(workspace) => Ok(answer.lost),
+        Some(_) => Err("the workspace changed while you were asked, so nothing was saved: check what it holds now and make the change again".into()),
+    }
+}
+
+/// Why the edit of `workspace` that failed with `error` was refused.
+fn refused(workspace: &Workspace, error: EditError) -> Refused {
+    match error {
+        EditError::LosesComments(loses_comments) => Refused::LosesComments {
+            loses_comments,
+            asked_at: AskedAt::now(workspace),
+        },
+        other => Refused::Because(other.to_string()),
+    }
+}
+
 /// What deleting a folder did.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -1268,20 +1408,28 @@ enum FolderDeleted {
     Deleted {
         workspace: Box<WorkspaceView>,
     },
-    /// Nothing was deleted: the folder holds hosts and the user must confirm.
+    /// Nothing was deleted: the folder holds files and the user must
+    /// confirm. `holds` says which, in words.
     NeedsConfirmation {
-        hosts: usize,
+        files: usize,
+        holds: String,
     },
 }
 
-/// Applies an edit to the open workspace.
+/// Applies an edit made for the workspace `made_for` to it, if it is the
+/// open one.
 fn edit<T>(
     shell: &Shell,
+    made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
-) -> Result<Edited<T>, String> {
+) -> Result<Edited<T>, Refused> {
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
-    let result = change(workspace).map_err(|error| error.to_string())?;
+    let answer = take_answer(shell);
+    let workspace = made_for.among_mut(guard.as_mut())?;
+    let let_go = let_go_now(answer, workspace)?;
+    let result = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     Ok(Edited {
         workspace: WorkspaceView::from(&*workspace),
         result,
@@ -1298,12 +1446,14 @@ fn edit<T>(
 /// shown) still asks, whatever else the edit saves.
 fn edit_choosing_profiles<T>(
     shell: &Shell,
+    made_for: &MadeFor,
     hosts: impl Fn(&Workspace) -> Vec<HostId>,
     chosen: impl FnOnce(&Workspace) -> Option<String>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
-) -> Result<Edited<T>, String> {
+) -> Result<Edited<T>, Refused> {
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let answer = take_answer(shell);
+    let workspace = made_for.among_mut(guard.as_mut())?;
     let chosen = chosen(workspace);
     let chosen = chosen
         .as_deref()
@@ -1314,7 +1464,10 @@ fn edit_choosing_profiles<T>(
         None => Vec::new(),
     };
     let before = named_profiles(workspace, &ids);
-    let result = change(workspace).map_err(|error| error.to_string())?;
+    let let_go = let_go_now(answer, workspace)?;
+    let result = workspace.letting_comments_go(let_go, |workspace| {
+        change(workspace).map_err(|error| refused(workspace, error))
+    })?;
     let Some(chosen) = chosen else {
         return Ok(Edited {
             workspace: WorkspaceView::from(&*workspace),
@@ -1377,38 +1530,59 @@ fn hosts_below(workspace: &Workspace, path: &str) -> Vec<HostId> {
 #[tauri::command]
 fn folder_create(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     parent: String,
     name: String,
-) -> Result<Edited<String>, String> {
-    edit(&shell, |workspace| workspace.create_folder(&parent, &name))
+) -> Result<Edited<String>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.create_folder(&parent, &name)
+    })
 }
 
 #[tauri::command]
-fn folder_rename(app: AppHandle, path: String, name: String) -> Result<Relocated<String>, String> {
-    relocate(&app, |workspace| workspace.rename_folder(&path, &name))
+fn folder_rename(
+    app: AppHandle,
+    workspace: MadeFor,
+    path: String,
+    name: String,
+) -> Result<Relocated<String>, Refused> {
+    relocate(&app, &workspace, |workspace| {
+        workspace.rename_folder(&path, &name)
+    })
 }
 
 #[tauri::command]
-fn folder_move(app: AppHandle, path: String, parent: String) -> Result<Relocated<String>, String> {
-    relocate(&app, |workspace| workspace.move_folder(&path, &parent))
+fn folder_move(
+    app: AppHandle,
+    workspace: MadeFor,
+    path: String,
+    parent: String,
+) -> Result<Relocated<String>, Refused> {
+    relocate(&app, &workspace, |workspace| {
+        workspace.move_folder(&path, &parent)
+    })
 }
 
 #[tauri::command]
 fn folder_delete(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     path: String,
     deletion: FolderDeletion,
-) -> Result<FolderDeleted, String> {
-    match edit(&shell, |workspace| {
+) -> Result<FolderDeleted, Refused> {
+    match edit(&shell, &workspace, |workspace| {
         match workspace.delete_folder(&path, deletion) {
-            Err(EditError::FolderHasHosts { hosts, .. }) => Ok(Some(hosts)),
+            Err(EditError::FolderNotEmpty { contents, .. }) => Ok(Some(contents)),
             other => other.map(|()| None),
         }
     })? {
         Edited {
-            result: Some(hosts),
+            result: Some(contents),
             ..
-        } => Ok(FolderDeleted::NeedsConfirmation { hosts }),
+        } => Ok(FolderDeleted::NeedsConfirmation {
+            files: contents.files,
+            holds: contents.to_string(),
+        }),
         Edited {
             workspace,
             result: None,
@@ -1421,10 +1595,11 @@ fn folder_delete(
 #[tauri::command]
 fn folder_set_description(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     path: String,
     description: Option<String>,
-) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
         workspace.set_folder_description(&path, description.as_deref())
     })
 }
@@ -1433,9 +1608,10 @@ fn folder_set_description(
 #[tauri::command]
 fn folder_save_settings(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     path: String,
     settings: Settings,
-) -> Result<Edited<()>, String> {
+) -> Result<Edited<()>, Refused> {
     let below = |workspace: &Workspace| hosts_below(workspace, &path);
     // The folder's profile is chosen only when this save changes it: a
     // save of another setting re-stamps nothing, even for a host that
@@ -1450,7 +1626,7 @@ fn folder_save_settings(
             .is_some_and(|now| enodix_core::credentials::same_profile_name(now, &written));
         (!same).then_some(written)
     };
-    edit_choosing_profiles(&shell, below, chosen, |workspace| {
+    edit_choosing_profiles(&shell, &workspace, below, chosen, |workspace| {
         workspace.write_folder_settings(&path, &settings)
     })
 }
@@ -1458,10 +1634,13 @@ fn folder_save_settings(
 #[tauri::command]
 fn folder_set_tags(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     path: String,
     tags: Vec<String>,
-) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.set_folder_tags(&path, &tags))
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.set_folder_tags(&path, &tags)
+    })
 }
 
 /// A tree item, as the interface names it.
@@ -1474,9 +1653,13 @@ enum Item {
 
 /// The settings that apply to a host or folder, and where each comes from.
 #[tauri::command]
-fn settings_resolve(shell: State<'_, Shell>, item: Item) -> Result<EffectiveSettings, String> {
+fn settings_resolve(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    item: Item,
+) -> Result<EffectiveSettings, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     match item {
         Item::Host { id } => workspace
             .resolve_host(&id)
@@ -1529,10 +1712,12 @@ fn keychain_reading(store: &ActiveStore) -> (bool, Option<String>) {
     }
 }
 
-/// Runs `action` on the open workspace's credential profiles and secrets
-/// and returns them afterwards.
+/// Runs `action` on the credential profiles and secrets of the workspace
+/// `made_for`, if it is the open one (`None`: whichever is open, to list
+/// them), and returns them afterwards.
 fn with_profiles<E: std::fmt::Display>(
     shell: &Shell,
+    made_for: Option<&MadeFor>,
     action: impl FnOnce(&Profiles<'_>, &Secrets<'_>) -> Result<(), E>,
 ) -> Result<ProfilesView, String> {
     // Before the workspace is held: deciding the keychain may look for
@@ -1541,7 +1726,10 @@ fn with_profiles<E: std::fmt::Display>(
     // half a minute), so none of them looks again.
     let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = match made_for {
+        Some(made_for) => made_for.among(guard.as_ref())?,
+        None => guard.as_ref().ok_or("no workspace is open")?,
+    };
     let profiles = shell.profiles(workspace);
     let secrets =
         Secrets::new(&*shell.credentials, workspace).with_places(&shell.places, workspace);
@@ -1739,6 +1927,22 @@ fn vault_turn_on_now(
     Ok(shell.credentials.status())
 }
 
+/// How many logins the keychain holds that are not this copy's (#519):
+/// what turning the vault on leaves there unless the user asks for them too.
+#[tauri::command]
+async fn vault_other_logins(app: AppHandle) -> Result<OtherLogins, String> {
+    off_main(app, |shell| shell.credentials.others_in_keychain())
+        .await?
+        .map_err(|error| error.to_string())
+}
+
+/// Moves those into the unlocked vault, as the user asked; how many stay,
+/// as the vault has another of the same name.
+#[tauri::command]
+async fn vault_take_in_others(app: AppHandle) -> Result<OtherLogins, VaultFailure> {
+    off_main(app, |shell| Ok(shell.credentials.take_in_others()?)).await?
+}
+
 /// Changes the master password; `current` must open the vault.
 #[tauri::command]
 async fn vault_change_password(
@@ -1819,7 +2023,7 @@ async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
         // looked for again (#356), here, before `with_profiles` holds the
         // workspace.
         KeychainStore::look_again();
-        with_profiles(shell, |_, _| Ok::<_, ProfileError>(()))
+        with_profiles(shell, None, |_, _| Ok::<_, ProfileError>(()))
     })
     .await?
 }
@@ -1830,13 +2034,14 @@ async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
 #[tauri::command]
 async fn profile_save(
     app: AppHandle,
+    workspace: MadeFor,
     previous: Option<String>,
     draft: ProfileDraft,
     managed: Option<ManagedDraft>,
 ) -> Result<ProfilesView, String> {
     let managed = managed.unwrap_or_default();
     off_main(app, move |shell| {
-        with_profiles(shell, |profiles, _| {
+        with_profiles(shell, Some(&workspace), |profiles, _| {
             profiles
                 .save_managed(previous.as_deref(), &draft, &managed)
                 .map(drop)
@@ -1855,9 +2060,15 @@ async fn agent_keys() -> Result<Vec<enodix_core::session::AgentKey>, String> {
 }
 
 #[tauri::command]
-async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+async fn profile_delete(
+    app: AppHandle,
+    workspace: MadeFor,
+    name: String,
+) -> Result<ProfilesView, String> {
     off_main(app, move |shell| {
-        with_profiles(shell, |profiles, _| profiles.delete(&name))
+        with_profiles(shell, Some(&workspace), |profiles, _| {
+            profiles.delete(&name)
+        })
     })
     .await?
 }
@@ -1868,13 +2079,14 @@ async fn profile_delete(app: AppHandle, name: String) -> Result<ProfilesView, St
 #[tauri::command]
 async fn secret_save(
     app: AppHandle,
+    workspace: MadeFor,
     name: String,
     value: String,
     replace: bool,
     proxy_login: Option<bool>,
 ) -> Result<ProfilesView, String> {
     off_main(app, move |shell| {
-        with_profiles(shell, |_, secrets| {
+        with_profiles(shell, Some(&workspace), |_, secrets| {
             if replace {
                 secrets.replace(&name, &value)
             } else {
@@ -1892,11 +2104,12 @@ async fn secret_save(
 #[tauri::command]
 async fn secret_proxy_login(
     app: AppHandle,
+    workspace: MadeFor,
     name: String,
     proxy_login: bool,
 ) -> Result<ProfilesView, String> {
     let view = off_main(app.clone(), move |shell| {
-        with_profiles(shell, |_, secrets| {
+        with_profiles(shell, Some(&workspace), |_, secrets| {
             secrets.mark_proxy_login(&name, proxy_login)
         })
     })
@@ -1907,9 +2120,13 @@ async fn secret_proxy_login(
 }
 
 #[tauri::command]
-async fn secret_delete(app: AppHandle, name: String) -> Result<ProfilesView, String> {
+async fn secret_delete(
+    app: AppHandle,
+    workspace: MadeFor,
+    name: String,
+) -> Result<ProfilesView, String> {
     off_main(app, move |shell| {
-        with_profiles(shell, |_, secrets| secrets.delete(&name))
+        with_profiles(shell, Some(&workspace), |_, secrets| secrets.delete(&name))
     })
     .await?
 }
@@ -1940,21 +2157,23 @@ enum LoginView {
 #[tauri::command]
 async fn host_login(
     app: AppHandle,
+    workspace: MadeFor,
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
     off_app(app, move |app| {
-        host_login_now(app.state::<Shell>(), id, protocol)
+        host_login_now(app.state::<Shell>(), &workspace, id, protocol)
     })
     .await?
 }
 
 fn host_login_now(
     shell: State<'_, Shell>,
+    workspace: &MadeFor,
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
-    Ok(match profile_login(&shell, &id, protocol)? {
+    Ok(match profile_login(&shell, workspace, &id, protocol)? {
         HostLogin::Profile { profile, target } => LoginView::Profile {
             profile,
             username: target.username,
@@ -1974,11 +2193,12 @@ fn host_login_now(
 #[tauri::command]
 async fn login_address_accept(
     app: AppHandle,
+    workspace: MadeFor,
     id: HostId,
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
     off_app(app, move |app| {
-        login_address_accept_now(app.state::<Shell>(), id, changes)?;
+        login_address_accept_now(app.state::<Shell>(), &workspace, id, changes)?;
         // The bottom notice of waiting logins asks again (#343).
         let _ = app.emit(PROFILES_CHANGED_EVENT, ());
         Ok(())
@@ -1988,10 +2208,13 @@ async fn login_address_accept(
 
 fn login_address_accept_now(
     shell: State<'_, Shell>,
+    workspace: &MadeFor,
     id: HostId,
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
-    with_open_profiles(&shell, |profiles| profiles.accept_address(&id, &changes))
+    with_profiles_of(&shell, workspace, |profiles| {
+        profiles.accept_address(&id, &changes)
+    })
 }
 
 /// Every stored login of the open workspace that waits for the user's yes
@@ -2000,7 +2223,11 @@ fn login_address_accept_now(
 #[tauri::command]
 async fn logins_waiting(app: AppHandle) -> Result<Vec<AddressChange>, String> {
     off_app(app, move |app| {
-        with_open_profiles(&app.state::<Shell>(), |profiles| profiles.logins_waiting())
+        let shell = app.state::<Shell>();
+        read(&shell, |workspace| {
+            shell.profiles(workspace).logins_waiting()
+        })?
+        .map_err(|error| error.to_string())
     })
     .await?
 }
@@ -2011,10 +2238,11 @@ async fn logins_waiting(app: AppHandle) -> Result<Vec<AddressChange>, String> {
 #[tauri::command]
 async fn logins_accept(
     app: AppHandle,
+    workspace: MadeFor,
     changes: Vec<AddressChange>,
 ) -> Result<Vec<AddressChange>, String> {
     off_app(app, move |app| {
-        let left = with_open_profiles(&app.state::<Shell>(), |profiles| {
+        let left = with_profiles_of(&app.state::<Shell>(), &workspace, |profiles| {
             profiles.accept_logins(&changes)
         })?;
         let _ = app.emit(PROFILES_CHANGED_EVENT, ());
@@ -2035,10 +2263,14 @@ fn workspace_folder_access(shell: State<'_, Shell>) -> Result<FolderAccess, Stri
 /// The user said yes: the open workspace's folder may use the credential
 /// profiles stored under its identifier (#93). Tells every window.
 #[tauri::command]
-fn workspace_folder_approve(app: AppHandle, shell: State<'_, Shell>) -> Result<(), String> {
+fn workspace_folder_approve(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+) -> Result<(), String> {
     {
         let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let workspace = workspace.among(guard.as_ref())?;
         shell
             .places
             .approve_folder(workspace)
@@ -2051,22 +2283,25 @@ fn workspace_folder_approve(app: AppHandle, shell: State<'_, Shell>) -> Result<(
 
 fn profile_login(
     shell: &Shell,
+    made_for: &MadeFor,
     id: &HostId,
     protocol: Option<Protocol>,
 ) -> Result<HostLogin, String> {
-    with_open_profiles(shell, |profiles| match protocol {
+    with_profiles_of(shell, made_for, |profiles| match protocol {
         Some(protocol) => profiles.login_with(id, protocol),
         None => profiles.login(id),
     })
 }
 
-/// Asks the open workspace's credential profiles something.
-fn with_open_profiles<T>(
+/// Asks the credential profiles of the workspace `made_for` something, if
+/// it is the open one.
+fn with_profiles_of<T>(
     shell: &Shell,
+    made_for: &MadeFor,
     query: impl FnOnce(&Profiles<'_>) -> Result<T, ProfileError>,
 ) -> Result<T, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = made_for.among(guard.as_ref())?;
     query(&shell.profiles(workspace)).map_err(|error| error.to_string())
 }
 
@@ -2082,11 +2317,29 @@ fn workspace_search(
 
 /// The part of the tree a saved filter shows.
 #[tauri::command]
-fn filter_apply(shell: State<'_, Shell>, filter: SavedFilter) -> Result<FilterView, String> {
-    read(&shell, |workspace| workspace.apply_filter(&filter))?
+fn filter_apply(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    filter: SavedFilter,
+) -> Result<FilterView, String> {
+    read_of(&shell, &workspace, |workspace| {
+        workspace.apply_filter(&filter)
+    })?
 }
 
-/// Asks the open workspace something.
+/// Asks the workspace `made_for` something, if it is the open one.
+fn read_of<T>(
+    shell: &Shell,
+    made_for: &MadeFor,
+    query: impl FnOnce(&Workspace) -> T,
+) -> Result<T, String> {
+    let guard = shell.workspace();
+    Ok(query(made_for.among(guard.as_ref())?))
+}
+
+/// Asks the open workspace something, whichever it is: only what names
+/// nothing of a workspace (a search, or a session, whose record says which
+/// workspace its host is in). [`read_of`] for the rest.
 fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
@@ -2099,23 +2352,36 @@ fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, Stri
 #[tauri::command]
 fn hosts_export(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     filter: SavedFilter,
     path: PathBuf,
 ) -> Result<enodix_core::export::HostsSaved, String> {
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         enodix_core::export::save_shown(workspace, &filter, &path)
             .map_err(|error| error.to_string())
     })?
 }
 
 #[tauri::command]
-fn filter_save(shell: State<'_, Shell>, filter: SavedFilter) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.save_filter(&filter))
+fn filter_save(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    filter: SavedFilter,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.save_filter(&filter)
+    })
 }
 
 #[tauri::command]
-fn filter_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_filter(&name))
+fn filter_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_filter(&name)
+    })
 }
 
 /// What to highlight in each of `lines` (text shown in a terminal), by
@@ -2145,18 +2411,25 @@ fn highlight_built_in_rules() -> Vec<ListedRule> {
 #[tauri::command]
 fn highlight_rule_save(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     previous: Option<String>,
     rule: HighlightRule,
-) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
         workspace.save_highlight_rule(previous.as_deref(), &rule)
     })
 }
 
 /// Deletes a workspace highlight rule, or a built-in rule's changes.
 #[tauri::command]
-fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_highlight_rule(&name))
+fn highlight_rule_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_highlight_rule(&name)
+    })
 }
 
 /// Saves a platform definition in place of `opened`, the one the form was
@@ -2166,10 +2439,11 @@ fn highlight_rule_delete(shell: State<'_, Shell>, name: String) -> Result<Edited
 #[tauri::command]
 fn platform_save(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     opened: Option<PlatformDefinition>,
     definition: PlatformDefinition,
-) -> Result<Edited<SavedPlatform>, String> {
-    edit(&shell, |workspace| {
+) -> Result<Edited<SavedPlatform>, Refused> {
+    edit(&shell, &workspace, |workspace| {
         shell
             .approvals
             .save_platform(workspace, opened.as_ref(), &definition)
@@ -2178,8 +2452,14 @@ fn platform_save(
 
 /// Deletes a workspace platform definition, or resets a changed built-in.
 #[tauri::command]
-fn platform_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_platform(&name))
+fn platform_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_platform(&name)
+    })
 }
 
 /// The open workspace's Python scripts (`*.py` files), by path relative to
@@ -2207,17 +2487,24 @@ fn snippet_find(shell: State<'_, Shell>, query: String) -> Result<Vec<Snippet>, 
 #[tauri::command]
 fn snippet_save(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     previous: Option<String>,
     snippet: Snippet,
-) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| {
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
         workspace.save_snippet(previous.as_deref(), &snippet)
     })
 }
 
 #[tauri::command]
-fn snippet_delete(shell: State<'_, Shell>, name: String) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_snippet(&name))
+fn snippet_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_snippet(&name)
+    })
 }
 
 /// A snippet made ready to send, as the interface receives it.
@@ -2239,12 +2526,13 @@ enum Expansion {
 #[tauri::command]
 fn snippet_expand(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     name: String,
     host: Option<HostId>,
     answers: BTreeMap<String, String>,
 ) -> Result<Expansion, String> {
     let answers: Variables = answers.into_iter().collect();
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         let expanded = match workspace.expand_snippet(&name, host.as_ref(), &answers) {
             Err(ExpandError::HasSteps(_)) => workspace
                 .plan_snippet_steps(&name, host.as_ref(), &answers)
@@ -2268,14 +2556,15 @@ fn snippet_expand(
 fn session_snippet_expand(
     shell: State<'_, Shell>,
     records: State<'_, SessionRecords>,
+    workspace: MadeFor,
     id: u64,
     name: String,
     answers: BTreeMap<String, String>,
 ) -> Result<Expansion, String> {
-    let host = read(&shell, |workspace| {
+    let host = read_of(&shell, &workspace, |workspace| {
         session_windows::snippet_host(&records, workspace, id)
     })?;
-    snippet_expand(shell, name, host, answers)
+    snippet_expand(shell, workspace, name, host, answers)
 }
 
 /// The button bar's buttons for a session to `host` (none: not an
@@ -2283,12 +2572,15 @@ fn session_snippet_expand(
 #[tauri::command]
 fn snippet_buttons(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     host: Option<HostId>,
 ) -> Result<Vec<HostButton>, String> {
     let Some(host) = host else {
         return Ok(Vec::new());
     };
-    read(&shell, |workspace| workspace.host_buttons(&host))
+    read_of(&shell, &workspace, |workspace| {
+        workspace.host_buttons(&host)
+    })
 }
 
 /// The buttons for the session `id`'s host, while the open workspace is
@@ -2299,10 +2591,11 @@ fn session_buttons(
     records: State<'_, SessionRecords>,
     id: u64,
 ) -> Result<Vec<HostButton>, String> {
-    let host = read(&shell, |workspace| {
+    read(&shell, |workspace| {
         session_windows::snippet_host(&records, workspace, id)
-    })?;
-    snippet_buttons(shell, host)
+            .map(|host| workspace.host_buttons(&host))
+            .unwrap_or_default()
+    })
 }
 
 /// A snippet made ready to send to every member of the multi-send group.
@@ -2321,12 +2614,13 @@ enum GroupExpansion {
 #[tauri::command]
 fn snippet_expand_group(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     name: String,
     hosts: Vec<Option<HostId>>,
     answers: BTreeMap<String, String>,
 ) -> Result<GroupExpansion, String> {
     let answers: Variables = answers.into_iter().collect();
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         match workspace.expand_snippet_for_each(&name, &hosts, &answers) {
             Ok(members) => Ok(GroupExpansion::Lines { members }),
             Err(ExpandError::Missing(missing)) => Ok(GroupExpansion::Missing {
@@ -2340,11 +2634,12 @@ fn snippet_expand_group(
 #[tauri::command]
 fn host_create(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     folder: String,
     name: String,
     address: String,
 ) -> Result<Edited<HostId>, String> {
-    edit_adding_host(&shell, |workspace| {
+    edit_adding_host(&shell, &workspace, |workspace| {
         workspace.create_host(&folder, &name, &address)
     })
 }
@@ -2355,10 +2650,11 @@ fn host_create(
 /// new file for the app's own.
 fn edit_adding_host(
     shell: &Shell,
+    made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<HostId, EditError>,
 ) -> Result<Edited<HostId>, String> {
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = made_for.among_mut(guard.as_mut())?;
     let id = change(workspace).map_err(|error| error.to_string())?;
     if let Err(error) = shell.places.see_hosts(workspace, std::slice::from_ref(&id)) {
         eprintln!("cannot keep the new host as seen: {error}");
@@ -2382,18 +2678,36 @@ fn see_imported(shell: &Shell, workspace: &Workspace, report: &enodix_core::impo
 }
 
 #[tauri::command]
-fn host_rename(app: AppHandle, id: HostId, name: String) -> Result<Relocated<HostId>, String> {
-    relocate(&app, |workspace| workspace.rename_host(&id, &name))
+fn host_rename(
+    app: AppHandle,
+    workspace: MadeFor,
+    id: HostId,
+    name: String,
+) -> Result<Relocated<HostId>, Refused> {
+    relocate(&app, &workspace, |workspace| {
+        workspace.rename_host(&id, &name)
+    })
 }
 
 #[tauri::command]
-fn host_move(app: AppHandle, id: HostId, folder: String) -> Result<Relocated<HostId>, String> {
-    relocate(&app, |workspace| workspace.move_host(&id, &folder))
+fn host_move(
+    app: AppHandle,
+    workspace: MadeFor,
+    id: HostId,
+    folder: String,
+) -> Result<Relocated<HostId>, Refused> {
+    relocate(&app, &workspace, |workspace| {
+        workspace.move_host(&id, &folder)
+    })
 }
 
 #[tauri::command]
-fn host_delete(shell: State<'_, Shell>, id: HostId) -> Result<Edited<()>, String> {
-    edit(&shell, |workspace| workspace.delete_host(&id))
+fn host_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    id: HostId,
+) -> Result<Edited<()>, Refused> {
+    edit(&shell, &workspace, |workspace| workspace.delete_host(&id))
 }
 
 /// What connecting to each host of a selection or a folder comes to: the
@@ -2401,35 +2715,43 @@ fn host_delete(shell: State<'_, Shell>, id: HostId) -> Result<Edited<()>, String
 #[tauri::command]
 fn hosts_connect_plan(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     selection: HostSelection,
 ) -> Result<ConnectPlan, String> {
-    read(&shell, |workspace| workspace.connect_plan(&selection))?.map_err(|error| error.to_string())
+    read_of(&shell, &workspace, |workspace| {
+        workspace.connect_plan(&selection)
+    })?
+    .map_err(|error| error.to_string())
 }
 
 /// The files that writing `edit` to the hosts `ids` would change (#147).
 #[tauri::command]
 fn hosts_setting_plan(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     ids: Vec<HostId>,
     edit: SettingEdit,
 ) -> Result<SettingPlan, String> {
-    read(&shell, |workspace| workspace.plan_setting(&ids, &edit))?
-        .map_err(|error| error.to_string())
+    read_of(&shell, &workspace, |workspace| {
+        workspace.plan_setting(&ids, &edit)
+    })?
+    .map_err(|error| error.to_string())
 }
 
 /// Writes one setting to each of the hosts `ids` (#147).
 #[tauri::command]
 fn hosts_setting_write(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     ids: Vec<HostId>,
     setting: SettingEdit,
-) -> Result<Edited<SettingWritten>, String> {
+) -> Result<Edited<SettingWritten>, Refused> {
     let chosen = |_: &Workspace| ids.clone();
     let profile = |_: &Workspace| match setting.setting {
         ImportSetting::CredentialProfile => setting.value.clone(),
         _ => None,
     };
-    edit_choosing_profiles(&shell, chosen, profile, |workspace| {
+    edit_choosing_profiles(&shell, &workspace, chosen, profile, |workspace| {
         workspace.write_setting(&ids, &setting)
     })
 }
@@ -2439,16 +2761,23 @@ fn hosts_setting_write(
 #[tauri::command]
 fn hosts_move(
     app: AppHandle,
+    workspace: MadeFor,
     ids: Vec<HostId>,
     folder: String,
-) -> Result<Relocated<Vec<HostFailure>>, String> {
-    relocate(&app, |workspace| workspace.move_hosts(&ids, &folder))
+) -> Result<Relocated<Vec<HostFailure>>, Refused> {
+    relocate(&app, &workspace, |workspace| {
+        workspace.move_hosts(&ids, &folder)
+    })
 }
 
 /// Deletes the files of the hosts `ids` (#147).
 #[tauri::command]
-fn hosts_delete(shell: State<'_, Shell>, ids: Vec<HostId>) -> Result<Edited<HostsDeleted>, String> {
-    edit(&shell, |workspace| workspace.delete_hosts(&ids))
+fn hosts_delete(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    ids: Vec<HostId>,
+) -> Result<Edited<HostsDeleted>, Refused> {
+    edit(&shell, &workspace, |workspace| workspace.delete_hosts(&ids))
 }
 
 /// Saves a host from a quick connection (#132): what it used, never a
@@ -2457,6 +2786,7 @@ fn hosts_delete(shell: State<'_, Shell>, ids: Vec<HostId>) -> Result<Edited<Host
 #[allow(clippy::too_many_arguments)]
 fn host_save_quick(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     folder: String,
     name: String,
     address: String,
@@ -2466,7 +2796,7 @@ fn host_save_quick(
     legacy_crypto: bool,
     terminal_type: TerminalType,
 ) -> Result<Edited<HostId>, String> {
-    edit_adding_host(&shell, |workspace| {
+    edit_adding_host(&shell, &workspace, |workspace| {
         workspace.save_quick_host(
             &folder,
             &name,
@@ -2484,11 +2814,16 @@ fn host_save_quick(
 
 /// Saves a host's fields, as edited in the side panel.
 #[tauri::command]
-fn host_save(shell: State<'_, Shell>, host: Host) -> Result<Edited<()>, String> {
+fn host_save(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    host: Host,
+) -> Result<Edited<()>, Refused> {
     let id = host.id.clone();
     let profile = host.settings.credential_profile.clone();
     edit_choosing_profiles(
         &shell,
+        &workspace,
         |_| vec![id.clone()],
         |_| profile,
         |workspace| workspace.write_host(&host),
@@ -2560,6 +2895,7 @@ fn csv_import(
 #[tauri::command]
 async fn csv_import_preview(
     app: AppHandle,
+    workspace: MadeFor,
     mapping: Vec<ColumnTarget>,
     target: String,
     split_port: bool,
@@ -2569,6 +2905,7 @@ async fn csv_import_preview(
         csv_import_preview_now(
             app.state::<Shell>(),
             app.state::<CsvFile>(),
+            &workspace,
             mapping,
             target,
             split_port,
@@ -2581,13 +2918,14 @@ async fn csv_import_preview(
 fn csv_import_preview_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
+    workspace: &MadeFor,
     mapping: Vec<ColumnTarget>,
     target: String,
     split_port: bool,
     profiles: Vec<ProfileChoice>,
 ) -> Result<ImportPreview, String> {
     let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
-    read(&shell, |workspace| {
+    read_of(&shell, workspace, |workspace| {
         import.existing_profiles = existing_profiles(&shell, workspace);
         import.preview(workspace)
     })?
@@ -2619,6 +2957,7 @@ fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfil
 #[tauri::command]
 async fn csv_import_run(
     app: AppHandle,
+    workspace: MadeFor,
     mapping: Vec<ColumnTarget>,
     target: String,
     split_port: bool,
@@ -2629,6 +2968,7 @@ async fn csv_import_run(
         csv_import_run_now(
             app.state::<Shell>(),
             app.state::<CsvFile>(),
+            &workspace,
             mapping,
             target,
             split_port,
@@ -2639,9 +2979,11 @@ async fn csv_import_run(
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn csv_import_run_now(
     shell: State<'_, Shell>,
     file: State<'_, CsvFile>,
+    workspace: &MadeFor,
     mapping: Vec<ColumnTarget>,
     target: String,
     split_port: bool,
@@ -2650,7 +2992,7 @@ fn csv_import_run_now(
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
         .run(workspace, &replace)
@@ -2686,6 +3028,7 @@ fn ssh_config_default_path() -> Option<PathBuf> {
 #[tauri::command]
 async fn ssh_config_import_preview(
     app: AppHandle,
+    workspace: MadeFor,
     path: Option<PathBuf>,
     target: String,
     profiles: Vec<ProfileChoice>,
@@ -2694,6 +3037,7 @@ async fn ssh_config_import_preview(
         ssh_config_import_preview_now(
             app.state::<Shell>(),
             app.state::<SshConfigFiles>(),
+            &workspace,
             path,
             target,
             profiles,
@@ -2705,6 +3049,7 @@ async fn ssh_config_import_preview(
 fn ssh_config_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
+    workspace: &MadeFor,
     path: Option<PathBuf>,
     target: String,
     profiles: Vec<ProfileChoice>,
@@ -2719,7 +3064,7 @@ fn ssh_config_import_preview_now(
     };
     let mut import = SshConfigImport::new(config, target);
     import.profiles = profiles;
-    let preview = read(&shell, |workspace| {
+    let preview = read_of(&shell, workspace, |workspace| {
         import.existing_profiles = existing_profiles(&shell, workspace);
         import.preview(workspace)
     })?
@@ -2735,6 +3080,7 @@ fn ssh_config_import_preview_now(
 #[tauri::command]
 async fn ssh_config_import_run(
     app: AppHandle,
+    workspace: MadeFor,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
@@ -2742,6 +3088,7 @@ async fn ssh_config_import_run(
         ssh_config_import_run_now(
             app.state::<Shell>(),
             app.state::<SshConfigFiles>(),
+            &workspace,
             profiles,
             replace,
         )
@@ -2752,6 +3099,7 @@ async fn ssh_config_import_run(
 fn ssh_config_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SshConfigFiles>,
+    workspace: &MadeFor,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
@@ -2761,7 +3109,7 @@ fn ssh_config_import_run_now(
         .ok_or("no SSH config file has been previewed")?;
     import.profiles = profiles;
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let mut report = import
         .run(workspace, &replace)
@@ -2846,6 +3194,7 @@ fn session_import(
 #[tauri::command]
 async fn session_import_preview(
     app: AppHandle,
+    workspace: MadeFor,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
@@ -2853,6 +3202,7 @@ async fn session_import_preview(
         session_import_preview_now(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
+            &workspace,
             target,
             profiles,
         )
@@ -2863,11 +3213,12 @@ async fn session_import_preview(
 fn session_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
+    workspace: &MadeFor,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
     let mut import = session_import(&files, target, profiles)?;
-    read(&shell, |workspace| {
+    read_of(&shell, workspace, |workspace| {
         import.existing_profiles = existing_profiles(&shell, workspace);
         import.preview(workspace)
     })?
@@ -2879,6 +3230,7 @@ fn session_import_preview_now(
 #[tauri::command]
 async fn session_import_run(
     app: AppHandle,
+    workspace: MadeFor,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
@@ -2887,6 +3239,7 @@ async fn session_import_run(
         session_import_run_now(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
+            &workspace,
             target,
             profiles,
             replace,
@@ -2898,13 +3251,14 @@ async fn session_import_run(
 fn session_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
+    workspace: &MadeFor,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = session_import(&files, target, profiles)?;
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
         .run(workspace, &replace)
@@ -2943,9 +3297,11 @@ struct NornirOptions {
 /// and shows what importing it into `target` would
 /// do; writes nothing.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn nornir_import_preview(
     shell: State<'_, Shell>,
     files: State<'_, NornirFiles>,
+    workspace: MadeFor,
     hosts: PathBuf,
     groups: Option<PathBuf>,
     defaults: Option<PathBuf>,
@@ -2971,8 +3327,8 @@ fn nornir_import_preview(
         target,
         group_folders,
     };
-    let preview =
-        read(&shell, |workspace| import.preview(workspace))?.map_err(|error| error.to_string())?;
+    let preview = read_of(&shell, &workspace, |workspace| import.preview(workspace))?
+        .map_err(|error| error.to_string())?;
     *files.lock() = Some(import);
     Ok(preview)
 }
@@ -2983,6 +3339,7 @@ fn nornir_import_preview(
 fn nornir_import_run(
     shell: State<'_, Shell>,
     files: State<'_, NornirFiles>,
+    workspace: MadeFor,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let import = files
@@ -2990,7 +3347,7 @@ fn nornir_import_run(
         .clone()
         .ok_or("no Nornir inventory has been previewed")?;
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = workspace.among_mut(guard.as_mut())?;
     let report = import
         .run(workspace, &replace)
         .map_err(|error| error.to_string())?;
@@ -3074,10 +3431,11 @@ fn no_workspace_id() -> String {
     )
 }
 
-/// The open workspace's id, which its job runs are kept under.
-fn workspace_id(shell: &Shell) -> Result<String, String> {
+/// The id of the workspace `made_for`, if it is the open one: its job runs
+/// and config backups are kept under it.
+fn workspace_id(shell: &Shell, made_for: &MadeFor) -> Result<String, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = made_for.among(guard.as_ref())?;
     workspace
         .id()
         .map(str::to_string)
@@ -3101,6 +3459,7 @@ fn mask_rules(shell: &Shell, host: &HostId) -> MaskRules {
 /// with.
 fn keep_plan(
     shell: &Shell,
+    made_for: &MadeFor,
     plans: &JobPlans,
     manager: &SessionManager,
     target: JobTarget,
@@ -3112,7 +3471,7 @@ fn keep_plan(
     let logins_as_of = manager.logins_generation();
     let kept = {
         let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let workspace = made_for.among(guard.as_ref())?;
         let mut plan = plan(workspace, &shell.profiles(workspace))?;
         plan.check_host_keys(&manager.known_hosts());
         plan.check_platforms(&shell.approvals);
@@ -3139,6 +3498,7 @@ fn keep_plan(
 #[tauri::command]
 async fn job_plan(
     app: AppHandle,
+    workspace: MadeFor,
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
@@ -3148,6 +3508,7 @@ async fn job_plan(
             app.state::<Shell>(),
             app.state::<JobPlans>(),
             app.state::<SessionManager>(),
+            &workspace,
             target,
             step,
             settings,
@@ -3160,12 +3521,14 @@ fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
+    workspace: &MadeFor,
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
 ) -> Result<ShownPlan, String> {
     keep_plan(
         &shell,
+        workspace,
         &plans,
         &manager,
         target.clone(),
@@ -3192,16 +3555,24 @@ struct PlannedAgain {
 }
 
 /// Plans the kept run `run` again on its target, as the open workspace is
-/// now; kept for `job_start` like `job_plan`'s.
+/// now; kept for `job_start` like `job_plan`'s. `not_tried`: only on the
+/// hosts it did not try, as another one refused the password (#488).
 #[tauri::command]
-async fn job_run_again(app: AppHandle, run: String) -> Result<PlannedAgain, String> {
+async fn job_run_again(
+    app: AppHandle,
+    workspace: MadeFor,
+    run: String,
+    not_tried: Option<bool>,
+) -> Result<PlannedAgain, String> {
     off_app(app, move |app| {
         job_run_again_now(
             app.state::<Shell>(),
             app.state::<Runs>(),
             app.state::<JobPlans>(),
             app.state::<SessionManager>(),
+            &workspace,
             run,
+            not_tried.unwrap_or(false),
         )
     })
     .await?
@@ -3212,14 +3583,20 @@ fn job_run_again_now(
     runs: State<'_, Runs>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
+    workspace: &MadeFor,
     run: String,
+    not_tried: bool,
 ) -> Result<PlannedAgain, String> {
-    let stored = runs
+    let mut stored = runs
         .0
-        .run(&workspace_id(&shell)?, &run)
+        .run(&workspace_id(&shell, workspace)?, &run)
         .map_err(|error| error.to_string())?;
+    if not_tried {
+        stored.target = stored.not_tried().ok_or("the run tried all of its hosts")?;
+    }
     let plan = keep_plan(
         &shell,
+        workspace,
         &plans,
         &manager,
         stored.target.clone(),
@@ -3240,13 +3617,15 @@ fn job_run_again_now(
 #[tauri::command]
 async fn saved_job_save(
     app: AppHandle,
+    workspace: MadeFor,
     previous: Option<String>,
     job: SavedJob,
-) -> Result<Edited<Option<String>>, String> {
+) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
         saved_job_save_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
+            &workspace,
             previous,
             job,
         )
@@ -3257,17 +3636,18 @@ async fn saved_job_save(
 fn saved_job_save_now(
     shell: &Shell,
     schedules: &schedules::Schedules,
+    workspace: &MadeFor,
     previous: Option<String>,
     job: SavedJob,
-) -> Result<Edited<Option<String>>, String> {
-    let workspace = schedules::open_workspace(shell).ok();
-    let edited = edit(shell, |workspace| {
+) -> Result<Edited<Option<String>>, Refused> {
+    let open = schedules::open_workspace(shell, workspace).ok();
+    let edited = edit(shell, workspace, |workspace| {
         workspace.save_job(previous.as_deref(), &job)
     })?;
     let result = previous
         .filter(|previous| *previous != job.name)
         .and_then(|previous| {
-            schedules::job_renamed(schedules, workspace.as_ref(), &previous, &job.name)
+            schedules::job_renamed(schedules, open.as_ref(), &previous, &job.name)
         });
     Ok(Edited {
         workspace: edited.workspace,
@@ -3286,11 +3666,16 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
 /// schedules in this folder (#329), off the main thread; the result says
 /// so, or why they could not go.
 #[tauri::command]
-async fn saved_job_delete(app: AppHandle, name: String) -> Result<Edited<Option<String>>, String> {
+async fn saved_job_delete(
+    app: AppHandle,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
         saved_job_delete_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
+            &workspace,
             &name,
         )
     })
@@ -3300,13 +3685,14 @@ async fn saved_job_delete(app: AppHandle, name: String) -> Result<Edited<Option<
 fn saved_job_delete_now(
     shell: &Shell,
     schedules: &schedules::Schedules,
+    workspace: &MadeFor,
     name: &str,
-) -> Result<Edited<Option<String>>, String> {
-    let workspace = schedules::open_workspace(shell).ok();
-    let edited = edit(shell, |workspace| workspace.delete_job(name))?;
+) -> Result<Edited<Option<String>>, Refused> {
+    let open = schedules::open_workspace(shell, workspace).ok();
+    let edited = edit(shell, workspace, |workspace| workspace.delete_job(name))?;
     Ok(Edited {
         workspace: edited.workspace,
-        result: schedules::job_deleted(schedules, workspace.as_ref(), name),
+        result: schedules::job_deleted(schedules, open.as_ref(), name),
     })
 }
 
@@ -3314,12 +3700,17 @@ fn saved_job_delete_now(
 /// what is gone, if its step or target is); kept for `job_start` like
 /// `job_plan`'s.
 #[tauri::command]
-async fn saved_job_plan(app: AppHandle, name: String) -> Result<PlannedAgain, String> {
+async fn saved_job_plan(
+    app: AppHandle,
+    workspace: MadeFor,
+    name: String,
+) -> Result<PlannedAgain, String> {
     off_app(app, move |app| {
         saved_job_plan_now(
             app.state::<Shell>(),
             app.state::<JobPlans>(),
             app.state::<SessionManager>(),
+            &workspace,
             name,
         )
     })
@@ -3330,15 +3721,23 @@ fn saved_job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
     manager: State<'_, SessionManager>,
+    workspace: &MadeFor,
     name: String,
 ) -> Result<PlannedAgain, String> {
     let (target, plan) = {
         let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let workspace = workspace.among(guard.as_ref())?;
         job::plan_saved(workspace, &shell.profiles(workspace), &name)
             .map_err(|error| error.to_string())?
     };
-    let plan = keep_plan(&shell, &plans, &manager, target.clone(), |_, _| Ok(plan))?;
+    let plan = keep_plan(
+        &shell,
+        workspace,
+        &plans,
+        &manager,
+        target.clone(),
+        |_, _| Ok(plan),
+    )?;
     Ok(PlannedAgain { target, plan })
 }
 
@@ -3415,6 +3814,9 @@ async fn job_start(
     // The digest the pre-flight showed; the interface always sends it.
     // Absent, the plan is not checked, as for the command-line tool.
     previewed: Option<String>,
+    // Every host is logged in to, also after one refused the password
+    // (#488). Absent: the others are not tried then.
+    go_on_anyway: Option<bool>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -3464,6 +3866,7 @@ async fn job_start(
         // refused (#158).
         previewed,
         logins_as_of: planned.logins_as_of,
+        go_on_anyway: go_on_anyway.unwrap_or(false),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -3514,6 +3917,9 @@ async fn job_start(
                 let _ = app.emit(JOB_EVENT, JobBroadcast { id, number, event });
             }
         }
+        // Ended: its own run counts as one now.
+        drop(recorder);
+        delete_old_runs(&app);
     });
     Ok(StartedJob { id, run })
 }
@@ -3589,14 +3995,15 @@ fn enrich_preview(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
     previews: State<'_, EnrichPreviews>,
+    workspace: MadeFor,
     run: String,
 ) -> Result<EnrichPreview, String> {
     let stored = runs
         .0
-        .run(&workspace_id(&shell)?, &run)
+        .run(&workspace_id(&shell, &workspace)?, &run)
         .map_err(|error| error.to_string())?;
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     let preview = enrich::preview_run(workspace, &stored).map_err(|error| error.to_string())?;
     *previews.lock() = Some(KeptPreview {
         root: workspace.root().to_path_buf(),
@@ -3612,11 +4019,12 @@ fn enrich_preview(
 fn enrich_apply(
     shell: State<'_, Shell>,
     previews: State<'_, EnrichPreviews>,
+    workspace: MadeFor,
     run: String,
     replace: Vec<HostId>,
 ) -> Result<Edited<EnrichReport>, String> {
     let mut guard = shell.workspace();
-    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    let workspace = workspace.among_mut(guard.as_mut())?;
     // Only the preview of this run in this workspace: another workspace
     // may have hosts with the same ids.
     let preview = match previews.lock().as_ref() {
@@ -3635,10 +4043,11 @@ fn enrich_apply(
 fn job_run(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     run: String,
 ) -> Result<StoredRun, String> {
     runs.0
-        .run(&workspace_id(&shell)?, &run)
+        .run(&workspace_id(&shell, &workspace)?, &run)
         .map_err(|error| error.to_string())
 }
 
@@ -3647,10 +4056,11 @@ fn job_run(
 fn job_run_output(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     output: OutputRef,
 ) -> Result<String, String> {
     runs.0
-        .output(&workspace_id(&shell)?, &output)
+        .output(&workspace_id(&shell, &workspace)?, &output)
         .map_err(|error| error.to_string())
 }
 
@@ -3659,11 +4069,12 @@ fn job_run_output(
 fn job_run_search(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     run: String,
     text: String,
 ) -> Result<Vec<SearchHit>, String> {
     runs.0
-        .search(&workspace_id(&shell)?, &run, &text)
+        .search(&workspace_id(&shell, &workspace)?, &run, &text)
         .map_err(|error| error.to_string())
 }
 
@@ -3672,11 +4083,12 @@ fn job_run_search(
 fn job_compare(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     old: OutputRef,
     new: OutputRef,
 ) -> Result<Vec<DiffLine>, String> {
     runs.0
-        .compare(&workspace_id(&shell)?, &old, &new)
+        .compare(&workspace_id(&shell, &workspace)?, &old, &new)
         .map_err(|error| error.to_string())
 }
 
@@ -3685,11 +4097,12 @@ fn job_compare(
 fn job_run_export(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     run: String,
     folder: PathBuf,
 ) -> Result<String, String> {
     runs.0
-        .export(&workspace_id(&shell)?, &run, &folder)
+        .export(&workspace_id(&shell, &workspace)?, &run, &folder)
         .map(|copy| copy.display().to_string())
         .map_err(|error| error.to_string())
 }
@@ -3699,11 +4112,54 @@ fn job_run_export(
 fn job_run_delete(
     shell: State<'_, Shell>,
     runs: State<'_, Runs>,
+    workspace: MadeFor,
     run: String,
 ) -> Result<(), String> {
     runs.0
-        .delete(&workspace_id(&shell)?, &run)
+        .delete(&workspace_id(&shell, &workspace)?, &run)
         .map_err(|error| error.to_string())
+}
+
+/// The saved jobs of the open workspace, whose newest runs stay whatever
+/// their age.
+fn known_jobs(app: &AppHandle) -> Option<KnownJobs> {
+    let shell = app.state::<Shell>();
+    let guard = shell.workspace();
+    guard.as_ref().and_then(KnownJobs::of)
+}
+
+/// Deletes the job runs older than the preference keeps (#510), on a thread
+/// of its own, and tells every window if any went.
+fn delete_old_runs(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (Some(preferred), Some(runs)) =
+            (app.try_state::<UserPreferences>(), app.try_state::<Runs>())
+        else {
+            return;
+        };
+        let days = preferred.lock().run_keep_days;
+        let old = runs.0.delete_older_than(days, known_jobs(&app).as_ref());
+        for error in &old.failed {
+            eprintln!("an old job run could not be deleted: {error}");
+        }
+        if old.deleted > 0 {
+            let _ = app.emit(RUNS_DELETED_EVENT, old.deleted);
+        }
+    });
+}
+
+/// How many job runs keeping them for `days` days would delete now (#510):
+/// asked before the preference is saved.
+#[tauri::command]
+async fn job_runs_older_than(app: AppHandle, days: u32) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<Runs>()
+            .0
+            .count_older_than(days, known_jobs(&app).as_ref())
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The kept versions of the open workspace's host `host`'s configuration,
@@ -3712,10 +4168,11 @@ fn job_run_delete(
 fn config_versions(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     host: HostId,
 ) -> Result<Vec<ConfigVersion>, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     let Some(id) = workspace.id() else {
         return Ok(Vec::new());
     };
@@ -3757,12 +4214,13 @@ fn config_backed_up(
 fn config_version(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     host: HostId,
     version: String,
 ) -> Result<String, String> {
     configs
         .0
-        .read(&workspace_id(&shell)?, &host, &version)
+        .read(&workspace_id(&shell, &workspace)?, &host, &version)
         .map_err(|error| error.to_string())
 }
 
@@ -3771,13 +4229,14 @@ fn config_version(
 fn config_diff(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     host: HostId,
     old: String,
     new: String,
 ) -> Result<Vec<DiffLine>, String> {
     configs
         .0
-        .diff(&workspace_id(&shell)?, &host, &old, &new)
+        .diff(&workspace_id(&shell, &workspace)?, &host, &old, &new)
         .map_err(|error| error.to_string())
 }
 
@@ -3789,6 +4248,7 @@ fn config_diff(
 async fn config_search(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     search: ConfigSearch,
 ) -> Result<ConfigSearchResults, String> {
     fn walk(folder: &enodix_core::workspace::Folder, ids: &mut Vec<HostId>) {
@@ -3800,7 +4260,7 @@ async fn config_search(
     // The workspace's lock is let go before anything is awaited.
     let (id, hosts) = {
         let guard = shell.workspace();
-        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        let workspace = workspace.among(guard.as_ref())?;
         let Some(id) = workspace.id() else {
             return Ok(ConfigSearchResults::default());
         };
@@ -3821,12 +4281,13 @@ async fn config_search(
 fn config_compare_hosts(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     first: HostId,
     second: HostId,
 ) -> Result<HostComparison, String> {
     configs
         .0
-        .compare_hosts(&workspace_id(&shell)?, &first, &second)
+        .compare_hosts(&workspace_id(&shell, &workspace)?, &first, &second)
         .map_err(|error| error.to_string())
 }
 
@@ -3837,6 +4298,7 @@ fn config_export(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
     preferred: State<'_, UserPreferences>,
+    workspace: MadeFor,
     host: HostId,
     version: String,
     folder: PathBuf,
@@ -3846,7 +4308,7 @@ fn config_export(
     configs
         .0
         .export_masked(
-            &workspace_id(&shell)?,
+            &workspace_id(&shell, &workspace)?,
             &host,
             &version,
             &folder,
@@ -3863,6 +4325,7 @@ fn config_text_for_export(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
     preferred: State<'_, UserPreferences>,
+    workspace: MadeFor,
     host: HostId,
     version: String,
 ) -> Result<String, String> {
@@ -3870,7 +4333,12 @@ fn config_text_for_export(
     let rules = masked.then(|| mask_rules(&shell, &host));
     configs
         .0
-        .read_for_export(&workspace_id(&shell)?, &host, &version, rules.as_ref())
+        .read_for_export(
+            &workspace_id(&shell, &workspace)?,
+            &host,
+            &version,
+            rules.as_ref(),
+        )
         .map_err(|error| error.to_string())
 }
 
@@ -3928,6 +4396,9 @@ async fn session_open(
     preferred: State<'_, UserPreferences>,
     ticket: Option<String>,
     restored: Option<bool>,
+    // It is one of many the user asked for in one go, at this time: the
+    // milliseconds since 1970 (#488). Absent: it was opened by itself.
+    together: Option<u64>,
 ) -> Result<Opened, String> {
     let window = calling_window(&window)?;
     // A tab a restored layout made opens no session until the core has
@@ -3944,6 +4415,7 @@ async fn session_open(
             username,
             login,
             jump_host,
+            workspace,
             legacy_crypto,
             terminal_type,
         } => {
@@ -3960,7 +4432,8 @@ async fn session_open(
             let target = {
                 // Locked once, here: the target is built under it.
                 let guard = shell.workspace();
-                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
+                let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
+                let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Ssh(target);
@@ -3971,6 +4444,7 @@ async fn session_open(
             host,
             port,
             jump_host,
+            workspace,
             terminal_type,
         } => {
             let log = Some(quick_log(&shell, &host, ticket.as_deref()));
@@ -3982,7 +4456,8 @@ async fn session_open(
             };
             let target = {
                 let guard = shell.workspace();
-                let profiles = guard.as_ref().map(|workspace| shell.profiles(workspace));
+                let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
+                let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Telnet(target);
@@ -4019,7 +4494,7 @@ async fn session_open(
                 SessionRecord::new(&name, &title),
             )
         }
-        ConnectTarget::SystemSsh { id } => {
+        ConnectTarget::SystemSsh { workspace, id } => {
             // The client is asked what it knows by the session, in the tab
             // (#413), not here: a slow first answer would hold the tab back.
             // Before the workspace is locked below: it locks it too (a
@@ -4027,7 +4502,7 @@ async fn session_open(
             // environment: the client starts in its own private folder.
             let (_, environment) = local_start(&shell, &python);
             let guard = shell.workspace();
-            let workspace = guard.as_ref().ok_or("no workspace is open")?;
+            let workspace = workspace.among(guard.as_ref())?;
             let profiles = shell.profiles(workspace);
             let host = profiles
                 .system_ssh_host(&id)
@@ -4066,12 +4541,17 @@ async fn session_open(
             };
             (Made::Quick(target), options, record)
         }
-        ConnectTarget::Host { id, credentials } => {
+        ConnectTarget::Host {
+            workspace,
+            id,
+            credentials,
+        } => {
             let typed = credentials
                 .map(|Prompted { username, password }| TypedLogin { username, password });
             host_made(
                 &shell,
                 &configs,
+                &workspace,
                 id,
                 HostWay::Ssh { typed },
                 &name,
@@ -4079,27 +4559,30 @@ async fn session_open(
                 ticket.as_deref(),
             )?
         }
-        ConnectTarget::Telnet { id } => host_made(
+        ConnectTarget::Telnet { workspace, id } => host_made(
             &shell,
             &configs,
+            &workspace,
             id,
             HostWay::Telnet,
             &name,
             &title,
             ticket.as_deref(),
         )?,
-        ConnectTarget::Raw { id } => host_made(
+        ConnectTarget::Raw { workspace, id } => host_made(
             &shell,
             &configs,
+            &workspace,
             id,
             HostWay::Raw,
             &name,
             &title,
             ticket.as_deref(),
         )?,
-        ConnectTarget::Serial { id } => host_made(
+        ConnectTarget::Serial { workspace, id } => host_made(
             &shell,
             &configs,
+            &workspace,
             id,
             HostWay::Serial,
             &name,
@@ -4111,6 +4594,12 @@ async fn session_open(
     // login their jump host has just refused (#125).
     if restored.unwrap_or_default() {
         options.jumps = JumpUse::restored();
+    }
+    // One of them finds out whether a stored password is right before the
+    // others send it (#488).
+    let asked = together.map(std::time::Duration::from_millis);
+    if let Some(asked) = asked.and_then(|asked| std::time::UNIX_EPOCH.checked_add(asked)) {
+        options.jumps = options.jumps.together(asked);
     }
     let (encrypted, transport) = match &made {
         Made::Quick(target) | Made::Host(HostSession { target, .. }) => {
@@ -4166,6 +4655,21 @@ enum Made {
     Host(HostSession),
 }
 
+/// The open workspace, for a quick connection through `jump_host` (none: it
+/// takes nothing from it): refused unless `workspace`, the one the jump host
+/// was chosen in, is the one open.
+fn quick_workspace<'a>(
+    jump_host: &Option<HostId>,
+    workspace: Option<MadeFor>,
+    open: Option<&'a Workspace>,
+) -> Result<Option<&'a Workspace>, String> {
+    if jump_host.is_none() {
+        return Ok(open);
+    }
+    let workspace = workspace.ok_or("a jump host needs the workspace it was chosen in")?;
+    Ok(Some(workspace.among(open)?))
+}
+
 /// Where a quick connection to `name` is logged: the log folder and file
 /// names of the preferences, `ticket` being what the user was asked.
 fn quick_log(shell: &Shell, name: &str, ticket: Option<&str>) -> SessionLog {
@@ -4212,11 +4716,13 @@ fn local_start(
     )
 }
 
-/// A session to the open workspace's host `id`, reached `way`, with its
-/// options and record, as the host is now.
+/// A session to the host `id` of the workspace `made_for`, if it is the open
+/// one, reached `way`, with its options and record, as the host is now.
+#[allow(clippy::too_many_arguments)]
 fn host_made(
     shell: &Shell,
     configs: &Configs,
+    made_for: &MadeFor,
     id: HostId,
     way: HostWay,
     name: &str,
@@ -4224,7 +4730,7 @@ fn host_made(
     ticket: Option<&str>,
 ) -> Result<(Made, OpenOptions, SessionRecord), String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = made_for.among(guard.as_ref())?;
     let profiles = shell.profiles(workspace);
     let session = profiles
         .host_session(&id, way)
@@ -4303,8 +4809,13 @@ fn host_options(
 /// Shows the folder of the host `id`'s session logs in the system's file
 /// manager, creating it if no session has been logged yet.
 #[tauri::command]
-fn logs_open_folder(app: AppHandle, shell: State<'_, Shell>, id: HostId) -> Result<(), String> {
-    let folder = read(&shell, |workspace| {
+fn logs_open_folder(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    id: HostId,
+) -> Result<(), String> {
+    let folder = read_of(&shell, &workspace, |workspace| {
         shell
             .log_folder(Some(workspace))
             .create_host_folder(workspace, &id)
@@ -4403,10 +4914,11 @@ async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
 fn retention_asks(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     host: HostId,
 ) -> Result<Vec<enodix_core::retention::RetentionAsk>, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     // `log_folder` takes no workspace lock.
     let logs = shell.log_folder(Some(workspace));
     Ok(enodix_core::retention::asks(
@@ -4423,12 +4935,13 @@ fn retention_asks(
 #[tauri::command]
 fn retention_approve(
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     host: HostId,
     kind: enodix_core::approvals::RetentionKind,
     value: u32,
 ) -> Result<(), String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     enodix_core::retention::approve(workspace, &host, kind, value, &shell.approvals)
 }
 
@@ -4438,12 +4951,13 @@ fn retention_approve(
 fn retention_delete_held(
     shell: State<'_, Shell>,
     configs: State<'_, Configs>,
+    workspace: MadeFor,
     host: HostId,
     days: u32,
     count: usize,
 ) -> Result<usize, String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     enodix_core::retention::delete_held(workspace, &host, days, count, &shell.approvals, &configs.0)
 }
 
@@ -4451,9 +4965,13 @@ fn retention_delete_held(
 /// shown it (`path`): from then on, with no folder of the user's own, logs
 /// go there.
 #[tauri::command]
-fn log_folder_approve(shell: State<'_, Shell>, path: String) -> Result<(), String> {
+fn log_folder_approve(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    path: String,
+) -> Result<(), String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     approve_suggestion(workspace, &path, &shell.approvals)
 }
 
@@ -4481,7 +4999,8 @@ fn log_file_name_preview(template: String) -> LogNamePreview {
 }
 
 /// Whether a session to `target` is logged to a file named with a
-/// `{ticket}`: the window then asks for one before it opens the session.
+/// `{ticket}`: the window then asks for one before it opens the session. No
+/// for a host of a workspace that is not open: opening it is refused.
 #[tauri::command]
 fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
     let guard = shell.workspace();
@@ -4494,21 +5013,25 @@ fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
         | ConnectTarget::QuickTelnet { .. }
         | ConnectTarget::QuickSerial { .. } => true,
         ConnectTarget::Local { .. } => false,
-        ConnectTarget::Host { id, .. }
-        | ConnectTarget::Telnet { id }
-        | ConnectTarget::Raw { id }
-        | ConnectTarget::Serial { id }
-        | ConnectTarget::SystemSsh { id } => guard
-            .as_ref()
-            .is_some_and(|workspace| logs.host_log(workspace, &id).is_some()),
+        ConnectTarget::Host { workspace, id, .. }
+        | ConnectTarget::Telnet { workspace, id }
+        | ConnectTarget::Raw { workspace, id }
+        | ConnectTarget::Serial { workspace, id }
+        | ConnectTarget::SystemSsh { workspace, id } => workspace
+            .among(guard.as_ref())
+            .is_ok_and(|workspace| logs.host_log(workspace, &id).is_some()),
     }
 }
 
 /// The web links of the host `id`, each with the URL it opens or why it
 /// is refused.
 #[tauri::command]
-fn host_web_links(shell: State<'_, Shell>, id: HostId) -> Result<Vec<HostWebLink>, String> {
-    Ok(resolved_host(&shell, &id)?.web_links())
+fn host_web_links(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    id: HostId,
+) -> Result<Vec<HostWebLink>, String> {
+    Ok(resolved_host(&shell, &workspace, &id)?.web_links())
 }
 
 /// The user's own forwards of the open workspace's host `id` (#126), kept
@@ -4518,10 +5041,12 @@ fn host_web_links(shell: State<'_, Shell>, id: HostId) -> Result<Vec<HostWebLink
 fn own_forwards_list(
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: HostId,
 ) -> Result<HostOwnForwards, String> {
     let own = manager.own_forwards();
-    read(&shell, |workspace| own.of_host(workspace, &id))?.map_err(|error| error.to_string())
+    read_of(&shell, &workspace, |workspace| own.of_host(workspace, &id))?
+        .map_err(|error| error.to_string())
 }
 
 /// Adds `forward` to the user's own forwards of the host `id` (#126), kept
@@ -4531,12 +5056,13 @@ fn own_forwards_list(
 fn own_forward_add(
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: HostId,
     forward: ForwardSetting,
     shown: OwnTarget,
 ) -> Result<HostOwnForwards, String> {
     let own = manager.own_forwards();
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         own.add(workspace, &id, &forward, &shown)
     })?
     .map_err(|error| error.to_string())
@@ -4548,13 +5074,14 @@ fn own_forward_add(
 fn own_forward_change(
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: HostId,
     name: String,
     forward: String,
     shown: OwnTarget,
 ) -> Result<HostOwnForwards, String> {
     let own = manager.own_forwards();
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         own.change(workspace, &id, &name, &forward, &shown)
     })?
     .map_err(|error| error.to_string())
@@ -4566,11 +5093,15 @@ fn own_forward_change(
 fn own_forward_remove(
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: HostId,
     name: String,
 ) -> Result<HostOwnForwards, String> {
     let own = manager.own_forwards();
-    read(&shell, |workspace| own.remove(workspace, &id, &name))?.map_err(|error| error.to_string())
+    read_of(&shell, &workspace, |workspace| {
+        own.remove(workspace, &id, &name)
+    })?
+    .map_err(|error| error.to_string())
 }
 
 /// Keeps the user's own forward `name` of the host `id` for how the host
@@ -4580,12 +5111,13 @@ fn own_forward_remove(
 fn own_forward_keep_here(
     shell: State<'_, Shell>,
     manager: State<'_, SessionManager>,
+    workspace: MadeFor,
     id: HostId,
     name: String,
     shown: OwnTarget,
 ) -> Result<HostOwnForwards, String> {
     let own = manager.own_forwards();
-    read(&shell, |workspace| {
+    read_of(&shell, &workspace, |workspace| {
         own.keep_here(workspace, &id, &name, &shown)
     })?
     .map_err(|error| error.to_string())
@@ -4600,8 +5132,8 @@ fn forward_check(name: String, forward: String, own: bool) -> Option<String> {
 }
 
 /// The open workspace's host `id`, with its inherited settings.
-fn resolved_host(shell: &Shell, id: &HostId) -> Result<ResolvedHost, String> {
-    read(shell, |workspace| workspace.resolve_host(id))?
+fn resolved_host(shell: &Shell, made_for: &MadeFor, id: &HostId) -> Result<ResolvedHost, String> {
+    read_of(shell, made_for, |workspace| workspace.resolve_host(id))?
         .ok_or_else(|| format!("{id} is not in the open workspace"))
 }
 
@@ -4611,10 +5143,11 @@ fn resolved_host(shell: &Shell, id: &HostId) -> Result<ResolvedHost, String> {
 fn web_link_open(
     app: AppHandle,
     shell: State<'_, Shell>,
+    workspace: MadeFor,
     id: HostId,
     name: String,
 ) -> Result<String, String> {
-    let url = resolved_host(&shell, &id)?
+    let url = resolved_host(&shell, &workspace, &id)?
         .web_link_url(&name)
         .map_err(|error| format!("{name} was not opened: {error}"))?;
     open_in_browser(&app, &url)?;
@@ -5097,15 +5630,21 @@ impl Tabs {
 )]
 enum LayoutEdit {
     /// A new session tab; `saved` says what it connects to, for a layout
-    /// kept for later (#104).
+    /// kept for later (#104), and `workspace` which one its host is in
+    /// (#518): a layout kept for another leaves it out.
     OpenTab {
         #[serde(default)]
         saved: Option<SavedTab>,
+        #[serde(default)]
+        workspace: Option<MadeFor>,
     },
-    /// Shows a view: its tab if open, else a new one (#68).
+    /// Shows a view: its tab if open, else a new one (#68). `workspace`: the
+    /// one `subject` is in.
     OpenView {
         view: String,
         subject: Option<String>,
+        #[serde(default)]
+        workspace: Option<MadeFor>,
     },
     /// The view `view` about `from` is about `to` now (its host moved).
     RetargetView {
@@ -5171,6 +5710,9 @@ enum LayoutEdit {
     DescribeTab {
         tab: TabId,
         saved: Option<SavedTab>,
+        /// As for `OpenTab`.
+        #[serde(default)]
+        workspace: Option<MadeFor>,
     },
     /// `confirmed`: the user answered the join question (#123); a
     /// production session joins only then.
@@ -5290,15 +5832,21 @@ fn layout_names(shell: State<'_, Shell>) -> Vec<String> {
 fn layout_save_named(
     shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
+    workspace: MadeFor,
     name: String,
 ) -> Result<(), String> {
-    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
-    let key = key.ok_or("open a workspace first: a layout names its hosts")?;
-    let layout = tabs
-        .lock()
-        .layout(WindowId::MAIN)
-        .cloned()
-        .ok_or("the main window has no layout")?;
+    // The workspace first, then the windows (as everywhere else).
+    let (key, layout) = {
+        let guard = shell.workspace();
+        let made_for = workspace;
+        let workspace = made_for.among(guard.as_ref())?;
+        let layout = tabs
+            .lock()
+            .layout(WindowId::MAIN)
+            .ok_or("the main window has no layout")?
+            .kept_for(&made_for);
+        (workspace.credential_scope(), layout)
+    };
     shell
         .layouts
         .save_named(&key, &name, &layout)
@@ -5307,9 +5855,12 @@ fn layout_save_named(
 
 /// Forgets the layout saved as `name`.
 #[tauri::command]
-fn layout_delete_named(shell: State<'_, Shell>, name: String) -> Result<(), String> {
-    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
-    let key = key.ok_or("open a workspace first")?;
+fn layout_delete_named(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<(), String> {
+    let key = read_of(&shell, &workspace, Workspace::credential_scope)?;
     shell
         .layouts
         .delete_named(&key, &name)
@@ -5330,6 +5881,7 @@ fn layout_restore(
     port_forwards: State<'_, forwards::ForwardTabs>,
     records: State<'_, SessionRecords>,
     preferred: State<'_, UserPreferences>,
+    workspace: MadeFor,
     source: LayoutSource,
 ) -> Result<RestoredLayout, String> {
     if calling_window(&window)? != WindowId::MAIN {
@@ -5337,15 +5889,13 @@ fn layout_restore(
     }
     let reconnect_preferred = preferred.lock().reconnect_restored_tabs;
     // The workspace is not held while the windows are locked below.
-    let held = shell.workspace().as_ref().map(|w| {
+    let (key, known, production) = read_of(&shell, &workspace, |w| {
         (
             w.credential_scope(),
             w.host_paste_safety().into_keys().collect::<BTreeSet<_>>(),
             w.production_hosts(),
         )
-    });
-    let (key, known, production) =
-        held.ok_or("open a workspace first: a layout names its hosts")?;
+    })?;
     let saved = match source {
         LayoutSource::Last => shell
             .layouts
@@ -5370,6 +5920,9 @@ fn layout_restore(
                 known.contains(host).then(|| production.contains(host))
             })
             .map_err(|error| error.to_string())?;
+        if let Some(mut layout) = windows.layout_mut(WindowId::MAIN) {
+            layout.made_for(&workspace);
+        }
         // Only what the user chose connects by itself, and the core leaves
         // production hosts out of it as it does for every release.
         let released = if reconnect_preferred {
@@ -5406,16 +5959,14 @@ fn layout_connect_restored(
     window: WebviewWindow,
     shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
+    workspace: MadeFor,
     restored: Vec<TabId>,
     named: Option<TabId>,
 ) -> Result<Released, String> {
     let window = calling_window(&window)?;
     // The workspace first, then the windows (as everywhere else).
-    let workspace = shell.workspace();
-    let production = workspace
-        .as_ref()
-        .map(Workspace::production_hosts)
-        .unwrap_or_default();
+    let guard = shell.workspace();
+    let production = workspace.among(guard.as_ref())?.production_hosts();
     tabs.lock()
         .release_restored(window, &restored, named, &|host| production.contains(host))
         .map_err(|error| error.to_string())
@@ -5445,8 +5996,9 @@ fn layout_edit(
             .map_err(|error| error.to_string())?;
         let kept = (window == WindowId::MAIN)
             .then(|| {
-                let key = workspace.as_ref()?.credential_scope();
-                Some((key, windows.layout(window)?.clone()))
+                let open = workspace.as_ref()?;
+                let layout = windows.layout(window)?.kept_for(&MadeFor::new(open));
+                Some((open.credential_scope(), layout))
             })
             .flatten();
         (
@@ -5509,13 +6061,24 @@ fn apply_layout_edit(
         .layout_mut(window)
         .ok_or(LayoutError::NoSuchWindow(window))?;
     Ok(match edit {
-        LayoutEdit::OpenTab { saved } => {
+        LayoutEdit::OpenTab { saved, workspace } => {
             let tab = layout.open_tab();
             layout.describe_tab(tab, saved)?;
+            if let Some(workspace) = &workspace {
+                layout.tab_made_for(tab, workspace)?;
+            }
             Some(tab.0)
         }
-        LayoutEdit::OpenView { view, subject } => {
-            Some(layout.open_view(View::new(view, subject))?.0)
+        LayoutEdit::OpenView {
+            view,
+            subject,
+            workspace,
+        } => {
+            let tab = layout.open_view(View::new(view, subject))?;
+            if let Some(workspace) = &workspace {
+                layout.tab_made_for(tab, workspace)?;
+            }
+            Some(tab.0)
         }
         LayoutEdit::RetargetView { view, from, to } => layout
             .retarget_view(&View::new(view, Some(from)), Some(to))
@@ -5552,7 +6115,17 @@ fn apply_layout_edit(
         LayoutEdit::RenameTab { tab, label } => {
             layout.rename_tab(tab, label.as_deref()).map(|()| None)?
         }
-        LayoutEdit::DescribeTab { tab, saved } => layout.describe_tab(tab, saved).map(|()| None)?,
+        LayoutEdit::DescribeTab {
+            tab,
+            saved,
+            workspace,
+        } => {
+            layout.describe_tab(tab, saved)?;
+            if let Some(workspace) = &workspace {
+                layout.tab_made_for(tab, workspace)?;
+            }
+            None
+        }
         LayoutEdit::JoinGroup { .. }
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
@@ -5645,9 +6218,14 @@ fn session_decide_login_backup(
 /// called `name`, as the user was shown it: refused if its digest is no
 /// longer `digest` (it changed since), or it is built in as shipped (#89).
 #[tauri::command]
-fn platform_approve(shell: State<'_, Shell>, name: String, digest: String) -> Result<(), String> {
+fn platform_approve(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+    digest: String,
+) -> Result<(), String> {
     let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
+    let workspace = workspace.among(guard.as_ref())?;
     shell
         .approvals
         .approve_shown(workspace, &name, &digest)
@@ -5768,7 +6346,8 @@ async fn session_input(
 enum LineAnswer {
     /// It went to the session (a pasted line: handed on, or on its way).
     Sent,
-    /// Not sent: its paste was stopped, or the session is being closed.
+    /// Not sent: its paste was stopped, or the session is being closed. A
+    /// key typed: it stopped a paste still being sent (#536).
     Stopped,
     /// Not sent: the core refused it, for `reason` (also said in the
     /// terminal, `paste-refused`).
@@ -5855,11 +6434,57 @@ fn session_paste_stop(stops: State<'_, PasteStops>, id: u64) {
 /// gives up; its plan is forgotten. Every window is told
 /// (`paste-stopped`), so a group paste's members shown elsewhere end their
 /// part, and their bar, at once. The bar's Stop, a key typed during the
-/// paste and closing the session call it.
+/// paste and closing the session call it. `typed_in`: the session in whose
+/// terminal it was a key, which also stops every other paste a key there
+/// does (#536).
 #[tauri::command]
-fn paste_stop(app: AppHandle, gate: State<'_, PasteGate>, token: PasteToken) {
+fn paste_stop(
+    app: AppHandle,
+    manager: State<'_, SessionManager>,
+    tabs: State<'_, Tabs>,
+    gate: State<'_, PasteGate>,
+    token: PasteToken,
+    typed_in: Option<u64>,
+) {
     gate.stop(&token);
     let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    if let Some(id) = typed_in {
+        stop_for_key(&app, &manager, &tabs, &gate, id);
+    }
+}
+
+/// Stops every paste that a key typed in the session `id`'s terminal stops
+/// (`PasteGate::stop_for_key`, #536), and tells the windows. Whether there
+/// was one: the key is then not sent.
+fn stop_for_key(
+    app: &AppHandle,
+    manager: &SessionManager,
+    tabs: &Tabs,
+    gate: &PasteGate,
+    id: u64,
+) -> bool {
+    let session = SessionId(id);
+    let (targets, revision) = {
+        let windows = tabs.lock();
+        let targets = windows.input_targets(session, InputOrigin::Typed);
+        (targets, windows.group_revision())
+    };
+    let stopped = gate.stop_for_key(session, &targets, revision, |session| {
+        manager.connected_on(session)
+    });
+    for token in &stopped {
+        let token = token.clone();
+        let _ = app.emit(PASTE_STOPPED_EVENT, PasteStopped { token });
+    }
+    !stopped.is_empty()
+}
+
+/// The window is done with the part of the paste `token` for `session`,
+/// though not all of it was sent (#536): what is left of it is not coming,
+/// so a key is typing again once no other part runs.
+#[tauri::command]
+fn paste_part_over(gate: State<'_, PasteGate>, token: PasteToken, session: u64) {
+    gate.part_over(&token, SessionId(session));
 }
 
 /// Sent to every window when a paste is stopped (#353).
@@ -5926,6 +6551,12 @@ fn session_input_now(
         return LineAnswer::Refused { reason };
     }
     let targets = tabs.lock().input_targets(SessionId(id), origin);
+    // A key typed while a paste of several lines is still being sent to
+    // another session of it, or to one the key would reach, is the user's
+    // Stop (#536): it ends every part, in every window, and goes to nobody.
+    if origin == InputOrigin::Typed && stop_for_key(app, manager, tabs, gate, id) {
+        return LineAnswer::Stopped;
+    }
     // The user's input stops a snippet's steps running on a target, which
     // then does not get it (#23).
     let targets = runs.user_input_of(targets, origin, paste);
@@ -6290,12 +6921,6 @@ fn window_theme(theme: Theme) -> Option<tauri::Theme> {
     }
 }
 
-/// The git repository config backups are committed to (#163), if named.
-fn git_repository_of(preferences: &Preferences) -> Option<PathBuf> {
-    let folder = preferences.config_git_repository.trim();
-    (!folder.is_empty()).then(|| PathBuf::from(folder))
-}
-
 /// Makes `next` the preferences: saved (normalised) to the data folder, and
 /// the window frame given its theme. Returns what was saved.
 fn adopt_preferences(
@@ -6316,6 +6941,7 @@ fn adopt_preferences(
         )
     };
     let copies_changed = copies(&next) != copies(current);
+    let run_keep_changed = next.run_keep_days != current.run_keep_days;
     if copies_changed {
         let logs = shell
             .logs
@@ -6328,7 +6954,7 @@ fn adopt_preferences(
     let theme_changed = next.theme != current.theme;
     app.state::<Configs>()
         .0
-        .set_git_repository(git_repository_of(&next));
+        .set_git_repositories(next.git_repositories());
     app.state::<Configs>()
         .0
         .set_git_masking(next.config_git_mask_secrets);
@@ -6356,6 +6982,9 @@ fn adopt_preferences(
         shell.copy_logs(&next)?;
     }
     *current = next.clone();
+    if run_keep_changed {
+        delete_old_runs(app);
+    }
     if theme_changed {
         for window in app.webview_windows().values() {
             // Only the frame's colours; the page already follows the theme.
@@ -6733,9 +7362,12 @@ fn workspace_current(shell: State<'_, Shell>) -> Option<WorkspaceView> {
 #[tauri::command]
 async fn window_detach_run(
     app: AppHandle,
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    workspace: MadeFor,
     run: String,
 ) -> Result<(), String> {
+    read_of(&shell, &workspace, |_| ())?;
     // Run ids are `YYYY-MM-DD_HH-MM-SS[_n]`: valid in a window label.
     if run.is_empty()
         || !run
@@ -6805,9 +7437,12 @@ fn config_window_host(label: &str) -> Option<String> {
 #[tauri::command]
 async fn window_detach_configs(
     app: AppHandle,
+    shell: State<'_, Shell>,
     preferred: State<'_, UserPreferences>,
+    workspace: MadeFor,
     host: String,
 ) -> Result<(), String> {
+    read_of(&shell, &workspace, |_| ())?;
     if host.is_empty() {
         return Err("no host to show".into());
     }
@@ -6964,6 +7599,15 @@ fn updater_plugin<R: tauri::Runtime>(
     }
 }
 
+/// The data folders of the installed app, under every name; none where the
+/// system does not say where they are.
+fn installed_folders<R: tauri::Runtime>(app: &tauri::App<R>) -> Vec<PathBuf> {
+    let (Ok(settings), Ok(local)) = (app.path().data_dir(), app.path().local_data_dir()) else {
+        return Vec::new();
+    };
+    data_folders::NameFolders::installed(&settings, &local, &app.config().identifier)
+}
+
 /// What `run` reads from the environment and the app's configuration
 /// before the app starts. The shell's tests (#70) give their own: a data
 /// folder of their own, credentials in memory, virtual serial ports.
@@ -7032,6 +7676,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let keychain_wanted = credential_store.is_none() && cfg!(windows);
             // A scheduled run is given the same data folder (#329).
             let given_data_folder = data_folder.clone();
+            let installed_folders = installed_folders(app);
             let (data_folder, local_folder, log_folder, keychain_prefix, renamed) =
                 match data_folder {
                     Some(folder) => {
@@ -7157,13 +7802,24 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // Without a keychain (Linux; the smoke's `none`) it is the only
             // store.
             let vault = vault_file(&data_folder);
+            // The logins in the keychain that are this data folder's: a
+            // folder this copy was given has names of its own there, given
+            // before anything is opened in it, whichever store this run
+            // uses (#519).
+            let keychain =
+                FolderKeychain::new(keychain_prefix, data_folder.clone(), &installed_folders);
+            let keychain = match &given_data_folder {
+                Some(_) => keychain.with_own_names(),
+                None => keychain,
+            };
             let credentials = Arc::new(
                 match credential_store.as_deref() {
                     Some("memory") => ActiveStore::new(Box::new(MemoryStore::new()), vault),
                     Some("none") => ActiveStore::without_keychain(vault),
                     // Entries are named after the app's identifier (the
                     // former one while the data is still under it), which
-                    // stays put if the product is renamed.
+                    // stays put if the product is renamed, and after the
+                    // data folder if it has names of its own.
                     // Decided the first time it is needed, so that the window
                     // never waits for the Secret Service (#97), and asked
                     // again while there is none: a keyring that starts
@@ -7171,7 +7827,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     _ => ActiveStore::deciding(
                         move || {
                             KeychainStore::is_supported().then(|| {
-                                Box::new(KeychainStore::new(keychain_prefix.clone()))
+                                Box::new(keychain.clone())
                                     as Box<dyn enodix_core::credentials::CredentialStore>
                             })
                         },
@@ -7233,6 +7889,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 ),
             };
             let manager = manager
+                // How each device took a stored password before (#488).
+                .with_login_methods(LoginMethods::in_data_folder(&data_folder))
                 .with_agent_approvals(AgentApprovals::in_data_folder(&data_folder))
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
@@ -7355,7 +8013,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let preferences = Preferences::load(&data_folder);
             app.state::<Configs>()
                 .0
-                .set_git_repository(git_repository_of(&preferences));
+                .set_git_repositories(preferences.git_repositories());
             app.state::<Configs>()
                 .0
                 .set_git_masking(preferences.config_git_mask_secrets);
@@ -7471,6 +8129,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 secret_lookups,
                 jumps: shared_jumps,
                 workspace: Mutex::new(None),
+                comments_let_go: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
             if let Err(error) = app.state::<Shell>().copy_logs(&copied) {
@@ -7648,6 +8307,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             vault_keychain,
             vault_unlock,
             vault_turn_on,
+            vault_other_logins,
+            vault_take_in_others,
             vault_change_password,
             vault_turn_off,
             vault_start_over,
@@ -7671,6 +8332,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             folder_set_description,
             folder_save_settings,
             folder_set_tags,
+            comments_let_go,
             settings_resolve,
             workspace_search,
             filter_apply,
@@ -7712,6 +8374,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             job_compare,
             job_run_export,
             job_run_delete,
+            job_runs_older_than,
             host_create,
             host_save_quick,
             host_rename,
@@ -7848,6 +8511,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             paste_approve,
             paste_forget,
             paste_stop,
+            paste_part_over,
             group_join_check,
             group::group_members,
             group::group_overview,

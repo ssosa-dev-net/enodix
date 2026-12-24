@@ -98,7 +98,10 @@ Save the configuration:
   without one (and quick connections) any word ending in `>`, `#`, `$` or
   `%` at the end of the line, except a copy's progress: a figure such as
   `50%` and a bar of `#` are not taken for it. The prompt counts once the device has
-  answered and stays quiet at it for a moment. `wait:` can name a pattern
+  answered and stays quiet at it for a moment. When a log message hides the
+  prompt, the step presses Enter once, after 3 quiet seconds, to see it again
+  (see [Jobs](jobs.md#log-messages-on-a-console)); a step with a **timeout** of
+  3 seconds or less ends before that. `wait:` can name a pattern
   of its own instead, or `none`; a step with only `wait:` sends nothing
   and waits for output that comes after the last line sent.
 - **answer** maps a question to the line that answers it. Whenever one shows
@@ -374,12 +377,14 @@ its steps in place of the text:
   you still see what they will do first, and always on production hosts you
   are asked to confirm. The editor cannot run them.
 - Unsaved edits to steps count like any unsaved change: closing the tab,
-  quitting or opening another workspace asks first.
+  quitting, opening another workspace or a layout asks first.
 
 **Save** (or Ctrl+S) writes the snippet to the workspace. Closing the tab
-with unsaved changes asks first. A snippet needs a name and some text or steps. Saving rewrites
-`_snippets.yaml` in the app's own layout: the other snippets stay, but
-comments in the file do not.
+with unsaved changes asks first. A snippet needs a name and some text or
+steps. Saving changes only that snippet's lines of `_snippets.yaml`: the
+other snippets and the file's comments stay as they are, and if a comment
+would go, the app asks first
+([Comments](inventory.md#comments-and-keys-the-app-does-not-know)).
 
 Snippets are stored in `_snippets.yaml` at the workspace root. You can edit
 the file by hand, too:

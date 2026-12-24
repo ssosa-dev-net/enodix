@@ -30,7 +30,7 @@
     type ForwardConnectionEvent,
   } from "./forwardConnections";
   import { forwardText, type ForwardStatus } from "./forwards.svelte";
-  import { hostSafety, inventory } from "./inventory.svelte";
+  import { hostSafety, inventory, workspaceHere } from "./inventory.svelte";
   import { profiles } from "./profiles.svelte";
   import {
     reconnectFailure,
@@ -57,6 +57,8 @@
   }
 
   let { host }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const name = $derived(
     (inventory.workspace && findHost(inventory.workspace.tree, host)?.name) ??
@@ -146,7 +148,7 @@
     phase = { kind: "starting" };
     try {
       // Refused for a host not reached over SSH, before any login is asked.
-      const planned = await plannedForwards(host);
+      const planned = await plannedForwards(workspace, host);
       if (mine !== generation) return;
       forwards = planned;
       if (planned.length === 0) {
@@ -154,7 +156,7 @@
         return;
       }
       if (kept) return void open(null);
-      const asked = await loginToType(host);
+      const asked = await loginToType(workspace, host);
       if (mine !== generation) return;
       if (asked) phase = { kind: "credentials", why: asked.why };
       else void open(null);
@@ -177,6 +179,7 @@
     phase = { kind: "connecting" };
     try {
       const id = await openHostForwards(
+        workspace,
         host,
         credentials,
         before,
@@ -207,7 +210,7 @@
     const mine = generation;
     moved = null;
     try {
-      await acceptForTab(asked);
+      await acceptForTab(workspace, asked);
       if (mine === generation) void open(null, asked.changes);
     } catch (reason) {
       if (mine === generation)
@@ -430,7 +433,7 @@
               phase.kind === "connected" ? "Stopped" : "Not open",
             )}</span
           >
-          {#if phase.kind === "connected" || status.state === "listening"}
+          {#if status.state === "listening" || (phase.kind === "connected" && status.state !== "waiting")}
             <Button
               size="compact"
               data-forward-stop={status.state === "listening"

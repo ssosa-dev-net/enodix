@@ -162,7 +162,7 @@ fn a_host_whose_path_is_longer_than_windows_old_limit_loads_and_is_edited() {
     let moved = workspace.move_host(&id, "").unwrap();
     assert!(workspace.host(&moved.to).is_some());
     workspace
-        .delete_folder(&top, FolderDeletion::IfNoHosts)
+        .delete_folder(&top, FolderDeletion::IfEmpty)
         .unwrap();
     assert_eq!(files(temp.path()).len(), 2);
 }

@@ -134,6 +134,7 @@ from nornir.core.inventory import (
 )
 
 from . import CliFailed, Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
+from ._algorithms import disabled_algorithms
 from ._agent_key import AgentKeyRefused, AgentKeys, login_options as _agent_login_options
 from ._tunnel import (
     no_chain_reason,
@@ -174,6 +175,9 @@ LOGIN_LIBRARIES = SSH_PORT_LIBRARIES
 #: accepts any key; ``iosxr_netconf``; ``eos`` and ``nxos`` over HTTPS...)
 #: gets no login unless named.
 NAPALM_CHECKED_DRIVERS = ("ios", "nxos_ssh")
+#: Those that hand Paramiko's options on: they go through Netmiko, whether
+#: or not they check the host key.
+NAPALM_NETMIKO_DRIVERS = (*NAPALM_CHECKED_DRIVERS, "iosxr")
 #: NAPALM drivers that do not check it (a host on one of these platforms gets
 #: no NAPALM login by default, and a warning says so).
 NAPALM_UNCHECKED_DRIVERS = ("junos", "iosxr", "iosxr_netconf", "eos", "nxos")
@@ -360,6 +364,20 @@ def build_inventory(
     hosts = Hosts()
     # The agent's keys, listed once if a profile names one (#262).
     agent_keys = AgentKeys()
+    # What the computer's policy forbids (#496).
+    disabled = disabled_algorithms(exported)
+    if disabled:
+        # For the hosts given no options of their own below. On the defaults,
+        # not the host: Nornir takes a host's extras instead of a group's or
+        # the defaults', so there they would undo a script's own (its
+        # ssh_strict, say). Not for napalm: nornir_napalm writes each host's
+        # port into the optional_args it is given, which would be shared. A
+        # fortinet host here offers every modern key exchange (see
+        # _for_netmiko): only its own options could hold its list.
+        for plugin in ("netmiko", "paramiko"):
+            defaults.connection_options[plugin] = ConnectionOptions(
+                extras={"disabled_algorithms": dict(disabled)}
+            )
     refused: List[str] = []
     unchecked: List[str] = []
     agent_refused: List[str] = []
@@ -387,6 +405,7 @@ def build_inventory(
             defaults,
             allow.get("*", frozenset()) | allow.get(exported_host["id"], frozenset()),
             agent_keys,
+            disabled,
         )
         hosts[host.name] = host
         error = host.data["enodix"]["tunnel_error"]
@@ -494,6 +513,7 @@ def _host(
     defaults: Defaults,
     allowed: frozenset = frozenset(),
     agent_keys: Optional[AgentKeys] = None,
+    disabled: Optional[Mapping[str, List[str]]] = None,
 ) -> Host:
     settings = exported["settings"]
     custom = dict(exported["custom"])
@@ -586,6 +606,8 @@ def _host(
                 unchecked.append(plugin)
             options[plugin] = _plugin_options(plugin, username, password, values)
             granted.append(plugin)
+    if disabled and ssh:
+        _leave_out(options, settings.get("platform"), disabled)
     if only_key_withheld:
         LOG.warning(
             "%s logs in with only one SSH agent key, which %s cannot be held to: %s given no login",
@@ -650,6 +672,37 @@ def _plugin_options(
         password=password,
         extras={"optional_args": dict(extras)} if plugin == "napalm" else dict(extras),
     )
+
+
+def _leave_out(
+    options: Dict[str, ConnectionOptions],
+    platform: Optional[str],
+    disabled: Mapping[str, List[str]],
+) -> None:
+    """Has the plugins in ``options`` offer none of the ``disabled``
+    algorithms (#496)."""
+    if "netmiko" in options:
+        options["netmiko"].extras["disabled_algorithms"] = _for_netmiko(platform, disabled)
+    if "paramiko" in options:
+        options["paramiko"].extras["disabled_algorithms"] = dict(disabled)
+    if "napalm" in options and platform in NAPALM_NETMIKO_DRIVERS:
+        options["napalm"].extras["optional_args"]["disabled_algorithms"] = dict(disabled)
+
+
+def _for_netmiko(platform: Optional[str], disabled: Mapping[str, List[str]]) -> Dict[str, List[str]]:
+    """``disabled``, with what Netmiko itself leaves out for a FortiGate: it
+    does so only when it is given no key exchanges to disable."""
+    given = dict(disabled)
+    if platform in ("fortinet", "fortinet_ssh"):
+        try:
+            from netmiko.fortinet.fortinet_ssh import FortinetSSH
+            from paramiko import Transport
+
+            others = [name for name in Transport._preferred_kex if name not in FortinetSSH.preferred_kex]
+        except (ImportError, AttributeError):  # not installed, or another version
+            return given
+        given["kex"] = [*given["kex"], *others]
+    return given
 
 
 def _only_this_key(login: Mapping[str, Any]) -> bool:

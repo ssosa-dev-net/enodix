@@ -71,9 +71,13 @@ export interface Preferences {
   /** The local shells of the user's own (#210), changed with
    * `saveOwnShell` and `removeOwnShell` only. */
   ownShells: { name: string; program: string; args: string[] }[];
-  /** A local git repository each config backup run is committed to (#163);
-   * empty: none. */
+  /** The local git repository config backups are committed to (#163) for a
+   * workspace not in `configGitRepositories`; empty: none. An earlier
+   * version's choice: never changed here. */
   configGitRepository: string;
+  /** Each workspace's own such repository, by the workspace's id (#531);
+   * an empty one is none for that workspace. */
+  configGitRepositories: Record<string, string>;
   /** The client run for a secret manager (#177), by its key (`one_password`),
    * a full path; one not here is looked for on the PATH. */
   secretManagerPrograms: Record<string, string>;
@@ -93,6 +97,9 @@ export interface Preferences {
   configGitMaskSecrets: boolean;
   /** A configuration saved or copied out of the history is masked (#163). */
   configExportMaskSecrets: boolean;
+  /** Days a job run is kept after its end (#510); 0: until it is deleted by
+   * hand. */
+  runKeepDays: number;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
   /** What a terminal's bell does: nothing, mark a tab that is not shown, or
@@ -114,6 +121,7 @@ export interface Preferences {
 /** The core's limits (`enodix_core::preferences`), for the form. */
 export const FONT_SIZES = { min: 8, max: 36 } as const;
 export const MAX_SCROLLBACK = 100_000;
+export const MAX_RUN_KEEP_DAYS = 3650;
 export const PANEL_WIDTHS = {
   min: 200,
   max: 800,
@@ -161,6 +169,7 @@ export const preferences = $state({
     localShell: "",
     ownShells: [],
     configGitRepository: "",
+    configGitRepositories: {},
     secretManagerPrograms: {},
     logFolder: "",
     logFileName: "",
@@ -168,6 +177,7 @@ export const preferences = $state({
     logSyslog: "",
     configGitMaskSecrets: true,
     configExportMaskSecrets: false,
+    runKeepDays: 0,
     colorScheme: "default",
     bell: "mark",
     customColors: {},
@@ -261,6 +271,24 @@ export function changePreferences(changes: Partial<Preferences>) {
       }),
     changes,
   );
+}
+
+/** The git repository the config backups of the workspace with the id
+ * `workspace` are committed to; empty: none. */
+export function configGitRepositoryOf(workspace: string): string {
+  const { configGitRepositories, configGitRepository } = preferences.current;
+  return configGitRepositories[workspace] ?? configGitRepository;
+}
+
+/** Commits the config backups of the workspace with the id `workspace` to
+ * the repository `folder` from now on; empty: to none. */
+export function setConfigGitRepository(workspace: string, folder: string) {
+  return changePreferences({
+    configGitRepositories: {
+      ...preferences.current.configGitRepositories,
+      [workspace]: folder,
+    },
+  });
 }
 
 /** Keeps a local shell of the user's own as typed, in the place of the one

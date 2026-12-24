@@ -525,6 +525,8 @@ fn plain_platform(name: &str) -> Option<(String, String)> {
         ("ignored_lines", built_in.ignored_lines),
         ("file_folder", built_in.file_folder),
         ("error_patterns", built_in.error_patterns),
+        ("config_end", built_in.config_end),
+        ("config_min_lines", built_in.config_min_lines),
         ("quiet_timeout", built_in.quiet_timeout),
         ("command_timeout", built_in.command_timeout),
     ] {
@@ -1719,7 +1721,7 @@ async fn config_backup(run: &LabRun, device: &Device) -> Result<String, String> 
         )
         .await?;
     let version = match &first.backup {
-        Some(SaveOutcome::Saved { version }) => version.clone(),
+        Some(SaveOutcome::Saved { version, .. }) => version.clone(),
         other => return Err(format!("the first backup did not save: {other:?}")),
     };
     let kept = configs
@@ -1771,7 +1773,7 @@ async fn config_backup(run: &LabRun, device: &Device) -> Result<String, String> 
         .await?;
     match &second.backup {
         Some(SaveOutcome::Unchanged { version: same }) if *same == version => {}
-        Some(SaveOutcome::Saved { version: new }) => {
+        Some(SaveOutcome::Saved { version: new, .. }) => {
             let changed: Vec<String> = configs
                 .diff(run.workspace_id(), &id, &version, new)
                 .map_err(|error| format!("diff: {error}"))?
@@ -2750,7 +2752,7 @@ async fn telnet_job(
         ));
     }
     let version = match &result.backup {
-        Some(SaveOutcome::Saved { version }) => version.clone(),
+        Some(SaveOutcome::Saved { version, .. }) => version.clone(),
         other => return Err(format!("the backup did not save: {other:?}")),
     };
     let kept = configs

@@ -74,6 +74,7 @@
     type Host,
   } from "./lib/workspace";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
+  import { belongsElsewhere, type WorkspaceRoot } from "./lib/madeFor";
   import { hostLogin } from "./lib/credentials";
   import {
     hostRole,
@@ -81,6 +82,7 @@
     reconnectsByItself,
     inventory,
     setWorkspace,
+    workspaceHere,
   } from "./lib/inventory.svelte";
   import {
     fontStack,
@@ -165,6 +167,8 @@
     name: string;
     names: string[];
     group: boolean;
+    /** The workspace whose snippet it is, by its root (#518). */
+    workspace: WorkspaceRoot;
   } | null>(null);
   /** A production tab waiting for the user's yes before joining (#87). */
   let joining = $state<{
@@ -482,15 +486,26 @@
     if (tab !== null) closeNow(tab);
   }
 
-  /** Opens `host`'s Files tab in this window (#167), with a connection of
-   * its own: the page reads the workspace the app has open (it is not told
-   * when the main window switches) and the profiles first, as the tab
-   * needs them. */
-  async function openFiles(host: string) {
+  /** Opens the Files tab of the host of `record`'s session in this window
+   * (#167), with a connection of its own: the page reads the workspace the
+   * app has open (it is not told when the main window switches) and the
+   * profiles first, as the tab needs them. Not once another workspace is
+   * open, whose host of that id is another device (#518). */
+  async function openFiles({ name, host, workspace }: SessionRecord) {
+    if (host === null || workspace === null) return;
     try {
       const open = await currentWorkspace();
       if (open === null) {
-        error = "Open a workspace in the main window first.";
+        error = belongsElsewhere(name, workspace, null, " in the main window");
+        return;
+      }
+      if (open.root !== workspace) {
+        error = belongsElsewhere(
+          name,
+          workspace,
+          open.root,
+          " in the main window",
+        );
         return;
       }
       if (open.root !== inventory.workspace?.root) setWorkspace(open);
@@ -503,7 +518,7 @@
     void refreshProfiles();
     // Asked for the keys as any tab opening: the terminal holding them would
     // otherwise pull the active pane back (followKeys) and hide the tab.
-    await edit({ kind: "openView", view: "files", subject: host });
+    await edit({ kind: "openView", view: "files", subject: host, workspace });
   }
 
   // The Files tab's question goes with the tab (#167).
@@ -742,9 +757,11 @@
    * `tab`'s terminal (the one used last, #86): the shell fills it from the
    * session's host, the variables it lacks are asked over that pane, and
    * it goes through the terminal's own paste path (its confirmation and
-   * line delay).
+   * line delay). `workspace`: the one whose snippet it is, by its root
+   * (#518).
    */
   async function sendSnippet(
+    workspace: WorkspaceRoot,
     tab: TabId,
     name: string,
     answers: Record<string, string> = {},
@@ -761,23 +778,23 @@
     const mark = keyMark();
     if (activeTab !== tab) await edit({ kind: "activate", tab });
     if (group) {
-      await sendSnippetToGroup(name, answers, tab, mark);
+      await sendSnippetToGroup(workspace, name, answers, tab, mark);
       return;
     }
     let expansion;
     try {
-      expansion = await expandSnippetForSession(id, name, answers);
+      expansion = await expandSnippetForSession(workspace, id, name, answers);
     } catch (reason) {
       error = `Cannot send ${name}: ${reason}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: false };
+      asking = { tab, name, names: expansion.names, group: false, workspace };
       return;
     }
     if (expansion.kind === "steps") {
       // Run on this session alone, the device waited for (#23).
-      const refused = await terminal.runSteps(name, answers);
+      const refused = await terminal.runSteps(workspace, name, answers);
       if (refused) error = `Cannot run ${name}: ${refused}.`;
       return;
     }
@@ -796,6 +813,7 @@
    * pane. Then it takes the group's paste path.
    */
   async function sendSnippetToGroup(
+    workspace: WorkspaceRoot,
     name: string,
     answers: Record<string, string>,
     tab: TabId,
@@ -806,20 +824,27 @@
     try {
       // Refused (called off) if the tab is no longer a member.
       receiving = await groupPaste.receiving(tab);
-      expansion = await expandForMembers(name, receiving.members, answers);
+      expansion = await expandForMembers(
+        workspace,
+        name,
+        receiving.members,
+        answers,
+      );
     } catch (reason) {
       error = `Cannot send ${name}: ${reason}`;
       return;
     }
     if (expansion.kind === "missing") {
-      asking = { tab, name, names: expansion.names, group: true };
+      asking = { tab, name, names: expansion.names, group: true, workspace };
       return;
     }
     groupPaste.pasteEach(tab, receiving, expansion.texts);
     requestKeys(mark);
   }
 
-  void onSnippetSend(({ tab, name }) => void sendSnippet(tab, name));
+  void onSnippetSend(
+    ({ tab, workspace, name }) => void sendSnippet(workspace, tab, name),
+  );
   // The shell asks every 2 s whether this page runs (#120): one that hangs
   // leaves it unanswered, and the main window offers to take its sessions
   // until it answers again.
@@ -955,17 +980,23 @@
    * comes forward.
    */
   async function connectHost(host: Host) {
+    // The palette's: the core refuses it once another one is open (#518).
+    const workspace = workspaceHere();
     const mark = keyMark();
     let connection;
     try {
-      connection = hostConnection(host, await hostLogin(host.id));
+      connection = hostConnection(
+        workspace,
+        host,
+        await hostLogin(workspace, host.id),
+      );
     } catch {
       // The profiles cannot be read: the main window says so, and asks.
       connection = null;
     }
     if (!connection) {
       try {
-        await connectFromMain(host.id);
+        await connectFromMain(workspace, host.id);
       } catch (reason) {
         error = `Cannot connect ${host.name}: ${reason}`;
       }
@@ -978,14 +1009,14 @@
       address: addressBesides(host, title),
       jumpHost: null,
       host: host.id,
-      workspace: inventory.workspace?.root ?? null,
+      workspace,
       safety: hostSafety(host.id) ?? NO_SAFETY,
       role: hostRole(host.id),
       insecure: null,
     };
     askForKeys(mark);
     await edit(
-      { kind: "openTab" },
+      { kind: "openTab", workspace },
       (tab) => {
         sessions[tab] = {
           source: { kind: "target", target, name: host.name, title },
@@ -1208,7 +1239,6 @@
         {@const shown = !!place?.shown && rect !== undefined}
         {@const focused = shown && place?.pane === layout.activePane}
         {@const record = session.record}
-        {@const sessionHost = record.host}
         <div
           class="slot"
           data-tab={tab}
@@ -1238,9 +1268,11 @@
             title={record.title}
             address={record.address}
             jumpHost={record.jumpHost}
+            workspace={record.workspace}
             role={record.role}
             safety={record.safety ?? NO_SAFETY}
             autoReconnect={record.host !== null &&
+              record.workspace === inventory.workspace?.root &&
               reconnectsByItself(record.host)}
             name={record.name}
             {shown}
@@ -1256,9 +1288,9 @@
             ondetails={record.host === null
               ? undefined
               : () => void ask(tab, { kind: "details" })}
-            onfiles={sessionHost === null
+            onfiles={record.host === null
               ? undefined
-              : () => void openFiles(sessionHost)}
+              : () => void openFiles(record)}
             onpasswordlogin={record.host === null
               ? undefined
               : async (reason) => {
@@ -1295,15 +1327,21 @@
             />
           {/if}
           {#if asking?.tab === tab}
-            {@const { name: snippet, names, group } = asking}
+            {@const { name: snippet, names, group, workspace } = asking}
             <SnippetVariables
               {snippet}
               target={group ? groupName() : record.name}
               {names}
               onsend={(answers) => {
-                const send = { snippet, tab, group };
+                const send = { snippet, tab, group, workspace };
                 asking = null;
-                void sendSnippet(send.tab, send.snippet, answers, send.group);
+                void sendSnippet(
+                  send.workspace,
+                  send.tab,
+                  send.snippet,
+                  answers,
+                  send.group,
+                );
               }}
               oncancel={() => {
                 asking = null;
@@ -1436,7 +1474,11 @@
     hidden={barHidden}
     onhidden={(hidden) => (barHidden = hidden)}
     onsend={async (name) => {
-      if (activeTab !== null) await sendSnippet(activeTab, name);
+      // The bar shows only what the session's own workspace pins.
+      const workspace =
+        activeTab === null ? null : sessions[activeTab]?.record.workspace;
+      if (activeTab !== null && workspace)
+        await sendSnippet(workspace, activeTab, name);
     }}
     onkeys={(mark) => {
       if (!asking) requestKeys(mark);
@@ -1454,7 +1496,8 @@
   <CommandPalette
     onconnect={(host) => void connectHost(host)}
     onsnippet={(name) => {
-      if (activeTab !== null) void sendSnippet(activeTab, name);
+      if (activeTab !== null)
+        void sendSnippet(workspaceHere(), activeTab, name);
     }}
     target={snippetTarget}
     actions={[]}

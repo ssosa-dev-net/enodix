@@ -29,6 +29,7 @@ pub mod layout;
 pub mod logging;
 mod names;
 pub mod opener;
+mod past_prompt;
 pub mod paste;
 pub mod platform;
 pub mod policy;

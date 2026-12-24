@@ -18,6 +18,7 @@ import {
   type SchedulesView,
 } from "./schedules";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { rootAt } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
@@ -47,7 +48,7 @@ afterEach(() => {
 const nightly = (over: Partial<Schedule> = {}): Schedule => ({
   id: "0123456789abcdef",
   name: "Nightly",
-  workspace: "C:/ws",
+  workspace: rootAt("C:/ws"),
   work: { kind: "savedJob", name: "Greet" },
   limit: { kind: "all" },
   when: { kind: "daily", at: "02:00" },
@@ -196,6 +197,7 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
   await settle();
   flushSync();
   expect(shell.called("schedule_plan")[0].args).toEqual({
+    workspace: "C:/ws",
     work: { kind: "savedJob", name: "Greet" },
     limit: { kind: "all" },
     production: false,
@@ -206,6 +208,9 @@ test("a schedule is set only after its plan is shown, with that plan's digest", 
       .querySelector("[data-schedule-plan]")
       ?.getAttribute("data-schedule-plan"),
   ).toBe("1");
+  expect(document.querySelector("[data-schedule-plan]")?.textContent).toContain(
+    "10 at a time",
+  );
   expect(
     document.querySelector("[data-schedule-plan-production]")?.textContent,
   ).toContain("core");
@@ -330,6 +335,7 @@ test("removing a schedule asks first", async () => {
   await settle();
   flushSync();
   expect(shell.called("schedule_remove")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "0123456789abcdef",
   });
   expect(document.querySelector("[data-schedules-empty]")).not.toBeNull();
@@ -339,12 +345,12 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   await show(
     listed({
       schedules: [
-        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({ folder: "other", workspace: rootAt("D:/their-copy") }),
         nightly({
           id: "fedcba9876543210",
           name: "Weekly",
           folder: "left",
-          workspace: "C:/old-place",
+          workspace: rootAt("C:/old-place"),
         }),
       ],
     }),
@@ -373,7 +379,7 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   shell.answer("schedules_list", () =>
     listed({
       schedules: [
-        nightly({ folder: "other", workspace: "D:/their-copy" }),
+        nightly({ folder: "other", workspace: rootAt("D:/their-copy") }),
         nightly({ id: "fedcba9876543210", name: "Weekly" }),
       ],
     }),
@@ -382,6 +388,7 @@ test("a schedule of another copy of the workspace is listed as such, and one who
   await settle();
   flushSync();
   expect(shell.called("schedule_move_here")[0].args).toEqual({
+    workspace: "C:/ws",
     id: "fedcba9876543210",
   });
   const moved = document.querySelector("[data-schedule='fedcba9876543210']")!;
@@ -402,10 +409,90 @@ test("the last outcome is the newest run that names the schedule", () => {
       ] as unknown as StoredRun["hosts"],
     }),
   ];
-  const last = lastOutcome("Nightly", runs)!;
+  const last = lastOutcome(nightly(), runs)!;
   expect(last.run.id).toBe("a");
   expect(last.kind).toBe("failed");
   expect(last.text).toBe("1 done, 1 failed");
-  expect(lastOutcome("Weekly", runs)).toBeNull();
+  const held = run({
+    schedule: "Nightly",
+    hosts: [
+      { id: "r1", state: { kind: "notTried", reason: "r1 refused it" } },
+      { id: "r2", state: { kind: "notTried", reason: "r1 refused it" } },
+    ] as unknown as StoredRun["hosts"],
+  });
+  // #488: a password refused last time is not sent again by itself.
+  expect(lastOutcome(nightly(), [held])).toMatchObject({
+    kind: "failed",
+    text: "0 done, 2 not tried",
+  });
+  expect(lastOutcome(nightly({ name: "Weekly" }), runs)).toBeNull();
   expect(nextDueText(null)).toBe("never");
+});
+
+test("hosts left out are counted, as a warning unless the schedule allows them (#532)", async () => {
+  const partial = run({
+    schedule: "Nightly",
+    hosts: [1, 2, 3].map((n) => ({
+      id: `r${n}`,
+      state: { kind: "done" },
+    })) as unknown as StoredRun["hosts"],
+    skipped: Array.from({ length: 497 }, (_, n) => ({
+      id: `p${n}`,
+      name: `p${n}`,
+      reason: "it is marked production",
+    })),
+  });
+  await show(listed({ schedules: [nightly()] }), [partial]);
+  const last = document.querySelector("[data-schedule-last]")!;
+  expect(last.textContent).toBe("Last: 3 done, 497 left out");
+  expect(last.getAttribute("data-schedule-last")).toBe("leftOut");
+  expect(lastOutcome(nightly({ allowSkipped: true }), [partial])).toMatchObject(
+    { kind: "ok", text: "3 done, 497 left out" },
+  );
+  // A host that failed says more.
+  const failed = {
+    ...partial,
+    hosts: [
+      ...partial.hosts,
+      { id: "r4", state: { kind: "failed", reason: "timeout" } },
+    ],
+  } as unknown as StoredRun;
+  expect(lastOutcome(nightly(), [failed])).toMatchObject({
+    kind: "failed",
+    text: "3 done, 1 failed, 497 left out",
+  });
+});
+
+test("a git store that failed is a failure of the run (#532)", () => {
+  const backup = (git_store: StoredRun["git_store"]) =>
+    run({
+      schedule: "Nightly",
+      hosts: [
+        { id: "r1", state: { kind: "done" } },
+      ] as unknown as StoredRun["hosts"],
+      git_store,
+    });
+  // Allowing hosts left out allows nothing else.
+  expect(
+    lastOutcome(nightly({ allowSkipped: true }), [
+      backup({ kind: "failed", reason: "not a repository" }),
+    ]),
+  ).toMatchObject({ kind: "failed", text: "1 done, the git store failed" });
+  expect(
+    lastOutcome(nightly(), [backup({ kind: "unchanged", hosts: 1 })]),
+  ).toMatchObject({ kind: "ok", text: "1 done" });
+});
+
+test("a schedule whose saved job is gone says so (#532)", async () => {
+  await show(listed({ schedules: [nightly()] }), [
+    run({
+      schedule: "Nightly",
+      step: { kind: "goneJob", name: "Greet" },
+      target: { kind: "hosts", ids: [] },
+      not_run: 'the workspace has no saved job "Greet" now',
+    }),
+  ]);
+  const last = document.querySelector("[data-schedule-last]")!;
+  expect(last.getAttribute("data-schedule-last")).toBe("notRun");
+  expect(last.textContent).toContain('no saved job "Greet"');
 });

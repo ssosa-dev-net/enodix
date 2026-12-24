@@ -8,10 +8,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import ForwardsTab from "./ForwardsTab.svelte";
 import type { ForwardConnectionEvent } from "./forwardConnections";
 import type { ForwardStatus } from "./forwards.svelte";
+import { inventory } from "./inventory.svelte";
 import { profiles } from "./profiles.svelte";
 import type { RemoteForwardQuestion } from "./session";
 import { setViewOpener } from "./views";
 import { fakeShell, pastCardHold, settle, type FakeShell } from "../test/shell";
+import { workspaceView } from "../test/workspace";
 
 let target: HTMLElement;
 let shown: ReturnType<typeof mount> | null = null;
@@ -206,6 +208,32 @@ test("a forward stops and starts, and a failed one says why", async () => {
   expect(find("[data-forward-start=socks]")).not.toBeNull();
 });
 
+test("a remote forward the device has not answered says so, with nothing to press", async () => {
+  const back: ForwardStatus = {
+    name: "back",
+    spec: "R 8080:127.0.0.1:80",
+    lastFailure: null,
+    state: "waiting",
+  };
+  await show();
+  await send({ kind: "forwards", forwards: [listening(web, 8443), back] });
+  await send({ kind: "connected", kept: false });
+  expect(row("back")).toContain("Waiting for the device to answer");
+  expect(find("[data-forward-row=back] button")).toBeNull();
+  // The others are used meanwhile.
+  expect(find("[data-forward-stop=web]")).not.toBeNull();
+
+  await send({
+    kind: "forwards",
+    forwards: [
+      listening(web, 8443),
+      { ...back, state: "failed", reason: "no answer within 15 s" },
+    ],
+  });
+  expect(row("back")).toContain("Not open: no answer within 15 s");
+  expect(find("[data-forward-start=back]")).not.toBeNull();
+});
+
 test("what the login waits for is shown while it does, and can be given up", async () => {
   await show();
   const waits = () => find<HTMLElement>("[data-waits-for]");
@@ -298,6 +326,23 @@ test("a host not reached over SSH is refused before a login is asked", async () 
     "raw TCP, and port forwards go over SSH",
   );
   expect(shell.called("host_login")).toHaveLength(0);
+});
+
+test("what it asks for the host says the workspace it was opened in", async () => {
+  inventory.workspace = workspaceView("/ws", [{ id: "r1" }]);
+  try {
+    await show();
+  } finally {
+    inventory.workspace = null;
+  }
+  const asked = { workspace: "/ws", host: "r1" };
+  expect(shell.called("host_forwards_planned")[0]!.args).toEqual(asked);
+  expect(shell.called("host_login")[0]!.args).toEqual({
+    workspace: "/ws",
+    id: "r1",
+    protocol: "ssh",
+  });
+  expect(shell.called("host_forwards_open")[0]!.args).toMatchObject(asked);
 });
 
 test("a lock offers Unlock and drops the login typed in the tab", async () => {

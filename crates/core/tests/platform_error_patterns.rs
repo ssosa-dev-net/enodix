@@ -26,6 +26,9 @@ fn lines_that_refuse_a_command_match() {
                 "% Bad IP address or host name",
                 "Command rejected: Bad mask",
                 "% Please define a domain-name first.",
+                "Command authorization failed.",
+                "% Authorization failed.",
+                "Unable to get configuration. Try again later.",
             ],
         ),
         (
@@ -34,6 +37,7 @@ fn lines_that_refuse_a_command_match() {
                 "% Invalid input",
                 "% Incomplete command",
                 "% Unavailable command (not supported on this hardware platform)",
+                "% Authorization denied for command 'show running-config'",
             ],
         ),
         (
@@ -51,6 +55,8 @@ fn lines_that_refuse_a_command_match() {
             &[
                 "% Invalid command at '^' marker.",
                 "Syntax error while parsing 'x'",
+                "% Permission denied for the role",
+                "Error: AAA authorization failed AAA_AUTHOR_STATUS_METHOD=17(0x11)",
             ],
         ),
         (
@@ -87,6 +93,8 @@ fn informational_lines_do_not_match() {
         "% Generating 2048 bit RSA keys, keys will be non-exportable...",
         "% Network not in table",
         "% CDP is not enabled",
+        "aaa authorization commands 15 default group tacacs+ local",
+        "authorization failed 3 times in the last hour",
         "%LINK-3-UPDOWN: Interface GigabitEthernet1, changed state to up",
         "%Warning: something",
         "! warning text",

@@ -276,7 +276,7 @@ fn saving_under_an_existing_name_replaces_that_filter_in_place() {
 }
 
 #[test]
-fn a_deleted_filter_leaves_the_file_and_the_last_one_removes_it() {
+fn the_last_filter_deleted_removes_the_file_unless_a_comment_is_in_it() {
     let (_temp, root) = fixture_copy("search");
     let mut workspace = Workspace::open(&root).unwrap();
 
@@ -295,8 +295,16 @@ fn a_deleted_filter_leaves_the_file_and_the_last_one_removes_it() {
         workspace.delete_filter(name).unwrap();
     }
     assert!(workspace.filters().is_empty());
-    assert!(!root.join(FILTERS_FILE).exists());
+    assert_eq!(
+        read(&root, FILTERS_FILE),
+        "# Saved filters, in the order they are listed.\n"
+    );
     assert!(workspace.problems().is_empty());
+
+    fs::write(root.join(FILTERS_FILE), "Firewalls:\n  role: firewall\n").unwrap();
+    workspace.refresh().unwrap();
+    workspace.delete_filter("Firewalls").unwrap();
+    assert!(!root.join(FILTERS_FILE).exists());
 
     assert!(matches!(
         workspace.delete_filter("Firewalls"),

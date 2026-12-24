@@ -42,7 +42,7 @@ use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
 mod mask;
-pub use git::{GitOutcome, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
+pub use git::{GitOutcome, GitRepositories, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.
@@ -54,7 +54,12 @@ pub const VERSION_EXTENSION: &str = "txt";
 pub enum SaveOutcome {
     /// The configuration changed (or is the host's first): kept as
     /// `version`.
-    Saved { version: String },
+    Saved {
+        version: String,
+        /// Set when it is far smaller than the version before it (#512).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shrunk: Option<Shrunk>,
+    },
     /// The configuration is the same as the latest version, `version`,
     /// apart from ignored lines: nothing was written.
     Unchanged { version: String },
@@ -64,8 +69,42 @@ impl SaveOutcome {
     /// The version that holds the configuration now.
     pub fn version(&self) -> &str {
         match self {
-            Self::Saved { version } | Self::Unchanged { version } => version,
+            Self::Saved { version, .. } | Self::Unchanged { version } => version,
         }
+    }
+}
+
+/// How much smaller a new version is than the one before it, when it is far
+/// smaller (#512): kept all the same, but worth a look, as an answer that is
+/// no whole configuration may pass for one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shrunk {
+    /// The lines of the version before, blank ones aside.
+    pub from: usize,
+    /// The lines of the new one.
+    pub to: usize,
+}
+
+impl Shrunk {
+    /// A smaller difference in lines is never far smaller: a short
+    /// configuration halves easily.
+    const LEAST: usize = 10;
+
+    /// `Some` when `after` has less than half the lines of `before`.
+    fn between(before: &str, after: &str) -> Option<Self> {
+        let count = |text: &str| text.lines().filter(|line| !line.trim().is_empty()).count();
+        let (from, to) = (count(before), count(after));
+        (to * 2 < from && from - to >= Self::LEAST).then_some(Self { from, to })
+    }
+}
+
+impl std::fmt::Display for Shrunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "far smaller than the version before it: {} lines, was {}",
+            self.to, self.from
+        )
     }
 }
 
@@ -77,7 +116,8 @@ impl SaveOutcome {
 pub struct Retention {
     /// Keep at most this many versions (at least 1).
     pub keep_versions: Option<u32>,
-    /// Remove versions saved more than this many days ago.
+    /// Remove versions replaced by a newer one more than this many days
+    /// ago, never the one just before the newest (#530).
     pub keep_days: Option<u32>,
 }
 
@@ -113,7 +153,8 @@ pub struct Pruned {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum PruneHeld {
     /// The newest version is older than the days kept (a clock ahead, or a
-    /// configuration unchanged that long): every older version would go.
+    /// configuration unchanged that long): every version but the newest two
+    /// would go.
     #[serde(rename_all = "camelCase")]
     NewestTooOld {
         newest_days: i64,
@@ -331,8 +372,8 @@ pub struct ConfigStore {
     root: PathBuf,
     saving: Arc<Mutex<()>>,
     clock: Clock,
-    /// The git repository a run is committed to (#163), if one is named.
-    git: Arc<Mutex<Option<PathBuf>>>,
+    /// The git repositories runs are committed to (#163), by workspace.
+    git: Arc<Mutex<GitRepositories>>,
     /// Held while a run is written and committed there.
     git_running: Arc<Mutex<()>>,
     /// How long one `git` call may take (#163).
@@ -582,6 +623,7 @@ impl ConfigStore {
         let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut now = (self.clock.0)();
+        let mut shrunk = None;
         if let Some((latest, at)) = version_entries(&folder)?.into_iter().next() {
             // A clock set back never puts a new version before the newest.
             now = now.max(at);
@@ -594,6 +636,7 @@ impl ConfigStore {
                 let _ = crate::private::write(&folder.join(UNCHANGED_NOTE), stamp_of(now));
                 return Ok(SaveOutcome::Unchanged { version: latest });
             }
+            shrunk = Shrunk::between(&kept, text);
         }
         crate::private::make_folders(&folder).map_err(io_error(&folder))?;
         let stamp = stamp_of(now);
@@ -618,15 +661,18 @@ impl ConfigStore {
             }
             _ => {}
         }
-        Ok(SaveOutcome::Saved { version })
+        Ok(SaveOutcome::Saved { version, shrunk })
     }
 
     /// Removes the versions of `host` that `retention` no longer keeps:
-    /// those beyond the newest `keep_versions`, and those saved more than
-    /// `keep_days` days before now, never the newest, and nothing at all
-    /// for a retention that keeps everything. Only files named like a
-    /// version are considered. A backup calls it after keeping a version,
-    /// with only the retention the user approved
+    /// those beyond the newest `keep_versions`, and those that stopped being
+    /// the host's configuration (the next version was saved) more than
+    /// `keep_days` days before now; never the newest, and nothing at all
+    /// for a retention that keeps everything. The version just before the
+    /// newest never goes for its age, only for the number of versions: it
+    /// is what the last change is compared with (#530). Only files named
+    /// like a version are considered. A backup calls it after keeping a
+    /// version, with only the retention the user approved
     /// ([`crate::approvals::Approvals::allowed_retention`], #357).
     ///
     /// Deleting by age is held (nothing removed for `keep_days`, said in
@@ -741,14 +787,20 @@ impl ConfigStore {
             .collect();
         let mut by_count = Vec::new();
         let mut by_age = Vec::new();
-        for (place, (id, at)) in named.iter().enumerate().skip(1) {
+        for (place, pair) in (1..).zip(named.windows(2)) {
+            // A version's age counts from when the next one replaced it, not
+            // from when it was saved: until then it was the configuration.
+            let [(_, replaced), (id, _)] = pair else {
+                continue;
+            };
             let too_many = retention
                 .keep_versions
                 .is_some_and(|keep| place >= keep.max(1) as usize);
-            let too_old = retention.keep_days.is_some_and(|days| {
-                now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
-                    .is_some_and(|cutoff| *at < cutoff)
-            });
+            let too_old = place > 1
+                && retention.keep_days.is_some_and(|days| {
+                    now.checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                        .is_some_and(|cutoff| *replaced < cutoff)
+                });
             if too_many {
                 by_count.push(id.clone());
             } else if too_old {

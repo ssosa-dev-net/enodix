@@ -6,9 +6,10 @@
 //! (and again when it changes), a remembered certificate a CA file cannot
 //! override, CA files on network shares or out of the workspace, a device
 //! that speaks only TLS 1.1, a plain telnet port, and the way through a
-//! jump host. Observed as a user
-//! would: the question asked, the state reached, the reason given, and
-//! whether the device ever finished a handshake.
+//! jump host, the certificates and settings of old devices (#498), and
+//! pastes into a device that is slow to read (#539).
+//! Observed as a user would: the question asked, the state reached, the
+//! reason given, and whether the device ever finished a handshake.
 
 mod support;
 
@@ -29,9 +30,10 @@ use enodix_core::workspace::{HostId, Workspace};
 use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::tls::{
-    self_signed, self_signed_expired, tls_1_1_server_hello, Authority, Identity, DEVICE_NAMES,
+    handshake_failure_alert, self_signed, self_signed_expired, tls_1_1_server_hello, Authority,
+    Identity, RsaDevice, StalledDevice, DEVICE_NAMES,
 };
-use support::{next_host_key_question, next_state, output_ending_with, TestSshServer};
+use support::{next_host_key_question, next_state, output_ending_with, TestSshServer, WAIT};
 use tempfile::TempDir;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
@@ -119,6 +121,16 @@ async fn refused(manager: &SessionManager, target: TelnetTarget) -> OpenError {
         SessionState::Closed(CloseReason::Failed(error)) => error,
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+async fn wait_until(done: impl Fn() -> bool, what: &str) {
+    tokio::time::timeout(WAIT, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 async fn close(manager: &SessionManager, id: SessionId, events: &mut SessionEvents) {
@@ -214,6 +226,31 @@ async fn a_certificate_for_another_name_is_refused_without_a_question() {
         ))
     );
     assert_eq!(server.handshakes(), 0);
+}
+
+/// The names in a certificate no device is reached by are left out, not
+/// shown as the library writes them (#498).
+#[tokio::test]
+async fn an_email_address_in_a_certificate_for_another_name_is_left_out() {
+    let root = Authority::new("enodix test root");
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, _) = manager_approving(&[&ca_file]);
+    for (names, shown) in [
+        (&["device.example"][..], "device.example"),
+        (&[][..], "no name or address"),
+    ] {
+        let device = root.device_with_email(names, "admin@device.example");
+        let server = TestTelnetServer::start_tls(device.acceptor()).await;
+        assert_eq!(
+            refused(&manager, tls_target(&server, Some(&ca_file))).await,
+            OpenError::Tls(format!(
+                "the device's certificate is not valid (it is for {shown}, not 127.0.0.1), checked against the CA file {}",
+                ca_file.display()
+            ))
+        );
+    }
 }
 
 #[tokio::test]
@@ -435,7 +472,100 @@ async fn a_device_that_speaks_only_tls_1_1_is_refused() {
     assert_eq!(
         refused(&manager, target).await,
         OpenError::Tls(
-            "the device does not offer TLS 1.2 or newer, and older versions are refused".into()
+            "the device does not offer TLS 1.2 or newer, and older versions are refused. Update \
+             the device or its TLS settings, or use its SSH port if it has one"
+                .into()
+        )
+    );
+}
+
+/// A device certificate as `openssl req -x509` makes it, with a key of a
+/// size in use today: asked about in plain words, trusted, connected (#498).
+#[tokio::test]
+async fn a_2048_bit_rsa_certificate_is_asked_about_in_plain_words_and_connects() {
+    let device = RsaDevice::new(2048, &DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let (manager, _) = manager();
+
+    let (id, mut events) = open(&manager, tls_target(&server, None));
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = next_host_key_question(&mut events).await;
+    assert_eq!(question.key.fingerprint, device.fingerprint());
+    assert_eq!(
+        question.tls.as_deref(),
+        Some(
+            "it is self-signed, or signed by a certificate authority this computer does not \
+             trust; also, it is marked as a certificate authority's own certificate"
+        )
+    );
+    manager
+        .decide_host_key(id, HostKeyDecision::TrustAndRemember)
+        .unwrap();
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    output_ending_with(&mut events, USERNAME_PROMPT).await;
+    close(&manager, id, &mut events).await;
+}
+
+/// A key too small to check a signature with fails whatever the user
+/// answers: refused without a question, also for a certificate remembered
+/// before the app looked at the key (#498). Another certificate than the
+/// one remembered is a changed one first.
+#[tokio::test]
+async fn a_1024_bit_rsa_certificate_is_refused_without_a_question() {
+    let device = RsaDevice::new(1024, &DEVICE_NAMES);
+    let server = TestTelnetServer::start_tls(device.acceptor()).await;
+    let (manager, known_hosts) = manager();
+    let too_small = OpenError::Tls(
+        "this device's certificate has a 1024-bit RSA key, and the app needs 2048 bits or more. \
+         Give the device a new certificate, or use its SSH port if it has one"
+            .into(),
+    );
+    assert_eq!(
+        refused(&manager, tls_target(&server, None)).await,
+        too_small
+    );
+
+    let remember = |fingerprint: &str| {
+        let fingerprint = CertificateFingerprint::parse(fingerprint).unwrap();
+        known_hosts
+            .remember_certificate("127.0.0.1", server.port(), &fingerprint)
+            .unwrap();
+    };
+    remember(&device.fingerprint());
+    assert_eq!(
+        refused(&manager, tls_target(&server, None)).await,
+        too_small
+    );
+
+    let before = self_signed(&DEVICE_NAMES).fingerprint();
+    remember(&before);
+    assert_eq!(
+        refused(&manager, tls_target(&server, None)).await,
+        OpenError::CertificateChanged {
+            host: "127.0.0.1".into(),
+            port: server.port(),
+            stored: before,
+            presented: device.fingerprint(),
+        }
+    );
+    assert_eq!(server.handshakes(), 0);
+}
+
+#[tokio::test]
+async fn a_device_with_only_old_tls_settings_is_refused_with_what_to_do() {
+    let device = RawDevice::sending(vec![(Duration::ZERO, handshake_failure_alert())]).await;
+    let (manager, _) = manager();
+    let target = TelnetTarget {
+        tls: Some(TelnetTls::default()),
+        ..device.telnet_target()
+    };
+    assert_eq!(
+        refused(&manager, target).await,
+        OpenError::Tls(
+            "the device and the app have no TLS settings in common. The device may offer only \
+             old ones (RSA key exchange, TLS 1.0 or 1.1), or have a kind of certificate key the \
+             app cannot use. Update the device or its TLS settings, or use its SSH port if it has one"
+                .into()
         )
     );
 }
@@ -448,9 +578,9 @@ async fn a_plain_telnet_port_is_not_taken_for_tls() {
     let OpenError::Tls(reason) = error else {
         panic!("expected a TLS failure, got {error:?}");
     };
-    assert!(
-        reason.starts_with("the device does not answer in TLS (a plain telnet port?)"),
-        "{reason}"
+    assert_eq!(
+        reason,
+        "the device does not answer in TLS (a plain telnet port?)"
     );
 }
 
@@ -803,4 +933,51 @@ fn remembered_certificates_are_kept_in_their_own_file() {
     // changed certificate.
     fs::write(&file, "# kept\n[console1.lab]:992 SHA256:not-a-hash\n").unwrap();
     assert!(again.trusted_certificate("console1.lab", 992).is_err());
+}
+
+/// Pastes into a device that starts to read only once the connection is
+/// full: all of each paste arrives without a further key (#539). Of several
+/// lengths, as how much the connection holds differs between systems.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_paste_into_a_slow_device_arrives_without_another_key() {
+    let root = Authority::new("enodix test root");
+    let identity = root.device(&DEVICE_NAMES, &[]);
+    let temp = TempDir::new().unwrap();
+    let ca_file = temp.path().join("root.pem");
+    root.write_to(&ca_file);
+    let (manager, _, _) = manager_approving(&[&ca_file]);
+    let plain = RawDevice::sending(Vec::new()).await;
+
+    let mut pastes = Vec::new();
+    for length in (1..=16).map(|step| step * 32 * 1024) {
+        let device = StalledDevice::start(identity.acceptor()).await;
+        let target = TelnetTarget {
+            port: device.port(),
+            tls: Some(TelnetTls {
+                ca_file: Some(ca_file.clone()),
+            }),
+            ..plain.telnet_target()
+        };
+        let (id, mut events) = open(&manager, target);
+        assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+        assert_eq!(next_state(&mut events).await, SessionState::Connected);
+        let text: Vec<u8> = (b'a'..=b'z').cycle().take(length).collect();
+        manager.write(id, text.clone()).unwrap();
+        pastes.push((device, id, events, text));
+    }
+    // Time for the pastes to fill their connections.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (device, ..) in &pastes {
+        device.let_go();
+    }
+    for (device, id, mut events, text) in pastes {
+        // After the session's opening offers (nine bytes).
+        wait_until(
+            || device.received().len() >= text.len() + 9,
+            &format!("the end of a paste of {} bytes", text.len()),
+        )
+        .await;
+        assert!(device.received()[9..] == text, "the paste arrived altered");
+        close(&manager, id, &mut events).await;
+    }
 }

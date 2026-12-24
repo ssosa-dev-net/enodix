@@ -136,6 +136,13 @@ lower case>`. The credential's secret is the profile (or the secret) as
 JSON, passwords included. You can see the entries under **Control Panel,
 Credential Manager, Windows Credentials**.
 
+A copy of the app with a data folder of its own (`ENODIX_DATA_DIR`) names its
+entries `<identifier>.data-<id>:...` and `<identifier>.data-<id>.secret:...`
+in the same way. The id is random and written in `keychain-names.json` in
+that folder, which holds no login. It keeps copies from changing or removing
+each other's logins; it does not keep them secret from each other, as any
+program running as you can read every entry.
+
 They are stored for your account on this computer only: they do not roam
 to other computers with a roaming profile. Windows protects them with your
 logon, so another Windows user cannot read them, but any program running
@@ -192,7 +199,9 @@ app wrote), and
 those of the former names, `dev.enodix.app`
 (up to 0.8.1) and the `dev.enodix` of test builds that were never
 released, named the same way; the uninstaller runs it when you tick its
-data box. It looks again after removing, and fails if an entry is still
+data box. The entries of a data folder of its own stay: with
+`ENODIX_DATA_DIR` set to that folder the command removes those, and only
+those, or nothing if the folder has none. It looks again after removing, and fails if an entry is still
 there after a few seconds of trying. Without `--yes` it only says how many
 entries it would remove, and removes nothing.
 
@@ -252,7 +261,9 @@ name.
 ### The vault (if you turn it on)
 
 **Preferences, Security** turns the vault on. The app then moves every
-profile and secret out of Credential Manager into one file,
+profile and secret of its own (not those of a copy with another data folder,
+unless you ask for the installed app's in the form) out of Credential Manager
+into one file,
 `<data folder>\credentials.vault`, and deletes them from Credential
 Manager once the file has been read back and compared; then it lists
 Credential Manager again, and if anything is still there it puts back what
@@ -617,10 +628,13 @@ readable by anyone who can read your files:
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
+| Uploads that failed their checksum, or are being checked, under their own name on a device | `<data folder>\failed_uploads` and its `.lock` | No (addresses, paths, sizes and times) |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
-| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins | `<data folder>\login-places.json` | No (addresses, folders, secret names) |
+| Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
+| In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
 | Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
+| The names of a data folder's own logins in the keychain (an id, the folder, the workspaces used in it before it got them, a hash for each computer and user whose keychain has them) | `<data folder>\keychain-names.json` and its `.lock`, only in a data folder given with `ENODIX_DATA_DIR` | No (it holds no login) |
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
 | The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (snippet names, operators, hosts, line counts and digests; not the text sent)   |
 | Files opened from a device in the Files tab's editor | `<local folder>\edit`, removed at a later start | No                         |
@@ -651,6 +665,10 @@ one are theirs to judge: the check names what they say of the older logs
 ([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
 Job results and config backups have no such chain.
 
+Job results stay until you delete them. **Delete job runs after** in
+Preferences deletes old ones by age
+([Deleting old runs](guide/jobs.md#deleting-old-runs)). It is off as it starts.
+
 Telnet and raw TCP send everything, passwords included, in the clear. Such
 a session is marked unencrypted in its header, and such a host in a job's
 pre-flight, unless the host has **Telnet over TLS** on (see below).
@@ -663,6 +681,9 @@ offer it (port 992 unless the host sets one). How the device is checked:
 - TLS 1.2 or 1.3 only, through rustls with the same `ring` provider as the
   update check. A device that offers only TLS 1.1 or older is refused, with
   that reason. There is no setting to allow older versions.
+- A certificate with an RSA key under 2048 bits is refused before you are
+  asked anything, also one you trusted before: its signatures cannot be
+  checked.
 - The device's certificate must lead to a certificate authority this
   computer trusts (the system's store: the Windows certificate store, or on
   Linux the system's CA bundle) and be for the host's address as written in
@@ -786,6 +807,12 @@ The app, not the script, decides what the agent gives out:
 - A job's process that asks without its token (a script can drop the
   variable) gets the same as with it, never more: the app recognises the
   job's processes by the job object or process group, not by the token.
+- On Linux and macOS a script runs for a moment before the app knows its
+  processes. Any program that asks in that moment waits until the app knows
+  them, for at most 5 seconds, unless it belongs to a job that was running
+  already. If they are still not known then, the request is refused, even
+  with an earlier yes of yours, and you are not asked about it. On Windows
+  the app knows a script's processes before they run.
 - A program that asks without a token from outside every job, such as
   `enodix-cli` or a Nornir script you run from a terminal, gets nothing
   until you say yes. The app asks first, in a card at the top right of
@@ -944,6 +971,30 @@ list is in memory only and is gone when the app closes. What it cannot be
 kept from: a program running as you can drive
 the window and answer the card itself (see below), and a script you grant a
 session can do there anything you could type, within the checks above.
+
+## What a config backup runs in your git repository
+
+With a [config git store](guide/config-backups.md#keep-a-copy-in-a-git-repository)
+set in Preferences, every config backup runs the system's `git` as you, and
+commits when a file changed. `git` runs that repository's hooks: most of them
+at the commit, a few at every backup. A hook is a program: it runs with
+everything you can do. This also holds for a backup on login, and for one
+started by a schedule with nobody there. The app does not show you the hooks
+or ask about them. The repository's own `.git/config` can name programs for
+`git` to run as well, such as a filter or a signing program.
+
+So whoever can write to the repository's `.git` folder decides what runs as
+you at the next backup. Hooks do not come with a clone or a pull, and `git` by
+default refuses a repository that belongs to another user. A pull can still
+change what runs if you pointed `core.hooksPath` at a folder inside the
+repository, or if a hook of yours runs a script or reads settings kept in it.
+Otherwise, what is left is a repository of yours in a folder that others can
+write to.
+
+**Use a repository that only you can write to**, on this computer and not in a
+shared or synced folder, and share it with `git push`. The app leaves hooks on
+because they are useful here: one that looks for secrets before each commit is
+a good second check beside [masking](guide/config-backups.md#mask-secrets).
 
 ## The paste question
 
@@ -1549,8 +1600,8 @@ the server works only on the kinds of network you allow.
 ### The SFTP server
 
 The second server the app can open to the network (#137), for devices that
-copy a file over SFTP (`copy sftp: flash:`; `scp` is not served)
-([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
+copy a file over SFTP (`copy sftp: flash:`; the older `scp`, which runs a command,
+is not served) ([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
 It is started, limited and stopped as the TFTP server is: off until you
 click **Start** in its panel, which only the palette's **SFTP server** and
 the status line open (no workspace file, job, script or `enodix-cli`
@@ -1573,8 +1624,9 @@ has open, and its connection is then closed, within a few seconds. Then:
   file or the log, and go with the server; they are not your logins or
   any profile's. Only a password login is taken: no public key, no
   keyboard-interactive, no certificate, no agent. A wrong login is
-  answered after a second, a connection may try 3 times, and an address
-  that fails 10 times is refused until the server stops.
+  answered after a second, a connection may try 3 passwords (and ask at
+  most 10 times to log in, in whatever way), and an address that fails 10
+  times is refused until the server stops.
 - **Host keys.** Each start makes its own host keys (Ed25519, ECDSA P-256
   and RSA 2048), held in memory only and never your SSH keys or the
   app's. The panel shows their SHA-256 fingerprints, to compare with what
@@ -1583,13 +1635,15 @@ has open, and its connection is then closed, within a few seconds. Then:
   The algorithms are russh's defaults (no SHA-1 key exchange, no CBC), so
   a device that only speaks legacy SSH cannot connect.
 - **Only SFTP.** The `sftp` subsystem is the only thing served: a shell,
-  a command (so `scp` too), a terminal, an environment variable, X11,
-  agent forwarding and every port forward, either way, are refused and
-  logged. A connection may have 2 SFTP channels open at once.
+  a command (so `scp` too, unless it copies over SFTP, as OpenSSH's does
+  since version 9), a terminal, an environment variable, X11, agent
+  forwarding and every port forward, either way, are refused and logged.
+  A connection may have 2 SFTP channels open at once.
 - **Read only** unless you tick **Let devices send new files**. Then a
   device may only create a file, never replace, rename, remove or change
-  one, nor make or remove a folder or a link: the same rules as the TFTP
-  server (a free name `name (2)`, written as `<name>.enodix-partial` and
+  one (setting the size an open upload has already changes nothing, and is
+  answered as done), nor make or remove a folder or a link: the same rules
+  as the TFTP server (a free name `name (2)`, written as `<name>.enodix-partial` and
   named once whole, at most 64 MB each and 1 GB and 200 files in all,
   only with room on the disk, partial files removed on failure, stop and
   quit, those of a killed run listed and never deleted).
@@ -1884,9 +1938,16 @@ app, installed with `pip --no-index` (no network). Only the libraries you
 tick (Nornir, Netmiko, scrapli, NAPALM), with Nornir's plugin for each and
 what they need, come from the package index, through `pip` with your `pip`
 configuration (its index, its proxy). They are installed at the versions
-the app was tested with (`python/constraints.txt`, shipped with it), from
-ready-made packages only, except pyeapi (NAPALM's), which pip builds from
-its source package. Choosing your own interpreter installs nothing.
+the app was tested with (`python/constraints.txt`, built into it), which
+lists the SHA-256 of each file: `pip` refuses a file with another one, so
+an index or mirror that serves something else under a listed version makes
+the setup fail. Setting the environment up again installs and checks again
+the libraries you tick and what they need; others already there stay as
+they are. Only ready-made packages are installed, so no package's
+build code runs on your computer. pyeapi (NAPALM's) is published as a
+source package only: the app ships a ready-made package of it, made in the
+release build from the published source, and `pip` checks its SHA-256 the
+same way. Choosing your own interpreter installs nothing.
 
 The check of an interpreter and every step of the setup run in a new,
 empty folder of their own, made inside the temp folder with a random name

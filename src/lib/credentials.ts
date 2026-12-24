@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { ManagedSecrets } from "./secretManagers";
 import { visible } from "./visible";
 import type { Protocol } from "./workspace";
+import type { WorkspaceRoot } from "./madeFor";
 
 /** A stored profile, without its secrets. */
 export interface ProfileSummary {
@@ -211,8 +212,12 @@ export function addressChangeText(change: AddressChange): string {
 /** The user confirmed the new addresses they were shown, of the open
  * workspace's host `asked.host` and its jump hosts: their stored logins go
  * there from now on (#93). Refused if the workspace moved one since. */
-export function acceptLoginAddress(asked: AddressChanges) {
+export function acceptLoginAddress(
+  workspace: WorkspaceRoot,
+  asked: AddressChanges,
+) {
   return invoke<void>("login_address_accept", {
+    workspace,
     id: asked.host,
     changes: asked.changes,
   });
@@ -227,8 +232,11 @@ export function loginsWaiting() {
 
 /** The user said yes to the waiting logins `changes` they were shown:
  * each still as shown goes there from now on. Returns those still waiting. */
-export function acceptLogins(changes: AddressChange[]) {
-  return invoke<AddressChange[]>("logins_accept", { changes });
+export function acceptLogins(
+  workspace: WorkspaceRoot,
+  changes: AddressChange[],
+) {
+  return invoke<AddressChange[]>("logins_accept", { workspace, changes });
 }
 
 /** Whether the open workspace's folder may use the credential profiles
@@ -241,8 +249,8 @@ export function folderAccess() {
 }
 
 /** The user said yes: the open workspace's folder may use them (#93). */
-export function approveFolder() {
-  return invoke<void>("workspace_folder_approve");
+export function approveFolder(workspace: WorkspaceRoot) {
+  return invoke<void>("workspace_folder_approve", { workspace });
 }
 
 export function listProfiles() {
@@ -251,15 +259,21 @@ export function listProfiles() {
 
 /** Creates a profile, or changes the one called `previous`. */
 export function saveProfile(
+  workspace: WorkspaceRoot,
   previous: string | null,
   draft: ProfileDraft,
   managed: ManagedSecrets,
 ) {
-  return invoke<ProfilesView>("profile_save", { previous, draft, managed });
+  return invoke<ProfilesView>("profile_save", {
+    workspace,
+    previous,
+    draft,
+    managed,
+  });
 }
 
-export function deleteProfile(name: string) {
-  return invoke<ProfilesView>("profile_delete", { name });
+export function deleteProfile(workspace: WorkspaceRoot, name: string) {
+  return invoke<ProfilesView>("profile_delete", { workspace, name });
 }
 
 /**
@@ -267,12 +281,14 @@ export function deleteProfile(name: string) {
  * value. The value goes to the core and is never sent back.
  */
 export function saveSecret(
+  workspace: WorkspaceRoot,
   name: string,
   value: string,
   replace: boolean,
   proxyLogin = false,
 ) {
   return invoke<ProfilesView>("secret_save", {
+    workspace,
     name,
     value,
     replace,
@@ -284,20 +300,32 @@ export function saveSecret(
  * Marks the secret `name` as a proxy login, or no longer (#344): only a
  * marked secret is sent to the proxy a host's `proxy_login` names it for.
  */
-export function markProxyLogin(name: string, proxyLogin: boolean) {
-  return invoke<ProfilesView>("secret_proxy_login", { name, proxyLogin });
+export function markProxyLogin(
+  workspace: WorkspaceRoot,
+  name: string,
+  proxyLogin: boolean,
+) {
+  return invoke<ProfilesView>("secret_proxy_login", {
+    workspace,
+    name,
+    proxyLogin,
+  });
 }
 
-export function deleteSecret(name: string) {
-  return invoke<ProfilesView>("secret_delete", { name });
+export function deleteSecret(workspace: WorkspaceRoot, name: string) {
+  return invoke<ProfilesView>("secret_delete", { workspace, name });
 }
 
 /**
  * How the host logs in over `protocol`, or over its own protocol setting
  * if none is given.
  */
-export function hostLogin(id: string, protocol: Protocol | null = null) {
-  return invoke<HostLogin>("host_login", { id, protocol });
+export function hostLogin(
+  workspace: WorkspaceRoot,
+  id: string,
+  protocol: Protocol | null = null,
+) {
+  return invoke<HostLogin>("host_login", { workspace, id, protocol });
 }
 
 /** Asks the user for a private key file; null if they cancel. */

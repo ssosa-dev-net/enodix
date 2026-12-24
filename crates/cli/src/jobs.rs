@@ -14,6 +14,12 @@
 //! changed, fails with the reason, and nothing is added to the known
 //! hosts.
 //!
+//! Until one host accepted a credential profile's password, one host at a
+//! time is sent it, and once one refused it the others are not tried
+//! (#488): `--go-on-anyway` tries them. A scheduled run (`--scheduled`) is
+//! not logged in to at all with a profile the job's last run was refused
+//! with, until that is changed or the job was let in by hand.
+//!
 //! `--plan` is a dry run: it prints what would run, with the plan's review
 //! digest, and connects to nothing. `--expect-digest` refuses a run whose
 //! plan has another digest; `--confirm-guarded` (the yes to lines the
@@ -23,7 +29,7 @@
 //! Stdout: a summary, as text or (`--json`) one JSON document; with
 //! `--json` a failure before the summary is a JSON object too
 //! (`{format, error}`). Exit 0 when every host ran and finished, 1 when
-//! one failed or was cancelled (Ctrl+C), the git store failed, or the job
+//! one failed, was not tried or was cancelled (Ctrl+C), the git store failed, or the job
 //! could not start, 2 for the command line, then (#362)
 //! [`NOT_KEPT_STATUS`] when the run could not be kept whole and
 //! [`SKIPPED_STATUS`] when hosts were left out (unless `--allow-skipped`),
@@ -37,6 +43,7 @@ use enodix_core::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use enodix_core::credentials::{LoginPlaces, Profiles};
 use enodix_core::data_folders;
 use enodix_core::inventory::Limit;
+use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     self, HostState, JobOptions, JobPlan, JobStep, JobTarget, SkipReason, SkippedHost, StartError,
@@ -45,8 +52,8 @@ use enodix_core::job::{
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
 use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
-use enodix_core::session::SessionManager;
-use enodix_core::workspace::{HostId, Workspace};
+use enodix_core::session::{LoginMethods, SessionManager};
+use enodix_core::workspace::{HostId, Workspace, JOBS_FILE};
 use serde::Serialize;
 
 use crate::credentials::{
@@ -79,6 +86,9 @@ struct Switches {
     json: bool,
     plan: bool,
     allow_skipped: bool,
+    /// Every host is logged in to, also after one refused the password
+    /// (#488).
+    go_on_anyway: bool,
     expect: Option<String>,
     /// The schedule that started the run (#329).
     scheduled: Option<String>,
@@ -90,6 +100,7 @@ const JSON: &str = "--json";
 const PLAN: &str = "--plan";
 const EXPECT: &str = "--expect-digest";
 const ALLOW_SKIPPED: &str = "--allow-skipped";
+const GO_ON_ANYWAY: &str = "--go-on-anyway";
 const SCHEDULED: &str = "--scheduled";
 
 /// `run <workspace> <saved job> [limit] [switches]`.
@@ -101,14 +112,26 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             root,
             &switches,
             Some(name),
-            |workspace| match job::saved_job_within(workspace, name, &limit) {
-                Ok((target, job)) => Ok((target, job.step.clone())),
-                // Its snippet, folder or filter gone, the saved job still
-                // says what it would have run; gone itself, it does not.
-                Err(error) => {
-                    let job = workspace.saved_job(name).ok_or_else(|| error.to_string())?;
-                    let target = limit_target(&limit).unwrap_or_else(|| job.target.clone());
-                    Ok((target, job.step.clone()))
+            |workspace| {
+                if let Ok((target, job)) = job::saved_job_within(workspace, name, &limit) {
+                    return (target, job.step.clone());
+                }
+                let limit = limit_target(&limit);
+                match workspace.saved_job(name) {
+                    // Its snippet, folder or filter gone, the saved job
+                    // still says what it would have run.
+                    Some(job) => (
+                        limit.unwrap_or_else(|| job.target.clone()),
+                        job.step.clone(),
+                    ),
+                    // Gone itself, only its name and the limit are known
+                    // (#532).
+                    None => (
+                        limit.unwrap_or(JobTarget::Hosts { ids: Vec::new() }),
+                        JobStep::GoneJob {
+                            name: name.trim().to_string(),
+                        },
+                    ),
                 }
             },
             |workspace, profiles, allowed| {
@@ -139,7 +162,7 @@ pub fn backup(args: &[String]) -> Result<(), Failure> {
                     .unwrap_or(JobTarget::Folder {
                         path: String::new(),
                     });
-                Ok((target, JobStep::ConfigBackup))
+                (target, JobStep::ConfigBackup)
             },
             |workspace, profiles, allowed| {
                 let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
@@ -226,6 +249,7 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             JSON => &mut switches.json,
             PLAN => &mut switches.plan,
             ALLOW_SKIPPED => &mut switches.allow_skipped,
+            GO_ON_ANYWAY => &mut switches.go_on_anyway,
             _ => {
                 rest.push(arg.clone());
                 continue;
@@ -248,6 +272,12 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
         if switches.plan {
             return Err(Failure::Usage(format!(
                 "{SCHEDULED} is for a run a schedule starts, not for {PLAN}"
+            )));
+        }
+        if switches.go_on_anyway {
+            return Err(Failure::Usage(format!(
+                "{GO_ON_ANYWAY} is for a run somebody watches, not with {SCHEDULED}: a wrong \
+                 password sent to every host each night locks the account"
             )));
         }
         if switches.expect.is_none() {
@@ -301,6 +331,9 @@ struct PlanShown {
     /// `JobPlan::review_digest`: give it to `--expect-digest`.
     #[serde(rename = "digest")]
     digest: String,
+    /// How many hosts run at once (#504): part of the digest.
+    #[serde(rename = "parallel")]
+    parallel: usize,
     /// The hosts that would run, with what each would be sent.
     #[serde(rename = "hosts")]
     hosts: Vec<PlannedShown>,
@@ -425,13 +458,12 @@ struct SkippedShown {
 /// cannot have them, its plan is not the one expected, or it cannot be
 /// planned or started, it keeps a run that did not run, saying why, with
 /// the target and step of the plan or, before there is one, those
-/// `intended` names (no login read for them; an error when even those are
-/// not known: a saved job that is gone).
+/// `intended` names (no login read for them).
 fn unattended(
     root: &str,
     switches: &Switches,
     job: Option<&str>,
-    intended: impl FnOnce(&Workspace) -> Result<(JobTarget, JobStep), String>,
+    intended: impl FnOnce(&Workspace) -> (JobTarget, JobStep),
     plan: impl FnOnce(&Workspace, &Profiles<'_>, &Unattended) -> Result<(JobTarget, JobPlan), String>,
 ) -> Result<Done, Failure> {
     // Running jobs from a script job would reach past its hosts.
@@ -473,6 +505,15 @@ fn unattended(
     if let Some(schedule) = &switches.scheduled {
         runs = runs.with_schedule(schedule);
     }
+    // The runs older than the app's preference keeps go here too: a
+    // schedule adds runs whether or not the app is ever opened (#510).
+    if !switches.plan {
+        let known = KnownJobs::of(&workspace);
+        let old = runs.delete_older_than(preferences.run_keep_days, known.as_ref());
+        for error in old.failed {
+            eprintln!("{NAME}: warning: an old job run could not be deleted: {error}");
+        }
+    }
     // A scheduled run that cannot run is kept, saying why (#329).
     let not_run = |target: JobTarget,
                    step: JobStep,
@@ -508,9 +549,7 @@ fn unattended(
         match open_store_unasked(&settings) {
             Ok(store) => store,
             Err(reason) => {
-                let (target, step) = intended(&workspace).map_err(|unknown| {
-                    Failure::Error(format!("{reason}; and {unknown}, so nothing is kept"))
-                })?;
+                let (target, step) = intended(&workspace);
                 return not_run(target, step, None, Vec::new(), reason);
             }
         }
@@ -519,7 +558,8 @@ fn unattended(
     };
     // The run's hosts behind one jump host share one login to it (#125),
     // unless the app's preference is not to.
-    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings));
+    let manager = SessionManager::new(KnownHosts::in_data_folder(&settings))
+        .with_login_methods(LoginMethods::in_data_folder(&settings));
     let jumps = manager.shared_jumps();
     jumps.set_sharing(preferences.jump_sharing());
     let profiles = Profiles::new(store.store(), &workspace)
@@ -537,17 +577,14 @@ fn unattended(
     };
     let (target, planned) = match plan(&workspace, &profiles, &allowed) {
         Ok(planned) => planned,
-        // A scheduled run keeps what it would have run when it still can
-        // say what that was (not for a saved job that is gone).
+        // A scheduled run keeps what it would have run.
         Err(error) if switches.scheduled.is_some() => {
-            let reason = format!("it could not be planned: {error}");
-            return match intended(&workspace) {
-                Ok((target, step)) => not_run(target, step, None, Vec::new(), reason),
-                Err(_) => Err(Failure::Error(format!(
-                    "{error}; nothing is kept with the app's runs, as what it would have run is \
-                     not known"
-                ))),
+            let (target, step) = intended(&workspace);
+            let reason = match &step {
+                JobStep::GoneJob { name } => gone_job(name),
+                _ => format!("it could not be planned: {error}"),
             };
+            return not_run(target, step, None, Vec::new(), reason);
         }
         Err(error) => return Err(Failure::Error(error)),
     };
@@ -588,6 +625,7 @@ fn unattended(
             step: planned.step.clone(),
             target,
             digest,
+            parallel: planned.default_parallel,
             hosts: planned
                 .hosts
                 .iter()
@@ -644,13 +682,23 @@ fn unattended(
     };
 
     let configs = ConfigStore::new(folders.configs.clone());
-    let repository = preferences.config_git_repository.trim();
-    configs.set_git_repository((!repository.is_empty()).then(|| repository.into()));
+    configs.set_git_repositories(preferences.git_repositories());
     configs.set_git_masking(preferences.config_git_mask_secrets);
+    // A schedule does not send the password again that a host refused in the
+    // job's last run: started by hand, it does (#488).
+    let held_logins = if switches.scheduled.is_some() {
+        let logins = planned.login_profiles();
+        let changed = |profile: &str| profiles.changed_at(profile);
+        runs.held_logins(&id, &target, &planned.step, &logins, changed)
+    } else {
+        Vec::new()
+    };
     let options = JobOptions {
         parallel: planned.default_parallel,
         configs: Some(configs),
         approvals: Approvals::in_data_folder(&settings),
+        go_on_anyway: switches.go_on_anyway,
+        held_logins,
         ..JobOptions::default()
     };
     wait_for_operator();
@@ -760,6 +808,15 @@ fn logins_not_read(skipped: &[SkippedHost]) -> Option<String> {
         some_of(&names),
         errors.join("; ")
     ))
+}
+
+/// Why a scheduled run did not run when the workspace has no saved job
+/// called `name` (#532), and what to do about it.
+fn gone_job(name: &str) -> String {
+    format!(
+        "the workspace has no saved job {name:?} now: it was renamed or deleted, or its entry in \
+         {JOBS_FILE} cannot be read; put it back, or set the schedule again for another job"
+    )
 }
 
 /// The hosts left out and why, for a reason kept with a run.
@@ -882,9 +939,10 @@ fn report_plan(plan: PlanShown, what: &str, switches: &Switches) -> Result<(), F
         print(&json)?;
     } else {
         let mut out = format!(
-            "Would run {what} on {} host{} (nothing was connected to):\n",
+            "Would run {what} on {} host{}, {} at a time (nothing was connected to):\n",
             plan.hosts.len(),
-            plural(plan.hosts.len())
+            plural(plan.hosts.len()),
+            plan.parallel
         );
         for host in &plan.hosts {
             out.push_str(&line("would run", &host.name, &host.id, &host.address));
@@ -944,7 +1002,11 @@ fn text(summary: &Summary, what: &str) -> String {
             HostState::Done => (
                 "done",
                 match &host.backup {
-                    Some(SaveOutcome::Saved { version }) => format!("saved as {version}"),
+                    Some(SaveOutcome::Saved {
+                        version,
+                        shrunk: Some(shrunk),
+                    }) => format!("saved as {version}, {shrunk}"),
+                    Some(SaveOutcome::Saved { version, .. }) => format!("saved as {version}"),
                     Some(SaveOutcome::Unchanged { version }) => {
                         format!("unchanged since {version}")
                     }
@@ -953,6 +1015,7 @@ fn text(summary: &Summary, what: &str) -> String {
             ),
             HostState::AlreadyThere => ("done", "already there".to_string()),
             HostState::Failed { reason } => ("failed", reason.clone()),
+            HostState::NotTried { reason } => ("not tried", reason.clone()),
             HostState::Cancelled => ("cancelled", String::new()),
             _ => ("unfinished", String::new()),
         };
@@ -968,6 +1031,13 @@ fn text(summary: &Summary, what: &str) -> String {
     }
     if let Some(git) = &summary.git {
         out.push_str(&format!("{}\n", git.summary()));
+    }
+    let not_tried = |host: &HostShown| matches!(host.state, HostState::NotTried { .. });
+    if summary.schedule.is_none() && summary.hosts.iter().any(not_tried) {
+        out.push_str(&format!(
+            "Hosts were not tried, so that a wrong password does not lock the account: if it is \
+             right for them, {GO_ON_ANYWAY} logs in to every host.\n"
+        ));
     }
     let left_out = |kind: fn(&SkipReason) -> bool| summary.skipped.iter().any(|s| kind(&s.reason));
     if left_out(|reason| matches!(reason, SkipReason::Production)) {

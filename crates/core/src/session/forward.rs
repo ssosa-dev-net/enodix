@@ -31,16 +31,18 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::ssh::DeviceConnection;
-use crate::tunnel::{pump, DEFAULT_BUFFER_LIMIT};
+use super::unread::{Unread, UnreadLimits};
+use crate::tunnel::pump;
 
 /// A port forward, as a host's settings define it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,6 +365,10 @@ pub struct ForwardStatus {
 pub enum ForwardState {
     /// Programs connect to `address` at `port` (the one taken, for port 0).
     Listening { address: String, port: u16 },
+    /// A remote forward the device was asked for and has not answered yet
+    /// (#528). It listens, or fails, at the latest a connect timeout after
+    /// it was asked for.
+    Waiting,
     /// It could not listen (the port is taken, say), and why.
     Failed { reason: String },
     /// The user stopped it; on a connection without a terminal, also one
@@ -374,6 +380,12 @@ impl ForwardStatus {
     /// Whether programs can connect to it now.
     pub fn is_listening(&self) -> bool {
         matches!(self.state, ForwardState::Listening { .. })
+    }
+
+    /// Whether it listens, or the device was asked to and has yet to answer:
+    /// there is nothing to open.
+    pub(super) fn is_opened(&self) -> bool {
+        self.is_listening() || self.state == ForwardState::Waiting
     }
 }
 
@@ -397,6 +409,9 @@ pub(super) struct Forwards {
     /// each forward is reported as it opens (a tab follows them, #126),
     /// not all of them once the last one has.
     counting: bool,
+    /// What waits unread over all the connections its forwards carry
+    /// ([`UnreadLimits::total`]).
+    unread: Arc<AtomicUsize>,
 }
 
 /// What starting a connection's forwards needs besides the connection.
@@ -435,20 +450,33 @@ struct Inner {
 struct Requested {
     forward: PortForward,
     /// The port the device listens on: the one asked for, or the one it
-    /// picked for port 0 (0 until it said which).
+    /// picked for port 0. 0 until it said which, and until it is asked:
+    /// no channel counts as this forward's before.
     port: u32,
     /// Where its channels go to be carried, each with its place among the
     /// [`REMOTE_CONNECTIONS_MAX`] it may carry at once.
     channels: mpsc::UnboundedSender<(Forwarded, OwnedSemaphorePermit)>,
     /// Its places for connections (#349).
     places: Arc<Semaphore>,
+    /// Closed once the device has answered, or its time is over.
+    answered: watch::Receiver<()>,
 }
 
 /// The most connections one remote forward carries at once (#349): each is
-/// a task, a socket to its service and up to [`DEFAULT_BUFFER_LIMIT`] of
-/// the device's bytes, and the device decides how many it opens. Further
+/// a task, a socket to its service and the device's bytes that wait for it
+/// ([`remote_unread`]), and the device decides how many it opens. Further
 /// channels are refused until one ends.
 pub const REMOTE_CONNECTIONS_MAX: usize = 16;
+
+/// How much of a remote forward's connection may wait unread: less than of
+/// the others before one that is not read ends, as the device decides how
+/// many there are and what they carry.
+fn remote_unread() -> UnreadLimits {
+    UnreadLimits {
+        limit: 8 * 1024 * 1024,
+        ..UnreadLimits::default()
+    }
+}
 
 /// A `forwarded-tcpip` channel the device opened, not yet answered.
 pub(super) struct Forwarded {
@@ -463,6 +491,7 @@ impl Forwards {
         Self {
             inner: Mutex::default(),
             counting: true,
+            unread: Arc::default(),
         }
     }
 
@@ -515,18 +544,25 @@ impl Forwards {
 
     /// Opens the forwards of `opening` (all but its `closed` ones), once
     /// [`Self::list`]ed; reports them all once, then on every change. If
-    /// [`Self::counting`], each is reported as it opens: the device may
-    /// take a connect timeout to answer for a remote one. A remote one is
+    /// [`Self::counting`], each is reported as it opens. A remote one is
     /// requested only with its target's address; one whose lookup failed is
     /// reported failed.
+    ///
+    /// The local and dynamic ones come first and listen once this returns.
+    /// The remote ones are only asked for by then, all at the same time (but
+    /// see [`Self::request`]): each is [`ForwardState::Waiting`] until the
+    /// device answers, which may take it a connect timeout and holds up
+    /// nothing else (#528).
     ///
     /// Dropped halfway, what listens already is still this one's to end
     /// ([`Self::end`]).
     pub(super) async fn start(self: &Arc<Self>, opening: Opening<'_>) {
-        for forward in opening.forwards {
-            if opening.closed.contains(&forward.name) {
-                continue;
-            }
+        let (remote, here): (Vec<_>, Vec<_>) = opening
+            .forwards
+            .iter()
+            .filter(|forward| !opening.closed.contains(&forward.name))
+            .partition(|forward| forward.is_remote());
+        for forward in here.into_iter().chain(remote) {
             let target = opening
                 .targets
                 .iter()
@@ -542,143 +578,179 @@ impl Forwards {
 
     /// Opens the forward `name`, unless it is open: a remote one with its
     /// `target`, looked up and approved just before. Its state says how it
-    /// went.
+    /// went, or that the device has yet to answer.
     pub(super) async fn open(self: &Arc<Self>, name: &str, target: Option<Target>) {
         let (forward, device) = {
             let inner = self.inner();
             let slot = inner.slots.iter().find(|s| s.status.name == name);
             match (slot, &inner.device) {
-                (Some(slot), Some(device))
-                    if slot.task.is_none() && !slot.status.is_listening() =>
-                {
+                (Some(slot), Some(device)) if slot.task.is_none() && !slot.status.is_opened() => {
                     (slot.forward.clone(), device.clone())
                 }
                 _ => return,
             }
         };
-        let (state, connections, task) = if forward.is_remote() {
+        let opened = if forward.is_remote() {
             match target {
-                Some(Ok(target)) => match self.request(&forward, target, &device).await {
-                    Ok((state, task)) => (state, Some(0), Some(task)),
-                    Err(reason) => (ForwardState::Failed { reason }, None, None),
-                },
-                Some(Err(reason)) => (ForwardState::Failed { reason }, None, None),
-                None => (
-                    ForwardState::Failed {
-                        reason: "its service was not looked up".into(),
-                    },
-                    None,
-                    None,
-                ),
+                Some(Ok(target)) => return self.request(forward, target, device),
+                Some(Err(reason)) => Err(reason),
+                None => Err("its service was not looked up".into()),
             }
         } else {
-            match TcpListener::bind(SocketAddr::new(forward.bind, forward.port)).await {
-                Ok(listener) => {
-                    let local = listener.local_addr().ok();
-                    let state = ForwardState::Listening {
-                        address: local.map_or(forward.bind, |l| l.ip()).to_string(),
-                        port: local.map_or(forward.port, |l| l.port()),
-                    };
-                    let task = tokio::spawn(serve(
-                        listener,
-                        forward.clone(),
-                        device,
-                        Arc::downgrade(self),
-                        self.counting,
-                    ));
-                    (state, self.counting.then_some(0), Some(task))
-                }
-                Err(error) => (
-                    ForwardState::Failed {
-                        reason: format!(
-                            "cannot listen on {}: {}",
-                            SocketAddr::new(forward.bind, forward.port),
-                            listen_failure(&error)
-                        ),
-                    },
-                    None,
-                    None,
-                ),
-            }
+            self.listen(forward, device).await
         };
         let mut inner = self.inner();
         match inner.slots.iter_mut().find(|s| s.status.name == name) {
             Some(slot) => {
-                slot.status.state = state;
-                slot.status.connections = connections;
                 slot.status.last_failure = None;
-                slot.task = task;
+                match opened {
+                    Ok((state, task)) => {
+                        slot.status.state = state;
+                        slot.status.connections = self.counting.then_some(0);
+                        slot.task = Some(task);
+                    }
+                    Err(reason) => {
+                        slot.status.state = ForwardState::Failed { reason };
+                        slot.status.connections = None;
+                    }
+                }
                 Self::report(&inner);
             }
             // The connection ended meanwhile.
             None => {
-                if let Some(task) = task {
+                if let Ok((_, task)) = opened {
                     task.abort();
                 }
             }
         }
     }
 
-    /// Asks the device to listen for the remote forward `forward`, its
-    /// channels accepted from before it answers (one may come right
-    /// after): where it listens and the task carrying its connections, or
-    /// why it does not.
-    async fn request(
+    /// Listens on this computer for the local or dynamic forward `forward`:
+    /// where, and the task that carries its connections, or why it cannot.
+    async fn listen(
         self: &Arc<Self>,
-        forward: &PortForward,
-        target: Vec<SocketAddr>,
-        device: &DeviceConnection,
+        forward: PortForward,
+        device: DeviceConnection,
     ) -> Result<(ForwardState, JoinHandle<()>), String> {
-        let (channels, carried) = mpsc::unbounded_channel();
-        self.inner().requested.push(Requested {
-            forward: forward.clone(),
-            port: u32::from(forward.port),
-            channels,
-            places: Arc::new(Semaphore::new(REMOTE_CONNECTIONS_MAX)),
-        });
-        let address = forward.remote_bind_address();
-        let state = match device
-            .tcpip_forward(&address, u32::from(forward.port))
+        let at = SocketAddr::new(forward.bind, forward.port);
+        let listener = TcpListener::bind(at)
             .await
-        {
-            Ok(port) => {
-                let port = if forward.port == 0 {
-                    port
-                } else {
-                    u32::from(forward.port)
-                };
-                let mut inner = self.inner();
-                if let Some(requested) = inner
-                    .requested
-                    .iter_mut()
-                    .find(|r| r.forward.name == forward.name)
-                {
-                    requested.port = port;
-                }
-                ForwardState::Listening {
-                    address: forward.bind.to_string(),
-                    port: u16::try_from(port).unwrap_or(forward.port),
-                }
-            }
-            Err(reason) => {
-                self.inner()
-                    .requested
-                    .retain(|r| r.forward.name != forward.name);
-                return Err(format!(
-                    "the device would not listen on {} port {}: {reason}",
-                    forward.listen_text(),
-                    forward.port
-                ));
-            }
+            .map_err(|error| format!("cannot listen on {at}: {}", listen_failure(&error)))?;
+        let local = listener.local_addr().unwrap_or(at);
+        let state = ForwardState::Listening {
+            address: local.ip().to_string(),
+            port: local.port(),
         };
-        let task = tokio::spawn(serve_remote(
-            carried,
-            forward.name.clone(),
-            target,
-            device.timeout(),
+        let task = tokio::spawn(serve(
+            listener,
+            forward,
+            device,
             Arc::downgrade(self),
+            self.unread.clone(),
+            self.counting,
         ));
         Ok((state, task))
+    }
+
+    /// Asks the device to listen for the remote forward `forward`, without
+    /// waiting for its answer: the forward's task does, then carries its
+    /// connections. Its channels are accepted from before it answers (one
+    /// may come right after). If one asked for before is for the same port,
+    /// the device is asked only once it has answered for that one: of two,
+    /// the first listed gets the port, however the tasks run.
+    fn request(
+        self: &Arc<Self>,
+        forward: PortForward,
+        target: Vec<SocketAddr>,
+        device: DeviceConnection,
+    ) {
+        let (channels, carried) = mpsc::unbounded_channel();
+        let mut inner = self.inner();
+        let Some(at) = inner
+            .slots
+            .iter()
+            .position(|s| s.status.name == forward.name)
+        else {
+            // The connection ended meanwhile.
+            return;
+        };
+        let before = inner
+            .requested
+            .iter()
+            .rfind(|r| r.forward.port != 0 && r.forward.port == forward.port)
+            .map(|r| r.answered.clone());
+        let (answer, answered) = watch::channel(());
+        inner.requested.push(Requested {
+            forward: forward.clone(),
+            port: if before.is_some() {
+                0
+            } else {
+                u32::from(forward.port)
+            },
+            channels,
+            places: Arc::new(Semaphore::new(REMOTE_CONNECTIONS_MAX)),
+            answered,
+        });
+        // Started with the lock held: it says how it went after this has
+        // said that it waits.
+        let task = tokio::spawn(request_and_serve(
+            forward,
+            device,
+            (before, answer),
+            carried,
+            target,
+            Arc::downgrade(self),
+            self.unread.clone(),
+        ));
+        let slot = &mut inner.slots[at];
+        slot.status.state = ForwardState::Waiting;
+        slot.status.connections = None;
+        slot.status.last_failure = None;
+        slot.task = Some(task);
+        Self::report(&inner);
+    }
+
+    /// The device is asked, or listens, on `port` for the remote forward
+    /// `name`: the channels it opens for that port are the forward's.
+    fn asked_for(&self, name: &str, port: u32) {
+        let mut inner = self.inner();
+        if let Some(requested) = inner.requested.iter_mut().find(|r| r.forward.name == name) {
+            requested.port = port;
+        }
+    }
+
+    /// The device listens for the remote forward `forward`, on `port`.
+    fn granted(&self, forward: &PortForward, port: u32) {
+        self.asked_for(&forward.name, port);
+        let mut inner = self.inner();
+        if let Some(slot) = inner
+            .slots
+            .iter_mut()
+            .find(|s| s.status.name == forward.name)
+        {
+            slot.status.state = ForwardState::Listening {
+                address: forward.bind.to_string(),
+                port: u16::try_from(port).unwrap_or(forward.port),
+            };
+            slot.status.connections = Some(0);
+            Self::report(&inner);
+        }
+    }
+
+    /// The device does not listen for the remote forward `forward`, and
+    /// why: a channel it opens for it all the same is refused.
+    fn not_granted(&self, forward: &PortForward, reason: &str) {
+        self.inner()
+            .requested
+            .retain(|r| r.forward.name != forward.name);
+        self.broke(
+            &forward.name,
+            format!(
+                "the device would not listen on {} port {}: {reason}",
+                forward.listen_text(),
+                forward.port
+            ),
+        );
     }
 
     /// A `forwarded-tcpip` channel the device opened for a connection it
@@ -807,7 +879,8 @@ impl Forwards {
         inner.report = None;
     }
 
-    /// The listener of `name` stopped working, and why: it listens no more.
+    /// The forward `name` does not listen, or no more, and why: its task
+    /// ends.
     fn broke(&self, name: &str, reason: String) {
         let mut inner = self.inner();
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.status.name == name) {
@@ -883,6 +956,7 @@ async fn serve(
     forward: PortForward,
     device: DeviceConnection,
     forwards: std::sync::Weak<Forwards>,
+    unread: Arc<AtomicUsize>,
     counting: bool,
 ) {
     let forward = Arc::new(forward);
@@ -897,8 +971,9 @@ async fn serve(
                     let forward = forward.clone();
                     let device = device.clone();
                     let forwards = forwards.clone();
+                    let unread = Unread::new(UnreadLimits::default(), unread.clone());
                     carried.spawn(async move {
-                        if let Err(reason) = carry(socket, from, &forward, &device).await {
+                        if let Err(reason) = carry(socket, from, &forward, &device, unread).await {
                             if let Some(forwards) = forwards.upgrade() {
                                 forwards.failed(&forward.name, reason);
                             }
@@ -938,6 +1013,7 @@ async fn carry(
     from: SocketAddr,
     forward: &PortForward,
     device: &DeviceConnection,
+    unread: Unread,
 ) -> Result<(), String> {
     let channel = match &forward.kind {
         ForwardKind::Local { host, port } => device
@@ -980,7 +1056,51 @@ async fn carry(
             }
         }
     };
-    pump(socket, channel, DEFAULT_BUFFER_LIMIT).await
+    pump(socket, channel, unread).await
+}
+
+/// Asks `device` to listen for the remote forward `forward`, says how that
+/// went, and carries the connections it takes there ([`serve_remote`]). If
+/// the connection to the device is lost first, says nothing: every forward
+/// ends with it.
+///
+/// It asks once the forward `before` it for the same port, if there is one,
+/// has its answer, and drops `answer` when it has its own.
+async fn request_and_serve(
+    forward: PortForward,
+    device: DeviceConnection,
+    (before, answer): (Option<watch::Receiver<()>>, watch::Sender<()>),
+    channels: mpsc::UnboundedReceiver<(Forwarded, OwnedSemaphorePermit)>,
+    target: Vec<SocketAddr>,
+    forwards: std::sync::Weak<Forwards>,
+    unread: Arc<AtomicUsize>,
+) {
+    if let Some(mut before) = before {
+        // Nothing is ever sent: this ends when its sender is dropped.
+        let _ = before.changed().await;
+        match forwards.upgrade() {
+            Some(forwards) => forwards.asked_for(&forward.name, u32::from(forward.port)),
+            None => return,
+        }
+    }
+    let given = device
+        .tcpip_forward(&forward.remote_bind_address(), u32::from(forward.port))
+        .await;
+    {
+        let Some(forwards) = forwards.upgrade() else {
+            return;
+        };
+        match given {
+            Ok(given) if forward.port == 0 => forwards.granted(&forward, given),
+            Ok(_) => forwards.granted(&forward, u32::from(forward.port)),
+            Err(NotGranted::ConnectionLost) => return,
+            Err(NotGranted::Because(reason)) => return forwards.not_granted(&forward, &reason),
+        }
+    }
+    // Only once it is noted what became of this one.
+    drop(answer);
+    let timeout = device.timeout();
+    serve_remote(channels, forward.name, target, timeout, forwards, unread).await;
 }
 
 /// Carries the connections a remote forward's device takes, each to
@@ -992,6 +1112,7 @@ async fn serve_remote(
     target: Vec<SocketAddr>,
     timeout: std::time::Duration,
     forwards: std::sync::Weak<Forwards>,
+    unread: Arc<AtomicUsize>,
 ) {
     let mut carried = JoinSet::new();
     let mut count = CountDue::default();
@@ -1001,9 +1122,10 @@ async fn serve_remote(
                 // Its place goes with the connection, freed when it ends.
                 let Some((forwarded, place)) = next else { return };
                 let (name, target, forwards) = (name.clone(), target.clone(), forwards.clone());
+                let unread = Unread::new(remote_unread(), unread.clone());
                 carried.spawn(async move {
                     let _place = place;
-                    if let Err(reason) = carry_back(forwarded, &target, timeout).await {
+                    if let Err(reason) = carry_back(forwarded, &target, timeout, unread).await {
                         if let Some(forwards) = forwards.upgrade() {
                             forwards.failed(&name, reason);
                         }
@@ -1056,6 +1178,7 @@ async fn carry_back(
     forwarded: Forwarded,
     target: &[SocketAddr],
     timeout: std::time::Duration,
+    unread: Unread,
 ) -> Result<(), String> {
     let Forwarded { channel, reply } = forwarded;
     let failed = |reason: String| {
@@ -1080,7 +1203,7 @@ async fn carry_back(
         }
     };
     reply.accept().await;
-    pump(socket, channel, DEFAULT_BUFFER_LIMIT).await
+    pump(socket, channel, unread).await
 }
 
 /// The words for a connection to this computer's side that failed.
@@ -1089,6 +1212,14 @@ fn connect_failure(error: &std::io::Error) -> String {
         std::io::ErrorKind::ConnectionRefused => "nothing listens there".into(),
         _ => error.to_string(),
     }
+}
+
+/// Why the device does not listen for a remote forward.
+pub(super) enum NotGranted {
+    /// The connection to it ended before it answered.
+    ConnectionLost,
+    /// It refused, or did not answer in time, in words.
+    Because(String),
 }
 
 /// Why the device did not open a channel to a destination.

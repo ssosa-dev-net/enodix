@@ -97,6 +97,27 @@ async fn under_way(watch: &mut TransferWatch) {
     });
 }
 
+/// Waits until the device holds some of the file `name`, which is on its
+/// way under a temporary name: the engine counts bytes as they are sent,
+/// before the device has written them.
+async fn some_arrived(remote: &TempDir, name: &str) {
+    let part = format!(".{name}.part-");
+    let arrived = || {
+        fs::read_dir(remote.path()).unwrap().any(|entry| {
+            let entry = entry.unwrap();
+            entry.file_name().to_string_lossy().starts_with(&part)
+                && fs::metadata(entry.path()).is_ok_and(|file| file.len() > 0)
+        })
+    };
+    tokio::time::timeout(WAIT, async {
+        while !arrived() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("some of the file arrives");
+}
+
 fn waits(watch: &TransferWatch) -> bool {
     matches!(TransferState::from(&watch.status()), TransferState::Waiting)
 }
@@ -239,6 +260,7 @@ async fn a_transfer_stopped_before_or_after_a_rename_goes_on_from_its_part() {
         server.sftp_quirks().hold_from(HELD_AT);
         let (id, mut watch) = upload(&browsers, first, &local, "a.bin");
         under_way(&mut watch).await;
+        some_arrived(&remote, "a.bin").await;
         let renamed = || rename(&browsers, &[("r1.yaml", "core1.yaml")]);
         if !stopped_before {
             renamed();

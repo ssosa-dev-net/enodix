@@ -2,7 +2,13 @@
   // The open workspace's platform definitions, in their tab (#72; one at a
   // time), so a prompt pattern can be edited next to a live terminal.
   import { approvalsChanged } from "./approvals.svelte";
-  import { deletePlatform, inventory, savePlatform } from "./inventory.svelte";
+  import {
+    deletePlatform,
+    inventory,
+    savePlatform,
+    workspaceHere,
+  } from "./inventory.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { visible } from "./visible";
   import type {
     ListedPlatform,
@@ -16,6 +22,8 @@
   }
 
   let { onclose }: Props = $props();
+  /** The workspace it was opened in (#518). */
+  const workspace = workspaceHere();
 
   const platforms = $derived(inventory.workspace?.platforms ?? []);
 
@@ -37,7 +45,9 @@
     | "usernamePrompt"
     | "passwordPrompt"
     | "logoutCommand"
-    | "secretPatterns";
+    | "secretPatterns"
+    | "configEnd"
+    | "configMinLines";
   const FIELDS: readonly {
     key: Field;
     id: string;
@@ -84,7 +94,7 @@
       label: "Error patterns",
       mono: true,
       placeholder: "optional, e.g. ^% ",
-      note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors.",
+      note: "Output lines in which the device reports a refused command. A snippet job stops a host at the first such line, unless the job carries on after errors. A config backup whose answer begins or ends with one keeps nothing.",
     },
     {
       key: "pagerPattern",
@@ -174,6 +184,22 @@
       placeholder: "optional, e.g. auth-token (\\S+)",
       note: "More secrets to mask when a configuration leaves the app masked (the git store, a masked copy): on every line, the text of the first group in brackets, or the whole match, becomes <masked>. Only adds to the built-in rules.",
     },
+    {
+      key: "configEnd",
+      id: "config-end",
+      label: "End of a configuration",
+      mono: true,
+      placeholder: "optional, e.g. ^end$",
+      note: "A pattern for the last line of a whole configuration. A config backup that ends with another line was cut short, or is no configuration: it fails and keeps nothing. Blank: not checked.",
+    },
+    {
+      key: "configMinLines",
+      id: "config-min-lines",
+      label: "Least configuration lines",
+      mono: false,
+      placeholder: "optional, e.g. 6",
+      note: "For a platform whose configurations end with no line of their own: a config backup with fewer lines fails and keeps nothing.",
+    },
   ];
 
   /** A definition as the form edits it: every value as text. */
@@ -191,6 +217,15 @@
     builtIn: boolean;
     form: Form;
   } | null>(null);
+  closesWithWorkspace(() =>
+    editing === null
+      ? null
+      : `the form for ${
+          editing.opened === null
+            ? "a new platform"
+            : `the platform ${editing.opened.name}`
+        }`,
+  );
   let error = $state<string | null>(null);
   /** The last save, and whether it approved the definition (#212). */
   let saved = $state<{ name: string; result: SavedPlatform } | null>(null);
@@ -227,6 +262,8 @@
         passwordPrompt: definition.passwordPrompt ?? "",
         logoutCommand: definition.logoutCommand ?? "",
         secretPatterns: definition.secretPatterns ?? "",
+        configEnd: definition.configEnd ?? "",
+        configMinLines: definition.configMinLines ?? "",
       },
     };
   }
@@ -257,6 +294,8 @@
       passwordPrompt: value(form.values.passwordPrompt),
       logoutCommand: value(form.values.logoutCommand),
       secretPatterns: value(form.values.secretPatterns),
+      configEnd: value(form.values.configEnd),
+      configMinLines: value(form.values.configMinLines),
     };
   }
 
@@ -277,7 +316,7 @@
     const { opened, form } = editing;
     let result: SavedPlatform | null = null;
     const done = await run(async () => {
-      result = await savePlatform(opened, fromForm(form));
+      result = await savePlatform(workspace, opened, fromForm(form));
     });
     if (!done || !result) return;
     editing = null;
@@ -474,14 +513,16 @@
             {#if listed.source === "workspace"}
               <button
                 data-platform-action="delete"
-                onclick={() => void run(() => deletePlatform(definition.name))}
+                onclick={() =>
+                  void run(() => deletePlatform(workspace, definition.name))}
                 >Delete</button
               >
             {:else if listed.source === "changed"}
               <button
                 data-platform-action="reset"
                 title="Back to the built-in definition"
-                onclick={() => void run(() => deletePlatform(definition.name))}
+                onclick={() =>
+                  void run(() => deletePlatform(workspace, definition.name))}
                 >Reset</button
               >
             {/if}

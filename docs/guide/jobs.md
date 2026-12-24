@@ -97,6 +97,13 @@ Connect to it once in a terminal and choose **Trust and remember**, and the
 warning goes. A key that has changed is not noticed here; the run refuses
 it.
 
+If the `_folder.yaml` of a folder has a [problem](inventory.md#problems-in-files),
+the list names the file, what is wrong with it and the job's hosts below that
+folder, the skipped ones too: a setting they should get from it, such as a
+jump host, may be missing. It does not stop the job. Where the file's
+`environment` cannot be read, those hosts count as production and are
+confirmed with the others.
+
 ### Hosts behind a jump host that asks
 
 Nobody answers a login while a job runs. A host behind a jump host with no
@@ -185,8 +192,9 @@ time and the longest command are saved with the job (see
 A job never stops to ask you anything. A host whose key is not trusted, or
 whose login asks a question (a one-time code, say), fails with a reason that
 says so, and the other hosts carry on. One device failing never stops the
-rest. **Cancel job** ends the run; devices already finished keep their
-results.
+rest, except one: a device that refuses the password (see
+[A wrong password](#a-wrong-password)). **Cancel job** ends the run; devices
+already finished keep their results.
 
 Each device gets its own headless session, opened the way a terminal opens
 one: its credential profile, its jump hosts, its legacy-crypto setting. Your
@@ -200,6 +208,49 @@ On each device a job:
 3. turns paging off, if the platform needs it;
 4. sends the snippet one line at a time, waiting for the prompt after each
    (or runs its steps, see [Snippets with steps](#snippets-with-steps)).
+
+### A wrong password
+
+Many networks check every login against one account on a server (TACACS+,
+RADIUS, Active Directory), which locks it after a few wrong passwords. A job
+that sent a wrong password to every device would lock it for everybody, so
+it does not:
+
+- **One device first.** Until a device has accepted a credential profile's
+  password, one device at a time is sent it and the others wait. Devices
+  that let you in before go first. Once one accepts it, the rest run in
+  parallel, as many at once as you set. A device that says nothing for 30
+  seconds after the password is no longer waited for: the next one tries.
+- **The others are not tried.** When that device refuses the password, the
+  others with the same username and password show as **Not tried**, with the
+  reason: "r1 refused the password". Nothing was sent to them. The same goes
+  when two devices in a row take the password and hang up or say nothing
+  (over telnet and serial: show neither a prompt nor the login question
+  again).
+- **Go on anyway.** Some networks have an account on each device, and one
+  that differs says nothing about the rest. **Go on anyway…**, in the job's
+  results and in the run's tab, plans the job again for the devices that were
+  not tried, and then logs in to every one of them. In the pre-flight, tick
+  **Go on anyway if a host refuses the password** to do so from the start.
+  A device that refuses a password after another one accepted it in the same
+  run fails alone, without any of this.
+
+What a wrong password costs the account: one failure, or two when the device
+offers both of SSH's ways to send a password (the password method and
+keyboard-interactive) and was never logged in to from this computer. For a
+device that let you in before, the job uses the way that worked then, once.
+With **Go on anyway** it costs that much for each device.
+
+A jump host counts as well: when it refuses the password, no device behind
+it is tried. The other profiles of a job are not held up by this, and
+neither are logins with a key, an agent or a certificate.
+
+Each run counts by itself. Two jobs, or two schedules due at the same time,
+that log in with the same wrong password cost this much each.
+
+A Python script logs in by itself, with a library such as Netmiko or
+scrapli: nothing of this holds a script job, so try a new password on one
+device before you run a script on many.
 
 ### Pagers
 
@@ -216,6 +267,26 @@ shows do not include it.
 Change `pager_pattern` for a platform in `_platforms.yaml`; blank turns the
 answering off for it.
 
+### Log messages on a console
+
+A device shows its log messages on the console wherever the cursor is. IOS
+without `logging synchronous` does not show its prompt again after one, as
+with the `%SYS-5-CONFIG_I` message at every `end`: the device is ready, but
+its last line is empty. When a whole prompt line was shown since the last line
+was sent, only whole lines came after it and the device has been quiet for 3
+seconds, the job presses Enter once, to see the prompt again. The steps of a
+snippet do the same, in a job and in a terminal, and so does the job before it
+logs out of a serial console (unless you stopped it in the middle of a
+snippet's steps). A device that is only slow, with no prompt shown yet, gets no
+Enter, and neither does one that showed a line which only looks like a prompt
+(`----->`): a prompt other than the one the line was typed at counts when a
+message such as `%SYS-5-CONFIG_I: ...` comes right after it. If another message hides the prompt that Enter brought
+back, the host fails with "no prompt after …" as before.
+
+With a **Prompt pattern** that matches only the end of the prompt (`[>#]`), the
+job knows only the prompt it typed the line at: it does not press Enter after a
+line that changes the prompt (`end`), nor after logging in.
+
 ### Stopping at the first error
 
 A device that refuses a line (`% Invalid input detected`) still shows its
@@ -228,7 +299,10 @@ rule applies: the patterns it stops at, or that the job carries on.
 
 The built-in patterns match the messages that say a command was refused
 (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
-`% Unknown command`, `syntax error`, `Error:` and the like). Some device
+`% Unknown command`, `syntax error`, `Error:` and the like), and those that
+say your login may not run it: `Command authorization failed.` and
+`% Authorization failed.` (`ios` and `eos`), `% Permission denied for the role`
+and `Error: AAA authorization failed` (`nxos`). Some device
 messages only inform and do not stop a host: warnings, syslog lines such as
 `%LINK-3-UPDOWN`, and `%` notes such as `% Interface ... IPv4 disabled`.
 
@@ -299,9 +373,11 @@ the line the device printed.
 ## Results
 
 Every run is kept on this computer, outside the workspace, until you delete
-it. Open a running job's **Open run**, or choose a past run under **Past
+it or it is older than [the days you chose](#deleting-old-runs). Open a running job's **Open run**, or choose a past run under **Past
 runs** in the **Jobs** view. Each device shows as done, failed (with the
-reason) or cancelled, and clicking it shows its output.
+reason), not tried (after another one refused the password, see
+[A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
+output.
 
 From a run you can:
 
@@ -313,6 +389,8 @@ From a run you can:
   The second is the quick way to see what a change did.
 - **Save to…**: copy the whole run (its description and one text file per
   device) into a folder you choose. **Browse…** picks the folder.
+- **Go on anyway…** (when devices were not tried): plan the job again for
+  those devices, to log in to every one of them.
 - **Run again…**: plan the same job again on the same target, as the
   workspace is now. Hosts added to the folder since are included, and hosts
   that are gone are skipped. A run does not keep your answers to variables
@@ -329,10 +407,40 @@ From a run you can:
 - **Delete…**: remove the run from disk.
 
 Output can contain whatever the device printed, passwords and keys included.
-Nothing is encrypted and nothing is deleted for you. Runs kept by versions
+Nothing is encrypted, and nothing is deleted for you unless you ask for it
+(below). Runs kept by versions
 before this one held your answers to secret-looking variables in their
 description file; the first start of this version removes them from those
 files (and says how many) and touches nothing else.
+
+### Deleting old runs
+
+What devices printed is safer gone than lying on the disk for years, and a
+schedule adds a run each time. In **Preferences**, under **Job runs**, set
+**Delete job runs after** to a number of days. It is 0 as it starts, which
+deletes nothing. If the number you type would delete runs at once, the app
+says how many and asks first.
+
+From then on, runs that ended more than that many days ago are deleted, with
+their output, when a workspace is opened, when a job ends in the app, and
+when `enodix-cli run` or `backup` runs (a schedule does). It counts for the
+runs of every workspace on this computer. It is a preference of this
+computer: a workspace cannot set it.
+
+These stay, whatever their age:
+
+- The newest run of each saved job, and of each schedule. If the newest did
+  not run at all, the newest that did stays as well.
+- In a workspace that is not the open one, the newest run of each thing that
+  was run on each target: the app does not know which jobs are saved there.
+  The same goes while the open workspace's `_jobs.yaml` has an error.
+- A run in which a password was refused, until a later run logs in with that
+  credential profile: a [schedule](#schedules) is held by it.
+- A run that is still going, and one whose description cannot be read.
+
+A run is matched to a saved job by its snippet or script, its target and its
+answers, so a job you have since changed to do something else no longer keeps
+its old runs. To keep a run for good, use **Save to…**.
 
 ## Saved jobs
 
@@ -379,21 +487,26 @@ A saved job or a config backup can run by itself: every day at a time, on
 some days of the week at a time, or every few hours from a time of day.
 **Schedules** in the **Jobs** view lists the open workspace's, each with
 what it runs, when it is next due and how its last run went (click that to
-open the run).
+open the run): how many hosts were done, failed, were not tried or were left
+out, and whether the git store failed. Hosts left out show as a warning,
+unless you ticked **Hosts left out do not count as a failure**.
 
 **New…** asks for a name, what it runs (a saved job, or the config backup),
 on which hosts (the job's own or every host, a folder, or a saved filter)
 and when. **Review the plan** then shows what each run will do, as
-`enodix-cli` will plan it: the hosts that run, the ones left out and why,
-and hosts whose key is not trusted yet (a scheduled run never trusts a
-key: connect once from a terminal first). Production hosts and the lines
-the command guard asks about are left out unless you tick **Run on
-production hosts too** or **Send the lines the command guard asks about**;
-ticking one shows the plan again. **Set schedule** keeps the plan you saw:
-each run checks that its plan is still that one, and when the job, its
-hosts or how they are reached change, it runs nothing and is listed as
-**not run**, with "The plan changed: review it again" beside the schedule.
-**Review…** shows the plan again and sets it.
+`enodix-cli` will plan it: the hosts that run and how many at a time, the
+ones left out and why, and hosts whose key is not trusted yet (a scheduled
+run never trusts a key: connect once from a terminal first). Production
+hosts and the lines the command guard asks about are left out unless you
+tick **Run on production hosts too** or **Send the lines the command guard
+asks about**; ticking one shows the plan again. A host whose private key
+needs a passphrase runs only if the passphrase is saved in its credential
+profile: one you typed and let the app remember until it closes is not there
+when the schedule runs, so the review leaves the host out. **Set schedule**
+keeps the plan you saw: each run checks that its plan is still that one, and
+when the job, its hosts or how they are reached change, it runs nothing and
+is listed as **not run**, with "The plan changed: review it again" beside
+the schedule. **Review…** shows the plan again and sets it.
 
 How the app runs it:
 
@@ -409,6 +522,15 @@ How the app runs it:
   vault on, each run is kept as **not run** (the Schedules list says so
   when you set one). Keep the logins a schedule needs in the system
   keychain.
+- A schedule does not send a refused password again. When a device refused
+  a credential profile's password in the last run, the next runs log in to no
+  device with that profile: those devices show as **Not tried**, with which
+  device refused the password and when, and the Schedules list counts them.
+  It goes on once you change the profile in the Credentials view, or once you
+  run the same job yourself and a device accepts the password. Do that too
+  when you changed a password in a secret manager and not in the app, which
+  cannot see that change. Devices that hang up on a wrong password, instead
+  of refusing it, do not hold a schedule: each run sends it to two of them.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.
@@ -423,7 +545,9 @@ How the app runs it:
   what the schedule runs is not in the copy open now (its saved job was
   renamed or deleted, say): remove the schedule and set it again.
 - Deleting a saved job removes its schedules in that folder; renaming it
-  takes them along. Taking a workspace off the list of workspaces removes
+  takes them along. When a colleague renames or deletes it in a shared
+  workspace, the schedule stays: its runs are listed as **not run**, saying
+  that the job is gone. Taking a workspace off the list of workspaces removes
   the schedules of its folder. A schedule's run is kept with the other
   runs, naming its schedule.
 - When the app starts it checks the registered tasks: a schedule whose
@@ -467,7 +591,13 @@ A definition holds:
   configurations (see [Config backups](config-backups.md)).
 - **Error patterns**: a pattern for the output lines in which the device says
   it refused a command, such as `^% `. A snippet job stops a host at the first
-  such line (see [Stopping at the first error](#stopping-at-the-first-error)).
+  such line (see [Stopping at the first error](#stopping-at-the-first-error)),
+  and a config backup whose answer begins or ends with one keeps nothing.
+- **End of a configuration** and **Least configuration lines**: a pattern for
+  the last line of a whole configuration, such as `^end$`, and, where a
+  platform has no such line, the least number of lines one has. A config
+  backup that does not fit fails and keeps nothing (see
+  [What is not kept](config-backups.md#what-is-not-kept)).
 - **File folder**: where files belong on the device, such as `flash:` (see
   [Files on a device](files.md)).
 - **Other names**: names a host may use for the same platform, such as
@@ -554,6 +684,11 @@ for any job, and the script's output is kept like the other runs, as one
 output. It needs a Python interpreter chosen in Preferences. How to write
 such a script is in the [Python guide](../../python/README.md).
 
+Pre-flight names the hosts that have **Legacy crypto** on. The Python
+libraries make their own connection and cannot reach a device that has only
+SHA-1 key exchanges or `ssh-rsa` host keys; a snippet job can
+([Python scripts](legacy-crypto.md#python-scripts)).
+
 A script job can also drive a session you have open, once you let it:
 `enodix.session("r1")` asks you with a card in the app, naming the job
 and the open sessions of `r1`. Tick the ones it may type into and read;
@@ -586,8 +721,10 @@ then the lines or the show-config command, each waiting for the prompt.
   with a key or the agent, which has no password to answer with.
 - A device that echoes the password shows `********` in its place in the
   job's output.
-- A wrong password is sent once: the device asks again, nothing answers, and
-  the host fails after its quiet time saying where it stopped.
+- A wrong password is sent once, to one device: it asks again, nothing
+  answers, and the host fails after its quiet time saying where it stopped.
+  The other hosts with that password are not tried (see
+  [A wrong password](#a-wrong-password)).
 - The host's **Enter enable mode** setting does not matter to a job: it
   always enters privileged mode itself when its platform has a privilege
   command, and never twice.
@@ -618,7 +755,8 @@ the session answers the login and the job goes on as over SSH.
   the next person on that console would find it logged in. At the end of a
   host the job sends its platform's **Logout command**, whether the host
   ended done, failed or stopped, once it had logged in, and only when the
-  console's last line is its prompt. A pager, a question, a command still
+  console's last line is its prompt (when a [log message](#log-messages-on-a-console)
+  came after the prompt, it presses Enter first to see it again). A pager, a question, a command still
   printing or a silent console would take the line for something else: the
   job then sends nothing and says at the end of the host's output that the
   console may still be logged in. It says so too when the console answers
@@ -683,7 +821,8 @@ Two things to know about the folders:
 - A device that stays silent for 60 seconds without showing its prompt fails;
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
-- Kept runs are not encrypted and are never pruned.
+- Kept runs are not encrypted, and are deleted by age only if you
+  [ask for it](#deleting-old-runs).
 - A saved job takes a snippet or a script, never a config backup, a file
   send or a file fetch.
 - A schedule runs a saved job that runs a snippet, or the config backup;
