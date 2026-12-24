@@ -97,6 +97,13 @@ Connect to it once in a terminal and choose **Trust and remember**, and the
 warning goes. A key that has changed is not noticed here; the run refuses
 it.
 
+If the `_folder.yaml` of a folder has a [problem](inventory.md#problems-in-files),
+the list names the file, what is wrong with it and the job's hosts below that
+folder, the skipped ones too: a setting they should get from it, such as a
+jump host, may be missing. It does not stop the job. Where the file's
+`environment` cannot be read, those hosts count as production and are
+confirmed with the others.
+
 ### Hosts behind a jump host that asks
 
 Nobody answers a login while a job runs. A host behind a jump host with no
