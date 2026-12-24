@@ -1,6 +1,6 @@
 Fixed
 
-- A workspace file with a very large number of custom fields or tags no
+- A workspace file with a very large number of custom fields, tags or web links no
   longer holds up the opening: 100,000 custom fields in one host took half a
   minute [502].
 

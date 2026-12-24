@@ -661,6 +661,9 @@ fn a_file_with_very_many_entries_is_read_at_once() {
     let many = 100_000;
     let fields: String = (0..many).map(|n| format!("  f{n}: v{n}\n")).collect();
     let tags: String = (0..many).map(|n| format!("  - t{n}\n")).collect();
+    let links: String = (0..many)
+        .map(|n| format!("  l{n}: https://l{n}.example\n"))
+        .collect();
     for (what, file, text) in [
         (
             "custom fields",
@@ -677,11 +680,18 @@ fn a_file_with_very_many_entries_is_read_at_once() {
             "Madrid/_folder.yaml",
             format!("tags:\n{tags}"),
         ),
+        (
+            "web links",
+            "Madrid/core-r1.yaml",
+            format!("address: 10.0.0.1\ndescription: t99999\nweb_links:\n{links}"),
+        ),
     ] {
         let temp = workspace();
         fs::write(temp.path().join(file), text).unwrap();
         let started = Instant::now();
         let workspace = open(temp.path());
+        // The window asks this of every host as it opens a workspace.
+        workspace.host_paste_safety();
         let took = started.elapsed();
         println!("{what}: {took:?}");
         assert!(
