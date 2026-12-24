@@ -2436,7 +2436,9 @@ async fn target_as_expected(
 /// Gives the whole copy of an SFTP upload the time its source had when the
 /// copy began ([`Progress::source_time`]). `copy` is its name on the device
 /// now: the time is set before the copy gets its own name, so that an edit
-/// made there afterwards keeps the time of the edit (#523).
+/// made there afterwards keeps the time of the edit (#523). Written in
+/// place, the copy has its name already: its time is set right after the
+/// last byte.
 async fn keep_time_up(sftp: &Sftp, copy: &str, time: Option<std::time::SystemTime>) -> TimeKept {
     let Some(time) = time else {
         return TimeKept::NotKept {
@@ -3450,6 +3452,14 @@ async fn sftp_upload(
             } else {
                 TimeKept::NotAsked
             };
+            // Lost meanwhile: the copy is whole, but not at its name.
+            if let (Some(lost), false) = (sftp.lost_reason(), in_place) {
+                let keep = progress.keeping();
+                return Outcome::Failed {
+                    error: TransferError::Lost(lost),
+                    partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
+                };
+            }
             // Checked before it gets its name (#522): a copy that did not
             // arrive as it was sent never replaces anything. What stays
             // `Off` here is checked at its name (`run`).

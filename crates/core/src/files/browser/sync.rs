@@ -28,8 +28,9 @@
 //!
 //! A file is the same when its size is and its time is within
 //! [`TIME_TOLERANCE`] (devices keep seconds, some file systems two). A file
-//! that is copied is given the time of its source afterwards, or the next
-//! comparison would see it as changed and copy it back.
+//! that is copied is given the time of its source, or the next comparison
+//! would see it as changed and copy it back; the engine sets it before the
+//! copy gets its name, so that a later edit keeps its own time (#523).
 //!
 //! Deletion is a yes of its own: `start_sync`'s `delete` is separate from
 //! the plan being confirmed, and without it the copies are made and nothing

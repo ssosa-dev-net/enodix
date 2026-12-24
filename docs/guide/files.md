@@ -227,7 +227,8 @@ hidden files included, each with its size, time and permissions.
   file they came from, so comparing again right after finds nothing to do (a
   device that refuses to set times makes the next run copy those files
   again). That time is the one the file had when its copy began, set before
-  the copy gets its name: a file edited on either side during or after its
+  the copy gets its name (on a device that cannot rename, right after the last
+  byte): a file edited on either side during or after its
   copy shows in the next comparison. The run is one row, like a folder's, with Cancel folder and a
   summary that counts the deletions. Cancel stops the copies and deletes
   nothing.

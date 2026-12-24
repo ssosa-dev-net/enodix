@@ -1104,9 +1104,9 @@ async fn a_source_edited_while_it_is_copied_shows_in_the_next_comparison() {
     for mode in [SyncMode::Up, SyncMode::Down] {
         let local = TempDir::new().unwrap();
         let remote = TempDir::new().unwrap();
-        let from = match mode {
-            SyncMode::Up => local.path(),
-            _ => remote.path(),
+        let (from, to) = match mode {
+            SyncMode::Up => (local.path(), remote.path()),
+            _ => (remote.path(), local.path()),
         };
         write_aged(&from.join("run.cfg"), b"ip 10.0.0.1", 5000);
         let (server, browsers, id) = connected(remote.path()).await;
@@ -1116,7 +1116,14 @@ async fn a_source_edited_while_it_is_copied_shows_in_the_next_comparison() {
             .start_sync(before.id, false, false, false)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The copy has begun once its partial file is there.
+        tokio::time::timeout(WAIT, async {
+            while tree(to).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the copy begins in time");
         fs::write(from.join("run.cfg"), b"ip 10.0.0.2").unwrap();
         server.sftp_quirks().release();
         assert_eq!(finish(&browsers, started.run).await.done, 1);
