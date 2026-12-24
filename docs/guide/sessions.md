@@ -1516,8 +1516,9 @@ to its error output.
 In a script's tunnel, the command's exit status says whether the device ended
 the connection (0) or the command failed (any other, as `ssh -W` does when it
 loses its bastion): then the script sees a connection reset, so what it got
-does not look complete. Once the script has ended its side, a command that
-says nothing for a minute is ended.
+does not look complete. A command that still runs two seconds after its output
+ended counts as not failed. Once the script has ended its side, a command that
+says nothing for a minute is ended, with a connection reset too.
 
 ## Port forwards
 

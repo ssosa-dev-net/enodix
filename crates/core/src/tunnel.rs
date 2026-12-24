@@ -848,22 +848,25 @@ async fn pump_socket(
         ended_whole(to_client.as_ref());
         to_client.shutdown().await.map_err(|_| None)
     };
-    // Until the program has sent all it had, or the device takes no more:
-    // what that means, the end of its output says.
+    // Until the program has sent all it had, or a command takes no more:
+    // what that means, the end of its output says. A socket that takes no
+    // more is broken, and must be said so here: an error is told once, so
+    // a read after it can look like an ordinary end.
     let sending = async {
         let mut buffer = vec![0; 32 * 1024];
         loop {
             let read = from_client.read(&mut buffer).await.map_err(|_| None)?;
-            if read == 0 {
-                let _ = to_device.shutdown().await;
-                break;
-            }
             let sent = async {
+                if read == 0 {
+                    return to_device.shutdown().await;
+                }
                 to_device.write_all(&buffer[..read]).await?;
                 to_device.flush().await
             };
-            if sent.await.is_err() {
-                break;
+            match sent.await {
+                Err(error) if command.is_none() => return Err(broken(error)),
+                Ok(()) if read > 0 => {}
+                _ => break,
             }
         }
         all_sent.send_replace(true);
