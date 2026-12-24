@@ -51,15 +51,20 @@
 //!   file has it ([`CredentialStore::as_one_change`]). A file older than what
 //!   is in memory (a backup put back meanwhile) is neither read from nor
 //!   written to, until the user took it as the current one.
-//! - With the vault on, the keychain should hold nothing of this copy's, save
-//!   beside a file older than the one last saved here: what it has then stays
-//!   until that file is the current one or the newer one is back (#609). What
-//!   it still has otherwise is known to be the older copy only while a turn on that was
-//!   cut short is under way (the record says so). In every other case (a vault
-//!   file that came back, from a backup or another computer) the two may each
-//!   be the newer one: a login that both have, with another value, stays in
-//!   both, and is given to nobody until the user chose
-//!   ([`ActiveStore::keep_logins`]).
+//! - With the vault on, the keychain should hold nothing of this copy's. What
+//!   it still has is known to be the older copy only while a turn on that was
+//!   cut short is under way (the record says so), or where it was kept beside
+//!   an older file (below). In every other case (a vault file that came back,
+//!   from a backup or another computer) the two may each be the newer one: a
+//!   login that both have, with another value, stays in both, and is given to
+//!   nobody until the user chose ([`ActiveStore::keep_logins`]).
+//! - Beside a file older than the one last saved here, the keychain keeps what
+//!   it has (#609): the newer file may come back, without what was moved into
+//!   the older one. The older file lists what is kept ([`Body::kept`]) and the
+//!   record says so. Once the user takes that file as the current one, those
+//!   in the keychain are the older copies, whatever became of them in the
+//!   vault, and are removed; the newer file lists none, and is compared with
+//!   them as ever.
 //! - Where that comparison is still to be made because the keychain cannot be
 //!   read, no login of such a vault is given out either
 //!   ([`ActiveStore::withheld`]).
@@ -137,6 +142,10 @@ struct Record {
     /// nothing of the keychain, so it is always safe to leave out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     turning_on: bool,
+    /// The keychain keeps what the vault's file lists ([`Body::kept`]), as
+    /// that file is an older one (#609). As safe to leave out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keeping: bool,
     /// Whether the keychain here may have newer logins than this vault.
     #[serde(default, skip_serializing_if = "Compared::is_done")]
     compared: Compared,
@@ -224,6 +233,7 @@ fn record_save(path: &Path, vault: &str, generation: u64) {
             vault: vault.to_owned(),
             generation,
             turning_on: before.as_ref().is_some_and(|record| record.turning_on),
+            keeping: before.as_ref().is_some_and(|record| record.keeping),
             compared: before.map_or(Compared::Done, |record| record.compared),
         },
     );
@@ -434,7 +444,7 @@ struct Body {
     /// its next save).
     vault: Option<String>,
     /// How many times the vault was saved (0 before #98), without what was
-    /// moved into an older file unasked ([`Vault::change_unasked`]).
+    /// moved into an older file unasked ([`Vault::save_as_older`]).
     generation: u64,
     /// The file this was read from, if it is still that one as long as it
     /// looks the same ([`Seen::settled`]).
@@ -446,6 +456,9 @@ struct Body {
     /// keychain is not emptied ([`Record::turning_on`]): what it still has of
     /// these is the older copy, also of one deleted or renamed here since.
     moved: Names,
+    /// What the keychain kept beside this file, an older one, which has it
+    /// too ([`Record::keeping`]).
+    kept: Names,
 }
 
 /// Names of profiles and secrets, as the contents' keys have them.
@@ -529,6 +542,8 @@ struct PlainOut<'a> {
     generation: u64,
     #[serde(skip_serializing_if = "Names::is_empty")]
     moved: &'a Names,
+    #[serde(skip_serializing_if = "Names::is_empty")]
+    kept: &'a Names,
     #[serde(flatten)]
     contents: &'a StoreContents,
 }
@@ -542,6 +557,8 @@ struct PlainIn {
     generation: u64,
     #[serde(default)]
     moved: Names,
+    #[serde(default)]
+    kept: Names,
     #[serde(flatten)]
     contents: StoreContents,
 }
@@ -585,11 +602,22 @@ impl Body {
         body
     }
 
-    /// Those of `contents` that are here with the same value.
-    fn held(&self, contents: &StoreContents) -> Wiping {
-        let here = without(contents, &self.differing(contents).0);
-        let lacking = missing_from(&Wiping(self.contents()).0, &here.0);
-        without(&here.0, &lacking.0)
+    /// Whether this is an older state than the one that `known`, this vault's
+    /// record, says was last saved here.
+    fn is_behind(&self, known: Option<&Record>) -> bool {
+        known.is_some_and(|record| record.generation > self.generation)
+    }
+
+    /// The names of what the keychain is known to have the older copy of.
+    fn known_older(&self, known: Option<&Record>) -> Vec<&Names> {
+        let turning_on = known.is_some_and(|record| record.turning_on);
+        // Not until the user took this file as the current one.
+        let kept = known.is_some_and(|record| record.keeping) && !self.is_behind(known);
+        let names = [(turning_on, &self.moved), (kept, &self.kept)];
+        names
+            .into_iter()
+            .filter_map(|(older, names)| older.then_some(names))
+            .collect()
     }
 
     /// Puts each of `contents` in, in the place of the one of its name.
@@ -731,13 +759,10 @@ struct Comparison {
     tried: Mutex<Option<Instant>>,
     /// Why no login is given out until it was made, if so.
     withheld: Mutex<Option<String>>,
-    /// What the vault has too and the keychain keeps, as the vault's file is
-    /// older than the one last saved here (#609): once the newer one is back,
-    /// the keychain's may be the only copy.
-    kept: Mutex<Wiping>,
-    /// Those of `kept` that the file had when the user took it as the current
-    /// one: to be removed from the keychain.
-    released: Mutex<Wiping>,
+    /// The keychain keeps something beside the older file in use (#609): to
+    /// be compared again once that file is not the one in use any more, or is
+    /// the current one.
+    keeps: AtomicBool,
 }
 
 impl Comparison {
@@ -751,34 +776,6 @@ impl Comparison {
 
     fn is_owed(&self) -> bool {
         self.owed.load(Ordering::SeqCst)
-    }
-
-    fn kept(&self) -> MutexGuard<'_, Wiping> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn released(&self) -> MutexGuard<'_, Wiping> {
-        self.released.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `file` is what the vault's file holds, about to be taken as the
-    /// current one. What it has not (another file came meanwhile) is only in
-    /// the keychain: that is to be compared again.
-    fn confirm(&self, file: &Body) {
-        let mut kept = self.kept();
-        let held = file.held(&kept.0);
-        if held.0 != kept.0 {
-            self.owed.store(true, Ordering::SeqCst);
-        }
-        *kept = held;
-    }
-
-    /// The file is the current one now: the keychain need not keep anything.
-    fn release(&self) {
-        let mut kept = std::mem::take(&mut *self.kept());
-        let mut released = self.released();
-        released.0.profiles.append(&mut kept.0.profiles);
-        released.0.secrets.append(&mut kept.0.secrets);
     }
 
     /// Made, or not (with why, if no login is to be given out).
@@ -936,8 +933,6 @@ impl Vault {
         // them, so none come in after they were wiped.
         *self.held_key() = None;
         *self.body() = Body::default();
-        *self.comparison.kept() = Wiping::default();
-        *self.comparison.released() = Wiping::default();
     }
 
     /// The contents, with what another copy of the app saved since taken in:
@@ -1039,39 +1034,6 @@ impl Vault {
         }
     }
 
-    /// Notes what the keychain keeps beside an older file.
-    fn set_kept(&self, kept: Wiping) {
-        let _held = self.body();
-        if !self.is_closed() {
-            *self.comparison.kept() = kept;
-        }
-    }
-
-    /// Whether what is held is older than what was last saved here.
-    fn is_behind(&self) -> bool {
-        let held = self.body().generation;
-        self.recorded_here()
-            .is_some_and(|record| record.generation > held)
-    }
-
-    /// Whether what the keychain keeps has to be compared again: another file
-    /// is there than the older one it was kept beside, or that one is the
-    /// current one now.
-    fn outgrew_kept(&self) -> bool {
-        if self.comparison.kept().0.is_empty() || self.refresh().is_err() {
-            return false;
-        }
-        let behind = self.is_behind();
-        let held = self.body();
-        let mut kept = self.comparison.kept();
-        if behind && held.held(&kept.0).0 == kept.0 {
-            return false;
-        }
-        *kept = Wiping::default();
-        self.comparison.owed.store(true, Ordering::SeqCst);
-        true
-    }
-
     /// `fresh` in the place of `held`. What the user has yet to choose is
     /// kept as long as the two still differ: another copy of the app may have
     /// asked first.
@@ -1107,7 +1069,6 @@ impl Vault {
             other => store_error(other),
         })?;
         self.refuse_older(&fresh).map_err(store_error)?;
-        self.comparison.confirm(&fresh);
         Ok(fresh)
     }
 
@@ -1143,34 +1104,24 @@ impl Vault {
         Ok(result)
     }
 
-    /// [`change_under`](Self::change_under) for a change that the user did
-    /// not ask for. If the file is older than the one last saved here it stays
-    /// so (#591): neither its counter nor the record changes, as only a change
-    /// of the user's takes such a file as the current one.
-    fn change_unasked(
-        &self,
-        lock: &WriteLock,
-        edit: impl FnOnce(&mut Body),
-    ) -> Result<(), StoreError> {
-        let mut fresh = self.reread_to_change(lock)?;
-        edit(&mut fresh);
-        let newer = |record: Record| record.generation > fresh.generation;
-        if self.recorded_here().is_some_and(newer) {
-            // The file it was read from is replaced, as by a save.
-            fresh.seen = None;
-            self.put_in_place(lock, fresh, Self::write_file)
-        } else {
-            self.save(lock, fresh)
-        }
+    /// Writes `file`, the older file's contents (than the one last saved
+    /// here) with a change made to them that the user did not ask for. It
+    /// stays an older one (#591): neither its counter nor the record changes,
+    /// as only a change of the user's takes such a file as the current one.
+    fn save_as_older(&self, lock: &WriteLock, mut file: Body) -> Result<(), StoreError> {
+        // The file it was read from is replaced, as by a save.
+        file.seen = None;
+        self.put_in_place(lock, file, Self::write_file)
     }
 
     /// Writes `fresh`, the file's contents with a change made to them, and
     /// holds them from now on.
     fn save(&self, lock: &WriteLock, mut fresh: Body) -> Result<(), StoreError> {
+        if !fresh.kept.is_empty() && !self.is_keeping() {
+            fresh.kept = Names::default();
+        }
         fresh.advance();
-        self.put_in_place(lock, fresh, Self::write)?;
-        self.comparison.release();
-        Ok(())
+        self.put_in_place(lock, fresh, Self::write)
     }
 
     /// Writes `fresh` with `write`, and holds it from now on.
@@ -1208,8 +1159,11 @@ impl Vault {
         let known = record_of(record, self.body().vault.as_deref().unwrap_or_default());
         let read = self.read_beside(keychain, known.as_ref())?;
         if let Some(there) = read {
-            let older = known.is_some_and(|record| record.turning_on);
-            let found = Found::between(&self.body(), &there.0, older);
+            let found = {
+                let held = self.body();
+                let older = held.known_older(known.as_ref());
+                Found::between(&held, &there.0, &older)
+            };
             self.compared(found.differing);
         }
         Ok(())
@@ -1335,6 +1289,7 @@ impl Vault {
             vault,
             generation: body.generation,
             moved: &body.moved,
+            kept: &body.kept,
             contents: &contents.0,
         })
         .map_err(|error| VaultError::Io(format!("cannot encode the contents: {error}")))?;
@@ -1398,6 +1353,29 @@ impl Vault {
         self.recorded_here().is_some_and(|record| record.turning_on)
     }
 
+    /// Whether the keychain keeps what the file lists ([`Record::keeping`]).
+    fn is_keeping(&self) -> bool {
+        self.recorded_here().is_some_and(|record| record.keeping)
+    }
+
+    /// Whether what the keychain keeps beside an older file is to be compared
+    /// again: that file is the current one now, or another one is there, the
+    /// newer one or the same as it was before anything was moved into it.
+    /// Said once.
+    fn kept_is_due(&self) -> bool {
+        let keeps = &self.comparison.keeps;
+        if !keeps.load(Ordering::SeqCst) || self.refresh().is_err() {
+            return false;
+        }
+        let (held, lists_none) = {
+            let body = self.body();
+            (body.generation, body.kept.is_empty())
+        };
+        let newer = |record: Record| record.generation > held;
+        let still_older = self.recorded_here().is_some_and(newer) && !lists_none;
+        !still_older && !self.is_closed() && keeps.swap(false, Ordering::SeqCst)
+    }
+
     /// Makes `change` to the record, and to nothing else of it: the counter
     /// stays the one last saved here, also with an older file in use. None is
     /// made where there is none: the vault may just have been turned off.
@@ -1447,6 +1425,7 @@ impl Vault {
             vault: body.vault.clone().unwrap_or_default(),
             generation: body.generation,
             turning_on: false,
+            keeping: false,
             compared: Compared::Done,
         }
     }
@@ -1482,15 +1461,16 @@ struct Found {
 }
 
 impl Found {
-    /// `there` beside `held`. With `older`, what the turn on of the vault
-    /// moved into it is known to be the older copy, whatever the vault has
-    /// now: it may have been changed, renamed or deleted since.
-    fn between(held: &Body, there: &StoreContents, older: bool) -> Self {
-        let outdated = if older {
-            held.moved.among(there)
-        } else {
-            Wiping::default()
-        };
+    /// `there` beside `held`. What has one of the names `older` is known to be
+    /// the older copy, whatever the vault has now: it may have been changed,
+    /// renamed or deleted since.
+    fn between(held: &Body, there: &StoreContents, older: &[&Names]) -> Self {
+        let mut outdated = Wiping::default();
+        for names in older {
+            let mut among = names.among(&without(there, &outdated.0).0);
+            outdated.0.profiles.append(&mut among.0.profiles);
+            outdated.0.secrets.append(&mut among.0.secrets);
+        }
         let left = without(there, &outdated.0);
         let differing = held.differing(&left.0);
         Self {
@@ -1832,6 +1812,7 @@ fn open(file: &SealedFile, key: &[u8; 32]) -> Result<Body, VaultError> {
     body.vault = read.vault;
     body.generation = read.generation;
     body.moved = read.moved;
+    body.kept = read.kept;
     body.seen = file.seen;
     Ok(body)
 }
@@ -2086,6 +2067,7 @@ impl CredentialStore for Vault {
         changed.vault = fresh.vault.clone();
         changed.generation = fresh.generation;
         changed.moved = fresh.moved.clone();
+        changed.kept = fresh.kept.clone();
         self.refuse_undecided(&fresh, &changed)?;
         self.save(&lock, changed)
     }
@@ -2601,19 +2583,15 @@ impl ActiveStore {
     /// to the vault does the same.
     pub fn accept_vault_file(&self) -> Result<(), VaultError> {
         self.follow_vault_file()?;
-        // Before the state is held, and never with it: the keychain may take
-        // seconds.
-        let (keychain, _) = self.keychain();
-        let vault = Arc::clone(unlocked_vault(&self.state())?);
-        let lock = WriteLock::take(&self.vault_file).ok();
-        // As it is now: a file that cannot be read has none of them.
-        let there = vault.reread(lock.as_ref()).unwrap_or_default();
-        vault.comparison.confirm(&there);
-        let file = vault.recorded_as();
-        vault.note(|record| record.generation = file.generation);
-        vault.comparison.release();
-        drop(lock);
-        Self::remove_released(&vault, keychain);
+        {
+            let state = self.state();
+            let vault = unlocked_vault(&state)?;
+            let _lock = WriteLock::take(&self.vault_file).ok();
+            let file = vault.recorded_as();
+            vault.note(|record| record.generation = file.generation);
+        }
+        let (keychain, real) = self.keychain();
+        self.settle_kept(keychain, real);
         Ok(())
     }
 
@@ -2920,13 +2898,15 @@ impl ActiveStore {
         real: bool,
         at_once: bool,
     ) {
-        let outgrown = real && vault.outgrew_kept();
+        let due = real && vault.kept_is_due();
+        if due {
+            vault.comparison.owed.store(true, Ordering::SeqCst);
+        }
         if !vault.comparison.is_owed() || !(real || at_once) {
             return;
         }
         let mut tried = vault.comparison.tried();
-        let waits =
-            !(at_once || outgrown) && tried.is_some_and(|tried| tried.elapsed() < COMPARE_AGAIN);
+        let waits = !(at_once || due) && tried.is_some_and(|tried| tried.elapsed() < COMPARE_AGAIN);
         // Another thread may have made it while this one waited.
         if waits || !vault.comparison.is_owed() {
             return;
@@ -2966,54 +2946,92 @@ impl ActiveStore {
         let Some(copies) = vault.read_beside(Ok(keychain), known.as_ref())? else {
             return Ok(());
         };
+        if copies.0.is_empty() {
+            vault.compared(Wiping::default());
+            let _lock = lock.map_err(store_error)?;
+            vault.note(|record| {
+                record.compared = Compared::Done;
+                record.turning_on = false;
+                record.keeping = false;
+            });
+            return Ok(());
+        }
         // As the file is now: another copy of the app may have saved it while
         // its key was made.
-        let lock = lock.and_then(|lock| {
-            if !copies.0.is_empty() {
-                let fresh = vault.reread(Some(&lock))?;
-                // An older one put back lacks what is held here: the
-                // keychain's copy of it may then be the only one saved.
-                vault.refuse_older(&fresh)?;
-                vault.take_in_under(&lock, fresh);
-            }
-            Ok(lock)
+        let read = lock.and_then(|lock| {
+            let file = vault.reread(Some(&lock))?;
+            // An older one put back lacks what is held here: the keychain's
+            // copy of it may then be the only one saved.
+            vault.refuse_older(&file)?;
+            Ok((lock, file))
         });
-        let older = known.is_some_and(|record| record.turning_on);
+        let (lock, mut file) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                // Without the lock, or the file, nothing is changed, here or
+                // there. What differs is not used all the same.
+                let differing = {
+                    let held = vault.body();
+                    let older = held.known_older(known.as_ref());
+                    Found::between(&held, &copies.0, &older).differing
+                };
+                vault.compared(differing);
+                return Err(store_error(error));
+            }
+        };
+        // From here on by what was read, whatever comes to the file, or to
+        // this vault (a lock), meanwhile.
+        let behind = file.is_behind(known.as_ref());
         let Found {
             lacking,
             differing,
             settled,
             outdated,
-        } = Found::between(&vault.body(), &copies.0, older);
+        } = Found::between(&file, &copies.0, &file.known_older(known.as_ref()));
         let to_choose = !differing.0.is_empty();
-        // First, so that whatever fails below, none of them is used. Without
-        // the lock, or the file, nothing is changed, here or there.
+        // First, so that whatever fails below, none of them is used.
         vault.compared(differing);
-        let lock = lock.map_err(store_error)?;
         vault.note(|record| record.compared = Compared::leaving(to_choose));
-        if !lacking.0.is_empty() {
-            vault.change_unasked(&lock, |body| body.take_lacking(&lacking.0))?;
+        file.take_lacking(&lacking.0);
+        if !behind {
+            if lacking.0.is_empty() {
+                vault.take_in_under(&lock, file);
+            } else {
+                vault.save(&lock, file)?;
+            }
+            Self::take_out(keychain, &settled.0)?;
+            vault.note(|record| {
+                record.turning_on = false;
+                record.keeping = false;
+            });
+            return Ok(());
         }
-        // Beside an older file the keychain keeps its own (#609): the newer
-        // one, once it is back, may have none of them.
-        let done_with = if vault.is_behind() {
-            vault.set_kept(without(&settled.0, &outdated.0));
-            outdated
+        // Beside an older file the keychain keeps what is not known to be the
+        // older copy (#609). The file says of what first: a record that says
+        // so beside a file that does not would be of other names.
+        let kept = Names::of(&without(&settled.0, &outdated.0).0);
+        let keeps = !kept.is_empty();
+        if lacking.0.is_empty() && file.kept == kept {
+            vault.take_in_under(&lock, file);
         } else {
-            settled
-        };
-        Self::take_out(keychain, &done_with.0)?;
+            file.kept = kept;
+            vault.save_as_older(&lock, file)?;
+        }
+        vault.note(|record| record.keeping = keeps);
+        vault.comparison.keeps.store(keeps, Ordering::SeqCst);
+        Self::take_out(keychain, &outdated.0)?;
         vault.note(|record| record.turning_on = false);
         Ok(())
     }
 
-    /// Removes from the keychain what it kept beside an older file, once the
-    /// user took that file as the current one. What stays is removed at the
-    /// next unlock.
-    fn remove_released(vault: &Vault, keychain: &dyn CredentialStore) {
-        let released = std::mem::take(&mut *vault.comparison.released());
-        if let Err(error) = Self::take_out(keychain, &released.0) {
-            eprintln!("the vault is saved, but the keychain may still hold copies of its profiles or secrets: {error}");
+    /// After a change that may have taken an older file as the current one:
+    /// the keychain gives up what it kept beside it (#609). Without the store's
+    /// state held, as the keychain may take seconds.
+    fn settle_kept(&self, keychain: &dyn CredentialStore, real: bool) {
+        if let Some(vault) = self.open_vault() {
+            if vault.comparison.keeps.load(Ordering::SeqCst) {
+                self.settle_keychain(&vault, keychain, real, false);
+            }
         }
     }
 
@@ -3075,7 +3093,7 @@ impl ActiveStore {
     /// the same.
     pub fn keep_logins(&self, choices: &[LoginChoice]) -> Result<Vec<UndecidedLogin>, VaultError> {
         self.follow_vault_file()?;
-        let (keychain, _) = self.keychain();
+        let (keychain, real) = self.keychain();
         let vault = Arc::clone(unlocked_vault(&self.state())?);
         let lock = WriteLock::take(&self.vault_file)?;
         // Read again for a login of the vault's too: with its file out of
@@ -3122,7 +3140,8 @@ impl ActiveStore {
                 )))
             })?;
         }
-        Self::remove_released(&vault, keychain);
+        drop(lock);
+        self.settle_kept(keychain, real);
         Ok(vault.undecided())
     }
 
@@ -3149,7 +3168,7 @@ impl ActiveStore {
     /// On a failure to remove, the vault holds them all, and some are still
     /// in the keychain.
     pub fn take_in_others(&self) -> Result<OtherLogins, VaultError> {
-        let (keychain, _) = self.keychain();
+        let (keychain, real) = self.keychain();
         let Some(others) = keychain.others() else {
             return Ok(OtherLogins::default());
         };
@@ -3163,13 +3182,14 @@ impl ActiveStore {
             body.take_lacking(&there.0);
             Wiping(body.contents())
         })?;
-        Self::remove_released(&vault, keychain);
         let moved = held_by(&held.0, &there.0);
         Self::take_out(others, &moved.0).map_err(|error| {
             VaultError::Store(StoreError(format!(
                 "the vault holds the other profiles and secrets of the keychain too, but some of them are still in the keychain: {error}"
             )))
         })?;
+        drop(lock);
+        self.settle_kept(keychain, real);
         let (all, taken) = (OtherLogins::of(&there.0), OtherLogins::of(&moved.0));
         Ok(OtherLogins {
             profiles: all.profiles - taken.profiles,
@@ -3440,11 +3460,9 @@ impl ActiveStore {
         let lock = WriteLock::take(&self.vault_file)?;
         let mut fresh = opened.reread(Some(&lock))?;
         vault.refuse_older(&fresh)?;
-        vault.comparison.confirm(&fresh);
         fresh.advance();
         let renewed = renewed.recorded(self.record.clone());
         renewed.write(&lock, &fresh)?;
-        vault.comparison.release();
         drop(lock);
         // What the user has yet to choose is still to be chosen.
         renewed.body().undecided = std::mem::take(&mut vault.body().undecided);
@@ -3453,14 +3471,15 @@ impl ActiveStore {
             vault.comparison.is_owed(),
             vault.comparison.withheld().clone(),
         );
-        *renewed.comparison.released() = std::mem::take(&mut *vault.comparison.released());
+        let keeps = vault.comparison.keeps.load(Ordering::SeqCst);
+        renewed.comparison.keeps.store(keeps, Ordering::SeqCst);
         // Whoever still reads from it goes on with the other
         // ([`with`](Self::with)): a lock would close that one only.
         vault.close();
-        let renewed = Arc::new(renewed);
-        *state = State::Unlocked(Arc::clone(&renewed));
+        *state = State::Unlocked(Arc::new(renewed));
         drop(state);
-        Self::remove_released(&renewed, self.keychain().0);
+        let (keychain, real) = self.keychain();
+        self.settle_kept(keychain, real);
         Ok(())
     }
 
@@ -3725,8 +3744,8 @@ impl ActiveStore {
         };
         if changed.is_err() {
             let _ = self.follow_vault_file();
-        } else if let Some(vault) = self.open_vault() {
-            Self::remove_released(&vault, keychain);
+        } else {
+            self.settle_kept(keychain, real);
         }
         changed
     }

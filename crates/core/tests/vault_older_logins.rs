@@ -1294,6 +1294,126 @@ fn a_login_read_while_the_master_password_changes_is_given_out() {
     assert_eq!(store.status(), VaultStatus::Unlocked);
 }
 
+/// Another copy turns the vault off just as this one is to remove what the
+/// keychain kept: that is where the logins are now, so it stays.
+#[test]
+fn a_vault_turned_off_before_the_keychain_gives_up_what_it_kept_loses_no_login() {
+    type Take = fn(&ActiveStore);
+    let accepts: Take = |store| store.accept_vault_file().unwrap();
+    let edits: Take = |store| store.put(SCOPE, &profile("edge", "e")).unwrap();
+    for take in [accepts, edits] {
+        let gate = Gate::default();
+        gate.open();
+        let computer =
+            Computer::with_keychain(FailingStore::gated(Failures::default(), gate.clone()));
+        computer.with_an_older_file();
+        let store = computer.unlocked();
+        let other = ActiveStore::new(Box::new(computer.keychain.mended()), &computer.vault)
+            .with_record(&computer.record);
+        other.unlock(MASTER).unwrap();
+
+        gate.close();
+        std::thread::scope(|scope| {
+            let taking = scope.spawn(|| take(&store));
+            let reached = gate.wait_reached(Duration::from_secs(10));
+            let off = other.turn_off(MASTER);
+            gate.open();
+            assert!(reached, "the keychain is asked again");
+            off.unwrap();
+            taking.join().unwrap();
+        });
+        assert_eq!(password(&other, "own").as_deref(), Some("o"));
+        assert_eq!(password(&store, "own").as_deref(), Some("o"));
+        assert_eq!(store.status(), VaultStatus::Off);
+    }
+}
+
+/// The keychain refuses to give up what it kept when the user deletes one
+/// login and changes another: neither is brought back or asked about, by
+/// another copy that is open or at the next unlock, and the keychain is
+/// emptied then.
+#[test]
+fn what_was_deleted_from_an_older_file_does_not_come_back_from_the_keychain() {
+    for open_elsewhere in [true, false] {
+        let computer = Computer::new();
+        computer.with_an_older_file();
+        let more = profile("more", "m");
+        computer.keychain.put(SCOPE, &more).unwrap();
+        let other = open_elsewhere.then(|| computer.unlocked());
+        let refusing = computer.keychain.failing(Failures {
+            deletes_after: Some(0),
+            ..Failures::default()
+        });
+        let store =
+            ActiveStore::new(Box::new(refusing), &computer.vault).with_record(&computer.record);
+        store.unlock(MASTER).unwrap();
+        assert!(store.delete(SCOPE, "own").unwrap());
+        store.put(SCOPE, &profile("more", "changed")).unwrap();
+        assert!(password(&computer.keychain, "own").is_some());
+
+        let next = other.unwrap_or_else(|| computer.unlocked());
+        assert_eq!(password(&next, "own"), None, "{open_elsewhere}");
+        assert_eq!(password(&next, "more").as_deref(), Some("changed"));
+        assert!(next.undecided().is_empty());
+        assert!(computer.keychain.held().is_empty(), "{open_elsewhere}");
+        assert_eq!(password(&computer.file(), "own"), None);
+    }
+}
+
+/// Logins read all the while the user deletes one do not bring it back.
+#[test]
+fn a_login_deleted_from_an_older_file_stays_deleted_while_others_are_read() {
+    for _ in 0..10 {
+        let computer = Computer::new();
+        computer.with_an_older_file();
+        let store = computer.unlocked();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        let _ = store.get(SCOPE, "core");
+                    }
+                });
+            }
+            let deleted = store.delete(SCOPE, "own");
+            done.store(true, Ordering::SeqCst);
+            assert!(deleted.unwrap());
+        });
+        assert_eq!(password(&store, "own"), None);
+        assert!(computer.keychain.held().is_empty());
+        assert_eq!(password(&computer.unlocked(), "own"), None);
+    }
+}
+
+/// The vault is locked in the middle of a late comparison with the keychain,
+/// beside an older file: the keychain keeps its own all the same.
+#[test]
+fn a_lock_during_a_late_comparison_beside_an_older_file_loses_no_login() {
+    let gate = Gate::default();
+    gate.open();
+    let computer = Computer::with_keychain(FailingStore::gated(Failures::default(), gate.clone()));
+    let newer = computer.with_an_older_file();
+    computer.keychain.refuse_reads(true);
+    let store = computer.unlocked();
+    computer.keychain.refuse_reads(false);
+
+    gate.close();
+    std::thread::scope(|scope| {
+        let comparing = scope.spawn(|| store.compare_again());
+        let reached = gate.wait_reached(Duration::from_secs(10));
+        let locked = store.lock();
+        gate.open();
+        assert!(reached);
+        assert!(locked.unwrap());
+        comparing.join().unwrap();
+    });
+    fs::write(&computer.vault, newer).unwrap();
+    store.unlock(MASTER).unwrap();
+    assert_eq!(password(&store, "own").as_deref(), Some("o"));
+    assert_eq!(password(&store, "core").as_deref(), Some("new"));
+}
+
 /// Another copy turns the vault off while this one unlocks it: nothing says
 /// afterwards that a vault is on.
 #[test]
