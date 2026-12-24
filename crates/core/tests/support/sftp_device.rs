@@ -134,6 +134,17 @@ impl SftpDevice {
         )
     }
 
+    /// Asks how it may log in, as a login with nothing: whether that was
+    /// taken.
+    pub async fn log_in_with_nothing(&mut self, username: &str) -> bool {
+        matches!(
+            tokio::time::timeout(WAIT, self.handle.authenticate_none(username))
+                .await
+                .expect("the login was not answered"),
+            Ok(AuthResult::Success)
+        )
+    }
+
     /// Logs in with a key: whether it was taken.
     pub async fn log_in_with_key(&mut self, username: &str, key: PrivateKey) -> bool {
         let key = PrivateKeyWithHashAlg::new(Arc::new(key), None);
@@ -303,6 +314,21 @@ impl RawSftp {
         self.channel.eof().await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         self.channel.close().await.unwrap();
+    }
+
+    /// Says that no more requests come, and waits until the server closes
+    /// the session: the exit status it gave, if any.
+    pub async fn exit_status(mut self) -> Option<u32> {
+        self.channel.eof().await.unwrap();
+        let mut status = None;
+        loop {
+            match tokio::time::timeout(WAIT, self.channel.wait()).await {
+                Ok(Some(ChannelMsg::ExitStatus { exit_status })) => status = Some(exit_status),
+                Ok(Some(ChannelMsg::Close) | None) => return status,
+                Ok(Some(_)) => {}
+                Err(_) => panic!("the session was not closed"),
+            }
+        }
     }
 
     /// Closes the session at once.

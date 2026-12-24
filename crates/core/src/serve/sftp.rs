@@ -100,6 +100,11 @@ pub const MAX_HANDLES: usize = 16;
 /// before it is closed.
 pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 
+/// Login requests taken on one connection, of whatever kind: a client asks
+/// first how it may log in (OpenSSH does), or offers its keys. Passwords
+/// are counted apart ([`MAX_LOGIN_ATTEMPTS`]).
+const MAX_LOGIN_REQUESTS: usize = 10;
+
 /// How long a stop waits for one connection to be told.
 const DISCONNECT_WAIT: Duration = Duration::from_millis(500);
 
@@ -328,7 +333,7 @@ impl SftpServer {
             auth_rejection_time: LOGIN_REJECTION_TIME,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys,
-            max_auth_attempts: MAX_LOGIN_ATTEMPTS,
+            max_auth_attempts: MAX_LOGIN_REQUESTS,
             inactivity_timeout: Some(IDLE_TIMEOUT),
             nodelay: true,
             ..Default::default()
@@ -645,6 +650,7 @@ async fn connection(
         task,
         peer,
         logged_in: logged_in.clone(),
+        passwords_refused: 0,
         channels: HashMap::new(),
         open: std::collections::HashSet::new(),
         limits: limits.clone(),
@@ -746,8 +752,8 @@ async fn no_longer_answered(shared: &Shared, address: IpAddr, limits: &files::Li
 }
 
 /// A login refused: a password may still be tried (russh would otherwise
-/// take the method off the list after one refusal), up to the attempts of
-/// the connection.
+/// take the method off the list after one refusal), up to
+/// [`MAX_LOGIN_ATTEMPTS`].
 fn password_only() -> Auth {
     Auth::Reject {
         proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
@@ -765,6 +771,8 @@ struct Device {
     task: Task,
     peer: SocketAddr,
     logged_in: Arc<AtomicBool>,
+    /// Passwords refused on this connection.
+    passwords_refused: usize,
     /// Channels opened and not yet SFTP sessions. What comes on them is
     /// taken off already, so that it cannot hold up the connection.
     channels: HashMap<ChannelId, line::Requests>,
@@ -820,16 +828,23 @@ impl russh::server::Handler for Device {
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        if self.passwords_refused >= MAX_LOGIN_ATTEMPTS {
+            // Not even looked at: the connection ends.
+            return Err(russh::Error::Disconnect);
+        }
         let right = self.shared.login.matches(user, password);
         let (answer, outcome) = match self.shared.door.login(self.number, self.peer.ip(), right) {
             Ok(()) => {
                 self.logged_in.store(true, Ordering::Release);
                 (Auth::Accept, Some(SftpOutcome::LoggedIn))
             }
-            Err(told) => (
-                password_only(),
-                told.map(|reason| SftpOutcome::Refused { reason }),
-            ),
+            Err(told) => {
+                self.passwords_refused += 1;
+                (
+                    password_only(),
+                    told.map(|reason| SftpOutcome::Refused { reason }),
+                )
+            }
         };
         if let Some(outcome) = outcome {
             self.shared
