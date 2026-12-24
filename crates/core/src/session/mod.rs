@@ -121,6 +121,7 @@ pub use own_forward::{
     HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
     FILE_NAME as OWN_FORWARDS_FILE,
 };
+pub(crate) use passphrase::Passphrases;
 pub use passphrase::{
     forget_key_passphrases, hold_remembering, on_save_key_passphrase, remembers_key_passphrases,
     resume_remembering, PASSPHRASE_ATTEMPTS,

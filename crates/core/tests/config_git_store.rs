@@ -14,6 +14,7 @@ use enodix_core::configs::{ConfigStore, GitOutcome, GitRepositories, SaveOutcome
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
+use enodix_core::job::results::RunStore;
 use enodix_core::job::{self, JobEvent, JobOptions, JobPlan, JobStep, JobTarget};
 use enodix_core::workspace::{HostId, Workspace};
 use support::{TestSshServer, PASSWORD, USERNAME, WAIT};
@@ -499,11 +500,21 @@ async fn back_up(
         configs: Some(configs.clone()),
         ..JobOptions::default()
     };
+    // Kept as the app keeps its runs, with what the git store did (#532).
+    let kept = TempDir::new().unwrap();
+    let runs = RunStore::new(kept.path());
+    let id = workspace.id().unwrap();
+    let target = JobTarget::Folder {
+        path: "Site".into(),
+    };
+    let mut recorder = runs.begin(id, &target, &plan).unwrap();
     let mut job = job::start(&support::manager(), plan, options).unwrap();
     let mut git = None;
     let report = tokio::time::timeout(WAIT * 3, async {
         loop {
-            match job.next().await.expect("the job ended without a report") {
+            let event = job.next().await.expect("the job ended without a report");
+            recorder.record(&event).unwrap();
+            match event {
                 JobEvent::GitStore { outcome } => git = Some(outcome),
                 JobEvent::Finished(report) => return report,
                 _ => {}
@@ -512,6 +523,7 @@ async fn back_up(
     })
     .await
     .expect("the job did not finish");
+    assert_eq!(runs.run(id, recorder.id()).unwrap().git_store, git);
     let outcome = report.hosts[0]
         .backup
         .clone()
@@ -884,6 +896,32 @@ fn a_refused_commit_leaves_nothing_staged() {
     assert!(status.contains("A  staged.txt"), "{status}");
     assert!(status.contains("?? Site/"), "{status}");
     assert!(!status.contains("A  Site"), "{status}");
+}
+
+/// The reason is kept with the run (#532), so what a hook prints is cut.
+#[test]
+fn what_a_noisy_hook_prints_is_cut() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let repo = repository(&temp);
+    pre_commit_hook(
+        &repo,
+        "i=0\nwhile [ $i -lt 500 ]; do echo \"line $i é is refused\" >&2; i=$((i+1)); done\nexit 1",
+    );
+    let store = ConfigStore::new(temp.path().join("configs"));
+    store.set_git_repository(Some(repo.clone()));
+    kept(&store, "r1", "hostname r1\n");
+
+    match store.commit_run("ws", &[host("r1")], "Config backup") {
+        Some(GitOutcome::Failed { reason }) => {
+            assert!(reason.contains("line 0 é is refused"), "{reason}");
+            assert!(reason.ends_with("(and more)"), "{reason}");
+            assert!(reason.chars().count() < 2100, "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// #346: what the git store commits is masked with the host platform's own

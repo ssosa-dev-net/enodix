@@ -22,9 +22,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, State};
 
-use super::{
-    calling_window, off_app, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow,
-};
+use super::{calling_window, with_open_profiles, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
 /// The open browsers, and the trusted host keys they check against (the
 /// sessions' own).
@@ -206,7 +204,7 @@ pub(super) async fn files_upload(
 
 /// Runs `work`, which looks at the local disk (maybe a slow share), on a
 /// thread of the blocking pool.
-async fn off_main<R: Runtime, T: Send + 'static>(
+async fn on_browsers<R: Runtime, T: Send + 'static>(
     app: AppHandle<R>,
     work: impl FnOnce(&FileBrowsers) -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -227,7 +225,7 @@ pub(super) async fn files_download<R: Runtime>(
     replace: Vec<String>,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Vec<Added>, String> {
-    let added = off_main(app, move |browsers| {
+    let added = on_browsers(app, move |browsers| {
         browsers.download(id, &folder, names, &into, &replace)
     })
     .await?
@@ -463,7 +461,7 @@ pub(super) async fn files_fetch<R: Runtime>(
     replace: bool,
     on_update: Channel<TransferUpdate>,
 ) -> Result<Added, String> {
-    let added = off_main(app, move |browsers| {
+    let added = on_browsers(app, move |browsers| {
         browsers.fetch(id, &remote, &into, replace)
     })
     .await?
@@ -493,7 +491,7 @@ pub(super) async fn files_existing_locally<R: Runtime>(
     folder: PathBuf,
     names: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    off_main(app, move |browsers| {
+    on_browsers(app, move |browsers| {
         browsers.existing_locally(&folder, &names)
     })
     .await

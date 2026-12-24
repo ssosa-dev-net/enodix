@@ -6,8 +6,8 @@ Changed
   **If you use the git store with several workspaces, choose a repository for
   each after the update.** Until then the first to be backed up keeps the one
   you named and the others are not committed, even where no names clash. Their
-  backups are kept, and a run in the app gives the reason; a scheduled one
-  gives it only in its output, with exit status 1 [531].
+  backups are kept, and the run's tab gives the reason, for a scheduled run
+  too [531].
 
 Fixed
 

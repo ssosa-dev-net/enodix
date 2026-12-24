@@ -210,6 +210,8 @@ export function jobTargetLabel(target: JobTarget): string {
     const host = workspace ? api.findHost(workspace.tree, target.ids[0]) : null;
     return host?.name ?? target.ids[0];
   }
+  // A saved job that is gone (#532): which hosts it had is not known.
+  if (target.ids.length === 0) return "its own hosts";
   return `${target.ids.length} hosts`;
 }
 
