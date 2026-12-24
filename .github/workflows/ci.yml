@@ -1,5 +1,5 @@
 # Runs the checks a change must pass before it is merged (CONTRIBUTING.md):
-# `npm run check` (format check, clippy, svelte-check, the interface tests,
+# `npm run check` (format check, document checks, clippy, svelte-check, the interface tests,
 # every Rust test) and
 # `npm run test:python` (the Python bridge against the headless binary), on
 # Linux and on Windows, each on x64 and on ARM64 (#172). The containerlab suite and the installer checks
@@ -95,6 +95,9 @@ jobs:
       - name: Changelog fragments (their tests, then a check of changelog.d/)
         run: npm run changelog:check
 
+      - name: Named documents exist (the check's tests, then the check)
+        run: npm run docs:check
+
       - name: Release gate tests
         if: runner.os == 'Linux'
         run: npm run test:release-gate
@@ -160,7 +163,7 @@ jobs:
 
       # Off in every other build (the `escape-tests` feature of enodix-core):
       # this test binary starts processes through WMI and names a false
-      # parent, so antivirus programs quarantine it (testing.md).
+      # parent, so antivirus programs quarantine it.
       - name: Credential agent escape tests (opt-in)
         shell: bash
         run: |
@@ -194,7 +197,7 @@ jobs:
           cargo test -p enodix-core --test python_env -- --ignored | tee python-setup.log
           grep -q "test result: ok. 1 passed; 0 failed; 0 ignored" python-setup.log
 
-  # The end-to-end smoke test (scripts/smoke.mjs, docs/agents/areas/testing.md):
+  # The end-to-end smoke test (scripts/smoke.mjs):
   # builds the app and drives its real windows through WebView2's DevTools
   # port. A job of its own, so that its name is a stable status check and the
   # Windows runner's cache is not shared with `check`. It runs on the runner's

@@ -212,7 +212,7 @@
     }
   }
 
-  // Listed so that closing the tab, quitting or opening another workspace
+  // Listed so that closing the tab, quitting, opening another workspace or a layout
   // asks about unsaved changes first.
   $effect(() => {
     registerSnippet(tab, {
