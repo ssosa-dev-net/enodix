@@ -1111,12 +1111,9 @@ impl FileBrowsers {
                 }
                 continue;
             }
-            // The damaged file an upload left is nothing to keep: on a device
-            // that cannot rename it is written over.
-            let over_damaged = match (note, &copy.target) {
-                (Some(note), Some(target)) => as_left(note, target),
-                _ => false,
-            };
+            // A damaged file is nothing to keep, nor is what a cut upload made
+            // of it: on a device that cannot rename it is written over.
+            let over_damaged = note.is_some();
             // The target must still be what the comparison saw; the engine
             // looks again just before the copy starts (#359).
             match target_changed(&browser.sftp, &stored.remote_root, &copy, &mut remote_cache).await
@@ -1218,7 +1215,12 @@ impl FileBrowsers {
         match stamp.direction {
             Direction::Upload => {
                 if let Ok(browser) = self.browser(sync.browser) {
-                    let _ = browser.sftp.set_modified(&stamp.remote, time).await;
+                    let set = browser.sftp.set_modified(&stamp.remote, time).await;
+                    // Sent, but its check gave no answer (#522): the file is
+                    // still as the upload left it.
+                    if let (Ok(()), Ok((_, link))) = (set, self.link(sync.browser)) {
+                        link.time_set(&stamp.remote, time).await;
+                    }
                 }
             }
             Direction::Download => {
@@ -1249,8 +1251,8 @@ impl FileBrowsers {
         }
         if sync.changed + changed > 0 {
             summary.deletes_held = Some(
-                "nothing was deleted: some files changed since the comparison and were not \
-                 copied, and deleting waits until every copy has gone through"
+                "nothing was deleted: some files were left out, as they changed since the \
+                 comparison or their last upload is not known to be good, and deleting waits until every copy has gone through"
                     .to_owned(),
             );
             return;

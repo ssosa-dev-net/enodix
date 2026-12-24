@@ -185,7 +185,9 @@ hidden files included, each with its size, time and permissions.
   it again. Both ways does too, unless the file was written to on the device
   since: then, as in a mirror down or when there is no local file, it is
   listed as left alone. Send it again, or delete it on the device. A file
-  whose upload is still being checked is left alone too, in every direction.
+  whose upload is still being checked is left alone too, in every direction,
+  and so is one whose check was cut short because the app closed: send it
+  again yourself, or delete it.
 
   **Partial files.** The hidden partial file a cancelled or failed transfer
   kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
@@ -593,8 +595,8 @@ device: a mirror up and both ways send it again, and where that is not
 possible it is listed as left alone. This ends when:
 
 - the file is sent again and checked (or sent with the check off, or to a
-  platform with no checksum command). A check that is cancelled or gives no
-  answer does not end it;
+  platform with no checksum command). For a file that turned out damaged, a
+  check that is cancelled or gives no answer does not end it;
 - a file job finds that its checksum is right;
 - it is deleted in the Files tab or by **Synchronise**.
 

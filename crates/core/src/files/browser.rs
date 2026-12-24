@@ -1588,11 +1588,17 @@ impl FileBrowsers {
     }
 }
 
-/// Deletes the file at `path` on the device, and the note that its upload
-/// failed its check (#522).
+/// Deletes the file or link at `path` on the device, and the note that the
+/// file's upload failed its check (#522). A note is of the file a link leads
+/// to, which stays when the link goes, and so does its note.
 async fn delete_file(link: &Link, sftp: &Sftp, path: &str) -> Result<(), FileError> {
     // Read first: a device may not say the path of a file that is gone.
-    let note = link.upload_note(path).await.ok().flatten();
+    let mut note = link.upload_note(path).await.ok().flatten();
+    if note.is_some()
+        && !matches!(sftp.lstat(path).await, Ok(entry) if entry.kind == EntryKind::File)
+    {
+        note = None;
+    }
     sftp.delete_file(path).await?;
     if let Some(note) = note {
         link.forget_upload(&note.path).await;

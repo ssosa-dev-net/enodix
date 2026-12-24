@@ -118,7 +118,10 @@ impl Link {
     /// `at_its_name`, the file has its own name already, and is noted as
     /// being checked until [`Link::check_ended`] says what came of it.
     pub(super) async fn check_begins(&self, path: &str, size: u64, at_its_name: bool) -> Began {
-        let before = self.upload_note(path).await.ok().flatten();
+        let looked = self.upload_note(path).await;
+        // Not known: it may have failed before.
+        let unknown = looked.is_err();
+        let before = looked.ok().flatten();
         if before.is_none() && !at_its_name {
             return Began::default();
         }
@@ -139,7 +142,7 @@ impl Link {
                 modified,
                 checking: true,
             }),
-            failed_before: before.as_ref().is_some_and(|note| !note.checking),
+            failed_before: unknown || before.as_ref().is_some_and(|note| !note.checking),
             noted: before.is_some(),
         };
         if at_its_name {
@@ -175,6 +178,20 @@ impl Link {
             // The note that it was being checked stays, and does the same.
             Err(_) if began.noted => Ok(()),
             saved => saved,
+        }
+    }
+
+    /// The app gave the file at `path` the time `modified`: its note, if it
+    /// has one, says so too.
+    pub(super) async fn time_set(&self, path: &str, modified: SystemTime) {
+        if let Ok(Some(note)) = self.upload_note(path).await {
+            let sent = Sent {
+                path: note.path,
+                size: note.size,
+                modified: seconds(modified),
+                checking: note.checking,
+            };
+            let _ = self.note_upload(Some(sent)).await;
         }
     }
 
@@ -215,7 +232,7 @@ impl Link {
 pub(super) struct Began {
     /// The upload; `None` when there is nothing to note or forget.
     sent: Option<Sent>,
-    /// The file's upload before this one failed its check.
+    /// The file's upload before this one failed its check, or may have.
     failed_before: bool,
     /// There is a note of the file.
     noted: bool,

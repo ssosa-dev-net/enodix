@@ -558,12 +558,12 @@ impl Sender {
             Ok(Some(note)) => failed(format!(
                 "the file is there with the same size ({size} bytes), but its last upload {} and it could not be checked now ({reason}); tick overwrite to send it again",
                 match note.checking {
-                    true => "was never checked to its end",
+                    true => "is still being checked, or was never checked to its end",
                     false => "failed its checksum",
                 }
             )),
             Err(error) => failed(format!(
-                "the file is there with the same size ({size} bytes), but it could not be checked ({reason}), and nor what became of its last upload: {error}"
+                "the file is there with the same size ({size} bytes), but it could not be checked ({reason}), and what became of its last upload is not known: {error}"
             )),
         }
     }

@@ -695,10 +695,23 @@ async fn a_damaged_file_stays_known_until_it_is_sent_again_and_checked() {
     device.left_alone(SyncMode::Down, FAILED).await;
     device.sent_again(SyncMode::Up).await;
 
+    // Synchronise sends it over what is left, on a device that gives no
+    // checksum: still not known to be good, and still as it was left.
     device.server.sftp_quirks().full_after(u64::MAX);
+    device.server.sftp_quirks().remove_again();
+    device.answer(Answer::NoChecksum);
+    for mode in [SyncMode::Up, SyncMode::Both] {
+        let plan = device.plan(mode).await;
+        assert_eq!(device.run(plan).await, (1, Vec::new()));
+        assert_eq!(fs::metadata(device.there()).unwrap().len(), 600_000);
+        device.left_alone(SyncMode::Down, FAILED).await;
+        device.sent_again(SyncMode::Both).await;
+    }
+
     device.answer(Answer::Silent);
+    let asked = checks(&device.server).len();
     let (transfer, watch) = device.send();
-    device.asked(2).await;
+    device.asked(asked + 1).await;
     device.browsers.cancel_transfer(transfer);
     assert!(matches!(last(watch).await, TransferState::Done { .. }));
     device.left_alone(SyncMode::Down, FAILED).await;
@@ -737,6 +750,23 @@ async fn a_damaged_file_deleted_on_the_device_is_forgotten() {
         device.plan_that_fetches(BYTES.len()).await;
         fs::remove_file(device.there()).unwrap();
     }
+}
+
+/// #522: a link to a damaged file is not the file: deleting it leaves the
+/// file there, and known.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deleted_link_to_a_damaged_file_leaves_it_known() {
+    let device = Direct::new(Answer::Wrong(Format::Coreutils), BYTES).await;
+    let (_, watch) = device.send();
+    assert!(matches!(last(watch).await, TransferState::Failed { .. }));
+    let link = device.remote.path().join("latest.bin");
+    std::os::unix::fs::symlink(device.there(), &link).unwrap();
+    let kind = enodix_core::files::EntryKind::Link;
+    let deleted = device.browsers.delete(device.id, "/", "latest.bin", kind);
+    deleted.await.unwrap();
+    assert!(!link.exists() && device.there().exists());
+    device.left_alone(SyncMode::Down, FAILED).await;
 }
 
 /// #522: a connection lost while the device works out the checksum says so,
