@@ -24,7 +24,9 @@
 //!
 //! What was written is kept as a chain of hashes, a file per day, in
 //! [`RECORD_FOLDER`] below the log folder ([`integrity`]), which
-//! [`check_logs`] checks the logs against.
+//! [`check_logs`] checks the logs against. What is sent to devices outside a
+//! session's own log, job runs above all, is in the same chain
+//! ([`ActionRecord`]).
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -37,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+mod actions;
 mod check;
 mod copies;
 #[cfg(any(test, fuzzing))]
@@ -47,21 +50,26 @@ mod machine;
 mod migrate;
 mod retention;
 mod root;
+mod runs;
 mod syslog;
 mod template;
 
+pub use actions::ActionRecord;
 pub use check::{
-    check_copy, check_logs, DeletedLog, LastEntry, LogCheck, LogFinding, LogFindingKind, MovedLog,
-    SinceKept,
+    check_copy, check_logs, check_logs_and_runs, DeletedLog, LastEntry, LogCheck, LogFinding,
+    LogFindingKind, MovedLog, SinceKept,
 };
 pub use copies::{read_copy_settings, LogCopies, LogCopyStatus, LogCopyTarget};
-pub use integrity::{wait_until_recorded, RECORD_FOLDER};
+pub use integrity::{wait_until_recorded, WhyDeleted, RECORD_FOLDER};
 pub use migrate::Migrated;
 pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, LogRootSource};
+pub use runs::{DeletedRun, RunCheck, RunsElsewhere};
 pub use syslog::{SyslogAddress, SyslogTransport};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
-use integrity::{Entry, Event, Identity, Outside};
+pub(crate) use actions::Chain;
+pub(crate) use integrity::{hex, ActionKind, By, Entry, JobHostName, JobResult, KeptFile};
+use integrity::{Event, Identity, Outside};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
 pub(crate) use machine::this_machine;
@@ -376,15 +384,16 @@ impl LogFolder {
                 (from != file).then_some((moved.at, Event::Entry(Entry::Moved { from, file })))
             })
             .collect();
-        integrity::record(
-            &self.root,
-            events,
-            Outside {
-                activity: self.activity.clone(),
-                copies: self.copies.clone(),
-                app: app_name(self.app.as_deref()).to_owned(),
-            },
-        );
+        integrity::record(&self.root, events, self.outside());
+    }
+
+    /// Who hears of what is recorded for this folder.
+    fn outside(&self) -> Outside {
+        Outside {
+            activity: self.activity.clone(),
+            copies: self.copies.clone(),
+            app: app_name(self.app.as_deref()).to_owned(),
+        }
     }
 }
 

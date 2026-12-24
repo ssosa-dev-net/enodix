@@ -372,7 +372,8 @@ one the session had. A quick connection reconnects as it was made.
 A host with `auto_reconnect: true` (see [the inventory](inventory.md))
 reconnects by itself when its session drops. The closed bar counts down the
 wait, which grows from 2 s to 60 s over 8 tries; then it gives up. Any key
-stops it, and Enter reconnects at once.
+stops it, and Enter reconnects at once. A session in a window of its own
+does the same, and one moved during the wait goes on waiting there.
 
 It tries again only when the connection was lost, or the device (or a jump
 host) could not be reached or hung up before the login began. Once a login
@@ -944,8 +945,9 @@ on which computer the app ran as when it did something, so that operators
 sharing a workspace can tell their work apart. They are plain files in your
 own folders (`run.yaml`, the `.activity` day files, the logs), which you and
 any script job you run can change or delete, so they do not prove to anyone
-else what happened. The record below shows whether a log was changed since it
-was written, within the limits it describes.
+else what happened. The record below shows whether a log or a kept job run was
+changed since it was written, and has the steps, the pastes and the approvals
+too, within the limits it describes.
 
 **Log timestamps** puts the time before each line; **Log time zone**
 (`log_time_zone`) chooses how: **Local time** (as before),
@@ -970,14 +972,17 @@ started, finished (its size and the SHA-256 of what was written), moved with
 its host, or deleted by **Keep logs (days)**. Each line holds the hash of the
 line before it, and the first line of a day that of the last line of the day
 before: a chain. A record that begins in a folder with logs in it (from before
-this version) first names those.
+this version) first names those. The same record tells of the job runs, and of
+what else was sent to devices
+([below](#job-runs-pastes-and-approvals-in-the-record)).
 
 **Preferences → Session logs → Check the logs** compares every log in the log
-folder with the record. So does
+folder, and every job run kept on this computer, with the record. So does
 [`enodix-cli logs check`](cli.md#check-the-session-logs), on any folder,
 which can be a copy or one that is read only. They name:
 
-- each log that is **missing**, **changed** (a byte is enough) or **added** (a
+- each log, and each file of a job run, that is **missing** or **changed** (a
+  byte is enough), and each log that was **added** (a
   file the app has no record of, a note you saved there included). Only
   `workspaces` and `quick connect` are looked through, the two folders logs
   go to: anything else in the log folder is not mentioned;
@@ -1046,8 +1051,8 @@ Details:
 - A file name that is not valid text (Linux allows any bytes in one) is shown
   with those bytes as `\xNN`.
 - The app never deletes the record's files. They take about 600 bytes per
-  log. If you delete old ones, the check says that the day before the first
-  one left is missing.
+  log, and as much per host of a job run. If you delete old ones, the check
+  says that the day before the first one left is missing.
 - Move or rename logs only in the app (renaming the host): moved by hand, they
   are told as missing in one place and added in the other. Each log has an id
   in the record: if another copy of the app renames a host while a session of
@@ -1068,8 +1073,86 @@ Details:
   the other and tell it as missing or changed. The times are in milliseconds:
   two copies of the app that rename and delete one log in the very same one
   can have the same effect.
-- Job results and config backups have no such record. The config backups' git
-  store, if you use it, has git's own chain of hashes.
+- The versions in the config history have no such record: only the output of
+  the job run that fetched them does. The config backups' git store, if you use
+  it, has git's own chain of hashes.
+
+### Job runs, pastes and approvals in the record
+
+What is sent to devices outside a session's log is in the same record, from the
+app and from `enodix-cli run` and `backup`. Each line says which account on
+which computer did it, and with which version of the app:
+
+- A **job run** (a config backup is one). A line says that it started: what ran
+  on what, the digest of what is sent to which hosts (the one
+  `enodix-cli run --plan` prints), the hosts, and the schedule if it had one. A
+  line for each host says how it ended (done, failed, not tried or cancelled)
+  and has the hash of its output file, and, if the app logged in there, the
+  digest of the lines for that host. A line says that the run ended, with the
+  hash of its description (`run.yaml`). One more says that it was deleted, by
+  you or by [its age](jobs.md#deleting-old-runs). For a script job the hash of
+  the script file is there too, and for a file sent to hosts that of the file,
+  unless the job was cancelled before any host had it whole.
+- A **scheduled run that did not run**.
+- A snippet's **steps** started in a session, a **paste** you confirmed, and a
+  **script** you let into sessions and the lines it sent there: to which
+  sessions, how many lines, and a digest of the lines of a paste or a script
+  that only this computer can compare.
+- An **approval** kept on this computer that was given or
+  [taken back](#taking-an-approval-back), and what it covers.
+
+No line holds output, a line that was sent, or a secret. Why a host failed is
+left to `run.yaml`, as it can quote what the device said, and an approval's line
+leaves out a proxy command's arguments and a text the app types, its hash too.
+
+No setting of a host turns these lines off. **Logging** and **Log what the app
+did** are about the session logs, and others who write the workspace can change
+them.
+
+The check reads the job runs where this computer keeps them and names what is
+wrong as `jobs/<workspace id>/<run>`:
+
+- **missing**: a run, or a file of it, that is not there and that the record
+  does not say the app deleted. **changed**: an output file or `run.yaml` that
+  is not what was written.
+- A run the app **deleted** is listed, and is nothing wrong. But its age is what
+  its `run.yaml` says: one that was changed before the app deleted the run by
+  its age, or that was not that old by the record, is **changed**. Who can write
+  the folder with the job results can make the app say that it deleted a run, as
+  they can delete one in the app: look at the runs the check lists.
+- If the log folder is away when a run is deleted, the app keeps a note in the
+  folder with the job results (mostly in `.deleted-<run>`). It writes the line
+  once that folder can be written again: when you open a workspace, after a job
+  and before **Check the logs**. So does the next `enodix-cli run` or `backup`.
+  Until then the run is **missing**, and the check says why. A note waits a year.
+- A run **without an end** is still going, or the app was ended in it. The
+  hosts that ended are checked, the others are not.
+- If a file of a run could not be written when it ended (a full disk), the record
+  has no hash of it. The check lists such a run apart and does not call it
+  unchanged.
+- Runs kept **somewhere else** are counted: other computers can log to the same
+  folder, each with its runs on its own disk. Check them on that computer, with
+  the same log folder. A run is found again after you moved the folder with the
+  job results or renamed the computer, but one that is gone by then is only
+  counted here, not named as missing.
+- Runs kept here that **the record does not tell of** are counted too: those
+  from before this version, and those recorded in another log folder. A run is
+  recorded in the folder logs go to when it starts, whatever you choose later,
+  and so is its end and that it was deleted. If you moved or copied that folder
+  since, and logs go to the new one, it is told there too. Only a run whose
+  `run.yaml` was damaged does not say which folder that was: deleted, it is
+  missing there if logs go somewhere else by now.
+
+What it proves is what it proves of a log. The record can be written anew by
+whoever can write the log folder, so keep the last hash somewhere else, or send
+the record to a syslog server or a copy ([below](#copies-of-the-logs-elsewhere)).
+With `--expect`, the check says which runs were deleted, went on or started
+after the line you kept. It does not say that the device did what it was sent.
+
+Not in the record: a paste or a snippet without steps that was sent without a
+question (it is in the session's log, if that is on), a config backup made by
+itself as you log in, files sent from the Files tab, and a question you answered
+for this once only.
 
 ### Copies of the logs elsewhere
 
@@ -1159,7 +1242,9 @@ local0, severity informational, the app's name, `LOG`, and the text
 record's file and the line's hash in front, which is the hash
 `enodix-cli logs check --expect` takes. Whoever changes a log here and
 rewrites the record cannot change the hashes the server has. A raw log is not
-sent.
+sent. A job's start, each host's result and its end are lines of the record, so
+the server gets them too, from the app and from `enodix-cli run` and `backup`;
+the output is not sent, only its hash.
 
 - **Use TLS if the server has it.** The certificate must be for the name you
   typed and signed by an authority this computer trusts (add your company's
@@ -1168,7 +1253,9 @@ sent.
   to give. Over TCP and UDP everything goes
   unencrypted, and Preferences says so while one is set. UDP can also lose
   lines with nobody told, and lines longer than 1,024 bytes go in several
-  messages (6,000 bytes over TLS and TCP).
+  messages (6,000 bytes over TLS and TCP). The parts of a line of the record
+  have the same hash in front. Over UDP the start of a job on more than a few
+  hosts is such a line.
 - While the server does not answer, or takes no more, sessions go on and up to
   8 MB of lines wait in memory; it is tried again at least every minute. Lines
   beyond that are not sent: Preferences counts them, and a `LOST` message tells the server
@@ -1184,7 +1271,10 @@ sent.
 - Syslog has no receipt. Lines handed to a connection just before it breaks
   can be missing, and some can arrive twice.
 
-Job results and config backups are not copied. For the backups, the
+Of a job run, the copy and the syslog server get the lines of the record, not
+the output. `enodix-cli logs check --copy`, on the computer that ran the job,
+compares the runs it keeps with the copy's record. Config backups are not
+copied. For them, the
 **Config git store** is a repository you can push elsewhere.
 
 ## Keyword highlighting

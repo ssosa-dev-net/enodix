@@ -5,7 +5,9 @@
 //!
 //! The run is kept where the app keeps its runs, and a backup's versions
 //! where the app keeps its config history (and its git store, if the
-//! preferences name one), so the app shows them as its own. The data is
+//! preferences name one), so the app shows them as its own. That it ran is
+//! told to the record of the app's logs and the user's copies of it (#495,
+//! [`crate::logs::Recording`]). The data is
 //! looked for where the app has it (`data_folders::located`), and never
 //! moved. Logins come as for `credentials` (the running app, the keychain
 //! or the vault after asking its master password on a terminal; refused
@@ -59,6 +61,7 @@ use serde::Serialize;
 use crate::credentials::{
     approval_to_print, data_folder, local_folder, open_store, open_store_unasked,
 };
+use crate::logs::Recording;
 use crate::{
     arguments_and_limit, option_and_value, option_value, print, Failure, END_OF_OPTIONS, NAME,
 };
@@ -501,7 +504,11 @@ fn unattended(
             .saved_job(name)
             .map_or_else(|| name.trim().to_string(), |job| job.name.clone())
     });
-    let mut runs = RunStore::new(folders.jobs.clone()).with_app_version(env!("CARGO_PKG_VERSION"));
+    // Ends last, once all that is recorded of the job is handed in (#495).
+    let recording = Recording::start(&settings, &folders.jobs, &preferences, &workspace)?;
+    let mut runs = RunStore::new(folders.jobs.clone())
+        .with_app_version(env!("CARGO_PKG_VERSION"))
+        .with_record(recording.record.clone());
     if let Some(schedule) = &switches.scheduled {
         runs = runs.with_schedule(schedule);
     }

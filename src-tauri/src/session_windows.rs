@@ -725,6 +725,7 @@ pub(super) async fn session_attach(
     window: WebviewWindow,
     manager: State<'_, SessionManager>,
     tabs: State<'_, Tabs>,
+    shell: State<'_, Shell>,
     relays: State<'_, SessionRelays>,
     id: u64,
     on_output: Channel<InvokeResponseBody>,
@@ -751,6 +752,11 @@ pub(super) async fn session_attach(
         .map_err(|error| error.to_string())?;
     // Nobody holds it, so nothing is delivered between the two.
     let reported = relays.reported(session).unwrap_or_default();
+    let retry = shell
+        .reconnects
+        .planned(session, std::time::Instant::now())
+        .map(Into::into);
+    let gave_up = shell.reconnects.gave_up(session);
     let attached = relays
         .attach(
             session,
@@ -785,7 +791,21 @@ pub(super) async fn session_attach(
                 StateMessage::Connecting { .. } => StateMessage::Connecting {
                     waiting: reported.waiting.clone().map(Some),
                 },
-                other => other,
+                // The window before counted down to it (#537).
+                StateMessage::Closed {
+                    reason,
+                    offers_password_login,
+                    negotiation,
+                    advice,
+                    ..
+                } => StateMessage::Closed {
+                    reason,
+                    offers_password_login,
+                    negotiation,
+                    advice,
+                    retry,
+                    gave_up,
+                },
             }),
         algorithms: reported.algorithms,
         log_failure: reported.log_failure.map(|failure| failure.to_string()),
