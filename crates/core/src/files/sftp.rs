@@ -18,6 +18,8 @@ use tokio::sync::{watch, OwnedSemaphorePermit};
 use super::{FileConnection, Lost};
 use crate::session::connection::SubsystemRefusal;
 
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
 mod router;
 
 /// How many SFTP requests may wait for their answer at once, for reads and
@@ -302,13 +304,6 @@ impl FileConnection {
             })?;
         let channel_id = channel.id();
         let timeout = self.connect_timeout() * STALL_TIMEOUTS;
-        let config = Config {
-            max_concurrent_reads: REQUESTS_IN_FLIGHT,
-            max_concurrent_writes: REQUESTS_IN_FLIGHT,
-            max_write_packet_len: WRITE_SIZE,
-            request_timeout_secs: REQUEST_BACKSTOP_SECS,
-            ..Config::default()
-        };
         let answered = Arc::new(AtomicBool::new(false));
         let received = Arc::new(AtomicU64::new(0));
         let stream = Answered {
@@ -316,19 +311,8 @@ impl FileConnection {
             answered: answered.clone(),
             received: received.clone(),
         };
-        let (router, stream) = router::Router::start(stream);
-        match SftpSession::new_with_config(stream, config).await {
-            Ok(session) => Ok(Sftp {
-                shared: Arc::new(Shared {
-                    session,
-                    router,
-                    ended: self.ended(),
-                    timeout,
-                    renames: AtomicBool::new(false),
-                    received,
-                    _channel: permit,
-                }),
-            }),
+        match Sftp::over(stream, received, self.ended(), timeout, permit).await {
+            Ok(sftp) => Ok(sftp),
             Err(error) => {
                 // Read in this order: once the connection has ended, every
                 // channel the device ended before that has been noted.
@@ -470,6 +454,41 @@ pub(super) fn file_error(error: io::Error) -> FileError {
 }
 
 impl Sftp {
+    /// SFTP over `stream`, the channel's, once the device has answered.
+    /// `received` counts what comes on it, and `ended` tells when the
+    /// connection does.
+    async fn over<S>(
+        stream: S,
+        received: Arc<AtomicU64>,
+        ended: watch::Receiver<Option<Lost>>,
+        timeout: Duration,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Self, SftpError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let config = Config {
+            max_concurrent_reads: REQUESTS_IN_FLIGHT,
+            max_concurrent_writes: REQUESTS_IN_FLIGHT,
+            max_write_packet_len: WRITE_SIZE,
+            request_timeout_secs: REQUEST_BACKSTOP_SECS,
+            ..Config::default()
+        };
+        let (router, stream) = router::Router::start(stream);
+        let session = SftpSession::new_with_config(stream, config).await?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                session,
+                router,
+                ended,
+                timeout,
+                renames: AtomicBool::new(false),
+                received,
+                _channel: permit,
+            }),
+        })
+    }
+
     /// Why the connection ended, once it has.
     pub(crate) fn lost_reason(&self) -> Option<Lost> {
         let ended = &self.shared.ended;

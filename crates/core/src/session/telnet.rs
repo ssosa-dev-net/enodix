@@ -65,6 +65,8 @@ use crate::known_hosts::{CertificateFingerprint, KnownHosts};
 
 mod binary;
 mod files;
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
 
 use binary::{Binary, Carries, BINARY};
 use files::Files;
