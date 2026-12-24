@@ -42,7 +42,8 @@ use super::agent_approval::KeptKeys;
 use super::forward::{is_this_computer, ForwardKind, PortForward, Target};
 use super::origin::HostOrigin;
 use super::own_forward::{with_own, HostForward, OwnForwards};
-use crate::approvals::ApprovalFile;
+use crate::approvals::{ApprovalFile, ApprovalKind};
+use crate::logging::ActionRecord;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "remote_forwards.json";
@@ -211,6 +212,15 @@ impl RemoteForwardApprovals {
     pub fn in_memory() -> Self {
         Self {
             kept: KeptKeys::in_memory(),
+        }
+    }
+
+    /// The same approvals, each one given through this handle (and its
+    /// clones) told to `record` (#495).
+    #[must_use]
+    pub fn with_record(self, record: ActionRecord) -> Self {
+        Self {
+            kept: self.kept.with_record(record, ApprovalKind::PortForward),
         }
     }
 
