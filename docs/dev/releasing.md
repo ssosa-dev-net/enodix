@@ -482,7 +482,8 @@ comment on the pull request.
   `session/`, `job/`, `files/` or the platform definitions; the lrzsz test
   for modem code.
 - **Docs in step with the change**: the user guide,
-  `docs/guide/interface.md` when a feature moves, and a changelog fragment (`changelog.d/`, see its README).
+  `docs/guide/interface.md` when a feature moves, and a changelog fragment
+  (`changelog.d/`, see its README).
 - **Approval and green CI** before the squash merge.
 - **A flaky test** is re-run on its own and the failure recorded in the
   pull request. It is never skipped, ignored or quarantined to get a merge.
