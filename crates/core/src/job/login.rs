@@ -40,7 +40,9 @@ use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome};
 use crate::credentials::{HostLogin, Profiles};
 use crate::platform::PlatformInUse;
-use crate::session::{ConnectedSession, SessionId, SshTarget, WhenConnected};
+use crate::session::{
+    login_needing_person, ConnectedSession, Passphrases, SessionId, SshTarget, WhenConnected,
+};
 use crate::workspace::{HostId, Protocol, Workspace};
 
 /// How often a backup waiting for its question's answer looks whether its
@@ -292,10 +294,9 @@ impl LoginBackup {
         // would. Whether a jump host's would is looked at when it runs: the
         // first session through one has just logged in to it (#125).
         let target = match login {
-            SessionLogin::Profile => profiles
-                .profile_target(id)
-                .ok()
-                .filter(|target| crate::session::login_needing_person(&target.auth).is_none()),
+            SessionLogin::Profile => profiles.profile_target(id).ok().filter(|target| {
+                login_needing_person(&target.auth, Passphrases::GivenHere).is_none()
+            }),
             SessionLogin::Typed => None,
         };
         let secrets = Arc::new(Mutex::new(Secrets {

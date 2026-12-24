@@ -434,21 +434,26 @@ A saved job or a config backup can run by itself: every day at a time, on
 some days of the week at a time, or every few hours from a time of day.
 **Schedules** in the **Jobs** view lists the open workspace's, each with
 what it runs, when it is next due and how its last run went (click that to
-open the run).
+open the run): how many hosts were done, failed, were not tried or were left
+out, and whether the git store failed. Hosts left out show as a warning,
+unless you ticked **Hosts left out do not count as a failure**.
 
-**New…** asks for a name, what it runs (a saved job, or the config
-backup), on which hosts (the job's own or every host, a folder, or a saved
-filter) and when. **Review the plan** then shows what each run will do, as
+**New…** asks for a name, what it runs (a saved job, or the config backup),
+on which hosts (the job's own or every host, a folder, or a saved filter)
+and when. **Review the plan** then shows what each run will do, as
 `enodix-cli` will plan it: the hosts that run and how many at a time, the
 ones left out and why, and hosts whose key is not trusted yet (a scheduled
 run never trusts a key: connect once from a terminal first). Production
 hosts and the lines the command guard asks about are left out unless you
 tick **Run on production hosts too** or **Send the lines the command guard
-asks about**; ticking one shows the plan again. **Set schedule** keeps the
-plan you saw: each run checks that its plan is still that one, and when
-the job, its hosts or how they are reached change, it runs nothing and is
-listed as **not run**, with "The plan changed: review it again" beside the
-schedule. **Review…** shows the plan again and sets it.
+asks about**; ticking one shows the plan again. A host whose private key
+needs a passphrase runs only if the passphrase is saved in its credential
+profile: one you typed and let the app remember until it closes is not there
+when the schedule runs, so the review leaves the host out. **Set schedule**
+keeps the plan you saw: each run checks that its plan is still that one, and
+when the job, its hosts or how they are reached change, it runs nothing and
+is listed as **not run**, with "The plan changed: review it again" beside
+the schedule. **Review…** shows the plan again and sets it.
 
 How the app runs it:
 
@@ -487,7 +492,9 @@ How the app runs it:
   what the schedule runs is not in the copy open now (its saved job was
   renamed or deleted, say): remove the schedule and set it again.
 - Deleting a saved job removes its schedules in that folder; renaming it
-  takes them along. Taking a workspace off the list of workspaces removes
+  takes them along. When a colleague renames or deletes it in a shared
+  workspace, the schedule stays: its runs are listed as **not run**, saying
+  that the job is gone. Taking a workspace off the list of workspaces removes
   the schedules of its folder. A schedule's run is kept with the other
   runs, naming its schedule.
 - When the app starts it checks the registered tasks: a schedule whose

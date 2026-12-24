@@ -11,7 +11,7 @@ use std::sync::{Mutex, Once};
 
 use enodix_core::credentials::{ManagedLogin, ProfileAuth, Profiles, SecretReference};
 use enodix_core::files::{BrowserEvent, FileBrowsers};
-use enodix_core::job::{JobStep, JobTarget, SkipReason};
+use enodix_core::job::{plan_unattended, JobStep, JobTarget, SkipReason, Unattended};
 use enodix_core::session::{
     on_save_key_passphrase, CloseReason, KeyOwner, LoginPrompt, OpenError, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
@@ -692,6 +692,7 @@ async fn jobs_leave_out_a_host_behind_a_jump_host_whose_key_needs_a_passphrase()
     };
     let expected = SkipReason::KeyNeedsPassphrase {
         key_file: key.display().to_string(),
+        unattended: false,
     };
 
     // A snippet job reaches the device through the hop.
@@ -708,6 +709,29 @@ async fn jobs_leave_out_a_host_behind_a_jump_host_whose_key_needs_a_passphrase()
     );
     assert!(plan.hosts.is_empty(), "{:?}", plan.hosts);
     assert_eq!(plan.skipped[0].reason, expected);
+
+    // Given in the app, it counts there, and not for a run with nobody to
+    // ask, which another process makes (#532).
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, &bastion, &key);
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let prompt = next_prompt(&mut events).await;
+    answer(&manager, id, &prompt, PASSPHRASE, "session");
+    connected(&mut events).await;
+    let step = support::jobs::snippet("Run");
+    let plan = lab.plan(&target, &step);
+    assert_eq!(plan.hosts.len(), 1, "{:?}", plan.skipped);
+    let profiles = Profiles::new(&lab.store, &lab.workspace);
+    let allowed = Unattended::default();
+    let plan = plan_unattended(&lab.workspace, &profiles, &target, &step, None, &allowed).unwrap();
+    assert!(plan.hosts.is_empty(), "{:?}", plan.hosts);
+    assert_eq!(
+        plan.skipped[0].reason,
+        SkipReason::KeyNeedsPassphrase {
+            key_file: key.display().to_string(),
+            unattended: true,
+        }
+    );
 }
 
 #[tokio::test]
@@ -741,7 +765,8 @@ async fn jobs_leave_the_host_out_until_the_passphrase_is_given_in_this_run_of_th
     assert_eq!(
         skipped.reason,
         SkipReason::KeyNeedsPassphrase {
-            key_file: key.display().to_string()
+            key_file: key.display().to_string(),
+            unattended: false,
         }
     );
     assert!(skipped.message.contains("encrypted"), "{}", skipped.message);

@@ -8,6 +8,7 @@
     compareOutputs,
     deleteRun,
     exportRun,
+    gitOutcomeText,
     isFinal,
     listRuns,
     planAgain,
@@ -26,7 +27,12 @@
   } from "./jobs";
   import { liveJob, liveJobs } from "./jobs.svelte";
   import { runTitles } from "./jobTabs.svelte";
-  import { goOnAnyway, inventory, openJob } from "./inventory.svelte";
+  import {
+    goOnAnyway,
+    inventory,
+    jobTargetLabel,
+    openJob,
+  } from "./inventory.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -172,7 +178,7 @@
     return entry.ended ? "ended" : "interrupted";
   }
 
-  /** A run's title: its snippet, its script, or "Config backup". */
+  /** A run's title (see `stepTitle`). */
   function runTitle(entry: StoredRun) {
     return stepTitle(entry.step);
   }
@@ -186,6 +192,7 @@
     if (entry.target.kind === "filter") {
       return `the hosts of ${entry.target.name}`;
     }
+    if (entry.target.ids.length === 0) return jobTargetLabel(entry.target);
     const names = (entry.targets ?? entry.hosts).map((h) => h.name);
     const all = names.length + entry.skipped.length;
     return all <= 3 && names.length === all ? names.join(", ") : `${all} hosts`;
@@ -378,6 +385,14 @@
           Did not run: {run.not_run}.
         </p>
       {/if}
+      {#if run.git_store}
+        <p
+          class={run.git_store.kind === "failed" ? "error" : "note"}
+          data-run-git-store={run.git_store.kind}
+        >
+          {gitOutcomeText(run.git_store)}
+        </p>
+      {/if}
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>
@@ -438,7 +453,7 @@
             }}>Review…</button
           >
         {/if}
-        {#if !detached}
+        {#if !detached && run.step.kind !== "goneJob"}
           <button
             type="button"
             data-run-action="again"

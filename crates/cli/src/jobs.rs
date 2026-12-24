@@ -52,7 +52,7 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
 use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
 use enodix_core::session::{LoginMethods, SessionManager};
-use enodix_core::workspace::{HostId, Workspace};
+use enodix_core::workspace::{HostId, Workspace, JOBS_FILE};
 use serde::Serialize;
 
 use crate::credentials::{
@@ -111,14 +111,26 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             root,
             &switches,
             Some(name),
-            |workspace| match job::saved_job_within(workspace, name, &limit) {
-                Ok((target, job)) => Ok((target, job.step.clone())),
-                // Its snippet, folder or filter gone, the saved job still
-                // says what it would have run; gone itself, it does not.
-                Err(error) => {
-                    let job = workspace.saved_job(name).ok_or_else(|| error.to_string())?;
-                    let target = limit_target(&limit).unwrap_or_else(|| job.target.clone());
-                    Ok((target, job.step.clone()))
+            |workspace| {
+                if let Ok((target, job)) = job::saved_job_within(workspace, name, &limit) {
+                    return (target, job.step.clone());
+                }
+                let limit = limit_target(&limit);
+                match workspace.saved_job(name) {
+                    // Its snippet, folder or filter gone, the saved job
+                    // still says what it would have run.
+                    Some(job) => (
+                        limit.unwrap_or_else(|| job.target.clone()),
+                        job.step.clone(),
+                    ),
+                    // Gone itself, only its name and the limit are known
+                    // (#532).
+                    None => (
+                        limit.unwrap_or(JobTarget::Hosts { ids: Vec::new() }),
+                        JobStep::GoneJob {
+                            name: name.trim().to_string(),
+                        },
+                    ),
                 }
             },
             |workspace, profiles, allowed| {
@@ -149,7 +161,7 @@ pub fn backup(args: &[String]) -> Result<(), Failure> {
                     .unwrap_or(JobTarget::Folder {
                         path: String::new(),
                     });
-                Ok((target, JobStep::ConfigBackup))
+                (target, JobStep::ConfigBackup)
             },
             |workspace, profiles, allowed| {
                 let target = job::target_of(workspace, &limit).map_err(|e| e.to_string())?;
@@ -445,13 +457,12 @@ struct SkippedShown {
 /// cannot have them, its plan is not the one expected, or it cannot be
 /// planned or started, it keeps a run that did not run, saying why, with
 /// the target and step of the plan or, before there is one, those
-/// `intended` names (no login read for them; an error when even those are
-/// not known: a saved job that is gone).
+/// `intended` names (no login read for them).
 fn unattended(
     root: &str,
     switches: &Switches,
     job: Option<&str>,
-    intended: impl FnOnce(&Workspace) -> Result<(JobTarget, JobStep), String>,
+    intended: impl FnOnce(&Workspace) -> (JobTarget, JobStep),
     plan: impl FnOnce(&Workspace, &Profiles<'_>, &Unattended) -> Result<(JobTarget, JobPlan), String>,
 ) -> Result<Done, Failure> {
     // Running jobs from a script job would reach past its hosts.
@@ -528,9 +539,7 @@ fn unattended(
         match open_store_unasked(&settings) {
             Ok(store) => store,
             Err(reason) => {
-                let (target, step) = intended(&workspace).map_err(|unknown| {
-                    Failure::Error(format!("{reason}; and {unknown}, so nothing is kept"))
-                })?;
+                let (target, step) = intended(&workspace);
                 return not_run(target, step, None, Vec::new(), reason);
             }
         }
@@ -558,17 +567,14 @@ fn unattended(
     };
     let (target, planned) = match plan(&workspace, &profiles, &allowed) {
         Ok(planned) => planned,
-        // A scheduled run keeps what it would have run when it still can
-        // say what that was (not for a saved job that is gone).
+        // A scheduled run keeps what it would have run.
         Err(error) if switches.scheduled.is_some() => {
-            let reason = format!("it could not be planned: {error}");
-            return match intended(&workspace) {
-                Ok((target, step)) => not_run(target, step, None, Vec::new(), reason),
-                Err(_) => Err(Failure::Error(format!(
-                    "{error}; nothing is kept with the app's runs, as what it would have run is \
-                     not known"
-                ))),
+            let (target, step) = intended(&workspace);
+            let reason = match &step {
+                JobStep::GoneJob { name } => gone_job(name),
+                _ => format!("it could not be planned: {error}"),
             };
+            return not_run(target, step, None, Vec::new(), reason);
         }
         Err(error) => return Err(Failure::Error(error)),
     };
@@ -793,6 +799,15 @@ fn logins_not_read(skipped: &[SkippedHost]) -> Option<String> {
         some_of(&names),
         errors.join("; ")
     ))
+}
+
+/// Why a scheduled run did not run when the workspace has no saved job
+/// called `name` (#532), and what to do about it.
+fn gone_job(name: &str) -> String {
+    format!(
+        "the workspace has no saved job {name:?} now: it was renamed or deleted, or its entry in \
+         {JOBS_FILE} cannot be read; put it back, or set the schedule again for another job"
+    )
 }
 
 /// The hosts left out and why, for a reason kept with a run.

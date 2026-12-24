@@ -96,9 +96,10 @@ commit.
 - Each git call may take 60 seconds: a hook that hangs or a signing prompt
   that waits for you is stopped and reported, and the next backup goes on.
 - If the repository cannot be used (no git, not a repository, a hook that
-  refuses, git too slow), the backup itself still succeeds and keeps its version; the job
-  tab, or a bar under the terminal for a backup on login, says why the
-  repository was not updated.
+  refuses, git too slow), the backup itself still succeeds and keeps its
+  version; the job tab and the kept run's, or a bar under the terminal for a
+  backup on login, say why the repository was not updated, and the list of
+  schedules says that the git store failed.
 - One repository per workspace: file names do not carry the workspace.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and

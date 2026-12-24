@@ -44,7 +44,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub use helper::SshSkHelper;
 
 use super::{
-    passphrase, LoginPrompt, LoginQuestion, OpenError, Prompter, QuestionId, SessionEvent, SshAuth,
+    passphrase, passphrase::Passphrases, LoginPrompt, LoginQuestion, OpenError, Prompter,
+    QuestionId, SessionEvent, SshAuth,
 };
 
 /// How long one login may wait for its security key, from the first
@@ -248,19 +249,22 @@ fn key_file_of(auth: &SshAuth) -> Option<&Path> {
 pub(crate) enum KeyNeeds {
     /// To touch the security key.
     Touch,
-    /// To type the passphrase: the file is encrypted, with none stored and
-    /// none given in this run of the app.
+    /// To type the passphrase: the file is encrypted, with none known.
     Passphrase,
 }
 
 /// The key file `auth` logs in with, if it needs a person each time, and
-/// what for (a touch before a passphrase: nothing stored spares it).
-pub(crate) fn login_needing_person(auth: &SshAuth) -> Option<(PathBuf, KeyNeeds)> {
+/// what for (a touch before a passphrase: nothing stored spares it). The
+/// passphrases `known` need nobody.
+pub(crate) fn login_needing_person(
+    auth: &SshAuth,
+    known: Passphrases,
+) -> Option<(PathBuf, KeyNeeds)> {
     key_file_of(auth)
         .filter(|key_file| application_of(key_file).is_some())
         .map(|key_file| (key_file.to_owned(), KeyNeeds::Touch))
         .or_else(|| {
-            passphrase::login_needing_passphrase(auth)
+            passphrase::login_needing_passphrase(auth, known)
                 .map(|key_file| (key_file, KeyNeeds::Passphrase))
         })
 }

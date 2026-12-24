@@ -408,6 +408,9 @@ skipped night shows where you look for the backups. That is when:
   the one you reviewed (the job was changed too), and then needs reviewing
   again with `--plan`;
 - the plan is not the one you reviewed: review it again with `--plan`;
+- the saved job is gone (renamed or deleted since, or its entry in
+  `_jobs.yaml` cannot be read): the run names it, as what it would have run
+  is no longer known;
 - it cannot be planned (the saved job's folder, snippet or filter is gone,
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
 - it cannot start: no host can run (the reason lists the hosts left out and
@@ -428,9 +431,8 @@ another item of the manager, or the same one in another account, is another
 plan, to be reviewed again.
 
 A few cases cannot be kept with the app's runs, and exit with 1 and the
-reason on stderr only: the saved job itself is gone (there is nothing to
-say what would have run), the workspace is missing or has no id yet, the
-data folder cannot be found, and the run cannot be written (a full disk, a
+reason on stderr only: the workspace is missing or has no id yet, the data
+folder cannot be found, and the run cannot be written (a full disk, a
 folder it cannot write to).
 
 The name is 1 to 100 characters once the blanks at its ends are dropped
