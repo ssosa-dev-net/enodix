@@ -810,6 +810,15 @@ impl Scp {
             .clone()
     }
 
+    /// The device its transfers connect to.
+    pub(crate) fn device(&self) -> super::Device {
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::Device::of(&target, &self.known_hosts)
+    }
+
     /// Wipes and drops the login its transfers connect with (#96: the
     /// vault was locked): from now on they are refused with
     /// [`ConnectError::VaultLocked`], and the tab logs in again.

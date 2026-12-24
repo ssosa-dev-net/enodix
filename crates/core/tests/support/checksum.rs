@@ -35,6 +35,11 @@ pub enum Answer {
     Correct(Format),
     /// Prints another checksum (the file's, with its first digit changed).
     Wrong(Format),
+    /// Prints the file's checksum, but cannot open a hidden one (a name
+    /// starting with a dot, as an upload's temporary one does).
+    NotHidden(Format),
+    /// As `NotHidden`, and what it prints is `Wrong`.
+    NotHiddenWrong(Format),
     /// Prints this and nothing else, exit status 1 (`% Invalid input`).
     Text(String),
     /// Prints a line of no checksum.
@@ -88,6 +93,15 @@ fn output(mode: &CheckMode, words: &[String], md5: bool) -> (String, u32) {
         .find(|word| word.contains('/') || word.contains(':'))
         .cloned()
         .unwrap_or_default();
+    let hidden = path.rsplit('/').next().unwrap_or(&path).starts_with('.');
+    if hidden
+        && matches!(
+            mode.answer,
+            Answer::NotHidden(_) | Answer::NotHiddenWrong(_)
+        )
+    {
+        return (format!("{path}: cannot be opened\n"), 1);
+    }
     let on_disk = super::scp::local(&mode.root, &path);
     let Some(hash) = hash_of(&on_disk, md5) else {
         return (format!("{path}: No such file or directory\n"), 1);
@@ -103,8 +117,8 @@ fn output(mode: &CheckMode, words: &[String], md5: bool) -> (String, u32) {
         Format::Bare => format!("{hash}\n"),
     };
     match &mode.answer {
-        Answer::Correct(how) => (format(&hash, how), 0),
-        Answer::Wrong(how) => (format(&wrong(&hash), how), 0),
+        Answer::Correct(how) | Answer::NotHidden(how) => (format(&hash, how), 0),
+        Answer::Wrong(how) | Answer::NotHiddenWrong(how) => (format(&wrong(&hash), how), 0),
         Answer::Text(text) => (format!("{text}\n"), 1),
         Answer::NoChecksum => ("the file could not be read\n".into(), 0),
         Answer::Two => (format!("{hash}\n{}\n", wrong(&hash)), 0),

@@ -180,6 +180,15 @@ hidden files included, each with its size, time and permissions.
   run (the dialog says so too). A mirror does not depend on it, except for
   the warning about replacing a newer file.
 
+  **Failed uploads.** A file on the device whose upload failed its checksum
+  is never copied from the device, whatever its time says. A mirror up sends
+  it again. Both ways does too, unless the file was written to on the device
+  since: then, as in a mirror down or when there is no local file, it is
+  listed as left alone. Send it again, or delete it on the device. A file
+  whose upload is still being checked is left alone too, in every direction,
+  and so is one whose check was cut short because the app closed: send it
+  again yourself, or delete it.
+
   **Partial files.** The hidden partial file a cancelled or failed transfer
   kept (`.<name>.part` here, `.<name>.part-<digits>` on the device) is never
   copied either way nor deleted: the plan lists it as left out. A mirror
@@ -372,8 +381,8 @@ direction, name, progress and speed.
   device announced, an SFTP upload against what the device then holds. An
   SCP upload cannot be checked this way, and the transfer says so.
 - An upload shows the MD5 and SHA-256 of the local file, each with a copy
-  button, and is checked on the device (see "Checking an upload on the
-  device" below).
+  button, and is checked on the device, over SFTP before it is put in place
+  (see "Checking an upload on the device" below).
 - A failed or cancelled transfer keeps the file that was there. An SFTP
   upload is written under a hidden name in the same folder
   (`.<name>.part-<digits>`) and put in place when it is whole; a download is
@@ -393,7 +402,8 @@ direction, name, progress and speed.
   place, and a failure part-way then leaves a partial file where the old
   one was. The app finds this out before it sends a byte: the transfer
   fails at once saying so, and the Files tab offers **Overwrite in place**.
-  A file job overwrites in place when its **overwrite** box is ticked. A new
+  A file job overwrites in place when its **overwrite** box is ticked, and
+  **Synchronise** only a file whose last upload failed its checksum. A new
   file needs no choice: nothing is there to lose. Over SCP, which cannot
   rename either, an upload always writes to the file's own name, and says
   so; a download over SCP uses a `.part` file like the others.
@@ -476,10 +486,22 @@ then use the context menu on one of them. It opens a job tab:
    reason. Nothing is asked: a host with an untrusted key or a login
    question fails with that reason and the others go on. Cancel stops it.
 
-A host that already has the file (same name, same size) counts as done,
-so running the job again sends only what is missing. A file of that name
-with another size fails the host, and so does a host with SCP only, which
-cannot say whether the file is there, unless **Overwrite** is ticked.
+A host that already has the file counts as done, so running the job again
+sends only what is missing. When the name and the size are the same, the job
+runs the platform's checksum command first (see "Checking an upload on the
+device" below), which can take minutes for a large image:
+
+- The checksum is the file's: **Already there**, and the host's output says
+  that it was verified.
+- It is another one: the host fails, with both checksums.
+- It cannot be checked (the platform has no checksum command, or checking
+  uploads is off for the host): **Already there**, and the output says "same
+  size, not verified" with the reason. If the last upload of that file failed
+  its checksum, the host fails instead.
+
+A file of that name with another size fails the host, and so does a host with
+SCP only, which cannot say whether the file is there. **Overwrite** sends the
+file in each of these cases.
 
 The kept run records the file's name, size, MD5 and SHA-256, the
 destination and what happened on each host. A file job cannot be saved as
@@ -535,11 +557,17 @@ A fetch job cannot be saved as a job (it names a folder on this computer);
 
 After an upload (the Files tab, and each host of a file job) the app runs
 the platform's **checksum command** on the device, reads the checksum it
-prints and compares it with the local file's. The row then says one of:
+prints and compares it with the local file's. Over SFTP this happens while
+the file still has its hidden name (`.<name>.part-<digits>`), before it
+replaces anything; the command shown in a file job's pre-flight then runs on
+that name. The row then says one of:
 
 - **Verified**: the device's checksum is the file's.
-- **Failed**, with both checksums: they differ. The file as it was sent is
-  left on the device; nothing is removed.
+- **Failed**, with both checksums: they differ. The copy that did not arrive
+  as it was sent is removed, and a file that was there before stays as it
+  was. Where the file could only be written to its own name (SCP, a device
+  that cannot rename, **Overwrite in place**), the damaged file is left there
+  under that name; see below.
 - **Not verified**, with the reason: the check could not be made. The
   upload itself stands. The reasons: the platform has no checksum command
   (or the host has no platform), the device answered with one of its error
@@ -550,6 +578,28 @@ prints and compares it with the local file's. The row then says one of:
 
 An SCP upload cannot be size-checked; the checksum is the only check it
 gets.
+
+Cancelling an SFTP upload while it is checked leaves the old file in place,
+as cancelling it earlier does. A device whose command cannot open the hidden
+name is asked once more when the file has its own name: on such a device a
+damaged file has already replaced the old one when the check finds it.
+
+If the connection is lost while the device works out the checksum, the
+transfer fails and says so, and the file keeps its hidden name. If a device
+closes the connection each time, turn the check off for the host (below).
+
+While a file is checked under its own name, and when it turns out damaged
+there, the app remembers it (in `failed_uploads` in its data folder: the
+device's address, the path, the size and the time). A file job then never
+counts it as already there, and **Synchronise** never copies it from the
+device: a mirror up and both ways send it again, and where that is not
+possible it is listed as left alone. This ends when:
+
+- the file is sent again and checked (or sent with the check off, or to a
+  platform with no checksum command). For a file that turned out damaged, a
+  check that is cancelled or gives no answer does not end it;
+- a file job finds that its checksum is right;
+- it is deleted in the Files tab or by **Synchronise**.
 
 The built-in platforms:
 
@@ -702,7 +752,15 @@ a file, nor make a folder.
 While it listens, the status line shows **SFTP address:port · n min** with
 **Stop**, in every window. The panel's log shows every connection refused,
 login, fetch, upload, listing and refused request, with the address it
-came from and what came of it. Stop closes every connection at once.
+came from and what came of it. **Sent** means the device read the file to
+its end, from its start or, resuming, from where it had stopped before (the
+size shown is what it read this time). A file it gave up on, or that could
+not be read, shows as failed, with how many of its bytes were read. Stop
+closes every connection at once.
+
+OpenSSH's `sftp` and its `scp` from version 9 on (which copies over SFTP)
+work both ways. With `scp -p` an upload is taken, but not its times and
+mode: `scp` says `remote fsetstat: Permission denied`.
 
 When a device's session closes, and you did not type its address or tick
 **Answer any address**, the device may finish a file it has open; then its
@@ -711,12 +769,12 @@ needs.
 
 What a device cannot do:
 
-- Anything but SFTP: a shell, a command (so `scp`), a terminal, an
-  environment variable, a port forward or agent forwarding is refused and
-  logged.
+- Anything but SFTP: a shell, a command (so an older `scp`, or a newer one
+  with `-O`), a terminal, an environment variable, a port forward or agent
+  forwarding is refused and logged.
 - Log in with a key, or guess: a wrong login waits a second, a
-  connection gets 3 tries, and an address that fails 10 times is refused
-  until the server stops.
+  connection gets 3 passwords to try, and an address that fails 10 times is
+  refused until the server stops.
 - Leave the folder: `/` is the folder, and `..`, a drive, a network path,
   a stream, a link or junction or a device name is refused, as with TFTP.
   A listing shows plain files and folders only, 5000 at most.
@@ -918,6 +976,11 @@ Which device platforms and versions this was tried on is in the
   it**, never trimmed: the editor opens and saves that file, and a download
   of it is refused with the reason (Windows cannot keep such a name), so
   the file without the blank is never fetched in its place.
+- **A damaged file renamed on the device is not recognised.** The app
+  remembers a failed upload by its path, so under another name the file is
+  one like any other to Synchronise. The path stays remembered: a good file
+  put there by something else is not copied from the device until you send,
+  or delete, the file there.
 - **The checksum commands are mostly unchecked on the lab.** What each
   platform runs is in the table above; the lab check (`lab_upload_checksum`)
   says which of them a device answers over an exec channel, and a device

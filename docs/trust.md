@@ -617,6 +617,7 @@ readable by anyone who can read your files:
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
 | Trusted TLS certificates (telnet over TLS) | `<data folder>\known_certificates` and its `.lock`   | No (fingerprints)                       |
+| Uploads that failed their checksum, or are being checked, under their own name on a device | `<data folder>\failed_uploads` and its `.lock` | No (addresses, paths, sizes and times) |
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
@@ -1559,8 +1560,8 @@ the server works only on the kinds of network you allow.
 ### The SFTP server
 
 The second server the app can open to the network (#137), for devices that
-copy a file over SFTP (`copy sftp: flash:`; `scp` is not served)
-([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
+copy a file over SFTP (`copy sftp: flash:`; the older `scp`, which runs a command,
+is not served) ([Files on a device](guide/files.md#an-sftp-server-for-devices-that-fetch-files)).
 It is started, limited and stopped as the TFTP server is: off until you
 click **Start** in its panel, which only the palette's **SFTP server** and
 the status line open (no workspace file, job, script or `enodix-cli`
@@ -1583,8 +1584,9 @@ has open, and its connection is then closed, within a few seconds. Then:
   file or the log, and go with the server; they are not your logins or
   any profile's. Only a password login is taken: no public key, no
   keyboard-interactive, no certificate, no agent. A wrong login is
-  answered after a second, a connection may try 3 times, and an address
-  that fails 10 times is refused until the server stops.
+  answered after a second, a connection may try 3 passwords (and ask at
+  most 10 times to log in, in whatever way), and an address that fails 10
+  times is refused until the server stops.
 - **Host keys.** Each start makes its own host keys (Ed25519, ECDSA P-256
   and RSA 2048), held in memory only and never your SSH keys or the
   app's. The panel shows their SHA-256 fingerprints, to compare with what
@@ -1593,13 +1595,15 @@ has open, and its connection is then closed, within a few seconds. Then:
   The algorithms are russh's defaults (no SHA-1 key exchange, no CBC), so
   a device that only speaks legacy SSH cannot connect.
 - **Only SFTP.** The `sftp` subsystem is the only thing served: a shell,
-  a command (so `scp` too), a terminal, an environment variable, X11,
-  agent forwarding and every port forward, either way, are refused and
-  logged. A connection may have 2 SFTP channels open at once.
+  a command (so `scp` too, unless it copies over SFTP, as OpenSSH's does
+  since version 9), a terminal, an environment variable, X11, agent
+  forwarding and every port forward, either way, are refused and logged.
+  A connection may have 2 SFTP channels open at once.
 - **Read only** unless you tick **Let devices send new files**. Then a
   device may only create a file, never replace, rename, remove or change
-  one, nor make or remove a folder or a link: the same rules as the TFTP
-  server (a free name `name (2)`, written as `<name>.enodix-partial` and
+  one (setting the size an open upload has already changes nothing, and is
+  answered as done), nor make or remove a folder or a link: the same rules
+  as the TFTP server (a free name `name (2)`, written as `<name>.enodix-partial` and
   named once whole, at most 64 MB each and 1 GB and 200 files in all,
   only with room on the disk, partial files removed on failure, stop and
   quit, those of a killed run listed and never deleted).
