@@ -43,7 +43,8 @@ the versions you have stay as they are. That is when:
   device showed after it do not count). `nxos` has no such line, so there a
   configuration has at least 6 lines, without blank and ignored ones. `junos` and `srlinux` have neither check.
 - **It cannot be told where it ended**: the device showed nothing, never came
-  back to its prompt, or showed more than the app keeps of a host's output.
+  back to its prompt, showed something other than a log message after it and
+  not the prompt again, or showed more than the app keeps of a host's output.
 
 If your devices end their configurations otherwise (an ASA that uses the `ios`
 platform ends with `: end`), or your show-config command prints something else
@@ -151,9 +152,10 @@ commit.
   was switched off during a commit) stays: git names it in the reason, and you
   delete it once.
 - If the repository cannot be used (no git, not a repository, a hook that
-  refuses, git too slow), the backup itself still succeeds and keeps its version; the job
-  tab, or a bar under the terminal for a backup on login, says why the
-  repository was not updated.
+  refuses, git too slow), the backup itself still succeeds and keeps its
+  version; the job tab and the kept run's, or a bar under the terminal for a
+  backup on login, say why the repository was not updated, and the list of
+  schedules says that the git store failed.
 - One repository per workspace: file names do not carry the workspace, so
   two workspaces with a host `Site/fw1` would overwrite each other's file.
   The first workspace that is backed up into a repository keeps it, and
@@ -164,9 +166,9 @@ commit.
   for each workspace you have not chosen one for, new ones too. If you use
   several, the first to be backed up keeps it, and the others are refused even
   where no two hosts have the same name: choose another repository for each of
-  them, or clear the field there. A scheduled backup says so only in its
-  output and with exit status 1, not in the app. To be rid of the old choice,
-  close the app and delete the line `config_git_repository` in
+  them, or clear the field there. For a scheduled backup, the list of schedules
+  says that the git store failed, and the run's tab says why. To be rid of the
+  old choice, close the app and delete the line `config_git_repository` in
   `preferences.yaml`.
 - **Secrets are masked in the repository by default** (see
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and

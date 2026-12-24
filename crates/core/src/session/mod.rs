@@ -71,6 +71,7 @@ pub(crate) use agent_approval::KEPT_KEYS;
 pub use agent_approval::{
     AgentApprovals, AgentForwardingDecision, AgentForwardingKey, AgentForwardingQuestion,
 };
+pub(crate) use algorithms::outdated_algorithms;
 pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
     NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
@@ -121,6 +122,7 @@ pub use own_forward::{
     HostOwnForwards, OwnForward, OwnForwardError, OwnForwards, OwnTarget,
     FILE_NAME as OWN_FORWARDS_FILE,
 };
+pub(crate) use passphrase::Passphrases;
 pub use passphrase::{
     forget_key_passphrases, hold_remembering, on_save_key_passphrase, remembers_key_passphrases,
     resume_remembering, PASSPHRASE_ATTEMPTS,
@@ -873,9 +875,10 @@ pub enum SessionEvent {
     /// itself is never held up by it.
     Backup(crate::job::LoginBackupOutcome),
     /// The session's port forwards ([`OpenOptions::forwards`]) as they are
-    /// now: sent once they listen, after each change (one stopped, a
-    /// connection through one that failed), and empty when the connection
-    /// ends. [`SessionManager::forwards`] gives the same list.
+    /// now: sent once they listen (a remote one may wait for the device's
+    /// answer still), after each change (one stopped, a connection through
+    /// one that failed), and empty when the connection ends.
+    /// [`SessionManager::forwards`] gives the same list.
     Forwards(Vec<ForwardStatus>),
     /// How the XMODEM, YMODEM or ZMODEM transfer started with
     /// [`SessionManager::start_transfer`] stands: sent as it starts, as
@@ -4643,7 +4646,8 @@ impl Link {
     }
 
     /// Opens the session's forwards over `device` (an SSH session, once
-    /// its shell has started).
+    /// its shell has started), without waiting for its answer about the
+    /// remote ones ([`forward::Forwards::start`]).
     async fn start_forwards(&mut self, device: ssh::DeviceConnection) {
         let options = std::mem::take(&mut self.forward_options);
         let targets = std::mem::take(&mut self.remote_targets);

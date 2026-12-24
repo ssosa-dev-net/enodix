@@ -257,6 +257,70 @@ test("a device that cannot rename asks before a direct write", async () => {
   );
 });
 
+test("a changed file on a device that cannot rename is saved after two answers", async () => {
+  // As the core answers: it looks for a change first.
+  shell.answer("files_edit_save", (args) => {
+    const options = args.options as { overwrite: boolean; direct: boolean };
+    if (!options.overwrite) {
+      return { kind: "changed", reason: "it is 40 bytes on the device now" };
+    }
+    return options.direct
+      ? SAVED
+      : { kind: "directOnly", reason: "this device cannot rename files" };
+  });
+  await openEditor();
+  await type("mine\n");
+  await click("[data-files-editor-action=save]");
+  expect(question()).toBe("changed");
+  await click("[data-files-editor-confirm=confirm]");
+  expect(question()).toBe("direct");
+  await click("[data-files-editor-confirm=confirm]");
+  expect(question()).toBeNull();
+  expect(
+    shell.called("files_edit_save").map((call) => call.args.options),
+  ).toEqual([
+    { overwrite: false, direct: false },
+    { overwrite: true, direct: false },
+    { overwrite: true, direct: true },
+  ]);
+  expect(unsavedEdit("r1")).toBe(false);
+});
+
+test("the answers are for one save: the next one asks again", async () => {
+  shell.answer("files_edit_save", (args) => {
+    const options = args.options as { overwrite: boolean; direct: boolean };
+    if (!options.direct) {
+      return { kind: "directOnly", reason: "this device cannot rename files" };
+    }
+    return options.overwrite
+      ? SAVED
+      : { kind: "changed", reason: "it is 40 bytes on the device now" };
+  });
+  await openEditor();
+  await type("mine\n");
+  await click("[data-files-editor-action=save]");
+  await click("[data-files-editor-confirm=confirm]");
+  // Changed while the question was open.
+  expect(question()).toBe("changed");
+  await click("[data-files-editor-confirm=cancel]");
+  await click("[data-files-editor-action=save]");
+  expect(question()).toBe("direct");
+  await click("[data-files-editor-confirm=confirm]");
+  await click("[data-files-editor-confirm=confirm]");
+  await type("mine again\n");
+  await click("[data-files-editor-action=save]");
+  expect(
+    shell.called("files_edit_save").map((call) => call.args.options),
+  ).toEqual([
+    { overwrite: false, direct: false },
+    { overwrite: false, direct: true },
+    { overwrite: false, direct: false },
+    { overwrite: false, direct: true },
+    { overwrite: true, direct: true },
+    { overwrite: false, direct: false },
+  ]);
+});
+
 test("a failed save shows the device's error in the editor and keeps the text", async () => {
   shell.answer("files_edit_save", () => {
     throw "permission denied: /flash/running.cfg";

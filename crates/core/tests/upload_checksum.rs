@@ -1594,7 +1594,7 @@ async fn a_resumed_download_is_compared_whole_with_the_devices_checksum() {
         let local = TempDir::new().unwrap();
         server.sftp_quirks().hold_from(2 * 1024 * 1024);
         let (added, _watch) = browsers
-            .download(id, "/", vec!["big.bin".into()], local.path())
+            .download(id, "/", vec!["big.bin".into()], local.path(), &[])
             .unwrap()
             .pop()
             .unwrap();

@@ -8,6 +8,7 @@
     compareOutputs,
     deleteRun,
     exportRun,
+    gitOutcomeText,
     isFinal,
     listRuns,
     planAgain,
@@ -29,6 +30,7 @@
   import {
     goOnAnyway,
     inventory,
+    jobTargetLabel,
     openJob,
     workspaceHere,
   } from "./inventory.svelte";
@@ -179,7 +181,7 @@
     return entry.ended ? "ended" : "interrupted";
   }
 
-  /** A run's title: its snippet, its script, or "Config backup". */
+  /** A run's title (see `stepTitle`). */
   function runTitle(entry: StoredRun) {
     return stepTitle(entry.step);
   }
@@ -193,6 +195,7 @@
     if (entry.target.kind === "filter") {
       return `the hosts of ${entry.target.name}`;
     }
+    if (entry.target.ids.length === 0) return jobTargetLabel(entry.target);
     const names = (entry.targets ?? entry.hosts).map((h) => h.name);
     const all = names.length + entry.skipped.length;
     return all <= 3 && names.length === all ? names.join(", ") : `${all} hosts`;
@@ -386,6 +389,14 @@
           Did not run: {run.not_run}.
         </p>
       {/if}
+      {#if run.git_store}
+        <p
+          class={run.git_store.kind === "failed" ? "error" : "note"}
+          data-run-git-store={run.git_store.kind}
+        >
+          {gitOutcomeText(run.git_store)}
+        </p>
+      {/if}
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>
@@ -446,7 +457,7 @@
             }}>Review…</button
           >
         {/if}
-        {#if !detached}
+        {#if !detached && run.step.kind !== "goneJob"}
           <button
             type="button"
             data-run-action="again"
@@ -742,7 +753,8 @@
   {/if}
   <p class="note">
     Runs are kept on this computer, outside the workspace, until you delete
-    them. Device output can hold secrets the device shows.
+    them, or for the days set in Preferences. Device output can hold secrets the
+    device shows.
   </p>
 </div>
 

@@ -26,6 +26,7 @@
   let own = $derived(forwardsOf(sessionId));
   let listening = $derived(own.filter((f) => f.state === "listening"));
   let failing = $derived(own.some((f) => f.state === "failed"));
+  let waiting = $derived(own.some((f) => f.state === "waiting"));
   let open = $state(false);
   let error = $state<string | null>(null);
   let panel = $state<HTMLElement | null>(null);
@@ -75,11 +76,11 @@
 
 <svelte:window {onpointerdown} {onkeydown} />
 
-{#if listening.length > 0 || failing}
+{#if listening.length > 0 || failing || waiting}
   <span class="holder">
     <button
       class="marker forwards"
-      class:failing={listening.length === 0}
+      class:failing={listening.length === 0 && failing}
       data-forwards-marker={listening.length}
       title={markerTitle}
       aria-haspopup="dialog"
@@ -87,9 +88,11 @@
       bind:this={button}
       onclick={() => (open = !open)}
     >
-      {listening.length === 0
-        ? "Forwards not open"
-        : `Forwarding ${listening.length}`}
+      {listening.length > 0
+        ? `Forwarding ${listening.length}`
+        : failing
+          ? "Forwards not open"
+          : "Forwards waiting"}
     </button>
     {#if open}
       <div

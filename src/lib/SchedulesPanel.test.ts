@@ -409,7 +409,7 @@ test("the last outcome is the newest run that names the schedule", () => {
       ] as unknown as StoredRun["hosts"],
     }),
   ];
-  const last = lastOutcome("Nightly", runs)!;
+  const last = lastOutcome(nightly(), runs)!;
   expect(last.run.id).toBe("a");
   expect(last.kind).toBe("failed");
   expect(last.text).toBe("1 done, 1 failed");
@@ -421,10 +421,78 @@ test("the last outcome is the newest run that names the schedule", () => {
     ] as unknown as StoredRun["hosts"],
   });
   // #488: a password refused last time is not sent again by itself.
-  expect(lastOutcome("Nightly", [held])).toMatchObject({
+  expect(lastOutcome(nightly(), [held])).toMatchObject({
     kind: "failed",
     text: "0 done, 2 not tried",
   });
-  expect(lastOutcome("Weekly", runs)).toBeNull();
+  expect(lastOutcome(nightly({ name: "Weekly" }), runs)).toBeNull();
   expect(nextDueText(null)).toBe("never");
+});
+
+test("hosts left out are counted, as a warning unless the schedule allows them (#532)", async () => {
+  const partial = run({
+    schedule: "Nightly",
+    hosts: [1, 2, 3].map((n) => ({
+      id: `r${n}`,
+      state: { kind: "done" },
+    })) as unknown as StoredRun["hosts"],
+    skipped: Array.from({ length: 497 }, (_, n) => ({
+      id: `p${n}`,
+      name: `p${n}`,
+      reason: "it is marked production",
+    })),
+  });
+  await show(listed({ schedules: [nightly()] }), [partial]);
+  const last = document.querySelector("[data-schedule-last]")!;
+  expect(last.textContent).toBe("Last: 3 done, 497 left out");
+  expect(last.getAttribute("data-schedule-last")).toBe("leftOut");
+  expect(lastOutcome(nightly({ allowSkipped: true }), [partial])).toMatchObject(
+    { kind: "ok", text: "3 done, 497 left out" },
+  );
+  // A host that failed says more.
+  const failed = {
+    ...partial,
+    hosts: [
+      ...partial.hosts,
+      { id: "r4", state: { kind: "failed", reason: "timeout" } },
+    ],
+  } as unknown as StoredRun;
+  expect(lastOutcome(nightly(), [failed])).toMatchObject({
+    kind: "failed",
+    text: "3 done, 1 failed, 497 left out",
+  });
+});
+
+test("a git store that failed is a failure of the run (#532)", () => {
+  const backup = (git_store: StoredRun["git_store"]) =>
+    run({
+      schedule: "Nightly",
+      hosts: [
+        { id: "r1", state: { kind: "done" } },
+      ] as unknown as StoredRun["hosts"],
+      git_store,
+    });
+  // Allowing hosts left out allows nothing else.
+  expect(
+    lastOutcome(nightly({ allowSkipped: true }), [
+      backup({ kind: "failed", reason: "not a repository" }),
+    ]),
+  ).toMatchObject({ kind: "failed", text: "1 done, the git store failed" });
+  expect(
+    lastOutcome(nightly(), [backup({ kind: "unchanged", hosts: 1 })]),
+  ).toMatchObject({ kind: "ok", text: "1 done" });
+});
+
+test("a schedule whose saved job is gone says so (#532)", async () => {
+  await show(listed({ schedules: [nightly()] }), [
+    run({
+      schedule: "Nightly",
+      step: { kind: "goneJob", name: "Greet" },
+      target: { kind: "hosts", ids: [] },
+      not_run: 'the workspace has no saved job "Greet" now',
+    }),
+  ]);
+  const last = document.querySelector("[data-schedule-last]")!;
+  expect(last.getAttribute("data-schedule-last")).toBe("notRun");
+  expect(last.textContent).toContain('no saved job "Greet"');
 });

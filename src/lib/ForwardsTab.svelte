@@ -433,7 +433,7 @@
               phase.kind === "connected" ? "Stopped" : "Not open",
             )}</span
           >
-          {#if phase.kind === "connected" || status.state === "listening"}
+          {#if status.state === "listening" || (phase.kind === "connected" && status.state !== "waiting")}
             <Button
               size="compact"
               data-forward-stop={status.state === "listening"

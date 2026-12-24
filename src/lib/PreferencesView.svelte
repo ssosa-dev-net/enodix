@@ -37,6 +37,7 @@
   import { heldPreference, policyRule } from "./policy.svelte";
   import ApprovalsSection from "./ApprovalsSection.svelte";
   import LogSettings from "./LogSettings.svelte";
+  import RunRetention from "./RunRetention.svelte";
   import PolicySection from "./PolicySection.svelte";
   import VaultSection from "./VaultSection.svelte";
   import PythonSection from "./PythonSection.svelte";
@@ -920,6 +921,8 @@
     <PolicySection {shown} {active} />
 
     <LogSettings />
+
+    <RunRetention />
 
     <VaultSection />
 

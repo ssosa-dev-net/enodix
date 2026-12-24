@@ -172,7 +172,8 @@
         <p class="hint" data-runs-empty>
           No job has run in this workspace yet. Run a snippet, a script or a
           backup on a folder, a saved filter or a host from its menu in Hosts;
-          every run is kept here until you delete it.
+          every run is kept here until you delete it, or for the days set in
+          Preferences.
         </p>
       {:else}
         <ul aria-label="Runs, newest first">

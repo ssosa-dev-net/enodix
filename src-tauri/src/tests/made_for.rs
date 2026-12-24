@@ -142,6 +142,7 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
             "files_existing_locally",
             "files_list_local",
             "ftp_start",
+            "job_runs_older_than",
             "jobs_forget_finished",
             "own_shell_problem",
             "own_shell_remove",

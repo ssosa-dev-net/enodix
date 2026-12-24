@@ -141,3 +141,32 @@ test("a run that held hosts after a refused password says why, and goes on anywa
   // The tab belongs to the run's workspace (#518).
   expect(draft?.workspace).toBe("/ws");
 });
+
+test("a backup run says what the git store did with it (#532)", async () => {
+  await show(
+    kept({ git_store: { kind: "failed", reason: "not a repository" } }),
+  );
+  const said = document.querySelector("[data-run-git-store]");
+  expect(said?.getAttribute("data-run-git-store")).toBe("failed");
+  expect(said?.textContent).toContain(
+    "The git store was not updated: not a repository",
+  );
+});
+
+test("the run of a saved job that is gone names it and cannot be run again (#532)", async () => {
+  await show(
+    kept({
+      schedule: "Nightly",
+      step: { kind: "goneJob", name: "Greet" },
+      target: { kind: "hosts", ids: [] },
+      not_run: 'the workspace has no saved job "Greet" now',
+    }),
+  );
+  expect(document.querySelector("h2")?.textContent).toBe("Saved job Greet");
+  expect(document.querySelector("header .meta")?.textContent).toContain(
+    "its own hosts",
+  );
+  expect(document.querySelector("[data-run-action=again]")).toBeNull();
+  expect(document.querySelector("[data-save-job]")).toBeNull();
+  expect(document.querySelector("[data-run-action=delete]")).not.toBeNull();
+});

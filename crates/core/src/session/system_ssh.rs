@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use russh::keys::PublicKey;
 use tokio::net::TcpListener;
 
+use super::algorithms::{for_system_ssh, AlgorithmKind};
 use super::local;
 use super::ssh::{open_jump_chain, JumpConnections};
 use super::{
@@ -59,33 +60,23 @@ pub const SYSTEM_SSH_PROGRAM: &str = "ssh";
 pub const SYSTEM_SSH_WARNING: &str =
     "Insecure: the system's ssh client with outdated algorithms. The app checks the host key, and logs the session when the host's logging is on, as any other.";
 
-/// The outdated algorithms the client is told it may use: the option, the
-/// `ssh -Q` query that lists what the client knows for it, and the wanted
-/// algorithms (`+` adds to the client's own list). OpenSSH refuses a whole
+/// The options that tell the client which outdated algorithms it may use,
+/// and the `ssh -Q` query that lists what the client knows for each; the
+/// algorithms are those of the core's one table ([`for_system_ssh`], #496;
+/// `+` adds to the client's own list). OpenSSH refuses a whole
 /// option, and exits before connecting, when it names one algorithm the
 /// client no longer knows (Blowfish, RC4, CAST, DSA), so only what the
 /// client lists is passed. `PubkeyAcceptedKeyTypes` is the name every
 /// version takes (newer ones accept it as an alias of
 /// `PubkeyAcceptedAlgorithms`, which versions before 8.5 lack); both option
-/// kinds of key are listed by `-Q key`.
-const LEGACY_OPTIONS: &[(&str, &str, &str)] = &[
-    (
-        "KexAlgorithms",
-        "kex",
-        "diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1",
-    ),
-    ("HostKeyAlgorithms", "key", "ssh-rsa,ssh-dss"),
-    ("PubkeyAcceptedKeyTypes", "key", "ssh-rsa"),
-    (
-        "Ciphers",
-        "cipher",
-        "aes128-cbc,aes192-cbc,aes256-cbc,3des-cbc,blowfish-cbc,cast128-cbc,arcfour,arcfour128,arcfour256",
-    ),
-    (
-        "MACs",
-        "mac",
-        "hmac-sha1,hmac-sha1-96,hmac-md5,hmac-md5-96,hmac-ripemd160",
-    ),
+/// kinds of key are listed by `-Q key`. It is about the user's own key, not
+/// a kind the two sides agree on: RSA with SHA-1 only.
+const LEGACY_OPTIONS: &[(&str, &str, Option<AlgorithmKind>)] = &[
+    ("KexAlgorithms", "kex", Some(AlgorithmKind::KeyExchange)),
+    ("HostKeyAlgorithms", "key", Some(AlgorithmKind::HostKey)),
+    ("PubkeyAcceptedKeyTypes", "key", None),
+    ("Ciphers", "cipher", Some(AlgorithmKind::Cipher)),
+    ("MACs", "mac", Some(AlgorithmKind::Mac)),
 ];
 
 /// What the installed client says it knows: the text of `ssh -Q cipher`,
@@ -131,8 +122,12 @@ pub fn filter_known_algorithms(wanted: &str, known: &str) -> Option<String> {
 pub fn legacy_options(client: &ClientAlgorithms) -> Vec<(&'static str, String)> {
     LEGACY_OPTIONS
         .iter()
-        .filter_map(|(option, query, wanted)| {
-            let value = filter_known_algorithms(wanted, client.known(query)?)?;
+        .filter_map(|(option, query, kind)| {
+            let wanted = kind.map_or_else(
+                || "ssh-rsa".to_owned(),
+                |kind| for_system_ssh(kind).join(","),
+            );
+            let value = filter_known_algorithms(&wanted, client.known(query)?)?;
             Some((*option, value))
         })
         .collect()

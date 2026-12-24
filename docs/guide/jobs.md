@@ -267,6 +267,26 @@ shows do not include it.
 Change `pager_pattern` for a platform in `_platforms.yaml`; blank turns the
 answering off for it.
 
+### Log messages on a console
+
+A device shows its log messages on the console wherever the cursor is. IOS
+without `logging synchronous` does not show its prompt again after one, as
+with the `%SYS-5-CONFIG_I` message at every `end`: the device is ready, but
+its last line is empty. When a whole prompt line was shown since the last line
+was sent, only whole lines came after it and the device has been quiet for 3
+seconds, the job presses Enter once, to see the prompt again. The steps of a
+snippet do the same, in a job and in a terminal, and so does the job before it
+logs out of a serial console (unless you stopped it in the middle of a
+snippet's steps). A device that is only slow, with no prompt shown yet, gets no
+Enter, and neither does one that showed a line which only looks like a prompt
+(`----->`): a prompt other than the one the line was typed at counts when a
+message such as `%SYS-5-CONFIG_I: ...` comes right after it. If another message hides the prompt that Enter brought
+back, the host fails with "no prompt after …" as before.
+
+With a **Prompt pattern** that matches only the end of the prompt (`[>#]`), the
+job knows only the prompt it typed the line at: it does not press Enter after a
+line that changes the prompt (`end`), nor after logging in.
+
 ### Stopping at the first error
 
 A device that refuses a line (`% Invalid input detected`) still shows its
@@ -353,7 +373,7 @@ the line the device printed.
 ## Results
 
 Every run is kept on this computer, outside the workspace, until you delete
-it. Open a running job's **Open run**, or choose a past run under **Past
+it or it is older than [the days you chose](#deleting-old-runs). Open a running job's **Open run**, or choose a past run under **Past
 runs** in the **Jobs** view. Each device shows as done, failed (with the
 reason), not tried (after another one refused the password, see
 [A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
@@ -387,10 +407,40 @@ From a run you can:
 - **Delete…**: remove the run from disk.
 
 Output can contain whatever the device printed, passwords and keys included.
-Nothing is encrypted and nothing is deleted for you. Runs kept by versions
+Nothing is encrypted, and nothing is deleted for you unless you ask for it
+(below). Runs kept by versions
 before this one held your answers to secret-looking variables in their
 description file; the first start of this version removes them from those
 files (and says how many) and touches nothing else.
+
+### Deleting old runs
+
+What devices printed is safer gone than lying on the disk for years, and a
+schedule adds a run each time. In **Preferences**, under **Job runs**, set
+**Delete job runs after** to a number of days. It is 0 as it starts, which
+deletes nothing. If the number you type would delete runs at once, the app
+says how many and asks first.
+
+From then on, runs that ended more than that many days ago are deleted, with
+their output, when a workspace is opened, when a job ends in the app, and
+when `enodix-cli run` or `backup` runs (a schedule does). It counts for the
+runs of every workspace on this computer. It is a preference of this
+computer: a workspace cannot set it.
+
+These stay, whatever their age:
+
+- The newest run of each saved job, and of each schedule. If the newest did
+  not run at all, the newest that did stays as well.
+- In a workspace that is not the open one, the newest run of each thing that
+  was run on each target: the app does not know which jobs are saved there.
+  The same goes while the open workspace's `_jobs.yaml` has an error.
+- A run in which a password was refused, until a later run logs in with that
+  credential profile: a [schedule](#schedules) is held by it.
+- A run that is still going, and one whose description cannot be read.
+
+A run is matched to a saved job by its snippet or script, its target and its
+answers, so a job you have since changed to do something else no longer keeps
+its old runs. To keep a run for good, use **Save to…**.
 
 ## Saved jobs
 
@@ -437,21 +487,26 @@ A saved job or a config backup can run by itself: every day at a time, on
 some days of the week at a time, or every few hours from a time of day.
 **Schedules** in the **Jobs** view lists the open workspace's, each with
 what it runs, when it is next due and how its last run went (click that to
-open the run).
+open the run): how many hosts were done, failed, were not tried or were left
+out, and whether the git store failed. Hosts left out show as a warning,
+unless you ticked **Hosts left out do not count as a failure**.
 
-**New…** asks for a name, what it runs (a saved job, or the config
-backup), on which hosts (the job's own or every host, a folder, or a saved
-filter) and when. **Review the plan** then shows what each run will do, as
+**New…** asks for a name, what it runs (a saved job, or the config backup),
+on which hosts (the job's own or every host, a folder, or a saved filter)
+and when. **Review the plan** then shows what each run will do, as
 `enodix-cli` will plan it: the hosts that run and how many at a time, the
 ones left out and why, and hosts whose key is not trusted yet (a scheduled
 run never trusts a key: connect once from a terminal first). Production
 hosts and the lines the command guard asks about are left out unless you
 tick **Run on production hosts too** or **Send the lines the command guard
-asks about**; ticking one shows the plan again. **Set schedule** keeps the
-plan you saw: each run checks that its plan is still that one, and when
-the job, its hosts or how they are reached change, it runs nothing and is
-listed as **not run**, with "The plan changed: review it again" beside the
-schedule. **Review…** shows the plan again and sets it.
+asks about**; ticking one shows the plan again. A host whose private key
+needs a passphrase runs only if the passphrase is saved in its credential
+profile: one you typed and let the app remember until it closes is not there
+when the schedule runs, so the review leaves the host out. **Set schedule**
+keeps the plan you saw: each run checks that its plan is still that one, and
+when the job, its hosts or how they are reached change, it runs nothing and
+is listed as **not run**, with "The plan changed: review it again" beside
+the schedule. **Review…** shows the plan again and sets it.
 
 How the app runs it:
 
@@ -490,7 +545,9 @@ How the app runs it:
   what the schedule runs is not in the copy open now (its saved job was
   renamed or deleted, say): remove the schedule and set it again.
 - Deleting a saved job removes its schedules in that folder; renaming it
-  takes them along. Taking a workspace off the list of workspaces removes
+  takes them along. When a colleague renames or deletes it in a shared
+  workspace, the schedule stays: its runs are listed as **not run**, saying
+  that the job is gone. Taking a workspace off the list of workspaces removes
   the schedules of its folder. A schedule's run is kept with the other
   runs, naming its schedule.
 - When the app starts it checks the registered tasks: a schedule whose
@@ -627,6 +684,11 @@ for any job, and the script's output is kept like the other runs, as one
 output. It needs a Python interpreter chosen in Preferences. How to write
 such a script is in the [Python guide](../../python/README.md).
 
+Pre-flight names the hosts that have **Legacy crypto** on. The Python
+libraries make their own connection and cannot reach a device that has only
+SHA-1 key exchanges or `ssh-rsa` host keys; a snippet job can
+([Python scripts](legacy-crypto.md#python-scripts)).
+
 A script job can also drive a session you have open, once you let it:
 `enodix.session("r1")` asks you with a card in the app, naming the job
 and the open sessions of `r1`. Tick the ones it may type into and read;
@@ -693,7 +755,8 @@ the session answers the login and the job goes on as over SSH.
   the next person on that console would find it logged in. At the end of a
   host the job sends its platform's **Logout command**, whether the host
   ended done, failed or stopped, once it had logged in, and only when the
-  console's last line is its prompt. A pager, a question, a command still
+  console's last line is its prompt (when a [log message](#log-messages-on-a-console)
+  came after the prompt, it presses Enter first to see it again). A pager, a question, a command still
   printing or a silent console would take the line for something else: the
   job then sends nothing and says at the end of the host's output that the
   console may still be logged in. It says so too when the console answers
@@ -758,7 +821,8 @@ Two things to know about the folders:
 - A device that stays silent for 60 seconds without showing its prompt fails;
   so does one that keeps printing for 30 minutes on a single command.
   Output beyond 32 MiB per device is read but not kept.
-- Kept runs are not encrypted and are never pruned.
+- Kept runs are not encrypted, and are deleted by age only if you
+  [ask for it](#deleting-old-runs).
 - A saved job takes a snippet or a script, never a config backup, a file
   send or a file fetch.
 - A schedule runs a saved job that runs a snippet, or the config backup;

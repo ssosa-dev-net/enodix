@@ -208,6 +208,32 @@ test("a forward stops and starts, and a failed one says why", async () => {
   expect(find("[data-forward-start=socks]")).not.toBeNull();
 });
 
+test("a remote forward the device has not answered says so, with nothing to press", async () => {
+  const back: ForwardStatus = {
+    name: "back",
+    spec: "R 8080:127.0.0.1:80",
+    lastFailure: null,
+    state: "waiting",
+  };
+  await show();
+  await send({ kind: "forwards", forwards: [listening(web, 8443), back] });
+  await send({ kind: "connected", kept: false });
+  expect(row("back")).toContain("Waiting for the device to answer");
+  expect(find("[data-forward-row=back] button")).toBeNull();
+  // The others are used meanwhile.
+  expect(find("[data-forward-stop=web]")).not.toBeNull();
+
+  await send({
+    kind: "forwards",
+    forwards: [
+      listening(web, 8443),
+      { ...back, state: "failed", reason: "no answer within 15 s" },
+    ],
+  });
+  expect(row("back")).toContain("Not open: no answer within 15 s");
+  expect(find("[data-forward-start=back]")).not.toBeNull();
+});
+
 test("what the login waits for is shown while it does, and can be given up", async () => {
   await show();
   const waits = () => find<HTMLElement>("[data-waits-for]");

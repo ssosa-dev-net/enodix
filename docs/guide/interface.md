@@ -128,7 +128,7 @@ it, and the terminals in tabs and split panes.
   prompts seen; the header then shows **Recording** with **Stop**, which
   opens the steps as a new unsaved snippet in a snippet tab, and
   **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
-  shows **Forwarding n**; clicking it lists every open forward of every
+  shows **Forwarding n** (**Forwards waiting** while a remote one waits for the device and none is open, **Forwards not open** when none is and one failed); clicking it lists every open forward of every
   session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
@@ -152,6 +152,8 @@ it, and the terminals in tabs and split panes.
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
+  **Job runs** there says after how many days job runs are deleted
+  ([Deleting old runs](jobs.md#deleting-old-runs)).
   Preferences also holds **Approvals on this computer**: what you allowed
   for good, each with **Take back**, and **Take all back…**
   ([Taking an approval back](sessions.md#taking-an-approval-back)).

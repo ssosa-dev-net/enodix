@@ -558,7 +558,7 @@
       {:else}
         <ul>
           {#each schedules as schedule (schedule.id)}
-            {@const last = lastOutcome(schedule.name, runs)}
+            {@const last = lastOutcome(schedule, runs)}
             <li
               data-schedule={schedule.id}
               data-schedule-folder={schedule.folder}
@@ -798,6 +798,7 @@
   }
 
   .last[data-schedule-last="failed"],
+  .last[data-schedule-last="leftOut"],
   .last[data-schedule-last="notRun"] {
     color: var(--warning);
   }

@@ -17,7 +17,7 @@ use super::{JobPlan, SkipReason, StartError};
 use crate::credentials::{ProfileError, Profiles};
 use crate::session::{
     login_needing_person, open_way, sharing_pool, JobJumps, JumpHost, JumpLease, JumpLogin,
-    JumpUser, KeyNeeds, Proxy, SessionManager, SharedJumpUse, SharedJumps, SshAuth,
+    JumpUser, KeyNeeds, Passphrases, Proxy, SessionManager, SharedJumpUse, SharedJumps, SshAuth,
 };
 use crate::workspace::HostId;
 
@@ -53,6 +53,8 @@ pub(super) struct Routes {
     ways: Vec<JobRoute>,
     /// Each host's way, and whether it would ask.
     of: HashMap<HostId, (usize, bool)>,
+    /// The passphrases the logins can count on.
+    pub(super) passphrases: Passphrases,
 }
 
 /// Why a job cannot take a way: what it would have to ask.
@@ -65,11 +67,23 @@ pub(super) enum WouldAsk {
         jump_host: String,
         key_file: std::path::PathBuf,
     },
-    /// The passphrase of this key file.
-    Passphrase(std::path::PathBuf),
+    /// The passphrase of the key file of `jump_host`, looked for among
+    /// those `known`.
+    Passphrase {
+        jump_host: String,
+        key_file: std::path::PathBuf,
+        known: Passphrases,
+    },
 }
 
 impl Routes {
+    pub(super) fn counting_on(passphrases: Passphrases) -> Self {
+        Self {
+            passphrases,
+            ..Self::default()
+        }
+    }
+
     /// The way of `host` through `jump_hosts` (none: reached directly), the
     /// first through `proxy`: what it would ask beyond the jump hosts whose
     /// connection is open.
@@ -83,7 +97,8 @@ impl Routes {
             return Ok(());
         }
         let way = open_way(jump_hosts, proxy);
-        let asks = would_ask(&jump_hosts[way.as_ref().map_or(0, |way| way.hops)..]);
+        let open = way.as_ref().map_or(0, |way| way.hops);
+        let asks = would_ask(&jump_hosts[open..], self.passphrases);
         let names: Vec<String> = jump_hosts.iter().map(|jump| jump.name.clone()).collect();
         let index = self
             .ways
@@ -139,15 +154,16 @@ impl Routes {
     }
 }
 
-/// What the logins to `jump_hosts` would ask that nobody answers.
-fn would_ask(jump_hosts: &[JumpHost]) -> Option<WouldAsk> {
+/// What the logins to `jump_hosts` would ask that nobody answers, with the
+/// passphrases `known`.
+fn would_ask(jump_hosts: &[JumpHost], known: Passphrases) -> Option<WouldAsk> {
     if let Some(jump) = jump_hosts.iter().find(|jump| jump.auth == SshAuth::Prompt) {
         return Some(WouldAsk::Login(jump.name.clone()));
     }
     // A touch before a passphrase, which can be given for good.
     let mut passphrase = None;
     for jump in jump_hosts {
-        match login_needing_person(&jump.auth) {
+        match login_needing_person(&jump.auth, known) {
             Some((key_file, KeyNeeds::Touch)) => {
                 return Some(WouldAsk::Touch {
                     jump_host: jump.name.clone(),
@@ -155,7 +171,11 @@ fn would_ask(jump_hosts: &[JumpHost]) -> Option<WouldAsk> {
                 })
             }
             Some((key_file, KeyNeeds::Passphrase)) => {
-                passphrase.get_or_insert(WouldAsk::Passphrase(key_file));
+                passphrase.get_or_insert_with(|| WouldAsk::Passphrase {
+                    jump_host: jump.name.clone(),
+                    key_file,
+                    known,
+                });
             }
             None => {}
         }
@@ -166,7 +186,7 @@ fn would_ask(jump_hosts: &[JumpHost]) -> Option<WouldAsk> {
 /// Whether a connection through `jump_hosts` made now would ask on the way.
 pub(super) fn asks_now(jump_hosts: &[JumpHost], proxy: Option<&Proxy>) -> bool {
     let open = open_way(jump_hosts, proxy).map_or(0, |way| way.hops);
-    would_ask(&jump_hosts[open..]).is_some()
+    would_ask(&jump_hosts[open..], Passphrases::GivenHere).is_some()
 }
 
 impl From<WouldAsk> for SkipReason {
@@ -180,9 +200,11 @@ impl From<WouldAsk> for SkipReason {
                 key_file: key_file.display().to_string(),
                 jump_host: Some(jump_host),
             },
-            WouldAsk::Passphrase(key_file) => Self::KeyNeedsPassphrase {
-                key_file: key_file.display().to_string(),
-            },
+            WouldAsk::Passphrase {
+                jump_host,
+                key_file,
+                known,
+            } => Self::key_needs_passphrase(&key_file, Some(jump_host), known),
         }
     }
 }

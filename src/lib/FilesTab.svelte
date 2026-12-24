@@ -1058,7 +1058,7 @@
       label: "Replace",
       run: () =>
         void startTransfers(() =>
-          downloadFiles(id, folder, names, into, track),
+          downloadFiles(id, folder, names, into, replaced, track),
         ),
     });
   }
@@ -1214,7 +1214,7 @@
       label: "Replace",
       run: () =>
         void startTransfers(async () => [
-          await fetchFile(id, remote, into, track),
+          await fetchFile(id, remote, into, replaced.length > 0, track),
         ]),
     });
   }
@@ -1571,6 +1571,11 @@
       ? failed
       : failed.slice(0, FOLDER_SHOWN)}
     {@const shownLeft = result.expanded ? left : left.slice(0, FOLDER_SHOWN)}
+    {@const renamed = summary?.renamed ?? []}
+    {@const renamedCount = summary?.renamedCount ?? 0}
+    {@const shownRenamed = result.expanded
+      ? renamed
+      : renamed.slice(0, FOLDER_SHOWN)}
     <section
       class="note folder-result"
       data-files-folder-summary={summary ? "done" : "running"}
@@ -1586,7 +1591,10 @@
             ? `, ${failedCount} failed`
             : ""}{summary.cancelled > 0
             ? `, ${summary.cancelled} cancelled`
-            : ""}{leftCount > 0 ? `, ${leftCount} skipped` : ""}.
+            : ""}{leftCount > 0 ? `, ${leftCount} skipped` : ""}{renamedCount >
+          0
+            ? `, ${renamedCount} saved under another name`
+            : ""}.
         </p>
       {:else}
         <p data-files-folder-line>
@@ -1638,7 +1646,21 @@
           {/if}
         </ul>
       {/if}
-      {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN}
+      {#if shownRenamed.length > 0}
+        <ul data-files-folder-renamed>
+          {#each shownRenamed as each, at (at)}
+            <li data-files-folder-rename={each.path}>
+              {each.path}: {each.reason}
+            </li>
+          {/each}
+          {#if renamedCount > shownRenamed.length}
+            <li data-files-folder-more>
+              and {renamedCount - shownRenamed.length} more
+            </li>
+          {/if}
+        </ul>
+      {/if}
+      {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN || renamed.length > FOLDER_SHOWN}
         <button
           type="button"
           data-files-folder-action="expand"
@@ -1976,7 +1998,11 @@
                 title={row.added.direction === "upload"
                   ? `${row.added.local} → ${row.added.remote}`
                   : `${row.added.remote} → ${row.added.local}`}
-                >{row.added.name}</span
+                >{row.added.name}{#if row.added.savedAs}<span
+                    class="muted"
+                    data-transfer-saved-as={row.added.savedAs}
+                    >{` as ${row.added.savedAs}`}</span
+                  >{/if}</span
               >
               <span class="what" data-transfer-progress>
                 {#if state.kind === "waiting"}

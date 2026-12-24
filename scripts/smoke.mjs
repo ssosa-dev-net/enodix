@@ -4963,8 +4963,59 @@ async function scheduledRunNotRun(evaluate, step) {
     fail("the scheduled run's tab does not say its schedule and why");
   }
   await closeTabOf(evaluate, details);
+  // A saved job that is gone (#532): the run is kept too, naming it, and
+  // there is nothing to run again.
+  const gone = spawnSync(
+    join(APP_FOLDER, "enodix-cli.exe"),
+    [
+      "run",
+      workspace,
+      "No such job",
+      "--scheduled",
+      "Smoke nightly",
+      "--expect-digest",
+      "0".repeat(64),
+      "--json",
+    ],
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      env: { ...process.env, ENODIX_DATA_DIR: appData },
+      timeout: 30_000,
+    },
+  );
+  const goneRun = gone.status === 5 ? JSON.parse(gone.stdout).run : null;
+  if (!goneRun) {
+    fail(
+      `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
+    );
+  }
+  // openRun went back to the hosts; the list of runs is read as the
+  // Jobs side view opens.
+  await showSideView(evaluate, "jobs");
+  await until("the scheduled run of a job that is gone listed", () =>
+    evaluate(
+      `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
+    ),
+  );
+  await openRun(evaluate, goneRun);
+  const goneDetails = `${RUN_TAB} [data-run-details="${goneRun}"]`;
+  const goneTitle = await evaluate(
+    `document.querySelector(${JSON.stringify(goneDetails)})?.closest("[data-view=run]")?.querySelector("h2")?.textContent ?? ""`,
+  );
+  if (goneTitle !== "Saved job No such job") {
+    fail(`the run of a job that is gone is called ${goneTitle}`);
+  }
+  if (
+    await evaluate(
+      `!!document.querySelector(${JSON.stringify(`${goneDetails} [data-run-action=again]`)})`,
+    )
+  ) {
+    fail("the run of a job that is gone can be run again");
+  }
+  await closeTabOf(evaluate, goneDetails);
   step(
-    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why",
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone",
   );
 }
 
@@ -5087,6 +5138,28 @@ async function lockWhileRunning({ current, step }) {
     preferencesSay("vault_lock_minutes: 0"),
   );
   step("the idle lock's minutes were set in Preferences and written");
+
+  // How long job runs are kept (#510): this run's are all of today, so 30
+  // days delete none and are saved without a question; then never again.
+  const runDays = `${PREFERENCES} [name=preference-run-keep-days]`;
+  const setRunDays = (days) =>
+    evaluate(`(() => {
+      const field = document.querySelector(${JSON.stringify(runDays)});
+      field.value = ${JSON.stringify(String(days))};
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+  await until("the days job runs are kept", () => shown(runDays));
+  await setRunDays(30);
+  await until("the days job runs are kept saved", () =>
+    preferencesSay("run_keep_days: 30"),
+  );
+  if (await shown(`${PREFERENCES} [data-run-retention-question]`))
+    fail("keeping runs for 30 days asked to delete some of today's");
+  await setRunDays(0);
+  await until("job runs kept for good again", () =>
+    preferencesSay("run_keep_days: 0"),
+  );
+  step("the days job runs are kept were set in Preferences and written");
 
   // Locking when the computer locks or sleeps (#96): on as it starts,
   // turned off and on again, each written. The run cannot lock the
@@ -5839,8 +5912,14 @@ async function pythonBridge({ evaluate, screenshot, step, ready }) {
         unencrypted: [...d.querySelectorAll("[data-job-host]")]
           .filter((r) => r.querySelector("[data-job-unencrypted]"))
           .map((r) => r.dataset.jobHost),
+        legacy: d.querySelector("[data-job-legacy-crypto-hosts]")?.textContent.trim() ?? "",
       };
     })()`);
+    if (plan.legacy !== "jobs-odd")
+      fail(`the hosts with legacy crypto on: ${json(plan)}`);
+    step(
+      "a script job's pre-flight names the hosts with Legacy crypto on (#496)",
+    );
     const targets = [
       "Jobs/jobs-odd.yaml",
       "Jobs/jobs-r1.yaml",
@@ -10935,7 +11014,7 @@ async function jobs({
   );
   writeFileSync(
     join(folder, "jobs-odd.yaml"),
-    "address: 127.0.0.1\nplatform: toaster\n",
+    "address: 127.0.0.1\nplatform: toaster\nlegacy_crypto: true\n",
   );
   writeFileSync(
     snippetsFile,
@@ -14357,10 +14436,31 @@ async function fileTransfers({
       (await paneNames()).includes("up2.cfg"),
     );
     await clickOn(`${tabOf(r1)} [data-files-select="up2.cfg"]`);
+
+    // A file sent to the name of a folder fails, and the folder stays (#524).
+    mkdirSync(remote("xfer/logs"), { recursive: true });
+    writeFileSync(remote("xfer/logs/today.txt"), "log\n");
+    writeFileSync(join(paneDown, "logs"), "not a folder\n");
+    await clickOn(`${pane} [data-local-action=refresh]`);
+    await until("logs listed", async () =>
+      (await paneNames()).includes("logs"),
+    );
+    await clickOn(`${pane} [data-local-select="logs"]`);
+    count = (await transfers(r1)).length;
+    await clickOn(`${pane} [data-local-action=upload]`);
+    await until("the question over the name logs", () => exists(question(r1)));
+    await clickOn(`${question(r1)} [data-files-transfer-action=confirm]`);
+    const overFolder = await ended(r1, count, "failed");
+    if (!/a folder with that name is there/.test(overFolder.text))
+      fail(`the upload over a folder says ${overFolder.text}`);
+    if (readFileSync(remote("xfer/logs/today.txt"), "utf8") !== "log\n")
+      fail("the upload moved the folder logs away");
+    rmSync(remote("xfer/logs"), { recursive: true });
+
     await clickOn(`${tabOf(r1)} [data-files-action=local-pane]`);
     await until("the local pane gone", async () => !(await exists(pane)));
     step(
-      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog",
+      "the local pane lists a local folder beside the device's; its ticked files upload into the device's folder asking over a name already there; the device's selection downloads into its folder with no folder dialog; a file sent to a folder's name fails and the folder stays",
     );
 
     // The editor (#167): Edit opens a text file in place of the panes, Save
@@ -14858,6 +14958,37 @@ async function fileTransfers({
     );
     step(
       "a running transfer shows progress and speed, the next waits in order (the At once box at 1) and Remove takes it off the list; it goes on to the end while another tab is shown",
+    );
+
+    // Two downloads on their way to one local name (#524): the second gets
+    // a numbered name, and both files are there at the end.
+    const twice = join(userData, "transfers-twice");
+    mkdirSync(twice, { recursive: true });
+    await terminal("hold sftp 1048576", "sftp held from 1048576");
+    await showTab(r1Tab);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    count = (await transfers(r1)).length;
+    for (const more of [1, 2]) {
+      await answerDialogs([twice]);
+      await clickOn(`${tabOf(r1)} [data-files-action=download]`);
+      await until(
+        `download ${more} of big.bin listed`,
+        async () => (await transfers(r1)).length === count + more,
+      );
+    }
+    const numbered = await transferAt(r1, count + 1)();
+    if (!/ as big \(2\)\.bin/.test(numbered.text))
+      fail(`the second download's row says ${numbered.text}`);
+    await terminal("release sftp", "sftp released");
+    await showTab(r1Tab);
+    await ended(r1, count, "done");
+    await ended(r1, count + 1, "done");
+    for (const each of ["big.bin", "big (2).bin"])
+      if (readFileSync(join(twice, each)).length !== big.length)
+        fail(`${each} did not arrive whole`);
+    await clickOn(`${tabOf(r1)} [data-files-select="big.bin"]`);
+    step(
+      "a second download to the same local name, while the first is on its way, is saved beside it under a numbered name",
     );
 
     // Cancel a running upload: its partial file is kept, and Resume goes on
@@ -21709,7 +21840,7 @@ async function screensOf080({
   try {
     const remoteHost = await labHost(
       "rfwd-r1",
-      `forwards:\n  back: R 8022:${servicePort}\n`,
+      `connect_timeout: 10\nforwards:\n  back: R 8022:${servicePort}\n`,
     );
     const remoteQuestion = async () => {
       await doubleClick(remoteHost.row);
@@ -21806,6 +21937,53 @@ async function screensOf080({
     }
     step(
       "Open for this session opened the remote forward (Forwarding 1, listed as the device's); the device reached a service here through it",
+    );
+
+    // A device that does not answer the request (#528): the prompt is there
+    // at once, and the forward says that it waits, then that it is not open.
+    await type("remote silent\r");
+    await until("the next remote forward left unanswered", async () =>
+      (await screen()).includes("remote: silent"),
+    );
+    await closeShown();
+    await remoteQuestion();
+    await mouseClick(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=openThisSession]`,
+    );
+    await connected();
+    await until(
+      "the Forwards waiting marker",
+      async () =>
+        (await exists(remoteMarker)) &&
+        (await text(remoteMarker)).trim() === "Forwards waiting",
+    );
+    await mouseClick(evaluate, remoteMarker);
+    const silentRow = (state) =>
+      evaluate(
+        `document.querySelector("[data-forwards-panel] [data-forward-row=back][data-forward-state=${state}]")?.textContent ?? null`,
+      );
+    const waits = await until("the remote forward listed as waiting", () =>
+      silentRow("waiting"),
+    );
+    if (!waits.includes("Waiting for the device to answer")) {
+      fail(`the waiting remote forward is listed as ${JSON.stringify(waits)}`);
+    }
+    await screenshot("remote-forward-waiting");
+    const unanswered = await until("the remote forward given up", () =>
+      silentRow("failed"),
+    );
+    if (
+      !unanswered.includes("no answer within") ||
+      (await text(remoteMarker)).trim() !== "Forwards not open"
+    ) {
+      fail(
+        `the unanswered remote forward is listed as ${JSON.stringify(unanswered)}`,
+      );
+    }
+    await pressKey(evaluate, "Escape");
+    step(
+      "a remote forward the device did not answer left the prompt at once, said that it waits, then that it is not open",
     );
     await closeShown();
     await removeHost(remoteHost);

@@ -123,7 +123,8 @@ questions in one round fails the login.
 Jobs cannot ask. A host whose key is encrypted with no stored passphrase is
 **skipped** in the pre-flight list with that reason, unless you gave the
 passphrase in this run of the app (connect to the host once in a terminal
-and tick **Remember until the app closes**).
+and tick **Remember until the app closes**). A [schedule](jobs.md#schedules)
+and `enodix-cli` do not have that one: save it in the profile for them.
 
 ## Secrets kept in a secret manager
 

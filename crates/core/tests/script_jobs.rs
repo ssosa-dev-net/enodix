@@ -220,6 +220,60 @@ fn pre_flight_lists_the_targets_and_skips_only_what_the_inventory_cannot_hand_ov
     assert!(plan.ready());
 }
 
+/// The Python libraries lack the algorithms Legacy crypto is for (#496):
+/// pre-flight marks the SSH hosts with it on, inherited too, for a script and
+/// for filling in, and not for a job the app connects for.
+#[test]
+fn pre_flight_marks_the_hosts_with_legacy_crypto_on_for_the_scripts_libraries() {
+    let temp = TempDir::new().unwrap();
+    let root = workspace(&temp).root().to_path_buf();
+    for (path, text) in [
+        (
+            "Old/_folder.yaml",
+            "legacy_crypto: true\ncredential_profile: lab\nplatform: ios\n",
+        ),
+        ("Old/a.yaml", "address: 10.3.0.1\n"),
+        ("Old/new.yaml", "address: 10.3.0.2\nlegacy_crypto: false\n"),
+        ("Old/t.yaml", "address: 10.3.0.3\nprotocol: telnet\n"),
+    ] {
+        fs::create_dir_all(root.join("Old")).unwrap();
+        fs::write(root.join(path), text).unwrap();
+    }
+    let workspace = Workspace::open(&root).unwrap();
+    let store = store(&workspace);
+    let marked = |step: &JobStep| {
+        let target = JobTarget::Folder { path: "Old".into() };
+        let plan = job::plan(
+            &workspace,
+            &Profiles::new(&store, &workspace),
+            &target,
+            step,
+        )
+        .unwrap();
+        plan.hosts
+            .iter()
+            .map(|host| (host.id.to_string(), host.legacy_crypto))
+            .collect::<Vec<_>>()
+    };
+    let is = |id: &str, on: bool| (id.to_string(), on);
+    assert_eq!(
+        marked(&script("scripts/show.py")),
+        [
+            is("Old/a.yaml", true),
+            is("Old/new.yaml", false),
+            is("Old/t.yaml", false),
+        ]
+    );
+    assert_eq!(
+        marked(&JobStep::Enrich),
+        [is("Old/a.yaml", true), is("Old/new.yaml", false)]
+    );
+    assert_eq!(
+        marked(&JobStep::ConfigBackup),
+        [is("Old/a.yaml", false), is("Old/new.yaml", false)]
+    );
+}
+
 /// Hosts behind jump hosts run (the plugin tunnels to them), unless their
 /// chain cannot be tunnelled: broken, a jump host with no stored profile,
 /// or telnet.

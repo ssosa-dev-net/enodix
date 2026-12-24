@@ -72,7 +72,7 @@ interface JobBroadcast {
 
 export const liveJobs = $state({
   jobs: [] as LiveJob[],
-  /** +1 whenever a job starts or finishes, or a run is deleted (the run
+  /** +1 whenever a job starts or finishes, or runs are deleted (the run
    * lists refetch). */
   revision: 0,
   /** +1 whenever a backup keeps or checks a configuration (a job's, or a
@@ -185,6 +185,8 @@ export function startLiveJobs(): Promise<void> {
     // A backup on login, from any window's terminal (#78; not awaited:
     // the live jobs are read meanwhile).
     void listen("config-saved", () => noteBackup());
+    // Runs deleted by age (#510).
+    void listen("runs-deleted", () => (liveJobs.revision += 1));
     await listen<JobBroadcast>("job-event", (event) => {
       if (loaded) receive(event.payload);
       else early.push(event.payload);

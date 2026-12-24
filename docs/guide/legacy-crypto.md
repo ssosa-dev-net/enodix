@@ -48,6 +48,20 @@ A session that uses any of these algorithms shows a **Legacy crypto**
 marker in its header; hovering over it lists the algorithms, per jump host
 and for the device.
 
+## Python scripts
+
+The switch counts for what enodix connects itself: sessions, jobs, backups,
+files, and the jump hosts of a tunnel. It does not count for a Python script.
+A library such as Netmiko makes its own SSH connection to the device, and the
+Paramiko version enodix installs no longer has the SHA-1 key exchanges and
+`ssh-rsa` host keys at all. **Fill in from devices** uses the same libraries.
+
+Pre-flight of a script job names the hosts that have Legacy crypto on. Not
+every one of them is out of reach: a device that also has a modern key exchange
+and host key is reached. For the others, use a normal job, let the script type into a session
+you have open, or use a Python of your own with an older Paramiko
+([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
+
 ## When negotiation fails
 
 When a device has no algorithm in common with the session, the session
