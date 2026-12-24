@@ -2572,6 +2572,7 @@
       return undefined;
     return async (reason: string) => {
       await dismiss(tab);
+      if (leftMeanwhile(workspace, login.host.name)) return;
       view = {
         kind: "prompt",
         workspace,
