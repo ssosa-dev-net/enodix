@@ -810,7 +810,11 @@ impl RunStore {
                     list.runs.push(run.clone());
                     seen.insert(file, (stamp, run));
                 }
-                Err(_) if file.parent().is_some_and(deleting::is_deleted) => {}
+                // Deleted, by now or but for its folder.
+                Err(_)
+                    if file
+                        .parent()
+                        .is_some_and(|f| !f.is_dir() || deleting::is_deleted(f)) => {}
                 Err(error) => list.damaged.push(DamagedRun {
                     reason: match error {
                         ResultsError::Damaged { reason, .. } => reason,

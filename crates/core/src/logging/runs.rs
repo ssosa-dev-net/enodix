@@ -21,7 +21,6 @@
 //!   app shows them too; in a run's folder none is followed.
 //! - What the record has no hash of is never called unchanged.
 
-use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -363,6 +362,29 @@ impl Run {
         })
     }
 
+    /// Lists it in `check` as `deleted`, and what is wrong with that.
+    fn list_deleted(
+        &self,
+        deleted: &Deleted,
+        check: &mut RunCheck,
+        findings: &mut Vec<LogFinding>,
+    ) {
+        check.deleted.push(DeletedRun {
+            run: self.run.clone(),
+            what: self.began.as_ref().map(|began| began.what.clone()),
+            at: deleted.at.clone(),
+            why: deleted.why,
+            changed: self.changed_before(deleted),
+        });
+        if let Some(wrong) = self.wrongly(deleted) {
+            findings.push(LogFinding {
+                kind: LogFindingKind::Changed,
+                file: format!("{JOBS}/{}/{RUN_FILE}", self.run),
+                detail: format!("{}: {wrong}", self.told()),
+            });
+        }
+    }
+
     /// What it is, in words, for a finding.
     fn told(&self) -> String {
         match &self.began {
@@ -471,10 +493,13 @@ pub(super) fn some_away(runs: &Runs, kept: &Kept) -> bool {
 }
 
 /// Compares the runs of the record with those that are `kept`; what is wrong
-/// goes to `findings`. Also whether a run went while it was looked at.
+/// goes to `findings`. Looking takes a while, and the app may delete runs
+/// meanwhile: of those that are not there, `later` reads what the record says by
+/// then. Also whether a run went right now, without a line yet.
 pub(super) fn compare(
     runs: &Runs,
     kept: Option<&Kept>,
+    later: &dyn Fn() -> Option<Runs>,
     findings: &mut Vec<LogFinding>,
 ) -> (RunCheck, bool) {
     let mut check = RunCheck {
@@ -485,29 +510,18 @@ pub(super) fn compare(
     let mut elsewhere: BTreeMap<Option<(String, String)>, usize> = BTreeMap::new();
     let mut told = BTreeSet::new();
     let mut unreadable = BTreeMap::new();
-    let mut gone = false;
-    let to_be_told = LazyCell::new(|| kept.map(|kept| kept.store.to_be_told()).unwrap_or_default());
-    for run in &runs.all {
+    // Each with what is wrong with it, if it went while it was looked at.
+    let mut away: Vec<(usize, Option<Vec<LogFinding>>)> = Vec::new();
+    for (n, run) in runs.all.iter().enumerate() {
         let found = match kept {
             Some(kept) => kept.find(runs, run),
             None => Err(()),
         };
-        let away = !matches!(found, Ok(Some(_)));
-        if let (Some(deleted), true) = (&run.deleted, away) {
-            check.deleted.push(DeletedRun {
-                run: run.run.clone(),
-                what: run.began.as_ref().map(|began| began.what.clone()),
-                at: deleted.at.clone(),
-                why: deleted.why,
-                changed: run.changed_before(deleted),
-            });
-            if let Some(wrong) = run.wrongly(deleted) {
-                findings.push(LogFinding {
-                    kind: LogFindingKind::Changed,
-                    file: format!("{JOBS}/{}/{RUN_FILE}", run.run),
-                    detail: format!("{}: {wrong}", run.told()),
-                });
-            }
+        // A folder without its description is what a deletion left.
+        let is_run = |folder: &Path| folder.join(RUN_FILE).is_file();
+        let is_there = matches!(&found, Ok(Some(folder)) if is_run(folder));
+        if let (Some(deleted), false) = (&run.deleted, is_there) {
+            run.list_deleted(deleted, &mut check, findings);
             continue;
         }
         match found {
@@ -519,8 +533,42 @@ pub(super) fn compare(
             Ok(None) => {
                 if let Some((name, why)) = kept.and_then(|kept| kept.unreadable(run)) {
                     unreadable.insert(name.to_owned(), why.to_owned());
+                } else {
+                    away.push((n, None));
+                }
+            }
+            Ok(Some(folder)) => {
+                let wrong = compare_files(run, &folder);
+                if !wrong.is_empty() && (is_deleted(&folder) || !folder.is_dir()) {
+                    away.push((n, Some(wrong)));
                     continue;
                 }
+                told.insert(run.run.as_str());
+                if !run.ended {
+                    check.unfinished.push(run.run.clone());
+                } else if wrong.is_empty() && run.not_whole {
+                    check.not_whole.push(run.run.clone());
+                } else if wrong.is_empty() {
+                    check.unchanged += 1;
+                }
+                findings.extend(wrong);
+            }
+        }
+    }
+    let mut went = false;
+    if let (Some(kept), false) = (kept, away.is_empty()) {
+        let by_now = later().unwrap_or_default();
+        let to_be_told = kept.store.to_be_told();
+        for (n, wrong) in away {
+            let run = &runs.all[n];
+            let same = by_now.all.get(n).filter(|same| same.id == run.id);
+            let deleted = same.and_then(|run| run.deleted.as_ref());
+            if let Some(deleted) = deleted {
+                run.list_deleted(deleted, &mut check, findings);
+            } else if let Some(wrong) = wrong {
+                went = true;
+                findings.extend(wrong);
+            } else {
                 let why = if to_be_told.contains(&run.run) {
                     "the app deleted it, but could not tell the record yet: it tries again as you open a workspace, run a job or check the logs in the app"
                 } else {
@@ -531,19 +579,6 @@ pub(super) fn compare(
                     file: format!("{JOBS}/{}", run.run),
                     detail: format!("{}: {why}", run.told()),
                 });
-            }
-            Ok(Some(folder)) => {
-                told.insert(run.run.as_str());
-                let wrong = compare_files(run, &folder);
-                gone |= !wrong.is_empty() && fs::symlink_metadata(&folder).is_err();
-                if !run.ended {
-                    check.unfinished.push(run.run.clone());
-                } else if wrong.is_empty() && run.not_whole {
-                    check.not_whole.push(run.run.clone());
-                } else if wrong.is_empty() {
-                    check.unchanged += 1;
-                }
-                findings.extend(wrong);
             }
         }
     }
@@ -569,7 +604,7 @@ pub(super) fn compare(
         .count();
     check.unfinished.sort();
     check.not_whole.sort();
-    (check, gone)
+    (check, went)
 }
 
 /// What is wrong with the files of `run`, which is in `folder`.

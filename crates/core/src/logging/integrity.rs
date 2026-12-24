@@ -358,6 +358,10 @@ pub(super) enum Event {
     Noted {
         entry: Entry,
         note: Option<NoteFile>,
+        /// It says that a run was deleted whose lines are in the record of
+        /// another log folder, as the run says. That record may have been moved
+        /// or copied here: it is only written if this one tells of the run.
+        if_known: bool,
         /// The log folder is not the one of now: a record that is not there
         /// is not begun, and nothing waits for it. The note stays.
         elsewhere: bool,
@@ -883,6 +887,7 @@ impl Recorder {
         progress: &mut Progress,
     ) -> io::Result<()> {
         let mut entries: Vec<(chrono::DateTime<chrono::Local>, Entry, Done)> = Vec::new();
+        let mut known = KnownRuns::default();
         // Before the lock: hashing a file takes a while.
         for (n, (at, event)) in events.iter().enumerate() {
             let when_in = Done {
@@ -891,9 +896,15 @@ impl Recorder {
             };
             match event {
                 Event::Entry(entry) => entries.push((*at, entry.clone(), when_in)),
-                Event::Noted { entry, note, .. } => {
+                Event::Noted {
+                    entry,
+                    note,
+                    if_known,
+                    ..
+                } => {
                     let is_there = |note: &NoteFile| fs::symlink_metadata(&note.file).is_ok();
-                    if note.as_ref().is_none_or(is_there) {
+                    let is_there = note.as_ref().is_none_or(is_there);
+                    if is_there && (!if_known || known.tells_of(&self.root, entry)?) {
                         entries.push((*at, entry.clone(), when_in));
                     }
                 }
@@ -927,6 +938,10 @@ impl Recorder {
         };
         if lost > 0 {
             entries.push((chrono::Local::now(), Entry::Lost { entries: lost }, all));
+        }
+        if entries.is_empty() && unsure.is_none() {
+            progress.done = all;
+            return Ok(());
         }
         let folder = self.root.join(RECORD_FOLDER);
         crate::private::make_folders(&folder)?;
@@ -988,6 +1003,65 @@ impl Recorder {
         progress.done = all;
         Ok(())
     }
+}
+
+/// The job runs a record tells of, by the files of it that were looked at.
+#[derive(Default)]
+struct KnownRuns {
+    files: Option<Vec<String>>,
+    ids: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl KnownRuns {
+    /// Whether the record of the log folder `root` tells of the run that
+    /// `entry` says was deleted. An error if `root` is away. Only the files of
+    /// the day the run began, which its name says, and of the next one are
+    /// read: it can have begun at midnight.
+    fn tells_of(&mut self, root: &Path, entry: &Entry) -> io::Result<bool> {
+        let Entry::RunDeleted { id, run, .. } = entry else {
+            return Ok(true);
+        };
+        let (Some(id), Some((_, run))) = (id, run.split_once('/')) else {
+            return Ok(false);
+        };
+        let folder = root.join(RECORD_FOLDER);
+        if self.files.is_none() {
+            crate::private::make_folders(root)?;
+            self.files = Some(record_files(&folder)?);
+        }
+        let day = run.get(..10).unwrap_or_default();
+        let files = self.files.iter().flatten();
+        let files = files.filter(|name| day_of_record(name).is_some_and(|of| of >= day));
+        for name in files.take(2) {
+            if !self.ids.contains_key(name) {
+                self.ids.insert(name.clone(), runs_in(&folder.join(name))?);
+            }
+            if self.ids[name].contains(id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The ids of the job runs that the file `file` of a record tells of.
+fn runs_in(file: &Path) -> io::Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    for line in BufReader::new(open_no_link(file, Access::Read)?).split(b'\n') {
+        // One that cannot be read says nothing of a run.
+        if let Ok(line) = serde_json::from_slice::<Line>(&line?) {
+            match line.entry {
+                Entry::JobStarted { id, .. }
+                | Entry::JobNotRun { id, .. }
+                | Entry::JobHost { id, .. }
+                | Entry::JobEnded { id, .. } => {
+                    ids.insert(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// How much of a batch is in the record: its first `events`, and that so

@@ -1137,9 +1137,10 @@ wrong as `jobs/<workspace id>/<run>`:
 - Runs kept here that **the record does not tell of** are counted too: those
   from before this version, and those recorded in another log folder. A run is
   recorded in the folder logs go to when it starts, whatever you choose later,
-  and so is its end. That it was deleted is told there and in the folder logs go
-  to now: you may have moved or copied the first one there. So a record can name
-  a deleted run that it does not know.
+  and so is its end and that it was deleted. If you moved or copied that folder
+  since, and logs go to the new one, it is told there too. Only a run whose
+  `run.yaml` was damaged does not say which folder that was: deleted, it is
+  missing there if logs go somewhere else by now.
 
 What it proves is what it proves of a log. The record can be written anew by
 whoever can write the log folder, so keep the last hash somewhere else, or send

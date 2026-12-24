@@ -579,6 +579,12 @@ fn what_is_left_of_a_run_deleted_where_it_is_is_no_run() {
     assert!(check.passed, "{check:?}");
     assert_eq!(check.runs.deleted.len(), 1);
     assert!(!folder.exists());
+
+    // Nor is a folder that stayed all the same.
+    fs::create_dir(&folder).unwrap();
+    let check = place.check();
+    assert!(check.passed, "{check:?}");
+    assert_eq!(check.runs.deleted.len(), 1);
 }
 
 /// The user moved the log folder, or copied it to a new one: the record of now
@@ -605,6 +611,26 @@ fn a_run_deleted_after_the_log_folder_was_moved_is_no_finding() {
     assert_eq!((check.runs.unchanged, check.runs.deleted.len()), (1, 2));
     place.settle();
     assert!(!place.logs.exists(), "a record was begun");
+
+    // It is back, as a copy of the one of now that both go on from.
+    let record = |logs: &Path| logs.join("integrity");
+    fs::create_dir_all(record(&place.logs)).unwrap();
+    for file in records(&moved) {
+        let copy = record(&place.logs).join(file.file_name().unwrap());
+        fs::copy(&file, copy).unwrap();
+    }
+    let last = place.runs.list(place.id()).unwrap().runs[0].id.clone();
+    place.runs.delete(place.id(), &last).unwrap();
+    place.runs.tell_deleted();
+    assert!(wait_until_recorded(&moved, LONG));
+    place.settle();
+    for logs in [&place.logs, &moved] {
+        let check = check_logs_and_runs(logs, None, false, &place.runs).unwrap();
+        assert!(check.passed, "{check:?}");
+        assert_eq!(check.runs.deleted.len(), 3);
+    }
+    let left = fs::read_dir(place.runs.root().join(place.id())).unwrap();
+    assert_eq!(left.count(), 0);
 }
 
 /// A run can be a link to a folder on another disk. Deleting it takes the link
@@ -854,10 +880,7 @@ fn telling_a_log_folder_of_before_begins_no_copy_of_it() {
     assert_eq!(place.lines("runDeleted").len(), 1);
     assert!(wait_until_recorded(&other, LONG));
     assert!(place.copies.wait(LONG));
-    let copies = fs::read_dir(&share).unwrap();
-    let copies: Vec<_> = copies.map(|copy| copy.unwrap().path()).collect();
-    assert_eq!(copies.len(), 1);
-    assert_eq!(text_of(&copies[0]), text_of(&other));
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 0);
 }
 
 /// Logs go somewhere else since a run was recorded: that it was deleted is
@@ -884,6 +907,8 @@ fn a_run_is_deleted_in_the_record_it_is_in() {
     assert_eq!((check.runs.unchanged, check.runs.not_recorded), (1, 0));
     let started = &lines_of(&other, "jobStarted")[0];
     assert_eq!(started["run"], json!(format!("{}/{later}", place.id())));
+    // It can be another customer's, and knows nothing of the first run.
+    assert!(lines_of(&other, "runDeleted").is_empty());
 }
 
 #[test]

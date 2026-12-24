@@ -184,21 +184,22 @@ impl Chain {
         integrity::record(&self.root, events, self.to.clone());
     }
 
-    /// Hands in `entry`, which happened `at` and is written down in `note` too
-    /// until it is in the record. In a log folder of before, no record is begun.
-    pub(crate) fn keep_noted(&self, at: DateTime<Local>, entry: Entry, note: NoteFile) {
-        self.keep_if_there(at, entry, Some(note));
-    }
-
-    /// [`Self::keep_noted`] of what happened now and could not be written down.
-    pub(crate) fn keep_unnoted(&self, entry: Entry) {
-        self.keep_if_there(Local::now(), entry, None);
-    }
-
-    fn keep_if_there(&self, at: DateTime<Local>, entry: Entry, note: Option<NoteFile>) {
+    /// Hands in `entry`, that a run whose lines are in the record of the log
+    /// folder `of` was deleted `at`; it is written down in `note` too, if that
+    /// was possible, until it is in the record. In a log folder of before, no
+    /// record is begun, and one that is not of `of` is only told if it knows the
+    /// run.
+    pub(crate) fn keep_deleted(
+        &self,
+        at: DateTime<Local>,
+        entry: Entry,
+        of: &Path,
+        note: Option<NoteFile>,
+    ) {
         let event = Event::Noted {
             entry,
             note,
+            if_known: self.root != of,
             elsewhere: self.elsewhere,
         };
         integrity::record(&self.root, vec![(at, event)], self.to.clone());

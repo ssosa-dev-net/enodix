@@ -11,13 +11,13 @@
 //! Windows renames no folder while a file in it is open or a program is in it,
 //! even where it lets the files be deleted. A run the user deletes goes all the
 //! same, where it is: its description goes first, and a folder with a note and
-//! without a description is no run ([`is_deleted`]).
+//! without a description is no run ([`is_deleted`]). The note goes last, with
+//! the folder ([`Aside::remove`]).
 //!
 //! **Two records are told**, if they are two: the one the run is in
-//! ([`super::RunRecord`]), and the one of the log folder of now, which can be
-//! the same record, moved or copied. For one that knows nothing of the run the
-//! line is one more true one. The first can be away, or gone for good: its
-//! note waits for a year ([`GIVEN_UP_AFTER`]).
+//! ([`super::RunRecord`]), and the one of the log folder of now if it tells of
+//! the run too, being the same record, moved or copied. The first can be away,
+//! or gone for good: its note waits for a year ([`GIVEN_UP_AFTER`]).
 //!
 //! Someone who can write the folder with the job results can write such a note
 //! too, and so have the app say that it deleted a run. They could as well
@@ -112,16 +112,14 @@ impl RunStore {
         let mut aside = Aside {
             folder: unused(&folder, run),
         };
-        let renamed = match why {
-            Deletion::User => fs::rename(&folder, &aside.folder),
-            Deletion::Age(_) => rename_patiently(&folder, &aside.folder),
-        };
+        let renamed = rename_patiently(&folder, &aside.folder);
         let gone = match (renamed, why) {
             (Err(error), Deletion::User)
                 if error.kind() != io::ErrorKind::NotFound && !is_link(&folder) =>
             {
                 aside.folder.clone_from(&folder);
-                if noted {
+                // Without its description, another process deletes it.
+                if noted || !folder.join(RUN_FILE).is_file() {
                     fs::remove_file(folder.join(RUN_FILE))
                 } else {
                     fs::remove_dir_all(&folder)
@@ -139,7 +137,8 @@ impl RunStore {
             let _ = fs::remove_file(folder.join(NOTE_FILE));
         } else if let (false, Some(note), Some(now)) = (noted, note, self.record.now()) {
             for chain in note.records(&now) {
-                chain.keep_unnoted(note.entry.clone());
+                let (now, of) = (Local::now(), &note.log_folder);
+                chain.keep_deleted(now, note.entry.clone(), of, None);
             }
         }
         gone.map_err(io_error(&folder))?;
@@ -209,20 +208,19 @@ impl RunStore {
         let left: Vec<Chain> = records.into_iter().filter(|c| !is_told(c)).collect();
         // One that is there again was put back.
         if left.is_empty() || given_up || self.is_still_there(&note) {
-            return aside.remove().map(drop).inspect_err(|_| {
-                let _ = note.write(&aside.folder);
-            });
+            return aside.remove().map(drop);
         }
         if let Entry::RunDeleted { by, .. } = &mut note.entry {
             *by = now.by();
         }
         for chain in left {
             let file = aside.folder.join(NOTE_FILE);
-            let to = NoteFile {
+            let file = NoteFile {
                 file,
                 all: all.clone(),
             };
-            chain.keep_noted(when.min(Local::now()), note.entry.clone(), to);
+            let when = when.min(Local::now());
+            chain.keep_deleted(when, note.entry.clone(), &note.log_folder, Some(file));
         }
         Ok(())
     }
@@ -350,18 +348,30 @@ impl Aside {
     }
 
     /// Removes the folder and the note, if nothing else is there; whether so.
-    /// On an error the note can be gone and the folder there: without the note
-    /// one that was not renamed is a damaged run.
+    /// A folder that still has the run's name keeps its note until it can be
+    /// renamed: it would be a damaged run without.
     fn remove(&self) -> io::Result<bool> {
         if !self.others()?.is_empty() {
             return Ok(false);
         }
-        or_gone(fs::remove_file(self.folder.join(NOTE_FILE)))?;
-        or_gone(if is_link(&self.folder) {
+        let name = self
+            .folder
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let mut folder = self.folder.clone();
+        if !name.starts_with(DELETED) {
+            folder = unused(&self.folder, &name);
+            if fs::rename(&self.folder, &folder).is_err() {
+                return Ok(false);
+            }
+        }
+        or_gone(fs::remove_file(folder.join(NOTE_FILE)))?;
+        or_gone(if is_link(&folder) {
             // Windows removes a link to a folder as a folder.
-            fs::remove_dir(&self.folder).or_else(|_| fs::remove_file(&self.folder))
+            fs::remove_dir(&folder).or_else(|_| fs::remove_file(&folder))
         } else {
-            fs::remove_dir(&self.folder)
+            fs::remove_dir(&folder)
         })?;
         Ok(true)
     }
