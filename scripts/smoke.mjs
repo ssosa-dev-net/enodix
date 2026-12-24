@@ -4984,6 +4984,9 @@ async function scheduledRunNotRun(evaluate, step) {
       `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
     );
   }
+  // openRun went back to the hosts; the list of runs is read as the
+  // Jobs side view opens.
+  await showSideView(evaluate, "jobs");
   await until("the scheduled run of a job that is gone listed", () =>
     evaluate(
       `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
