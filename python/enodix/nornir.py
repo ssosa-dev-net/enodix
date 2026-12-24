@@ -134,6 +134,7 @@ from nornir.core.inventory import (
 )
 
 from . import CliFailed, Folder, EnodixError, LoginsRefused, Tunnels, host_credentials, inventory, tunnels
+from ._algorithms import disabled_algorithms
 from ._agent_key import AgentKeyRefused, AgentKeys, login_options as _agent_login_options
 from ._tunnel import (
     no_chain_reason,
@@ -360,6 +361,8 @@ def build_inventory(
     hosts = Hosts()
     # The agent's keys, listed once if a profile names one (#262).
     agent_keys = AgentKeys()
+    # What the computer's policy forbids (#496).
+    disabled = disabled_algorithms(exported)
     refused: List[str] = []
     unchecked: List[str] = []
     agent_refused: List[str] = []
@@ -387,6 +390,7 @@ def build_inventory(
             defaults,
             allow.get("*", frozenset()) | allow.get(exported_host["id"], frozenset()),
             agent_keys,
+            disabled,
         )
         hosts[host.name] = host
         error = host.data["enodix"]["tunnel_error"]
@@ -494,6 +498,7 @@ def _host(
     defaults: Defaults,
     allowed: frozenset = frozenset(),
     agent_keys: Optional[AgentKeys] = None,
+    disabled: Optional[Mapping[str, List[str]]] = None,
 ) -> Host:
     settings = exported["settings"]
     custom = dict(exported["custom"])
@@ -586,6 +591,11 @@ def _host(
                 unchecked.append(plugin)
             options[plugin] = _plugin_options(plugin, username, password, values)
             granted.append(plugin)
+    if disabled and ssh:
+        # Whether or not the login is given here: the script may give its own.
+        for plugin in ("netmiko", "paramiko", "napalm"):
+            if plugin != "napalm" or settings.get("platform") in NAPALM_CHECKED_DRIVERS:
+                _leave_out(options, plugin, disabled)
     if only_key_withheld:
         LOG.warning(
             "%s logs in with only one SSH agent key, which %s cannot be held to: %s given no login",
@@ -650,6 +660,17 @@ def _plugin_options(
         password=password,
         extras={"optional_args": dict(extras)} if plugin == "napalm" else dict(extras),
     )
+
+
+def _leave_out(
+    options: Dict[str, ConnectionOptions], plugin: str, disabled: Mapping[str, List[str]]
+) -> None:
+    """Has ``plugin`` offer none of the ``disabled`` algorithms (#496)."""
+    given = options.setdefault(plugin, ConnectionOptions(extras={}))
+    extras = given.extras["optional_args"] if "optional_args" in given.extras else given.extras
+    if plugin == "napalm" and extras is given.extras:
+        extras = extras.setdefault("optional_args", {})
+    extras["disabled_algorithms"] = dict(disabled)
 
 
 def _only_this_key(login: Mapping[str, Any]) -> bool:

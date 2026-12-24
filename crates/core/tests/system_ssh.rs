@@ -82,6 +82,11 @@ fn value<'a>(options: &'a [(&str, String)], name: &str) -> Option<&'a str> {
 fn an_old_client_is_allowed_everything_it_knows() {
     let options = legacy_options(&old_client());
     assert_eq!(options.len(), 5);
+    assert_eq!(
+        value(&options, "KexAlgorithms"),
+        Some("+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1")
+    );
+    assert_eq!(value(&options, "PubkeyAcceptedKeyTypes"), Some("+ssh-rsa"));
     assert!(value(&options, "Ciphers")
         .unwrap()
         .contains("blowfish-cbc,cast128-cbc,arcfour,arcfour128,arcfour256"));

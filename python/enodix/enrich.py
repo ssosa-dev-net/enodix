@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from . import Tunnels, credentials, inventory, tunnels
+from . import Tunnels, credentials, disabled_algorithms, inventory, tunnels
 from ._agent_key import AgentKeyRefused, AgentKeys, login_options as agent_login_options
 from ._tunnel import behind as _behind, direct_host_keys, host_key_options
 
@@ -70,6 +70,7 @@ def driver_arguments(
     tunnel: Optional[Mapping[str, Any]] = None,
     direct: Optional[Mapping[str, Any]] = None,
     agent_keys: Optional[AgentKeys] = None,
+    disabled: Optional[Mapping[str, List[str]]] = None,
 ) -> Dict[str, Any]:
     """The keyword arguments of NAPALM's driver class ``driver`` for the
     exported ``host`` and its ``login`` (``enodix-cli credentials``),
@@ -79,7 +80,8 @@ def driver_arguments(
     login that names a key gets it (#262, :mod:`enodix._agent_key`, the
     agent's keys from ``agent_keys``); one that allows only that key raises
     :class:`enodix._agent_key.AgentKeyRefused` if the agent does not hold
-    it."""
+    it. ``disabled`` (:func:`enodix.disabled_algorithms`) are the algorithms
+    this computer's policy forbids, for the drivers that take them."""
     settings = host.get("settings") or {}
     optional: Dict[str, Any] = {}
     port = tunnel["port"] if tunnel else settings.get("port")
@@ -115,6 +117,8 @@ def driver_arguments(
     checked = tunnel or direct
     if checked and driver in NETMIKO_DRIVERS:
         optional.update(host_key_options(dict(checked))["napalm"])
+    if disabled and driver in NETMIKO_DRIVERS:
+        optional["disabled_algorithms"] = dict(disabled)
     return {
         "hostname": tunnel["address"] if tunnel else host["address"],
         "username": login.get("username") or "",
@@ -215,7 +219,9 @@ def collect(
             )
         get_driver = get_network_driver
     try:
-        exported = {host["id"]: host for host in inventory(hosts=ids)["hosts"]} if ids else {}
+        export = inventory(hosts=ids) if ids else {"hosts": []}
+        exported = {host["id"]: host for host in export["hosts"]}
+        disabled = disabled_algorithms(export)
     except Exception as error:
         return fail_all(f"the inventory could not be read: {_reason(error)}")
     behind = [host for host, value in exported.items() if _behind(value)]
@@ -261,7 +267,7 @@ def collect(
         except Exception as error:
             return {"id": host_id, "error": f"its login could not be had: {_reason(error)}"}
         try:
-            arguments = driver_arguments(host, login, driver, tunnel, direct, agent_keys)
+            arguments = driver_arguments(host, login, driver, tunnel, direct, agent_keys, disabled)
         except Exception as error:
             return {"id": host_id, "error": f"its login cannot be used: {_reason(error)}"}
         try:

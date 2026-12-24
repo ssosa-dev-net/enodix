@@ -55,6 +55,7 @@
   import { approvePlatform, type PlatformInUse } from "./workspace";
   import { openView } from "./views";
   import { detachRun } from "./windows";
+  import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
   import { stepsText } from "./steps";
 
@@ -429,6 +430,12 @@
     return "";
   }
 
+  /** The hosts a script's libraries may not reach, by name (#496). */
+  const legacyHosts = $derived(
+    (plan?.hosts ?? [])
+      .filter((host) => host.legacyCrypto)
+      .map((host) => host.name),
+  );
   /** Planned hosts the run would refuse for a host key (#129). */
   const untrustedKeys = $derived(
     plan?.hosts.filter((host) => host.hostKeys).length ?? 0,
@@ -869,6 +876,26 @@
         >
       {/if}
     </p>
+    {#if legacyHosts.length > 0}
+      <p class="folder-problem" data-job-legacy-crypto={legacyHosts.length}>
+        {legacyHosts.length === 1
+          ? "1 host has"
+          : `${legacyHosts.length} hosts have`} Legacy crypto on:
+        <strong data-job-legacy-crypto-hosts
+          >{visible(hostsBelowText(legacyHosts))}</strong
+        >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
+        over them) cannot reach a device that needs outdated algorithms.
+        {#if policyRule("legacy_crypto") === "forbidden"}
+          Your organisation does not allow those algorithms, so no other job
+          reaches it either.
+        {:else if enriching}
+          Such a device reports nothing here: fill in its fields by hand.
+        {:else}
+          A snippet job reaches it as a terminal does, and so does a script that
+          types into a session you have open.
+        {/if}
+      </p>
+    {/if}
     {#each plan.folderProblems ?? [] as problem, index (index)}
       <p class="folder-problem" data-job-folder-problem={problem.file}>
         <strong>{visible(problem.file)}</strong>: {visible(problem.message)}.

@@ -139,6 +139,11 @@ export interface PlannedHost {
    * reached over telnet, whose login and commands go unencrypted.
    */
   protocol?: "ssh" | "telnet" | "raw" | "serial";
+  /**
+   * For a script or fill in job: reached over SSH with Legacy crypto on
+   * (#496). The Python libraries lack the algorithms the switch is for.
+   */
+  legacyCrypto?: boolean;
   /** Telnet runs over TLS for it (#133): encrypted, not marked. */
   tls?: boolean;
   /**
