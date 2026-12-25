@@ -748,7 +748,11 @@ export async function keptLayouts({
     step(
       "opening a layout asked about an unsaved snippet first, then about a highlight rule form",
     );
-    await until("the tabs came back", async () => (await tabs()).length === 2);
+    await until("the tabs came back", async () => {
+      // The two view tabs, which it replaces, have no state.
+      const open = await tabs();
+      return open.length === 2 && open.every((tab) => tab.state);
+    });
     const restored = await tabs();
     if (restored.some((tab) => tab.state !== "disconnected")) {
       fail(`a restored tab is not closed: ${json(restored)}`);
