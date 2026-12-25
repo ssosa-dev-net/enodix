@@ -103,8 +103,11 @@ export type SavedTab =
 
 /** What the app offers to bring back at a start. */
 export interface OfferedLayout {
+  /** In every window. */
   tabs: number;
   panes: number;
+  /** How many of the windows are session windows (#233). */
+  windows: number;
   /** The hosts' names, in reading order. */
   names: string[];
 }
@@ -124,8 +127,23 @@ export interface RestoredLayout {
   /** What may connect at once: none, unless the user chose that, and then
    * never a production host. The core decides. */
   released: TabId[];
+  /** When those were asked for (`Date.now()`), as the session windows' that
+   * connect at once say it too; null: the user did not choose that. */
+  together: number | null;
   /** Tabs left out, their host no longer in the workspace. */
   dropped: number;
+  /** Its session windows (#233), for `openLayoutWindows` to open. */
+  windows: number[];
+}
+
+/** The restored tabs a session window shows as its page loads (#233). */
+export interface ClosedTabs {
+  /** The workspace whose layout they are of. */
+  workspace: WorkspaceRoot;
+  tabs: RestoredTab[];
+  /** As in `RestoredLayout`. */
+  released: TabId[];
+  together: number | null;
 }
 
 /** What the core let connect (#104). */
@@ -135,17 +153,26 @@ export interface ReleasedTabs {
   leftProduction: number;
 }
 
+/** The press of a closed tab's own button; `production`: whether the button
+ * named its host as production. If the host became so since and the button
+ * did not say, the core leaves the tab closed. */
+export interface OwnButton {
+  tab: TabId;
+  production: boolean;
+}
+
 /**
  * Asks the core to let restored tabs connect. It decides from the workspace
  * as it is now: a production host (its own setting, its folder's, or a
  * production jump host) is released only when `restored` is that one tab
- * and `named` is it, the press of its own button. A tab not released here
- * cannot open a session.
+ * and `named` is it, the press of its own button, which said that it is
+ * production: `named.production`. A tab not released here cannot open a
+ * session.
  */
 export function connectRestored(
   workspace: WorkspaceRoot,
   restored: TabId[],
-  named: TabId | null,
+  named: OwnButton | null,
 ): Promise<ReleasedTabs> {
   return invoke<ReleasedTabs>("layout_connect_restored", {
     workspace,
@@ -166,12 +193,20 @@ export function dismissLayoutOffer(): Promise<void> {
   return invoke<void>("layout_dismiss_offer");
 }
 
-/** Replaces the window's layout with a kept one, its tabs closed. */
+/** Replaces the main window's layout with a kept one, its tabs closed;
+ * its session windows are opened by `openLayoutWindows` then. */
 export function restoreLayout(
   workspace: WorkspaceRoot,
   source: LayoutSource,
 ): Promise<RestoredLayout> {
   return invoke<RestoredLayout>("layout_restore", { workspace, source });
+}
+
+/** Opens the session windows of the layout just restored (#233), each
+ * where it was, its tabs closed. Rejects with why one could not open, the
+ * others being open. */
+export function openLayoutWindows(windows: number[]): Promise<void> {
+  return invoke<void>("layout_open_windows", { windows });
 }
 
 /** The layouts saved by name for the open workspace. */

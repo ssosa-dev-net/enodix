@@ -23,7 +23,7 @@
   </JobNotice>
   <VaultNotice onlocked={() => {}} />
   <RestoreBar
-    offer={{ tabs: 3, panes: 2, names: ["r1", "r2", "r3"] }}
+    offer={{ tabs: 3, panes: 2, windows: 0, names: ["r1", "r2", "r3"] }}
     closed={0}
     reconnectable={0}
     onrestore={() => {}}

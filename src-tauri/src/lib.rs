@@ -48,8 +48,8 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
-    TabId, View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, Offered, OwnButton, PaneId, Released, RestoredTab,
+    SavedTab, Split, TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
     approve_suggestion, check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings,
@@ -115,6 +115,7 @@ mod forwards;
 mod ftp;
 mod group;
 mod jumps;
+mod kept_layouts;
 mod page_watch;
 mod paste_wait;
 mod policy;
@@ -1309,11 +1310,14 @@ fn relocate<T>(
     let windows_differ = session_windows::hosts_moved(
         app,
         &app.state::<Tabs>(),
+        made_for,
         &relocated.workspace,
         &relocated.moved,
     );
     if sessions_moved || windows_differ {
         session_windows::announce(app, &app.state::<Tabs>(), &records);
+    } else {
+        kept_layouts::keep(app);
     }
     Ok(relocated)
 }
@@ -6083,8 +6087,14 @@ struct RestoredLayout {
     /// then never a production host (the core decides, as it does for
     /// `layout_connect_restored`).
     released: Vec<TabId>,
+    /// When those were asked for, in milliseconds since 1970: the session
+    /// windows' tabs that connect at once say the same (#488).
+    together: Option<u64>,
     /// Tabs left out, their host no longer in the workspace.
     dropped: usize,
+    /// The session windows it has (#233), for `layout_open_windows` to
+    /// open.
+    windows: Vec<WindowId>,
 }
 
 /// Which layout to open.
@@ -6120,29 +6130,28 @@ fn layout_names(shell: State<'_, Shell>) -> Vec<String> {
     key.map(|key| shell.layouts.names(&key)).unwrap_or_default()
 }
 
-/// Saves the main window layout under `name`.
+/// Saves the windows' layout under `name`, the session windows with where
+/// they are (#233).
 #[tauri::command]
 fn layout_save_named(
+    app: AppHandle,
     shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
     workspace: MadeFor,
     name: String,
 ) -> Result<(), String> {
+    kept_layouts::note_places(&app);
     // The workspace first, then the windows (as everywhere else).
-    let (key, layout) = {
+    let (key, windows) = {
         let guard = shell.workspace();
         let made_for = workspace;
         let workspace = made_for.among(guard.as_ref())?;
-        let layout = tabs
-            .lock()
-            .layout(WindowId::MAIN)
-            .ok_or("the main window has no layout")?
-            .kept_for(&made_for);
-        (workspace.credential_scope(), layout)
+        let windows = tabs.lock().kept_for(&made_for);
+        (workspace.credential_scope(), windows)
     };
     shell
         .layouts
-        .save_named(&key, &name, &layout)
+        .save_named(&key, &name, windows)
         .map_err(|error| error.to_string())
 }
 
@@ -6161,8 +6170,10 @@ fn layout_delete_named(
         .map_err(|error| error.to_string())
 }
 
-/// Replaces the main window layout with a kept one. Nothing connects here:
-/// the tabs come back closed (see `enodix_core::layout::Restored`).
+/// Replaces the main window layout with a kept one, and makes its session
+/// windows' beside it (#233), in place of those holding only closed tabs;
+/// `layout_open_windows` then opens them. Nothing connects here: the tabs
+/// come back closed (see `enodix_core::layout::Restored`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn layout_restore(
@@ -6206,18 +6217,20 @@ fn layout_restore(
     }
     // Its Port forwards tabs too (#126).
     port_forwards.connections.close_all();
-    let (restored, released, layout) = {
+    // Only what the user chose connects by itself, and the core leaves
+    // production hosts out of it as it does for every release.
+    let together = reconnect_preferred.then(now_millis);
+    let host = |host: &HostId| known.contains(host).then(|| production.contains(host));
+    let mut opened = Vec::new();
+    let (replaced, restored, dropped, released, layout) = {
         let mut windows = tabs.lock();
+        let replaced = windows.close_unconnected_windows();
         let restored = windows
-            .restore(WindowId::MAIN, &saved, &|host| {
-                known.contains(host).then(|| production.contains(host))
-            })
+            .restore(WindowId::MAIN, &saved.main, &host)
             .map_err(|error| error.to_string())?;
         if let Some(mut layout) = windows.layout_mut(WindowId::MAIN) {
             layout.made_for(&workspace);
         }
-        // Only what the user chose connects by itself, and the core leaves
-        // production hosts out of it as it does for every release.
         let released = if reconnect_preferred {
             let every: Vec<TabId> = restored.tabs.iter().map(|tab| tab.tab).collect();
             windows
@@ -6229,24 +6242,50 @@ fn layout_restore(
         } else {
             Vec::new()
         };
-        (restored, released, window_view(&windows, WindowId::MAIN)?)
+        let mut dropped = restored.dropped;
+        for saved in &saved.windows {
+            let (window, left_out) = windows.open_restored_window(saved, &workspace, &host);
+            dropped += left_out;
+            let Some(window) = window else {
+                continue;
+            };
+            if let Some(asked) = together {
+                windows.connect_at_once(window, asked);
+            }
+            opened.push(window);
+        }
+        let layout = window_view(&windows, WindowId::MAIN)?;
+        (replaced, restored, dropped, released, layout)
     };
-    group::tell_windows(&app, &tabs, &records);
+    session_windows::destroy_closed(&app, replaced);
+    session_windows::announce(&app, &tabs, &records);
     Ok(RestoredLayout {
         layout,
         released,
-        dropped: restored.dropped,
+        together,
+        dropped,
         tabs: restored.tabs,
+        windows: opened,
     })
+}
+
+/// Now, in milliseconds since 1970.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Lets restored tabs connect (#104). The core decides, from the workspace
 /// as it is now (a host marked production since, one that inherits it, one
 /// reached through a production jump host): a production tab is released
-/// only when `tabs` is that one tab and `named` is it, the press of its own
-/// button. The others are counted in `leftProduction` and stay closed,
-/// whatever this window sent; a session cannot open in a tab that was not
-/// released (`session_open` asks the core again).
+/// only when `restored` is that one tab and `named` is it, the press of its
+/// own button, which named it as production. The others are counted in
+/// `leftProduction` and stay closed, whatever this window sent; a session
+/// cannot open in a tab that was not released (`session_open` asks the core
+/// again).
 #[tauri::command]
 fn layout_connect_restored(
     window: WebviewWindow,
@@ -6254,7 +6293,7 @@ fn layout_connect_restored(
     tabs: State<'_, Tabs>,
     workspace: MadeFor,
     restored: Vec<TabId>,
-    named: Option<TabId>,
+    named: Option<OwnButton>,
 ) -> Result<Released, String> {
     let window = calling_window(&window)?;
     // The workspace first, then the windows (as everywhere else).
@@ -6280,35 +6319,22 @@ fn layout_edit(
     edit: LayoutEdit,
 ) -> Result<LayoutChanged, String> {
     let window = calling_window(&window)?;
-    let (changed, kept) = {
+    let changed = {
         // The workspace first, then the windows (as everywhere else).
         let workspace = shell.workspace();
         let safety = |session| records.paste_safety(session, workspace.as_ref());
         let mut windows = tabs.lock();
         let created = apply_layout_edit(&mut windows, window, edit, safety)
             .map_err(|error| error.to_string())?;
-        let kept = (window == WindowId::MAIN)
-            .then(|| {
-                let open = workspace.as_ref()?;
-                let layout = windows.layout(window)?.kept_for(&MadeFor::new(open));
-                Some((open.credential_scope(), layout))
-            })
-            .flatten();
-        (
-            LayoutChanged {
-                layout: window_view(&windows, window)?,
-                created,
-            },
-            kept,
-        )
-    };
-    // What the window looks like is kept for the next start (#104).
-    if let Some((key, layout)) = kept {
-        if let Err(error) = shell.layouts.remember(&key, &layout) {
-            eprintln!("the window layout could not be kept: {error}");
+        LayoutChanged {
+            layout: window_view(&windows, window)?,
+            created,
         }
-    }
-    if window != WindowId::MAIN {
+    };
+    // What the windows look like is kept for the next start (#104).
+    if window == WindowId::MAIN {
+        kept_layouts::keep(&app);
+    } else {
         session_windows::announce(&app, &tabs, &records);
     }
     group::tell_windows(&app, &tabs, &records);
@@ -8216,6 +8242,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .with_approvals(
                     Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
                 );
+            app.manage(kept_layouts::Keeping::default());
             // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());
@@ -8493,10 +8520,18 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         // A session window gone without docking back hands its sessions to
         // the main window (#84).
         .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                kept_layouts::moved(window.app_handle(), window.label());
+            }
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;
             }
             if window.label() == MAIN_WINDOW {
+                // The session windows go now: what is kept has them still.
+                window.state::<kept_layouts::Keeping>().end();
                 // The Files tabs' connections go with their window.
                 window.state::<files::FileTabs>().browsers.close_all();
                 // And every port opened without a terminal (#126).
@@ -8830,6 +8865,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             layout_save_named,
             layout_delete_named,
             layout_restore,
+            session_windows::layout_open_windows,
             layout_connect_restored,
             preferences_get,
             reserved_keys,

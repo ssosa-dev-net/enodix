@@ -182,7 +182,16 @@ impl TestApp {
 
     /// Calls `command` and returns where its answer will arrive, without
     /// waiting for it: for a command that is meant to wait.
-    pub fn invoke_later(&self, command: &str, mut args: Value) -> Receiver<InvokeResponse> {
+    pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
+        self.invoke_later_in(&self.main, command, args)
+    }
+
+    fn invoke_later_in(
+        &self,
+        window: &WebviewWindow,
+        command: &str,
+        mut args: Value,
+    ) -> Receiver<InvokeResponse> {
         self.say_made_for(command, &mut args);
         let url = if cfg!(windows) {
             "https://tauri.localhost/"
@@ -199,7 +208,7 @@ impl TestApp {
             invoke_key: INVOKE_KEY.into(),
         };
         let (answer, answered) = mpsc::channel();
-        let webview = self.main.as_ref().clone();
+        let webview = window.as_ref().clone();
         // A command that is not `async` runs on the thread that calls it:
         // never the test's own, so that a deadlock cannot hold the test.
         std::thread::spawn(move || {
@@ -237,7 +246,29 @@ impl TestApp {
     /// has not answered within [`COMMAND_WAIT`], or ended without
     /// answering (it panicked).
     pub fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
-        let answered = self.invoke_later(command, args);
+        self.invoke_in(&self.main, command, args)
+    }
+
+    /// [`Self::invoke`], from the page of the session window `window`.
+    pub fn invoke_from(&self, window: u64, command: &str, args: Value) -> Result<Value, Value> {
+        let window = self
+            .session_window(window)
+            .unwrap_or_else(|| panic!("the session window {window} is not open"));
+        self.invoke_in(&window, command, args)
+    }
+
+    /// The real window of the session window `window`, if it is open.
+    pub fn session_window(&self, window: u64) -> Option<WebviewWindow> {
+        self._app.get_webview_window(&format!("session-{window}"))
+    }
+
+    fn invoke_in(
+        &self,
+        window: &WebviewWindow,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, Value> {
+        let answered = self.invoke_later_in(window, command, args);
         match answered.recv_timeout(COMMAND_WAIT) {
             Ok(InvokeResponse::Ok(body)) => {
                 let answer = body.deserialize::<Value>().unwrap();
@@ -351,6 +382,40 @@ impl TestApp {
             .expect("the session moves");
     }
 
+    /// Moves the main window's tab `tab` to a new session window at `place`,
+    /// as the core keeps it (no real window opens); returns that window.
+    pub fn tab_to_a_window(&self, tab: u64, place: Value) -> u64 {
+        use enodix_core::layout::{TabId, WindowId};
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let window = windows.open_session_window();
+        windows
+            .move_session(WindowId::MAIN, TabId(tab), window)
+            .expect("the tab moves");
+        windows
+            .set_place(window, serde_json::from_value(place).unwrap())
+            .expect("the window is there");
+        window.0
+    }
+
+    /// Moves the main window's tab `tab` to the session window `window`, as
+    /// [`Self::tab_to_a_window`].
+    pub fn tab_into_window(&self, tab: u64, window: u64) {
+        use enodix_core::layout::{TabId, WindowId};
+        let tabs = self._app.state::<crate::Tabs>();
+        tabs.lock()
+            .move_session(WindowId::MAIN, TabId(tab), WindowId(window))
+            .expect("the tab moves");
+        // As the command that moves one says.
+        crate::kept_layouts::keep(self._app.handle());
+    }
+
+    /// The main window was closed, as far as what is kept of the windows goes
+    /// (the mock runtime closes no window).
+    pub fn main_window_goes(&self) {
+        self._app.state::<crate::kept_layouts::Keeping>().end();
+    }
+
     /// Tells the app the computer locked or is going to sleep, as the
     /// system would (#96). Whether the vault was locked.
     pub fn computer_event(&self, event: crate::computer_lock::ComputerEvent) -> bool {
@@ -444,6 +509,22 @@ impl TestApp {
         args["name"] = json!("test");
         args["title"] = json!("test");
         self.invoke("session_open", args)
+    }
+
+    /// [`Self::try_open_session_in`], from the page of the session window
+    /// `window`.
+    pub fn try_open_session_from(
+        &self,
+        window: u64,
+        target: Value,
+        tab: u64,
+    ) -> Result<Value, Value> {
+        let (mut args, _channels) = self.session_channels();
+        args["target"] = target;
+        args["tab"] = json!(tab);
+        args["name"] = json!("test");
+        args["title"] = json!("test");
+        self.invoke_from(window, "session_open", args)
     }
 
     /// The size and the eight channels a terminal passes to

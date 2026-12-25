@@ -92,6 +92,7 @@
     onDockRun,
     MAIN_WINDOW_ID,
     onMainWindowRequest,
+    onClosedArrived,
     onSessionArrived,
     onSessionWindowAnswering,
     onSnippetTarget,
@@ -240,6 +241,7 @@
     editLayout,
     layoutNames,
     layoutOffer,
+    openLayoutWindows,
     panesOf,
     resetLayout,
     restoreLayout,
@@ -249,6 +251,7 @@
     type LayoutSource,
     type OfferedLayout,
     type PaneId,
+    type OwnButton,
     type RestoredTab,
     type SavedTab,
     type TabId,
@@ -256,6 +259,7 @@
     viewOf,
   } from "./lib/layout";
   import ClosedTab from "./lib/ClosedTab.svelte";
+  import { closedTarget, movedTab, savedOf } from "./lib/closedTabs";
   import { TabMarks } from "./lib/tabMarks.svelte";
   import RestoreBar from "./lib/RestoreBar.svelte";
   import SaveLayout from "./lib/SaveLayout.svelte";
@@ -360,7 +364,12 @@
      * production is the core's word. `workspace`: the one whose layout it
      * is of, by its root.
      */
-    restored?: { production: boolean; workspace: WorkspaceRoot };
+    restored?: {
+      production: boolean;
+      workspace: WorkspaceRoot;
+      /** What it is kept as, by its host's id now. */
+      saved: SavedTab;
+    };
   }
 
   let name = $state("");
@@ -634,6 +643,17 @@
           const moved = moves.find((move) => move.from === session.hostId);
           if (!moved) continue;
           session.hostId = moved.to;
+          // A closed tab connects to the host by its new id (#233).
+          const { restored } = session;
+          const saved = restored && movedTab(restored.saved, moves);
+          const closed = saved && closedTarget(saved, root);
+          if (saved && closed) {
+            const { target, name, title } = closed;
+            restored.saved = saved;
+            session.source = { kind: "target", target, name, title };
+            session.name = name;
+            session.title = title;
+          }
           const host = tree ? findHost(tree, moved.to) : null;
           if (session.profileLogin && host) session.profileLogin.host = host;
         }
@@ -977,25 +997,6 @@
   // Kept layouts (#104): the last run's, offered at a start, and the ones
   // saved by name. Restoring never connects: each tab comes back closed.
 
-  /** What a tab was, as a layout keeps it; null for one it cannot keep. */
-  function savedOf(target: ConnectTarget, name: string): SavedTab | null {
-    switch (target.kind) {
-      case "host":
-        return { kind: "host", host: target.id, protocol: "own", name };
-      case "telnet":
-        return { kind: "host", host: target.id, protocol: "telnet", name };
-      case "raw":
-        return { kind: "host", host: target.id, protocol: "raw", name };
-      case "serial":
-        return { kind: "host", host: target.id, protocol: "serial", name };
-      case "local":
-        return { kind: "local", shell: target.shell };
-      default:
-        // A quick connection holds a typed password and names no host.
-        return null;
-    }
-  }
-
   /** The layout the last run left, on offer; null: none or answered. */
   let layoutOffered = $state<OfferedLayout | null>(null);
   /** The names of the layouts saved for the open workspace. */
@@ -1044,10 +1045,11 @@
   /**
    * Asks the core to connect the closed tabs `tabs` (#104): `named` is the
    * one whose own button was pressed. The core decides from the workspace as
-   * it is now and refuses a production host unless it is named alone; a tab
-   * it left closed shows as production from then on.
+   * it is now and refuses a production host unless it is named alone, by a
+   * button that said it is one; a tab it left closed shows as production
+   * from then on.
    */
-  async function connectClosed(tabs: TabId[], named: TabId | null) {
+  async function connectClosed(tabs: TabId[], named: OwnButton | null) {
     // The core releases none whose workspace is not open any more (#518).
     const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
@@ -1057,7 +1059,7 @@
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
     }
-    openAllRestored(result.released, named === null);
+    openAllRestored(result.released, named === null ? Date.now() : null);
     for (const tab of tabs) {
       const session = sessions[tab];
       if (session?.restored && !result.released.includes(tab)) {
@@ -1067,11 +1069,10 @@
   }
 
   /** Opens the closed tabs `tabs`, which the core released. `together`:
-   * the user asked for no one of them, so that one finds out whether a
-   * stored password is right before the others send it (#488). */
-  function openAllRestored(tabs: TabId[], together: boolean) {
-    const at = together ? Date.now() : undefined;
-    for (const tab of tabs) openRestored(tab, at);
+   * when they were asked for, if no one of them was, so that one finds out
+   * whether a stored password is right before the others send it (#488). */
+  function openAllRestored(tabs: TabId[], together: number | null) {
+    for (const tab of tabs) openRestored(tab, together ?? undefined);
   }
 
   /** Opens the session of the closed tab `tab`, which the core released:
@@ -1107,51 +1108,25 @@
     restored: RestoredTab,
     workspace: WorkspaceRoot,
   ): OpenSession | null {
-    const saved = restored.saved;
-    if (saved.kind === "host") {
-      const id = saved.host;
-      const target: ConnectTarget =
-        saved.protocol === "own"
-          ? { kind: "host", workspace, id, credentials: null }
-          : { kind: saved.protocol, workspace, id };
-      const host = inventory.workspace
-        ? findHost(inventory.workspace.tree, saved.host)
-        : null;
-      const title = host ? host.name : saved.name;
-      return {
-        source: { kind: "target", target, name: saved.name, title },
-        name: saved.name,
-        title,
-        address: host ? addressBesides(host, title) : null,
-        jumpHost: null,
-        hostId: saved.host,
+    const closed = closedTarget(restored.saved, workspace);
+    if (!closed) return null;
+    const { target, name, title, address, safety, role } = closed;
+    return {
+      source: { kind: "target", target, name, title },
+      name,
+      title,
+      address,
+      jumpHost: null,
+      hostId: closed.host,
+      workspace: closed.workspace,
+      safety,
+      role,
+      restored: {
+        production: restored.production,
         workspace,
-        safety: hostSafety(saved.host) ?? NO_SAFETY,
-        role: hostRole(saved.host),
-        restored: { production: restored.production, workspace },
-      };
-    }
-    if (saved.kind === "local") {
-      const target: ConnectTarget = { kind: "local", shell: saved.shell };
-      return {
-        source: {
-          kind: "target",
-          target,
-          name: "Local shell",
-          title: "Local shell",
-        },
-        name: "Local shell",
-        title: "Local shell",
-        address: null,
-        jumpHost: null,
-        hostId: null,
-        workspace: null,
-        safety: NO_SAFETY,
-        role: null,
-        restored: { production: false, workspace },
-      };
-    }
-    return null;
+        saved: restored.saved,
+      },
+    };
   }
 
   /** Whether any tab has a session running: opening a layout would end it. */
@@ -1185,7 +1160,8 @@
   async function restoreKept(source: LayoutSource) {
     if (refusedBySessions()) return;
     const workspace = workspaceHere();
-    // Session windows keep their tabs: only this window's are replaced.
+    // Session windows keep what they have open: only this window's tabs are
+    // replaced, and windows of nothing but closed tabs.
     const losing = await beforeTabsClose("opening the layout", false);
     if (!losing) return requestKeys();
     const { transfers, edits } = losing;
@@ -1212,8 +1188,12 @@
     }
     losing.settled();
     layoutOffered = null;
+    // A newer layout is shown already if closed tabs arrived meanwhile
+    // (`onClosedArrived`): what it has stays.
+    const newer = layout !== null && layout.revision > restored.layout.revision;
     for (const key of Object.keys(sessions)) {
       const tab = Number(key);
+      if (newer && placement.has(tab)) continue;
       delete sessions[tab];
       delete states[tab];
       delete sizes[tab];
@@ -1229,7 +1209,15 @@
     }
     // Only what the user chose connects by itself, and never a production
     // host (the core leaves those out of `released`).
-    openAllRestored(restored.released, true);
+    openAllRestored(restored.released, restored.together);
+    // Its session windows open beside this one, their tabs closed (#233).
+    if (restored.windows.length > 0) {
+      try {
+        await openLayoutWindows(restored.windows);
+      } catch (error) {
+        inventory.editError = `A session window of the layout could not be opened: ${error}`;
+      }
+    }
   }
 
   function dismissOffer() {
@@ -2503,6 +2491,19 @@
     requestKeys();
   });
 
+  // The closed tabs of a session window that died, or that could not be
+  // opened (#233), come here as they were.
+  void onClosedArrived(({ closed, layout: shown }) => {
+    for (const restored of closed.tabs) {
+      if (sessions[restored.tab]) continue;
+      const session = closedSession(restored, closed.workspace);
+      if (session) sessions[restored.tab] = session;
+    }
+    adopt(shown);
+    // An older layout than the one shown: some may be gone by now.
+    forgetClosedTabs();
+  });
+
   // A session window whose page stopped answering (#120), as the shell
   // tells it: offered to bring its sessions here, until it answers again,
   // is closed, or the user chooses to wait.
@@ -3238,8 +3239,10 @@
                 name={session.name}
                 address={session.address}
                 environment={safetyOf(session).environment}
+                production={session.restored.production}
                 {focused}
-                onconnect={() => void connectClosed([tab], tab)}
+                onconnect={(production) =>
+                  void connectClosed([tab], { tab, production })}
               />
             {:else}
               <TerminalSession

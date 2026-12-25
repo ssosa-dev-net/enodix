@@ -71,6 +71,7 @@ beforeEach(() => {
   shell.answer("app_name", () => "enodix");
   shell.answer("session_window_take", () => ({
     sessions: [],
+    closed: null,
     layout: layout(),
   }));
   shell.answer("workspace_current", () => WORKSPACE);
@@ -187,6 +188,7 @@ test("Close in that question closes the window", async () => {
 test("closing a Files tab with transfers running asks first, over its pane", async () => {
   shell.answer("session_window_take", () => ({
     sessions: [],
+    closed: null,
     layout: layout(1, [1, 2]),
   }));
   shell.answer("layout_edit", () => ({
@@ -297,6 +299,7 @@ async function filesOfASession(workspace: string) {
     }) as unknown as Layout;
   shell.answer("session_window_take", () => ({
     sessions: [{ session: 7, tab: 1, snapshot: "", record }],
+    closed: null,
     layout: session(1),
   }));
   shell.answer("session_windows_list", () => []);
