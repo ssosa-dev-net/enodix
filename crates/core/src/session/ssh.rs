@@ -354,15 +354,12 @@ impl client::Handler for Client {
                 .await;
             return Ok(());
         };
-        let Ok(mut local) = agent::connect_stream(&which, allowed).await else {
+        let Ok(local) = agent::connect_stream(&which, allowed).await else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
         reply.accept().await;
-        tokio::spawn(async move {
-            let mut remote = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
-        });
+        tokio::spawn(agent::join(channel.into_stream(), local));
         Ok(())
     }
 

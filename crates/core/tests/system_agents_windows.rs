@@ -32,6 +32,21 @@ async fn openssh_agent(keys: &[PrivateKey]) -> Option<TestAgent> {
     TestAgent::start_at(PathBuf::from(r"\\.\pipe\openssh-ssh-agent"), keys).await
 }
 
+/// Once the session is over the app lets go of `agent`: a named pipe has no
+/// "nothing more to come", so the agent cannot be the one to hang up.
+async fn is_let_go(agent: &TestAgent) {
+    for _ in 0..200 {
+        if agent.clients() == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "{} connections to the agent are still open",
+        agent.clients()
+    );
+}
+
 /// Logs in with `auth`, forwarding the agent: the one the device reaches
 /// must hold `keys` keys.
 async fn the_device_reaches(
@@ -67,7 +82,7 @@ async fn the_agent_forwarded_is_the_one_that_logged_in() {
     let manager = support::manager();
     let system = || SshAuth::Agent(SshAgent::System);
     let one_key = [random_key()];
-    let (Some(openssh), Some(_pageant)) = (
+    let (Some(openssh), Some(pageant)) = (
         openssh_agent(&one_key).await,
         TestAgent::start_as_pageant(&[server.client_key().clone(), random_key()]).await,
     ) else {
@@ -81,6 +96,9 @@ async fn the_agent_forwarded_is_the_one_that_logged_in() {
     // A login with no agent: the first that holds a key.
     let password = || SshAuth::Password(PASSWORD.into());
     the_device_reaches(&manager, &server, password(), 1).await;
+
+    is_let_go(&openssh).await;
+    is_let_go(&pageant).await;
 
     // The issue's case: the OpenSSH agent runs with no key.
     drop(openssh);

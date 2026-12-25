@@ -7,13 +7,19 @@
 //! does instead.
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, PrivateKey};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub struct TestAgent {
     path: PathBuf,
     task: tokio::task::JoinHandle<()>,
+    clients: Arc<AtomicUsize>,
     /// The folder holding the socket, removed with the agent.
     #[cfg(unix)]
     folder: Option<tempfile::TempDir>,
@@ -53,6 +59,12 @@ impl TestAgent {
         &self.path
     }
 
+    /// How many clients are connected now (counted for an agent started
+    /// with keys, not for one that answers list and sign itself).
+    pub fn clients(&self) -> usize {
+        self.clients.load(Ordering::SeqCst)
+    }
+
     /// Starts an agent holding `keys` on the named pipe (Windows) or Unix
     /// socket `path`; `None` if something already listens there.
     #[cfg(windows)]
@@ -64,12 +76,16 @@ impl TestAgent {
             .create(&path)
             .ok()?;
         let pipe = path.clone();
+        let clients = Arc::<AtomicUsize>::default();
+        let counted = clients.clone();
         // Each client gets its own pipe instance; the next one is created
         // as soon as one is taken.
         let listener = futures::stream::unfold(first, move |server| {
             let pipe = pipe.clone();
+            let counted = counted.clone();
             async move {
-                let connected = server.connect().await.map(|()| server);
+                let connected = server.connect().await;
+                let connected = connected.map(|()| Counted::new(server, counted));
                 let next = ServerOptions::new().create(&pipe).ok()?;
                 Some((connected, next))
             }
@@ -77,7 +93,11 @@ impl TestAgent {
         let task = tokio::spawn(async move {
             let _ = russh::keys::agent::server::serve(Box::pin(listener), ()).await;
         });
-        let agent = Self { path, task };
+        let agent = Self {
+            path,
+            task,
+            clients,
+        };
         agent.add(keys).await;
         Some(agent)
     }
@@ -85,9 +105,15 @@ impl TestAgent {
     #[cfg(unix)]
     pub async fn start_at(path: PathBuf, keys: &[PrivateKey]) -> Option<Self> {
         let listener = tokio::net::UnixListener::bind(&path).ok()?;
-        let listener = futures::stream::unfold(listener, |listener| async move {
-            let accepted = listener.accept().await.map(|(stream, _)| stream);
-            Some((accepted, listener))
+        let clients = Arc::<AtomicUsize>::default();
+        let counted = clients.clone();
+        let listener = futures::stream::unfold(listener, move |listener| {
+            let counted = counted.clone();
+            async move {
+                let accepted = listener.accept().await;
+                let accepted = accepted.map(|(stream, _)| Counted::new(stream, counted));
+                Some((accepted, listener))
+            }
         });
         let task = tokio::spawn(async move {
             let _ = russh::keys::agent::server::serve(Box::pin(listener), ()).await;
@@ -95,6 +121,7 @@ impl TestAgent {
         let agent = Self {
             path,
             task,
+            clients,
             folder: None,
         };
         agent.add(keys).await;
@@ -109,6 +136,53 @@ impl TestAgent {
         for key in keys {
             client.add_identity(key, &[]).await.unwrap();
         }
+    }
+}
+
+/// A client's connection, counted while the agent holds it.
+struct Counted<S> {
+    stream: S,
+    clients: Arc<AtomicUsize>,
+}
+
+impl<S> Counted<S> {
+    fn new(stream: S, clients: Arc<AtomicUsize>) -> Self {
+        clients.fetch_add(1, Ordering::SeqCst);
+        Self { stream, clients }
+    }
+}
+
+impl<S> Drop for Counted<S> {
+    fn drop(&mut self) {
+        self.clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
 
@@ -287,6 +361,7 @@ impl TestAgent {
         Self {
             path,
             task,
+            clients: Arc::default(),
             folder: Some(folder),
         }
     }
@@ -314,7 +389,11 @@ impl TestAgent {
                 tokio::spawn(serve_identity(connected, identities.clone()));
             }
         });
-        Self { path, task }
+        Self {
+            path,
+            task,
+            clients: Arc::default(),
+        }
     }
 }
 
