@@ -25,6 +25,9 @@
 //!   in between puts the old file back, or names where both are. A
 //!   device that cannot rename at all can only be overwritten in place,
 //!   which is refused until the transfer says it may ([`Transfer::in_place`]).
+//!   A link at the target's name stays, and the file it leads to is what is
+//!   replaced; where the device does not say which that is, it can only be
+//!   overwritten in place as well (#639).
 //!   A download is written to a `.<name>.part` file beside the target and
 //!   renamed over it when whole;
 //! - a failed or cancelled SFTP upload removes its partial remote file (or
@@ -149,7 +152,8 @@ pub struct Transfer {
     /// synchronisation's copy, checked again just before it runs, since
     /// its plan may be hours old by then.
     expect: Option<Expected>,
-    /// The link the editor's save goes through (#594).
+    /// The link an upload over SFTP goes through (#639), as [`run`] finds
+    /// when its turn comes.
     through: Option<Through>,
     /// What a download does when something has its local name (#524):
     /// `None` replaces it, whatever it is.
@@ -200,11 +204,11 @@ impl Seen {
     }
 }
 
-/// The link an upload goes through, which stays (#594).
+/// The link an upload goes through, which stays (#594, #639).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Through {
-    /// The target is the file this link led to. While it does not lead there
-    /// any more the upload fails with [`TransferError::ChangedSinceOpened`].
+    /// The target is the file this link led to. When it does not lead there
+    /// any more the upload fails with [`TransferError::LinkMoved`].
     To(String),
     /// The target is the link itself, as the device does not say where it
     /// leads: a rename would replace it, so it is written in place or not at
@@ -296,13 +300,6 @@ impl Transfer {
     /// and the target stays as it is.
     pub(crate) fn expecting(mut self, target: Expected) -> Self {
         self.expect = Some(target);
-        self
-    }
-
-    /// Keeps the link the upload goes through ([`Through`]), looked at when
-    /// the target is ([`Self::expecting`]).
-    pub(crate) fn through(mut self, link: Option<Through>) -> Self {
-        self.through = link;
         self
     }
 
@@ -445,6 +442,9 @@ pub enum Placed {
     /// devices cannot either. A failure may leave a partial file where the
     /// old one was.
     InPlace,
+    /// It was written through the link at its name, as the device does not
+    /// say where the link leads (#639).
+    InPlaceThroughLink,
     /// As `InPlace`, and the rename probe's empty file could not be
     /// removed: it is kept under this name.
     InPlaceLeaving { name: String },
@@ -463,6 +463,10 @@ impl Placed {
             Self::Renamed => None,
             Self::InPlace => Some(
                 "this device cannot rename files: the file was written to its own name, so a failure would have left a partial file in the old one's place"
+                    .into(),
+            ),
+            Self::InPlaceThroughLink => Some(
+                "the device does not say where the link at that name leads: the file behind it was written in place, so a failure would have left a partial file there"
                     .into(),
             ),
             Self::InPlaceLeaving { name } => Some(format!(
@@ -603,6 +607,23 @@ pub enum TransferError {
     /// ([`Transfer::in_place`]). Nothing was sent or changed.
     #[error("this device cannot rename files, so {path} could only be overwritten in place: a failure part-way would leave a partial file in the old one's place. Nothing was sent and the old file is as it was")]
     OnlyInPlace { path: String },
+    /// A link has the name, and the device does not say where it leads
+    /// (#639). A rename would replace the link, so the file behind it could
+    /// only be overwritten in place, which the transfer was not allowed to
+    /// ([`Transfer::in_place`]). Nothing was sent or changed.
+    #[error("{path} is a link, and the device does not say where it leads, so the file behind it could only be overwritten in place: a failure part-way would leave a partial file there. Nothing was sent and the file is as it was")]
+    LinkInPlace { path: String },
+    /// The same, and nothing is behind the link, or the device does not let
+    /// it be looked at.
+    #[error("{path} is a link, and what it leads to is not there or the device does not let it be looked at. Nothing was sent")]
+    LinkToNothing { path: String },
+    /// The link an upload goes through was turned to something else while it
+    /// ran: looked at just before the copy is put in place. Nothing was
+    /// replaced.
+    #[error(
+        "the link {path} was turned to something else during the upload. Nothing was replaced"
+    )]
+    LinkMoved { path: String },
     /// The name an upload was to have is a folder's on the device, or a link
     /// to one (#524): looked at before a byte is sent, and again before what
     /// has the name is moved aside. The folder is where it was.
@@ -2325,13 +2346,33 @@ async fn run(
         claims,
         seen,
     };
+    // A link at an upload's name stays, and the file it leads to is
+    // replaced (#639).
+    let resolved = match &link.inner {
+        LinkInner::Sftp { sftp, .. } => Box::pin(through_link(link, sftp, transfer)).await,
+        LinkInner::Scp(_) => Ok(None),
+    };
+    let named = transfer.remote.as_str();
+    let transfer = match &resolved {
+        Ok(None) => transfer,
+        Ok(Some(resolved)) => resolved,
+        Err(error) => {
+            return Outcome::Failed {
+                error: error.clone(),
+                partial: match &transfer.resume {
+                    Some(part) => Partial::Kept { part: part.clone() },
+                    None => Partial::Nothing,
+                },
+            }
+        }
+    };
     let local = transfer.local.as_path();
     let remote = transfer.remote.as_str();
     // A synchronisation's copy starts only while its target is what the
     // plan saw (#359), and the editor's save while the file is the one it
     // opened (#525): a file edited since then is not overwritten.
     let as_expected = match (&transfer.expect, &link.inner) {
-        (_, LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
+        (Some(_), LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
         (Some(Expected::Opened(opened)), LinkInner::Scp(connect)) => {
             let reading =
                 scp_as_opened(connect.as_ref(), remote, opened, &progress, cancel.clone());
@@ -2428,8 +2469,48 @@ async fn run(
             }
             outcome
         }
+        // In the words of the name the upload was given.
+        Outcome::Failed {
+            error: TransferError::FolderThere { .. },
+            partial,
+        } => Outcome::Failed {
+            error: TransferError::FolderThere {
+                path: named.to_owned(),
+            },
+            partial,
+        },
         outcome => outcome,
     }
+}
+
+/// `transfer` as it goes through the link that has its name on the device
+/// (#639); `None` when none has. A synchronisation's copy goes through no
+/// link: it fails where one took the place of its target.
+async fn through_link(
+    link: &Link,
+    sftp: &Sftp,
+    transfer: &Transfer,
+) -> Result<Option<Transfer>, TransferError> {
+    let synchronised = matches!(transfer.expect, Some(Expected::Absent | Expected::File(_)));
+    if transfer.direction == Direction::Download || synchronised {
+        return Ok(None);
+    }
+    let path = transfer.remote.clone();
+    let mut through = transfer.clone();
+    match device_step(sftp, link.behind_link(&path)).await? {
+        Behind::NoLink => return Ok(None),
+        Behind::File(target) => {
+            through.remote = target;
+            through.through = Some(Through::To(path));
+        }
+        Behind::Unsaid if transfer.in_place || transfer.write_in_place => {
+            through.write_in_place = true;
+            through.through = Some(Through::Itself);
+        }
+        Behind::Unsaid => return Err(TransferError::LinkInPlace { path }),
+        Behind::Nothing => return Err(TransferError::LinkToNothing { path }),
+    }
+    Ok(Some(through))
 }
 
 /// Whether the target of `transfer` is still what it expects
@@ -2445,12 +2526,7 @@ async fn still_as_expected(
     if let Some(Through::To(name)) = &transfer.through {
         let behind = device_step(sftp, link.behind_link(name)).await?;
         if behind != Behind::File(transfer.remote.clone()) {
-            return Err(TransferError::ChangedSinceOpened {
-                reason: format!(
-                    "the link {name} does not lead to {} any more",
-                    transfer.remote
-                ),
-            });
+            return Err(TransferError::LinkMoved { path: name.clone() });
         }
     }
     match &transfer.expect {
@@ -3336,8 +3412,8 @@ async fn sftp_upload(
     // Gone since it was looked at: put at the link's name, the copy would
     // replace the link (#594).
     if old_mode.is_none() && options.through == Some(Through::Itself) {
-        return failed(TransferError::ChangedSinceOpened {
-            reason: NO_LONGER_THERE.into(),
+        return failed(TransferError::LinkToNothing {
+            path: remote.to_owned(),
         });
     }
     // Free room, asked where the device can tell (#167): before anything is
@@ -3601,6 +3677,7 @@ async fn sftp_upload(
             let placed = if in_place {
                 Ok(match probe_left {
                     Some(name) => Placed::InPlaceLeaving { name },
+                    None if options.through == Some(Through::Itself) => Placed::InPlaceThroughLink,
                     None => Placed::InPlace,
                 })
             } else {

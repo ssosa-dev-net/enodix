@@ -21,7 +21,8 @@
 //! A device that would not give the file back over SCP is asked about too
 //! ([`SaveOutcome::Unread`]), as it may be gone.
 //!
-//! A link stays a link (#594): Save replaces the file it leads to.
+//! A link stays a link (#594): Save replaces the file it leads to, as every
+//! upload does (#639).
 
 use std::path::{Path, PathBuf};
 
@@ -30,9 +31,7 @@ use sha2::{Digest, Sha256};
 
 use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{EntryKind, FileError, RemoteEntry};
-use crate::files::transfer::{
-    Behind, Expected, Outcome, Status, Through, Transfer, TransferError, TransferWatch,
-};
+use crate::files::transfer::{Expected, Outcome, Status, Transfer, TransferError, TransferWatch};
 use crate::files::Protocol;
 
 /// The largest file the editor opens, in bytes.
@@ -490,35 +489,14 @@ impl FileBrowsers {
                 return Ok(SaveOutcome::Changed { reason });
             }
         }
-        // The copy is renamed over the name it is for: over a link's, that
-        // would leave a plain file there and the linked file as it was.
-        let behind = link.behind_link(remote).await?;
-        let (target, through) = match &behind {
-            Behind::File(target) => (target.as_str(), Some(Through::To(remote.to_owned()))),
-            Behind::Unsaid if !options.direct => {
-                return Ok(SaveOutcome::DirectOnly {
-                    reason: format!(
-                        "{remote} is a link, and the device does not say where it leads, so the file behind it could only be overwritten in place. Nothing was sent and the file is as it was"
-                    ),
-                })
-            }
-            Behind::Nothing => {
-                return Err(EditError::Transfer(format!(
-                    "{remote} is a link, and what it leads to is not there or the device does not let it be looked at. Nothing was sent"
-                )))
-            }
-            Behind::NoLink => (remote, None),
-            Behind::Unsaid => (remote, Some(Through::Itself)),
-        };
         let bytes = encode(text, format);
         let scratch = Scratch::new(&self.scratch_base())?;
         std::fs::write(scratch.file(), &bytes).map_err(|error| {
             EditError::Transfer(format!("could not write the scratch file: {error}"))
         })?;
-        let mut upload = Transfer::upload(scratch.file(), target)
+        let mut upload = Transfer::upload(scratch.file(), remote)
             .in_place(options.direct)
-            .write_in_place(options.direct)
-            .through(through);
+            .write_in_place(options.direct);
         if !options.overwrite {
             upload = upload.expecting(Expected::Opened(opened.clone()));
         }
@@ -527,7 +505,7 @@ impl FileBrowsers {
             .remove(0);
         match watch.outcome().await {
             Outcome::Done(done) => {
-                let modified = match link.stat(target).await {
+                let modified = match link.stat(remote).await {
                     Ok(Some(entry)) => seconds(&entry),
                     _ => None,
                 };
@@ -537,18 +515,14 @@ impl FileBrowsers {
                         modified,
                         sha256: sha256(&bytes),
                     },
-                    note: match behind {
-                        Behind::Unsaid => Some(
-                            "the device does not say where the link leads, so the file behind it was written in place"
-                                .into(),
-                        ),
-                        _ => done.placed.note(),
-                    },
+                    note: done.placed.note(),
                 })
             }
             Outcome::Failed {
                 error:
-                    error @ (TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }),
+                    error @ (TransferError::OnlyInPlace { .. }
+                    | TransferError::LinkInPlace { .. }
+                    | TransferError::NoRoomForCopy { .. }),
                 ..
             } => Ok(SaveOutcome::DirectOnly {
                 reason: error.to_string(),
@@ -557,6 +531,12 @@ impl FileBrowsers {
                 error: TransferError::ChangedSinceOpened { reason },
                 ..
             } => Ok(SaveOutcome::Changed { reason }),
+            Outcome::Failed {
+                error: TransferError::LinkMoved { path },
+                ..
+            } => Ok(SaveOutcome::Changed {
+                reason: format!("the link {path} was turned to something else"),
+            }),
             Outcome::Failed {
                 error: TransferError::NotReadAgain { reason },
                 ..

@@ -20,6 +20,7 @@ use enodix_core::files::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, SshTarget};
+use support::links::{is_link, linked};
 use support::scp::ScpQuirk;
 use support::{
     known_hosts, Misbehaviour, Stage, TestSshServer, CODE_QUESTION, ONE_TIME_CODE, OTP_USERNAME,
@@ -138,6 +139,43 @@ async fn uploads_go_into_the_folder_shown_one_after_the_other_and_the_listing_sh
     );
     let listing = browsers.list(id, "/flash", "").await.unwrap();
     assert_eq!(names(&listing), ["a.cfg", "b.bin"]);
+}
+
+/// #639: where the device does not say what a link leads to, the upload's
+/// row offers to overwrite in place, and that keeps the link.
+#[tokio::test]
+async fn an_upload_over_a_link_the_device_does_not_follow_offers_in_place() {
+    let remote = TempDir::new().unwrap();
+    let local = TempDir::new().unwrap();
+    fs::write(remote.path().join("r1.cfg"), "old").unwrap();
+    if !linked("r1.cfg", &remote.path().join("startup.cfg")) {
+        return;
+    }
+    let path = local.path().join("startup.cfg");
+    fs::write(&path, "new").unwrap();
+    let (server, browsers, id, _events) = connected(remote.path()).await;
+    server.sftp_quirks().realpath_keeps_links();
+
+    let mut added = browsers.upload(id, "/", vec![path.clone()]).unwrap();
+    let (_, watch) = added.pop().unwrap();
+    match last(watch).await {
+        TransferState::Failed {
+            reason,
+            in_place_only,
+            ..
+        } => {
+            assert!(in_place_only);
+            assert!(reason.contains("/startup.cfg is a link"), "{reason}");
+        }
+        other => panic!("not failed: {other:?}"),
+    }
+    assert_eq!(fs::read(remote.path().join("r1.cfg")).unwrap(), b"old");
+
+    let (_, watch) = browsers.send_in_place(id, path, "/startup.cfg").unwrap();
+    let state = last(watch).await;
+    assert!(matches!(state, TransferState::Done { .. }), "{state:?}");
+    assert_eq!(fs::read(remote.path().join("r1.cfg")).unwrap(), b"new");
+    assert!(is_link(&remote.path().join("startup.cfg")));
 }
 
 #[tokio::test]

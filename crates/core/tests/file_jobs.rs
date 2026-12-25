@@ -24,6 +24,7 @@ use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::SessionManager;
 use enodix_core::workspace::{HostId, Protocol, SavedJob, Workspace};
 use sha2::Digest;
+use support::links::{is_link, linked};
 use support::scp::ScpQuirk;
 use support::{TestSshServer, CODE_QUESTION, OTP_USERNAME, PASSWORD, USERNAME, WAIT};
 use tempfile::TempDir;
@@ -609,6 +610,41 @@ async fn without_overwrite_a_file_of_that_size_is_already_there_and_another_size
         assert_eq!(result(&overwritten.report, id).bytes, Some(100_000));
     }
     assert_eq!(fs::read(&other).unwrap().len(), 100_000);
+}
+
+/// #639: with Overwrite the file a link leads to is replaced, also where the
+/// device does not say which that is, and the link stays.
+#[tokio::test]
+async fn overwrite_goes_through_a_link_and_leaves_it() {
+    for follows in [true, false] {
+        let temp = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let file = local_file(&local, "image.bin", &content(100_000));
+        let (server, remote) = sftp_server().await;
+        let images = remote.path().join("images");
+        fs::write(images.join("image-1.0.bin"), b"the old image").unwrap();
+        if !linked("image-1.0.bin", &images.join("image.bin")) {
+            return;
+        }
+        if !follows {
+            server.sftp_quirks().realpath_keeps_links();
+        }
+        let workspace = workspace(&temp, &[("r1.yaml", host(&server, "imaging", ""))]);
+        let store = store(&workspace);
+        let send = send(&file, "", true);
+        let ran = run(
+            &support::manager(),
+            plan(&workspace, &store, &folder(""), &send),
+        )
+        .await;
+        assert_eq!(state(&ran.report, "r1.yaml"), HostState::Done);
+        assert!(is_link(&images.join("image.bin")));
+        assert_eq!(
+            fs::read(images.join("image-1.0.bin")).unwrap(),
+            content(100_000)
+        );
+        assert_eq!(fs::read_dir(&images).unwrap().count(), 2);
+    }
 }
 
 #[tokio::test]

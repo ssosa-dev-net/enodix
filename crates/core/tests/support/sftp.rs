@@ -547,7 +547,10 @@ impl russh_sftp::server::Handler for FolderServer {
             }
             let root = fs::canonicalize(&self.root).ok()?;
             let real = fs::canonicalize(&local).ok().or_else(|| {
-                let gone = local.parent()?.join(fs::read_link(&local).ok()?);
+                let mut gone = local.parent()?.join(fs::read_link(&local).ok()?);
+                while let Ok(further) = fs::read_link(&gone) {
+                    gone = gone.parent()?.join(further);
+                }
                 let folder = fs::canonicalize(gone.parent()?).ok()?;
                 Some(folder.join(gone.file_name()?))
             })?;

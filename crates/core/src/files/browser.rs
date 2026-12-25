@@ -376,7 +376,9 @@ impl From<&Status> for TransferState {
                 reason: error.to_string(),
                 in_place_only: matches!(
                     error,
-                    TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }
+                    TransferError::OnlyInPlace { .. }
+                        | TransferError::LinkInPlace { .. }
+                        | TransferError::NoRoomForCopy { .. }
                 ),
                 not_enough_space: match error {
                     TransferError::NotEnoughSpace { free, needed, .. } => Some(NotEnoughSpace {

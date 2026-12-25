@@ -414,8 +414,17 @@ direction, name, progress and speed.
   deleted afterwards, the transfer says it is kept under its other name.
 - The replacing file keeps the old file's permissions (a script stays
   executable, a private file stays private), but not its owner: a login
-  that is not root cannot give a file away. A symbolic link at the name is
-  replaced by the file, not written through.
+  that is not root cannot give a file away.
+- A symbolic link at the name stays, and the file it leads to is replaced
+  the same way; the hidden copy is then in that file's folder. A link whose
+  file is gone gets it back where the link leads, if that folder is there. If
+  the link is turned to something else during the upload, the upload fails and
+  replaces nothing. If the device does not say where the link leads, the
+  file behind it can only be written in place: the transfer fails before a
+  byte is sent, the Files tab offers **Overwrite in place**, and a file job
+  does it when its **overwrite** box is ticked. A device that passes a link
+  off as a plain file has the link replaced, as nothing shows that it is one.
+  **Synchronise** leaves links alone.
 - A device that cannot rename at all (rare) can only overwrite a file in
   place, and a failure part-way then leaves a partial file where the old
   one was. The app finds this out before it sends a byte: the transfer
