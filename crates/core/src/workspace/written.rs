@@ -21,11 +21,11 @@
 
 use std::fmt;
 
+use serde::de::Error as _;
 use serde::de::{
-    DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, MapAccess, SeqAccess, VariantAccess,
-    Visitor,
+    Deserialize, DeserializeSeed, Deserializer, EnumAccess, IgnoredAny, MapAccess, SeqAccess,
+    VariantAccess, Visitor,
 };
-use serde::ser::Error as _;
 use serde_norway::value::{Tag, TaggedValue};
 use serde_norway::{Error, Mapping, Value};
 
@@ -35,11 +35,104 @@ const MARK: &str = "!as written ";
 
 /// Reads YAML text, keeping how its numbers and booleans are written.
 pub(crate) fn parse(text: &str) -> Result<Value, Error> {
-    let value: Value = serde_norway::from_str(text)?;
-    if !holds_number_or_boolean(&value) {
-        return Ok(value);
+    let read = match serde_norway::from_str::<Value>(text) {
+        Ok(value) if !holds_number_or_boolean(&value) => return Ok(value),
+        Ok(value) => Read::from(value),
+        // Perhaps only for two keys that are the same number but are written
+        // differently, `65000.1` and `65000.10` (#623).
+        Err(error) => serde_norway::from_str(text).map_err(|_| error)?,
+    };
+    AsWritten(read).deserialize(serde_norway::Deserializer::from_str(text))
+}
+
+/// A value as YAML reads it, with every entry of its mappings: whether two
+/// keys are the same is known only once their text is.
+enum Read {
+    /// Anything that is no list, mapping or tagged value.
+    Plain(Value),
+    Sequence(Vec<Read>),
+    Mapping(Vec<(Read, Read)>),
+    Tagged(Tag, Box<Read>),
+}
+
+impl From<Value> for Read {
+    fn from(value: Value) -> Self {
+        match value {
+            Value::Sequence(items) => Self::Sequence(items.into_iter().map(Self::from).collect()),
+            Value::Mapping(entries) => Self::Mapping(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into()))
+                    .collect(),
+            ),
+            Value::Tagged(tagged) => Self::Tagged(tagged.tag, Box::new(tagged.value.into())),
+            value => Self::Plain(value),
+        }
     }
-    AsWritten(value).deserialize(serde_norway::Deserializer::from_str(text))
+}
+
+impl<'de> Deserialize<'de> for Read {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AnyValue;
+
+        impl<'de> Visitor<'de> for AnyValue {
+            type Value = Read;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any YAML value")
+            }
+
+            fn visit_bool<E>(self, flag: bool) -> Result<Read, E> {
+                Ok(Read::Plain(flag.into()))
+            }
+
+            fn visit_i64<E>(self, number: i64) -> Result<Read, E> {
+                Ok(Read::Plain(number.into()))
+            }
+
+            fn visit_u64<E>(self, number: u64) -> Result<Read, E> {
+                Ok(Read::Plain(number.into()))
+            }
+
+            fn visit_f64<E>(self, number: f64) -> Result<Read, E> {
+                Ok(Read::Plain(number.into()))
+            }
+
+            fn visit_str<E>(self, text: &str) -> Result<Read, E> {
+                Ok(Read::Plain(text.into()))
+            }
+
+            fn visit_unit<E>(self) -> Result<Read, E> {
+                Ok(Read::Plain(Value::Null))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut read: A) -> Result<Read, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = read.next_element()? {
+                    items.push(item);
+                }
+                Ok(Read::Sequence(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut read: A) -> Result<Read, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = read.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Read::Mapping(entries))
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(self, read: A) -> Result<Read, A::Error> {
+                let (tag, content) = read.variant::<String>()?;
+                if tag.is_empty() {
+                    return Err(A::Error::custom("empty YAML tag is not allowed"));
+                }
+                Ok(Read::Tagged(Tag::new(tag), content.newtype_variant()?))
+            }
+        }
+
+        deserializer.deserialize_any(AnyValue)
+    }
 }
 
 /// Whether `value` holds a number or a boolean, so that its text must be
@@ -159,20 +252,20 @@ fn value_with(value: &Value, replace: &mut Replace<'_>) -> Value {
 
 /// Reads the text a value came from again, and gives the value with its
 /// marks.
-struct AsWritten(Value);
+struct AsWritten(Read);
 
 impl<'de> DeserializeSeed<'de> for AsWritten {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         match self.0 {
-            Value::Number(_) | Value::Bool(_) => deserializer.deserialize_str(self),
-            Value::Sequence(_) => deserializer.deserialize_seq(self),
-            Value::Mapping(_) => deserializer.deserialize_map(self),
-            Value::Tagged(_) => deserializer.deserialize_any(self),
-            Value::Null | Value::String(_) => {
+            Read::Plain(Value::Number(_) | Value::Bool(_)) => deserializer.deserialize_str(self),
+            Read::Sequence(_) => deserializer.deserialize_seq(self),
+            Read::Mapping(_) => deserializer.deserialize_map(self),
+            Read::Tagged(..) => deserializer.deserialize_any(self),
+            Read::Plain(value) => {
                 deserializer.deserialize_ignored_any(IgnoredAny)?;
-                Ok(self.0)
+                Ok(value)
             }
         }
     }
@@ -185,24 +278,27 @@ impl<'de> Visitor<'de> for AsWritten {
         formatter.write_str("the value read before")
     }
 
-    fn visit_str<E>(self, written: &str) -> Result<Value, E> {
-        if scalar_text(&self.0).as_deref() == Some(written) {
-            return Ok(self.0);
+    fn visit_str<E: serde::de::Error>(self, written: &str) -> Result<Value, E> {
+        let Read::Plain(value) = self.0 else {
+            return Err(changed());
+        };
+        if scalar_text(&value).as_deref() == Some(written) {
+            return Ok(value);
         }
         // `!!float 5` is 5.0 only by its tag: without it, `5` is another
         // value, so there is no text to keep.
-        if !serde_norway::from_str::<Value>(written).is_ok_and(|alone| alone == self.0) {
-            return Ok(self.0);
+        if !serde_norway::from_str::<Value>(written).is_ok_and(|alone| alone == value) {
+            return Ok(value);
         }
         Ok(Value::Tagged(Box::new(TaggedValue {
             tag: Tag::new(format!("{MARK}{written}")),
-            value: self.0,
+            value,
         })))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut read: A) -> Result<Value, A::Error> {
-        let Value::Sequence(items) = self.0 else {
-            return Ok(self.0);
+        let Read::Sequence(items) = self.0 else {
+            return Err(changed());
         };
         let mut marked = Vec::with_capacity(items.len());
         for item in items {
@@ -213,26 +309,45 @@ impl<'de> Visitor<'de> for AsWritten {
 
     /// A value under a tag of the file's own.
     fn visit_enum<A: EnumAccess<'de>>(self, read: A) -> Result<Value, A::Error> {
-        let Value::Tagged(tagged) = self.0 else {
-            return Ok(self.0);
+        let Read::Tagged(tag, value) = self.0 else {
+            return Err(changed());
         };
         let (IgnoredAny, content) = read.variant()?;
         Ok(Value::Tagged(Box::new(TaggedValue {
-            tag: tagged.tag,
-            value: content.newtype_variant_seed(AsWritten(tagged.value))?,
+            tag,
+            value: content.newtype_variant_seed(AsWritten(*value))?,
         })))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut read: A) -> Result<Value, A::Error> {
-        let Value::Mapping(entries) = self.0 else {
-            return Ok(self.0);
+        let Read::Mapping(entries) = self.0 else {
+            return Err(changed());
         };
         let mut marked = Mapping::with_capacity(entries.len());
         for (key, value) in entries {
             if let Some(key) = read.next_key_seed(AsWritten(key))? {
+                if marked.contains_key(&key) {
+                    return Err(A::Error::custom(duplicate(&key)));
+                }
                 marked.insert(key, read.next_value_seed(AsWritten(value))?);
             }
         }
         Ok(Value::Mapping(marked))
+    }
+}
+
+/// The text read the second time is not that of the first: it always is.
+fn changed<E: serde::de::Error>() -> E {
+    E::custom("its values cannot be read twice")
+}
+
+/// Why a mapping with `key` twice is refused, as the YAML library says it.
+fn duplicate(key: &Value) -> String {
+    match key {
+        Value::String(text) => format!("duplicate entry with key {text:?}"),
+        key => match scalar_text(key) {
+            Some(text) => format!("duplicate entry with key {text}"),
+            None => "duplicate entry in YAML map".into(),
+        },
     }
 }
