@@ -61,10 +61,10 @@
 //! - Beside a file older than the one last saved here, the keychain keeps what
 //!   it has (#609): the newer file may come back, without what was moved into
 //!   the older one. The older file lists what is kept ([`Body::kept`]) and the
-//!   record says so. Once the user takes that file as the current one, those
+//!   record names that list. Once the user takes that file as the current one, those
 //!   in the keychain are the older copies, whatever became of them in the
-//!   vault, and are removed; the newer file lists none, and is compared with
-//!   them as ever.
+//!   vault, and are removed; any other file has not that list, and is compared
+//!   with them as ever.
 //! - Where that comparison is still to be made because the keychain cannot be
 //!   read, no login of such a vault is given out either
 //!   ([`ActiveStore::withheld`]).
@@ -142,10 +142,11 @@ struct Record {
     /// nothing of the keychain, so it is always safe to leave out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     turning_on: bool,
-    /// The keychain keeps what the vault's file lists ([`Body::kept`]), as
-    /// that file is an older one (#609). As safe to leave out.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    keeping: bool,
+    /// The keychain keeps what the vault's file lists, as that file is an
+    /// older one (#609): the id of that list ([`Body::kept`]). As safe to
+    /// leave out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keeping: Option<String>,
     /// Whether the keychain here may have newer logins than this vault.
     #[serde(default, skip_serializing_if = "Compared::is_done")]
     compared: Compared,
@@ -233,7 +234,7 @@ fn record_save(path: &Path, vault: &str, generation: u64) {
             vault: vault.to_owned(),
             generation,
             turning_on: before.as_ref().is_some_and(|record| record.turning_on),
-            keeping: before.as_ref().is_some_and(|record| record.keeping),
+            keeping: before.as_ref().and_then(|record| record.keeping.clone()),
             compared: before.map_or(Compared::Done, |record| record.compared),
         },
     );
@@ -458,7 +459,24 @@ struct Body {
     moved: Names,
     /// What the keychain kept beside this file, an older one, which has it
     /// too ([`Record::keeping`]).
-    kept: Names,
+    kept: Option<Kept>,
+}
+
+/// What a keychain kept beside an older file (#609).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Kept {
+    /// Made for this list, and in the record of the computer whose keychain it
+    /// is about: the file may be read on another one, or come back when the
+    /// list no longer holds.
+    id: String,
+    names: Names,
+}
+
+impl Kept {
+    /// Whether it is the list that `known`, the vault's record, speaks of.
+    fn is_ours(&self, known: Option<&Record>) -> bool {
+        known.is_some_and(|record| record.keeping.as_ref() == Some(&self.id))
+    }
 }
 
 /// Names of profiles and secrets, as the contents' keys have them.
@@ -542,8 +560,8 @@ struct PlainOut<'a> {
     generation: u64,
     #[serde(skip_serializing_if = "Names::is_empty")]
     moved: &'a Names,
-    #[serde(skip_serializing_if = "Names::is_empty")]
-    kept: &'a Names,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept: Option<&'a Kept>,
     #[serde(flatten)]
     contents: &'a StoreContents,
 }
@@ -558,7 +576,7 @@ struct PlainIn {
     #[serde(default)]
     moved: Names,
     #[serde(default)]
-    kept: Names,
+    kept: Option<Kept>,
     #[serde(flatten)]
     contents: StoreContents,
 }
@@ -612,11 +630,14 @@ impl Body {
     fn known_older(&self, known: Option<&Record>) -> Vec<&Names> {
         let turning_on = known.is_some_and(|record| record.turning_on);
         // Not until the user took this file as the current one.
-        let kept = known.is_some_and(|record| record.keeping) && !self.is_behind(known);
-        let names = [(turning_on, &self.moved), (kept, &self.kept)];
-        names
+        let kept = self
+            .kept
+            .as_ref()
+            .filter(|kept| kept.is_ours(known) && !self.is_behind(known));
+        let moved = turning_on.then_some(&self.moved);
+        moved
             .into_iter()
-            .filter_map(|(older, names)| older.then_some(names))
+            .chain(kept.map(|kept| &kept.names))
             .collect()
     }
 
@@ -1117,9 +1138,11 @@ impl Vault {
     /// Writes `fresh`, the file's contents with a change made to them, and
     /// holds them from now on.
     fn save(&self, lock: &WriteLock, mut fresh: Body) -> Result<(), StoreError> {
-        if !fresh.kept.is_empty() && !self.is_keeping() {
-            fresh.kept = Names::default();
-        }
+        let known = self.recorded_here();
+        fresh.kept = fresh
+            .kept
+            .take()
+            .filter(|kept| kept.is_ours(known.as_ref()));
         fresh.advance();
         self.put_in_place(lock, fresh, Self::write)
     }
@@ -1289,7 +1312,7 @@ impl Vault {
             vault,
             generation: body.generation,
             moved: &body.moved,
-            kept: &body.kept,
+            kept: body.kept.as_ref(),
             contents: &contents.0,
         })
         .map_err(|error| VaultError::Io(format!("cannot encode the contents: {error}")))?;
@@ -1353,11 +1376,6 @@ impl Vault {
         self.recorded_here().is_some_and(|record| record.turning_on)
     }
 
-    /// Whether the keychain keeps what the file lists ([`Record::keeping`]).
-    fn is_keeping(&self) -> bool {
-        self.recorded_here().is_some_and(|record| record.keeping)
-    }
-
     /// Whether what the keychain keeps beside an older file is to be compared
     /// again: that file is the current one now, or another one is there, the
     /// newer one or the same as it was before anything was moved into it.
@@ -1369,7 +1387,7 @@ impl Vault {
         }
         let (held, lists_none) = {
             let body = self.body();
-            (body.generation, body.kept.is_empty())
+            (body.generation, body.kept.is_none())
         };
         let newer = |record: Record| record.generation > held;
         let still_older = self.recorded_here().is_some_and(newer) && !lists_none;
@@ -1425,7 +1443,7 @@ impl Vault {
             vault: body.vault.clone().unwrap_or_default(),
             generation: body.generation,
             turning_on: false,
-            keeping: false,
+            keeping: None,
             compared: Compared::Done,
         }
     }
@@ -2952,7 +2970,7 @@ impl ActiveStore {
             vault.note(|record| {
                 record.compared = Compared::Done;
                 record.turning_on = false;
-                record.keeping = false;
+                record.keeping = None;
             });
             return Ok(());
         }
@@ -3002,22 +3020,32 @@ impl ActiveStore {
             Self::take_out(keychain, &settled.0)?;
             vault.note(|record| {
                 record.turning_on = false;
-                record.keeping = false;
+                record.keeping = None;
             });
             return Ok(());
         }
         // Beside an older file the keychain keeps what is not known to be the
-        // older copy (#609). The file says of what first: a record that says
-        // so beside a file that does not would be of other names.
-        let kept = Names::of(&without(&settled.0, &outdated.0).0);
-        let keeps = !kept.is_empty();
-        if lacking.0.is_empty() && file.kept == kept {
+        // older copy (#609). The file says of what first: until the record
+        // names its list, that list says nothing.
+        let names = Names::of(&without(&settled.0, &outdated.0).0);
+        let listed = file.kept.as_ref();
+        let stands = match listed {
+            Some(kept) => kept.is_ours(known.as_ref()) && kept.names == names,
+            None => names.is_empty(),
+        };
+        let keeping = if stands {
+            listed.map(|kept| kept.id.clone())
+        } else {
+            (!names.is_empty()).then(new_vault_id)
+        };
+        if lacking.0.is_empty() && stands {
             vault.take_in_under(&lock, file);
         } else {
-            file.kept = kept;
+            file.kept = keeping.clone().map(|id| Kept { id, names });
             vault.save_as_older(&lock, file)?;
         }
-        vault.note(|record| record.keeping = keeps);
+        let keeps = keeping.is_some();
+        vault.note(|record| record.keeping = keeping);
         vault.comparison.keeps.store(keeps, Ordering::SeqCst);
         Self::take_out(keychain, &outdated.0)?;
         vault.note(|record| record.turning_on = false);
@@ -3520,7 +3548,9 @@ impl ActiveStore {
         })?;
         let before = Wiping(keychain.contents()?);
         if !vault.is_turning_on() {
-            let differing = file.differing(&before.0);
+            let known = vault.recorded_here();
+            let older = file.known_older(known.as_ref());
+            let differing = Found::between(&file, &before.0, &older).differing;
             if !differing.0.is_empty() {
                 vault.take_in_under(&lock, file);
                 vault.set_undecided(differing);

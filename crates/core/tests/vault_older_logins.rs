@@ -1386,32 +1386,87 @@ fn a_login_deleted_from_an_older_file_stays_deleted_while_others_are_read() {
     }
 }
 
-/// The vault is locked in the middle of a late comparison with the keychain,
-/// beside an older file: the keychain keeps its own all the same.
+/// The vault is locked while a late comparison with the keychain writes to the
+/// older file: the keychain keeps its own all the same.
 #[test]
 fn a_lock_during_a_late_comparison_beside_an_older_file_loses_no_login() {
-    let gate = Gate::default();
-    gate.open();
-    let computer = Computer::with_keychain(FailingStore::gated(Failures::default(), gate.clone()));
-    let newer = computer.with_an_older_file();
-    computer.keychain.refuse_reads(true);
-    let store = computer.unlocked();
-    computer.keychain.refuse_reads(false);
+    for _ in 0..5 {
+        let computer = Computer::new();
+        let newer = computer.with_an_older_file();
+        computer.keychain.refuse_reads(true);
+        let store = computer.unlocked();
+        computer.keychain.refuse_reads(false);
+        let compared = AtomicBool::new(false);
+        let writing = || {
+            let folder = fs::read_dir(computer.vault.parent().unwrap()).unwrap();
+            folder
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|end| end == "tmp"))
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                store.compare_again();
+                compared.store(true, Ordering::SeqCst);
+            });
+            while !writing() && !compared.load(Ordering::SeqCst) {}
+            store.lock().unwrap();
+        });
+        assert!(!computer.keychain.held().is_empty());
+        fs::write(&computer.vault, newer).unwrap();
+        store.unlock(MASTER).unwrap();
+        assert_eq!(password(&store, "own").as_deref(), Some("o"));
+        assert_eq!(password(&store, "core").as_deref(), Some("new"));
+    }
+}
 
-    gate.close();
-    std::thread::scope(|scope| {
-        let comparing = scope.spawn(|| store.compare_again());
-        let reached = gate.wait_reached(Duration::from_secs(10));
-        let locked = store.lock();
-        gate.open();
-        assert!(reached);
-        assert!(locked.unwrap());
-        comparing.join().unwrap();
+/// Two computers share the vault's file, both beside the older one. What the
+/// one's keychain kept says nothing of the other's: a login that has another
+/// value there is still asked about once the file is the current one.
+#[test]
+fn what_another_computer_kept_beside_an_older_file_is_not_taken_for_ours() {
+    let elsewhere = Computer::new();
+    elsewhere.with_an_older_file();
+    drop(elsewhere.unlocked());
+    let computer = Computer::new();
+    for (from, to) in [
+        (&elsewhere.vault, &computer.vault),
+        (&elsewhere.record, &computer.record),
+    ] {
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::copy(from, to).unwrap();
+    }
+    for login in [profile("own", "newer"), profile("more", "m")] {
+        computer.keychain.put(SCOPE, &login).unwrap();
+    }
+    let store = computer.unlocked();
+    assert_eq!(names(&store.undecided()), ["own"]);
+    fs::copy(&elsewhere.vault, &computer.vault).unwrap();
+    store.accept_vault_file().unwrap();
+    for store in [store, computer.unlocked()] {
+        assert_eq!(names(&store.undecided()), ["own"]);
+        assert_eq!(password(&store, "more").as_deref(), Some("m"));
+    }
+    assert_eq!(
+        password(&computer.keychain, "own").as_deref(),
+        Some("newer")
+    );
+}
+
+/// The keychain would not give up what it kept: that is known to be the older
+/// copy, so turning the vault off asks nothing and moves the vault's there.
+#[test]
+fn a_login_the_keychain_still_kept_is_replaced_when_the_vault_is_turned_off() {
+    let computer = Computer::new();
+    computer.with_an_older_file();
+    let refusing = computer.keychain.failing(Failures {
+        deletes_after: Some(0),
+        ..Failures::default()
     });
-    fs::write(&computer.vault, newer).unwrap();
+    let store = ActiveStore::new(Box::new(refusing), &computer.vault).with_record(&computer.record);
     store.unlock(MASTER).unwrap();
-    assert_eq!(password(&store, "own").as_deref(), Some("o"));
-    assert_eq!(password(&store, "core").as_deref(), Some("new"));
+    store.put(SCOPE, &profile("own", "edited")).unwrap();
+    store.turn_off(MASTER).unwrap();
+    assert_eq!(password(&store, "own").as_deref(), Some("edited"));
 }
 
 /// Another copy turns the vault off while this one unlocks it: nothing says
