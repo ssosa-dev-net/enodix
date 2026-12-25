@@ -5,6 +5,7 @@
   // other panes stay usable. Escape is handled here, not on the window, so
   // Escape typed in another terminal reaches its device.
   import { untrack } from "svelte";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     /** The snippet being sent. */
@@ -22,9 +23,10 @@
   const values = $state(untrack(() => names.map(() => "")));
   let fields = $state<HTMLElement>();
 
-  // Take the keyboard from the terminal.
+  // Take the keyboard from the terminal. Under a dialog, or left for another
+  // tab, it has it after (`data-card-keys`, `src/lib/keys.ts`).
   $effect(() => {
-    fields?.querySelector("input")?.focus();
+    focusUncovered(fields?.querySelector("input"));
   });
 
   function onkeydown(event: KeyboardEvent) {
@@ -60,6 +62,7 @@
           id="snippet-variable-{index}"
           name="variable-{index}"
           data-variable={name}
+          data-card-keys={index === 0 ? "" : undefined}
           autocomplete="off"
           spellcheck="false"
           bind:value={values[index]}

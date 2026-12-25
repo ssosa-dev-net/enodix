@@ -7,7 +7,7 @@
   // (a dynamic one is a SOCKS5 proxy with no login).
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
-  import { focusUncovered } from "./overWindow";
+  import { giveToCard } from "./keys";
   import type { RemoteForwardDecision, RemoteForwardQuestion } from "./session";
 
   interface Props {
@@ -77,7 +77,7 @@
     if (!live || focused) return;
     focused = true;
     tick().then(() =>
-      focusUncovered(
+      giveToCard(
         card.querySelector<HTMLButtonElement>("[data-decision=doNotOpen]"),
       ),
     );

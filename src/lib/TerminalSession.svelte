@@ -97,7 +97,7 @@
     type TerminalInput,
   } from "./terminalInput";
   import { unserializedModes } from "./handover";
-  import { giveKeys } from "./keys";
+  import { cardOver, giveKeys, questionHasKeys } from "./keys";
   import { anyOver } from "./overWindow";
   import { typedLetter } from "./keyBindings";
   import { applicationKeypadKey } from "./keypad";
@@ -1274,23 +1274,30 @@
   // over it takes them. That comes a moment after the user asked (the
   // core's layout answer, say): never if the keyboard has moved since
   // (`giveKeys`, #141), so keys typed in another pane meanwhile stay there.
+  // A card that could not take them as it came, or was out of sight since,
+  // has them then (#653).
   $effect(() => {
     void focusRequest;
-    if (
+    const terminal =
       focused &&
       !prompt &&
       !hostKey &&
       !agentQuestion &&
       !remoteQuestion &&
       !addressQuestion &&
+      !vaultQuestion &&
+      !ticketQuestion &&
       !closedCard &&
       !searching &&
-      !pasteQuestion &&
-      // A question drawn by the window (closing this tab, joining) keeps
-      // the keys: this pane may become active after it took them.
-      !document.activeElement?.closest("[role=dialog]")
-    )
-      giveKeys(xterm);
+      !pasteQuestion;
+    // A question drawn by the window (closing this tab) keeps the keys:
+    // this pane may become active after it took them.
+    if (!focused || questionHasKeys(container)) return;
+    const card = cardOver(container);
+    if (!card) {
+      if (terminal) giveKeys(xterm);
+    } else if (!card.closest(".overlay")?.contains(document.activeElement))
+      giveKeys(card);
   });
 
   $effect(() => onstate?.(status));
@@ -2861,7 +2868,7 @@
             opened.resize(current);
           }
           // Opened a while after it was asked for: not over a move since.
-          if (untrack(() => focused)) giveKeys(terminal);
+          if (untrack(() => focused)) giveKeys(cardOver(container) ?? terminal);
         },
         (error) => {
           unsent = [];

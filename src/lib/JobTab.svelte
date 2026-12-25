@@ -49,6 +49,7 @@
   import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
+  import { focusUncovered } from "./overWindow";
   import { preferences } from "./preferences.svelte";
   import { visible } from "./visible";
   import SaveJobForm from "./SaveJobForm.svelte";
@@ -267,7 +268,7 @@
   let firstInput = $state<HTMLElement>();
   $effect(() => {
     void step;
-    firstInput?.focus();
+    focusUncovered(firstInput);
   });
 
   async function attempt(action: () => Promise<void>) {

@@ -62,7 +62,13 @@
     type SavedTab,
     type TabId,
   } from "./lib/layout";
-  import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
+  import {
+    askForKeys,
+    giveToWaitingCard,
+    givingKeys,
+    keyMark,
+    keysAsked,
+  } from "./lib/keys";
   import { PaneRects, sessionWindowSize } from "./lib/paneRects.svelte";
   import {
     joinConfirmations,
@@ -449,6 +455,8 @@
     }
     if (changed.created !== null) prepare?.(changed.created);
     adopt(changed.layout);
+    // Also if the layout stays as it is: a click on the active tab.
+    void tick().then(cardTakesKeys);
   }
 
   const panes = $derived(layout ? panesOf(layout.root) : []);
@@ -536,6 +544,17 @@
     void layout;
     untrack(followKeys);
   });
+  $effect(() => {
+    // Where the panes are is known a moment after the layout.
+    void [layout, focusRequest, rects];
+    cardTakesKeys();
+  });
+
+  /** A card that waits in the view of the active pane has the keys (#653),
+   * unless an edit on its way is about to change which pane that is. */
+  function cardTakesKeys() {
+    if (pendingEdits === 0) giveToWaitingCard();
+  }
   const activeTab = $derived(activePane?.active ?? null);
 
   /** Drops the sessions of tabs no longer in the layout. */
@@ -1526,7 +1545,8 @@
           onfocusin={() => {
             if (
               place &&
-              (place.pane !== layout?.activePane || pendingEdits > 0)
+              (place.pane !== layout?.activePane ||
+                (pendingEdits > 0 && !givingKeys()))
             )
               void edit(
                 { kind: "activatePane", pane: place.pane },
