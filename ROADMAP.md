@@ -93,6 +93,23 @@ These need hardware, devices or setups the project does not have.
   ([#154](https://github.com/ssosa-dev-net/enodix/issues/154)).
 - A NETCONF and RESTCONF client: scripts reach those ports through tunnels
   with the Python libraries engineers already use.
+- Remote desktops (RDP, VNC) and a built-in X server: they are for servers,
+  not for network devices.
+- X11 forwarding, for 1.0
+  ([#126](https://github.com/ssosa-dev-net/enodix/issues/126)): network
+  devices rarely need it, and it opens a way from the device to this
+  computer's screen and keyboard. If it ever comes, it is off by default and
+  asks on this computer first.
+- A FIPS mode: the cryptography comes from `ring` and the RustCrypto
+  packages, and we know of no validated module among them.
+- Importing from Termius
+  ([#141](https://github.com/ssosa-dev-net/enodix/issues/141)): its
+  app documents no way to export hosts, and its command line tool, which has
+  one, is no longer maintained.
+
+What this means for somebody who moves from SecureCRT, MobaXterm, PuTTY or
+Termius is in
+[Coming from another client](docs/guide/coming-from-another-client.md).
 
 ## Known limits
 

@@ -2244,5 +2244,7 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   names them; a device that names its address differently than it was asked
   has its connections refused. Remote forwards to a Unix socket and remote
   SOCKS (`ssh -R port` alone) are not supported.
+- X11 forwarding is not supported, and not planned for 1.0
+  ([Coming from another client](coming-from-another-client.md)).
 - Session windows have been checked on Windows; on Linux they are built but
   not yet tried on a desktop.
