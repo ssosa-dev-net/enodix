@@ -3,12 +3,15 @@ import { mount } from "svelte";
 import "@fontsource-variable/inter/wght.css";
 import "@xterm/xterm/css/xterm.css";
 import "./app.css";
+import { noPageMenu } from "./lib/pageMenu";
 import { showSmokeBanner } from "./lib/smokeRun";
 import { detachedView, isSessionWindow } from "./lib/windows";
 import { noWritingSuggestions } from "./lib/writingSuggestions";
 
 // Before anything is drawn: Edge's writing suggestions off in every field.
 noWritingSuggestions();
+// Nor the engine's own menu, whose Reload ends every session (#543).
+noPageMenu();
 
 const target = document.getElementById("app")!;
 // A detached window shows one run (#77) or one host's config history

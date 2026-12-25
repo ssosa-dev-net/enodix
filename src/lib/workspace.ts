@@ -771,7 +771,12 @@ export interface ListedPlatform {
   source: "builtIn" | "changed" | "workspace";
   /** Why a pattern cannot be used; such a definition is not used. */
   error: string | null;
+  /** Built in, but written from the manuals: tried on no real device (#86). */
+  unverified?: boolean;
 }
+
+/** What a chooser says about such a platform. */
+export const UNVERIFIED = "not verified on a real device";
 
 /**
  * A named piece of text to send to a session. Its text is a template:

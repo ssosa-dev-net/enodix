@@ -662,7 +662,9 @@ of the other names shown:
 
 Click the **Platform definitions** button in the toolbar of the Hosts
 view. The tab lists every definition, marked as built in, changed or your
-own. **Edit** changes one, **New platform…** adds your own, **Reset** puts a
+own. One that no real device has been tried with yet, only the vendor's
+manuals (`nxos` so far), says **not verified on a real device** there and
+where you choose a host's platform. **Edit** changes one, **New platform…** adds your own, **Reset** puts a
 changed built-in one back, and **Delete** removes one of yours. If a pattern
 cannot be used, the definition stays listed with the reason, and no host uses
 it until you fix it.
