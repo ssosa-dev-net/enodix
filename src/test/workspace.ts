@@ -18,6 +18,7 @@ export function workspaceView(
     tree: {
       name: root.split("/").pop(),
       path: "",
+      settings: {},
       folders: [],
       hosts: hosts.map((host) => ({ name: host.id, settings: {}, ...host })),
     },
