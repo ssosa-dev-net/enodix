@@ -668,8 +668,13 @@ async fn session_logs_required_refuses_a_session_whose_log_cannot_be_written() {
     output_until_closed(&mut events, SOON).await;
     assert!(the_log(&root).contains("exit"));
 
-    // And not any more.
-    fs::rename(&root, temp.path().join("moved")).unwrap();
+    // And not any more. Windows moves no folder while a file in it is open,
+    // and the log may still be closing.
+    let deadline = std::time::Instant::now() + SOON;
+    while let Err(error) = fs::rename(&root, temp.path().join("moved")) {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     fs::write(&root, "not a folder").unwrap();
     let mut events = manager.reconnect(id, SIZE).unwrap();
     let reason = settled(&mut events).await.unwrap_err();
@@ -728,13 +733,30 @@ async fn session_logs_required_leaves_local_shells_and_files_alone() {
         folder: None,
         environment: Vec::new(),
     };
-    let (_id, mut events) = manager.open(SessionTarget::Local(shell), SIZE);
+    let (id, mut events) = manager.open(SessionTarget::Local(shell), SIZE);
     let _ = settled(&mut events).await;
-    let deadline = std::time::Instant::now() + SOON;
-    while !mark.exists() {
-        assert!(std::time::Instant::now() < deadline, "it was not started");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Windows asks the terminal where the cursor is, and holds the program
+    // until it is answered (`local_session_windows.rs`).
+    let mut asked = Vec::new();
+    let started = async {
+        while !mark.exists() {
+            tokio::select! {
+                Some(event) = events.next() => {
+                    if let SessionEvent::Output(bytes) = event {
+                        events.acknowledge(bytes.len());
+                        asked.extend_from_slice(&bytes);
+                    }
+                    if asked.windows(4).any(|part| part == b"\x1b[6n") {
+                        asked.clear();
+                        manager.write(id, b"\x1b[1;1R".to_vec()).unwrap();
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    };
+    let in_time = tokio::time::timeout(SOON, started).await;
+    assert!(in_time.is_ok(), "it was not started");
 
     let device = TestSshServer::start().await;
     device.serve_sftp(temp.path());
