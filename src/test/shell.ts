@@ -114,6 +114,10 @@ export function sessionEvents(channels: SessionChannels) {
     connected() {
       channels.onState.onmessage({ state: "connected" });
     },
+    /** A connection's first state. */
+    connecting() {
+      channels.onState.onmessage({ state: "connecting" });
+    },
     /** Still connecting, waiting for `waiting`, or no longer waiting
      * (`null`) (#413). */
     waiting(waiting: string | null) {

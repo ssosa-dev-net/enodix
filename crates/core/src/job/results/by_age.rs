@@ -85,8 +85,13 @@ impl RunStore {
                             done.failed.push(error.to_string());
                         }
                     }
-                    // Deleted or started meanwhile.
-                    Err(ResultsError::NoSuchRun(_) | ResultsError::Running(_)) => {}
+                    // Deleted, started or copied meanwhile: the last goes the
+                    // next time.
+                    Err(
+                        ResultsError::NoSuchRun(_)
+                        | ResultsError::Running(_)
+                        | ResultsError::BeingCopied(_),
+                    ) => {}
                     Err(error) => done.failed.push(error.to_string()),
                 }
             }

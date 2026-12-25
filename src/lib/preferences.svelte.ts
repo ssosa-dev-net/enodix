@@ -12,6 +12,7 @@ import {
   type ColorScheme,
 } from "./colorSchemes";
 
+import { doneWithin } from "./hostSaves";
 import type { KeyAction, ResolvedKey } from "./keyBindings";
 
 export type { ColorScheme };
@@ -252,6 +253,14 @@ export async function loadReservedKeys() {
   } catch {
     // Without the list the core still refuses these keys when saving.
   }
+}
+
+/** Resolves once every change made here so far is saved, or refused; with
+ * `atMost`, after that many milliseconds at the latest. A change shows at
+ * once, but the core goes by it once it is saved, which on a slow disk takes
+ * a while (#494): what the core does by a preference waits for this first. */
+export function preferencesSaved(atMost?: number): Promise<void> {
+  return doneWithin(queue, atMost);
 }
 
 export function loadPreferences() {

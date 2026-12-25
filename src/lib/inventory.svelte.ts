@@ -19,6 +19,7 @@ import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { keyMark } from "./keys";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
+import { hostSavesDone, queueSave } from "./hostSaves";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -1079,41 +1080,46 @@ export function workspaceChanged(workspace: WorkspaceView) {
   }
 }
 
-/** The edits outside a dialog that run now. */
+/** The edits [`inDialog`] and [`attempt`] run now. */
 const attempts = new Set<Promise<void>>();
 let failed = 0;
 
-/** Runs an edit outside a dialog, showing a failure in the panel. */
-async function attempt(edit: () => Promise<void>) {
+/** Runs a dialog's edit and answers why it failed, or null: the dialog shows
+ * it, or the panel if that was closed meanwhile. */
+async function inDialog(edit: () => Promise<void>): Promise<string | null> {
   const run = edit();
   attempts.add(run);
   try {
     await run;
+    return null;
   } catch (error) {
     failed += 1;
-    inventory.editError = String(error);
+    return String(error);
   } finally {
     attempts.delete(run);
   }
 }
 
-/** How many edits have failed so far, each shown in the panel. */
+/** Runs an edit outside a dialog, showing a failure in the panel. */
+async function attempt(edit: () => Promise<void>) {
+  const error = await inDialog(edit);
+  if (error !== null) inventory.editError = error;
+}
+
+/** How many edits have failed so far, each shown in its dialog or in the
+ * panel. The main window, being closed, stays open for one that fails while
+ * it waits. */
 export const failedEdits = () => failed;
 
-/** Ends with the edits outside a dialog made so far, those that wait for
- * another one too. */
+/** Ends with the edits made so far, those that wait for another one too. */
 export const editsEnded = (): Promise<unknown> =>
-  Promise.allSettled([saving, ...attempts]);
+  Promise.allSettled([hostSavesDone(), ...attempts]);
 
-/** Runs a dialog's edit: a failure is shown in the dialog. */
-async function inDialog(edit: () => Promise<void>): Promise<string | null> {
-  try {
-    await edit();
-    return null;
-  } catch (error) {
-    return String(error);
-  }
-}
+/** [`attempt`] and [`inDialog`] for an edit queued with the host saves. */
+const attemptQueued = (edit: () => Promise<void>) =>
+  queueSave(() => attempt(edit));
+const inDialogQueued = (edit: () => Promise<void>) =>
+  queueSave(() => inDialog(edit));
 
 /** Something at `from` now lives at `to`: keep the selection and expansion. */
 function moved(from: string, to: string) {
@@ -1268,7 +1274,7 @@ async function moveItem(workspace: WorkspaceRoot, item: Item, folder: string) {
 
 /** Renames without a dialog (from the side panel). */
 export function renameTo(workspace: WorkspaceRoot, item: Item, name: string) {
-  return attempt(() => renameItem(workspace, item, name));
+  return attemptQueued(() => renameItem(workspace, item, name));
 }
 
 export function rename(item: Item) {
@@ -1277,14 +1283,15 @@ export function rename(item: Item) {
     title: item.kind === "host" ? "Rename host" : "Rename folder",
     fields: [{ name: "name", label: "Name", value: itemName(item) }],
     confirm: "Rename",
-    onconfirm: ({ name }) => inDialog(() => renameItem(workspace, item, name)),
+    onconfirm: ({ name }) =>
+      inDialogQueued(() => renameItem(workspace, item, name)),
   };
 }
 
 /** Moves an item into a folder (drag and drop, or the move dialog). */
 export function moveInto(item: Item, folder: string) {
   const workspace = workspaceHere();
-  return attempt(() => moveItem(workspace, item, folder));
+  return attemptQueued(() => moveItem(workspace, item, folder));
 }
 
 /** Whether `item` may be dropped into the folder at `folder`. */
@@ -1319,7 +1326,7 @@ export function move(item: Item) {
     ],
     confirm: "Move",
     onconfirm: ({ folder }) =>
-      inDialog(() => moveItem(workspace, item, folder)),
+      inDialogQueued(() => moveItem(workspace, item, folder)),
   };
 }
 
@@ -1337,15 +1344,26 @@ function afterDelete(path: string) {
 const WHERE_DELETED_GOES =
   "It goes to the recycle bin where that is possible; otherwise it cannot be brought back.";
 
+/** What `find` gives of the open workspace, to delete it as it was shown;
+ * null: nothing. The user's own saves still on their way count as shown:
+ * they are written before the delete. */
+function asShown<T>(find: (tree: Folder) => T | null): Promise<T> | null {
+  const workspace = workspaceHere();
+  const look = () => {
+    const here = inventory.workspace;
+    if (!here || here.root !== workspace) return null;
+    return $state.snapshot(find(here.tree)) as T | null;
+  };
+  const now = look();
+  return now && hostSavesDone().then(() => look() ?? now);
+}
+
 export function remove(item: Item) {
   const workspace = workspaceHere();
   const name = itemName(item);
-  const tree = inventory.workspace?.tree;
-  if (!tree) return;
   if (item.kind === "host") {
-    const host = api.findHost(tree, item.id);
-    if (!host) return;
-    const shown = $state.snapshot(host);
+    const shown = asShown((tree) => api.findHost(tree, item.id) ?? null);
+    if (!shown) return;
     inventory.dialog = {
       title: "Delete host",
       message: `Delete ${name} and its file ${item.id}? ${WHERE_DELETED_GOES}`,
@@ -1353,58 +1371,75 @@ export function remove(item: Item) {
       confirm: "Delete",
       danger: true,
       onconfirm: () =>
-        inDialog(async () => {
-          apply(await api.deleteHost(workspace, shown));
+        inDialogQueued(async () => {
+          apply(await api.deleteHost(workspace, await shown));
           afterDelete(item.id);
         }),
     };
     return;
   }
-  const folder = api.findFolder(tree, item.path);
-  if (!folder) return;
-  const shown = $state.snapshot(folder);
-  /** Deletes the folder, or gives the question to ask first. */
+  const shown = asShown((tree) => api.findFolder(tree, item.path) ?? null);
+  if (!shown) return;
+  const notDeleted = (holds: string) =>
+    (inventory.editError = `${name} was not deleted: ${holds}. Delete it again to say that everything in it may go.`);
+  /** Deletes the folder, or says what it holds and the question to ask
+   * first. */
   const deleted = async (
     confirmed: api.FolderContents | null,
-  ): Promise<DialogRequest | null> => {
-    const answer = await api.deleteFolder(workspace, shown, confirmed);
+  ): Promise<{ holds: string; question: DialogRequest } | null> => {
+    const answer = await api.deleteFolder(workspace, await shown, confirmed);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
       afterDelete(item.path);
       return null;
     }
-    const { contents, holds } = answer;
+    // The window, being closed, stays open for what is said or asked now.
+    failed += 1;
+    const { contents } = answer;
+    const holds = `${confirmed ? "it now holds" : "it holds"} ${answer.holds}`;
     const files = contents.files === 1 ? "1 file" : `${contents.files} files`;
-    return {
+    const question: DialogRequest = {
       title: "Delete folder",
-      message: `${name} ${confirmed ? "changed meanwhile: it now holds" : "holds"} ${holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
+      message: `${name} ${confirmed ? `changed meanwhile: ${holds}` : `holds ${answer.holds}`}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
       fields: [],
       confirm: `Delete ${files}`,
       danger: true,
-      onconfirm: () =>
-        inDialog(async () => {
+      onconfirm: () => {
+        const dialog = inventory.dialog;
+        return inDialogQueued(async () => {
           // It holds something else by now: asked about again.
           const again = await deleted(contents);
+          if (!again) return;
+          // Closed before it was answered: said, since they agreed to it.
+          if (inventory.dialog !== dialog) notDeleted(again.holds);
           // Not on its red button: a second press by reflex was for the
           // question before (#628).
-          if (again) thenAsk({ ...again, asked });
-        }),
+          else thenAsk(dialog, { ...again.question, asked });
+        });
+      },
     };
+    return { holds, question };
   };
   // An empty folder goes at once; one with files in it asks first, hosts or
   // not: the tree does not show them all (#516).
   const asked = keyMark();
-  attempt(async () => {
-    const question = await deleted(null);
-    if (question) inventory.dialog = { ...question, asked };
+  void attemptQueued(async () => {
+    const left = await deleted(null);
+    if (!left) return;
+    // On a slow file server another dialog may be open by now: what is
+    // typed there stays.
+    if (inventory.dialog) notDeleted(left.holds);
+    else inventory.dialog = { ...left.question, asked };
   });
 }
 
 // --- Acting on several hosts at once (#147) ---
 
-/** Shows `request` once the dialog now open has closed itself (a dialog
- * that answers null closes after it answers, which would close this one). */
-function thenAsk(request: DialogRequest) {
+/** Shows `request` once the dialog `asked` has closed itself (a dialog
+ * that answers null closes after it answers, which would close this one).
+ * Not if the user closed it before it answered: they left it there. */
+function thenAsk(asked: DialogRequest | null, request: DialogRequest) {
+  if (inventory.dialog !== asked) return;
   setTimeout(() => (inventory.dialog = request), 0);
 }
 
@@ -1420,11 +1455,12 @@ function countOf(count: number): string {
 }
 
 /** Says which hosts an action did not do, in the Hosts view's error. */
-function reportFailures(what: string, failed: api.HostFailure[]) {
-  if (failed.length === 0) return;
+function reportFailures(what: string, hosts: api.HostFailure[]) {
+  if (hosts.length === 0) return;
+  failed += 1;
   inventory.editError =
-    `${what} for ${failed.length} of the hosts: ` +
-    failed.map((each) => `${each.host} (${each.reason})`).join("; ");
+    `${what} for ${hosts.length} of the hosts: ` +
+    hosts.map((each) => `${each.host} (${each.reason})`).join("; ");
 }
 
 /**
@@ -1438,6 +1474,7 @@ export async function connectHosts(
   open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
   const workspace = workspaceHere();
+  const dialog = inventory.dialog;
   const asked = keyMark();
   let plan: api.ConnectPlan;
   try {
@@ -1451,6 +1488,13 @@ export async function connectHosts(
       selection.kind === "folder"
         ? "There are no hosts in this folder to connect to."
         : "None of the selected hosts is in the workspace any more.";
+    return;
+  }
+  // An edit made before it can take a while on a slow file server: a dialog
+  // opened meanwhile stays, and its next key answers no question here.
+  const asks = plan.asksForCount || plan.production.length > 0;
+  if (asks && inventory.dialog !== dialog && inventory.dialog) {
+    inventory.editError = `Nothing was connected: another question was open when it was time to ask about ${countOf(plan.hosts.length)}. Connect again.`;
     return;
   }
   const go = async () => {
@@ -1573,6 +1617,7 @@ export function editSettingOf(ids: string[]) {
     confirm: "Review the files",
     onconfirm: ({ setting, value }) =>
       inDialog(async () => {
+        const asked = inventory.dialog;
         const held = heldSetting(setting);
         if (held) throw new Error(`${held.note}. It cannot be changed here.`);
         const edit: api.SettingEdit = {
@@ -1590,7 +1635,7 @@ export function editSettingOf(ids: string[]) {
           edit.setting;
         const files = plan.willChange.length === 1 ? "file" : "files";
         const untouched = plan.unchanged.length;
-        thenAsk({
+        thenAsk(asked, {
           title: `Write ${label} to ${plan.willChange.length} ${files}`,
           message:
             (edit.value === null
@@ -1603,7 +1648,7 @@ export function editSettingOf(ids: string[]) {
           fields: [],
           confirm: `Write ${plan.willChange.length} ${files}`,
           onconfirm: () =>
-            inDialog(async () => {
+            inDialogQueued(async () => {
               const written = apply(
                 await api.writeSetting(workspace, ids, edit),
               );
@@ -1633,7 +1678,7 @@ export function moveHostsOf(ids: string[]) {
     ],
     confirm: "Move",
     onconfirm: ({ folder }) =>
-      inDialog(async () => {
+      inDialogQueued(async () => {
         const selected = inventory.several;
         const relocation = await api.moveHosts(workspace, ids, folder);
         apply(relocation);
@@ -1670,14 +1715,13 @@ export function moveHostsOf(ids: string[]) {
 export function removeHostsOf(ids: string[]) {
   const workspace = workspaceHere();
   const count = countOf(ids.length);
-  const wanted = new Set(ids);
-  const shown = inventory.workspace
-    ? $state.snapshot(
-        api
-          .allHosts(inventory.workspace.tree)
-          .filter((host) => wanted.has(host.id)),
-      )
-    : [];
+  let listed = new Map<string, Host>();
+  const shown = asShown((tree) => {
+    const before = listed;
+    listed = new Map(api.allHosts(tree).map((host) => [host.id, host]));
+    // One renamed meanwhile is sent as it was: the core says it is gone.
+    return ids.flatMap((id) => listed.get(id) ?? before.get(id) ?? []);
+  });
   inventory.dialog = {
     title: `Delete ${count}`,
     message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
@@ -1686,17 +1730,14 @@ export function removeHostsOf(ids: string[]) {
     confirm: `Delete ${count}`,
     danger: true,
     onconfirm: () =>
-      inDialog(async () => {
-        const answer = apply(await api.deleteHosts(workspace, shown));
+      inDialogQueued(async () => {
+        const hosts = (await shown) ?? [];
+        const answer = apply(await api.deleteHosts(workspace, hosts));
         clearSelection();
         reportFailures("The files could not be deleted", answer.failed);
       }),
   };
 }
-
-// Host saves run one after another, each on the host as the last one left
-// it, so a quick second edit never sends a copy that undoes the first.
-let saving: Promise<void> = Promise.resolve();
 
 /** The tree of the workspace at `workspace`, to save `what` of it: throws
  * while another is open, whose host of that id is another device (#518). */
@@ -1716,7 +1757,7 @@ export function saveHost(
   id: string,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
@@ -1726,8 +1767,18 @@ export function saveHost(
       apply(await api.saveHost(workspace, current, { ...current, ...changed }));
     }),
   );
-  return saving;
 }
+
+/** Queues an edit of the host editor with the host saves and answers why it
+ * failed, or null. That is no failed edit (`failedEdits`): what was typed is
+ * still there unsaved, so closing the window asks about it. */
+const orSay = (edit: () => Promise<void>): Promise<string | null> =>
+  queueSave(() =>
+    edit().then(
+      () => null,
+      (error) => String(error),
+    ),
+  );
 
 /**
  * Saves some fields of the host `id` as `saveHost` does, queued with the
@@ -1740,22 +1791,14 @@ export function saveHostOrSay(
   id: string,
   changes: (current: Host) => Partial<Host> | null,
 ): Promise<string | null> {
-  let failure: string | null = null;
-  saving = saving.then(async () => {
-    try {
-      const found = api.findHost(treeOf(workspace, id), id);
-      if (!found) throw new Error(`${id} is no longer in the workspace`);
-      const current = $state.snapshot(found);
-      const changed = changes(current);
-      if (changed)
-        apply(
-          await api.saveHost(workspace, current, { ...current, ...changed }),
-        );
-    } catch (error) {
-      failure = String(error);
-    }
+  return orSay(async () => {
+    const found = api.findHost(treeOf(workspace, id), id);
+    if (!found) throw new Error(`${id} is no longer in the workspace`);
+    const current = $state.snapshot(found);
+    const changed = changes(current);
+    if (changed)
+      apply(await api.saveHost(workspace, current, { ...current, ...changed }));
   });
-  return saving.then(() => failure);
 }
 
 /** Renames the host `id`, answering why it failed (or null). */
@@ -1764,12 +1807,7 @@ export function renameHostOrSay(
   id: string,
   name: string,
 ) {
-  // Queued with the saves, so that none writes the host's old path.
-  const run = saving.then(() =>
-    inDialog(() => renameItem(workspace, { kind: "host", id }, name)),
-  );
-  saving = run.then(() => undefined);
-  return run;
+  return orSay(() => renameItem(workspace, { kind: "host", id }, name));
 }
 
 /** Saves the description of the folder at `path` over `shown`. The answer:
@@ -1781,7 +1819,7 @@ export async function setFolderDescription(
   description: string,
 ): Promise<boolean | api.ChangedOnDisk> {
   let saved: boolean | api.ChangedOnDisk = false;
-  await attempt(async () => {
+  await attemptQueued(async () => {
     try {
       apply(
         await api.setFolderDescription(workspace, path, shown, description),
@@ -1804,7 +1842,7 @@ export function saveFolderSettings(
   path: string,
   change: (current: Settings) => Settings,
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
@@ -1814,7 +1852,6 @@ export function saveFolderSettings(
       );
     }),
   );
-  return saving;
 }
 
 /** Saves the tags of the folder at `path`, as a function of its last tags. */
@@ -1823,7 +1860,7 @@ export function setFolderTags(
   path: string,
   change: (current: string[]) => string[],
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
@@ -1831,7 +1868,6 @@ export function setFolderTags(
       apply(await api.setFolderTags(workspace, path, shown, change(shown)));
     }),
   );
-  return saving;
 }
 
 /**

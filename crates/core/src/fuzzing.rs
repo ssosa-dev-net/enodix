@@ -1,6 +1,6 @@
-//! What the fuzz targets run (`fuzz/`, #500): each parser of bytes that a
-//! device sends, driven by bytes that a fuzzer makes up, with the rules it
-//! must keep whatever comes.
+//! What the fuzz targets run (`fuzz/`, #500, #601): each parser of bytes that
+//! a device, a proxy or a file from elsewhere brings, driven by bytes that a
+//! fuzzer makes up, with the rules it must keep whatever comes.
 //!
 //! Compiled for the fuzzer (`cfg(fuzzing)`, which `cargo fuzz` sets) and for
 //! this crate's own tests, never into the app. The parsers are private, so
@@ -18,7 +18,12 @@
 //! noticed there after a minute.
 
 use std::borrow::Cow;
+use std::io;
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Telnet options, subnegotiations and data, and a session's own requests
 /// between them.
@@ -50,6 +55,46 @@ pub fn sftp(data: &[u8]) {
 /// Terminal output turned into the text of a session log.
 pub fn log_text(data: &[u8]) {
     crate::logging::fuzzed::log_text(data);
+}
+
+/// What a SOCKS5 or HTTP proxy answers.
+pub fn proxy(data: &[u8]) {
+    crate::session::fuzzed::proxy(data);
+}
+
+/// A device's requests to the TFTP server, and the packets of its transfers.
+/// `folder` is the driver's own, empty when it is first given: what is made
+/// in it then serves every later run.
+pub fn tftp(data: &[u8], folder: &Path) {
+    crate::serve::fuzzed::tftp(data, folder);
+}
+
+/// A device's commands to the FTP server. `folder` as for [`tftp`].
+pub fn ftp(data: &[u8], folder: &Path) {
+    crate::serve::fuzzed::ftp(data, folder);
+}
+
+/// The YAML of a workspace file, and an edit of it saved in place.
+pub fn yaml(data: &[u8]) {
+    crate::workspace::fuzzed::yaml(data);
+}
+
+/// A workspace folder: its files read, what the app makes of them, and a
+/// save. `folder` is empty, the driver's own, and is empty again after.
+pub fn workspace(data: &[u8], folder: &Path) {
+    crate::workspace::fuzzed::workspace(data, folder);
+}
+
+/// A file given to an importer, imported into a workspace. `folder` as for
+/// [`workspace`].
+pub fn import(data: &[u8], folder: &Path) {
+    crate::import::fuzzed::import(data, folder);
+}
+
+/// The known host keys and the trusted certificates. `folder` as for
+/// [`workspace`].
+pub fn known_hosts(data: &[u8], folder: &Path) {
+    crate::known_hosts::fuzzed::known_hosts(data, folder);
 }
 
 /// `bytes` in pieces, for a parser that must not mind how they were cut: one
@@ -114,6 +159,57 @@ impl<'a> Script<'a> {
     }
 }
 
+/// The other end of a connection: what it says, `piece` bytes at a time and
+/// then no more, and what it was sent.
+pub(crate) struct OtherEnd<'a> {
+    pub(crate) says: &'a [u8],
+    pub(crate) piece: usize,
+    pub(crate) sent: Vec<u8>,
+}
+
+impl<'a> OtherEnd<'a> {
+    pub(crate) fn new(says: &'a [u8], piece: usize) -> Self {
+        Self {
+            says,
+            piece,
+            sent: Vec::new(),
+        }
+    }
+}
+
+impl AsyncRead for OtherEnd<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let count = self.piece.min(self.says.len()).min(buffer.remaining());
+        let (said, rest) = self.says.split_at(count);
+        buffer.put_slice(said);
+        self.says = rest;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for OtherEnd<'_> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.sent.extend_from_slice(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -125,9 +221,13 @@ mod tests {
     /// is far more than a busy machine makes of that.
     const SLOWEST: Duration = Duration::from_secs(60);
 
-    /// Runs every seed of `target`, and every start of a short one: a device
-    /// can stop at any byte.
+    /// Runs every seed of `target`, and its first starts: a device can stop at
+    /// any byte.
     fn replay(target: &str, run: impl Fn(&[u8])) {
+        replay_with_starts(target, 64, run);
+    }
+
+    fn replay_with_starts(target: &str, starts: usize, run: impl Fn(&[u8])) {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fuzz/seeds")
             .join(target);
@@ -145,7 +245,7 @@ mod tests {
             run(&data);
             let took = started.elapsed();
             assert!(took < SLOWEST, "{took:?}");
-            for end in (0..data.len()).take(64) {
+            for end in (0..data.len()).take(starts) {
                 run(&data[..end]);
             }
         }
@@ -154,6 +254,13 @@ mod tests {
     fn replay_in_a_folder(target: &str, run: impl Fn(&[u8], &Path)) {
         let folder = tempfile::tempdir().unwrap();
         replay(target, |data| run(data, folder.path()));
+    }
+
+    /// Of files that somebody else wrote: whole ones, as reading a workspace
+    /// takes longer than the rest of a driver.
+    fn replay_files(target: &str, run: impl Fn(&[u8], &Path)) {
+        let folder = tempfile::tempdir().unwrap();
+        replay_with_starts(target, 1, |data| run(data, folder.path()));
     }
 
     #[test]
@@ -184,5 +291,40 @@ mod tests {
     #[test]
     fn log_text_seeds() {
         replay("log_text", log_text);
+    }
+
+    #[test]
+    fn proxy_seeds() {
+        replay("proxy", proxy);
+    }
+
+    #[test]
+    fn tftp_seeds() {
+        replay_in_a_folder("tftp", tftp);
+    }
+
+    #[test]
+    fn ftp_seeds() {
+        replay_in_a_folder("ftp", ftp);
+    }
+
+    #[test]
+    fn yaml_seeds() {
+        replay("yaml", yaml);
+    }
+
+    #[test]
+    fn workspace_seeds() {
+        replay_files("workspace", workspace);
+    }
+
+    #[test]
+    fn import_seeds() {
+        replay_files("import", import);
+    }
+
+    #[test]
+    fn known_hosts_seeds() {
+        replay_in_a_folder("known_hosts", known_hosts);
     }
 }

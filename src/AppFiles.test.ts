@@ -8,6 +8,7 @@ import { setActiveTransfers } from "./lib/fileTransfers.svelte";
 import { renameTo, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { fakeShell, settle, type FakeShell } from "./test/shell";
+import { checkWaitingLogins, twoFilesTabs } from "./test/twoFilesTabs";
 import { rootAt, workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
@@ -144,4 +145,21 @@ test("the question stays while its Files tab does", async () => {
   await renameToTheDeletedOne();
 
   expect(question()?.textContent).toContain("r2");
+});
+
+test("a login question that waits in a Files tab has the keyboard once you go there (#653)", async () => {
+  shell.answer("files_open", () => shell.called("files_open").length);
+  shell.answer("host_login", () => ({
+    kind: "profile",
+    profile: "lab",
+    username: "admin",
+  }));
+  shown = mount(App, { target: document.body });
+  await settle();
+  setWorkspace(workspace(1, ["r1", "r2"]));
+  await settle();
+  await shell.emit("layout-changed", twoFilesTabs(2, 2));
+  await settle();
+  flushSync();
+  await checkWaitingLogins(shell);
 });

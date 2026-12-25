@@ -595,7 +595,9 @@ impl Ledger {
             | Entry::JobNotRun { .. }
             | Entry::RunDeleted { .. }
             | Entry::Action { .. }
-            | Entry::Approval { .. } => return Ok(()),
+            | Entry::Approval { .. }
+            | Entry::LoginBackup { .. }
+            | Entry::FileChange { .. } => return Ok(()),
         };
         // One that does not say it well happened right after the one before.
         let before = self.events.last().map(|event| event.when);

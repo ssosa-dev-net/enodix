@@ -396,6 +396,66 @@ fn the_file_uses_the_openssh_format_and_keeps_lines_it_does_not_change() {
     );
 }
 
+/// Remembering a key takes the host's old entries out of their lines. What
+/// is left of a line never comes to say what it did not say before (#601).
+#[test]
+fn remembering_a_host_gives_nothing_else_a_meaning_it_did_not_have() {
+    let (key, other) = (random_key(), random_key());
+    let text = other.to_openssh().unwrap();
+    for line in [
+        "r1.lab, r2.lab",
+        "r1.lab,\tr2.lab",
+        "r1.lab,\u{feff}r2.lab",
+        "r1.lab,,\u{feff},#, r2.lab",
+        "r1.lab,@cert-authority *",
+        "r1.lab,@revoked *",
+        "r1.lab,#",
+        " \u{feff}\u{feff} r3.lab",
+    ] {
+        let data = TempDir::new().unwrap();
+        std::fs::write(data.path().join(FILE_NAME), format!("{line} {text}\n")).unwrap();
+        let known_hosts = KnownHosts::in_data_folder(data.path());
+        let said = |host: &str| {
+            (
+                known_hosts.check(host, 22, &other).unwrap(),
+                known_hosts.certificate_authorities(host, 22).unwrap(),
+                known_hosts.revoked(host, 22).unwrap(),
+            )
+        };
+        let before = ["r2.lab", "r3.lab", "x.lab"].map(said);
+        // The key of a line that says more than its hosts cannot be read.
+        for _ in 0..2 {
+            known_hosts.remember("r1.lab", 22, &key).unwrap();
+            assert_eq!(["r2.lab", "r3.lab", "x.lab"].map(said), before, "{line:?}");
+        }
+        assert_eq!(
+            known_hosts.check("r1.lab", 22, &key),
+            Ok(HostKeyStatus::Trusted),
+            "{line:?}"
+        );
+    }
+}
+
+/// The hosts that share the line of a host that is remembered stay.
+#[test]
+fn the_other_hosts_of_a_line_keep_their_key_whatever_is_between_them() {
+    let (key, other) = (random_key(), random_key());
+    let data = TempDir::new().unwrap();
+    std::fs::write(
+        data.path().join(FILE_NAME),
+        format!("r1.lab,,#,r2.lab,r3.lab {}\n", other.to_openssh().unwrap()),
+    )
+    .unwrap();
+    let known_hosts = KnownHosts::in_data_folder(data.path());
+    known_hosts.remember("r1.lab", 22, &key).unwrap();
+    for host in ["r2.lab", "r3.lab"] {
+        assert_eq!(
+            known_hosts.check(host, 22, &other),
+            Ok(HostKeyStatus::Trusted)
+        );
+    }
+}
+
 /// A host name that cannot be one entry of the file (a comma would make the
 /// line name two hosts, so trusting a key for `core1,x` would trust it for
 /// `core1` too) is refused, and nothing is trusted for either name.

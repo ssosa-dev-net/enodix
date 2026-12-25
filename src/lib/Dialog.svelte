@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from "svelte";
+  import { onDestroy, onMount, tick, untrack } from "svelte";
   import type { DialogRequest } from "./inventory.svelte";
   import { keyMark, keysFree } from "./keys";
   import { covered, overWindow } from "./overWindow";
@@ -7,9 +7,12 @@
   interface Props {
     request: DialogRequest;
     onclose: () => void;
+    /** It was closed while its edit was under way (#494), which failed: the
+     * dialog can no longer say so. */
+    onfailedlater?: (error: string) => void;
   }
 
-  let { request, onclose }: Props = $props();
+  let { request, onclose, onfailedlater }: Props = $props();
 
   // The form's own copy of the values, filled from the request once (a new
   // request mounts a new dialog).
@@ -22,6 +25,12 @@
   );
   let error = $state<string | null>(null);
   let busy = $state(false);
+
+  // On a slow file server an edit takes a while, and the dialog need not
+  // stay in front of the window until then. Another one may be open by the
+  // time it is done.
+  let closed = false;
+  onDestroy(() => (closed = true));
 
   let form: HTMLFormElement | undefined;
   let confirm: HTMLButtonElement;
@@ -46,7 +55,12 @@
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
-    error = await request.onconfirm({ ...values });
+    const failed = await request.onconfirm({ ...values });
+    if (closed) {
+      if (failed !== null) onfailedlater?.(failed);
+      return;
+    }
+    error = failed;
     busy = false;
     if (error === null) {
       onclose();
@@ -124,7 +138,10 @@
     {/if}
 
     <div class="actions">
-      <button type="button" bind:this={cancel} onclick={onclose}>Cancel</button>
+      <!-- An edit under way is not undone by closing. -->
+      <button type="button" bind:this={cancel} onclick={onclose}
+        >{busy ? "Close" : "Cancel"}</button
+      >
       <button
         type="submit"
         bind:this={confirm}

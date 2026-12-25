@@ -13,7 +13,15 @@
 //!
 //! The layout offered at a start is read once and kept for the launch
 //! ([`LayoutStore::offer`]): the first edit of the new run would otherwise
-//! replace it before the user had answered.
+//! replace it before the user had answered. A workspace opened again in the
+//! same run is offered what it had when it was left
+//! ([`LayoutStore::offer_anew`]).
+//!
+//! The file can be on a disk that takes its time. Whoever cannot wait for it
+//! reads a layout ahead ([`LayoutStore::offer`], [`LayoutStore::read_named`])
+//! and takes it once it is wanted ([`LayoutStore::take_offer`],
+//! [`LayoutStore::take_named`]): what was read is there at once, also while
+//! the file is written (#494).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -171,16 +179,23 @@ impl Offered {
 
 #[derive(Debug, Default)]
 struct Held {
-    /// The workspace the offer is about and the layout it holds; `None`
-    /// before the first look, or once taken or dismissed.
-    offer: Option<(String, Option<SavedWindows>)>,
+    /// The layout on offer for each workspace looked at; `None`: there was
+    /// none, or it was taken or dismissed.
+    offers: BTreeMap<String, Option<SavedWindows>>,
+    /// The layouts read ahead by [`LayoutStore::read_named`], by workspace
+    /// and name.
+    named: BTreeMap<(String, String), SavedWindows>,
 }
 
 /// The saved layouts, in the settings folder.
 #[derive(Debug)]
 pub struct LayoutStore {
     folder: PathBuf,
+    /// Never held while the file is read or written.
     held: Mutex<Held>,
+    /// Held while the file is read, or changed: one change after the other.
+    /// Taken before `held`.
+    file: Mutex<()>,
 }
 
 impl LayoutStore {
@@ -188,11 +203,16 @@ impl LayoutStore {
         Self {
             folder: folder.into(),
             held: Mutex::new(Held::default()),
+            file: Mutex::new(()),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn file(&self) -> MutexGuard<'_, ()> {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn load(&self) -> Library {
@@ -229,13 +249,15 @@ impl LayoutStore {
     }
 
     /// Reads what the workspace's last run left, if that was not done yet
-    /// in this launch.
-    fn look(&self, held: &mut Held, workspace: &str) {
-        if held
-            .offer
-            .as_ref()
-            .is_some_and(|(offered, _)| offered == workspace)
-        {
+    /// in this launch: then nobody waits for the file.
+    fn look(&self, workspace: &str) {
+        let looked = || self.lock().offers.contains_key(workspace);
+        if looked() {
+            return;
+        }
+        let _file = self.file();
+        // Another one may have looked while this one waited for the file.
+        if looked() {
             return;
         }
         // One whose tabs cannot be read is nothing to offer.
@@ -245,7 +267,13 @@ impl LayoutStore {
             .get(workspace)
             .and_then(read_windows)
             .filter(|windows| windows.tab_count() > 0);
-        held.offer = Some((workspace.to_string(), layout));
+        self.lock().offers.insert(workspace.to_string(), layout);
+    }
+
+    /// The workspace is opened again: it is offered what [`Self::remember`]
+    /// kept of it last, not what this launch began with.
+    pub fn offer_anew(&self, workspace: &str) {
+        self.lock().offers.remove(workspace);
     }
 
     /// What this run's windows are now, kept for the next start. Without a
@@ -254,11 +282,11 @@ impl LayoutStore {
     /// (see the module).
     pub fn remember(&self, workspace: &str, windows: impl Into<SavedWindows>) -> io::Result<()> {
         let saved = windows.into();
-        let mut held = self.lock();
-        self.look(&mut held, workspace);
+        self.look(workspace);
         if saved.tab_count() == 0 {
             return Ok(());
         }
+        let _file = self.file();
         let mut library = self.load();
         library
             .last
@@ -269,19 +297,15 @@ impl LayoutStore {
     /// The layout the last run left, to offer; the same one however often
     /// asked in a launch, until it is taken or dismissed.
     pub fn offer(&self, workspace: &str) -> Option<Offered> {
-        let mut held = self.lock();
-        self.look(&mut held, workspace);
-        held.offer
-            .as_ref()
-            .and_then(|(_, layout)| layout.as_ref())
-            .map(Offered::of)
+        self.look(workspace);
+        let held = self.lock();
+        held.offers.get(workspace)?.as_ref().map(Offered::of)
     }
 
     /// The layout on offer, which is then no longer offered.
     pub fn take_offer(&self, workspace: &str) -> Option<SavedWindows> {
-        let mut held = self.lock();
-        self.look(&mut held, workspace);
-        held.offer.as_mut().and_then(|(_, layout)| layout.take())
+        self.look(workspace);
+        self.lock().offers.get_mut(workspace)?.take()
     }
 
     /// Saves `windows` under `name` for the workspace, in place of one of
@@ -298,7 +322,7 @@ impl LayoutStore {
         if saved.tab_count() == 0 {
             return Err(NamedError::Empty);
         }
-        let _held = self.lock();
+        let _file = self.file();
         let mut library = self.load();
         library
             .named
@@ -310,7 +334,7 @@ impl LayoutStore {
 
     /// The names saved for the workspace, in order.
     pub fn names(&self, workspace: &str) -> Vec<String> {
-        let _held = self.lock();
+        let _file = self.file();
         self.load()
             .named
             .get(workspace)
@@ -326,13 +350,38 @@ impl LayoutStore {
 
     /// The layout saved as `name`.
     pub fn named(&self, workspace: &str, name: &str) -> Option<SavedWindows> {
-        let _held = self.lock();
+        let _file = self.file();
         read_windows(self.load().named.get(workspace)?.get(name.trim())?)
+    }
+
+    /// Reads the layout saved as `name` ahead of [`Self::take_named`];
+    /// whether there is one.
+    pub fn read_named(&self, workspace: &str, name: &str) -> bool {
+        let read = self.named(workspace, name);
+        let key = (workspace.to_string(), name.trim().to_string());
+        let mut held = self.lock();
+        match read {
+            Some(layout) => {
+                held.named.insert(key, layout);
+                true
+            }
+            None => {
+                held.named.remove(&key);
+                false
+            }
+        }
+    }
+
+    /// The layout saved as `name`, as [`Self::read_named`] read it, once;
+    /// never waits for the file.
+    pub fn take_named(&self, workspace: &str, name: &str) -> Option<SavedWindows> {
+        let key = (workspace.to_string(), name.trim().to_string());
+        self.lock().named.remove(&key)
     }
 
     /// Forgets the layout saved as `name`; whether there was one.
     pub fn delete_named(&self, workspace: &str, name: &str) -> io::Result<bool> {
-        let _held = self.lock();
+        let _file = self.file();
         let mut library = self.load();
         let removed = library
             .named

@@ -10,6 +10,7 @@ use tauri::ipc::InvokeResponseBody;
 use tempfile::TempDir;
 
 use super::app::{Heard, TestApp, SESSION_WAIT};
+use super::job_records::lines_with;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
 
 /// The next event of `kind`, whatever comes before it.
@@ -106,6 +107,47 @@ fn a_typed_login_goes_to_a_new_address_only_once_confirmed() {
     assert_eq!(listed(&app, &opened.unwrap(), &events), json!(true));
     assert_eq!(other.logins(), 1);
     app.workspace_answers();
+}
+
+/// What the Files tab changes on a device is in the record of the logs
+/// (#616): the shell hands the browsers the record.
+#[test]
+fn what_the_files_tab_changes_is_in_the_record_of_the_logs() {
+    let server = block_on(TestSshServer::start());
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("a.cfg"), "a").unwrap();
+    server.serve_sftp(remote.path());
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let host = format!("address: 127.0.0.1\nport: {}\n", server.port());
+    fs::write(root.join("r1.yaml"), host).unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let (on_event, events) = app.channel();
+    let id = app.call(
+        "files_open",
+        json!({
+            "host": "r1.yaml",
+            "credentials": { "username": USERNAME, "password": PASSWORD },
+            "onEvent": on_event,
+        }),
+    );
+    listed(&app, &id, &events);
+
+    app.call(
+        "files_rename",
+        json!({ "id": id, "folder": "/", "from": "a.cfg", "to": "b.cfg" }),
+    );
+
+    let logs = app.data_folder().join("logs");
+    let renamed = |line: &Value| line["kind"] == "fileChange";
+    let lines = lines_with(&logs, renamed);
+    let line = lines.iter().find(|line| renamed(line)).unwrap();
+    assert_eq!(line["change"], "rename", "{line}");
+    assert_eq!(line["path"], "/a.cfg", "{line}");
+    assert_eq!(line["to"], "/b.cfg", "{line}");
+    assert_eq!(line["device"]["host"], "r1.yaml", "{line}");
 }
 
 /// The Files tabs of the session windows follow a host that is renamed in

@@ -12,9 +12,10 @@ import {
   setWorkspace,
 } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
-import { preferences } from "./lib/preferences.svelte";
+import { changePreferences, preferences } from "./lib/preferences.svelte";
 import {
   fakeShell,
+  pending,
   opened,
   sessionEvents,
   settle,
@@ -261,11 +262,8 @@ test("discarded host edits go only once the layout opened", async () => {
   expect(hostsWithUnsaved()).toEqual([HOST]);
 });
 
-test("a session that starts while the question waits is not closed", async () => {
-  await start();
-  setActiveTransfers(HOST, 1);
-  await openLayout();
-
+/** A session opens in a new tab, meanwhile, and connects. */
+async function sessionStarts() {
   const { record, ...session } = opened(7);
   shell.answer("session_open", () => ({
     ...session,
@@ -290,10 +288,87 @@ test("a session that starts while the question waits is not closed", async () =>
   const [open] = shell.called("session_open");
   sessionEvents(open.args as unknown as SessionChannels).connected();
   await settled();
+}
+
+test("a session that starts while the question waits is not closed", async () => {
+  await start();
+  setActiveTransfers(HOST, 1);
+  await openLayout();
+
+  await sessionStarts();
   await click("[data-layout-confirm=open]");
 
   expect(restores()).toBe(0);
   expect(inventory.editError).toContain("Close the open sessions first");
+});
+
+test("nor one that starts while the layout is read from a slow disk (#494)", async () => {
+  await start();
+  const read = pending<void>();
+  shell.answer("layout_read", () => read.promise);
+  await openLayout();
+  expect(shell.called("layout_read")[0].args).toEqual({
+    workspace: "/ws",
+    source: { kind: "named", name: "Core" },
+  });
+
+  await sessionStarts();
+  read.resolve();
+  await settled();
+
+  expect(restores()).toBe(0);
+  expect(inventory.editError).toContain("Close the open sessions first");
+});
+
+test("of two layouts picked while the disk is slow, the last one opens", async () => {
+  await start();
+  const reads = [pending<void>(), pending<void>()];
+  shell.answer(
+    "layout_read",
+    () => reads[shell.called("layout_read").length - 1].promise,
+  );
+  await openLayout();
+  await openLayout();
+  expect(shell.called("layout_read")).toHaveLength(2);
+
+  reads[1].resolve();
+  await settled();
+  expect(restores()).toBe(1);
+  // The first comes to nothing, however it ends.
+  reads[0].reject("there is no layout named Core");
+  await settled();
+  expect(restores()).toBe(1);
+  expect(inventory.editError).toBeNull();
+});
+
+test("a changed preference is saved before a layout opens", async () => {
+  await start();
+  const saving = pending<unknown>();
+  shell.answer("preferences_save", () => saving.promise);
+  const changed = changePreferences({ reconnectRestoredTabs: false } as never);
+  await openLayout();
+  expect(shell.called("layout_read")).toHaveLength(1);
+  expect(restores()).toBe(0);
+
+  saving.reject("the file cannot be written");
+  await changed;
+  await settled();
+  expect(restores()).toBe(1);
+});
+
+test("a layout that cannot be read asks nothing and replaces nothing", async () => {
+  await start();
+  setActiveTransfers(HOST, 1);
+  shell.answer("layout_read", () => {
+    throw "there is no layout named Core";
+  });
+  await openLayout();
+
+  expect(find("[data-layout-confirm=open]")).toBeNull();
+  expect(restores()).toBe(0);
+  expect(inventory.editError).toBe(
+    "The layout could not be opened: there is no layout named Core",
+  );
 });
 
 /** The main window's one closed tab, for the host `HOST`. */

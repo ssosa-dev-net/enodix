@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use enodix_core::activity::{ActivityEntry, ActivityLog};
+use enodix_core::activity::ActivityLog;
 use enodix_core::app_state::{resolved_path, same_folder, AppState, KnownWorkspace};
 use enodix_core::approvals::{Approvals, SavedPlatform};
 use enodix_core::configs::{
@@ -28,19 +28,8 @@ use enodix_core::diff::DiffLine;
 use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
-use enodix_core::import::csv::{
-    suggest_mapping, ColumnTarget, CsvImport, CsvTable, ExistingProfile, ImportPreview,
-    ImportSetting, ProfileChoice, Separator,
-};
-use enodix_core::import::mobaxterm::MobaXterm;
-use enodix_core::import::nornir::{GroupFolder, NornirImport, NornirInventory, NornirPreview};
-use enodix_core::import::putty::Putty;
-use enodix_core::import::securecrt::SecureCrt;
-use enodix_core::import::sessions::{Session, SessionImport, SessionPreview};
-use enodix_core::import::ssh_config::{SshConfig, SshConfigImport, SshConfigPreview};
-use enodix_core::import::ImportReport;
-use enodix_core::job::results::by_age::KnownJobs;
-use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
+use enodix_core::import::csv::ImportSetting;
+use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
     KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
@@ -48,20 +37,19 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, LayoutStore, Offered, OwnButton, PaneId, Released, RestoredTab,
-    SavedTab, Split, TabId, View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, PaneId, SavedTab, Split, TabId, View, WindowId,
+    WindowView, Windows,
 };
 use enodix_core::logging::{
-    approve_suggestion, check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings,
-    wait_until_recorded, ActionRecord, LogCheck, LogCopies, LogCopyStatus, LogFolder,
-    LogNameTemplate, LogRoot, Migrated, SessionLog, DEFAULT_TEMPLATE, FIELDS,
+    finish_with_the_app, read_copy_settings, ActionRecord, LogCopies, LogFolder, LogNameTemplate,
+    Migrated, SessionLog,
 };
 use enodix_core::paste::{
     confirm_joining, is_mouse_report, is_typing, GatedGroupPastePlan, GatedPastePlan, PasteGate,
     PasteRefused, PasteSafety, PasteToken, SessionNow,
 };
 use enodix_core::platform::{ListedPlatform, PlatformDefinition, PlatformName};
-use enodix_core::preferences::{FontZoom, Preferences, Theme};
+use enodix_core::preferences::Preferences;
 use enodix_core::private;
 use enodix_core::quick::{
     quick_ssh_target, quick_telnet_target, QuickHost, QuickLogin, QuickSsh, QuickTelnet,
@@ -74,12 +62,12 @@ use enodix_core::session::{
     AlgorithmKind, AlgorithmLists, AutoReconnects, Consumer, ConsumerGone, ConsumerKey,
     ForwardConnections, ForwardStatus, HostKeyDecision, HostKeyQuestion, HostOwnForwards,
     HostSession, HostWay, LoginAnswered, LoginMethods, LoginPrompt, NegotiatedAlgorithms,
-    OpenOptions, OutputOptions, OwnForwards, OwnShell, OwnTarget, QuestionId, ReconnectRefused,
-    Reconnection, RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion,
-    SerialParameters, SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId,
-    SessionManager, SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget,
-    SshAgent, TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus,
-    Transport, TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    OpenOptions, OutputOptions, OwnForwards, OwnTarget, QuestionId, ReconnectRefused, Reconnection,
+    RemoteForwardApprovals, RemoteForwardDecision, RemoteForwardQuestion, SerialParameters,
+    SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
+    SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
+    TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
+    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -114,13 +102,19 @@ mod files;
 mod forwards;
 mod ftp;
 mod group;
+mod imports;
+mod in_order;
 mod jumps;
 mod kept_layouts;
+mod layouts;
+mod logs;
 mod page_watch;
 mod paste_wait;
 mod policy;
+mod preferences;
 mod python;
 mod recording;
+mod runs;
 mod schedules;
 mod scripts;
 mod secret_managers;
@@ -131,6 +125,10 @@ mod steps;
 #[cfg(test)]
 mod tests;
 mod tftp;
+
+use in_order::InOrder;
+use preferences::{window_theme, UserPreferences};
+use runs::delete_old_runs;
 
 /// What the app takes from its environment and command line (#98): the
 /// core decides which variables a run honours (`enodix_core::launch`).
@@ -169,16 +167,9 @@ pub(crate) const HTTPS_SCHEME: bool = true;
 /// outside the app.
 const WORKSPACE_CHANGED_EVENT: &str = "workspace-changed";
 
-/// The event that brings every window the preferences once changed.
-const PREFERENCES_CHANGED_EVENT: &str = "preferences-changed";
-
 /// The event that brings every window a job that has just started (its
 /// record, `LiveJob`).
 const JOB_STARTED_EVENT: &str = "job-started";
-
-/// The event that tells every window how many job runs were deleted by age
-/// (#510): the lists of runs are read again.
-const RUNS_DELETED_EVENT: &str = "runs-deleted";
 
 /// The event that brings every window a job's event, numbered
 /// (`JobBroadcast`).
@@ -328,7 +319,7 @@ struct Shell {
     /// Which sessions reconnect by themselves, and their tries (#24).
     reconnects: AutoReconnects,
     /// What the interface shows of it is made with [`Shell::view`].
-    workspace: Mutex<Option<Workspace>>,
+    workspace: OpenWorkspace,
     /// What the user answered for the next edit ([`comments_let_go`]).
     comments_let_go: Mutex<Option<CommentsLetGo>>,
     /// Reports changes to the open workspace's files; replaced with it.
@@ -353,25 +344,47 @@ impl Shell {
             .with_secret_lookups(&self.secret_lookups)
     }
 
-    /// The open workspace, held until the guard is dropped. Never call
-    /// anything that takes it again while holding it: the second lock never
-    /// returns (0.8.0's system ssh tab). The shell's tests check every call
-    /// made under it (`src/tests/workspace_lock.rs`), and a debug build panics
-    /// on such a second lock rather than hang (#70).
-    fn workspace(&self) -> WorkspaceGuard<'_> {
+    /// The open workspace as the last finished change left it (#494). It
+    /// never waits for one under way, whose writes may take long on a file
+    /// server, so the window's own thread may ask; what is read stays as it
+    /// is, whatever changes meanwhile.
+    ///
+    /// Not while holding it ([`Shell::hold_workspace`]): that would read it
+    /// as it was before the change.
+    fn workspace(&self) -> WorkspaceNow {
+        debug_assert!(
+            !HOLDING_WORKSPACE.get(),
+            "the workspace was read on the thread that holds it: as it was before the change"
+        );
+        WorkspaceNow(self.workspace.shown().clone())
+    }
+
+    /// The open workspace, held until the guard is dropped: to change it, or
+    /// so that no change comes in between. What was changed is what
+    /// [`Shell::workspace`] reads once it is let go.
+    ///
+    /// This waits for a change under way, so never on the window's own
+    /// thread: a command that holds it runs in order (`in_order.rs`) or on
+    /// the blocking pool ([`off_main`]). Never call anything that takes or
+    /// reads it while holding it: a second hold never returns (0.8.0's system
+    /// ssh tab). The shell's tests check both (`src/tests/workspace_lock.rs`,
+    /// `src/tests/in_order.rs`), and a debug build panics on such a second
+    /// hold rather than hang (#70).
+    fn hold_workspace(&self) -> WorkspaceGuard<'_> {
         debug_assert!(
             !HOLDING_WORKSPACE.get(),
             "the workspace was locked again on the thread that holds it: the lock would never return"
         );
-        let guard = self
+        let held = self
             .workspace
+            .changing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         HOLDING_WORKSPACE.set(true);
         WorkspaceGuard {
-            held: guard,
+            held,
             changed: false,
-            actions: &self.actions,
+            shell: self,
         }
     }
 
@@ -489,10 +502,20 @@ impl Shell {
                 eprintln!("cannot keep the workspace's hosts: {error}");
             }
         }
+        // Before anything else is told: it can take a while.
+        let layouts_of = workspace.credential_scope();
+        let open = self.workspace().as_ref().map(Workspace::credential_scope);
+        if open.is_some_and(|open| open != layouts_of) {
+            kept_layouts::leave(app, &layouts_of);
+        }
         answer_for(app, &workspace, &self.places);
-        let before = self.workspace().replace(workspace);
+        let before = self.hold_workspace().replace(workspace);
         // Another's connections to jump hosts take nothing new (#125).
-        if let Some(before) = before.filter(|before| !same_folder(before.root(), &root)) {
+        if let Some(before) = before
+            .as_ref()
+            .as_ref()
+            .filter(|before| !same_folder(before.root(), &root))
+        {
             self.jumps.workspace_closed(before.root());
         }
         {
@@ -521,7 +544,7 @@ impl Shell {
         // The previous watcher stops here.
         *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = watcher;
 
-        let mut guard = self.workspace();
+        let mut guard = self.hold_workspace();
         let workspace = guard.as_mut().expect("the workspace was just opened");
         // Without a watcher, a save reads every change from outside itself.
         workspace.set_unwatched(unwatched);
@@ -571,11 +594,15 @@ impl Shell {
     /// The known workspaces, marking the open one.
     fn known_workspaces(&self) -> Vec<KnownWorkspace> {
         let open = self.workspace().as_ref().map(|w| w.root().to_path_buf());
-        let _held = self
-            .app_state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        AppState::load(&self.data_folder).known_workspaces(open.as_deref())
+        let state = {
+            let _held = self
+                .app_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            AppState::load(&self.data_folder)
+        };
+        // Not held meanwhile: a folder may take its time to answer.
+        AppState::known_workspaces(&state, open.as_deref())
     }
 
     /// Makes `workspace` the open one and adds it to the known workspaces
@@ -599,7 +626,7 @@ impl Shell {
     /// be reached, or is another workspace now). The app's own edits are
     /// already loaded, so they send nothing; a batch of `changed` files that
     /// is only a host the app just saved, as it is loaded, is not even read
-    /// again in full (`Workspace::note_changes`, #146).
+    /// again in full (`Workspace::has_read`, #146).
     ///
     /// The folder is loaded without holding the workspace (20 000 hosts
     /// take seconds, during which every workspace command would wait);
@@ -607,17 +634,25 @@ impl Shell {
     /// meanwhile is dropped, and loaded again if that edit did not read the
     /// changes noted (`Workspace::awaits_reload`).
     fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
-        let Some(mut revision) = self
-            .workspace()
-            .as_mut()
-            .filter(|w| w.root() == root)
-            .and_then(|w| w.note_changes(changed).then(|| w.revision()))
-        else {
-            return;
+        let mut revision = {
+            let mut guard = self.hold_workspace();
+            // Asked before it is taken to be changed, which copies it: this
+            // runs after each of the app's own saves.
+            if guard
+                .as_ref()
+                .is_none_or(|w| w.root() != root || w.has_read(changed))
+            {
+                return;
+            }
+            let Some(workspace) = guard.as_mut() else {
+                return;
+            };
+            workspace.expect_reload();
+            workspace.revision()
         };
         let (mut guard, fresh) = loop {
             let fresh = Workspace::open(root);
-            let guard = self.workspace();
+            let guard = self.hold_workspace();
             let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
                 return;
             };
@@ -679,21 +714,78 @@ impl Shell {
     }
 }
 
+/// The open workspace (#494): as whoever changes it holds it, and as
+/// everything else reads it meanwhile. The two are one until a change
+/// begins, which is made on a copy.
+#[derive(Default)]
+struct OpenWorkspace {
+    /// Held during a change, however long its writes take.
+    changing: Mutex<Arc<Option<Workspace>>>,
+    /// As the last finished change left it; held only to copy the `Arc`.
+    shown: Mutex<Arc<Option<Workspace>>>,
+}
+
+impl OpenWorkspace {
+    fn shown(&self) -> MutexGuard<'_, Arc<Option<Workspace>>> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The open workspace as it was when it was read: what
+/// [`Shell::workspace`] gives.
+struct WorkspaceNow(Arc<Option<Workspace>>);
+
+impl std::ops::Deref for WorkspaceNow {
+    type Target = Option<Workspace>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 thread_local! {
-    /// Whether this thread holds the open workspace ([`Shell::workspace`]).
+    /// Whether this thread holds the open workspace
+    /// ([`Shell::hold_workspace`]).
     static HOLDING_WORKSPACE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The open workspace, held: [`Shell::workspace`]'s guard, which notes on
-/// its thread that it is held. Not `Send`, as a `MutexGuard`: a command
+/// The open workspace, held: [`Shell::hold_workspace`]'s guard, which notes
+/// on its thread that it is held. Not `Send`, as a `MutexGuard`: a command
 /// cannot hold it across an `await`, so the thread that took it is the one
-/// that lets it go. What was done to it is then told to the record of what is
-/// sent to devices (#495): another workspace, or another log folder suggested.
+/// that lets it go.
 struct WorkspaceGuard<'a> {
-    held: MutexGuard<'a, Option<Workspace>>,
-    /// It was taken to change it.
+    held: MutexGuard<'a, Arc<Option<Workspace>>>,
+    /// It was changed, and not shown since.
     changed: bool,
-    actions: &'a ActionRecord,
+    shell: &'a Shell,
+}
+
+impl WorkspaceGuard<'_> {
+    /// Opens `workspace` in the place of the one held, which is returned.
+    fn replace(&mut self, workspace: Workspace) -> Arc<Option<Workspace>> {
+        self.changed = true;
+        std::mem::replace(&mut *self.held, Arc::new(Some(workspace)))
+    }
+
+    /// What was changed is what everything reads from now on, before the
+    /// workspace is let go. The sessions learn which hosts reconnect by
+    /// themselves now (#537), and the record of what is sent to devices what
+    /// it needs of it (#495): another workspace, or another log folder
+    /// suggested.
+    fn show(&mut self) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
+        if let Some(workspace) = self.held.as_ref().as_ref() {
+            self.shell.reconnects.follow(workspace);
+        }
+        let before = std::mem::replace(&mut *self.shell.workspace.shown(), Arc::clone(&self.held));
+        // Outside its lock: nobody waits while a large one is let go.
+        drop(before);
+        self.shell
+            .actions
+            .set_workspace(self.held.as_ref().as_ref());
+    }
 }
 
 impl std::ops::Deref for WorkspaceGuard<'_> {
@@ -707,15 +799,21 @@ impl std::ops::Deref for WorkspaceGuard<'_> {
 impl std::ops::DerefMut for WorkspaceGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.changed = true;
-        &mut self.held
+        // A copy, the first time: the one shown stays as it is. With 20 000
+        // hosts that takes some 60 ms, and showing it 40.
+        Arc::make_mut(&mut self.held)
     }
 }
 
 impl Drop for WorkspaceGuard<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            self.actions.set_workspace(self.held.as_ref());
+        // A change that a fault broke off is not shown: the next one starts
+        // from what is.
+        if self.changed && std::thread::panicking() {
+            self.changed = false;
+            *self.held = Arc::clone(&self.shell.workspace.shown());
         }
+        self.show();
         HOLDING_WORKSPACE.set(false);
     }
 }
@@ -876,12 +974,9 @@ struct ListedSavedJob {
 }
 
 impl Shell {
-    /// The open workspace `workspace` as the interface shows it. Every
-    /// command that opens or changes it answers with this, so this is also
-    /// where the sessions learn which hosts reconnect by themselves now
-    /// (#537): the only way to make a view.
+    /// The open workspace `workspace` as the interface shows it: what every
+    /// command that opens or changes it answers with.
     fn view(&self, workspace: &Workspace) -> WorkspaceView {
-        self.reconnects.follow(workspace);
         WorkspaceView {
             revision: workspace.revision(),
             root: workspace.root().display().to_string(),
@@ -1088,8 +1183,11 @@ fn smoke_run(test_run: State<'_, TestRun>) -> bool {
 /// What kind of folder `path` is (#131): the interface asks before opening
 /// a folder of other things, which would become a workspace.
 #[tauri::command]
-fn workspace_folder_kind(path: PathBuf) -> Result<FolderKind, String> {
-    folder_kind(resolved_path(&path)).map_err(|error| error.to_string())
+async fn workspace_folder_kind(app: AppHandle, path: PathBuf) -> Result<FolderKind, String> {
+    off_app(app, move |_| {
+        folder_kind(resolved_path(&path)).map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// Opens the workspace folder at `path` (an existing folder, which becomes
@@ -1161,8 +1259,10 @@ fn workspace_create_now(
 
 /// The known workspaces, most recently opened first (the switcher's list).
 #[tauri::command]
-fn workspaces_list(shell: State<'_, Shell>) -> Vec<KnownWorkspace> {
-    shell.known_workspaces()
+async fn workspaces_list(app: AppHandle) -> Result<Vec<KnownWorkspace>, String> {
+    // Looks whether each folder is there: one on a server that does not
+    // answer takes its time.
+    off_main(app, Shell::known_workspaces).await
 }
 
 /// Takes the workspace at `path` off the known workspaces. Its folder is
@@ -1256,7 +1356,7 @@ fn relocate<T>(
     change: impl FnOnce(&mut Workspace) -> Result<Moved<T>, EditError>,
 ) -> Result<Relocated<T>, Refused> {
     let shell = app.state::<Shell>();
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(&shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let let_go = let_go_now(answer, workspace)?;
@@ -1283,9 +1383,12 @@ fn relocate<T>(
             records: &records,
         }),
     );
-    // At once: until then a dropped session of a moved host would not be
-    // found among those that reconnect (#537).
-    shell.reconnects.follow(workspace);
+    // At once, as the records name the new ids now: until then a dropped
+    // session of a moved host would not be found among those that reconnect
+    // (#537), and a paste into one would be asked about by what the host was
+    // as it opened.
+    guard.show();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
     // The Port forwards and Files tabs go on under the new ids too, with
     // what the latter transfer (#126, #453, #463). An id taken over from a
     // host that is gone is closed first, on the runtime: its cancelled
@@ -1477,7 +1580,7 @@ fn edit<T>(
     made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, Refused> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let let_go = let_go_now(answer, workspace)?;
@@ -1505,7 +1608,7 @@ fn edit_choosing_profiles<T>(
     chosen: impl FnOnce(&Workspace) -> Option<String>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, Refused> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let chosen = chosen(workspace);
@@ -1782,7 +1885,8 @@ fn with_profiles<E: std::fmt::Display>(
     // lock then find its answer kept (a keychain for the run, a failure for
     // half a minute), so none of them looks again.
     let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
-    let guard = shell.workspace();
+    // Held: one change of the profiles after another.
+    let guard = shell.hold_workspace();
     let workspace = match made_for {
         Some(made_for) => made_for.among(guard.as_ref())?,
         None => guard.as_ref().ok_or("no workspace is open")?,
@@ -1908,6 +2012,22 @@ async fn off_app<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || work(&app))
         .await
         .map_err(|error| error.to_string())
+}
+
+/// [`off_app`] for what writes: an edit of the workspace that reaches the
+/// keychain or the system's scheduler too, the preferences, or a file the
+/// user picked. The app, as it quits, waits for it as for the other edits
+/// (#494).
+async fn edit_off_main<T: Send + 'static>(
+    app: AppHandle,
+    edit: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    let under_way = app.state::<InOrder>().under_way();
+    off_app(app, move |app| {
+        let _under_way = under_way;
+        edit(app)
+    })
+    .await
 }
 
 /// Unlocks the vault for as long as the app runs. The password is used for
@@ -2222,12 +2342,13 @@ fn vault_noticed(app: &AppHandle, now: VaultStatus) {
 /// Turns the vault off while its file is missing (#98): logins are saved
 /// in the keychain from now on.
 #[tauri::command]
-fn vault_forget_missing(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-) -> Result<VaultStatus, VaultFailure> {
-    shell.credentials.forget_missing_vault()?;
-    Ok(tell_vault(&app, shell.credentials.status()))
+async fn vault_forget_missing(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
+    off_app(app, |app| {
+        let credentials = &app.state::<Shell>().credentials;
+        credentials.forget_missing_vault()?;
+        Ok(tell_vault(app, credentials.status()))
+    })
+    .await?
 }
 
 /// Quits the app (the unlock screen's Quit).
@@ -2399,7 +2520,8 @@ fn host_login_now(
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
-    let guard = shell.workspace();
+    // Held, so that no change of the login comes in between.
+    let guard = shell.hold_workspace();
     let login = {
         let profiles = shell.profiles(workspace.among(guard.as_ref())?);
         match protocol {
@@ -2459,9 +2581,12 @@ fn login_address_accept_now(
     id: HostId,
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
-    with_profiles_of(&shell, workspace, |profiles| {
-        profiles.accept_address(&id, &changes)
-    })
+    // Held, so that no rename of the host comes in between.
+    let guard = shell.hold_workspace();
+    shell
+        .profiles(workspace.among(guard.as_ref())?)
+        .accept_address(&id, &changes)
+        .map_err(|error| error.to_string())
 }
 
 /// Every stored login of the open workspace that waits for the user's yes
@@ -2489,9 +2614,15 @@ async fn logins_accept(
     changes: Vec<AddressChange>,
 ) -> Result<Vec<AddressChange>, String> {
     off_app(app, move |app| {
-        let left = with_profiles_of(&app.state::<Shell>(), &workspace, |profiles| {
-            profiles.accept_logins(&changes)
-        })?;
+        let shell = app.state::<Shell>();
+        let left = {
+            // Held, so that no rename of a host comes in between.
+            let guard = shell.hold_workspace();
+            shell
+                .profiles(workspace.among(guard.as_ref())?)
+                .accept_logins(&changes)
+                .map_err(|error| error.to_string())?
+        };
         let _ = app.emit(PROFILES_CHANGED_EVENT, ());
         Ok(left)
     })
@@ -2501,10 +2632,13 @@ async fn logins_accept(
 /// Whether the open workspace's folder may use the credential profiles
 /// stored under its identifier on this computer (#93).
 #[tauri::command]
-fn workspace_folder_access(shell: State<'_, Shell>) -> Result<FolderAccess, String> {
-    let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    Ok(shell.places.folder_access(workspace))
+async fn workspace_folder_access(app: AppHandle) -> Result<FolderAccess, String> {
+    off_main(app, |shell| {
+        let guard = shell.workspace();
+        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        Ok(shell.places.folder_access(workspace))
+    })
+    .await?
 }
 
 /// The user said yes: the open workspace's folder may use the credential
@@ -2516,7 +2650,9 @@ fn workspace_folder_approve(
     workspace: MadeFor,
 ) -> Result<(), String> {
     {
-        let guard = shell.workspace();
+        // Held: the agent answers for the workspace approved only while it is
+        // the open one.
+        let guard = shell.hold_workspace();
         let workspace = workspace.among(guard.as_ref())?;
         shell
             .places
@@ -2529,13 +2665,13 @@ fn workspace_folder_approve(
 }
 
 /// Asks the credential profiles of the workspace `made_for` something, if
-/// it is the open one.
+/// it is the open one: held, so that no change of a login comes in between.
 fn with_profiles_of<T>(
     shell: &Shell,
     made_for: &MadeFor,
     query: impl FnOnce(&Profiles<'_>) -> Result<T, ProfileError>,
 ) -> Result<T, String> {
-    let guard = shell.workspace();
+    let guard = shell.hold_workspace();
     let workspace = made_for.among(guard.as_ref())?;
     query(&shell.profiles(workspace)).map_err(|error| error.to_string())
 }
@@ -2585,16 +2721,19 @@ fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, Stri
 /// as `filter` holds them) to the file the user picked: JSON for a `.json`
 /// name, else CSV in the import's columns (#148).
 #[tauri::command]
-fn hosts_export(
-    shell: State<'_, Shell>,
+async fn hosts_export(
+    app: AppHandle,
     workspace: MadeFor,
     filter: SavedFilter,
     path: PathBuf,
 ) -> Result<enodix_core::export::HostsSaved, String> {
-    read_of(&shell, &workspace, |workspace| {
-        enodix_core::export::save_shown(workspace, &filter, &path)
-            .map_err(|error| error.to_string())
-    })?
+    edit_off_main(app, move |app| {
+        read_of(&app.state::<Shell>(), &workspace, |workspace| {
+            enodix_core::export::save_shown(workspace, &filter, &path)
+                .map_err(|error| error.to_string())
+        })?
+    })
+    .await?
 }
 
 /// Saves a filter in place of `shown`, the filter as the window shows it, or
@@ -2705,10 +2844,14 @@ fn platform_delete(
 /// The open workspace's Python scripts (`*.py` files), by path relative to
 /// its folder: what a script job can run.
 #[tauri::command]
-fn workspace_scripts(shell: State<'_, Shell>) -> Result<Vec<String>, String> {
-    let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    Ok(workspace.scripts())
+async fn workspace_scripts(app: AppHandle) -> Result<Vec<String>, String> {
+    // Goes through the workspace's folders.
+    off_main(app, |shell| {
+        let guard = shell.workspace();
+        let workspace = guard.as_ref().ok_or("no workspace is open")?;
+        Ok(workspace.scripts())
+    })
+    .await?
 }
 
 /// The snippets matching `query` (the Ctrl+K palette's snippet search).
@@ -2894,7 +3037,7 @@ fn edit_adding_host(
     made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<HostId, EditError>,
 ) -> Result<Edited<HostId>, String> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = made_for.among_mut(guard.as_mut())?;
     let id = change(workspace).map_err(|error| error.to_string())?;
     if let Err(error) = shell.places.see_hosts(workspace, std::slice::from_ref(&id)) {
@@ -2904,18 +3047,6 @@ fn edit_adding_host(
         workspace: shell.view(workspace),
         result: id,
     })
-}
-
-/// [`see_hosts`] for the hosts an import created.
-fn see_imported(shell: &Shell, workspace: &Workspace, report: &enodix_core::import::ImportReport) {
-    let created: Vec<HostId> = report
-        .created
-        .iter()
-        .filter_map(|entry| entry.host.clone())
-        .collect();
-    if let Err(error) = shell.places.see_hosts(workspace, &created) {
-        eprintln!("cannot keep the imported hosts as seen: {error}");
-    }
 }
 
 #[tauri::command]
@@ -3076,543 +3207,6 @@ fn host_save(
     )
 }
 
-/// The CSV file being imported, as read once: the preview and the import
-/// both use this copy, so they agree even if the file changes meanwhile.
-struct CsvFile(Mutex<Option<CsvTable>>);
-
-impl CsvFile {
-    fn lock(&self) -> MutexGuard<'_, Option<CsvTable>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A CSV file as the import dialog shows it before mapping.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CsvFileView {
-    separator: Separator,
-    headers: Vec<String>,
-    /// How many rows below the header.
-    rows: usize,
-    /// The first rows' values, to recognise the columns by.
-    sample: Vec<Vec<String>>,
-    suggested: Vec<ColumnTarget>,
-}
-
-/// How many rows `csv_import_read` shows.
-const CSV_SAMPLE_ROWS: usize = 3;
-
-/// Reads the CSV file at `path` for importing (replacing any read before).
-#[tauri::command]
-fn csv_import_read(file: State<'_, CsvFile>, path: PathBuf) -> Result<CsvFileView, String> {
-    let table = CsvTable::read(&path).map_err(|error| error.to_string())?;
-    let view = CsvFileView {
-        separator: table.separator,
-        headers: table.headers.clone(),
-        rows: table.rows.len(),
-        sample: table
-            .rows
-            .iter()
-            .take(CSV_SAMPLE_ROWS)
-            .map(|row| row.values.clone())
-            .collect(),
-        suggested: suggest_mapping(&table.headers),
-    };
-    *file.lock() = Some(table);
-    Ok(view)
-}
-
-fn csv_import(
-    file: &CsvFile,
-    mapping: Vec<ColumnTarget>,
-    target: String,
-    split_port: bool,
-    profiles: Vec<ProfileChoice>,
-) -> Result<CsvImport, String> {
-    let table = file.lock().clone().ok_or("no CSV file has been read")?;
-    Ok(CsvImport {
-        split_port,
-        profiles,
-        ..CsvImport::new(table, mapping, target)
-    })
-}
-
-/// What importing the CSV file read last would do; writes nothing.
-#[tauri::command]
-async fn csv_import_preview(
-    app: AppHandle,
-    workspace: MadeFor,
-    mapping: Vec<ColumnTarget>,
-    target: String,
-    split_port: bool,
-    profiles: Vec<ProfileChoice>,
-) -> Result<ImportPreview, String> {
-    off_app(app, move |app| {
-        csv_import_preview_now(
-            app.state::<Shell>(),
-            app.state::<CsvFile>(),
-            &workspace,
-            mapping,
-            target,
-            split_port,
-            profiles,
-        )
-    })
-    .await?
-}
-
-fn csv_import_preview_now(
-    shell: State<'_, Shell>,
-    file: State<'_, CsvFile>,
-    workspace: &MadeFor,
-    mapping: Vec<ColumnTarget>,
-    target: String,
-    split_port: bool,
-    profiles: Vec<ProfileChoice>,
-) -> Result<ImportPreview, String> {
-    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
-    read_of(&shell, workspace, |workspace| {
-        import.existing_profiles = existing_profiles(&shell, workspace);
-        import.preview(workspace)
-    })?
-    .map_err(|error| error.to_string())
-}
-
-/// The profiles of the open workspace's store, as names and usernames: what
-/// the CSV import checks a chosen profile name against. A store that cannot
-/// be listed (a locked vault) gives none, and the import goes on without the
-/// check.
-fn existing_profiles(shell: &Shell, workspace: &Workspace) -> Vec<ExistingProfile> {
-    shell
-        .profiles(workspace)
-        .list()
-        .map(|profiles| {
-            profiles
-                .into_iter()
-                .map(|profile| ExistingProfile {
-                    name: profile.name,
-                    username: profile.username,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Imports the CSV file read last. Existing hosts are only written if
-/// listed in `replace` (the user confirmed them).
-#[tauri::command]
-async fn csv_import_run(
-    app: AppHandle,
-    workspace: MadeFor,
-    mapping: Vec<ColumnTarget>,
-    target: String,
-    split_port: bool,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
-        csv_import_run_now(
-            app.state::<Shell>(),
-            app.state::<CsvFile>(),
-            &workspace,
-            mapping,
-            target,
-            split_port,
-            profiles,
-            replace,
-        )
-    })
-    .await?
-}
-
-#[allow(clippy::too_many_arguments)]
-fn csv_import_run_now(
-    shell: State<'_, Shell>,
-    file: State<'_, CsvFile>,
-    workspace: &MadeFor,
-    mapping: Vec<ColumnTarget>,
-    target: String,
-    split_port: bool,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
-    let mut guard = shell.workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
-    })
-}
-
-/// The SSH config import last previewed (the file as read, and its target):
-/// the import does what the preview showed, even if the file changes
-/// meanwhile.
-struct SshConfigFiles(Mutex<Option<SshConfigImport>>);
-
-impl SshConfigFiles {
-    fn lock(&self) -> MutexGuard<'_, Option<SshConfigImport>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The user's own OpenSSH config file (`.ssh/config` in their home
-/// folder), if it is there.
-#[tauri::command]
-fn ssh_config_default_path() -> Option<PathBuf> {
-    SshConfig::default_path()
-}
-
-/// Reads an OpenSSH config file (and the files it includes) and shows what
-/// importing its hosts into `target` would do; writes nothing. With no
-/// `path`, the file read last is used again (the user named a profile).
-#[tauri::command]
-async fn ssh_config_import_preview(
-    app: AppHandle,
-    workspace: MadeFor,
-    path: Option<PathBuf>,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-) -> Result<SshConfigPreview, String> {
-    off_app(app, move |app| {
-        ssh_config_import_preview_now(
-            app.state::<Shell>(),
-            app.state::<SshConfigFiles>(),
-            &workspace,
-            path,
-            target,
-            profiles,
-        )
-    })
-    .await?
-}
-
-fn ssh_config_import_preview_now(
-    shell: State<'_, Shell>,
-    files: State<'_, SshConfigFiles>,
-    workspace: &MadeFor,
-    path: Option<PathBuf>,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-) -> Result<SshConfigPreview, String> {
-    let config = match path {
-        Some(path) => SshConfig::read(&path).map_err(|error| error.to_string())?,
-        None => files
-            .lock()
-            .as_ref()
-            .map(|import| import.config.clone())
-            .ok_or("no SSH config file has been read")?,
-    };
-    let mut import = SshConfigImport::new(config, target);
-    import.profiles = profiles;
-    let preview = read_of(&shell, workspace, |workspace| {
-        import.existing_profiles = existing_profiles(&shell, workspace);
-        import.preview(workspace)
-    })?
-    .map_err(|error| error.to_string())?;
-    *files.lock() = Some(import);
-    Ok(preview)
-}
-
-/// Runs the import the last preview showed, with the profile names the user
-/// has given since. Existing hosts are only written if listed in `replace`
-/// (the user confirmed them). The profiles the hosts name are made when
-/// their login is known (a key file or the agent).
-#[tauri::command]
-async fn ssh_config_import_run(
-    app: AppHandle,
-    workspace: MadeFor,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
-        ssh_config_import_run_now(
-            app.state::<Shell>(),
-            app.state::<SshConfigFiles>(),
-            &workspace,
-            profiles,
-            replace,
-        )
-    })
-    .await?
-}
-
-fn ssh_config_import_run_now(
-    shell: State<'_, Shell>,
-    files: State<'_, SshConfigFiles>,
-    workspace: &MadeFor,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    let mut import = files
-        .lock()
-        .clone()
-        .ok_or("no SSH config file has been previewed")?;
-    import.profiles = profiles;
-    let mut guard = shell.workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let mut report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    report.create_profiles(&shell.profiles(workspace));
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
-    })
-}
-
-/// The sessions of another terminal's files last read (SecureCRT, #138), by
-/// that tool's name: each has a tab of its own, and imports what it shows
-/// (#646). The preview and the import use them, so a profile name typed in
-/// between does not read the files again.
-struct SessionFiles(Mutex<BTreeMap<String, Vec<Session>>>);
-
-impl SessionFiles {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Vec<Session>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt`,
-/// `mobaxterm` or `putty`; `path` is its export or sessions folder, or its
-/// session file) and keeps them; returns how many there are. Writes nothing.
-#[tauri::command]
-fn session_import_read(
-    files: State<'_, SessionFiles>,
-    tool: String,
-    path: PathBuf,
-) -> Result<usize, String> {
-    let sessions = match tool.as_str() {
-        "securecrt" => {
-            SecureCrt::read(&path)
-                .map_err(|error| error.to_string())?
-                .sessions
-        }
-        "mobaxterm" => {
-            MobaXterm::read(&path)
-                .map_err(|error| error.to_string())?
-                .sessions
-        }
-        // PuTTY and KiTTY: a `.reg` export, a session file or a folder of
-        // them; no path reads PuTTY's and KiTTY's registry (Windows).
-        "putty" if path.as_os_str().is_empty() => {
-            Putty::read_registry()
-                .map_err(|error| error.to_string())?
-                .sessions
-        }
-        "putty" => {
-            Putty::read(&path)
-                .map_err(|error| error.to_string())?
-                .sessions
-        }
-        other => return Err(format!("{other} files cannot be imported")),
-    };
-    let count = sessions.len();
-    files.lock().insert(tool, sessions);
-    Ok(count)
-}
-
-fn session_import(
-    files: &SessionFiles,
-    tool: &str,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-) -> Result<SessionImport, String> {
-    let sessions = files
-        .lock()
-        .get(tool)
-        .cloned()
-        .ok_or("no session file has been read")?;
-    Ok(SessionImport {
-        sessions,
-        target,
-        profiles,
-        existing_profiles: Vec::new(),
-    })
-}
-
-/// What importing the sessions of `tool` read last into `target` would do;
-/// writes nothing.
-#[tauri::command]
-async fn session_import_preview(
-    app: AppHandle,
-    workspace: MadeFor,
-    tool: String,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-) -> Result<SessionPreview, String> {
-    off_app(app, move |app| {
-        session_import_preview_now(
-            app.state::<Shell>(),
-            app.state::<SessionFiles>(),
-            &workspace,
-            &tool,
-            target,
-            profiles,
-        )
-    })
-    .await?
-}
-
-fn session_import_preview_now(
-    shell: State<'_, Shell>,
-    files: State<'_, SessionFiles>,
-    workspace: &MadeFor,
-    tool: &str,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-) -> Result<SessionPreview, String> {
-    let mut import = session_import(&files, tool, target, profiles)?;
-    read_of(&shell, workspace, |workspace| {
-        import.existing_profiles = existing_profiles(&shell, workspace);
-        import.preview(workspace)
-    })?
-    .map_err(|error| error.to_string())
-}
-
-/// Imports the sessions of `tool` read last. Existing hosts are only written if
-/// listed in `replace` (the user confirmed them).
-#[tauri::command]
-async fn session_import_run(
-    app: AppHandle,
-    workspace: MadeFor,
-    tool: String,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
-        session_import_run_now(
-            app.state::<Shell>(),
-            app.state::<SessionFiles>(),
-            &workspace,
-            &tool,
-            target,
-            profiles,
-            replace,
-        )
-    })
-    .await?
-}
-
-fn session_import_run_now(
-    shell: State<'_, Shell>,
-    files: State<'_, SessionFiles>,
-    workspace: &MadeFor,
-    tool: &str,
-    target: String,
-    profiles: Vec<ProfileChoice>,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    let mut import = session_import(&files, tool, target, profiles)?;
-    let mut guard = shell.workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    import.existing_profiles = existing_profiles(&shell, workspace);
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
-    })
-}
-
-/// The Nornir import last previewed (its inventory as read, and its target):
-/// the import does what the preview showed, even if the files change
-/// meanwhile.
-struct NornirFiles(Mutex<Option<NornirImport>>);
-
-impl NornirFiles {
-    fn lock(&self) -> MutexGuard<'_, Option<NornirImport>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// How a Nornir import reads its files (#144): `ansible` for one Ansible
-/// inventory in `hosts`, and `group_folders` (`first`, `last` or none) to
-/// keep groups as folders.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct NornirOptions {
-    ansible: bool,
-    group_folders: Option<String>,
-}
-
-/// Reads a Nornir simple inventory (a hosts file, and a groups and a
-/// defaults file if given; or, with `ansible`, one Ansible inventory file in
-/// `hosts`; `group_folders` is `first` or `last` to keep groups as folders)
-/// and shows what importing it into `target` would
-/// do; writes nothing.
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn nornir_import_preview(
-    shell: State<'_, Shell>,
-    files: State<'_, NornirFiles>,
-    workspace: MadeFor,
-    hosts: PathBuf,
-    groups: Option<PathBuf>,
-    defaults: Option<PathBuf>,
-    target: String,
-    options: Option<NornirOptions>,
-) -> Result<NornirPreview, String> {
-    let options = options.unwrap_or_default();
-    // An Ansible inventory is the one file `hosts` (#144).
-    let inventory = if options.ansible {
-        NornirInventory::read_ansible(&hosts)
-    } else {
-        NornirInventory::read(&hosts, groups.as_deref(), defaults.as_deref())
-    }
-    .map_err(|error| error.to_string())?;
-    let group_folders = match options.group_folders.as_deref() {
-        None | Some("") | Some("none") => None,
-        Some("first") => Some(GroupFolder::First),
-        Some("last") => Some(GroupFolder::Last),
-        Some(other) => return Err(format!("{other} is not a way to pick a group's folder")),
-    };
-    let import = NornirImport {
-        inventory,
-        target,
-        group_folders,
-    };
-    let preview = read_of(&shell, &workspace, |workspace| import.preview(workspace))?
-        .map_err(|error| error.to_string())?;
-    *files.lock() = Some(import);
-    Ok(preview)
-}
-
-/// Runs the import the last preview showed. Existing hosts are only written
-/// if listed in `replace` (the user confirmed them).
-#[tauri::command]
-fn nornir_import_run(
-    shell: State<'_, Shell>,
-    files: State<'_, NornirFiles>,
-    workspace: MadeFor,
-    replace: Vec<HostId>,
-) -> Result<Edited<ImportReport>, String> {
-    let import = files
-        .lock()
-        .clone()
-        .ok_or("no Nornir inventory has been previewed")?;
-    let mut guard = shell.workspace();
-    let workspace = workspace.among_mut(guard.as_mut())?;
-    let report = import
-        .run(workspace, &replace)
-        .map_err(|error| error.to_string())?;
-    see_imported(&shell, workspace, &report);
-    Ok(Edited {
-        workspace: shell.view(workspace),
-        result: report,
-    })
-}
-
 /// The job plans on screen (#121), each under the id its pre-flight shows:
 /// a start names one and runs exactly it, as the user saw and confirmed it,
 /// even if the workspace changes meanwhile. Forgotten when its job starts,
@@ -3725,7 +3319,8 @@ fn keep_plan(
     let as_of = plans.lock().locks();
     let logins_as_of = manager.logins_generation();
     let kept = {
-        let guard = shell.workspace();
+        // Held: no change of a login comes in between.
+        let guard = shell.hold_workspace();
         let workspace = made_for.among(guard.as_ref())?;
         let mut plan = plan(workspace, &shell.profiles(workspace))?;
         plan.check_host_keys(&manager.known_hosts());
@@ -3882,7 +3477,7 @@ async fn saved_job_save(
     shown: Option<SavedJob>,
     job: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         saved_job_save_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
@@ -3921,16 +3516,16 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
     enodix_core::workspace::secret_answers(&step)
 }
 
-/// Deletes the saved job `shown`, as the window shows it, from the workspace's jobs file, and its
-/// schedules in this folder (#329), off the main thread; the result says
-/// so, or why they could not go.
+/// Deletes the saved job `shown`, as the window shows it, from the
+/// workspace's jobs file, and its schedules in this folder (#329), off the
+/// main thread; the result says so, or why they could not go.
 #[tauri::command]
 async fn saved_job_delete(
     app: AppHandle,
     workspace: MadeFor,
     shown: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         saved_job_delete_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
@@ -3984,7 +3579,7 @@ fn saved_job_plan_now(
     name: String,
 ) -> Result<PlannedAgain, String> {
     let (target, plan) = {
-        let guard = shell.workspace();
+        let guard = shell.hold_workspace();
         let workspace = workspace.among(guard.as_ref())?;
         job::plan_saved(workspace, &shell.profiles(workspace), &name)
             .map_err(|error| error.to_string())?
@@ -4191,78 +3786,6 @@ fn job_cancel(jobs: State<'_, RunningJobs>, id: u64) {
     jobs.cancel(id);
 }
 
-/// The open workspace's kept runs, and which of them still run.
-#[derive(Serialize)]
-struct RunsView {
-    #[serde(flatten)]
-    list: RunList,
-    running: Vec<String>,
-    /// As of before they were read ([`RunStore::mark`]).
-    mark: String,
-}
-
-/// The open workspace's kept runs, newest first (none without an id).
-#[tauri::command]
-async fn job_runs(app: AppHandle) -> Result<RunsView, String> {
-    // Off the window's thread: read again every few seconds while a
-    // schedule's run goes on (#602).
-    off_app(app, move |app| {
-        job_runs_now(&app.state::<Shell>(), &app.state::<Runs>())
-    })
-    .await?
-}
-
-/// The id of the open workspace, if it has one.
-fn open_workspace_id(shell: &Shell) -> Result<Option<String>, String> {
-    let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    Ok(workspace.id().map(str::to_string))
-}
-
-fn job_runs_now(shell: &Shell, runs: &Runs) -> Result<RunsView, String> {
-    let Some(id) = open_workspace_id(shell)? else {
-        return Ok(RunsView {
-            list: RunList {
-                runs: Vec::new(),
-                damaged: Vec::new(),
-            },
-            running: Vec::new(),
-            mark: String::new(),
-        });
-    };
-    Ok(RunsView {
-        mark: runs.0.mark(&id).map_err(|error| error.to_string())?,
-        list: runs.0.list(&id).map_err(|error| error.to_string())?,
-        running: runs.0.running(&id),
-    })
-}
-
-/// The mark of the open workspace's kept runs as they are now (#602): once it
-/// is not the one the runs were listed with, another program (a schedule's)
-/// added one, or one it keeps went on or ended.
-#[tauri::command]
-async fn job_runs_mark(app: AppHandle) -> Result<String, String> {
-    off_app(app, move |app| {
-        open_workspace_id(&app.state::<Shell>())?.map_or(Ok(String::new()), |id| {
-            let runs = app.state::<Runs>();
-            runs.0.mark(&id).map_err(|error| error.to_string())
-        })
-    })
-    .await?
-}
-
-/// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
-/// newest first: job runs, snippet steps and confirmed pastes (#153).
-#[tauri::command]
-async fn activity_day(app: AppHandle, day: Option<String>) -> Result<Vec<ActivityEntry>, String> {
-    off_app(app, move |app| {
-        app.state::<ActivityLog>()
-            .day(&day.unwrap_or_else(ActivityLog::today))
-            .map_err(|error| error.to_string())
-    })
-    .await?
-}
-
 /// The preview last made of a "Fill in from devices" run: applying it
 /// writes what it showed (compared again with the hosts as they are then).
 struct EnrichPreviews(Mutex<Option<KeptPreview>>);
@@ -4315,7 +3838,7 @@ fn enrich_apply(
     run: String,
     replace: Vec<HostId>,
 ) -> Result<Edited<EnrichReport>, String> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     // Only the preview of this run in this workspace: another workspace
     // may have hosts with the same ids.
@@ -4328,130 +3851,6 @@ fn enrich_apply(
         workspace: shell.view(workspace),
         result: report,
     })
-}
-
-/// One kept run of the open workspace.
-#[tauri::command]
-fn job_run(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    run: String,
-) -> Result<StoredRun, String> {
-    runs.0
-        .run(&workspace_id(&shell, &workspace)?, &run)
-        .map_err(|error| error.to_string())
-}
-
-/// One host's output in a kept run of the open workspace.
-#[tauri::command]
-fn job_run_output(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    output: OutputRef,
-) -> Result<String, String> {
-    runs.0
-        .output(&workspace_id(&shell, &workspace)?, &output)
-        .map_err(|error| error.to_string())
-}
-
-/// The hosts of a kept run whose output holds `text`, ignoring case.
-#[tauri::command]
-fn job_run_search(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    run: String,
-    text: String,
-) -> Result<Vec<SearchHit>, String> {
-    runs.0
-        .search(&workspace_id(&shell, &workspace)?, &run, &text)
-        .map_err(|error| error.to_string())
-}
-
-/// A line diff of two hosts' output (of one run, or of two).
-#[tauri::command]
-fn job_compare(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    old: OutputRef,
-    new: OutputRef,
-) -> Result<Vec<DiffLine>, String> {
-    runs.0
-        .compare(&workspace_id(&shell, &workspace)?, &old, &new)
-        .map_err(|error| error.to_string())
-}
-
-/// Copies a kept run into `folder`; the copy's path.
-#[tauri::command]
-fn job_run_export(
-    shell: State<'_, Shell>,
-    runs: State<'_, Runs>,
-    workspace: MadeFor,
-    run: String,
-    folder: PathBuf,
-) -> Result<String, String> {
-    runs.0
-        .export(&workspace_id(&shell, &workspace)?, &run, &folder)
-        .map(|copy| copy.display().to_string())
-        .map_err(|error| error.to_string())
-}
-
-/// Deletes a kept run from disk; refused while it runs.
-#[tauri::command]
-async fn job_run_delete(app: AppHandle, workspace: MadeFor, run: String) -> Result<(), String> {
-    // Off the window's thread: the log folder that is told (#495) can be on
-    // another computer.
-    off_app(app, move |app| {
-        let id = workspace_id(&app.state::<Shell>(), &workspace)?;
-        let runs = app.state::<Runs>();
-        runs.0.delete(&id, &run).map_err(|error| error.to_string())
-    })
-    .await?
-}
-
-/// The saved jobs of the open workspace, whose newest runs stay whatever
-/// their age.
-fn known_jobs(app: &AppHandle) -> Option<KnownJobs> {
-    let shell = app.state::<Shell>();
-    let guard = shell.workspace();
-    guard.as_ref().and_then(KnownJobs::of)
-}
-
-/// Deletes the job runs older than the preference keeps (#510), on a thread
-/// of its own, and tells every window if any went.
-fn delete_old_runs(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let (Some(preferred), Some(runs)) =
-            (app.try_state::<UserPreferences>(), app.try_state::<Runs>())
-        else {
-            return;
-        };
-        let days = preferred.lock().run_keep_days;
-        let old = runs.0.delete_older_than(days, known_jobs(&app).as_ref());
-        for error in &old.failed {
-            eprintln!("an old job run could not be deleted: {error}");
-        }
-        if old.deleted > 0 {
-            let _ = app.emit(RUNS_DELETED_EVENT, old.deleted);
-        }
-    });
-}
-
-/// How many job runs keeping them for `days` days would delete now (#510):
-/// asked before the preference is saved.
-#[tauri::command]
-async fn job_runs_older_than(app: AppHandle, days: u32) -> Result<usize, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<Runs>()
-            .0
-            .count_older_than(days, known_jobs(&app).as_ref())
-    })
-    .await
-    .map_err(|error| error.to_string())
 }
 
 /// The kept versions of the open workspace's host `host`'s configuration,
@@ -4549,7 +3948,6 @@ async fn config_search(
             walk(child, ids);
         }
     }
-    // The workspace's lock is let go before anything is awaited.
     let (id, hosts) = {
         let guard = shell.workspace();
         let workspace = workspace.among(guard.as_ref())?;
@@ -4637,8 +4035,11 @@ fn config_text_for_export(
 /// Saves a terminal's scrollback, as the interface collected it, to the file
 /// the user picked (#105).
 #[tauri::command]
-fn scrollback_save(path: PathBuf, text: String) -> Result<(), String> {
-    enodix_core::scrollback::save_text(&path, &text).map_err(|error| error.to_string())
+async fn scrollback_save(app: AppHandle, path: PathBuf, text: String) -> Result<(), String> {
+    edit_off_main(app, move |_| {
+        enodix_core::scrollback::save_text(&path, &text).map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// Opens a session. Output arrives on `on_output` as raw bytes, already
@@ -4700,7 +4101,10 @@ async fn session_open(
         .map_err(|error| error.to_string())?;
     // A lock while the login is worked out keeps nothing of it (#96).
     let logins_as_of = manager.logins_generation();
-    let (made, mut options, record) = match target {
+    // `held`: the workspace, for one of its hosts, until its session is
+    // recorded, so that a rename finds the session and no change of its
+    // login comes in between.
+    let (made, mut options, record, held) = match target {
         ConnectTarget::Quick {
             host,
             port,
@@ -4722,15 +4126,15 @@ async fn session_open(
                 terminal_type,
             };
             let target = {
-                // Locked once, here: the target is built under it.
-                let guard = shell.workspace();
+                // Held while its jump host's login is read.
+                let guard = shell.hold_workspace();
                 let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
                 let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Ssh(target);
             let record = SessionRecord::new(&name, &title).through(&target);
-            (Made::Quick(target), quick_options(log), record)
+            (Made::Quick(target), quick_options(log), record, None)
         }
         ConnectTarget::QuickTelnet {
             host,
@@ -4747,14 +4151,14 @@ async fn session_open(
                 terminal_type,
             };
             let target = {
-                let guard = shell.workspace();
+                let guard = shell.hold_workspace();
                 let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
                 let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Telnet(target);
             let record = SessionRecord::new(&name, &title).through(&target);
-            (Made::Quick(target), quick_options(log), record)
+            (Made::Quick(target), quick_options(log), record, None)
         }
         ConnectTarget::QuickSerial { port, parameters } => {
             let log = Some(quick_log(&shell, &port, ticket.as_deref()));
@@ -4763,6 +4167,7 @@ async fn session_open(
                 Made::Quick(target),
                 quick_options(log),
                 SessionRecord::new(&name, &title),
+                None,
             )
         }
         ConnectTarget::Local { shell: which } => {
@@ -4784,16 +4189,16 @@ async fn session_open(
                 Made::Quick(target),
                 OpenOptions::default(),
                 SessionRecord::new(&name, &title),
+                None,
             )
         }
         ConnectTarget::SystemSsh { workspace, id } => {
             // The client is asked what it knows by the session, in the tab
             // (#413), not here: a slow first answer would hold the tab back.
-            // Before the workspace is locked below: it locks it too (a
-            // second lock of the same mutex never returned). Only its
+            // Before the workspace is held below: it reads it too. Only its
             // environment: the client starts in its own private folder.
             let (_, environment) = local_start(&shell, &python);
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let workspace = workspace.among(guard.as_ref())?;
             let profiles = shell.profiles(workspace);
             let host = profiles
@@ -4831,7 +4236,7 @@ async fn session_open(
                 attended: true,
                 ..OpenOptions::default()
             };
-            (Made::Quick(target), options, record)
+            (Made::Quick(target), options, record, Some(guard))
         }
         ConnectTarget::Host {
             workspace,
@@ -4907,6 +4312,7 @@ async fn session_open(
     // the connected state says it again.
     let agent_forwarded = manager.agent_forwarded(id).unwrap_or(false);
     records.record(id, record.clone());
+    drop(held);
     tabs.attach(window, tab, id, transport);
     let consumer = relays.start(
         id,
@@ -4946,6 +4352,10 @@ enum Made {
     /// works it out again).
     Host(HostSession),
 }
+
+/// What a session is opened to, with its options and record; for a host of
+/// the workspace, the workspace too, held.
+type HostMade<'a> = (Made, OpenOptions, SessionRecord, Option<WorkspaceGuard<'a>>);
 
 /// The open workspace, for a quick connection through `jump_host` (none: it
 /// takes nothing from it): refused unless `workspace`, the one the jump host
@@ -5009,10 +4419,11 @@ fn local_start(
 }
 
 /// A session to the host `id` of the workspace `made_for`, if it is the open
-/// one, reached `way`, with its options and record, as the host is now.
+/// one, reached `way`, with its options and record, as the host is now; and
+/// the workspace, held since before its login was read.
 #[allow(clippy::too_many_arguments)]
-fn host_made(
-    shell: &Shell,
+fn host_made<'a>(
+    shell: &'a Shell,
     configs: &Configs,
     made_for: &MadeFor,
     id: HostId,
@@ -5020,8 +4431,8 @@ fn host_made(
     name: &str,
     title: &str,
     ticket: Option<&str>,
-) -> Result<(Made, OpenOptions, SessionRecord), String> {
-    let guard = shell.workspace();
+) -> Result<HostMade<'a>, String> {
+    let guard = shell.hold_workspace();
     let workspace = made_for.among(guard.as_ref())?;
     let profiles = shell.profiles(workspace);
     let session = profiles
@@ -5033,7 +4444,7 @@ fn host_made(
     let record = SessionRecord::for_host(workspace, &id, transport, name, title)
         .unwrap_or_else(|| SessionRecord::new(name, title))
         .through(&session.target);
-    Ok((Made::Host(session), options, record))
+    Ok((Made::Host(session), options, record, Some(guard)))
 }
 
 /// What a session to a workspace host does beside connecting, as the
@@ -5099,228 +4510,6 @@ fn host_options(
     }
 }
 
-/// Shows the folder of the host `id`'s session logs in the system's file
-/// manager, creating it if no session has been logged yet.
-#[tauri::command]
-fn logs_open_folder(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    workspace: MadeFor,
-    id: HostId,
-) -> Result<(), String> {
-    let folder = read_of(&shell, &workspace, |workspace| {
-        shell
-            .log_folder(Some(workspace))
-            .create_host_folder(workspace, &id)
-    })?
-    .map_err(|error| format!("cannot create the log folder: {error}"))?;
-    let opened = if enodix_core::opener::in_a_bundle() {
-        // From an AppImage: the file manager must not get its variables.
-        enodix_core::opener::open_detached(&folder).map_err(|error| error.to_string())
-    } else {
-        app.opener()
-            .open_path(folder.display().to_string(), None::<&str>)
-            .map_err(|error| error.to_string())
-    };
-    opened.map_err(|error| format!("cannot open the log folder {}: {error}", folder.display()))
-}
-
-/// What the Settings panel shows of where logs go (#151).
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LogSettings {
-    /// The app's own folder, where logs go with nothing chosen.
-    default_folder: String,
-    /// The folder logs go to now, and whose choice it is.
-    root: LogRoot,
-    /// The fields a file name may use, with what each is.
-    fields: Vec<(String, String)>,
-    /// The default file name template.
-    default_template: String,
-    /// How copying the logs elsewhere goes (#154).
-    copies: LogCopyStatus,
-    /// Why the copies the preferences ask for are not made at all.
-    copies_problem: Option<String>,
-}
-
-/// How copying the logs elsewhere goes now (#154). Asked for again and again
-/// while the preferences are open, so it reads no file and waits for nobody.
-#[tauri::command]
-fn log_copy_status(shell: State<'_, Shell>) -> LogCopyStatus {
-    shell.log_copies.status()
-}
-
-/// Where logs go now: the user's folder, a workspace's approved
-/// suggestion, or the app's own, and what the open workspace suggests.
-#[tauri::command]
-fn log_settings(shell: State<'_, Shell>, preferred: State<'_, UserPreferences>) -> LogSettings {
-    let (copy_folder, syslog) = {
-        let preferences = preferred.lock();
-        (
-            preferences.log_copy_folder.clone(),
-            preferences.log_syslog.clone(),
-        )
-    };
-    let folder = shell
-        .log_preferences
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .0
-        .clone();
-    let guard = shell.workspace();
-    let root = choose_root(shell.logs.root(), &folder, guard.as_ref(), &shell.approvals);
-    LogSettings {
-        default_folder: shell.logs.root().display().to_string(),
-        copies: shell.log_copies.status(),
-        copies_problem: read_copy_settings(Path::new(&root.folder), &copy_folder, &syslog).err(),
-        root,
-        fields: FIELDS
-            .iter()
-            .map(|(name, what)| ((*name).to_owned(), (*what).to_owned()))
-            .collect(),
-        default_template: DEFAULT_TEMPLATE.to_owned(),
-    }
-}
-
-/// Checks the folder logs go to now, and the job runs kept here (#495),
-/// against the record beside the logs (#154). Reads every log and every run,
-/// so it runs off the window's thread and holds no lock meanwhile.
-#[tauri::command]
-async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
-    off_app(app, |app| {
-        let shell = app.state::<Shell>();
-        let root = {
-            let guard = shell.workspace();
-            shell.log_folder(guard.as_ref()).root().to_path_buf()
-        };
-        let runs = app.state::<Runs>();
-        // The runs deleted while this folder was away, if logs went to
-        // another one meanwhile (#495).
-        runs.0.tell_deleted();
-        // What was logged a moment ago, so that it is not told as added.
-        wait_until_recorded(&root, std::time::Duration::from_secs(5));
-        check_logs_and_runs(&root, None, false, &runs.0)
-            .map_err(|error| format!("the logs in {} cannot be checked: {error}", root.display()))
-    })
-    .await?
-}
-
-/// The retentions the open workspace's host `host` asks for that are not
-/// approved on this computer, and an approved deleting by age that is
-/// held (#357), each with what it would delete now.
-#[tauri::command]
-fn retention_asks(
-    shell: State<'_, Shell>,
-    configs: State<'_, Configs>,
-    workspace: MadeFor,
-    host: HostId,
-) -> Result<Vec<enodix_core::retention::RetentionAsk>, String> {
-    let guard = shell.workspace();
-    let workspace = workspace.among(guard.as_ref())?;
-    // `log_folder` takes no workspace lock.
-    let logs = shell.log_folder(Some(workspace));
-    Ok(enodix_core::retention::asks(
-        workspace,
-        &host,
-        &shell.approvals,
-        &configs.0,
-        &logs,
-    ))
-}
-
-/// Approves the open workspace's host `host` keeping `value` of `kind` on
-/// this computer (#357), as the user was asked.
-#[tauri::command]
-fn retention_approve(
-    shell: State<'_, Shell>,
-    workspace: MadeFor,
-    host: HostId,
-    kind: enodix_core::approvals::RetentionKind,
-    value: u32,
-) -> Result<(), String> {
-    let guard = shell.workspace();
-    let workspace = workspace.among(guard.as_ref())?;
-    enodix_core::retention::approve(workspace, &host, kind, value, &shell.approvals)
-}
-
-/// The user said yes to deleting the `count` versions of `host` a held
-/// deleting by age of `days` would delete (#357); how many went.
-#[tauri::command]
-fn retention_delete_held(
-    shell: State<'_, Shell>,
-    configs: State<'_, Configs>,
-    workspace: MadeFor,
-    host: HostId,
-    days: u32,
-    count: usize,
-) -> Result<usize, String> {
-    let guard = shell.workspace();
-    let workspace = workspace.among(guard.as_ref())?;
-    enodix_core::retention::delete_held(workspace, &host, days, count, &shell.approvals, &configs.0)
-}
-
-/// Approves the log folder the open workspace suggests, as the user was
-/// shown it (`path`): from then on, with no folder of the user's own, logs
-/// go there.
-#[tauri::command]
-fn log_folder_approve(
-    shell: State<'_, Shell>,
-    workspace: MadeFor,
-    path: String,
-) -> Result<(), String> {
-    let guard = shell.workspace();
-    let workspace = workspace.among(guard.as_ref())?;
-    approve_suggestion(workspace, &path, &shell.approvals)
-}
-
-/// A file name template read: an example file name for it, or why it is
-/// not one.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LogNamePreview {
-    example: Option<String>,
-    error: Option<String>,
-}
-
-#[tauri::command]
-fn log_file_name_preview(template: String) -> LogNamePreview {
-    match LogNameTemplate::parse(&template) {
-        Ok(template) => LogNamePreview {
-            example: Some(template.example()),
-            error: None,
-        },
-        Err(error) => LogNamePreview {
-            example: None,
-            error: Some(error),
-        },
-    }
-}
-
-/// Whether a session to `target` is logged to a file named with a
-/// `{ticket}`: the window then asks for one before it opens the session. No
-/// for a host of a workspace that is not open: opening it is refused.
-#[tauri::command]
-fn log_ticket_needed(shell: State<'_, Shell>, target: ConnectTarget) -> bool {
-    let guard = shell.workspace();
-    let logs = shell.log_folder(guard.as_ref());
-    if !logs.uses_ticket() {
-        return false;
-    }
-    match target {
-        ConnectTarget::Quick { .. }
-        | ConnectTarget::QuickTelnet { .. }
-        | ConnectTarget::QuickSerial { .. } => true,
-        ConnectTarget::Local { .. } => false,
-        ConnectTarget::Host { workspace, id, .. }
-        | ConnectTarget::Telnet { workspace, id }
-        | ConnectTarget::Raw { workspace, id }
-        | ConnectTarget::Serial { workspace, id }
-        | ConnectTarget::SystemSsh { workspace, id } => workspace
-            .among(guard.as_ref())
-            .is_ok_and(|workspace| logs.host_log(workspace, &id).is_some()),
-    }
-}
-
 /// The web links of the host `id`, each with the URL it opens or why it
 /// is refused.
 #[tauri::command]
@@ -5336,15 +4525,19 @@ fn host_web_links(
 /// on this computer and never in the workspace, and how the host is
 /// reached now.
 #[tauri::command]
-fn own_forwards_list(
-    shell: State<'_, Shell>,
-    manager: State<'_, SessionManager>,
+async fn own_forwards_list(
+    app: AppHandle,
     workspace: MadeFor,
     id: HostId,
 ) -> Result<HostOwnForwards, String> {
-    let own = manager.own_forwards();
-    read_of(&shell, &workspace, |workspace| own.of_host(workspace, &id))?
+    off_app(app, move |app| {
+        let own = app.state::<SessionManager>().own_forwards();
+        read_of(&app.state::<Shell>(), &workspace, |workspace| {
+            own.of_host(workspace, &id)
+        })?
         .map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// Adds `forward` to the user's own forwards of the host `id` (#126), kept
@@ -5728,13 +4921,17 @@ async fn session_reconnect(
     let automatic = automatic.unwrap_or(false);
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
-    // A quick connection has no origin: it reconnects as made.
+    // A quick connection has no origin: it reconnects as made. A host's is
+    // read again with the workspace held, which it is until the session has
+    // its new target: no rename and no change of its login comes in between.
+    let of_a_host = manager.origin(session).map_err(failed)?.is_some();
+    let guard = of_a_host.then(|| shell.hold_workspace());
     let mut record = None;
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
         Some(origin) => {
-            let guard = shell.workspace();
-            let open = guard.as_ref().map(|workspace| shell.profiles(workspace));
+            let open = guard.as_deref().and_then(Option::as_ref);
+            let open = open.map(|workspace| shell.profiles(workspace));
             // The automatic reconnect follows no address change (#93).
             let worked_out = if automatic {
                 Reconnection::work_out_automatically(&origin, open.as_ref())
@@ -5752,7 +4949,7 @@ async fn session_reconnect(
                 Ok(Reconnection::Again(host)) => {
                     // Its Backspace and Delete keys (#100) and its break
                     // sequence (#136) are the host's now.
-                    if let Some(workspace) = guard.as_ref() {
+                    if let Some(workspace) = guard.as_deref().and_then(Option::as_ref) {
                         let transport = host.target.transport();
                         record = records.reconnected(session, transport, workspace);
                     }
@@ -5788,6 +4985,7 @@ async fn session_reconnect(
         Some((None, note)) => (as_made(), Some(note)),
         None => (as_made(), None),
     };
+    drop(guard);
     let events = events.map_err(|error| match error {
         enodix_core::session::SessionError::VaultLocked => ReconnectFailure {
             locked: true,
@@ -6074,234 +5272,6 @@ fn layout_reset(
     // Its members left the group: the other windows show it.
     group::tell_windows(&app, &tabs, &records);
     Ok(view)
-}
-
-/// A layout kept for later, opened again (#104): the new layout and the tabs
-/// that wait, closed, to be connected.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RestoredLayout {
-    layout: WindowView,
-    tabs: Vec<RestoredTab>,
-    /// What may connect at once: none, unless the user chose that, and
-    /// then never a production host (the core decides, as it does for
-    /// `layout_connect_restored`).
-    released: Vec<TabId>,
-    /// When those were asked for, in milliseconds since 1970: the session
-    /// windows' tabs that connect at once say the same (#488).
-    together: Option<u64>,
-    /// Tabs left out, their host no longer in the workspace.
-    dropped: usize,
-    /// The session windows it has (#233), for `layout_open_windows` to
-    /// open.
-    windows: Vec<WindowId>,
-}
-
-/// Which layout to open.
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-enum LayoutSource {
-    /// The one offered at the start.
-    Last,
-    /// One saved by name.
-    Named { name: String },
-}
-
-/// What the last run of the open workspace left, to offer (#104).
-#[tauri::command]
-fn layout_offer(shell: State<'_, Shell>) -> Option<Offered> {
-    let key = shell.workspace().as_ref()?.credential_scope();
-    shell.layouts.offer(&key)
-}
-
-/// Declines the offered layout.
-#[tauri::command]
-fn layout_dismiss_offer(shell: State<'_, Shell>) {
-    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
-    if let Some(key) = key {
-        shell.layouts.take_offer(&key);
-    }
-}
-
-/// The names of the layouts saved for the open workspace.
-#[tauri::command]
-fn layout_names(shell: State<'_, Shell>) -> Vec<String> {
-    let key = shell.workspace().as_ref().map(|w| w.credential_scope());
-    key.map(|key| shell.layouts.names(&key)).unwrap_or_default()
-}
-
-/// Saves the windows' layout under `name`, the session windows with where
-/// they are (#233).
-#[tauri::command]
-fn layout_save_named(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    tabs: State<'_, Tabs>,
-    workspace: MadeFor,
-    name: String,
-) -> Result<(), String> {
-    kept_layouts::note_places(&app);
-    // The workspace first, then the windows (as everywhere else).
-    let (key, windows) = {
-        let guard = shell.workspace();
-        let made_for = workspace;
-        let workspace = made_for.among(guard.as_ref())?;
-        let windows = tabs.lock().kept_for(&made_for);
-        (workspace.credential_scope(), windows)
-    };
-    shell
-        .layouts
-        .save_named(&key, &name, windows)
-        .map_err(|error| error.to_string())
-}
-
-/// Forgets the layout saved as `name`.
-#[tauri::command]
-fn layout_delete_named(
-    shell: State<'_, Shell>,
-    workspace: MadeFor,
-    name: String,
-) -> Result<(), String> {
-    let key = read_of(&shell, &workspace, Workspace::credential_scope)?;
-    shell
-        .layouts
-        .delete_named(&key, &name)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-/// Replaces the main window layout with a kept one, and makes its session
-/// windows' beside it (#233), in place of those holding only closed tabs;
-/// `layout_open_windows` then opens them. Nothing connects here: the tabs
-/// come back closed (see `enodix_core::layout::Restored`).
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn layout_restore(
-    app: AppHandle,
-    window: WebviewWindow,
-    shell: State<'_, Shell>,
-    tabs: State<'_, Tabs>,
-    files: State<'_, files::FileTabs>,
-    port_forwards: State<'_, forwards::ForwardTabs>,
-    records: State<'_, SessionRecords>,
-    preferred: State<'_, UserPreferences>,
-    workspace: MadeFor,
-    source: LayoutSource,
-) -> Result<RestoredLayout, String> {
-    if calling_window(&window)? != WindowId::MAIN {
-        return Err("a layout opens in the main window".into());
-    }
-    let reconnect_preferred = preferred.lock().reconnect_restored_tabs;
-    // The workspace is not held while the windows are locked below.
-    let (key, known, production) = read_of(&shell, &workspace, |w| {
-        (
-            w.credential_scope(),
-            w.host_paste_safety().into_keys().collect::<BTreeSet<_>>(),
-            w.production_hosts(),
-        )
-    })?;
-    let saved = match source {
-        LayoutSource::Last => shell
-            .layouts
-            .take_offer(&key)
-            .ok_or("there is no layout to bring back")?,
-        LayoutSource::Named { name } => shell
-            .layouts
-            .named(&key, &name)
-            .ok_or_else(|| format!("there is no layout named {name}"))?,
-    };
-    // Files tabs of the layout replaced close their connections.
-    {
-        let _runtime = tauri::async_runtime::handle().inner().enter();
-        files.browsers.close_owner(WindowId::MAIN.0);
-    }
-    // Its Port forwards tabs too (#126).
-    port_forwards.connections.close_all();
-    // Only what the user chose connects by itself, and the core leaves
-    // production hosts out of it as it does for every release.
-    let together = reconnect_preferred.then(now_millis);
-    let host = |host: &HostId| known.contains(host).then(|| production.contains(host));
-    let mut opened = Vec::new();
-    let (replaced, restored, dropped, released, layout) = {
-        let mut windows = tabs.lock();
-        let replaced = windows.close_unconnected_windows();
-        let restored = windows
-            .restore(WindowId::MAIN, &saved.main, &host)
-            .map_err(|error| error.to_string())?;
-        if let Some(mut layout) = windows.layout_mut(WindowId::MAIN) {
-            layout.made_for(&workspace);
-        }
-        let released = if reconnect_preferred {
-            let every: Vec<TabId> = restored.tabs.iter().map(|tab| tab.tab).collect();
-            windows
-                .release_restored(WindowId::MAIN, &every, None, &|host| {
-                    production.contains(host)
-                })
-                .map_err(|error| error.to_string())?
-                .released
-        } else {
-            Vec::new()
-        };
-        let mut dropped = restored.dropped;
-        for saved in &saved.windows {
-            let (window, left_out) = windows.open_restored_window(saved, &workspace, &host);
-            dropped += left_out;
-            let Some(window) = window else {
-                continue;
-            };
-            if let Some(asked) = together {
-                windows.connect_at_once(window, asked);
-            }
-            opened.push(window);
-        }
-        let layout = window_view(&windows, WindowId::MAIN)?;
-        (replaced, restored, dropped, released, layout)
-    };
-    session_windows::destroy_closed(&app, replaced);
-    session_windows::announce(&app, &tabs, &records);
-    Ok(RestoredLayout {
-        layout,
-        released,
-        together,
-        dropped,
-        tabs: restored.tabs,
-        windows: opened,
-    })
-}
-
-/// Now, in milliseconds since 1970.
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
-/// Lets restored tabs connect (#104). The core decides, from the workspace
-/// as it is now (a host marked production since, one that inherits it, one
-/// reached through a production jump host): a production tab is released
-/// only when `restored` is that one tab and `named` is it, the press of its
-/// own button, which named it as production. The others are counted in
-/// `leftProduction` and stay closed, whatever this window sent; a session
-/// cannot open in a tab that was not released (`session_open` asks the core
-/// again).
-#[tauri::command]
-fn layout_connect_restored(
-    window: WebviewWindow,
-    shell: State<'_, Shell>,
-    tabs: State<'_, Tabs>,
-    workspace: MadeFor,
-    restored: Vec<TabId>,
-    named: Option<OwnButton>,
-) -> Result<Released, String> {
-    let window = calling_window(&window)?;
-    // The workspace first, then the windows (as everywhere else).
-    let guard = shell.workspace();
-    let production = workspace.among(guard.as_ref())?.production_hosts();
-    tabs.lock()
-        .release_restored(window, &restored, named, &|host| production.contains(host))
-        .map_err(|error| error.to_string())
 }
 
 /// Edits the calling window's layout, or the app's multi-send group, from
@@ -7180,188 +6150,6 @@ async fn own_shell_problem(
         .map_err(|error| error.to_string())
 }
 
-/// Keeps a local shell of the user's own (#210) as typed, in the place of
-/// the one named `replacing` if given. One that could not be opened is
-/// refused with the reason.
-#[tauri::command]
-async fn own_shell_save(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    preferred: State<'_, UserPreferences>,
-    name: String,
-    program: String,
-    arguments: String,
-    replacing: Option<String>,
-) -> Result<Preferences, String> {
-    let own = OwnShell::typed(&name, &program, &arguments)?;
-    // The program may be on a slow network drive.
-    let looked_at = own.clone();
-    let problem = tokio::task::spawn_blocking(move || looked_at.problem())
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(problem) = problem {
-        return Err(problem);
-    }
-    let mut current = preferred.lock();
-    let mut next = current.clone();
-    next.put_own_shell(own, replacing.as_deref())?;
-    adopt_preferences(&app, &shell, &mut current, next)
-}
-
-/// Takes the user's own local shell `name` away. Its open tabs stay.
-#[tauri::command]
-fn own_shell_remove(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    preferred: State<'_, UserPreferences>,
-    name: String,
-) -> Result<Preferences, String> {
-    let mut current = preferred.lock();
-    let mut next = current.clone();
-    next.remove_own_shell(&name);
-    adopt_preferences(&app, &shell, &mut current, next)
-}
-
-/// The user's preferences, as loaded at launch or last saved.
-struct UserPreferences(Mutex<Preferences>);
-
-impl UserPreferences {
-    fn lock(&self) -> MutexGuard<'_, Preferences> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// The window frame's theme for a preference (`None`: the system's).
-fn window_theme(theme: Theme) -> Option<tauri::Theme> {
-    match theme {
-        Theme::System => None,
-        Theme::Light => Some(tauri::Theme::Light),
-        Theme::Dark => Some(tauri::Theme::Dark),
-    }
-}
-
-/// Makes `next` the preferences: saved (normalised) to the data folder, and
-/// the window frame given its theme. Returns what was saved.
-fn adopt_preferences(
-    app: &AppHandle,
-    shell: &Shell,
-    current: &mut Preferences,
-    next: Preferences,
-) -> Result<Preferences, String> {
-    if let Err(error) = LogNameTemplate::parse(&next.log_file_name) {
-        return Err(format!("the log file name is not valid: {error}"));
-    }
-    let next = next.normalized();
-    let copies = |of: &Preferences| {
-        (
-            of.log_folder.clone(),
-            of.log_copy_folder.clone(),
-            of.log_syslog.clone(),
-        )
-    };
-    let copies_changed = copies(&next) != copies(current);
-    let run_keep_changed = next.run_keep_days != current.run_keep_days;
-    if copies_changed {
-        let logs = shell
-            .logs
-            .clone()
-            .with_chosen_root(&next.log_folder, None, &shell.approvals);
-        read_copy_settings(logs.root(), &next.log_copy_folder, &next.log_syslog)?;
-    }
-    next.save(&shell.data_folder)
-        .map_err(|error| format!("the preferences could not be saved: {error}"))?;
-    let theme_changed = next.theme != current.theme;
-    app.state::<Configs>()
-        .0
-        .set_git_repositories(next.git_repositories());
-    app.state::<Configs>()
-        .0
-        .set_git_masking(next.config_git_mask_secrets);
-    if next.vault_lock_minutes != current.vault_lock_minutes {
-        if let Some(lock) = app.try_state::<VaultLock>() {
-            lock.0.set_idle_minutes(next.vault_lock_minutes);
-        }
-    }
-    if let Some(lock) = app.try_state::<VaultLock>() {
-        lock.0.set_lock_with_computer(next.vault_lock_with_computer);
-    }
-    if next.jump_sharing() != current.jump_sharing() {
-        shell.jumps.set_sharing(next.jump_sharing());
-    }
-    if next.secret_manager_programs != current.secret_manager_programs {
-        app.state::<secret_managers::ManagerClients>().adopt(&next);
-    }
-    // Saved: from here on these are the preferences, whatever the frame does.
-    *shell
-        .log_preferences
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) =
-        (next.log_folder.clone(), next.log_file_name.clone());
-    shell.actions.set_preference(&next.log_folder);
-    if copies_changed {
-        shell.copy_logs(&next)?;
-    }
-    *current = next.clone();
-    if run_keep_changed {
-        delete_old_runs(app);
-    }
-    if theme_changed {
-        for window in app.webview_windows().values() {
-            // Only the frame's colours; the page already follows the theme.
-            let _ = window.set_theme(window_theme(next.theme));
-        }
-    }
-    // Detached windows follow the theme and font (the main window applies
-    // its own answer).
-    let _ = app.emit(PREFERENCES_CHANGED_EVENT, &next);
-    Ok(next)
-}
-
-#[tauri::command]
-fn preferences_get(preferred: State<'_, UserPreferences>) -> Preferences {
-    preferred.lock().clone()
-}
-
-/// A key the app keeps for itself and what it does there (`RESERVED_KEYS`).
-#[derive(serde::Serialize)]
-struct ReservedKey {
-    chord: &'static str,
-    what: &'static str,
-}
-
-/// The keys no shortcut or snippet can be bound to, for the Preferences view.
-#[tauri::command]
-fn reserved_keys() -> Vec<ReservedKey> {
-    enodix_core::preferences::RESERVED_KEYS
-        .iter()
-        .map(|(chord, what)| ReservedKey { chord, what })
-        .collect()
-}
-
-#[tauri::command]
-fn preferences_save(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    preferred: State<'_, UserPreferences>,
-    preferences: Preferences,
-) -> Result<Preferences, String> {
-    adopt_preferences(&app, &shell, &mut preferred.lock(), preferences)
-}
-
-/// Steps the terminal font size (all terminals share it).
-#[tauri::command]
-fn preferences_zoom(
-    app: AppHandle,
-    shell: State<'_, Shell>,
-    preferred: State<'_, UserPreferences>,
-    zoom: FontZoom,
-) -> Result<Preferences, String> {
-    let mut current = preferred.lock();
-    let mut next = current.clone();
-    next.zoom(zoom);
-    adopt_preferences(&app, &shell, &mut current, next)
-}
-
 /// How `text` is pasted into the session `id`: its lines, whether the user
 /// confirms it first, and the token its lines go out with (#116). The
 /// safety is the core's record of the session's host, not the window's.
@@ -7523,15 +6311,17 @@ fn paste_plan_sessions(
 
 /// The user said yes to the paste of `token` (#116): its lines may go out.
 #[tauri::command]
-fn paste_approve(
-    gate: State<'_, PasteGate>,
-    manager: State<'_, SessionManager>,
-    activity: State<'_, ActivityLog>,
-    token: PasteToken,
-) -> bool {
+async fn paste_approve(app: AppHandle, token: PasteToken) -> Result<bool, String> {
     // The core notes the paste in the sessions' logs and the day's list
     // (#153).
-    gate.approve_noted(&token, &manager, Some(&activity))
+    edit_off_main(app, move |app| {
+        app.state::<PasteGate>().approve_noted(
+            &token,
+            &app.state::<SessionManager>(),
+            Some(&app.state::<ActivityLog>()),
+        )
+    })
+    .await
 }
 
 /// The paste of `token` is not sent (cancelled): forgotten.
@@ -7622,8 +6412,16 @@ async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(
         .source()
         .ok_or("this build has no release server")?;
     let endpoint = source.url().parse().map_err(|error| format!("{error}"))?;
+    let ending = app.clone();
     let update = app
         .updater_builder()
+        // On Windows it ends the app itself, which then does nothing of what
+        // it does as it quits: what is being written is waited for here
+        // (#494).
+        .on_before_exit(move || {
+            ending.state::<InOrder>().finish_with_the_app();
+            ending.cleanup_before_exit();
+        })
         .endpoints(vec![endpoint])
         .and_then(|builder| builder.build())
         .map_err(|error| error.to_string())?
@@ -7974,7 +6772,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         policy_file: _,
         warnings: _,
     } = launch;
+    let in_order = InOrder::default();
     builder
+        .manage(in_order.clone())
         .manage(TestRun {
             smoke,
             web_links_to,
@@ -8277,7 +7077,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     return Err("the app is not ready".into());
                 };
                 {
-                    let guard = shell.workspace();
+                    // Held: one change of the profiles after another.
+                    let guard = shell.hold_workspace();
                     let Some(workspace) = guard.as_ref() else {
                         return Err("no workspace is open".into());
                     };
@@ -8305,7 +7106,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 });
             }
             app.manage(files::FileTabs {
-                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch),
+                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch)
+                    .with_record(actions.clone()),
                 known_hosts,
             });
             app.manage(tabs);
@@ -8318,10 +7120,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(SessionRecords::new());
             app.manage(enodix_core::paste::PasteWaits::new());
             app.manage(Recordings::new());
-            app.manage(CsvFile(Mutex::new(None)));
-            app.manage(NornirFiles(Mutex::new(None)));
-            app.manage(SshConfigFiles(Mutex::new(None)));
-            app.manage(SessionFiles(Mutex::new(BTreeMap::new())));
+            app.manage(imports::CsvFile::default());
+            app.manage(imports::NornirFiles::default());
+            app.manage(imports::SshConfigFiles::default());
+            app.manage(imports::SessionFiles::default());
             app.manage(JobPlans::default());
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
@@ -8346,7 +7148,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let approvals = Approvals::in_data_folder(&data_folder).with_record(actions.clone());
             app.manage(Configs(
                 ConfigStore::new(folders.configs.clone()),
-                LoginBackupGate::new(approvals.clone()),
+                LoginBackupGate::new(approvals.clone()).with_record(actions.clone()),
             ));
             // Holds the running copy's lock on the data folders for the
             // app's life.
@@ -8385,7 +7187,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
             policy::tell_windows(app.handle().clone(), locker.clone());
-            app.manage(UserPreferences(Mutex::new(preferences)));
+            app.manage(UserPreferences::new(preferences));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
             // if the preference says so.
@@ -8480,7 +7282,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 secret_lookups,
                 jumps: shared_jumps,
                 reconnects: AutoReconnects::new(),
-                workspace: Mutex::new(None),
+                workspace: OpenWorkspace::default(),
                 comments_let_go: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
@@ -8551,7 +7353,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 session_windows::destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(in_order.handler(tauri::generate_handler![
             forwards::host_forwards_planned,
             forwards::host_forwards_open,
             forwards::host_forwards_answer,
@@ -8730,16 +7532,16 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             schedules::schedule_set,
             schedules::schedule_remove,
             schedules::schedule_move_here,
-            job_runs,
-            job_runs_mark,
-            activity_day,
-            job_run,
-            job_run_output,
-            job_run_search,
-            job_compare,
-            job_run_export,
-            job_run_delete,
-            job_runs_older_than,
+            runs::job_runs,
+            runs::job_runs_mark,
+            runs::activity_day,
+            runs::job_run,
+            runs::job_run_output,
+            runs::job_run_search,
+            runs::job_compare,
+            runs::job_run_export,
+            runs::job_run_delete,
+            runs::job_runs_older_than,
             host_create,
             host_save_quick,
             host_rename,
@@ -8751,17 +7553,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             hosts_move,
             hosts_delete,
             host_save,
-            csv_import_read,
-            csv_import_preview,
-            csv_import_run,
-            nornir_import_preview,
-            nornir_import_run,
-            ssh_config_default_path,
-            ssh_config_import_preview,
-            ssh_config_import_run,
-            session_import_read,
-            session_import_preview,
-            session_import_run,
+            imports::csv_import_read,
+            imports::csv_import_preview,
+            imports::csv_import_run,
+            imports::nornir_import_preview,
+            imports::nornir_import_run,
+            imports::ssh_config_default_path,
+            imports::ssh_config_import_preview,
+            imports::ssh_config_import_run,
+            imports::session_import_read,
+            imports::session_import_preview,
+            imports::session_import_run,
             profiles_list,
             profile_save,
             secret_managers::secret_managers_list,
@@ -8773,15 +7575,15 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             secret_proxy_login,
             secret_delete,
             host_login,
-            log_settings,
-            log_copy_status,
-            logs_check,
-            log_folder_approve,
-            retention_asks,
-            retention_approve,
-            retention_delete_held,
-            log_file_name_preview,
-            log_ticket_needed,
+            logs::log_settings,
+            logs::log_copy_status,
+            logs::logs_check,
+            logs::log_folder_approve,
+            logs::retention_asks,
+            logs::retention_approve,
+            logs::retention_delete_held,
+            logs::log_file_name_preview,
+            logs::log_ticket_needed,
             login_address_accept,
             logins_waiting,
             logins_accept,
@@ -8834,12 +7636,12 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             serial_ports,
             local_shell_list,
             own_shell_problem,
-            own_shell_save,
-            own_shell_remove,
+            preferences::own_shell_save,
+            preferences::own_shell_remove,
             session_reconnect,
             session_duplicate,
             session_discard,
-            logs_open_folder,
+            logs::logs_open_folder,
             config_versions,
             config_backed_up,
             config_version,
@@ -8859,18 +7661,19 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             web_link_open,
             layout_reset,
             layout_edit,
-            layout_offer,
-            layout_dismiss_offer,
-            layout_names,
-            layout_save_named,
-            layout_delete_named,
-            layout_restore,
+            layouts::layout_offer,
+            layouts::layout_dismiss_offer,
+            layouts::layout_names,
+            layouts::layout_save_named,
+            layouts::layout_delete_named,
+            layouts::layout_read,
+            layouts::layout_restore,
             session_windows::layout_open_windows,
-            layout_connect_restored,
-            preferences_get,
-            reserved_keys,
-            preferences_save,
-            preferences_zoom,
+            layouts::layout_connect_restored,
+            preferences::preferences_get,
+            preferences::reserved_keys,
+            preferences::preferences_save,
+            preferences::preferences_zoom,
             paste_plan,
             paste_plan_group,
             paste_plan_sessions,
@@ -8898,7 +7701,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             python::python_setup_cancel,
             python::python_use_interpreter,
             python::python_turn_off
-        ])
+        ]))
 }
 
 /// How long the app waits, as it quits, for the logs of open sessions to be
@@ -8913,7 +7716,8 @@ const LOG_COPIES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// for them to end and their runs to be kept; a secret manager's client
 /// that a session waits for is ended (#177). (A crash or a kill runs
 /// nothing: a script's processes end with the app all the same, see
-/// `enodix_core::job`.) The logs of open sessions are finished (#154).
+/// `enodix_core::job`.) The edits sent are written (#494), and the logs of
+/// open sessions finished (#154).
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
     sftp::stop_on_exit(app);
@@ -8933,6 +7737,8 @@ fn end_with_the_app(app: &AppHandle) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
     }
+    // A rename moves logs, so before they are finished.
+    app.state::<InOrder>().finish_with_the_app();
     // Last: what the devices still said while the rest ended is logged.
     if !finish_with_the_app(LOGS_CLOSE_WAIT) {
         eprintln!("some session logs were not finished when the app closed");

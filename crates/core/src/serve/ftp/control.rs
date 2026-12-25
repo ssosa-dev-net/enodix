@@ -14,8 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -26,6 +25,9 @@ use super::super::quota::Share;
 use super::super::{FREE_SPACE_MARGIN, MAX_LISTED};
 use super::data::{active_port, parse_eprt, parse_port, Data, Ends, Refused};
 use super::{FtpOperation, FtpOutcome, Shared, DATA_STALL, MAX_COMMAND_LINE};
+
+#[cfg(any(test, fuzzing))]
+pub(in crate::serve) mod fuzzed;
 
 /// How long the device may take to take a reply.
 const REPLY_WAIT: Duration = Duration::from_secs(10);
@@ -92,12 +94,12 @@ enum Broken {
 type Step<T = ()> = Result<T, Halt>;
 
 /// The commands the device sends, a line each.
-struct Lines {
-    read: OwnedReadHalf,
+struct Lines<R> {
+    read: R,
     buffer: Vec<u8>,
 }
 
-impl Lines {
+impl<R: AsyncRead + Unpin> Lines<R> {
     /// The next line, without its end. Safe to cancel.
     async fn next(&mut self) -> Step<Vec<u8>> {
         loop {
@@ -150,7 +152,7 @@ async fn closing(closing: &mut watch::Receiver<Option<&'static str>>) -> Halt {
 /// the device leaving or `ABOR`. Other commands wait in `queued`. Safe to
 /// cancel.
 async fn interrupted(
-    lines: &mut Lines,
+    lines: &mut Lines<impl AsyncRead + Unpin>,
     queued: &mut VecDeque<Vec<u8>>,
     ending: &mut watch::Receiver<Option<&'static str>>,
 ) -> Broken {
@@ -182,41 +184,21 @@ pub(super) async fn connection(
     };
     let _ = socket.set_nodelay(true);
     let (read, write) = socket.into_split();
-    let mut conversation = Conversation {
-        ends: Ends::new(local, peer),
-        closing: shared.closing.subscribe(),
-        shared,
-        peer,
-        number: place.number,
-        lines: Lines {
-            read,
-            buffer: Vec::new(),
-        },
-        write,
-        queued: VecDeque::new(),
-        data: Data::None,
-        user: None,
-        logged_in: false,
-        login_until,
-        attempts: 0,
-        refusals_logged: 0,
-        bounces_logged: 0,
-        ascii: true,
-        folder: "/".into(),
-        extended_only: false,
-    };
+    let ends = Ends::new(local, peer);
+    let mut conversation =
+        Conversation::new(shared, peer, ends, place.number, login_until, read, write);
     let Err(halt) = conversation.talk().await;
     conversation.end(halt).await;
 }
 
-struct Conversation {
+struct Conversation<R, W> {
     shared: Arc<Shared>,
     peer: SocketAddr,
     ends: Ends,
     /// Its place's number at the door.
     number: u64,
-    lines: Lines,
-    write: OwnedWriteHalf,
+    lines: Lines<R>,
+    write: W,
     closing: watch::Receiver<Option<&'static str>>,
     /// Commands that came during a transfer.
     queued: VecDeque<Vec<u8>>,
@@ -237,7 +219,41 @@ struct Conversation {
     extended_only: bool,
 }
 
-impl Conversation {
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Conversation<R, W> {
+    fn new(
+        shared: Arc<Shared>,
+        peer: SocketAddr,
+        ends: Ends,
+        number: u64,
+        login_until: Instant,
+        read: R,
+        write: W,
+    ) -> Self {
+        Self {
+            ends,
+            closing: shared.closing.subscribe(),
+            shared,
+            peer,
+            number,
+            lines: Lines {
+                read,
+                buffer: Vec::new(),
+            },
+            write,
+            queued: VecDeque::new(),
+            data: Data::None,
+            user: None,
+            logged_in: false,
+            login_until,
+            attempts: 0,
+            refusals_logged: 0,
+            bounces_logged: 0,
+            ascii: true,
+            folder: "/".into(),
+            extended_only: false,
+        }
+    }
+
     async fn talk(&mut self) -> Step<std::convert::Infallible> {
         // Neither the app nor its version named to a device.
         self.reply(220, "FTP server ready").await?;

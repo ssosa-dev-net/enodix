@@ -237,6 +237,12 @@ impl RemoteForwardApprovals {
     pub(crate) fn file(&self) -> &ApprovalFile {
         self.kept.file()
     }
+
+    /// The user opens the forward `key` in this tab only: recorded, kept
+    /// nowhere.
+    fn given_once(&self, key: &RemoteForwardKey) {
+        self.kept.file().given_once(ApprovalKind::PortForward, key);
+    }
 }
 
 /// What a tab answered about its workspace forwards, kept for its
@@ -452,6 +458,9 @@ impl Gate {
                 true
             }
         };
+        if open {
+            self.approvals.given_once(&key);
+        }
         let mut answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
         answers.retain(|(kept, _)| *kept != key);
         answers.push((key, open));

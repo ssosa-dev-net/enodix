@@ -4,6 +4,7 @@
 
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { GuardHit } from "./paste";
+import { preferencesSaved } from "./preferences.svelte";
 import type { Recorded } from "./recordedSnippets";
 import type { Environment, SnippetSteps } from "./workspace";
 import type { WorkspaceRoot } from "./madeFor";
@@ -69,12 +70,13 @@ export type RunEvent =
 
 /** What the steps of the snippet `name` of the workspace `workspace` (by its
  * root) will do on the session `id`; refused once another one is open. */
-export function stepsPreview(
+export async function stepsPreview(
   workspace: WorkspaceRoot,
   id: number,
   name: string,
   answers: Record<string, string>,
 ) {
+  await preferencesSaved();
   return invoke<StepsPreview>("steps_preview", {
     workspace,
     id,
@@ -89,7 +91,7 @@ export function stepsPreview(
  * refused); `confirmed`: the user said yes to the preview (refused
  * otherwise where the preview asks). `workspace` as for the preview.
  */
-export function startSteps(
+export async function startSteps(
   workspace: WorkspaceRoot,
   id: number,
   name: string,
@@ -100,6 +102,7 @@ export function startSteps(
 ) {
   const onEvent = new Channel<RunEvent>();
   onEvent.onmessage = onevent;
+  await preferencesSaved();
   return invoke<void>("steps_start", {
     workspace,
     id,

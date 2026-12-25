@@ -3,6 +3,7 @@
 // what each tab holds (its session) itself, by tab id.
 
 import { invoke } from "@tauri-apps/api/core";
+import { hostSavesDone } from "./hostSaves";
 import type { HostMove } from "./workspace";
 import type { WorkspaceRoot } from "./madeFor";
 
@@ -169,11 +170,13 @@ export interface OwnButton {
  * production: `named.production`. A tab not released here cannot open a
  * session.
  */
-export function connectRestored(
+export async function connectRestored(
   workspace: WorkspaceRoot,
   restored: TabId[],
   named: OwnButton | null,
 ): Promise<ReleasedTabs> {
+  // One marked production just now is not connected as a plain one (#494).
+  await hostSavesDone();
   return invoke<ReleasedTabs>("layout_connect_restored", {
     workspace,
     restored,
@@ -193,7 +196,15 @@ export function dismissLayoutOffer(): Promise<void> {
   return invoke<void>("layout_dismiss_offer");
 }
 
-/** Replaces the main window's layout with a kept one, its tabs closed;
+/** Reads a kept layout for `restoreLayout`, which then waits for no disk. */
+export function readLayout(
+  workspace: WorkspaceRoot,
+  source: LayoutSource,
+): Promise<void> {
+  return invoke<void>("layout_read", { workspace, source });
+}
+
+/** Replaces the main window's layout with the one just read, its tabs closed;
  * its session windows are opened by `openLayoutWindows` then. */
 export function restoreLayout(
   workspace: WorkspaceRoot,

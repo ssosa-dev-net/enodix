@@ -1,0 +1,14 @@
+NOOP
+LIST
+PASV
+CWD sub
+SIZE r1.cfg
+USER lab
+RETR r1.cfg
+PASS wrong
+PASS again
+USER x
+PASS y
+USER z
+PASS z
+NOOP

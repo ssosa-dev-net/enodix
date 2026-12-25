@@ -27,11 +27,14 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::proxy_command::{CommandStream, CommandWatch, ProxyCommand, ProxyCommandSpec};
 use super::{tcp, ConnectStage, OpenError};
+
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
 
 /// The kinds of proxy a host can be reached through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -677,7 +680,7 @@ fn broken(error: &std::io::Error) -> ProxyFailure {
 
 /// The SOCKS5 handshake (RFC 1928, 1929) asking for `host:port`.
 async fn socks5(
-    socket: &mut TcpStream,
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
     login: Option<&ProxyLogin>,
     host: &str,
     port: u16,
@@ -852,7 +855,7 @@ enum HttpAnswer {
 /// its answer, up to the end of the response head (read a byte at a time,
 /// so that nothing the device sends after it is taken).
 async fn http_connect(
-    socket: &mut TcpStream,
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
     login: Option<&ProxyLogin>,
     host: &str,
     port: u16,

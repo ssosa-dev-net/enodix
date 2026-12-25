@@ -56,7 +56,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -66,6 +66,7 @@ use tokio::sync::watch;
 
 use super::browser::edit::{FileVersion, NO_LONGER_THERE};
 use super::failed_uploads::{Device, Verdict};
+use super::recorded::DeviceRecord;
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
@@ -159,6 +160,9 @@ pub struct Transfer {
     /// What a download does when something has its local name (#524):
     /// `None` replaces it, whatever it is.
     landing: Option<Landing>,
+    /// An upload of what the user saved in the editor, which the record of
+    /// the log folder tells apart (#616).
+    pub(super) edited: bool,
 }
 
 /// Where a download that replaces nothing without a yes goes (#524).
@@ -247,6 +251,7 @@ impl Transfer {
             expect: None,
             through: None,
             landing: None,
+            edited: false,
         }
     }
 
@@ -304,6 +309,12 @@ impl Transfer {
         self
     }
 
+    /// It is what the user saved in the editor ([`Transfer::edited`]).
+    pub(super) fn edited(mut self) -> Self {
+        self.edited = true;
+        self
+    }
+
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
@@ -322,6 +333,7 @@ impl Transfer {
             expect: None,
             through: None,
             landing: None,
+            edited: false,
         }
     }
 
@@ -567,6 +579,12 @@ pub enum Partial {
     /// what it left (#347).
     #[error("a partial file may remain: the transfer stopped before it could tell")]
     Unknown,
+    /// The device was asked to put the new file at its name, or to open the
+    /// one there to write over it, and whether it did is not known (#616).
+    #[error(
+        "the device did not say whether it did it: the file there may be the old one, the new one or empty"
+    )]
+    MayBeReplaced,
     #[error("a partial local file remains; it could not be removed ({reason})")]
     RemainsLocally { reason: String },
 }
@@ -889,6 +907,8 @@ impl Connect for Scp {
 #[derive(Clone)]
 pub struct Link {
     pub(super) inner: LinkInner,
+    /// Where the uploads that go over it are recorded, if they are (#616).
+    record: Option<Arc<DeviceRecord>>,
 }
 
 #[derive(Clone)]
@@ -907,29 +927,38 @@ pub(super) enum LinkInner {
 }
 
 impl Link {
+    fn over(inner: LinkInner) -> Self {
+        Self {
+            inner,
+            record: None,
+        }
+    }
+
+    /// The same link, each upload that goes over it told to `record` (#616).
+    pub(super) fn with_record(mut self, record: Arc<DeviceRecord>) -> Self {
+        self.record = Some(record);
+        self
+    }
+
     /// SFTP on a connection the caller keeps open (the Files tab's
     /// browser shares it).
     pub fn sftp(sftp: Sftp) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                _connection: None,
-                commands: None,
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            _connection: None,
+            commands: None,
+        })
     }
 
     /// SFTP on `connection`, which the caller keeps open and shares: an
     /// upload's check (#166) runs its command over it, as long as the
     /// caller holds it.
     pub fn sftp_on(sftp: Sftp, connection: &Arc<FileConnection>) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                _connection: None,
-                commands: Some(Arc::downgrade(connection)),
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            _connection: None,
+            commands: Some(Arc::downgrade(connection)),
+        })
     }
 
     /// SFTP on `connection`, which the link holds open too (#348): a Files
@@ -937,20 +966,16 @@ impl Link {
     /// only once the browser, the host's engine entry and every transfer
     /// running over it have all let go.
     pub(crate) fn sftp_held(sftp: Sftp, connection: Arc<FileConnection>) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                commands: Some(Arc::downgrade(&connection)),
-                _connection: Some(connection),
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            commands: Some(Arc::downgrade(&connection)),
+            _connection: Some(connection),
+        })
     }
 
     /// SCP, connecting for each transfer with `connect`.
     pub fn scp(connect: impl Connect) -> Self {
-        Self {
-            inner: LinkInner::Scp(Arc::new(connect)),
-        }
+        Self::over(LinkInner::Scp(Arc::new(connect)))
     }
 
     pub fn protocol(&self) -> Protocol {
@@ -1074,13 +1099,7 @@ impl From<Files> for Link {
         match files {
             Files::Sftp { connection, sftp } => {
                 let connection = Arc::new(connection);
-                Self {
-                    inner: LinkInner::Sftp {
-                        sftp,
-                        commands: Some(Arc::downgrade(&connection)),
-                        _connection: Some(connection),
-                    },
-                }
+                Self::sftp_held(sftp, connection)
             }
             Files::Scp(scp) => Self::scp(scp),
         }
@@ -2086,6 +2105,7 @@ impl Transfers {
         let cancel = Arc::new(cancel);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
         let seen = Arc::new(Mutex::new(None));
+        let wrote = Arc::new(OnceLock::new());
         entry.running.push(Running {
             id: queued.id,
             remote: queued.transfer.remote.clone(),
@@ -2118,7 +2138,7 @@ impl Transfers {
                 cancelled,
                 keep,
                 (claims.clone(), queued.id),
-                seen.clone(),
+                (seen.clone(), wrote.clone()),
             )))
             .await
             .unwrap_or_else(|fault| Outcome::Failed {
@@ -2126,6 +2146,16 @@ impl Transfers {
                 partial: Partial::Unknown,
             });
             claims.release(queued.id);
+            if let Some(record) = &link.record {
+                // The host's id now, as below. Not recorded under the lock.
+                let under = {
+                    let mut state = engine.state.lock().unwrap();
+                    state.runs_under(queued.id).map(|(host, _)| host.clone())
+                };
+                let host = under.as_ref().unwrap_or(&host);
+                let wrote = wrote.get().map(String::as_str);
+                record.transferred(host, &queued.transfer, wrote, &outcome);
+            }
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
             let refused =
@@ -2374,7 +2404,8 @@ pub(super) async fn cancelled(mut cancel: watch::Receiver<bool>) {
     }
 }
 
-/// Runs one transfer to its outcome.
+/// Runs one transfer to its outcome. `wrote` gets the path it goes to as it
+/// begins: that of the file behind a link, where one has its name (#639).
 async fn run(
     link: &Link,
     transfer: &Transfer,
@@ -2382,7 +2413,7 @@ async fn run(
     cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
-    seen: Arc<Mutex<Option<Seen>>>,
+    (seen, wrote): (Arc<Mutex<Option<Seen>>>, Arc<OnceLock<String>>),
 ) -> Outcome {
     let progress = Progress {
         status,
@@ -2440,6 +2471,7 @@ async fn run(
             partial: Partial::Nothing,
         };
     }
+    let _ = wrote.set(remote.to_owned());
     let checking = cancel.clone();
     // Boxed: in a debug build their frames together all but fill a thread's
     // stack.
@@ -3040,7 +3072,15 @@ async fn place_upload(
     match device_step(sftp, sftp.rename(temp, remote)).await {
         Ok(()) => return Ok(Placed::Renamed),
         Err(TransferError::Device(FileError::AlreadyExists { .. })) => {}
-        Err(error) => return fail(error, remove_remote(sftp, temp).await),
+        Err(error) => {
+            let partial = match (remove_remote(sftp, temp).await, &error) {
+                // It is not at that name, and the device did not say that it
+                // did not rename it.
+                (Partial::Nothing, error) if !refused(error) => Partial::MayBeReplaced,
+                (partial, _) => partial,
+            };
+            return fail(error, partial);
+        }
     }
     // Only a file is moved aside: a folder stays where the device's own
     // programs look for it (#524).
@@ -3129,13 +3169,20 @@ async fn device_step<T>(
     .await
 }
 
+/// Whether the device answered, with a no. SFTP that ends under a request is
+/// no answer.
+fn refused(error: &TransferError) -> bool {
+    matches!(error, TransferError::Device(error) if *error != FileError::SessionEnded)
+}
+
 /// What a stop before the first byte leaves: the file the probe made at
-/// the temporary name (nothing, in place).
-async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str) -> Partial {
-    if in_place {
-        Partial::Nothing
-    } else {
-        remove_remote(sftp, temp).await
+/// the temporary name. In place there is none, but opening the file empties
+/// it: `may_be_open` says that the device was asked to, and did not refuse.
+async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str, may_be_open: bool) -> Partial {
+    match (in_place, may_be_open) {
+        (false, _) => remove_remote(sftp, temp).await,
+        (true, true) => Partial::MayBeReplaced,
+        (true, false) => Partial::Nothing,
     }
 }
 
@@ -3638,6 +3685,7 @@ async fn sftp_upload(
     // Only a temporary file beside the target is kept: never one written in
     // place, which is the target.
     let can_keep = !in_place;
+    let asked = std::sync::atomic::AtomicBool::new(false);
     let writer = tokio::select! {
         biased;
         () = cancelled(cancel.clone()) => {
@@ -3645,11 +3693,12 @@ async fn sftp_upload(
                 partial: if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    before_bytes(sftp, in_place, &temp).await
+                    before_bytes(sftp, in_place, &temp, asked.load(Ordering::Acquire)).await
                 },
             };
         }
         created = while_connected(sftp, within(sftp, async {
+            asked.store(true, Ordering::Release);
             let writer = match &resumed {
                 Some(_) => sftp.open_write_at(&temp, start).await,
                 None => sftp.create(&temp).await,
@@ -3661,7 +3710,8 @@ async fn sftp_upload(
                 let partial = if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    before_bytes(sftp, in_place, &temp).await
+                    let may_be_open = asked.load(Ordering::Acquire) && !refused(&error);
+                    before_bytes(sftp, in_place, &temp, may_be_open).await
                 };
                 return Outcome::Failed { error, partial };
             }

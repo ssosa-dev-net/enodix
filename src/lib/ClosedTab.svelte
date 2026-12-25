@@ -3,6 +3,7 @@
   // itself; the one button does, for this tab alone, so a production host
   // is named by the tab that reconnects it.
   import { onMount } from "svelte";
+  import { focusUncovered } from "./overWindow";
   import type { Environment } from "./workspace";
 
   interface Props {
@@ -46,7 +47,7 @@
   onMount(() => {
     const holder = document.activeElement;
     const free = holder === null || holder === document.body;
-    if (focused && !production && free) button?.focus();
+    if (focused && !production && free) focusUncovered(button);
   });
 </script>
 

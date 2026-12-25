@@ -1,5 +1,6 @@
-// Runs the fuzz targets in fuzz/ (#500): the parsers that read what a device
-// sends, on inputs that a fuzzer makes up.
+// Runs the fuzz targets in fuzz/ (#500, #601): the parsers that read what a
+// device, a proxy or a file from elsewhere brings, on inputs that a fuzzer
+// makes up.
 //
 //   npm run fuzz                               every target, a minute each
 //   npm run fuzz -- zmodem scp --seconds 600   those, ten minutes each
