@@ -354,8 +354,10 @@ else they also call a password ("Token password:"). The app cannot tell
 that from the first one being refused, so it does not send yours again, and
 each transfer asks you for it too. What the device itself
 asks at each login is asked over the tab, as it was when the tab opened: a
-one-time code, or a host key that was trusted once and not remembered. The transfer shows as connecting
-until you answer, however long that takes. Cancel fails that transfer
+one-time code, for example. A host key you answered with **Trust once** is
+not asked about again while the tab stays connected, as long as the device
+shows that same key; a new tab, or Reconnect, asks. The transfer shows as
+connecting until you answer, however long that takes. Cancel fails that transfer
 alone ("the login was cancelled", or the refused key); the next one
 connects and asks for itself. Closing the tab with a question open
 cancels the transfer. Another window's transfers to the host never start to

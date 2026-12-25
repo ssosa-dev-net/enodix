@@ -19,7 +19,7 @@ use enodix_core::files::{
     TransferState, TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
-use enodix_core::session::{HostKeyDecision, SshTarget};
+use enodix_core::session::{HostKeyDecision, HostKeyQuestion, SshTarget};
 use support::links::{is_link, linked};
 use support::scp::ScpQuirk;
 use support::{
@@ -842,9 +842,19 @@ async fn a_cancelled_question_fails_that_transfer_alone_and_the_next_one_asks_ag
     assert_eq!(fs::read(remote.path().join("b.cfg")).unwrap(), b"b");
 }
 
+/// The next question of a browser's transfers, which must be a host key.
+async fn key_asked(events: &mut UnboundedReceiver<BrowserEvent>) -> HostKeyQuestion {
+    match next(events).await {
+        BrowserEvent::HostKey { question } => question,
+        other => panic!("expected a host-key question, got {other:?}"),
+    }
+}
+
+/// Trust once is for the key that was shown: a device replaced while the tab
+/// is open is asked about, and until it is trusted each transfer asks.
 #[tokio::test]
-async fn a_host_key_trusted_once_is_asked_about_for_each_transfer() {
-    let (server, remote) = scp_server().await;
+async fn a_new_host_key_is_asked_about_until_it_is_trusted() {
+    let (mut server, remote) = scp_server().await;
     fs::write(remote.path().join("old.cfg"), b"old").unwrap();
     let browsers = FileBrowsers::new();
     let (id, mut events) = open_scp(
@@ -856,55 +866,43 @@ async fn a_host_key_trusted_once_is_asked_about_for_each_transfer() {
     .await;
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "a.cfg", b"a");
-
     let (_, send) = browsers.send(id, path.clone(), "/a.cfg").unwrap();
-    assert!(matches!(
-        next(&mut events).await,
-        BrowserEvent::HostKey { .. }
-    ));
-    browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     assert!(matches!(last(send).await, TransferState::Done { .. }));
+    nothing_asked(&mut events).await;
 
-    let (_, fetch) = browsers.fetch(id, "/old.cfg", local.path(), false).unwrap();
-    assert!(matches!(
-        next(&mut events).await,
-        BrowserEvent::HostKey { .. }
-    ));
-    browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
-    assert!(matches!(last(fetch).await, TransferState::Done { .. }));
+    server.replace_with_new_host_key().await;
+    server.serve_scp(remote.path());
 
     // Refused, the key fails that transfer with the refusal's reason; the
     // next one asks again.
     let (_, refused) = browsers.send(id, path.clone(), "/b.cfg").unwrap();
     let (_, next_send) = browsers.send(id, path, "/c.cfg").unwrap();
-    assert!(matches!(
-        next(&mut events).await,
-        BrowserEvent::HostKey { .. }
-    ));
+    key_asked(&mut events).await;
     browsers.decide_host_key(id, HostKeyDecision::Cancel);
     match last(refused).await {
         TransferState::Failed { reason, .. } => assert!(reason.contains("host key"), "{reason}"),
         other => panic!("expected failed, got {other:?}"),
     }
-    assert!(matches!(
-        next(&mut events).await,
-        BrowserEvent::HostKey { .. }
-    ));
+    key_asked(&mut events).await;
     browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
     assert!(matches!(last(next_send).await, TransferState::Done { .. }));
     assert!(!remote.path().join("b.cfg").exists());
     assert!(remote.path().join("c.cfg").exists());
+
+    let (_, fetch) = browsers.fetch(id, "/old.cfg", local.path(), false).unwrap();
+    assert!(matches!(last(fetch).await, TransferState::Done { .. }));
+    nothing_asked(&mut events).await;
 }
 
 /// A late decision on one transfer's host key (a second click on its
 /// card) that reaches the core once the next transfer has asked is not
 /// taken for that one (#98): the transfers' questions never share an id,
 /// so the decision names a question that no longer waits, and is dropped.
-/// Taken, its Cancel would have failed the second transfer (with an id
-/// per connection, both questions were 1).
+/// Taken, its Trust once would have trusted a key that nobody was shown
+/// (with an id per connection, both questions were 1).
 #[tokio::test]
 async fn a_late_decision_on_one_transfer_s_host_key_does_not_decide_the_next_one_s() {
-    let (server, _remote) = scp_server().await;
+    let (mut server, remote) = scp_server().await;
     let browsers = FileBrowsers::new();
     let (id, mut events) = open_scp(
         &browsers,
@@ -916,21 +914,27 @@ async fn a_late_decision_on_one_transfer_s_host_key_does_not_decide_the_next_one
     let local = TempDir::new().unwrap();
     let path = local_file(&local, "a.cfg", b"a");
 
+    server.replace_with_new_host_key().await;
+    server.serve_scp(remote.path());
     let (_, first) = browsers.send(id, path.clone(), "/a.cfg").unwrap();
-    let BrowserEvent::HostKey { question: old } = next(&mut events).await else {
-        panic!("expected a host-key question");
-    };
+    let old = key_asked(&mut events).await;
     browsers.decide_host_key_question(id, old.id, HostKeyDecision::TrustOnce);
     assert!(matches!(last(first).await, TransferState::Done { .. }));
 
-    let (_, second) = browsers.send(id, path, "/b.cfg").unwrap();
-    let BrowserEvent::HostKey { question: new } = next(&mut events).await else {
-        panic!("expected a host-key question");
-    };
+    server.replace_with_new_host_key().await;
+    server.serve_scp(remote.path());
+    let (_, second) = browsers.send(id, path.clone(), "/b.cfg").unwrap();
+    let new = key_asked(&mut events).await;
     assert_ne!(new.id, old.id);
-    browsers.decide_host_key_question(id, old.id, HostKeyDecision::Cancel);
-    browsers.decide_host_key_question(id, new.id, HostKeyDecision::TrustOnce);
-    assert!(matches!(last(second).await, TransferState::Done { .. }));
+    browsers.decide_host_key_question(id, old.id, HostKeyDecision::TrustOnce);
+    browsers.decide_host_key_question(id, new.id, HostKeyDecision::Cancel);
+    assert!(matches!(last(second).await, TransferState::Failed { .. }));
+
+    // Nor is the new key noted as trusted.
+    let (_, third) = browsers.send(id, path, "/c.cfg").unwrap();
+    key_asked(&mut events).await;
+    browsers.decide_host_key(id, HostKeyDecision::TrustOnce);
+    assert!(matches!(last(third).await, TransferState::Done { .. }));
 }
 
 #[tokio::test]
