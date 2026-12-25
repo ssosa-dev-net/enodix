@@ -58,7 +58,8 @@ In this order. All behaviour is in the core, `crates/core`; the window
 5. **Forwards, the policy file and the logs.** Remote forwards, which let a
    device reach something through this computer (`session/forward.rs`,
    `session/remote_approval.rs`); ways round the policy (`policy.rs`, `policy`);
-   the hash chain of the logs and their copies on a syslog server (`logging`).
+   the hash chain of the logs and their copies in another folder or on a syslog
+   server (`logging`).
 6. **The vault and the keychain.** `credentials/vault.rs`, `keychain.rs`, the
    move of logins between them, and locking.
 7. **Updates and releases.** `update.rs`, the updater set up in

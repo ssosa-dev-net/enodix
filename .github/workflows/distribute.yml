@@ -276,7 +276,7 @@ jobs:
             skip "$VERSION is not the release GitHub marks as latest ($latest): the apt and dnf repositories stay as they are."
           gh release download "v$VERSION" --repo "$REPO" --pattern SHA256SUMS.txt
           grep -q '\.deb\.asc$' SHA256SUMS.txt ||
-            skip "$VERSION was made before the signing key, so its Linux packages are not signed: the apt and dnf repositories start with the next release."
+            skip "The Linux packages of $VERSION are not signed (made before the key, or on your own computer): the apt and dnf repositories stay as they are."
           echo "wanted=true" >> "$GITHUB_OUTPUT"
       - name: The site's address
         if: steps.wanted.outputs.wanted == 'true'

@@ -177,9 +177,8 @@ repositories. Some things to know:
 - **A release made before the key** has unsigned packages, so it cannot go into
   the repositories; Distribute says so and leaves them out. The first one made
   with the key can.
-- **A release built on your own computer** has unsigned Linux packages. Run
-  Distribute for it with **Put the Linux packages in the apt and dnf
-  repositories** unticked.
+- **A release built on your own computer** has unsigned Linux packages, so it is
+  left out in the same way.
 - **With a required reviewer on the `release` environment**, GitHub asks for your
   approval more than once in a release: before the Windows builds, before the
   Linux packages are signed, and in Distribute.
