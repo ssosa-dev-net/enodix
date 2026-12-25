@@ -16,6 +16,11 @@ vlan:
 version: show version  # quick
 ";
 
+/// The delete of the snippet `name` as the window lists it.
+fn listed(name: &str) -> Value {
+    json!({ "shown": { "name": name, "text": format!("show {name}") } })
+}
+
 #[test]
 fn a_comment_goes_only_once_the_user_lets_it_go() {
     let temp = TempDir::new().unwrap();
@@ -23,7 +28,7 @@ fn a_comment_goes_only_once_the_user_lets_it_go() {
     fs::write(&file, SNIPPETS).unwrap();
     let app = TestApp::start();
     app.open_workspace(temp.path());
-    let delete = || app.invoke("snippet_delete", json!({ "name": "vlan" }));
+    let delete = || app.invoke("snippet_delete", listed("vlan"));
 
     let refused = delete().expect_err("a comment would go");
     let lost = json!([{ "file": "_snippets.yaml", "comments": ["# ask Kim before using this"] }]);
@@ -134,7 +139,7 @@ fn a_yes_counts_for_the_next_edit_alone() {
     fs::write(&file, SNIPPETS).unwrap();
     let app = TestApp::start();
     app.open_workspace(temp.path());
-    let delete = |name: &str| app.invoke("snippet_delete", json!({ "name": name }));
+    let delete = |name: &str| app.invoke("snippet_delete", listed(name));
 
     let refused = delete("vlan").expect_err("a comment would go");
     let_go(&app, &refused);
@@ -153,8 +158,11 @@ fn any_other_refusal_is_text() {
     app.open_workspace(temp.path());
 
     let refused = app
-        .invoke("snippet_delete", json!({ "name": "vlan" }))
-        .expect_err("there is no such snippet");
+        .invoke(
+            "snippet_save",
+            json!({ "shown": null, "snippet": { "name": " ", "text": "show vlan" } }),
+        )
+        .expect_err("a snippet needs a name");
 
     assert!(refused.is_string(), "{refused}");
 }

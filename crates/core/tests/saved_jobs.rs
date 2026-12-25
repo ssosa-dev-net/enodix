@@ -2,8 +2,11 @@
 //! entries whose step or target is gone, bad entries), planning a saved job,
 //! and saving, renaming and deleting them on a copy.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -399,9 +402,10 @@ fn a_new_saved_job_goes_after_the_others_and_reloads() {
 fn a_saved_job_is_renamed_and_changed_in_place() {
     let (_temp, root) = fixture_copy("jobs");
     let mut workspace = Workspace::open(&root).unwrap();
+    let listed = workspace.listed_job("madrid versions");
     workspace
         .save_job(
-            Some("madrid versions"),
+            Some(&listed),
             &job("Madrid check", snippet("Show version"), folder("Paris")),
         )
         .unwrap();
@@ -413,9 +417,10 @@ fn a_saved_job_is_renamed_and_changed_in_place() {
         "{text}"
     );
     // A change of case only is a rename too.
+    let listed = workspace.listed_job("Madrid check");
     workspace
         .save_job(
-            Some("Madrid check"),
+            Some(&listed),
             &job("MADRID check", snippet("Show version"), folder("Paris")),
         )
         .unwrap();
@@ -427,8 +432,13 @@ fn saving_refuses_clashes_backups_host_lists_and_blank_names() {
     let (_temp, root) = fixture_copy("jobs");
     let mut workspace = Workspace::open(&root).unwrap();
     let original = read(&root, JOBS_FILE);
-    let refused = |workspace: &mut Workspace, previous: Option<&str>, job: SavedJob| {
-        workspace.save_job(previous, &job).unwrap_err()
+    let check = workspace.listed_job("Check r1");
+    let nothing = SavedJob {
+        name: "Nothing".into(),
+        ..check.clone()
+    };
+    let refused = |workspace: &mut Workspace, shown: Option<&SavedJob>, job: SavedJob| {
+        workspace.save_job(shown, &job).unwrap_err()
     };
 
     assert!(matches!(
@@ -442,7 +452,7 @@ fn saving_refuses_clashes_backups_host_lists_and_blank_names() {
     assert!(matches!(
         refused(
             &mut workspace,
-            Some("Check r1"),
+            Some(&check),
             job("Everything", snippet("Show version"), folder("Madrid"))
         ),
         EditError::AlreadyExists(_)
@@ -459,10 +469,10 @@ fn saving_refuses_clashes_backups_host_lists_and_blank_names() {
     assert!(matches!(
         refused(
             &mut workspace,
-            Some("Nothing"),
+            Some(&nothing),
             job("New", snippet("Show version"), folder("Madrid"))
         ),
-        EditError::NotFound(_)
+        EditError::ChangedSinceShown { now: None, .. }
     ));
     for (bad, message) in [
         (
@@ -503,12 +513,13 @@ fn saving_refuses_clashes_backups_host_lists_and_blank_names() {
 fn deleting_saved_jobs_and_the_file_goes_with_the_last() {
     let (_temp, root) = fixture_copy("jobs");
     let mut workspace = Workspace::open(&root).unwrap();
-    workspace.delete_job("GONE HOST").unwrap();
+    let gone = workspace.listed_job("GONE HOST");
+    workspace.delete_job(&gone).unwrap();
     assert!(workspace.saved_job("Gone host").is_none());
     assert!(!read(&root, JOBS_FILE).contains("Gone host:"));
     assert!(matches!(
-        workspace.delete_job("Gone host"),
-        Err(EditError::NotFound(_))
+        workspace.delete_job(&gone),
+        Err(EditError::ChangedSinceShown { now: None, .. })
     ));
 
     fs::remove_file(root.join(JOBS_FILE)).unwrap();
@@ -523,7 +534,7 @@ fn deleting_saved_jobs_and_the_file_goes_with_the_last() {
         read(&root, JOBS_FILE),
         "Only:\n  snippet: Show version\n  folder: Madrid\n"
     );
-    workspace.delete_job("only").unwrap();
+    workspace.delete_job(&workspace.listed_job("only")).unwrap();
     assert!(!root.join(JOBS_FILE).exists());
     assert!(workspace.saved_jobs().is_empty());
 }
@@ -676,8 +687,8 @@ fn a_secret_looking_answer_already_in_the_file_is_ignored_and_left_there() {
     let listed = workspace.saved_job("Vlan twenty").unwrap().clone();
     workspace
         .save_job(
-            Some("Vlan twenty"),
-            &SavedJob::new("Vlan 20", listed.step, listed.target),
+            Some(&listed),
+            &SavedJob::new("Vlan 20", listed.step.clone(), listed.target.clone()),
         )
         .unwrap();
     let text = read(&root, JOBS_FILE);
@@ -826,6 +837,10 @@ fn a_saved_job_keeps_its_times_and_hosts_at_once() {
         times.quiet.seconds == 120 && times.longest.seconds == 900
     }));
 
+    let shown = workspace.listed_job("Timed");
     timed.settings.parallel = Some(99);
-    assert!(workspace.save_job(Some("Timed"), &timed).is_err());
+    assert!(matches!(
+        workspace.save_job(Some(&shown), &timed),
+        Err(EditError::Invalid(_))
+    ));
 }

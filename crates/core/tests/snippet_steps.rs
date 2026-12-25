@@ -824,6 +824,17 @@ async fn the_session_ending_ends_the_run() {
     assert_eq!(refused.unwrap_err(), StartError::NotConnected);
 }
 
+/// The prompt `r1# ` ends with the line sent, but is not its echo (#614).
+#[tokio::test]
+async fn a_step_that_sends_only_the_prompts_last_character_goes_on() {
+    let (_server, manager, id, shown) = device(false).await;
+    let runs = StepRuns::new();
+    let steps = ["#", "#", "echo after"].map(Step::send).to_vec();
+    let mut run = start(&runs, &manager, id, plan(Steps::new(steps)));
+    let end = ended(&mut run).await.1;
+    assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+}
+
 /// A log message after the prompt (#513): Enter, once, shows the prompt
 /// again. On a host with no platform any word that ends in `>` may be a
 /// prompt, so output that only looks like one (`----->`) never gets Enter: it
@@ -1921,26 +1932,23 @@ fn a_control_character_from_a_csv_file_is_refused_in_a_step_s_line() {
 async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
     let (_server, manager, id, shown) = device(false).await;
     let runs = StepRuns::new();
-    // `retype` redraws the prompt and its own line, `r1# retype 800 100%`,
-    // ending in `%` as a prompt does, and stays quiet for 800 ms before
+    // `retype` redraws the prompt and its own line, `r1# retype 800 #`,
+    // ending in `#` as a prompt does, and stays quiet for 800 ms before
     // the prompt comes back. Taken for the prompt, the next line went
     // while the device was still busy with this one.
-    let mut events = start(
-        &runs,
-        &manager,
-        id,
-        plan(Steps::new(vec![
-            Step::send("retype 800 100%"),
-            Step::send("echo next"),
-        ])),
-    );
+    let lines = ["retype 800 #", "retype 800 out>", "retype 800 $"];
+    let mut steps = lines.map(Step::send).to_vec();
+    steps.push(Step::send("echo next"));
+    let mut events = start(&runs, &manager, id, plan(Steps::new(steps)));
     let (_, end) = ended(&mut events).await;
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
     let text = shown.text();
-    assert!(
-        text.contains("r1# retype 800 100%\r\nr1# echo next"),
-        "the echo was taken for the prompt: {text:?}"
-    );
+    for (line, next) in lines.iter().zip([lines[1], lines[2], "echo next"]) {
+        assert!(
+            text.contains(&format!("r1# {line}\r\nr1# {next}")),
+            "the echo of {line:?} was taken for the prompt: {text:?}"
+        );
+    }
 }
 
 #[tokio::test]

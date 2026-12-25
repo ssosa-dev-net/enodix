@@ -209,7 +209,7 @@
                   data-snippet-delete={snippet.name}
                   title="Delete"
                   label={`Delete ${snippet.name}`}
-                  onclick={() => removeSnippet(snippet.name)}
+                  onclick={() => removeSnippet(snippet)}
                 />
               </li>
             {/each}

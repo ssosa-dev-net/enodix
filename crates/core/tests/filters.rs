@@ -1,8 +1,11 @@
 //! Saved filters: named sets of conditions kept in the workspace's
 //! `_filters.yaml`, listed, applied to the tree, saved and deleted.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::workspace::{
@@ -181,16 +184,19 @@ fn a_saved_filter_is_written_to_the_filters_file() {
     let mut workspace = Workspace::open(temp.path()).unwrap();
 
     workspace
-        .save_filter(&filter(
-            " Cisco lab ",
-            &[
-                ("vendor", " Cisco "),
-                ("tag", "core"),
-                ("custom. owner ", "noc"),
-                ("tag", "lab"),
-                ("text", "edge"),
-            ],
-        ))
+        .save_filter(
+            None,
+            &filter(
+                " Cisco lab ",
+                &[
+                    ("vendor", " Cisco "),
+                    ("tag", "core"),
+                    ("custom. owner ", "noc"),
+                    ("tag", "lab"),
+                    ("text", "edge"),
+                ],
+            ),
+        )
         .unwrap();
     assert_eq!(
         read(temp.path(), FILTERS_FILE),
@@ -220,7 +226,7 @@ Cisco lab:
     );
 
     workspace
-        .save_filter(&filter("Ciscos", &[("vendor", "cisco")]))
+        .save_filter(None, &filter("Ciscos", &[("vendor", "cisco")]))
         .unwrap();
     assert_eq!(
         read(temp.path(), FILTERS_FILE),
@@ -242,15 +248,16 @@ Ciscos:
 }
 
 #[test]
-fn saving_under_an_existing_name_replaces_that_filter_in_place() {
+fn saving_over_a_filter_replaces_it_in_place() {
     let (_temp, root) = fixture_copy("search");
     let mut workspace = Workspace::open(&root).unwrap();
+    let shown = workspace.listed_filter("Firewalls");
 
     workspace
-        .save_filter(&filter(
-            "FIREWALLS",
-            &[("role", "firewall"), ("site", "Lisbon")],
-        ))
+        .save_filter(
+            Some(&shown),
+            &filter("FIREWALLS", &[("role", "firewall"), ("site", "Lisbon")]),
+        )
         .unwrap();
     let names: Vec<&str> = workspace
         .filters()
@@ -280,21 +287,30 @@ fn the_last_filter_deleted_removes_the_file_unless_a_comment_is_in_it() {
     let (_temp, root) = fixture_copy("search");
     let mut workspace = Workspace::open(&root).unwrap();
 
-    workspace.delete_filter("arista in madrid").unwrap();
+    workspace
+        .delete_filter(&workspace.listed_filter("arista in madrid"))
+        .unwrap();
     assert!(!read(&root, FILTERS_FILE).contains("Arista"));
     assert_eq!(workspace.filters().len(), 4);
 
-    for name in [
-        "Firewalls",
-        "Circuits",
-        "Spanish switches",
-        "Core text",
-        "Colour",
-        "Empty",
-    ] {
-        workspace.delete_filter(name).unwrap();
+    for name in ["Firewalls", "Circuits", "Spanish switches", "Core text"] {
+        workspace
+            .delete_filter(&workspace.listed_filter(name))
+            .unwrap();
     }
     assert!(workspace.filters().is_empty());
+    // Those that cannot be read are not listed: they go by hand.
+    let text = read(&root, FILTERS_FILE);
+    assert!(
+        text.contains("Colour:") && text.contains("Empty:"),
+        "{text}"
+    );
+    let comment = text.lines().next().unwrap().to_owned() + "\nLast:\n  site: Madrid\n";
+    fs::write(root.join(FILTERS_FILE), comment).unwrap();
+    workspace.refresh().unwrap();
+    workspace
+        .delete_filter(&workspace.listed_filter("Last"))
+        .unwrap();
     assert_eq!(
         read(&root, FILTERS_FILE),
         "# Saved filters, in the order they are listed.\n"
@@ -303,12 +319,13 @@ fn the_last_filter_deleted_removes_the_file_unless_a_comment_is_in_it() {
 
     fs::write(root.join(FILTERS_FILE), "Firewalls:\n  role: firewall\n").unwrap();
     workspace.refresh().unwrap();
-    workspace.delete_filter("Firewalls").unwrap();
+    let shown = workspace.listed_filter("Firewalls");
+    workspace.delete_filter(&shown).unwrap();
     assert!(!root.join(FILTERS_FILE).exists());
 
     assert!(matches!(
-        workspace.delete_filter("Firewalls"),
-        Err(EditError::NotFound(_))
+        workspace.delete_filter(&shown),
+        Err(EditError::ChangedSinceShown { now: None, .. })
     ));
 }
 
@@ -328,7 +345,7 @@ fn a_bad_filter_is_refused_and_no_file_changes() {
         filter("Twice", &[("vendor", "Cisco"), ("vendor", "Arista")]),
     ];
     for bad in refused {
-        let result = workspace.save_filter(&bad);
+        let result = workspace.save_filter(None, &bad);
         assert!(
             matches!(result, Err(EditError::Invalid(_))),
             "{}: {result:?}",

@@ -501,8 +501,13 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
     // The forms and questions about hosts and folders.
     twins.refuses("host_rename", json!({ "id": host, "name": "gone" }));
     twins.refuses("host_move", json!({ "id": host, "folder": "Site" }));
-    twins.refuses("host_delete", json!({ "id": host }));
-    twins.refuses("hosts_delete", json!({ "ids": [host] }));
+    let tree = twins.app.workspace_answers()["tree"].clone();
+    twins.refuses("host_delete", json!({ "shown": tree["hosts"][0] }));
+    twins.refuses("hosts_delete", json!({ "shown": tree["hosts"] }));
+    twins.refuses(
+        "folder_delete",
+        json!({ "shown": tree["folders"][0], "deletion": "ifEmpty" }),
+    );
     twins.refuses("hosts_move", json!({ "ids": [host], "folder": "Site" }));
     twins.refuses(
         "host_create",

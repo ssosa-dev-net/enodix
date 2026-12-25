@@ -9,6 +9,7 @@ workspace, add a host and connect, in about ten minutes.
 | --------------------------------------------- | ------------------------------------------------------------------------------- |
 | [Install, update and uninstall](guide/install.md) | Installers, checksums, SmartScreen, updates, silent installs, removing everything |
 | [The inventory](guide/inventory.md)           | Workspace folders, host files, inherited settings, tags, filters, platforms    |
+| [Coming from another client](guide/coming-from-another-client.md) | What SecureCRT, MobaXterm, PuTTY and Termius have that enodix does not |
 | [Sessions](guide/sessions.md)                 | SSH, telnet and serial, tabs and split panes, jump hosts, logs, highlighting   |
 | [Snippets](guide/snippets.md)                 | Saved commands, variables and how they are filled                              |
 | [Multi-send](guide/multi-send.md)             | Typing into a group of terminals at once                                       |

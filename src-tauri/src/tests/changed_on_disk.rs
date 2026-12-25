@@ -1,5 +1,5 @@
-//! A form's save over an entry that changed on disk since the window showed
-//! it, through the shell (#521): the interface is told what the file holds,
+//! A save over an entry that changed on disk since the window showed it, or
+//! its delete, through the shell (#521, #596): the interface is told what the file holds,
 //! and nothing is written until it saves over that.
 
 use std::fs;
@@ -42,7 +42,7 @@ fn save_after_a_pull(
         .expect_err("the pull would be undone");
     let changed = &refused["changedOnDisk"];
     let why = changed["why"].as_str().unwrap();
-    assert!(why.contains("nothing was saved over it"), "{why}");
+    assert!(why.contains("nothing was written"), "{why}");
     assert_eq!(fs::read_to_string(root.join(file)).unwrap(), after);
 
     // Shown that, the user keeps their own.
@@ -99,6 +99,64 @@ fn an_entry_a_pull_removed_is_said_to_be_gone() {
         |_| json!({ "snippet": { "name": "NTP", "text": "ntp server 3" } }),
     );
     assert_eq!(now, Value::Null);
+}
+
+#[test]
+fn a_saved_job_changed_by_a_pull_is_shown_before_it_is_saved_over() {
+    let now = save_after_a_pull(
+        "_jobs.yaml",
+        [
+            "Greet:\n  snippet: Hello\n  folder: ''\n",
+            "Greet:\n  snippet: Bye\n  folder: ''\n",
+        ],
+        "saved_job_save",
+        |workspace| workspace["saved_jobs"][0].clone(),
+        |shown| {
+            let mut job = shown.clone();
+            job["name"] = json!("Welcome");
+            json!({ "job": job })
+        },
+    );
+    assert_eq!(now["step"]["name"], "Bye");
+}
+
+#[test]
+fn a_filter_changed_by_a_pull_is_shown_before_it_is_replaced() {
+    let now = save_after_a_pull(
+        "_filters.yaml",
+        ["Lab:\n  vendor: cisco\n", "Lab:\n  vendor: arista\n"],
+        "filter_save",
+        |workspace| workspace["filters"][0].clone(),
+        |_| {
+            let conditions = json!([{ "field": "site", "value": "Madrid" }]);
+            json!({ "filter": { "name": "Lab", "conditions": conditions } })
+        },
+    );
+    assert_eq!(now["conditions"][0]["value"], "arista");
+}
+
+#[test]
+fn a_folder_description_changed_by_a_pull_is_shown_before_it_is_saved_over() {
+    let now = save_after_a_pull(
+        "_folder.yaml",
+        ["description: Spain\n", "description: Madrid, Spain\n"],
+        "folder_set_description",
+        |workspace| workspace["tree"]["description"].clone(),
+        |_| json!({ "path": "", "description": "Closed" }),
+    );
+    assert_eq!(now, "Madrid, Spain");
+}
+
+#[test]
+fn an_entry_changed_by_a_pull_is_shown_before_it_is_deleted() {
+    let now = save_after_a_pull(
+        "_snippets.yaml",
+        ["NTP: ntp server 1\n", "NTP: ntp server 2\n"],
+        "snippet_delete",
+        |workspace| workspace["snippets"][0].clone(),
+        |_| json!({}),
+    );
+    assert_eq!(now["text"], "ntp server 2");
 }
 
 /// The core has read a pull, and the window has not heard of it yet: a whole

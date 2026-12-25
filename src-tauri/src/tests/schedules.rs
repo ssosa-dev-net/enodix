@@ -43,6 +43,13 @@ fn save_lab(app: &TestApp) {
     );
 }
 
+/// The saved job `name` as the window lists it.
+fn listed_job(app: &TestApp, name: &str) -> Value {
+    let jobs = app.call("workspace_current", json!({}))["saved_jobs"].clone();
+    let jobs = jobs.as_array().unwrap();
+    jobs.iter().find(|job| job["name"] == name).unwrap().clone()
+}
+
 fn greet() -> Value {
     json!({ "kind": "savedJob", "name": "Greet" })
 }
@@ -137,7 +144,7 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
     let renamed = app.call(
         "saved_job_save",
         json!({
-            "previous": "Greet",
+            "shown": listed_job(&app, "Greet"),
             "job": {
                 "name": "Hello all",
                 "step": { "kind": "snippet", "name": "Hello" },
@@ -151,7 +158,10 @@ fn a_schedule_is_set_with_the_plan_shown_listed_and_removed_with_its_job() {
     );
     let view = app.call("schedules_list", json!({}));
     assert_eq!(view["schedules"][0]["work"]["name"], "Hello all");
-    let deleted = app.call("saved_job_delete", json!({ "name": "Hello all" }));
+    let deleted = app.call(
+        "saved_job_delete",
+        json!({ "shown": listed_job(&app, "Hello all") }),
+    );
     assert!(
         deleted["result"].as_str().unwrap().contains("removed"),
         "{deleted}"
@@ -228,7 +238,10 @@ fn opening_another_copy_of_the_workspace_leaves_its_schedules_where_they_were_se
         .invoke("schedule_move_here", json!({ "id": id }))
         .unwrap_err();
     assert!(refused.as_str().unwrap().contains("copy"), "{refused}");
-    let deleted = app.call("saved_job_delete", json!({ "name": "Greet" }));
+    let deleted = app.call(
+        "saved_job_delete",
+        json!({ "shown": listed_job(&app, "Greet") }),
+    );
     assert_eq!(deleted["result"], Value::Null, "{deleted}");
     let view = app.call("schedules_list", json!({}));
     assert_eq!(
@@ -252,7 +265,7 @@ fn opening_another_copy_of_the_workspace_leaves_its_schedules_where_they_were_se
     app.call(
         "saved_job_save",
         json!({
-            "previous": null,
+            "shown": null,
             "job": {
                 "name": "Greet",
                 "step": { "kind": "snippet", "name": "Hello" },

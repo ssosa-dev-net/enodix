@@ -2,6 +2,7 @@
 //! comments, blank lines, quotes, lists on one line and line ends of the rest
 //! stay, and a comment goes only once the user has said so.
 
+use as_listed::AsListed;
 use std::fs;
 use std::path::Path;
 
@@ -14,6 +15,8 @@ use enodix_core::workspace::{
 use support::workspaces::{files, read};
 use tempfile::TempDir;
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
 const R1: &str = "r1.yaml";
@@ -725,7 +728,7 @@ fn folder_settings_keep_their_comments_and_the_file_that_holds_them() {
     let file = "Madrid/_folder.yaml";
     let before = "# Asked for by the NOC\ndescription: Madrid\n";
     let (temp, mut workspace) = workspace_with(&[(file, before), ("Madrid/_x", "")]);
-    workspace.set_folder_tags("Madrid", &["es".into()]).unwrap();
+    workspace.tag_folder("Madrid", &["es".into()]).unwrap();
     let settings = Settings {
         port: Some(2222),
         ..Settings::default()
@@ -737,17 +740,15 @@ fn folder_settings_keep_their_comments_and_the_file_that_holds_them() {
         read(temp.path(), file),
         "# Asked for by the NOC\ndescription: Madrid\ntags:\n- es\nport: 2222\n"
     );
-    workspace.set_folder_tags("Madrid", &[]).unwrap();
-    workspace.set_folder_description("Madrid", None).unwrap();
+    workspace.tag_folder("Madrid", &[]).unwrap();
+    workspace.describe_folder("Madrid", None).unwrap();
     workspace
         .write_folder_settings("Madrid", &Settings::default())
         .unwrap();
     // Empty of values, not of what the NOC asked for.
     assert_eq!(read(temp.path(), file), "# Asked for by the NOC\n");
     assert!(workspace.problems().is_empty());
-    workspace
-        .set_folder_description("Madrid", Some("Spain"))
-        .unwrap();
+    workspace.describe_folder("Madrid", Some("Spain")).unwrap();
     assert_eq!(
         read(temp.path(), file),
         "# Asked for by the NOC\ndescription: Spain\n"
@@ -760,15 +761,13 @@ fn folder_settings_keep_their_comments_and_the_file_that_holds_them() {
     ] {
         fs::write(temp.path().join(file), before).unwrap();
         workspace.refresh().unwrap();
-        workspace
-            .set_folder_description("Madrid", Some("Spain"))
-            .unwrap();
+        workspace.describe_folder("Madrid", Some("Spain")).unwrap();
         assert_eq!(read(temp.path(), file), after);
     }
 
     fs::write(temp.path().join(file), "description: Madrid\n").unwrap();
     workspace.refresh().unwrap();
-    workspace.set_folder_description("Madrid", None).unwrap();
+    workspace.describe_folder("Madrid", None).unwrap();
     assert!(!temp.path().join(file).exists());
 }
 
@@ -823,13 +822,16 @@ fn a_snippet_saved_leaves_the_others_as_they_are() {
 fn deleting_a_snippet_asks_for_the_comments_inside_it() {
     let file = "_snippets.yaml";
     let (temp, mut workspace) = workspace_with(&[(file, SNIPPETS)]);
-    workspace.delete_snippet("Show version").unwrap();
-    let Err(EditError::LosesComments(lost)) = workspace.delete_snippet("Restart") else {
+    workspace
+        .delete_snippet(&workspace.listed_snippet("Show version"))
+        .unwrap();
+    let restart = workspace.listed_snippet("Restart");
+    let Err(EditError::LosesComments(lost)) = workspace.delete_snippet(&restart) else {
         panic!("deleted");
     };
     assert_eq!(lost[0].comments, ["# shown last"]);
     workspace
-        .letting_comments_go(lost, |workspace| workspace.delete_snippet("Restart"))
+        .letting_comments_go(lost, |workspace| workspace.delete_snippet(&restart))
         .unwrap();
     assert_eq!(
         read(temp.path(), file),
@@ -907,7 +909,7 @@ fn a_filter_saved_leaves_the_others_as_they_are() {
         name: "Lab 2".into(),
         ..lab.clone()
     };
-    workspace.save_filter(&filter).unwrap();
+    workspace.save_filter(None, &filter).unwrap();
     assert_eq!(
         read(temp.path(), file),
         format!("{before}Lab 2:\n  tags:\n  - lab\n")
