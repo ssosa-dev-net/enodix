@@ -184,7 +184,7 @@ struct Browser {
     connection: Arc<FileConnection>,
     host: HostName,
     record: Arc<DeviceRecord>,
-    /// SFTP is over, be the connection up or not: no request is sent any more.
+    /// The last request was answered as if SFTP were over ([`Self::recorded`]).
     over: AtomicBool,
 }
 
@@ -238,16 +238,19 @@ impl Browser {
         change: &Change<'_>,
         request: impl Future<Output = Result<(), FileError>>,
     ) -> Result<(), FileError> {
-        // Nothing is sent any more then, and what is left of a folder or a
-        // synchronisation is asked for all the same.
+        // What is left of a folder or a synchronisation is asked for though
+        // SFTP is over, and is never sent. One such answer alone does not say
+        // so: a device can give it to a request and go on.
         let over = self.over.load(Ordering::Acquire) || self.sftp.lost_reason().is_some();
         let answer = request.await;
-        if let Err(FileError::ConnectionLost | FileError::SessionEnded) = &answer {
-            self.over.store(true, Ordering::Release);
-        }
-        if !over {
+        let unsent = matches!(
+            &answer,
+            Err(FileError::ConnectionLost | FileError::SessionEnded)
+        );
+        if !(over && unsent) {
             self.record.answered(&self.host.get(), change, &answer);
         }
+        self.over.store(unsent, Ordering::Release);
         answer
     }
 }

@@ -103,6 +103,9 @@ pub struct SftpQuirks {
     /// made, and then SFTP ends in place of the answer, the connection staying
     /// up (#616).
     quit_after: Mutex<Option<String>>,
+    /// A folder of this name is made, and answered as if the connection were
+    /// lost, though it is not (#616).
+    claim_lost_at: Mutex<Option<String>>,
     /// A `stat` or `lstat` of a file of this name is answered this long
     /// after the answer is ready, while other answers go out meanwhile
     /// (#359): a device that answers one request late.
@@ -142,6 +145,7 @@ impl Default for SftpQuirks {
             never_answer: Mutex::new(None),
             keep_quiet_about: Mutex::new(None),
             quit_after: Mutex::new(None),
+            claim_lost_at: Mutex::new(None),
             answer_late: Mutex::new(None),
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
@@ -181,6 +185,12 @@ impl SftpQuirks {
     /// called so was made.
     pub fn quit_after(&self, name: &str) {
         *self.quit_after.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// The answer to making a folder called `name` says that the connection is
+    /// lost, and SFTP goes on.
+    pub fn claim_lost_at(&self, name: &str) {
+        *self.claim_lost_at.lock().unwrap() = Some(name.to_owned());
     }
 
     fn quits_after(&self, path: &str) -> bool {
@@ -744,6 +754,10 @@ impl russh_sftp::server::Handler for FolderServer {
         fs::create_dir(self.local(&path)?).map_err(|e| refusal(&e))?;
         if self.quirks.quits_after(&path) {
             return Err(quits());
+        }
+        let name = path.rsplit('/').next();
+        if self.quirks.claim_lost_at.lock().unwrap().as_deref() == name {
+            return Err(StatusCode::ConnectionLost.into());
         }
         Ok(ok(id))
     }

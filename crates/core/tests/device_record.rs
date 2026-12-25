@@ -473,6 +473,28 @@ async fn sftp_that_ends_leaves_one_line_for_what_it_was_asked_last() {
     assert_eq!(last.last(), Some(&("upload", "/b.txt", "failed")));
 }
 
+/// A device that says to one request that the connection is lost, and goes on:
+/// what it does next is there.
+#[tokio::test]
+async fn one_wrong_answer_does_not_end_the_record() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    server.serve_sftp(&place.lab.folder("device"));
+    server.sftp_quirks().claim_lost_at("a");
+    let (browsers, id, _events) = place.browse().await;
+
+    assert!(browsers.make_folder(id, "/", "a").await.is_err());
+    browsers.make_folder(id, "/", "b").await.unwrap();
+    browsers.make_folder(id, "/", "c").await.unwrap();
+    let lines = place.lines("fileChange");
+    let expected = [
+        ("newFolder", "/a", "failed"),
+        ("newFolder", "/b", "done"),
+        ("newFolder", "/c", "done"),
+    ];
+    assert_eq!(told(&lines), expected);
+}
+
 /// Saved through a link, the file it leads to is what changed (#594).
 #[cfg(unix)]
 #[tokio::test]
