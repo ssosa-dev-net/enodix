@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import HostsView from "./HostsView.svelte";
 import Dialog from "./Dialog.svelte";
 import { inventory, setWorkspace } from "./inventory.svelte";
-import { fakeShell, type FakeShell } from "../test/shell";
+import { fakeShell, pending, type FakeShell } from "../test/shell";
 import type { Folder, Host, WorkspaceView } from "./workspace";
 import { rootAt } from "../test/workspace";
 
@@ -291,6 +291,24 @@ describe("connecting to a selection", () => {
     await settle();
     expect(inventory.dialog?.title).toBe("Connect to production hosts");
     expect(opened).toEqual([]);
+    dialog();
+    expect(document.activeElement?.textContent).toBe("Connect to 2 hosts");
+  });
+
+  test("a question that comes after the keyboard moved starts on Cancel", async () => {
+    const plan = pending();
+    shell.answer("hosts_connect_plan", () => plan.promise);
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    // Clicked and typed in meanwhile.
+    document.body.appendChild(document.createElement("textarea")).focus();
+    plan.resolve({ ...PLAN, production: ["Madrid/r1.yaml"] });
+    await settle();
+    expect(inventory.dialog?.title).toBe("Connect to production hosts");
+    dialog();
+    expect(document.activeElement?.textContent).toBe("Cancel");
   });
 
   test("a host that must be asked for credentials is named, not dropped, and the selection stays", async () => {

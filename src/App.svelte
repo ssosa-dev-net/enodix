@@ -257,7 +257,13 @@
   import Save from "@lucide/svelte/icons/save";
   import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
   import Trash2 from "@lucide/svelte/icons/trash-2";
-  import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
+  import {
+    askForKeys,
+    givingKeys,
+    keyMark,
+    keysAsked,
+    keysNow,
+  } from "./lib/keys";
   import {
     activeKeys,
     bindingOf,
@@ -2089,11 +2095,16 @@
   // a job runs, else at once.
   void getCurrentWindow().onCloseRequested(async (event) => {
     event.preventDefault();
-    if (quitting) return;
+    // The question about comments is of an edit not saved yet: answered
+    // first, also if it came of the field committed here.
+    if (quitting || lostComments.current) return;
     // Unsaved host edits first (#10): Cancel keeps the window open. A
-    // field being typed in is committed first, so that it is asked about.
+    // field being typed in is committed first, so that it is asked about,
+    // and has the keys again after Cancel.
+    const keys = keysNow();
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
+    keys.giveBack();
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -2101,6 +2112,7 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
+    if (lostComments.current) return;
     if (live + transfers + jobs + edits === 0) await closeMainWindow();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
@@ -2509,11 +2521,16 @@
     await edit({ kind: "dismissTab", tab });
   }
 
-  /** Shows the connect view (with `next`) in the active pane. */
-  async function showConnectView(next: View) {
+  /** Shows the connect view (with `next`) in the active pane. `ask`: as
+   * for `edit`. */
+  async function showConnectView(next: View, ask = true) {
     view = next;
     if (layout)
-      await edit({ kind: "showConnectView", pane: layout.activePane });
+      await edit(
+        { kind: "showConnectView", pane: layout.activePane },
+        undefined,
+        ask,
+      );
   }
 
   // The profiles a workspace names change with its files, and each
@@ -2583,13 +2600,12 @@
     }
     if (quiet) return false;
     const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-    void showConnectView({
-      kind: "prompt",
-      workspace,
-      host,
-      protocol,
-      missingProfile,
-    });
+    // The form takes the keyboard only where the user left it.
+    askForKeys(mark);
+    void showConnectView(
+      { kind: "prompt", workspace, host, protocol, missingProfile },
+      false,
+    );
     return true;
   }
 
@@ -3036,6 +3052,9 @@
       inventory.dialog ||
       inventory.palette ||
       lostComments.current ||
+      unsavedQuestion.current ||
+      savingLayout !== null ||
+      vaultAsked ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
@@ -3821,10 +3840,7 @@
     {jobs}
     {edits}
     onquit={() => void closeMainWindow()}
-    oncancel={() => {
-      quitting = null;
-      requestKeys();
-    }}
+    oncancel={() => (quitting = null)}
   />
 {/if}
 
@@ -3882,9 +3898,13 @@
     reason="Stored logins wait for the master password. Open sessions stayed connected."
     onunlocked={() => {
       vaultAsked = false;
+      requestKeys();
       void refreshProfiles();
     }}
-    oncancel={() => (vaultAsked = false)}
+    oncancel={() => {
+      vaultAsked = false;
+      requestKeys();
+    }}
   />
 {/if}
 

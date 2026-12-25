@@ -2,7 +2,9 @@
   // The frame of a temporary server's panel (#137), TFTP, SFTP or FTP: a dialog
   // over the window with its title and a Close button, closed by Escape or
   // a click beside it unless something is being done.
-  import type { Snippet } from "svelte";
+  import { onMount, type Snippet } from "svelte";
+  import { keysFree } from "./keys";
+  import { covered, overWindow } from "./overWindow";
   import type { ServerMarker } from "./serve";
 
   interface Props {
@@ -16,26 +18,37 @@
 
   let { marker, title, busy, onclose, children }: Props = $props();
 
-  function onwindowkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !busy) {
-      event.preventDefault();
-      onclose();
-    }
+  let panel: HTMLElement;
+
+  // Taken from the terminal: to the first field, or to the panel of a server
+  // that runs, which has only buttons that end something.
+  const takeKeys = () =>
+    (panel.querySelector<HTMLElement>("input:not(:disabled)") ?? panel).focus();
+  onMount(takeKeys);
+
+  // Again once it was started or stopped: the button for that is gone.
+  $effect(() => {
+    if (!busy && keysFree() && !covered(panel)) takeKeys();
+  });
+
+  function escape() {
+    if (!busy) onclose();
   }
 </script>
-
-<svelte:window onkeydown={onwindowkeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   class="backdrop"
+  use:overWindow={escape}
   onclick={(event) => {
     if (event.target === event.currentTarget && !busy) onclose();
   }}
 >
   <div
     class="panel"
+    bind:this={panel}
     role="dialog"
+    tabindex="-1"
     aria-modal="true"
     aria-labelledby={`${marker}-title`}
     data-dialog={marker}
@@ -56,7 +69,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 22;
     display: flex;
     justify-content: center;
     align-items: flex-start;

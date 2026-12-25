@@ -6,6 +6,7 @@
   import { unsaved } from "./hostDrafts.svelte";
   import { inventory } from "./inventory.svelte";
   import { notSaved } from "./lostComments.svelte";
+  import { overWindow } from "./overWindow";
   import { NEW_SNIPPET } from "./snippetDrafts.svelte";
   import { findHost } from "./workspace";
 
@@ -28,14 +29,6 @@
   // Taken from the terminal or the field; Enter by reflex saves.
   onMount(() => save.focus());
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
-
   const name = (id: string) => {
     const tree = inventory.workspace?.tree;
     return (tree && findHost(tree, id)?.name) ?? id;
@@ -54,10 +47,9 @@
   );
 </script>
 
-<svelte:window {onkeydown} />
-
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-unsaved-title"
@@ -101,7 +93,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
     display: grid;
     place-items: center;
     padding: var(--space-6);

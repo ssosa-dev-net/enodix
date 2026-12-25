@@ -17,6 +17,7 @@ import {
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
+import { keyMark } from "./keys";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
@@ -61,6 +62,10 @@ export interface DialogRequest {
   fields: DialogField[];
   confirm: string;
   danger?: boolean;
+  /** The `keyMark` at the user's action, for a question that waits for an
+   * answer of the core first: if the keyboard moved meanwhile, a key meant
+   * for elsewhere must not confirm it. */
+  asked?: number;
   /** Resolves to an error to show, or null to close the dialog. */
   onconfirm: (values: Record<string, string>) => Promise<string | null>;
 }
@@ -1307,6 +1312,7 @@ export function remove(item: Item) {
   }
   // An empty folder goes at once; one with files in it asks first, hosts or
   // not: the tree does not show them all (#516).
+  const asked = keyMark();
   attempt(async () => {
     const answer = await api.deleteFolder(workspace, item.path, false);
     if (answer.kind === "deleted") {
@@ -1321,6 +1327,7 @@ export function remove(item: Item) {
       fields: [],
       confirm: `Delete ${files}`,
       danger: true,
+      asked,
       onconfirm: () =>
         inDialog(async () => {
           const confirmed = await api.deleteFolder(workspace, item.path, true);
@@ -1371,6 +1378,7 @@ export async function connectHosts(
   open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
   const workspace = workspaceHere();
+  const asked = keyMark();
   let plan: api.ConnectPlan;
   try {
     plan = await api.connectPlan(workspace, selection);
@@ -1417,7 +1425,8 @@ export async function connectHosts(
     }
     if (said.length > 0) inventory.editError = said.join(" ");
   };
-  const askProduction = () => {
+  /** `first`: nothing was asked before it. */
+  const askProduction = (first: boolean) => {
     if (plan.production.length === 0) {
       void go();
       return;
@@ -1432,6 +1441,7 @@ export async function connectHosts(
       fields: [],
       confirm: `Connect to ${countOf(plan.hosts.length)}`,
       danger: true,
+      asked: first ? asked : undefined,
       onconfirm: async () => {
         void go();
         return null;
@@ -1439,7 +1449,7 @@ export async function connectHosts(
     };
   };
   if (!plan.asksForCount) {
-    askProduction();
+    askProduction(true);
     return;
   }
   inventory.dialog = {
@@ -1447,12 +1457,13 @@ export async function connectHosts(
     message: `This opens ${plan.hosts.length} sessions, each in a tab of its own. They do not join multi-send.`,
     fields: [],
     confirm: `Open ${plan.hosts.length} tabs`,
+    asked,
     onconfirm: async () => {
       if (plan.production.length === 0) {
         void go();
       } else {
         // Production asks again, after this dialog has closed.
-        setTimeout(askProduction, 0);
+        setTimeout(() => askProduction(false), 0);
       }
       return null;
     },

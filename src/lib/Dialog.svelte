@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import type { DialogRequest } from "./inventory.svelte";
+  import { keyMark, keysFree } from "./keys";
+  import { covered, overWindow } from "./overWindow";
 
   interface Props {
     request: DialogRequest;
@@ -21,28 +23,49 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
 
+  let form: HTMLFormElement | undefined;
+  let confirm: HTMLButtonElement;
+  let cancel: HTMLButtonElement;
+
+  // Before this dialog takes the keyboard itself.
+  const late = untrack(
+    () => request.asked !== undefined && request.asked !== keyMark(),
+  );
+
+  // To the first field, or without one to the button that confirms (to
+  // Cancel if the keyboard moved since the user asked for this). Not
+  // `autofocus`, which leaves the focus on the row of the tree that has it:
+  // Enter would then connect to the host the dialog is about.
+  const takeKeys = () =>
+    (
+      form?.querySelector<HTMLElement>("input, select, textarea") ??
+      (late ? cancel : confirm)
+    ).focus();
+  onMount(takeKeys);
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
     error = await request.onconfirm({ ...values });
     busy = false;
-    if (error === null) onclose();
-  }
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") onclose();
+    if (error === null) {
+      onclose();
+      return;
+    }
+    // The button, off meanwhile, may have lost it.
+    await tick();
+    if (form && keysFree() && !covered(form)) takeKeys();
   }
 </script>
 
-<svelte:window {onkeydown} />
-
 <div
   class="backdrop"
+  use:overWindow={onclose}
   role="dialog"
   aria-modal="true"
   aria-labelledby="dialog-title"
 >
-  <form onsubmit={submit}>
+  <form bind:this={form} onsubmit={submit}>
     <h2 id="dialog-title">{request.title}</h2>
     {#if request.message}
       <p>{request.message}</p>
@@ -55,7 +78,7 @@
       </ul>
     {/if}
 
-    {#each request.fields as field, index (field.name)}
+    {#each request.fields as field (field.name)}
       {#if field.checkbox}
         <label class="tick">
           <input
@@ -84,11 +107,9 @@
               autocomplete="off"
               spellcheck="false"></textarea>
           {:else}
-            <!-- svelte-ignore a11y_autofocus -->
             <input
               name={field.name}
               bind:value={values[field.name]}
-              autofocus={index === 0}
               autocomplete="off"
               spellcheck="false"
             />
@@ -103,13 +124,12 @@
     {/if}
 
     <div class="actions">
-      <button type="button" onclick={onclose}>Cancel</button>
-      <!-- svelte-ignore a11y_autofocus -->
+      <button type="button" bind:this={cancel} onclick={onclose}>Cancel</button>
       <button
         type="submit"
+        bind:this={confirm}
         class:danger={request.danger}
-        disabled={busy}
-        autofocus={request.fields.length === 0}>{request.confirm}</button
+        disabled={busy}>{request.confirm}</button
       >
     </div>
   </form>
@@ -119,7 +139,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 20;
     display: grid;
     place-items: center;
     padding: var(--space-4);

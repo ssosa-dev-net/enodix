@@ -4,6 +4,7 @@
   // (#124): asked once, then every window closes.
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
+  import { overWindow } from "./overWindow";
   import { inSessionWindows } from "./windows";
 
   interface Props {
@@ -39,14 +40,6 @@
 
   // Taken from the terminal; Enter by reflex keeps everything open.
   onMount(() => cancel.focus());
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
 
   const sessions = $derived(live === 1 ? "1 session" : `${live} sessions`);
   const where = $derived(inSessionWindows(live, elsewhere));
@@ -87,10 +80,9 @@
   );
 </script>
 
-<svelte:window {onkeydown} />
-
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-quit-title"
@@ -124,7 +116,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 40;
     display: grid;
     place-items: center;
     padding: var(--space-6);

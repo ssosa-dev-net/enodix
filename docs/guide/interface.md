@@ -436,6 +436,10 @@ it, and the terminals in tabs and split panes.
   So does "Remove a comment from …?": it shows the comments that a change
   would remove from a workspace file, and **Cancel** saves nothing (see
   [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).
+  One can open over another: the newest is on top, Escape answers it alone,
+  and then the keyboard goes back to where it was. After **Save this
+  layout**, **Workspaces**, a file server's panel or the master password it
+  goes to the terminal on screen, if there is one.
 - **First window**: with no workspace open, the active pane shows the
   welcome view (recent workspaces, open a folder, create a workspace,
   quick connect); side views that need a workspace say so. The

@@ -14051,6 +14051,24 @@ async function keptLayouts({
     // Saved from the palette, under a name.
     await runPalette("layout-save", "layout");
     await until("the name asked", () => exists("[data-save-layout]"));
+    // Closing the window (as Alt+F4 does: the Close button is behind) asks
+    // over it (#628). Escape answers that alone, and the name has the
+    // keyboard again.
+    await windowCommand(evaluate, "close");
+    await until("the quit question over the name", () =>
+      exists("[data-confirm-quit]"),
+    );
+    await reachable(evaluate, "[data-quit=cancel]");
+    await pressKey(evaluate, "Escape");
+    await until(
+      "the quit question gone",
+      async () => !(await exists("[data-confirm-quit]")),
+    );
+    await until("the name with the keyboard again", () =>
+      evaluate(
+        `document.activeElement?.matches("[data-save-layout] [name=layout-name]")`,
+      ),
+    );
     // Filling the form submits it.
     await fillForm({ "layout-name": name }, "[data-save-layout] form");
     await until(
