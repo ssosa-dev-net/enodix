@@ -45,9 +45,13 @@
 //! but stays listed (with why), so it can be fixed in the app; it is not
 //! used.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
 use serde_norway::{Mapping, Value};
 
 use super::{plain, scalar_text};
+use crate::names::trimmed_key;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
@@ -87,6 +91,12 @@ const OPTIONAL: [&str; 19] = [
 /// ones, in order, and a message for each problem in it (file order).
 pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
     let mut listed = built_in_platforms();
+    // Where the definition of each name is in the list.
+    let mut named: HashMap<String, usize> = listed
+        .iter()
+        .enumerate()
+        .map(|(at, listed)| (trimmed_key(&listed.definition.name), at))
+        .collect();
     let mut errors = Vec::new();
     for (key, values) in document {
         let Some(name) = scalar_text(key).map(|name| name.trim().to_string()) else {
@@ -122,27 +132,30 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
             },
             error,
         };
-        match listed
-            .iter_mut()
-            .find(|listed| listed.definition.is_named(&name))
-        {
-            Some(existing) if existing.source == PlatformSource::BuiltIn => *existing = entry,
-            Some(_) => errors.push(format!("platform `{name}` is defined twice")),
-            None => listed.push(entry),
+        match named.entry(trimmed_key(&name)) {
+            Entry::Occupied(at) if listed[*at.get()].source == PlatformSource::BuiltIn => {
+                listed[*at.get()] = entry;
+            }
+            Entry::Occupied(_) => errors.push(format!("platform `{name}` is defined twice")),
+            Entry::Vacant(at) => {
+                at.insert(listed.len());
+                listed.push(entry);
+            }
         }
     }
-    // Other names that find another definition (save refuses them).
+    // Other names that find another definition (save refuses them): the one
+    // of that name, or an earlier one that has it as an other name too.
+    let mut answers: HashMap<String, usize> = HashMap::new();
     for (at, entry) in listed.iter().enumerate() {
         for other in &entry.definition.other_names {
-            let taken = listed.iter().enumerate().find(|(before, earlier)| {
-                *before != at
-                    && (earlier.definition.is_named(other)
-                        || (*before < at && earlier.definition.answers_to(other)))
-            });
-            if let Some((_, earlier)) = taken {
+            let key = trimmed_key(other);
+            let called = named.get(&key).copied().filter(|&found| found != at);
+            let first = *answers.entry(key).or_insert(at);
+            let answering = (first < at).then_some(first);
+            if let Some(taken) = called.into_iter().chain(answering).min() {
                 errors.push(format!(
                     "platform `{}`: the other name `{other}` finds platform `{}`",
-                    entry.definition.name, earlier.definition.name
+                    entry.definition.name, listed[taken].definition.name
                 ));
             }
         }
@@ -200,13 +213,13 @@ fn other_names(fields: &Mapping) -> Result<Option<Vec<String>>, String> {
 
 /// Names trimmed, blank ones dropped, each once (ignoring case).
 fn clean_names(names: &[String]) -> Vec<String> {
-    let mut clean: Vec<String> = Vec::new();
-    for name in names.iter().map(|name| name.trim()) {
-        if !name.is_empty() && !clean.iter().any(|kept| same(kept, name)) {
-            clean.push(name.to_string());
-        }
-    }
-    clean
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty() && seen.insert(trimmed_key(name)))
+        .map(str::to_string)
+        .collect()
 }
 
 /// A blank value is none.

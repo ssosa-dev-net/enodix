@@ -864,13 +864,15 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
 
     let mut web_links: Vec<Effective<WebLink>> = Vec::new();
     let mut tags: Vec<Effective<String>> = Vec::new();
-    let mut forwards: Vec<Effective<ForwardSetting>> = Vec::new();
+    // `None` where a nearer level replaced or dropped one.
+    let mut forwards: Vec<Option<Effective<ForwardSetting>>> = Vec::new();
     let mut buttons: Vec<Effective<String>> = Vec::new();
-    // Where each link and tag is in its list, and the buttons there are:
+    // Where each link, tag and forward is in its list, and the buttons there are:
     // looking through the lists instead takes quadratic time, and one file
     // with 100,000 tags held up the window (#502).
     let mut link_at: HashMap<&str, usize> = HashMap::new();
     let mut tag_at: HashMap<&str, usize> = HashMap::new();
+    let mut forward_at: HashMap<&str, usize> = HashMap::new();
     let mut pinned: HashSet<String> = HashSet::new();
     for level in levels.iter().rev() {
         for pin in &level.settings.buttons {
@@ -888,15 +890,20 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         // shadows one of its name set further up (#126): the user meant to
         // replace that one, never to fall back to it.
         for name in &level.settings.unusable_forwards {
-            forwards.retain(|f| f.value.name != *name);
+            if let Some(at) = forward_at.remove(name.as_str()) {
+                forwards[at] = None;
+            }
         }
         for forward in &level.settings.forwards {
-            forwards.retain(|f| f.value.name != forward.name);
+            if let Some(at) = forward_at.remove(forward.name.as_str()) {
+                forwards[at] = None;
+            }
             if !forward.is_off() {
-                forwards.push(Effective {
+                forward_at.insert(&forward.name, forwards.len());
+                forwards.push(Some(Effective {
                     value: forward.clone(),
                     origin: level.origin.clone(),
-                });
+                }));
             }
         }
         for link in &level.settings.web_links {
@@ -995,7 +1002,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         unusable_proxy,
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
-        forwards,
+        forwards: forwards.into_iter().flatten().collect(),
         buttons,
         serial: EffectiveSerial {
             port: nearest(levels, |s| s.serial.port.clone()),
@@ -1660,6 +1667,7 @@ pub fn checked_forwards(
     off_allowed: bool,
 ) -> Result<Vec<ForwardSetting>, String> {
     let mut checked: Vec<ForwardSetting> = Vec::new();
+    let mut names = HashSet::new();
     for forward in forwards {
         let forward = ForwardSetting::new(forward.name.trim(), forward.forward.trim());
         match (forward.name.is_empty(), forward.forward.is_empty()) {
@@ -1689,7 +1697,7 @@ pub fn checked_forwards(
         if let Some(Err(problem)) = forward.port_forward() {
             return Err(format!("forward `{}`: {problem}", forward.name));
         }
-        if checked.iter().any(|seen| seen.name == forward.name) {
+        if !names.insert(forward.name.clone()) {
             return Err(format!("forward `{}` appears twice", forward.name));
         }
         checked.push(forward);
@@ -1832,6 +1840,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         return invalid("stop bits must be 1 or 2");
     }
     let mut web_links: Vec<WebLink> = Vec::new();
+    let mut names = HashSet::new();
     for link in &edit.web_links {
         let link = WebLink::new(link.name.trim(), link.url.trim());
         match (link.name.is_empty(), link.url.is_empty()) {
@@ -1845,7 +1854,7 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
             }
             (false, false) => {}
         }
-        if web_links.iter().any(|seen| seen.name == link.name) {
+        if !names.insert(link.name.clone()) {
             return Err(EditError::Invalid(format!(
                 "web link `{}` appears twice",
                 link.name
@@ -2177,9 +2186,10 @@ pub(super) fn apply_settings(
         // was read (#126), so neither `current` nor the edit holds it: it
         // stays in the file as written, still named among the problems,
         // unless the edit sets a forward of its name.
+        let names: HashSet<&str> = edit.forwards.iter().map(|f| f.name.as_str()).collect();
         let unusable = unusable_forwards(document)
             .into_iter()
-            .filter(|(name, _)| !edit.forwards.iter().any(|f| f.name == *name));
+            .filter(|(name, _)| !names.contains(name.as_str()));
         let forwards: Mapping = edit
             .forwards
             .iter()

@@ -28,7 +28,7 @@
 //! ([`WorkspaceWatcher`]) and calling [`Workspace::refresh`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -2000,7 +2000,9 @@ impl Workspace {
             let wanted = if now == shown {
                 clean_tags(tags)
             } else {
-                let stays = |tag: &&String| tags.contains(tag) || !shown.contains(tag);
+                let edited: HashSet<&String> = tags.iter().collect();
+                let shown: HashSet<&String> = shown.iter().collect();
+                let stays = |tag: &&String| edited.contains(tag) || !shown.contains(tag);
                 let added = tags.iter().filter(|tag| !shown.contains(tag));
                 let merged: Vec<String> = now.iter().filter(stays).chain(added).cloned().collect();
                 clean_tags(&merged)
@@ -2884,9 +2886,12 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
         write_tags(&mut document, tags, set_key);
     }
 
+    let pair = |field: &CustomField| (field.key.clone(), field.value.clone());
+    let shown: HashSet<(String, String)> = current.custom.iter().map(pair).collect();
+    let mut keys = HashSet::new();
     let mut custom: Vec<CustomField> = Vec::new();
     for field in &edit.custom {
-        let field = if current.custom.contains(field) {
+        let field = if shown.contains(&pair(field)) {
             field.clone()
         } else {
             CustomField::new(field.key.trim(), field.value.trim())
@@ -2899,7 +2904,7 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
                 "a custom field has a value but no name".into(),
             ));
         }
-        if custom.iter().any(|seen| seen.key == field.key) {
+        if !keys.insert(field.key.clone()) {
             return Err(EditError::Invalid(format!(
                 "custom field `{}` appears twice",
                 field.key
@@ -2912,16 +2917,13 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
             document.shift_remove(CUSTOM);
         } else {
             let old = current.document.get(CUSTOM).and_then(Value::as_mapping);
+            // By its text: a name written as a number is one too.
+            let old = first_by_text(old.into_iter().flatten(), |(key, _)| key);
             let mapping = custom
                 .into_iter()
                 .map(|field| {
-                    // By its text: a name written as a number is one too.
-                    let entry = old
-                        .into_iter()
-                        .flatten()
-                        .find(|(key, _)| scalar_text(key).as_ref() == Some(&field.key));
-                    let unchanged = current.custom.contains(&field);
-                    match entry {
+                    let unchanged = shown.contains(&pair(&field));
+                    match old.get(&field.key).copied() {
                         Some((key, value)) if unchanged => (key.clone(), value.clone()),
                         Some((key, _)) => (key.clone(), field.value.into()),
                         None => (field.key.into(), field.value.into()),
@@ -2937,14 +2939,27 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
 
 /// Trimmed tags without blanks or repeats.
 fn clean_tags(tags: &[String]) -> Vec<String> {
-    let mut clean: Vec<String> = Vec::new();
-    for tag in tags {
-        let tag = tag.trim();
-        if !tag.is_empty() && !clean.iter().any(|seen| seen == tag) {
-            clean.push(tag.to_string());
+    let mut seen = HashSet::new();
+    tags.iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `entries` by the text of what `value` gives of each, the first of those
+/// that have the same; one that is no text is left out.
+fn first_by_text<'a, T: Copy>(
+    entries: impl Iterator<Item = T>,
+    value: impl Fn(T) -> &'a Value,
+) -> HashMap<String, T> {
+    let mut by_text = HashMap::new();
+    for entry in entries {
+        if let Some(text) = scalar_text(value(entry)) {
+            by_text.entry(text).or_insert(entry);
         }
     }
-    clean
+    by_text
 }
 
 /// Writes `tags`, or removes the key if there are none. A tag that was there
@@ -2954,14 +2969,12 @@ fn write_tags(document: &mut Mapping, tags: Vec<String>, set: fn(&mut Mapping, &
         document.shift_remove(TAGS);
     } else {
         let old = document.get(TAGS).and_then(Value::as_sequence);
+        let old = first_by_text(old.into_iter().flatten(), |item| item);
         let list = tags
             .into_iter()
-            .map(|tag| {
-                old.into_iter()
-                    .flatten()
-                    .find(|item| scalar_text(item).as_ref() == Some(&tag))
-                    .cloned()
-                    .unwrap_or_else(|| tag.into())
+            .map(|tag| match old.get(&tag) {
+                Some(&item) => item.clone(),
+                None => tag.into(),
             })
             .collect();
         set(document, TAGS, Value::Sequence(list));
