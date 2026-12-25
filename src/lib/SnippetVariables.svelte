@@ -5,6 +5,7 @@
   // other panes stay usable. Escape is handled here, not on the window, so
   // Escape typed in another terminal reaches its device.
   import { untrack } from "svelte";
+  import { markField } from "./keys";
   import { focusUncovered } from "./overWindow";
 
   interface Props {
@@ -48,6 +49,7 @@
 >
   <form
     class="card"
+    onfocusin={markField}
     onsubmit={(event) => {
       event.preventDefault();
       onsend(Object.fromEntries(names.map((name, i) => [name, values[i]])));

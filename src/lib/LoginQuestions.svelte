@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { giveToCard } from "./keys";
+  import { giveToCard, markField } from "./keys";
   import type { AskingDevice, LoginPrompt } from "./session";
 
   interface Props {
@@ -84,16 +84,6 @@
     if (form.parentElement) form.parentElement.scrollTop = 0;
   });
 
-  /** Coming back to the tab, the field that was left has the keyboard, not
-   * the first one: a password would show in that of a username. */
-  function onfocusin({ target }: FocusEvent) {
-    if (!(target instanceof HTMLInputElement) || target.type === "checkbox")
-      return;
-    delete form.querySelector<HTMLElement>("[data-card-keys]")?.dataset
-      .cardKeys;
-    target.dataset.cardKeys = "";
-  }
-
   function submit(event: SubmitEvent) {
     event.preventDefault();
     if (ask) {
@@ -114,7 +104,7 @@
     data-device-question={device ? "" : undefined}
     bind:this={form}
     onsubmit={submit}
-    {onfocusin}
+    onfocusin={markField}
     aria-label={device ? `Login questions from ${asker}` : "Login questions"}
   >
     {#if device}

@@ -1786,22 +1786,33 @@ describe("the login's questions are answered by their id (#98)", () => {
         },
       });
       flushSync();
-      const id = target.querySelector<HTMLInputElement>("form input")!;
+      const [id, called] =
+        target.querySelectorAll<HTMLInputElement>("form input");
       expect(document.activeElement).toBe(id);
+      const comeBack = () => {
+        other.focus();
+        tab.deactivate();
+        askForKeys();
+        tab.activate();
+        return document.activeElement;
+      };
+      expect(comeBack()).toBe(id);
+      called.focus();
+      expect(comeBack()).toBe(called);
 
-      other.focus();
-      tab.deactivate();
-      askForKeys();
-      tab.activate();
-      expect(document.activeElement).toBe(id);
+      // The device asks for a login under them (#656).
+      tab.events.prompt(PASSWORD);
+      await settle();
+      expect(field()).not.toBeNull();
+      expect(document.activeElement).toBe(called);
+      expect(comeBack()).toBe(called);
 
-      // Answered: the terminal's.
+      // Answered: the login's, and then the terminal's.
       await unmount(asked);
-      other.focus();
-      tab.deactivate();
-      askForKeys();
-      tab.activate();
-      expect(document.activeElement).toBe(tab.textarea);
+      expect(comeBack()).toBe(field());
+      field().form!.requestSubmit();
+      await settle();
+      expect(comeBack()).toBe(tab.textarea);
     });
 
     test("in a dialog; the question has it once that is closed", async () => {

@@ -1510,6 +1510,7 @@
               onsend={(answers) => {
                 const send = { snippet, tab, group, workspace };
                 asking = null;
+                requestKeys();
                 void sendSnippet(
                   send.workspace,
                   send.tab,

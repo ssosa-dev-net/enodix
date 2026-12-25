@@ -359,7 +359,8 @@ test("nor does one asked before the switch and answered after it", async () => {
   );
 });
 
-test("the question about a snippet closes with its workspace, the session stays", async () => {
+/** A session whose snippet asks for its variable; what the session gets. */
+async function askedForVlan() {
   const snippet = {
     name: "Show VLAN",
     group: null,
@@ -382,10 +383,16 @@ test("the question about a snippet closes with its workspace, the session stays"
   await shell.emit("main-window-request", asked(A, "systemSsh"));
   await settled();
   const [open] = shell.called("session_open");
-  sessionEvents(open.args as unknown as SessionChannels).connected();
+  const events = sessionEvents(open.args as unknown as SessionChannels);
+  events.connected();
   await settled();
   await click('[data-snippet="Show VLAN"]');
   expect(find("[data-snippet-variables]")).not.toBeNull();
+  return events;
+}
+
+test("the question about a snippet closes with its workspace, the session stays", async () => {
+  await askedForVlan();
 
   await switchToB();
 
@@ -395,6 +402,32 @@ test("the question about a snippet closes with its workspace, the session stays"
   );
   expect(find('[data-tab="1"]')).not.toBeNull();
 });
+
+test.each(["cancel", "send"])(
+  "a login question under a snippet's variables has the keyboard after %s (#656)",
+  async (answer) => {
+    const events = await askedForVlan();
+    const vlan = find<HTMLInputElement>("[data-variable=vlan]")!;
+    expect(document.activeElement).toBe(vlan);
+
+    // The session connects again, by itself.
+    events.waiting(null);
+    events.prompt({
+      id: 1,
+      name: "",
+      instructions: "",
+      questions: [{ text: "Password: ", echo: false }],
+    });
+    await settled();
+    const password = find("[data-login-prompt] input");
+    expect(password).not.toBeNull();
+    expect(document.activeElement).toBe(vlan);
+
+    await click(`[data-snippet-variables-${answer}]`);
+    expect(find("[data-snippet-variables]")).toBeNull();
+    expect(document.activeElement).toBe(password);
+  },
+);
 
 test("the question about lost comments closes with its workspace, and nothing is saved", async () => {
   await start("hosts");
