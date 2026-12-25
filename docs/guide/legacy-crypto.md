@@ -98,8 +98,10 @@ you have open, or use a Python of your own with an older Paramiko
 
 When a device has no algorithm in common with the session, the session
 closes and shows what the device offered (key exchange, host key, cipher
-and MAC). It also says whether turning on Legacy crypto would help. When
-the device offers only unsupported algorithms, it says that the switch
+and MAC) and the SSH version it names. **Copy** on that card copies these for
+a report, with neither the name nor the address of the host. The card also says
+whether turning on Legacy crypto would help. When the device offers only
+unsupported algorithms, it says that the switch
 would not help.
 
 ### Group exchange sizes
@@ -310,5 +312,6 @@ In order of preference:
    another reason, and this was checked by having the client read the
    arguments, not by connecting to an old device.
 
-If you need a device that none of these reach, please report what the
-negotiation message lists as offered.
+If you need a device that none of these reach, please
+[report it](https://github.com/ssosa-dev-net/enodix/issues/new?template=bug_report.yml)
+with what **Copy** on the card of the failed connection gives.

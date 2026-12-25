@@ -7,6 +7,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, test } from "vitest";
 import NegotiationFailure from "./NegotiationFailure.svelte";
 import type { NegotiationFailure as Failure } from "./session";
+import { settle } from "../test/shell";
 
 let component: ReturnType<typeof mount> | null = null;
 
@@ -30,6 +31,7 @@ function show(failure: Partial<Failure>) {
         jumpHost: null,
         kind: "keyExchange",
         offered,
+        version: "SSH-2.0-OldDevice_1.0",
         legacyCrypto: false,
         legacyCryptoWouldHelp: false,
         unsupported: null,
@@ -110,6 +112,72 @@ describe("a refused key-exchange group", () => {
     expect(advice()).toContain(
       "none of the MAC algorithms it offers is supported",
     );
+  });
+});
+
+describe("Copy (#130)", () => {
+  const button = () =>
+    card()!.querySelector<HTMLButtonElement>("[data-copy-offer]")!;
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  afterEach(() => {
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  });
+
+  async function copied(): Promise<string[]> {
+    const texts: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: async (text: string) => void texts.push(text) },
+    });
+    button().click();
+    await settle();
+    flushSync();
+    return texts;
+  }
+
+  test("copies what a report needs, without the name of a jump host", async () => {
+    show({ jumpHost: "jump01", kind: "mac", unsupported: "mac" });
+    expect(card()!.querySelector("[data-ssh-version]")?.textContent).toContain(
+      "SSH-2.0-OldDevice_1.0",
+    );
+    expect(await copied()).toEqual([
+      [
+        "SSH version: SSH-2.0-OldDevice_1.0",
+        "Nothing in common for: MAC",
+        "Legacy crypto: off",
+        "Key exchange offered: diffie-hellman-group-exchange-sha256",
+        "Host key offered: ssh-ed25519",
+        "Cipher offered: aes128-ctr",
+        "MAC offered: hmac-sha2-256",
+      ].join("\n"),
+    ]);
+    expect(button().textContent).toBe("Copied");
+  });
+
+  test("says what is not known, and copies nothing that cannot be printed", async () => {
+    show({
+      version: null,
+      refusedGroupSize: 1024,
+      legacyCrypto: true,
+      offered: {
+        keyExchange: ["old\n\u001b[31m-kex", "b"],
+        hostKey: [],
+        cipher: [],
+        mac: [],
+      },
+    });
+    expect(await copied()).toEqual([
+      [
+        "SSH version: unknown",
+        "Key-exchange group refused: 1024 bits",
+        "Legacy crypto: on",
+        "Key exchange offered: old[31m-kex, b",
+        "Host key offered: unknown",
+        "Cipher offered: unknown",
+        "MAC offered: unknown",
+      ].join("\n"),
+    ]);
   });
 });
 
