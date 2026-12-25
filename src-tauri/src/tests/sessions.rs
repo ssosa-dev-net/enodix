@@ -1253,7 +1253,11 @@ fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
     .unwrap();
     app.call(
         "folder_save_settings",
-        json!({ "path": "Lab", "settings": { "credential_profile": "lab" } }),
+        json!({
+            "path": "Lab",
+            "shown": { "credential_profile": "lab" },
+            "settings": { "credential_profile": "lab" },
+        }),
     );
     open(&app, &root);
     let moved = login("Lab/r2.yaml");
@@ -1378,6 +1382,7 @@ fn a_folder_save_of_another_setting_chooses_no_profile() {
         "folder_save_settings",
         json!({
             "path": "Lab",
+            "shown": { "credential_profile": "lab" },
             "settings": { "credential_profile": "lab", "legacy_crypto": true },
         }),
     );

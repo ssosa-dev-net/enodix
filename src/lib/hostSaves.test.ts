@@ -9,11 +9,12 @@ import {
   rename,
   renameTo,
   saveHost,
+  setFolderDescription,
   setWorkspace,
 } from "./inventory.svelte";
 import { planJob, type JobStep } from "./jobs";
 import { openSession } from "./session";
-import { connectPlan, type WorkspaceView } from "./workspace";
+import { ChangedOnDisk, connectPlan, type WorkspaceView } from "./workspace";
 import {
   fakeShell,
   pending,
@@ -195,4 +196,19 @@ test("closing the app waits for them only so long", async () => {
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("a folder's description is queued with the saves, and says what is on disk", async () => {
+  shell.answer("folder_set_description", () =>
+    Promise.reject({
+      changedOnDisk: { why: "it changed on disk", now: "from a pull" },
+    }),
+  );
+  void saveHost(WS, "r1", { address: "10.0.0.2" });
+  const described = setFolderDescription(WS, "", null, "typed here");
+  await settle();
+  expect(shell.called("folder_set_description")).toEqual([]);
+  writes[0]!.resolve(saved(0));
+  expect(await described).toBeInstanceOf(ChangedOnDisk);
+  expect(inventory.editError).toBeNull();
 });

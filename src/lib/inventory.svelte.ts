@@ -31,6 +31,7 @@ import type {
   Origin,
   PasteSafety,
   Role,
+  SavedFilter,
   Settings,
   WorkspaceView,
 } from "./workspace";
@@ -257,38 +258,44 @@ export async function saveJobAs(
 /** Asks for a new name for the saved job `job`. */
 export function renameJob(job: SavedJob) {
   const workspace = workspaceHere();
+  const shown = $state.snapshot(job) as SavedJob;
   inventory.dialog = {
     title: "Rename saved job",
     fields: [{ name: "name", label: "Name", value: job.name }],
     confirm: "Rename",
-    onconfirm: (values) =>
+    onconfirm: ({ name }) =>
       inDialog(async () => {
-        schedulesChanged(
-          apply(
-            await api.saveJob(workspace, job.name, {
-              name: values.name,
-              step: job.step,
-              target: job.target,
-              settings: job.settings ?? {},
-            }),
-          ),
-        );
+        const renamed = (shown: SavedJob) =>
+          api.saveJob(workspace, shown, {
+            name,
+            step: shown.step,
+            target: shown.target,
+            settings: shown.settings ?? {},
+          });
+        // Only the name is the user's: the rest is as it is on disk by now.
+        const edited = await renamed(shown).catch((refused: unknown) => {
+          if (!(refused instanceof api.ChangedOnDisk) || !refused.now)
+            throw refused;
+          return renamed(refused.now as SavedJob);
+        });
+        schedulesChanged(apply(edited));
       }),
   };
 }
 
-/** Asks before deleting the saved job `name` from the workspace. */
-export function removeJob(name: string) {
+/** Asks before deleting the saved job `job` from the workspace. */
+export function removeJob(job: SavedJob) {
   const workspace = workspaceHere();
+  const shown = $state.snapshot(job) as SavedJob;
   inventory.dialog = {
     title: "Delete saved job",
-    message: `Delete the saved job ${name} from the workspace? Its past runs stay; its schedules on this computer are removed.`,
+    message: `Delete the saved job ${shown.name} from the workspace? Its past runs stay; its schedules on this computer are removed.`,
     fields: [],
     confirm: "Delete",
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        schedulesChanged(apply(await api.deleteJob(workspace, name)));
+        schedulesChanged(apply(await api.deleteJob(workspace, shown)));
       }),
   };
 }
@@ -830,6 +837,9 @@ export function newFilter(words = "") {
   const workspace = workspaceHere();
   const tree = inventory.workspace?.tree;
   if (!tree) return;
+  /** The saved filters as the user knows them: a new one of the same name
+   * replaces that. */
+  let listed = $state.snapshot(inventory.workspace?.filters ?? []);
   const custom = [
     ...new Set(
       api.allHosts(tree).flatMap((host) => host.custom.map((f) => f.key)),
@@ -879,15 +889,22 @@ export function newFilter(words = "") {
       if ("error" in made) return made.error;
       return inDialog(async () => {
         const name = values["filter-name"].trim();
-        apply(
-          await api.saveFilter(workspace, {
-            name,
-            conditions: [made.condition],
-          }),
-        );
-        const saved = inventory.workspace?.filters.find(
-          (filter) => filter.name.toLowerCase() === name.toLowerCase(),
-        );
+        const called = (filter: SavedFilter) => api.sameName(filter.name, name);
+        try {
+          apply(
+            await api.saveFilter(workspace, listed.find(called) ?? null, {
+              name,
+              conditions: [made.condition],
+            }),
+          );
+        } catch (refused) {
+          if (!(refused instanceof api.ChangedOnDisk)) throw refused;
+          const now = refused.now as SavedFilter | null;
+          listed = listed.filter((filter) => !called(filter));
+          if (now) listed.push(now);
+          throw `${refused}. Save again to ${now ? "replace" : "add"} it.`;
+        }
+        const saved = inventory.workspace?.filters.find(called);
         if (saved) {
           if (words) inventory.query = "";
           viewThrough(saved.name);
@@ -900,6 +917,9 @@ export function newFilter(words = "") {
 /** Asks before deleting the saved filter `name` from the workspace. */
 export function removeFilter(name: string) {
   const workspace = workspaceHere();
+  const filter = inventory.workspace?.filters.find((f) => f.name === name);
+  if (!filter) return;
+  const shown = $state.snapshot(filter);
   inventory.dialog = {
     title: "Delete filter",
     message: `Delete the saved filter ${name}? Its hosts are not touched.`,
@@ -908,7 +928,7 @@ export function removeFilter(name: string) {
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        apply(await api.deleteFilter(workspace, name));
+        apply(await api.deleteFilter(workspace, shown));
         if (inventory.activeFilter === name) viewThrough(null);
       }),
   };
@@ -926,9 +946,9 @@ export async function saveHighlightRule(
 /** Deletes a workspace highlight rule, or resets a built-in one. */
 export async function deleteHighlightRule(
   workspace: WorkspaceRoot,
-  name: string,
+  shown: api.HighlightRule,
 ) {
-  apply(await api.deleteHighlightRule(workspace, name));
+  apply(await api.deleteHighlightRule(workspace, shown));
 }
 
 /**
@@ -948,8 +968,11 @@ export async function savePlatform(
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
-export async function deletePlatform(workspace: WorkspaceRoot, name: string) {
-  apply(await api.deletePlatform(workspace, name));
+export async function deletePlatform(
+  workspace: WorkspaceRoot,
+  shown: api.PlatformDefinition,
+) {
+  apply(await api.deletePlatform(workspace, shown));
 }
 
 /**
@@ -974,18 +997,19 @@ export async function saveSnippet(
   return apply(await api.saveSnippet(workspace, shown, snippet));
 }
 
-/** Asks before deleting the snippet `name` from the workspace. */
-export function removeSnippet(name: string) {
+/** Asks before deleting `snippet` from the workspace. */
+export function removeSnippet(snippet: api.Snippet) {
   const workspace = workspaceHere();
+  const shown = $state.snapshot(snippet);
   inventory.dialog = {
     title: "Delete snippet",
-    message: `Delete the snippet ${name} from the workspace?`,
+    message: `Delete the snippet ${shown.name} from the workspace?`,
     fields: [],
     confirm: "Delete",
     danger: true,
     onconfirm: () =>
       inDialog(async () => {
-        apply(await api.deleteSnippet(workspace, name));
+        apply(await api.deleteSnippet(workspace, shown));
       }),
   };
 }
@@ -1298,7 +1322,12 @@ const WHERE_DELETED_GOES =
 export function remove(item: Item) {
   const workspace = workspaceHere();
   const name = itemName(item);
+  const tree = inventory.workspace?.tree;
+  if (!tree) return;
   if (item.kind === "host") {
+    const host = api.findHost(tree, item.id);
+    if (!host) return;
+    const shown = $state.snapshot(host);
     inventory.dialog = {
       title: "Delete host",
       message: `Delete ${name} and its file ${item.id}? ${WHERE_DELETED_GOES}`,
@@ -1307,43 +1336,57 @@ export function remove(item: Item) {
       danger: true,
       onconfirm: () =>
         inDialogQueued(async () => {
-          apply(await api.deleteHost(workspace, item.id));
+          apply(await api.deleteHost(workspace, shown));
           afterDelete(item.id);
         }),
     };
     return;
   }
-  // An empty folder goes at once; one with files in it asks first, hosts or
-  // not: the tree does not show them all (#516).
-  void attemptQueued(async () => {
-    const answer = await api.deleteFolder(workspace, item.path, false);
+  const folder = api.findFolder(tree, item.path);
+  if (!folder) return;
+  const shown = $state.snapshot(folder);
+  /** Deletes the folder, or says what it holds and the question to ask
+   * first. */
+  const deleted = async (
+    confirmed: api.FolderContents | null,
+  ): Promise<{ holds: string; question: DialogRequest } | null> => {
+    const answer = await api.deleteFolder(workspace, shown, confirmed);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
       afterDelete(item.path);
-      return;
+      return null;
     }
-    // On a slow file server another dialog may be open by now: what is
-    // typed there stays.
-    if (inventory.dialog) {
-      inventory.editError = `${name} was not deleted: it holds ${answer.holds}. Delete it again to say that everything in it may go.`;
-      return;
-    }
-    const files = answer.files === 1 ? "1 file" : `${answer.files} files`;
-    inventory.dialog = {
+    const { contents, holds } = answer;
+    const files = contents.files === 1 ? "1 file" : `${contents.files} files`;
+    const question: DialogRequest = {
       title: "Delete folder",
-      message: `${name} holds ${answer.holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
+      message: `${name} ${confirmed ? "changed meanwhile: it now holds" : "holds"} ${holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
       fields: [],
       confirm: `Delete ${files}`,
       danger: true,
-      onconfirm: () =>
-        inDialogQueued(async () => {
-          const confirmed = await api.deleteFolder(workspace, item.path, true);
-          if (confirmed.kind === "deleted") {
-            apply({ workspace: confirmed.workspace, result: null });
-            afterDelete(item.path);
-          }
-        }),
+      onconfirm: () => {
+        const asked = inventory.dialog;
+        return inDialogQueued(async () => {
+          // It holds something else by now: asked about again.
+          const again = await deleted(contents);
+          if (again) thenAsk(asked, again.question);
+        });
+      },
     };
+    return { holds, question };
+  };
+  // An empty folder goes at once; one with files in it asks first, hosts or
+  // not: the tree does not show them all (#516).
+  void attemptQueued(async () => {
+    const left = await deleted(null);
+    if (!left) return;
+    // On a slow file server another dialog may be open by now: what is
+    // typed there stays.
+    if (inventory.dialog) {
+      inventory.editError = `${name} was not deleted: it holds ${left.holds}. Delete it again to say that everything in it may go.`;
+      return;
+    }
+    inventory.dialog = left.question;
   });
 }
 
@@ -1624,6 +1667,14 @@ export function moveHostsOf(ids: string[]) {
 export function removeHostsOf(ids: string[]) {
   const workspace = workspaceHere();
   const count = countOf(ids.length);
+  const wanted = new Set(ids);
+  const shown = inventory.workspace
+    ? $state.snapshot(
+        api
+          .allHosts(inventory.workspace.tree)
+          .filter((host) => wanted.has(host.id)),
+      )
+    : [];
   inventory.dialog = {
     title: `Delete ${count}`,
     message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
@@ -1633,7 +1684,7 @@ export function removeHostsOf(ids: string[]) {
     danger: true,
     onconfirm: () =>
       inDialogQueued(async () => {
-        const answer = apply(await api.deleteHosts(workspace, ids));
+        const answer = apply(await api.deleteHosts(workspace, shown));
         clearSelection();
         reportFailures("The files could not be deleted", answer.failed);
       }),
@@ -1709,14 +1760,27 @@ export function renameHostOrSay(
   );
 }
 
-export function setFolderDescription(
+/** Saves the description of the folder at `path` over `shown`. The answer:
+ * whether it was saved, or what is on disk instead of `shown`. */
+export async function setFolderDescription(
   workspace: WorkspaceRoot,
   path: string,
+  shown: string | null,
   description: string,
-) {
-  return attemptQueued(async () => {
-    apply(await api.setFolderDescription(workspace, path, description));
+): Promise<boolean | api.ChangedOnDisk> {
+  let saved: boolean | api.ChangedOnDisk = false;
+  await attemptQueued(async () => {
+    try {
+      apply(
+        await api.setFolderDescription(workspace, path, shown, description),
+      );
+      saved = true;
+    } catch (refused) {
+      if (!(refused instanceof api.ChangedOnDisk)) throw refused;
+      saved = refused;
+    }
   });
+  return saved;
 }
 
 /**
@@ -1732,12 +1796,9 @@ export function saveFolderSettings(
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
+      const shown = $state.snapshot(found.settings);
       apply(
-        await api.saveFolderSettings(
-          workspace,
-          path,
-          change($state.snapshot(found.settings)),
-        ),
+        await api.saveFolderSettings(workspace, path, shown, change(shown)),
       );
     }),
   );
@@ -1753,13 +1814,8 @@ export function setFolderTags(
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
-      apply(
-        await api.setFolderTags(
-          workspace,
-          path,
-          change($state.snapshot(found.tags)),
-        ),
-      );
+      const shown = $state.snapshot(found.tags);
+      apply(await api.setFolderTags(workspace, path, shown, change(shown)));
     }),
   );
 }

@@ -2,8 +2,11 @@
 //! its highlights file (editable from the app), turning rules off, bad
 //! patterns, and how fast lines are matched.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::time::Instant;
 
@@ -495,24 +498,24 @@ fn deleting_removes_a_workspace_rule_and_resets_a_built_in_one() {
     let (temp, mut workspace) =
         workspace_with("mine:\n  pattern: x\n  color: red\nipv4:\n  color: yellow\n");
 
-    workspace.delete_highlight_rule("MINE").unwrap();
+    workspace
+        .delete_highlight_rule(&workspace.listed_rule("MINE"))
+        .unwrap();
     assert_eq!(
         read(temp.path(), HIGHLIGHTS_FILE),
         "ipv4:\n  color: yellow\n"
     );
 
-    workspace.delete_highlight_rule("ipv4").unwrap();
+    workspace
+        .delete_highlight_rule(&workspace.listed_rule("ipv4"))
+        .unwrap();
     assert!(!temp.path().join(HIGHLIGHTS_FILE).exists());
     assert_eq!(workspace.highlight_rules().len(), BUILT_IN_RULES.len());
 
     // A built-in rule as built in cannot go; it can be turned off.
     assert!(matches!(
-        workspace.delete_highlight_rule("ipv4"),
+        workspace.delete_highlight_rule(&workspace.listed_rule("ipv4")),
         Err(EditError::Invalid(_))
-    ));
-    assert!(matches!(
-        workspace.delete_highlight_rule("nothing"),
-        Err(EditError::NotFound(_))
     ));
 }
 

@@ -215,7 +215,7 @@ fn quitting_waits_for_the_edits_sent() {
         let step = json!({ "kind": "snippet", "name": "Show version" });
         let target = json!({ "kind": "folder", "path": "" });
         let job = json!({ "name": "Versions", "step": step, "target": target });
-        main.send("saved_job_save", json!({ "previous": null, "job": job }));
+        main.send("saved_job_save", json!({ "shown": null, "job": job }));
         // The main thread is through with both once it answers this one.
         main.call("app_name", json!({}));
         let ended = app.quit();
