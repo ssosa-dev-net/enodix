@@ -68,6 +68,7 @@ use super::{
 };
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
+use crate::policy;
 use crate::workspace::{HostId, HostMove, Workspace};
 
 /// Which connection a command is for.
@@ -591,6 +592,13 @@ struct Run {
 
 impl Run {
     async fn run(mut self) -> Ended {
+        // Nothing to log in for (#176).
+        if let Err(forbidden) = policy::in_force().port_forwards() {
+            return Ended::Failed {
+                reason: forbidden.to_string(),
+                unsent: true,
+            };
+        }
         // Each forward is settled before anything is sent to the device,
         // as a terminal session does.
         self.asker.lock_gate = self.lock_gate.clone();
@@ -739,7 +747,7 @@ impl Run {
     async fn settle_and_open(&mut self, name: &str, gate: Gate) {
         let target = match gate.settle(&mut self.asker, self.timeout).await {
             Some(Settled::Open(at)) => Ok(at),
-            Some(Settled::Unresolved(reason)) => Err(reason),
+            Some(Settled::Cannot(reason)) => Err(reason),
             Some(Settled::Denied) | None => return,
         };
         self.forwards.open(name, Some(target)).await;

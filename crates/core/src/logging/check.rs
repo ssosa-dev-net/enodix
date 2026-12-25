@@ -1,7 +1,8 @@
 //! Checking a log folder against its record (#154, [`super::integrity`]):
 //! which logs are missing, changed or were added, and where the record
 //! itself does not hold together. With them the job runs the record tells of
-//! (#495, [`super::runs`]).
+//! (#495, [`super::runs`]) and the versions in the config history (#617,
+//! [`super::versions`]).
 //!
 //! It only reads, so it can be run on a folder that cannot be written. The
 //! folder and its record may have been written by anyone:
@@ -38,7 +39,9 @@ use super::integrity::{
 };
 use super::ledger::{fold, Ledger, Log, Names, State};
 use super::runs::{self, Kept, RunCheck, Runs};
+use super::versions::{self, ConfigCheck, Versions};
 use super::{QUICK_CONNECT, WORKSPACES};
+use crate::configs::ConfigStore;
 use crate::job::results::RunStore;
 
 /// After what time the record has what the app just did.
@@ -66,7 +69,9 @@ pub enum LogFindingKind {
 pub struct LogFinding {
     pub kind: LogFindingKind,
     /// The log, below the log folder, or the record's file; of a job run,
-    /// `jobs/`, the workspace's id, the run's and the file.
+    /// `jobs/`, the workspace's id, the run's and the file; of a version in
+    /// the config history, `configs/`, the workspace's id, the host and the
+    /// version's file.
     pub file: String,
     /// What is wrong, in a sentence without its full stop.
     pub detail: String,
@@ -139,6 +144,13 @@ pub struct SinceKept {
     pub finished_runs: Vec<String>,
     /// Job runs that began since.
     pub started_runs: Vec<String>,
+    /// Versions of the config history that were deleted since, by the names in
+    /// [`ConfigCheck::deleted`].
+    pub deleted_versions: Vec<String>,
+    /// Those that went to another folder with their host since.
+    pub moved_versions: Vec<MovedLog>,
+    /// Those that were kept since.
+    pub kept_versions: Vec<String>,
 }
 
 /// What [`check_logs`] found.
@@ -150,8 +162,9 @@ pub struct LogCheck {
     pub copy: bool,
     /// Nothing is missing, changed, added or unreadable, the record holds
     /// together, and it has the hash that was given, if one was. A folder
-    /// without a record does not pass. Job runs count too, but for those that
-    /// are kept somewhere else ([`RunCheck::elsewhere`]).
+    /// without a record does not pass. Job runs count too, and the versions in
+    /// the config history, but for those that are kept somewhere else
+    /// ([`RunCheck::elsewhere`], [`ConfigCheck::elsewhere`]).
     pub passed: bool,
     /// The record's files (one per day something was logged) and lines.
     pub days: usize,
@@ -188,6 +201,18 @@ pub struct LogCheck {
     pub since_kept: Option<SinceKept>,
     /// The job runs the record tells of, and what else was sent to devices.
     pub runs: RunCheck,
+    /// The versions in the config history the record tells of.
+    pub configs: ConfigCheck,
+}
+
+/// What this computer keeps beside its logs that a record tells of; `None`:
+/// that is only counted.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KeptHere<'a> {
+    /// The job runs (#495).
+    pub runs: Option<&'a RunStore>,
+    /// The versions in the config history (#617).
+    pub configs: Option<&'a ConfigStore>,
 }
 
 /// The record, read through.
@@ -195,12 +220,13 @@ struct Record {
     days: usize,
     ledger: Ledger,
     runs: Runs,
+    versions: Versions,
     findings: Vec<LogFinding>,
     /// Only the line it begins with was read, and logs that were there.
     beginning: bool,
     last: Option<LastEntry>,
     /// What the lines up to the one with the kept hash say.
-    kept: Option<(Ledger, Runs)>,
+    kept: Option<(Ledger, Runs, Versions)>,
     /// Each file of the record, and how many lines there are before its own.
     files: Vec<(String, usize)>,
 }
@@ -230,23 +256,25 @@ impl LogCheck {
 /// a line of the record that was kept elsewhere: it must still be there.
 /// Reads every recorded log through, so it can take a while.
 ///
-/// The job runs it tells of are only counted; see [`check_logs_and_runs`].
+/// The job runs and the versions in the config history it tells of are only
+/// counted; see [`check_logs_and_kept`].
 ///
 /// An error is one that leaves nothing to say: the folder or its record
 /// cannot be read at all.
 pub fn check_logs(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
-    check(folder, kept, false, None)
+    check(folder, kept, false, KeptHere::default())
 }
 
 /// [`check_logs`], or [`check_copy`] for a `copy`, that also checks the job
-/// runs the record tells of against what `runs` keeps (#495).
-pub fn check_logs_and_runs(
+/// runs and the versions in the config history the record tells of against what
+/// is kept `here`.
+pub fn check_logs_and_kept(
     folder: &Path,
     kept: Option<&str>,
     copy: bool,
-    runs: &RunStore,
+    here: KeptHere,
 ) -> io::Result<LogCheck> {
-    check(folder, kept, copy, Some(runs))
+    check(folder, kept, copy, here)
 }
 
 /// [`check_logs`] for a folder the app copies logs to
@@ -254,19 +282,14 @@ pub fn check_logs_and_runs(
 /// listed as not copied. Those the app deleted by age stay there, beside
 /// later ones of the same name (`name (2)` and so on).
 pub fn check_copy(folder: &Path, kept: Option<&str>) -> io::Result<LogCheck> {
-    check(folder, kept, true, None)
+    check(folder, kept, true, KeptHere::default())
 }
 
-fn check(
-    folder: &Path,
-    kept: Option<&str>,
-    copy: bool,
-    store: Option<&RunStore>,
-) -> io::Result<LogCheck> {
-    let (check, gone) = check_once(folder, kept, copy, store)?;
+fn check(folder: &Path, kept: Option<&str>, copy: bool, here: KeptHere) -> io::Result<LogCheck> {
+    let (check, gone) = check_once(folder, kept, copy, here)?;
     if gone {
         std::thread::sleep(SETTLED_AFTER);
-        return Ok(check_once(folder, kept, copy, store)?.0);
+        return Ok(check_once(folder, kept, copy, here)?.0);
     }
     Ok(check)
 }
@@ -277,7 +300,7 @@ fn check_once(
     folder: &Path,
     kept: Option<&str>,
     copy: bool,
-    store: Option<&RunStore>,
+    here: KeptHere,
 ) -> io::Result<(LogCheck, bool)> {
     if !fs::metadata(folder)?.is_dir() {
         return Err(io::Error::other("it is not a folder"));
@@ -285,7 +308,7 @@ fn check_once(
     let kept = kept.map(|kept| kept.trim().to_ascii_lowercase());
     // The files first: one started meanwhile is then in neither.
     let (mut files, mut problems) = walk(folder);
-    let mut kept_runs = store.map(Kept::in_store);
+    let mut kept_runs = here.runs.map(Kept::in_store);
     let mut record = read_record(folder, kept.as_deref())?;
     let a_run_is_away = |record: &Record| {
         let away = |kept| runs::some_away(&record.runs, kept);
@@ -297,7 +320,7 @@ fn check_once(
         std::thread::sleep(SETTLED_AFTER);
         record = read_record(folder, kept.as_deref())?;
         (files, problems) = walk(folder);
-        kept_runs = store.map(Kept::in_store);
+        kept_runs = here.runs.map(Kept::in_store);
         let again = read_record(folder, kept.as_deref())?;
         if again.ledger.lines > record.ledger.lines {
             record = again;
@@ -306,21 +329,37 @@ fn check_once(
     let mut findings = std::mem::take(&mut record.findings);
     findings.append(&mut problems);
     let kept_found = kept.map(|_| record.kept.is_some());
-    let since_kept = record.kept.as_ref().map(|(then, runs_then)| {
-        let runs = runs::since(runs_then, &record.runs);
-        SinceKept {
-            deleted_runs: runs.deleted,
-            finished_runs: runs.finished,
-            started_runs: runs.started,
-            ..since(then, &record.ledger)
-        }
-    });
+    let since_kept = record
+        .kept
+        .as_ref()
+        .map(|(then, runs_then, versions_then)| {
+            let runs = runs::since(runs_then, &record.runs);
+            let versions = versions::since(versions_then, &record.versions);
+            SinceKept {
+                deleted_runs: runs.deleted,
+                finished_runs: runs.finished,
+                started_runs: runs.started,
+                deleted_versions: versions.deleted,
+                moved_versions: versions.moved,
+                kept_versions: versions.kept,
+                ..since(then, &record.ledger)
+            }
+        });
     let later = || {
         // The line of a deletion comes a moment after it.
         std::thread::sleep(SETTLED_AFTER);
-        Some(read_record(folder, None).ok()?.runs)
+        read_record(folder, None).ok()
     };
-    let (runs, run_gone) = runs::compare(&record.runs, kept_runs.as_ref(), &later, &mut findings);
+    let runs_later = || Some(later()?.runs);
+    let versions_later = || Some(later()?.versions);
+    let (runs, run_gone) =
+        runs::compare(&record.runs, kept_runs.as_ref(), &runs_later, &mut findings);
+    let configs = versions::compare(
+        &record.versions,
+        here.configs,
+        &versions_later,
+        &mut findings,
+    );
     let mut check = LogCheck {
         folder: folder.to_path_buf(),
         copy,
@@ -338,6 +377,7 @@ fn check_once(
         kept_found,
         since_kept,
         runs,
+        configs,
     };
     compare(&record.ledger, &mut files, &mut check);
     if copy {
@@ -736,6 +776,7 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
         days: 0,
         ledger: Ledger::new(integrity::ignores_case(root)),
         runs: Runs::default(),
+        versions: Versions::default(),
         findings: Vec::new(),
         beginning: false,
         last: None,
@@ -754,10 +795,10 @@ fn read_record(root: &Path, kept: Option<&str>) -> io::Result<Record> {
         before = Some((name, last));
     }
     record.ledger.end();
-    if let Some((kept, _)) = &mut record.kept {
+    if let Some((kept, ..)) = &mut record.kept {
         kept.end();
     }
-    let kept = record.kept.as_ref().and_then(|(kept, _)| kept.too_much());
+    let kept = record.kept.as_ref().and_then(|(kept, ..)| kept.too_much());
     if let Some(line) = record.ledger.too_much().or(kept) {
         let files = record.files.iter();
         let day = files.rev().find(|(_, before)| *before < line);
@@ -814,11 +855,18 @@ fn read_day(
         }
         let logs = record.ledger.take(line.as_ref());
         let runs = line.as_ref().map_or(Ok(()), |line| record.runs.take(line));
+        if let Some(line) = &line {
+            record.versions.take(line);
+        }
         for what in [logs, runs].into_iter().filter_map(Result::err) {
             record.wrong(name, format!("line {number} {what}"));
         }
         if kept == Some(hash.as_str()) {
-            record.kept = Some((record.ledger.clone(), record.runs.clone()));
+            record.kept = Some((
+                record.ledger.clone(),
+                record.runs.clone(),
+                record.versions.clone(),
+            ));
         }
         last = Some(hash);
     }

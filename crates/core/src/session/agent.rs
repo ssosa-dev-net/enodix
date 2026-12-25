@@ -9,6 +9,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
 
 use super::{AgentError, AgentKeyChoice, SshAgent};
+use crate::policy::AgentForwarding;
 
 /// The Windows OpenSSH agent's named pipe.
 const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
@@ -335,6 +336,7 @@ impl Endpoint {
 /// stream: what a forwarded agent channel is joined to.
 pub(super) async fn connect_stream(
     which: &SshAgent,
+    _allowed: AgentForwarding,
 ) -> Result<Box<dyn AgentStream + Send + Unpin>, AgentError> {
     let mut problems = Vec::new();
     for endpoint in endpoints(which) {

@@ -444,7 +444,7 @@ fn only_the_main_window_opens_a_layout() {
     ] {
         let refused = app.invoke_from(windows[0], command, args).unwrap_err();
         assert!(
-            refused.as_str().unwrap().contains("main window"),
+            refused.as_str().unwrap().contains("not allowed"),
             "{refused}"
         );
     }

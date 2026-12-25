@@ -6,6 +6,7 @@
   import ServeFields from "./ServeFields.svelte";
   import ServerDialog from "./ServerDialog.svelte";
   import ServerLog from "./ServerLog.svelte";
+  import { policyRule } from "./policy.svelte";
   import { checkStart } from "./serve";
   import {
     bytesText,
@@ -185,8 +186,12 @@
         >
       </label>
       <div class="buttons">
-        <button type="submit" data-tftp-start disabled={busy || !offer}
-          >Start</button
+        <button
+          type="submit"
+          data-tftp-start
+          disabled={busy ||
+            !offer ||
+            policyRule("temporary_servers") === "forbidden"}>Start</button
         >
       </div>
     </form>

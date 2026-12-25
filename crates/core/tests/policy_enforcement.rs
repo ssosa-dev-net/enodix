@@ -7,6 +7,8 @@
 
 #[path = "support/log_world.rs"]
 mod log_world;
+#[path = "support/policy.rs"]
+mod policy_here;
 mod support;
 #[path = "support/syslog.rs"]
 mod syslog;
@@ -15,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use enodix_core::activity::ActivityLog;
@@ -31,7 +33,6 @@ use enodix_core::logging::{
     choose_root, read_copy_settings, wait_until_recorded, ActionRecord, LogCopies, LogFolder,
     LogRootSource, SessionLog,
 };
-use enodix_core::policy::{self, Policy, Reading};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     system_ssh_target_asking, AlgorithmKind, CloseReason, HostSession, HostWay, LocalTarget,
@@ -42,6 +43,7 @@ use enodix_core::session::{
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::update::{InstallKind, InstallRefused, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::HostId;
+use policy_here::policy;
 use russh::kex::dh::groups::{DH_GROUP1, DH_GROUP14};
 use russh::keys::Algorithm;
 use russh::{kex, Preferred};
@@ -63,53 +65,6 @@ const SOON: Duration = Duration::from_secs(30);
 
 const NO_LEGACY: &str = "legacy_crypto: forbidden\n";
 const NOT_ALLOWED: &str = "it needs outdated algorithms, which your organisation does not allow";
-
-/// The policy of this process while it lives; one test at a time.
-struct InForce {
-    _turn: MutexGuard<'static, ()>,
-}
-
-fn policy(text: &str) -> InForce {
-    static TURN: Mutex<()> = Mutex::new(());
-    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-    let in_force = InForce { _turn: turn };
-    in_force.becomes(text);
-    in_force
-}
-
-impl InForce {
-    fn becomes(&self, text: &str) {
-        let policy = if text.is_empty() {
-            Policy::default()
-        } else {
-            Policy::for_tests(text)
-        };
-        assert!(policy.is_fully_applied());
-        policy::replace_for_tests(Some(policy));
-    }
-
-    /// There is a policy, which nobody could read so far.
-    fn cannot_be_read(&self) {
-        let watcher = policy::Watcher::reading_with(
-            PathBuf::from("the policy"),
-            policy::Timing {
-                first_tries: Duration::ZERO,
-                ..policy::Timing::default()
-            },
-            || Reading::KeptAway {
-                reason: "in use".into(),
-                exists: true,
-            },
-        );
-        policy::replace_for_tests(Some((*watcher.in_force()).clone()));
-    }
-}
-
-impl Drop for InForce {
-    fn drop(&mut self) {
-        policy::replace_for_tests(None);
-    }
-}
 
 /// How a session ends up: connected, or why not.
 async fn settled(events: &mut SessionEvents) -> Result<(), CloseReason> {

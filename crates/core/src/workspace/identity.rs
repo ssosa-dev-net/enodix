@@ -116,6 +116,8 @@ impl Workspace {
             path: root.to_path_buf(),
             reason,
         };
+        // Before anything is made there.
+        super::may_open(root)?;
         if root.exists() {
             if !root.is_dir() {
                 return Err(refuse("it is a file, not a folder".into()));

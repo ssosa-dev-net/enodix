@@ -174,8 +174,8 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
 ];
 
 /// A command of the shell: its name, and what it takes from the interface.
-struct Command {
-    name: String,
+pub struct Command {
+    pub name: String,
     /// It takes `workspace: MadeFor`.
     says_workspace: bool,
     /// Another argument could name something of a workspace.
@@ -234,7 +234,7 @@ fn quoted(ty: &Type) -> String {
 }
 
 /// Every command of `source`.
-fn commands(source: &str) -> Vec<Command> {
+pub fn commands(source: &str) -> Vec<Command> {
     let file = syn::parse_file(source).expect("the source parses");
     file.items
         .iter()

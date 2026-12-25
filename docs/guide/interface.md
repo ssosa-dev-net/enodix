@@ -153,7 +153,8 @@ it, and the terminals in tabs and split panes.
   theirs**. The host editor does so for each field or entry that both sides
   changed (see [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
   **Check the logs**, under Session logs in Preferences, compares the session
-  logs, and the job runs kept here, with the record of hashes beside the logs
+  logs, and the job runs and the config history kept here, with the record of
+  hashes beside the logs
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
   **Copy logs to** and **Syslog server** there send the logs elsewhere too
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).

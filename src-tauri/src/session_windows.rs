@@ -50,15 +50,13 @@ use enodix_core::session::{
 use enodix_core::workspace::{HostId, HostMove, MadeFor, Workspace};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{
-    Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
-};
+use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, State};
 
 use super::page_watch::Page;
 use super::{
-    calling_window, focused_main, kept_layouts, product_name, read_of, window_theme, window_view,
-    AppHandle, Channels, LoginBackupOutcome, Shell, StateMessage, Tabs, UserPreferences,
-    WebviewWindow, WorkspaceView, MAIN_WINDOW,
+    calling_window, focused_main, kept_layouts, pages, product_name, read_of, window_theme,
+    window_view, AppHandle, Channels, LoginBackupOutcome, Shell, StateMessage, Tabs,
+    UserPreferences, WebviewWindow, WorkspaceView, MAIN_WINDOW,
 };
 
 const SESSION_WINDOW_PREFIX: &str = "session-";
@@ -589,10 +587,7 @@ fn build(
 ) -> Result<WebviewWindow, String> {
     let first = place(Frame::default());
     let (min_width, min_height) = SESSION_WINDOW_MIN_SIZE;
-    let built = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
-        .additional_browser_args(crate::WEBVIEW_ARGUMENTS)
-        .use_https_scheme(crate::HTTPS_SCHEME)
-        .general_autofill_enabled(false)
+    let built = pages::window(app, label)
         .title(title)
         .inner_size(first.width, first.height)
         .min_inner_size(min_width, min_height)

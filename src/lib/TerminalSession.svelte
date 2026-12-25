@@ -209,6 +209,7 @@
     type SessionSource,
     type SessionState,
   } from "./session";
+  import { testHandles } from "./smokeRun";
   import { groupView } from "./groupState.svelte";
   import type { TabId } from "./layout";
   import type { Environment, PasteSafety, Role } from "./workspace";
@@ -1843,7 +1844,7 @@
     updateHighlights = (on, dark) => highlights.update(on, dark);
     // For the smoke test, which reads the screen from the buffer (the WebGL
     // renderer draws no text into the page) and the highlighted cells.
-    Object.assign(container, { xterm: terminal, highlights });
+    testHandles(container, { xterm: terminal, highlights });
     const webgl = webglRenderer(terminal);
     /** Input with its origin; set up below, once the session handlers are. */
     let input: TerminalInput | null = null;
@@ -2681,7 +2682,7 @@
       return undefined;
     };
     // For the smoke test, which checks where input came from.
-    Object.assign(container, { input });
+    testHandles(container, { input });
     terminalSize = size();
     terminal.onResize((newSize) => {
       terminalSize = { cols: newSize.cols, rows: newSize.rows };

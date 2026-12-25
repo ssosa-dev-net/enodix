@@ -8,6 +8,7 @@
   import Folder from "@lucide/svelte/icons/folder";
   import X from "@lucide/svelte/icons/x";
   import QuickConnect from "./QuickConnect.svelte";
+  import WorkspaceFoldersNote from "./WorkspaceFoldersNote.svelte";
   import type { QuickConnectTarget, SerialParameters } from "./session";
   import {
     createWorkspace,
@@ -208,6 +209,7 @@
         </div>
       </form>
 
+      <WorkspaceFoldersNote />
       {#if error}
         <p class="error" role="alert" data-welcome-error>{error}</p>
       {/if}

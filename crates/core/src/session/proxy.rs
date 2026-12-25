@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 
 use super::proxy_command::{CommandStream, CommandWatch, ProxyCommand, ProxyCommandSpec};
 use super::{tcp, ConnectStage, OpenError};
+use crate::policy::Forbidden;
 
 #[cfg(any(test, fuzzing))]
 pub(super) mod fuzzed;
@@ -527,6 +528,10 @@ pub enum ProxyFailure {
     /// The user chose not to run the proxy command, for this tab.
     #[error("was not run: you chose not to run it for this tab; open the host again to be asked")]
     CommandDenied,
+    /// The policy (#176) allows no proxy command. Nothing was run, and
+    /// nobody was asked.
+    #[error("was not run: {0}")]
+    NotAllowed(Forbidden),
     /// The proxy command could not be started (the program not found, its
     /// approval not kept), and why.
     #[error("could not be started: {0}")]

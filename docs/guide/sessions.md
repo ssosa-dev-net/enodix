@@ -1011,17 +1011,18 @@ started, finished (its size and the SHA-256 of what was written), moved with
 its host, or deleted by **Keep logs (days)**. Each line holds the hash of the
 line before it, and the first line of a day that of the last line of the day
 before: a chain. A record that begins in a folder with logs in it (from before
-this version) first names those. The same record tells of the job runs, and of
-what else was sent to devices
+this version) first names those. The same record tells of the job runs, of
+what else was sent to devices and of the versions in the config history
 ([below](#job-runs-pastes-and-approvals-in-the-record)).
 
 **Preferences → Session logs → Check the logs** compares every log in the log
-folder, and every job run kept on this computer, with the record. So does
+folder, and every job run and every version in the config history kept on this
+computer, with the record. So does
 [`enodix-cli logs check`](cli.md#check-the-session-logs), on any folder,
 which can be a copy or one that is read only. They name:
 
-- each log, and each file of a job run, that is **missing** or **changed** (a
-  byte is enough), and each log that was **added** (a
+- each log, each file of a job run and each version in the config history that
+  is **missing** or **changed** (a byte is enough), and each log that was **added** (a
   file the app has no record of, a note you saved there included). Only
   `workspaces` and `quick connect` are looked through, the two folders logs
   go to: anything else in the log folder is not mentioned;
@@ -1112,9 +1113,8 @@ Details:
   the other and tell it as missing or changed. The times are in milliseconds:
   two copies of the app that rename and delete one log in the very same one
   can have the same effect.
-- The versions in the config history have no such record: only the output of
-  the job run that fetched them does. The config backups' git store, if you use
-  it, has git's own chain of hashes.
+- The config backups' git store, if you use it, is not checked here. It has
+  git's own chain of hashes.
 
 ### Job runs, pastes and approvals in the record
 
@@ -1133,6 +1133,10 @@ which computer did it, and with which version of the app:
   the script file is there too, and for a file sent to hosts that of the file,
   unless the job was cancelled before any host had it whole.
 - A **scheduled run that did not run**.
+- A **version in the config history** that was kept, with its size and SHA-256,
+  that was deleted because the host keeps
+  [only so many](config-backups.md#keep-fewer-versions), or that went to another folder as its host
+  was renamed or moved ([below](#the-config-history-in-the-record)).
 - A snippet's **steps** started in a session, a **paste** you confirmed, and a
   **script** you let into sessions and the lines it sent there: to which
   sessions, how many lines, and a digest of the lines of a paste or a script
@@ -1210,6 +1214,52 @@ whoever can write the log folder, so keep the last hash somewhere else, or send
 the record to a syslog server or a copy ([below](#copies-of-the-logs-elsewhere)).
 With `--expect`, the check says which runs were deleted, went on or started
 after the line you kept. It does not say that the device did what it was sent.
+
+### The config history in the record
+
+The check reads the versions kept on this computer and names what is wrong as
+`configs/<workspace id>/<host>/<version>.txt`:
+
+- **changed**: a version that is not the configuration that was kept.
+- **missing**: one that is not there, and that the record does not say the app
+  deleted or moved. If you deleted a file in the config history yourself, it is
+  missing. If the same configuration is in another folder of the config history,
+  the check says in which.
+- **unreadable**: a version, a folder or the whole config history that cannot be
+  read, for example on a share that is away.
+- What **Keep backup versions** deleted is counted, and is nothing wrong. With
+  `--expect`, `enodix-cli logs check` names those versions, and those that moved
+  with their host after the line you kept. With `--json` it names what was
+  deleted always.
+- If the log folder is away when versions are deleted or moved, the app keeps a
+  note in `.record` in the folder with the config history, and writes the line
+  once it can: when you open a workspace, after a backup that keeps a version
+  (at most once a minute), and before **Check the logs**. Until then they are
+  missing, and the check says why. A note waits a year, as that of a job run
+  does.
+- When a workspace's logs go to **another log folder**, versions kept from then on
+  are in the record there, and so is what happens to the ones before. The record
+  of the folder before gets a line that says so. Its check still finds a version
+  that was changed. But it only lists one that is **gone**, as it cannot say who
+  deleted it. That stays so for the versions from before, also if you go back to
+  that log folder.
+- Versions the record **does not tell of** are counted, and nothing more is said
+  of them: those from before this version of the app, those recorded in another
+  log folder, and a file that somebody else put there.
+- The config history can **move**: to another folder, with a stick to another
+  computer and back, or with the computer to another name. `.record` has a random
+  id by which its versions are known again. One that was changed is found there
+  too. But one that was kept under another path or computer name and is not there
+  is only counted, as kept somewhere else: the folder could be a copy that never
+  had it. So are the versions of **another computer** that logs to the same
+  folder. Check them there. Give a **copy** of a data folder a log folder of its
+  own: in one record, what the copy renames or deletes is taken for the other's.
+
+Who can write the config history can also leave such a note, and so have the app
+say that it deleted a version, or that another log folder tells of them. Look at
+what the check lists as deleted or gone.
+
+### What is not in the record
 
 Not in the record: a paste or a snippet without steps that was sent without a
 question (it is in the session's log, if that is on), a file you downloaded, a
@@ -1408,8 +1458,8 @@ command's approval and the key or certificate it logged in with.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
   Preferences, **Share jump host logins**: never, only while something uses
   it, or 1 to 60 minutes after.
-- **12 hours at most.** A login serves new sessions for 12 hours, however much
-  the connection is used. The next session after that logs in again, and
+- **12 hours at most**, or less if [a policy](policy.md) says so. A login serves
+  new sessions for 12 hours, however much the connection is used. The next session after that logs in again, and
   answers the code or touches the key again. Nothing that is open is cut off:
   the old connection closes with its last session, and a job that was running
   goes on over it to its other hosts.
@@ -1536,6 +1586,10 @@ for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than
 passed on.
+
+Your organisation can forbid proxy commands with a
+[policy](policy.md#what-a-workspace-may-do): a host behind one is then not
+reached, and never connected to directly instead.
 
 The app reads a path from an argument's text alone, so a few arguments that
 are not meant as paths are refused as relative ones:

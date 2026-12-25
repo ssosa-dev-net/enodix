@@ -17,13 +17,15 @@ use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::Profiles;
 use enodix_core::files::{
     BrowseSettings, BrowserEvent, BrowserId, EntryKind, FileBrowsers, Outcome, SaveOptions,
-    SaveOutcome, Status, SyncMode, TransferWatch,
+    SaveOutcome, Status, SyncMode, TransferError, TransferWatch,
 };
 use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, SessionLogin,
 };
-use enodix_core::logging::{check_logs_and_runs, wait_until_recorded, ActionRecord, LogFolder};
+use enodix_core::logging::{
+    check_logs_and_kept, wait_until_recorded, ActionRecord, KeptHere, LogFolder,
+};
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, HostSession, HostWay, OpenOptions,
     RemoteForwardApprovals, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
@@ -96,7 +98,11 @@ impl Place {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let runs = RunStore::new(self.data.join("jobs"));
-        let check = check_logs_and_runs(&self.logs, None, false, &runs).unwrap();
+        let here = KeptHere {
+            runs: Some(&runs),
+            ..KeptHere::default()
+        };
+        let check = check_logs_and_kept(&self.logs, None, false, here).unwrap();
         assert!(check.passed, "{check:?}");
         // All but the first line, that begins the day.
         assert_eq!(check.runs.actions, lines.len() - 1);
@@ -554,6 +560,44 @@ async fn an_upload_that_does_not_go_on_as_its_link_was_turned_is_not_recorded_ag
 
     let lines = place.lines("fileChange");
     assert_eq!(told(&lines), [("upload", "/etc/run.cfg", "cancelled")]);
+}
+
+/// The same where the part was looked at first: a folder has the name since.
+#[tokio::test]
+async fn an_upload_that_has_nowhere_to_go_on_to_is_not_recorded_again() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    let device = place.lab.folder("device");
+    server.serve_sftp(&device);
+    let (browsers, id, _events) = place.browse().await;
+    let big = write(&place.lab.folder("local"), "a.bin", &"x".repeat(1 << 20));
+
+    server.sftp_quirks().hold_from(64 * 1024);
+    let (sending, sent) = browsers.send(id, big, "/a.bin").unwrap();
+    half_way(&sent).await;
+    browsers.cancel_transfer(sending.id);
+    server.sftp_quirks().release();
+    let stopped = outcome(sent).await;
+    assert!(matches!(stopped, Outcome::Cancelled { .. }), "{stopped:?}");
+    let folder = device.join("a.bin");
+    fs::create_dir(&folder).unwrap();
+    let (again, refused) = browsers.resume(sending.id).unwrap();
+    let refused = outcome(refused).await;
+    let Outcome::Failed { error, .. } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!(matches!(error, TransferError::FolderThere { .. }));
+    assert_eq!(told(&place.lines("fileChange")).len(), 1);
+
+    // Gone on with after all, it is.
+    fs::remove_dir(&folder).unwrap();
+    done(browsers.resume(again.id).unwrap().1).await;
+    let lines = place.lines("fileChange");
+    let expected = [
+        ("upload", "/a.bin", "cancelled"),
+        ("upload", "/a.bin", "done"),
+    ];
+    assert_eq!(told(&lines), expected);
 }
 
 async fn half_way(watch: &TransferWatch) {

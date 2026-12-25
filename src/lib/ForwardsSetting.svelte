@@ -16,6 +16,7 @@
     type Item,
     workspaceHere,
   } from "./inventory.svelte";
+  import { heldSetting } from "./policy.svelte";
   import {
     addOwnForward,
     changeOwnForward,
@@ -48,6 +49,10 @@
   const OFF = "off";
   const isOff = (forward: ForwardSetting) =>
     forward.forward.trim().toLowerCase() === OFF;
+
+  /** The policy opens none here (#176). The files are shared with others, so
+   * they can be changed all the same. */
+  const held = $derived(heldSetting("forwards"));
 
   /** The forwards turned off here (they drop one set further up). */
   const offHere = $derived(settings.forwards.filter(isOff));
@@ -227,6 +232,9 @@
 
 <section aria-label="Port forwards" data-forwards-setting>
   <h4>Port forwards</h4>
+  {#if held}
+    <p class="note" data-held={held.setting}>{held.note}.</p>
+  {/if}
   {#each ownSet as forward (forward.name)}
     <div class="link" data-forward={forward.name} data-forward-origin="own">
       <span class="name">{forward.name}</span>

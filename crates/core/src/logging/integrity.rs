@@ -58,6 +58,7 @@ use super::ledger::fold;
 use super::root::make_folders_in;
 use crate::activity::ActivityLog;
 use crate::approvals::ApprovalKind;
+use crate::configs::VERSION_EXTENSION;
 use crate::job::results::deleting::NoteFile;
 
 /// The folder below the log folder that holds the record.
@@ -293,6 +294,68 @@ pub(crate) enum Entry {
         sha256: Option<String>,
         result: JobResult,
     },
+    /// A version of a host's configuration was kept (#617); its `file` is the
+    /// version's name.
+    VersionKept {
+        by: By,
+        #[serde(flatten)]
+        history: History,
+        version: KeptFile,
+    },
+    /// The app deleted `versions` of a host's configuration, as the retention
+    /// the user approved says. As every line that a note holds
+    /// ([`Event::Noted`]), it can be there twice.
+    VersionsDeleted {
+        by: By,
+        #[serde(flatten)]
+        history: History,
+        versions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_versions: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_days: Option<u32>,
+    },
+    /// `versions` of a host are in the folder `to` now, below that of the
+    /// workspace: the host was renamed or moved.
+    VersionsMoved {
+        by: By,
+        #[serde(flatten)]
+        history: History,
+        to: String,
+        versions: Vec<String>,
+    },
+    /// From now on another record tells of the versions of a workspace, as its
+    /// logs go to another folder: this one does not hear of it when one is
+    /// deleted or moved. `history` is of no host.
+    HistoryElsewhere {
+        by: By,
+        #[serde(flatten)]
+        history: History,
+    },
+}
+
+/// The kept configurations of a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct History {
+    /// The random id of the app's folder for them, which stays with it when the
+    /// folder is moved, or used on another computer; empty if it could not be
+    /// given one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) store: String,
+    /// That folder, on the computer of the line.
+    pub(crate) folder: String,
+    pub(crate) workspace: String,
+    /// The host's folder below that of the workspace, joined with `/`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) host: String,
+}
+
+impl History {
+    /// The file of `version`, below [`Self::folder`], joined with `/`.
+    pub(crate) fn file_of(&self, version: &str) -> String {
+        let (workspace, host) = (&self.workspace, &self.host);
+        format!("{workspace}/{host}/{version}.{VERSION_EXTENSION}")
+    }
 }
 
 /// A device that something was done on, as it was then.
@@ -406,7 +469,11 @@ impl Entry {
             | Self::Action { .. }
             | Self::Approval { .. }
             | Self::LoginBackup { .. }
-            | Self::FileChange { .. } => (&[][..], None, None),
+            | Self::FileChange { .. }
+            | Self::VersionKept { .. }
+            | Self::VersionsDeleted { .. }
+            | Self::VersionsMoved { .. }
+            | Self::HistoryElsewhere { .. } => (&[][..], None, None),
         };
         some.iter().chain(one).chain(other).map(String::as_str)
     }

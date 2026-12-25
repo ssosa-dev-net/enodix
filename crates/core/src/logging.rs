@@ -56,11 +56,12 @@ mod root;
 mod runs;
 mod syslog;
 mod template;
+mod versions;
 
 pub use actions::ActionRecord;
 pub use check::{
-    check_copy, check_logs, check_logs_and_runs, DeletedLog, LastEntry, LogCheck, LogFinding,
-    LogFindingKind, MovedLog, SinceKept,
+    check_copy, check_logs, check_logs_and_kept, DeletedLog, KeptHere, LastEntry, LogCheck,
+    LogFinding, LogFindingKind, MovedLog, SinceKept,
 };
 pub use copies::{read_copy_settings, LogCopies, LogCopyStatus, LogCopyTarget};
 pub use integrity::{wait_until_recorded, WhyDeleted, RECORD_FOLDER};
@@ -69,10 +70,11 @@ pub use root::{approve_suggestion, choose_root, LogFolderSuggestion, LogRoot, Lo
 pub use runs::{DeletedRun, RunCheck, RunsElsewhere};
 pub use syslog::{SyslogAddress, SyslogTransport};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
+pub use versions::{ConfigCheck, DeletedVersion, VersionsElsewhere};
 
 pub(crate) use actions::{Chain, HandedIn};
 pub(crate) use integrity::{
-    hex, ActionKind, By, Device, Entry, FileChangeKind, JobHostName, JobResult, KeptFile,
+    hex, ActionKind, By, Device, Entry, FileChangeKind, History, JobHostName, JobResult, KeptFile,
 };
 use integrity::{Event, Identity, Outside};
 #[cfg(windows)]
@@ -82,6 +84,7 @@ pub(crate) use machine::{this_machine, user_folder};
 pub(crate) use place::MovingLogs;
 use place::Place;
 use root::make_folders_in;
+pub(crate) use runs::same as same_name;
 use sha2::{Digest, Sha256};
 use template::numbered;
 

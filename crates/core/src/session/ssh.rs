@@ -332,20 +332,21 @@ impl client::Handler for Client {
 
     /// A program on the server uses the forwarded agent: the channel is
     /// joined to a fresh connection to the local agent, if the session
-    /// forwards one.
+    /// forwards one and the policy (still) allows it.
     async fn server_channel_open_agent_forward(
         &mut self,
         channel: Channel<client::Msg>,
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        let Some(which) = self.forward_agent.clone() else {
+        let allowed = policy::in_force().agent_forwarding();
+        let (Some(which), Ok(allowed)) = (self.forward_agent.clone(), allowed) else {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
             return Ok(());
         };
-        let Ok(mut local) = agent::connect_stream(&which).await else {
+        let Ok(mut local) = agent::connect_stream(&which, allowed).await else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };

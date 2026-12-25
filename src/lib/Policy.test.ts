@@ -34,6 +34,7 @@ const TURNED_OFF = "This workspace turns it off; your organisation requires it";
 const NO_REPORT: PolicyReport = {
   set: false,
   file: null,
+  groupPolicy: null,
   settings: [],
   notApplied: [],
   fullyApplied: true,
@@ -55,6 +56,7 @@ function view(
       title: "Outdated algorithms",
       rule: rules.legacy,
       explanation: "SSH connections use modern algorithms only.",
+      source: "file",
     });
   if (rules.updates)
     settings.push({
@@ -62,6 +64,7 @@ function view(
       title: "Update check",
       rule: rules.updates,
       explanation: "About the check.",
+      source: "file",
     });
   const required = rules.updates === "required";
   return {
@@ -100,12 +103,12 @@ beforeEach(() => {
   shell.answer("serial_ports", () => []);
   // As the core notes it (`Policy::held_settings`).
   shell.answer("policy_held_settings", ({ settings }) => {
-    const { legacy_crypto, logging } = settings as Partial<Settings>;
+    const applied = settings as Partial<Settings>;
     return (policy.view?.settings ?? []).map((held) => {
       const [overrides, note] =
         held.field === "logging"
-          ? [logging === false, TURNED_OFF]
-          : [legacy_crypto === true, TURNED_ON];
+          ? [applied.logging === false, TURNED_OFF]
+          : [applied[held.field as "legacy_crypto"] === true, TURNED_ON];
       return { ...held, overrides, note: overrides ? note : NOTE };
     });
   });
@@ -167,6 +170,7 @@ test("Preferences lists what the organisation has set and where from", async () 
         notApplied: [
           {
             kind: "unknownKey",
+            source: "file",
             key: "legacy_cripto",
             line: 5,
             what: "unknown setting",
@@ -186,6 +190,56 @@ test("Preferences lists what the organisation has set and where from", async () 
   expect(text("[data-policy-changeable-by]")).toContain("CORP\\Server Admins");
   expect(text("[data-policy-file]")).toBe(FILE);
   expect(find("[data-policy-problem]")).toBeNull();
+});
+
+/** Which of two sources decides is only said where there are two. */
+test("Preferences says what comes from Group Policy", async () => {
+  const key = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\enodix";
+  const from = () =>
+    text("[data-policy]")
+      .replace(/\s+/g, " ")
+      .match(/From .*/)?.[0];
+  const { report } = view({ legacy: "forbidden", updates: "required" });
+  const settings: PolicyReport["settings"] = [
+    { ...report.settings[0], source: "group_policy" },
+    report.settings[1],
+  ];
+  const notApplied: PolicyReport["notApplied"] = [
+    {
+      kind: "unknownKey",
+      source: "group_policy",
+      key: "log_colour",
+      line: null,
+      what: "unknown setting",
+    },
+  ];
+  await under(
+    view({}, { groupPolicy: key, settings, notApplied, readAtMs: null }),
+  );
+  await show(PreferencesView, {});
+  expect(from()).toBe(`From Group Policy (${key}) and ${FILE}.`);
+  const decided = (setting: string) =>
+    text(`[data-policy-setting=${setting}]`).trim();
+  expect(decided("legacy_crypto")).toMatch(/\(Group Policy\)$/);
+  expect(decided("update_check")).toMatch(/\(policy file\)$/);
+  expect(text("[data-policy-not-applied]").trim()).toBe(
+    "log_colour unknown setting (Group Policy)",
+  );
+
+  await under(
+    view(
+      {},
+      {
+        file: null,
+        groupPolicy: key,
+        settings: settings.slice(0, 1),
+        notApplied,
+        readAtMs: null,
+      },
+    ),
+  );
+  expect(from()).toBe(`From Group Policy (${key}).`);
+  expect(decided("legacy_crypto")).toMatch(/algorithms only\.$/);
 });
 
 test("a policy that is not in order says why in Preferences", async () => {
@@ -337,6 +391,19 @@ test("a host's legacy crypto is locked, saying that the workspace turns it on", 
   expect(find("[data-override=agent_forwarding]")).not.toBeNull();
 });
 
+test("a host's agent forwarding is locked in the same way", async () => {
+  const forbidden = view({ legacy: "forbidden" });
+  forbidden.settings[0].field = "agent_forwarding";
+  forbidden.settings[0].setting = "agent_forwarding";
+  await under(forbidden);
+  await settingsOf({ agent_forwarding: true }, {});
+  const row = "[data-setting=agent_forwarding]";
+  const select = find<HTMLSelectElement>(`${row} select`)!;
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].textContent).toBe("Off");
+  expect(text(`${row} [data-held=agent_forwarding]`)).toBe(TURNED_ON);
+});
+
 test("a host that leaves legacy crypto off is locked with the plain note", async () => {
   await under(view({ legacy: "forbidden" }));
   await settingsOf(
@@ -381,6 +448,7 @@ function logsView(): PolicyView {
     rule: value === undefined ? ("required" as const) : ("set" as const),
     ...(value === undefined ? {} : { value }),
     explanation: "About it.",
+    source: "file" as const,
   });
   const settings = [
     rule("session_logs"),

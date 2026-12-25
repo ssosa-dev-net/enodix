@@ -691,7 +691,7 @@ fn unattended(
         not_run: None,
     };
 
-    let configs = ConfigStore::new(folders.configs.clone());
+    let configs = ConfigStore::new(folders.configs.clone()).with_record(recording.record.clone());
     configs.set_git_repositories(preferences.git_repositories());
     configs.set_git_masking(preferences.config_git_mask_secrets);
     // A schedule does not send the password again that a host refused in the

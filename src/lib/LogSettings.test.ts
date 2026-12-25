@@ -195,6 +195,13 @@ const CHECKED = {
     notRecorded: 0,
     actions: 0,
   },
+  configs: {
+    unchanged: 0,
+    deleted: [],
+    gone: [],
+    elsewhere: [],
+    notRecorded: 0,
+  },
 };
 
 async function runCheck() {
@@ -281,6 +288,45 @@ test("the job runs of the record are checked with the logs", async () => {
   expect(runs("deleted")).toContain("1 of them after its description");
   expect(runs("elsewhere")).toContain("4 job runs kept on another computer");
   expect(runs("not-recorded")).toContain("5 job runs this record does not");
+});
+
+test("the versions in the config history are checked with the logs (#617)", async () => {
+  await start(BASE);
+  shell.answer("logs_check", () => ({
+    ...CHECKED,
+    passed: false,
+    findings: [
+      {
+        kind: "changed",
+        file: "configs/lab/Site/r1/2026-12-22_10-00-00Z.txt",
+        detail: "not the configuration that was kept, 2026-12-22T10:00:00Z",
+      },
+    ],
+    runs: { ...CHECKED.runs, unchanged: 1 },
+    configs: {
+      unchanged: 4,
+      deleted: [{ file: "lab/r1/a.txt", at: "2026-12-22" }],
+      gone: ["lab/r2/\u202Eb.txt"],
+      elsewhere: [
+        { computer: "NOC-2", folder: "/configs", versions: 2 },
+        { computer: "NOC-3", folder: "/configs", versions: 1 },
+      ],
+      notRecorded: 5,
+    },
+  }));
+  await runCheck();
+  expect(text("[data-log-check=differs]")).toContain(
+    "1 thing is not as recorded; 3 logs, 1 job run and 4 config versions unchanged",
+  );
+  expect(text("[data-log-check-finding=changed]")).toContain(
+    "configs/lab/Site/r1/2026-12-22_10-00-00Z.txt",
+  );
+  const configs = (what: string) => text(`[data-log-check-configs="${what}"]`);
+  expect(configs("deleted")).toContain("1 config version deleted by the app");
+  expect(configs("gone")).toContain("1 config version");
+  expect(configs("gone")).toContain("lab/r2/\\u{202E}b.txt");
+  expect(configs("elsewhere")).toContain("3 config versions kept on another");
+  expect(configs("not-recorded")).toContain("5 config versions this record");
 });
 
 test("a check of a copy names what was never copied", async () => {
