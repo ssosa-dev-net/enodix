@@ -10,6 +10,6 @@ Fixed
 
 For contributors
 
-- Two tests no longer fail now and then on a busy computer: one read a line
-  before all of it was written, the other waited on a port that another test had
-  been given [678].
+- Three tests no longer fail now and then on a busy computer: one read a line
+  before all of it was written, one waited on a port that another test had been
+  given, and one asked for a second transfer after the first was over [678].
