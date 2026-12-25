@@ -3327,6 +3327,7 @@
                   // Read before clearing `asking`, which these come from.
                   const send = { snippet, tab, group, workspace };
                   asking = null;
+                  requestKeys();
                   void sendSnippet(
                     send.snippet,
                     answers,

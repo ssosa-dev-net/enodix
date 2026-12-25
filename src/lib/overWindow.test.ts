@@ -568,6 +568,28 @@ test("a dialog that closes over a card leaves it the keyboard (#653)", async () 
   }
 });
 
+test("the newer of two cards in a tab has the keyboard, unless it is under the other (#656)", () => {
+  const pane = slot();
+  ask(CARDS[0], pane);
+  const [lower] = pane.querySelectorAll("input");
+  expect(focused()).toBe(lower);
+  ask(CARDS[0], pane);
+  const [, upper] = pane.querySelectorAll("input");
+  expect(focused()).toBe(upper);
+
+  const under = pane.insertBefore(place(), pane.firstChild);
+  ask(CARDS[0], under);
+  expect(focused()).toBe(upper);
+
+  // A form of the Files tab, "New folder" say.
+  const form = place("<div role=dialog><input>");
+  pane.append(form);
+  const name = form.querySelector("input")!;
+  name.focus();
+  ask(CARDS[0], under);
+  expect(focused()).toBe(name);
+});
+
 test("a card gets no keyboard while a form under the question is open (#653)", async () => {
   const pane = slot();
   pane.dataset.viewActive = "";

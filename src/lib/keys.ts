@@ -140,10 +140,21 @@ const TYPED_IN =
   "textarea, select, [contenteditable], input:not([type=button], [type=submit], [type=checkbox], [type=radio])";
 
 /** Whether the user is typing, or answering or choosing something, somewhere
- * else than in the tab `tab`. */
-function busyElsewhere(tab: HTMLElement): boolean {
+ * else than in the tab `tab`, or in a question that lies over `card` in it (a
+ * snippet's variables): the later one on the page is the upper one. */
+function busyElsewhere(tab: HTMLElement, card: HTMLElement): boolean {
   const at = document.activeElement;
-  if (at === null || at === document.body || tab.contains(at)) return false;
+  if (at === null || at === document.body) return false;
+  if (tab.contains(at)) {
+    const over = at.closest(".overlay, [role$=dialog]");
+    return (
+      over !== null &&
+      !over.contains(card) &&
+      (card.compareDocumentPosition(over) &
+        Node.DOCUMENT_POSITION_FOLLOWING) !==
+        0
+    );
+  }
   const active = "active" in tab.dataset || "viewActive" in tab.dataset;
   if (active && keysAsked()) return false;
   // A question of the window over another pane is in no tab.
@@ -157,7 +168,7 @@ function busyElsewhere(tab: HTMLElement): boolean {
  * device asks for a login as it connects, or connects again. What the user
  * types goes on to where they type it: a dialog over the window (#628),
  * another tab or a field (#653), unless they asked for this tab and have not
- * moved since. The card then has it when its tab would get it next.
+ * moved since, and a question over the card (#656). The card then has it when its tab would get it next.
  */
 export function giveToCard(
   element: HTMLElement | null | undefined,
@@ -165,9 +176,24 @@ export function giveToCard(
 ) {
   if (!element) return;
   const tab = element.closest<HTMLElement>(TAB);
-  if (!covered(element) && !(tab && busyElsewhere(tab))) element.focus(options);
+  if (!covered(element) && !(tab && busyElsewhere(tab, element)))
+    element.focus(options);
   // Nor could it while its tab is out of sight.
   element.dataset.cardKeys = "";
+}
+
+/** A card's `onfocusin`: coming back to its tab, the field that was left has
+ * the keyboard, not the first one. A password would show in that of a
+ * username. */
+export function markField(event: FocusEvent) {
+  const { target, currentTarget } = event;
+  if (!(target instanceof HTMLInputElement) || target.type === "checkbox")
+    return;
+  const marked = (currentTarget as Element).querySelectorAll<HTMLElement>(
+    "[data-card-keys]",
+  );
+  for (const each of marked) delete each.dataset.cardKeys;
+  target.dataset.cardKeys = "";
 }
 
 const cardIn = (tab: Element | null): HTMLElement | null =>
