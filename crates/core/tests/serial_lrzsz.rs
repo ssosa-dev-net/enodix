@@ -823,3 +823,92 @@ async fn zmodem_keeps_lrzsz_sz_waiting_while_the_user_is_asked() {
     assert_eq!(fs::read(inbox.join("notes.txt")).unwrap(), b"hello\n");
     assert_eq!(fs::read(inbox.join("image.bin")).unwrap(), data);
 }
+
+/// `rz` started from a shell on a terminal of its own, as on a device: a
+/// line typed during the send, by the user or a paste, is the shell's. `rz`
+/// takes what comes with the closing `OO`, and throws away what comes until
+/// it has given the terminal back (seen on cEOS, #508).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs lrzsz"]
+async fn a_line_typed_during_a_send_reaches_the_shell() {
+    let folder = tempfile::tempdir().unwrap();
+    let sent = tempfile::tempdir().unwrap();
+    let image_file = sent.path().join("image.bin");
+    fs::write(&image_file, image()).unwrap();
+    let (line_master, _line_end, line) = pty();
+    let (shell_master, shell_end, _) = pty();
+    let stop = Arc::new(AtomicBool::new(false));
+    let relays = [
+        (line_master.try_clone(), shell_master.try_clone()),
+        (shell_master.try_clone(), line_master.try_clone()),
+    ]
+    .map(|(from, to)| {
+        let stop = stop.clone();
+        std::thread::spawn(move || relay(from.unwrap(), to.unwrap(), stop))
+    });
+    let manager = SessionManager::new(known_hosts());
+    let target = SerialTarget {
+        port: line.display().to_string(),
+        parameters: SerialParameters::default(),
+    };
+    let (id, mut events) = manager.open(
+        SessionTarget::Serial(target),
+        TerminalSize { cols: 80, rows: 24 },
+    );
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    let shell_end = fs::File::from(shell_end);
+    let mut shell = Command::new("setsid")
+        .args(["--ctty", "bash", "--norc", "--noprofile", "-i"])
+        .env("PS1", "r1$ ")
+        .current_dir(folder.path())
+        .stdin(shell_end.try_clone().unwrap())
+        .stdout(shell_end.try_clone().unwrap())
+        .stderr(shell_end)
+        .spawn()
+        .unwrap();
+    let mut shown = String::new();
+    for round in 0..5 {
+        manager.write(id, b"rz -y\r".to_vec()).unwrap();
+        let mut state = None;
+        let wanted = format!("typed-{round}-42");
+        let done = tokio::time::timeout(WAIT, async {
+            let mut started = false;
+            while !shown.contains(&wanted) {
+                match events.next().await {
+                    Some(SessionEvent::ZmodemOffer(_)) if !started => {
+                        started = true;
+                        let request = TransferRequest {
+                            protocol: ModemProtocol::Zmodem,
+                            action: TransferAction::Send(vec![image_file.clone()]),
+                            timeouts: TransferTimeouts::default(),
+                            resume: false,
+                            limits: ReceiveLimits::default(),
+                        };
+                        manager.start_transfer(id, request).await.unwrap();
+                        let typed = format!("echo typed-{round}-$((40+2))\r");
+                        manager.write(id, typed.into_bytes()).unwrap();
+                    }
+                    Some(SessionEvent::Transfer(status)) => state = Some(status.state),
+                    Some(SessionEvent::Output(bytes)) => {
+                        events.acknowledge(bytes.len());
+                        shown.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    Some(_) => {}
+                    None => panic!("the session ended"),
+                }
+            }
+        })
+        .await;
+        assert!(done.is_ok(), "round {round}, {state:?}: {shown:?}");
+        assert_eq!(state, Some(TransferState::Done));
+        let got = fs::read(folder.path().join("image.bin")).unwrap();
+        assert!(got == image(), "round {round}: the file changed");
+    }
+    let _ = shell.kill();
+    let _ = shell.wait();
+    stop.store(true, Ordering::Relaxed);
+    for relay in relays {
+        let _ = relay.join();
+    }
+}

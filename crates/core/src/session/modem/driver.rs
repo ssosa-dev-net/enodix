@@ -8,8 +8,13 @@
 //! - A transfer starts only once everything typed before it is written, and
 //!   the line carries it unchanged ([`Line`]).
 //! - What the user types and a break wait from the moment the transfer is
-//!   asked for until it has ended, then go out in order, before anything
-//!   typed later. A session that ends meanwhile sends none of it.
+//!   asked for until it has ended and the device's program is over, then go
+//!   out in order, before anything typed later. The program does not say
+//!   when it is over, and what comes before that is lost (`rz` reads it with
+//!   the last bytes of the transfer, or throws it away as it gives the
+//!   terminal back): the device has shown text, its prompt, and then
+//!   nothing for [`PROMPT_QUIET`], or [`PROGRAM_END`] has passed. A session
+//!   that ends meanwhile sends none of it.
 //! - The transfer gets more of what the device sent only once it read all it
 //!   had and everything it said is written, so a device that never takes what
 //!   it asks for cannot make the session hold more and more.
@@ -24,7 +29,7 @@
 //! the transfer would stand still until its timeout (#382).
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::zmodem::OfferWatch;
 use super::{cancel_sequence, Transfer, TransferDirection, TransferError};
@@ -34,6 +39,14 @@ use crate::session::{CloseReason, Command, Link, SessionEvent};
 /// session that cannot stop reading the device ([`Driver::received`]): more
 /// than that ends the transfer (#135).
 const PARKED_MOST: usize = 256 * 1024;
+
+/// How long the device must be quiet, once it showed text after a
+/// transfer, to be back at its prompt.
+const PROMPT_QUIET: Duration = Duration::from_millis(250);
+
+/// The longest wait for that: a device may show nothing after a transfer, or
+/// never stop.
+const PROGRAM_END: Duration = Duration::from_secs(3);
 
 /// Whether the line carries a file unchanged now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +69,30 @@ pub(in crate::session) struct Step {
     pub(in crate::session) ended: bool,
 }
 
+/// The time after a transfer in which the device's program may still run.
+#[derive(Debug, Clone, Copy)]
+struct Ending {
+    /// When it counts as over, whatever the device shows.
+    latest: Instant,
+    /// When the device last sent something, once it showed text.
+    shown: Option<Instant>,
+}
+
+impl Ending {
+    /// The device sent `data` at `now`. The line end behind its last header
+    /// and the bytes of a cancel are the program's, not text.
+    fn sent(&mut self, data: &[u8], now: Instant) {
+        if self.shown.is_some() || data.iter().any(u8::is_ascii_graphic) {
+            self.shown = Some(now);
+        }
+    }
+
+    fn over(self) -> Instant {
+        self.shown
+            .map_or(self.latest, |shown| self.latest.min(shown + PROMPT_QUIET))
+    }
+}
+
 /// The file transfers of one session.
 #[derive(Default)]
 pub(in crate::session) struct Driver {
@@ -63,6 +100,8 @@ pub(in crate::session) struct Driver {
     /// Asked for, until what was typed before it is written and the line is
     /// ready. Never beside a running one.
     starting: Option<Box<Transfer>>,
+    /// After one ended, until the device's program is over too.
+    ending: Option<Ending>,
     /// What the user typed (and breaks) since the transfer was asked for,
     /// until [`Driver::command`] gives it back after the end.
     held: VecDeque<Command>,
@@ -78,9 +117,13 @@ pub(in crate::session) struct Driver {
 }
 
 impl Driver {
-    /// Whether a transfer runs or waits to start: typed input and breaks go
-    /// to [`Driver::hold`].
+    /// Whether a transfer runs, waits to start or has only just ended: typed
+    /// input and breaks go to [`Driver::hold`].
     pub(in crate::session) fn busy(&self) -> bool {
+        self.transferring() || self.ending.is_some()
+    }
+
+    fn transferring(&self) -> bool {
         self.running.is_some() || self.starting.is_some()
     }
 
@@ -106,13 +149,21 @@ impl Driver {
     /// When [`Driver::tick`] is due.
     pub(in crate::session) fn due(&self) -> Option<Instant> {
         let running = self.running.as_ref().map(|running| running.deadline());
-        running.into_iter().chain(self.offers.deadline()).min()
+        let over = self.ending.map(Ending::over);
+        running
+            .into_iter()
+            .chain(self.offers.deadline())
+            .chain(over)
+            .min()
     }
 
     pub(in crate::session) fn tick(&mut self, link: &mut Link) {
         let now = Instant::now();
         if let Some(running) = &mut self.running {
             running.tick(now);
+        }
+        if self.ending.is_some_and(|ending| now >= ending.over()) {
+            self.ending = None;
         }
         self.offers.tick(now);
         self.tell(None, link);
@@ -171,6 +222,12 @@ impl Driver {
             step.to_terminal.extend(self.parked.drain(..).flatten());
             self.parked_bytes = 0;
             self.running = None;
+            let mut ending = Ending {
+                latest: now + PROGRAM_END,
+                shown: None,
+            };
+            ending.sent(&step.to_terminal, now);
+            self.ending = Some(ending);
         }
         step
     }
@@ -182,6 +239,9 @@ impl Driver {
     pub(in crate::session) fn received(&mut self, data: Vec<u8>) -> Vec<u8> {
         let may_read = self.may_read();
         let Some(running) = &mut self.running else {
+            if let Some(ending) = &mut self.ending {
+                ending.sent(&data, Instant::now());
+            }
             return data;
         };
         if data.is_empty() {
@@ -205,7 +265,7 @@ impl Driver {
 
     /// Whether a `sz` or `rz` starts in `data`, on its way to the terminal.
     pub(in crate::session) fn offer(&mut self, data: &[u8]) -> Option<TransferDirection> {
-        if self.busy() {
+        if self.transferring() {
             return None;
         }
         self.offers.output(data, Instant::now())
@@ -233,7 +293,8 @@ impl Driver {
         link.command().await
     }
 
-    /// Typed input or a break while [`Driver::busy`]: waits for the end.
+    /// Typed input or a break while [`Driver::busy`] (or a transfer asked for
+    /// behind them): waits for the end.
     pub(in crate::session) fn hold(&mut self, command: Command) {
         self.held.push_back(command);
     }
@@ -246,10 +307,16 @@ impl Driver {
                 mut transfer,
                 reply,
             } => {
-                if self.busy() {
+                if self.transferring() {
                     let _ = reply.send(Err(TransferError::Running));
                     return false;
                 }
+                if self.ending.is_some() && !self.held.is_empty() {
+                    // After what was typed before it.
+                    self.hold(Command::Transfer { transfer, reply });
+                    return false;
+                }
+                self.ending = None;
                 self.offers.started();
                 let _ = reply.send(Ok(()));
                 // Shown as waiting until it starts.
@@ -274,7 +341,9 @@ impl Driver {
                     running.answer(question, yes, Instant::now());
                 }
             }
-            Command::RefuseZmodem if !self.busy() && self.offers.refused(Instant::now()) => {
+            Command::RefuseZmodem
+                if !self.transferring() && self.offers.refused(Instant::now()) =>
+            {
                 self.own.extend(cancel_sequence());
             }
             _ => {}
