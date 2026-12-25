@@ -1088,7 +1088,7 @@ let failed = 0;
 let failedWhy = { at: 0, why: "" };
 
 /** Runs a dialog's edit and answers why it failed, or null: the dialog shows
- * it, or the panel if that was closed meanwhile. */
+ * it, or `editError` if that was closed meanwhile. */
 async function inDialog(edit: () => Promise<void>): Promise<string | null> {
   const run = edit();
   attempts.add(run);
@@ -1103,7 +1103,7 @@ async function inDialog(edit: () => Promise<void>): Promise<string | null> {
   }
 }
 
-/** Runs an edit outside a dialog, showing a failure in the panel. */
+/** Runs an edit outside a dialog, showing a failure as `editError`. */
 async function attempt(edit: () => Promise<void>) {
   const error = await inDialog(edit);
   if (error === null) return;
@@ -1111,8 +1111,8 @@ async function attempt(edit: () => Promise<void>) {
   failedWhy = { at: failed, why: error };
 }
 
-/** How many edits have failed so far, each shown in its dialog or in the
- * panel. The main window, being closed, stays open for one that fails while
+/** How many edits have failed so far, each shown in its dialog or as
+ * `editError`. The main window, being closed, stays open for one that fails while
  * it waits. */
 export const failedEdits = () => failed;
 

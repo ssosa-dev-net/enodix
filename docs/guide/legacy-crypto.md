@@ -99,7 +99,8 @@ you have open, or use a Python of your own with an older Paramiko
 When a device has no algorithm in common with the session, the session
 closes and shows what the device offered (key exchange, host key, cipher
 and MAC) and the SSH version it names. **Copy** on that card copies these for
-a report, with neither the name nor the address of the host. The card also says
+a report. enodix adds neither the name nor the address of the host, but look
+at the version: a device can be set up to say more there. The card also says
 whether turning on Legacy crypto would help. When the device offers only
 unsupported algorithms, it says that the switch
 would not help.

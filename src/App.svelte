@@ -282,7 +282,6 @@
     keyMark,
     keysAsked,
     keysNow,
-    type KeysBefore,
   } from "./lib/keys";
   import {
     activeKeys,
@@ -420,10 +419,13 @@
    * `form` names it, `root` is the workspace it is for. */
   let closingForm = $state<{
     tab: TabId;
+    view: string;
     form: string;
     root: string | null;
-    keys: KeysBefore;
   } | null>(null);
+  /** What had the keyboard last in each view that has such a form. The button
+   * or the menu that closes the tab takes it before anything is asked. */
+  const formKeys = new Map<string, HTMLElement>();
   /** Each tab's terminal, for sending snippets to it. */
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
@@ -1646,9 +1648,9 @@
         else if (closingForm?.tab !== tab)
           closingForm = {
             tab,
+            view: shows.view,
             form,
             root: inventory.workspace?.root ?? null,
-            keys: keysNow(),
           };
       }
       return;
@@ -1667,12 +1669,15 @@
     if (closingFiles && !placement.has(closingFiles.tab)) closingFiles = null;
   });
 
-  // So does that about a form, which goes with its workspace too.
+  // So does that about a form, which goes with its workspace too, and once a
+  // save that was under way has ended.
   $effect(() => {
     const root = inventory.workspace?.root ?? null;
     if (
       closingForm &&
-      (closingForm.root !== root || !placement.has(closingForm.tab))
+      (closingForm.root !== root ||
+        !placement.has(closingForm.tab) ||
+        unsavedFormIn(closingForm.view) === null)
     )
       closingForm = null;
   });
@@ -2200,13 +2205,19 @@
     const askedBefore = commentQuestions();
     const notSaved = () =>
       lostComments.current !== null || failedEdits() !== failedBefore;
+    /** Why the window stays open: an edit that worked after the one that
+     * failed took its reason away. */
+    const sayWhy = () => {
+      if (failedEdits() !== failedBefore)
+        inventory.editError ??= failedEditReason(failedBefore);
+    };
     const keys = keysNow();
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
     keys.giveBack();
     // Waited for before anything is asked, so that "Close all" closes at
     // once and Cancel leaves everything open. One that could not be saved
-    // keeps the window open, and the panel says why; so does one that asks
+    // keeps the window open, and it is said why; so does one that asks
     // about comments, however it is answered and however soon (#650).
     savingFields = true;
     await Promise.all([
@@ -2215,10 +2226,7 @@
     ]);
     savingFields = false;
     if (notSaved() || commentQuestions() !== askedBefore) {
-      // Why the window stays open: an edit that worked after the one that
-      // failed took its reason away.
-      if (failedEdits() !== failedBefore)
-        inventory.editError ??= failedEditReason(failedBefore);
+      sayWhy();
       return;
     }
     const losing = await beforeTabsClose(`closing ${name}`, true);
@@ -2229,7 +2237,10 @@
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
     // Asked to close twice while it waited: one question.
-    if (quitting || notSaved()) return;
+    if (quitting || notSaved()) {
+      sayWhy();
+      return;
+    }
     // One that changed on disk is the user's to choose: asked about, as the
     // choice may be out of sight.
     const descriptions = unsavedDescriptions();
@@ -3481,7 +3492,9 @@
             style:top="{rect?.top ?? 0}px"
             style:width="{rect?.width ?? 0}px"
             style:height="{rect?.height ?? 0}px"
-            onfocusin={() => {
+            onfocusin={(event) => {
+              if (item.view === "platforms" || item.view === "highlights")
+                formKeys.set(item.view, event.target as HTMLElement);
               if (
                 place &&
                 (place.pane !== layout?.activePane ||
@@ -3688,10 +3701,10 @@
                 closeViewTab(tab);
               }}
               oncancel={() => {
-                const { keys } = question;
+                const field = formKeys.get(question.view);
                 closingForm = null;
                 // To the field that was being typed in.
-                void tick().then(() => keys.giveBack());
+                void tick().then(() => field?.isConnected && field.focus());
               }}
             />
           </div>

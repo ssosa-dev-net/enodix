@@ -71,8 +71,8 @@
   /** What the device sent goes on to wherever this is pasted: only what can
    * be printed of it. */
   const plain = (text: string) => text.replace(/[^\x20-\x7e]/g, "");
-  // For a report of a device that cannot be reached (#130): no name and no
-  // address, so that it can be public as it is.
+  // For a report of a device that cannot be reached (#130): enodix adds
+  // neither the name nor the address, so that it can be public.
   const report = $derived(
     [
       `SSH version: ${failure.version === null ? "unknown" : plain(failure.version)}`,
@@ -142,19 +142,14 @@
       <button
         class="copy"
         data-copy-offer
-        title="Copies the SSH version and the algorithms offered, for a report: no name and no address"
+        aria-live="polite"
+        title="Copies the SSH version and the algorithms offered, for a report. enodix adds no name and no address"
         onclick={copy}
         >{copying === "copied"
           ? "Copied"
           : copying === "failed"
             ? "Could not copy"
             : "Copy"}</button
-      ><span class="visually-hidden" aria-live="polite"
-        >{copying === "copied"
-          ? "Copied"
-          : copying === "failed"
-            ? "Could not copy"
-            : ""}</span
       >
       <!-- Not for a jump host: the system ssh goes through the app's own
            connections to the jump hosts (#129), which fail the same way.

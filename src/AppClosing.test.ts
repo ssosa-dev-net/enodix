@@ -255,7 +255,10 @@ describe.each([
     return shell;
   }
   async function closeTab() {
-    find("[data-tab-bar] [data-tab] button[aria-label^=Close]")!.click();
+    const button = find("[data-tab-bar] [data-tab] button[aria-label^=Close]")!;
+    // As a click does.
+    button.focus();
+    button.click();
     await settle();
     flushSync();
   }
@@ -288,6 +291,40 @@ describe.each([
     find("[data-confirm=close]")!.click();
     await settle();
     expect(closed(shell)).toBe(1);
+  });
+
+  test("from the tab's menu too, and Cancel gives the keyboard back", async () => {
+    const shell = await withForm();
+    type("mine");
+    find("[data-tab-bar] [data-tab]")!.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    await settle();
+    flushSync();
+    const item = find("[data-session-action=close-tab]")!;
+    item.focus();
+    item.click();
+    await settle();
+    flushSync();
+    expect(closed(shell)).toBe(0);
+    find("[data-confirm=cancel]")!.click();
+    await settle();
+    flushSync();
+    expect(document.activeElement).toBe(find(field));
+  });
+
+  test("the question goes once a save under way has ended", async () => {
+    await withForm();
+    type("mine");
+    await closeTab();
+    expect(find("[data-confirm-close]")).not.toBeNull();
+    // Escape in the form drops it, as a save that ends does.
+    find(field)!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    await settle();
+    flushSync();
+    expect(find("[data-confirm-close]")).toBeNull();
   });
 
   test("closes at once with nothing typed", async () => {
