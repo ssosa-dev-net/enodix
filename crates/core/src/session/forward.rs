@@ -919,10 +919,10 @@ impl Drop for Forwards {
     }
 }
 
-/// Aborts a forward's task and waits until it is dropped, with the
-/// listener and the connections it carried: a task told to abort keeps
-/// them until the runtime next polls it, and the system meanwhile accepts
-/// connections on its port.
+/// Aborts a forward's task and waits until it is dropped with its listener:
+/// a task told to abort keeps it until the runtime next polls it, and the
+/// system meanwhile accepts connections on its port. The connections it
+/// carried are told to end, which they do by themselves ([`pump`]).
 async fn closed(task: JoinHandle<()>) {
     task.abort();
     let _ = task.await;
@@ -1056,7 +1056,7 @@ async fn carry(
             }
         }
     };
-    pump(socket, channel, unread).await
+    pump(socket, channel.take(), unread).await
 }
 
 /// Asks `device` to listen for the remote forward `forward`, says how that

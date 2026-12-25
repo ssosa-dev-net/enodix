@@ -755,13 +755,8 @@ async fn carry(
             Err(error) => return Err(error.to_string()),
         }
     };
-    // In a task of its own, told when this one is aborted: the channel is
-    // closed then, though others go on using the jump host's connection.
-    let (_carrying, dropped) = tokio::sync::oneshot::channel::<()>();
     let unread = Unread::new(options.unread, chain.unread.clone());
-    let carried = tokio::spawn(pump_until(socket, channel, unread, dropped))
-        .await
-        .unwrap_or(Ok(()));
+    let carried = pump(socket, channel, unread).await;
     if let Some(name) = connections.lost() {
         return Err(format!("the connection to the jump host {name} was lost"));
     }
@@ -838,17 +833,23 @@ const LAST_SENT: Duration = Duration::from_secs(5);
 /// does not take what it got for all there was (#517). So it is when the
 /// channel's connection is lost, or this is dropped, before the device has
 /// ended its side (#592).
+///
+/// It runs in a task of its own, told when this is dropped: the channel is
+/// closed then, though the connection it is on goes on (#626). Dropped alone,
+/// the device would never hear that nobody carries it any more.
 pub(crate) async fn pump(
     socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,
     unread: Unread,
 ) -> Result<(), String> {
-    let (_kept, dropped) = tokio::sync::oneshot::channel::<()>();
-    pump_until(socket, channel, unread, dropped).await
+    let (_carrying, dropped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(pump_until(socket, channel, unread, dropped))
+        .await
+        .unwrap_or(Ok(()))
 }
 
-/// [`pump`], ended (and the channel closed) once the sender of `dropped`
-/// is gone.
+/// What [`pump`] runs: ended (and the channel closed) once the sender of
+/// `dropped` is gone.
 pub(crate) async fn pump_until(
     mut socket: TcpStream,
     channel: russh::Channel<russh::client::Msg>,

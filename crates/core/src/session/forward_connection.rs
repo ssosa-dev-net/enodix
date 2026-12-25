@@ -446,7 +446,7 @@ impl ForwardConnections {
     }
 
     /// Stops the forward `name`: once this returns, its port is closed and
-    /// the connections it carried have ended. `false` if it was not
+    /// the connections it carried are ending. `false` if it was not
     /// listening.
     pub async fn stop_forward(&self, id: ForwardConnectionId, name: &str) -> bool {
         let Some(forwards) = self.slots().get(&id).map(|slot| slot.forwards.clone()) else {

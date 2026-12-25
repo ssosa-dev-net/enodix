@@ -49,6 +49,7 @@ pub(crate) use tls::system_client_config as system_tls_config;
 mod tcp;
 mod telnet;
 mod tls;
+mod unclaimed;
 mod unread;
 
 /// What a fuzzer drives here ([`crate::fuzzing`]).

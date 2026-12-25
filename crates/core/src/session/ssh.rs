@@ -33,6 +33,7 @@ use super::recording::{FirstBytes, Recording};
 use super::shared_jumps::{
     FullHop, Heard, Identity, JumpAccess, Lease, LoggedIn, SharedJumpUse, Turn, Way,
 };
+use super::unclaimed::Unclaimed;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
@@ -802,24 +803,36 @@ impl DeviceConnection {
     }
 
     /// A channel to `host:port` as the device reaches them, for a program
-    /// that connected from `from`.
+    /// that connected from `from`. It is opened by a task of its own: a
+    /// channel the device opens once nobody waits for it, after the connect
+    /// timeout or because this was dropped, is closed ([`Unclaimed`]).
     pub(super) async fn direct_tcpip(
         &self,
         host: &str,
         port: u16,
         from: std::net::SocketAddr,
-    ) -> Result<Channel<client::Msg>, forward::Refusal> {
-        let opening = self.connection.channel_open_direct_tcpip(
-            host,
-            u32::from(port),
-            from.ip().to_string(),
-            u32::from(from.port()),
-        );
+    ) -> Result<Unclaimed, forward::Refusal> {
+        let connection = self.connection.clone();
+        let destination = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opened = connection
+                .channel_open_direct_tcpip(
+                    destination,
+                    u32::from(port),
+                    from.ip().to_string(),
+                    u32::from(from.port()),
+                )
+                .await;
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        // Without an answer, the task has gone with the app's runtime.
+        let answered = async { answered.await.unwrap_or(Err(russh::Error::Disconnect)) };
         let refused = |reason: String, socks_reply| forward::Refusal {
             reason: format!("the device could not reach {host} port {port} ({reason})"),
             socks_reply,
         };
-        match tokio::time::timeout(self.timeout, opening).await {
+        match tokio::time::timeout(self.timeout, answered).await {
             Ok(Ok(channel)) => Ok(channel),
             Ok(Err(error)) => {
                 let reply = match &error {
