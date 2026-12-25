@@ -14,7 +14,8 @@ Fixed
 - A session that opens while a question is on screen leaves the keyboard to
   the question. **Delete folder**, and the question before many hosts are opened
   at once, start on Cancel if you clicked or typed elsewhere before they
-  appeared [628].
+  appeared. So does **Delete folder** when it asks again because the folder
+  changed meanwhile [628].
 - A key that is still held after it closed a dialog does nothing more. A held
   Escape could close the form under a question as well [628].
 - After a wrong master password the keyboard is still in its field [628].

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App from "./App.svelte";
 import { setUnsavedEdit } from "./lib/fileTransfers.svelte";
 import { question as unsavedQuestion } from "./lib/hostDrafts.svelte";
-import { inventory, setWorkspace } from "./lib/inventory.svelte";
+import { inventory, remove, setWorkspace } from "./lib/inventory.svelte";
 import { letNoneGo, lostComments } from "./lib/lostComments.svelte";
 import { preferences } from "./lib/preferences.svelte";
 import { fakeShell, pending, settle, type FakeShell } from "./test/shell";
@@ -235,4 +235,32 @@ test("a question that the closing window brings is answered first", async () => 
 
   expect(find("[data-lost-comments]")).not.toBeNull();
   expect(find("[data-confirm-quit]")).toBeNull();
+});
+
+test("Delete folder asked again starts on Cancel", async () => {
+  const view = workspaceView("/ws", [{ id: HOST, name: "r1" }], 2);
+  view.tree.folders.push({
+    ...workspaceView("/ws/Paris").tree,
+    path: "Paris",
+  });
+  setWorkspace(view);
+  let files = 1;
+  shell.answer("folder_delete", () => ({
+    kind: "needsConfirmation",
+    contents: { files, hosts: files, unreadHosts: 0, seen: 7 },
+    holds: `${files} hosts`,
+  }));
+  remove({ kind: "folder", path: "Paris" });
+  await settled();
+  const button = () => document.activeElement as HTMLButtonElement;
+  expect(button().textContent!.trim()).toBe("Delete 1 file");
+
+  // A pull put three more in it: Enter pressed twice by reflex keeps them.
+  files = 4;
+  button().click();
+  await vi.waitFor(() =>
+    expect(find("[role=dialog]")?.textContent).toContain("changed meanwhile"),
+  );
+  await settled();
+  expect(button().textContent!.trim()).toBe("Cancel");
 });

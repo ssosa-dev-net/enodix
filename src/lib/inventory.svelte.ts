@@ -1368,7 +1368,9 @@ export function remove(item: Item) {
         inDialog(async () => {
           // It holds something else by now: asked about again.
           const again = await deleted(contents);
-          if (again) thenAsk(again);
+          // Not on its red button: a second press by reflex was for the
+          // question before (#628).
+          if (again) thenAsk({ ...again, asked });
         }),
     };
   };
