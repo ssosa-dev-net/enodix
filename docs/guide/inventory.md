@@ -678,5 +678,6 @@ What was left out is listed when the file is saved. **No secret is ever written*
 - Only the `_roles.yaml` at the workspace root is read; the same file in a subfolder is ignored.
 - A `_filters.yaml` filter needs at least one condition, and each field may appear only once: to include and exclude on one field use alternatives and `not`, or a regular expression (an address prefix cannot be combined with a second prefix to exclude from it). The app's **Save filter…** makes one condition; a filter with more is written in the file.
 - Only `http` and `https` web links open. The app keeps no web logins.
+- A change a colleague makes in a workspace on a network share shows within a minute or two, or when you come back to the app's window: on such a share the system often does not say that a file changed, so the app compares the files' times and sizes itself.
 - A workspace cannot be reached while its folder is missing (an unplugged network drive, say). The tree says so and reloads when the folder is back.
 - Imports create hosts as files in your workspace; undoing one is a matter of deleting those hosts or using git.

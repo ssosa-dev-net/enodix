@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{AgentError, AgentKeyChoice, SshAgent};
 use crate::policy::AgentForwarding;
@@ -19,6 +21,17 @@ const SSH_AUTH_SOCK: &str = "SSH_AUTH_SOCK";
 
 /// How long an agent may take to answer when asked for its keys.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The same while a device waits for the forwarded agent: the session's
+/// connection stands still meanwhile.
+const FORWARD_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the agent may still take to answer once the device has no more
+/// to ask: it may be waiting for a touch, a PIN or a yes.
+const LAST_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The same when it has begun to answer already: for the rest of it.
+const REST_OF_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) type Client = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
 
@@ -88,6 +101,8 @@ impl Held {
 
 /// A running agent and the keys it holds.
 pub(super) struct Agent {
+    /// This agent alone, where [`SshAgent::System`] may name several.
+    pub which: SshAgent,
     pub client: Client,
     /// In the agent's order, certificates among them.
     pub keys: Vec<Held>,
@@ -297,6 +312,14 @@ impl fmt::Display for Endpoint {
 }
 
 impl Endpoint {
+    /// This agent and no other, as a target names it.
+    fn alone(&self) -> SshAgent {
+        match self {
+            Self::Socket(path) => SshAgent::At(path.clone()),
+            Self::Pageant => SshAgent::Pageant,
+        }
+    }
+
     /// Connects and lists the keys; the error says what went wrong.
     async fn open(&self) -> Result<Agent, String> {
         let mut client = match self {
@@ -328,18 +351,38 @@ impl Endpoint {
                 },
             })
             .collect();
-        Ok(Agent { client, keys })
+        Ok(Agent {
+            which: self.alone(),
+            client,
+            keys,
+        })
     }
 }
 
-/// A connection to the first agent of `which` that answers, as a byte
-/// stream: what a forwarded agent channel is joined to.
+/// A connection to the agent `which` names, as a byte stream: what a
+/// forwarded agent channel is joined to. Where it names several, the first
+/// that holds a key: the Windows OpenSSH agent may run with none while the
+/// keys are in Pageant (#543). When none holds one, the first that answers.
 pub(super) async fn connect_stream(
     which: &SshAgent,
     _allowed: AgentForwarding,
 ) -> Result<Box<dyn AgentStream + Send + Unpin>, AgentError> {
+    let mut endpoints = endpoints(which);
+    if endpoints.len() > 1 {
+        let mut with_a_key = None;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let listed = tokio::time::timeout(FORWARD_LIST_TIMEOUT, endpoint.open()).await;
+            if matches!(listed, Ok(Ok(agent)) if !agent.keys.is_empty()) {
+                with_a_key = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = with_a_key {
+            endpoints.swap(0, index);
+        }
+    }
     let mut problems = Vec::new();
-    for endpoint in endpoints(which) {
+    for endpoint in endpoints {
         let connected = match &endpoint {
             Endpoint::Socket(path) => connect_socket(path).await,
             Endpoint::Pageant => connect_pageant().await,
@@ -350,6 +393,63 @@ pub(super) async fn connect_stream(
         }
     }
     Err(AgentError::NotRunning(problems.join("; ")))
+}
+
+/// Carries what the device asks to the agent and the answers back, until
+/// either is done. The agent is not waited for once the device has hung up:
+/// a Windows named pipe cannot say "nothing more to come", so the agent
+/// would wait too, and every use left a connection to it open for as long
+/// as the app ran (#543).
+pub(super) async fn join(device: impl AsyncRead + AsyncWrite, agent: impl AsyncRead + AsyncWrite) {
+    let (mut from_device, mut to_device) = tokio::io::split(device);
+    let (mut from_agent, mut to_agent) = tokio::io::split(agent);
+    // Whether the device asked something the agent has not begun to answer.
+    let unanswered = AtomicBool::new(false);
+    let questions = async {
+        let _ = carry(&mut from_device, &mut to_agent, || {
+            unanswered.store(true, Ordering::Relaxed);
+        })
+        .await;
+        let _ = to_agent.shutdown().await;
+    };
+    let answers = async {
+        let _ = carry(&mut from_agent, &mut to_device, || {
+            unanswered.store(false, Ordering::Relaxed);
+        })
+        .await;
+        let _ = to_device.shutdown().await;
+    };
+    tokio::pin!(answers);
+    tokio::select! {
+        () = questions => {
+            let limit = if unanswered.load(Ordering::Relaxed) {
+                LAST_ANSWER_TIMEOUT
+            } else {
+                REST_OF_ANSWER_TIMEOUT
+            };
+            let _ = tokio::time::timeout(limit, answers).await;
+        }
+        () = &mut answers => {}
+    }
+}
+
+/// Copies `from` to `to` until it ends, calling `each` before a piece is
+/// passed on.
+async fn carry(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    each: impl Fn(),
+) -> std::io::Result<()> {
+    let mut piece = vec![0; 8 * 1024];
+    loop {
+        let length = from.read(&mut piece).await?;
+        if length == 0 {
+            return Ok(());
+        }
+        each();
+        to.write_all(&piece[..length]).await?;
+        to.flush().await?;
+    }
 }
 
 fn describe(error: russh::keys::Error) -> String {
@@ -382,4 +482,69 @@ async fn connect_pageant() -> Result<Client, russh::keys::Error> {
         std::io::ErrorKind::Unsupported,
         "Pageant runs only on Windows",
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::duplex;
+
+    use super::*;
+
+    /// The device asks, and hangs up at once; the agent, as one on a named
+    /// pipe, cannot see that.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_last_answer_still_arrives_and_then_the_agent_is_let_go() {
+        let (mut device, device_end) = duplex(64);
+        let (mut agent, agent_end) = duplex(64);
+        let joined = tokio::spawn(join(device_end, agent_end));
+
+        device.write_all(b"question").await.unwrap();
+        device.shutdown().await.unwrap();
+        let mut asked = [0; 8];
+        agent.read_exact(&mut asked).await.unwrap();
+        assert_eq!(&asked, b"question");
+
+        // Someone looks for the security key first.
+        tokio::time::sleep(LAST_ANSWER_TIMEOUT / 2).await;
+        agent.write_all(b"answer").await.unwrap();
+        let mut answered = [0; 6];
+        device.read_exact(&mut answered).await.unwrap();
+        assert_eq!(&answered, b"answer");
+
+        tokio::time::timeout(LAST_ANSWER_TIMEOUT, joined)
+            .await
+            .expect("the agent is let go")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_has_answered_is_let_go_soon_after_the_device_is_done() {
+        let (mut device, device_end) = duplex(64);
+        let (mut agent, agent_end) = duplex(64);
+        let joined = tokio::spawn(join(device_end, agent_end));
+
+        device.write_all(b"question").await.unwrap();
+        agent.read_exact(&mut [0; 8]).await.unwrap();
+        agent.write_all(b"answer").await.unwrap();
+        device.read_exact(&mut [0; 6]).await.unwrap();
+        device.shutdown().await.unwrap();
+
+        tokio::time::timeout(REST_OF_ANSWER_TIMEOUT * 2, joined)
+            .await
+            .expect("the agent is let go")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_agent_that_hangs_up_ends_the_devices_channel() {
+        let (mut device, device_end) = duplex(64);
+        let (agent, agent_end) = duplex(64);
+        let joined = tokio::spawn(join(device_end, agent_end));
+        drop(agent);
+        assert_eq!(device.read(&mut [0; 8]).await.unwrap(), 0);
+        tokio::time::timeout(REST_OF_ANSWER_TIMEOUT, joined)
+            .await
+            .expect("nothing is waited for")
+            .unwrap();
+    }
 }

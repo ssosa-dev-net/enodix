@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::session::{SessionState, SessionTarget, TerminalSize};
 use enodix_core::workspace::{
-    Changes, HostId, WatchOptions, Workspace, WorkspaceWatcher, FOLDER_SETTINGS_FILE,
+    Changes, CompareFiles, HostId, WatchOptions, Workspace, WorkspaceWatcher, FOLDER_SETTINGS_FILE,
 };
 use support::workspaces::fixture_copy;
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
@@ -456,4 +456,101 @@ fn the_batch_of_the_apps_own_save_agrees_with_disk_and_a_change_from_outside_doe
     assert!(!w.workspace.agrees_with_disk(&[]));
     fs::remove_file(w.path("Core/core-r2.yml")).unwrap();
     assert!(!w.workspace.agrees_with_disk(&ids(&["Core/core-r2.yml"])));
+}
+
+/// A second name, outside the workspace, for its file `file`. What is
+/// written under it changes the file, but Linux reports it in the folder it
+/// was written in only: the workspace's own watch hears nothing, as when
+/// another computer writes to a network share.
+#[cfg(target_os = "linux")]
+fn from_elsewhere(w: &Watched, elsewhere: &TempDir, file: &str) -> PathBuf {
+    let other = elsewhere.path().join("other-name.yaml");
+    fs::hard_link(w.path(file), &other).unwrap();
+    // Making the name is reported at the workspace's own (its link count).
+    while w.changes.recv_timeout(SETTLE).is_ok() {}
+    other
+}
+
+/// A folder beside the workspaces' own (a hard link stays on one disk).
+#[cfg(target_os = "linux")]
+fn elsewhere() -> TempDir {
+    TempDir::new().unwrap()
+}
+
+/// A change the system does not report is found by comparing the files'
+/// times, as on a network share (#543).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_change_the_system_does_not_report_is_found_by_comparing() {
+    let elsewhere = elsewhere();
+    let mut w = watched_with(WatchOptions {
+        compare: CompareFiles::Always,
+        compare_every: Duration::from_millis(500),
+        ..WatchOptions::default()
+    });
+    let other = from_elsewhere(&w, &elsewhere, "Access/sw1.yaml");
+
+    write(&other, "address: 10.9.9.9\n");
+
+    let change = w.next_change_within(Duration::from_secs(10));
+    assert_eq!(change.files, ["Access/sw1.yaml"]);
+    w.reload_with(change, &[]);
+    let host = w.workspace.host(&HostId::new("Access/sw1.yaml")).unwrap();
+    assert_eq!(host.address, "10.9.9.9");
+    // Once: the next comparison starts from here.
+    w.assert_no_change();
+}
+
+/// The user back at the window need not wait for the next comparison.
+#[cfg(target_os = "linux")]
+#[test]
+fn looking_now_finds_a_change_the_system_does_not_report() {
+    let elsewhere = elsewhere();
+    let w = watched_with(WatchOptions {
+        compare: CompareFiles::Always,
+        compare_every: Duration::from_secs(3600),
+        check_every: Duration::from_millis(200),
+        ..WatchOptions::default()
+    });
+    let other = from_elsewhere(&w, &elsewhere, "Access/sw1.yaml");
+    write(&other, "address: 10.9.9.9\n");
+    w.assert_no_change();
+
+    w._watcher.look_now();
+
+    let change = w.next_change_within(Duration::from_secs(10));
+    assert_eq!(change.files, ["Access/sw1.yaml"]);
+    w._watcher.look_now();
+    w.assert_no_change();
+}
+
+/// New and deleted files, found by comparing alone, are named like those
+/// the system reports; hidden ones are not, and an idle folder reports
+/// nothing.
+#[test]
+fn comparing_names_what_is_new_and_what_is_gone() {
+    let mut w = watched_with(WatchOptions {
+        compare: CompareFiles::Always,
+        compare_every: Duration::from_millis(200),
+        ..WatchOptions::default()
+    });
+    w.assert_no_change();
+
+    fs::create_dir(w.path("Edge")).unwrap();
+    write(&w.path("Edge/e1.yaml"), "address: 10.3.0.1\n");
+    write(&w.path("Edge/.e1.yaml.swp"), "an editor's");
+    fs::remove_file(w.path("Core/core-r1.yaml")).unwrap();
+
+    // Both the system and the comparison report them, in several batches.
+    let mut named = Vec::new();
+    while let Ok(change) = w.changes.recv_timeout(SETTLE) {
+        named.extend(change.files);
+    }
+    for file in ["Edge", "Edge/e1.yaml", "Core/core-r1.yaml"] {
+        assert!(named.iter().any(|name| name == file), "{file}: {named:?}");
+    }
+    assert!(!named.iter().any(|name| name.contains(".swp")), "{named:?}");
+    assert!(w.workspace.refresh().unwrap());
+    assert!(w.has_host("Edge/e1.yaml"));
+    assert!(!w.has_host("Core/core-r1.yaml"));
 }

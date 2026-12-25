@@ -2083,7 +2083,9 @@ its header shows **Agent forwarded**.
 
 The agent forwarded is the one the host's profile logs in with, if it uses
 the SSH agent; otherwise the agent on this computer (`SSH_AUTH_SOCK`, or on
-Windows the OpenSSH agent or Pageant). It is forwarded to the device only,
+Windows the OpenSSH agent or Pageant). When both of those run, it is the one
+whose key logged you in; if none did, the first of the two that holds a key.
+It is forwarded to the device only,
 never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.

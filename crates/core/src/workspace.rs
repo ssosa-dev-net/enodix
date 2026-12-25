@@ -125,7 +125,7 @@ pub use settings::{
     MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
-pub use watch::{Changes, WatchError, WatchOptions, WorkspaceWatcher};
+pub use watch::{Changes, CompareFiles, WatchError, WatchOptions, WorkspaceWatcher};
 pub use web_links::{web_url, HostWebLink, WebLinkError};
 use written::{plain, scalar_text};
 

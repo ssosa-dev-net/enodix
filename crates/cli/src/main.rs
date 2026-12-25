@@ -16,6 +16,7 @@ use enodix_core::credentials::AGENT_TOKEN_VARIABLE;
 use enodix_core::inventory::{export_within, InventoryExport, Limit};
 use enodix_core::job::script::{ScriptTargets, TARGETS_VARIABLE};
 use enodix_core::known_hosts::KnownHosts;
+use enodix_core::schedule::LATEST_START_MINUTES;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
 mod approvals;
@@ -48,10 +49,10 @@ Usage:
                 [--update [--rename]] [--expect-digest <digest>]
   {NAME} run <workspace folder> <saved job> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name> [--due <when>]] [--json]
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
-                [--allow-skipped] [--go-on-anyway | --scheduled <name>] [--json]
+                [--allow-skipped] [--go-on-anyway | --scheduled <name> [--due <when>]] [--json]
   {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
                 [--json]
   {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
@@ -162,10 +163,11 @@ backup      backs up the configuration of the hosts in the limit (all of
                  whole with {PRODUCT}'s runs (not changed by --allow-skipped)
               5  with --scheduled: nothing ran, because the logins are in the
                  vault (nobody is there to unlock it) or none can be read,
-                 the digest differs, or it could not be planned (its saved
-                 job is gone, say) or started; kept with {PRODUCT}'s runs as
-                 a run that did not run, saying why (a run that cannot be
-                 written is 1 with nothing kept)
+                 the digest differs, it started too late (--due), or it
+                 could not be planned (its saved job is gone, say) or
+                 started; kept with {PRODUCT}'s runs as a run that did not
+                 run, saying why (a run that cannot be written is 1 with
+                 nothing kept)
             The first that applies, in the order 5, 1, 4, 3. --plan exits 0
             (or 1 when the digest differs).
             --scheduled <name> is for a run a schedule starts: it needs
@@ -174,7 +176,11 @@ backup      backs up the configuration of the hosts in the limit (all of
             running {PRODUCT} or the vault. When a host refused a profile's
             password in the job's last run, no host is logged in to with it
             until the profile is changed, or until the job is started by hand
-            and lets it in.
+            and lets it in. --due <when> (with --scheduled only) says when that
+            schedule is due, on this computer's clock: 02:00, 06:00,18:00 or
+            Mon,Fri 02:00. A run that starts more than {LATEST_START_MINUTES} minutes after
+            the last of those times, as after a night the computer slept
+            through, runs nothing.
 logins      the stored logins that wait for a yes before they go anywhere
             (as {PRODUCT}'s card of them shows them): a host file this
             computer has not seen, a changed address, port, proxy, way

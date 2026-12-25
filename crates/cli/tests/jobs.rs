@@ -1076,6 +1076,17 @@ fn what_it_refuses_before_running_anything() {
         ],
         "--scheduled given twice",
     );
+    usage(&["backup", ws, "--due", "02:00"], "needs --scheduled");
+    usage(
+        &[
+            "backup",
+            ws,
+            "--scheduled=Nightly",
+            "--expect-digest=00",
+            "--due=two",
+        ],
+        "is not when a schedule is due",
+    );
     let long = "x".repeat(101);
     for name in [
         "Night\u{7}ly",
@@ -1228,6 +1239,64 @@ fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
         "snippet",
         "{run:?}"
     );
+    assert_eq!(device.logins(), 0);
+}
+
+/// A run that starts long after its schedule's time (a systemd timer whose
+/// computer slept through it) runs nothing and is kept saying so (#543); one
+/// in time goes on (here to the next reason not to run, the vault).
+#[test]
+fn a_scheduled_run_that_starts_long_after_its_time_is_kept_as_not_run() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[
+        ("Site/r1.yaml", host(&device, "")),
+        ("_snippets.yaml", "Hello: echo hello\n".into()),
+        (
+            "_jobs.yaml",
+            "Greet:\n  snippet: Hello\n  folder: Site\n".into(),
+        ),
+    ]);
+    make_vault(&setup);
+    let digest = "0".repeat(64);
+    let not_run = |due: &str| {
+        let due = format!("--due={due}");
+        let output = setup.run(
+            "run",
+            &[
+                "Greet",
+                "--scheduled=Nightly",
+                &due,
+                "--expect-digest",
+                &digest,
+                "--json",
+            ],
+        );
+        assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
+        json(&output)["not_run"].as_str().unwrap().to_string()
+    };
+
+    // Three days ago, whatever this computer's time zone (1970-01-01 was a
+    // Thursday).
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / (24 * 60 * 60);
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][((days - 3) % 7) as usize];
+    let late = not_run(&format!("{weekday} 12:00"));
+    assert!(late.contains("too late: it was due at"), "{late}");
+    let runs = setup.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].schedule.as_deref(), Some("Nightly"));
+    assert_eq!(runs[0].saved_job.as_deref(), Some("Greet"));
+    assert_eq!(runs[0].not_run.as_deref(), Some(late.as_str()));
+
+    // Every ten minutes: never more than ten late.
+    let times: Vec<String> = (0..24 * 6)
+        .map(|n| format!("{:02}:{:02}", n / 6, n % 6 * 10))
+        .collect();
+    let in_time = not_run(&times.join(","));
+    assert!(in_time.contains("vault"), "{in_time}");
     assert_eq!(device.logins(), 0);
 }
 

@@ -294,6 +294,8 @@ fn a_task_holds_no_name_folder_or_filter_task_scheduler_could_read() {
     assert_eq!(split.len(), 2);
     assert_eq!(split[0], RELAY_ARGUMENT);
     let relayed = read_relay_token(&split[1]).unwrap();
+    // With no `--due`: Task Scheduler starts none late, and lets the user
+    // start one by hand.
     assert_eq!(relayed.arguments, schedule.run().arguments().unwrap());
     assert!(relayed
         .arguments
@@ -360,7 +362,10 @@ fn a_systemd_service_runs_the_arguments_as_they_were_given() {
         .unwrap();
     let words = split_systemd(exec);
     assert_eq!(words[0], "/usr/bin/enodix-cli");
-    assert_eq!(words[1..], schedule.run().arguments().unwrap()[..]);
+    // Its arguments, and when it is due: systemd starts a missed one late.
+    let mut arguments = schedule.run().arguments().unwrap();
+    arguments.insert(1, "--due=02:00".into());
+    assert_eq!(words[1..], arguments[..]);
     let environment = service
         .lines()
         .find_map(|line| line.strip_prefix("Environment="))

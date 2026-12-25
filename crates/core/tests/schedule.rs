@@ -5,10 +5,11 @@
 
 use std::path::PathBuf;
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc};
 use enodix_core::inventory::Limit;
 use enodix_core::schedule::{
-    schedule_name, Day, ScheduleError, ScheduleWhen, ScheduledRun, ScheduledWork, TimeOfDay,
+    schedule_name, Day, DueTimes, ScheduleError, ScheduleWhen, ScheduledRun, ScheduledWork,
+    TimeOfDay,
 };
 
 fn at(text: &str) -> TimeOfDay {
@@ -356,4 +357,164 @@ fn a_scheduled_run_s_arguments_pin_the_plan_and_end_the_options() {
         .arguments()
         .unwrap()
         .contains(&"--filter=Core".to_string()));
+}
+
+/// Whether a run of `when` that starts at `now` (on a clock that never
+/// moves) is too late, and what it says.
+fn too_late(when: &ScheduleWhen, now: &str) -> Option<String> {
+    let clock = FixedOffset::east_opt(3600).unwrap();
+    let now = clock.from_local_datetime(&moment(now)).unwrap();
+    DueTimes::of(when).unwrap().too_late(&now)
+}
+
+/// 2026-12-21 is a Monday. A timer started late (the computer slept) is for
+/// the last time past, and that is over once it is ten minutes ago (#543).
+#[test]
+fn a_run_that_starts_long_after_its_time_is_too_late() {
+    let night = daily("02:00");
+    for in_time in ["2026-12-21 02:00", "2026-12-21 02:01", "2026-12-21 02:10"] {
+        assert_eq!(too_late(&night, in_time), None, "{in_time}");
+    }
+    // The clock was set back a moment after the start; but just before the
+    // time, a run is still the missed one of the night before.
+    let just_before = |seconds: i64| {
+        let clock = FixedOffset::east_opt(3600).unwrap();
+        let due = clock
+            .from_local_datetime(&moment("2026-12-21 02:00"))
+            .unwrap();
+        let now = due - chrono::Duration::seconds(seconds);
+        DueTimes::of(&daily("02:00")).unwrap().too_late(&now)
+    };
+    assert_eq!(just_before(2), None);
+    assert!(just_before(40).is_some());
+    let reason = too_late(&night, "2026-12-21 08:30").unwrap();
+    assert!(reason.contains("due at 2026-12-21 02:00"), "{reason}");
+    assert!(reason.contains("start at 2026-12-21 08:30"), "{reason}");
+    assert!(too_late(&night, "2026-12-21 02:11").is_some());
+    // Yesterday's, before today's.
+    let reason = too_late(&night, "2026-12-21 01:00").unwrap();
+    assert!(reason.contains("due at 2026-12-20 02:00"), "{reason}");
+    // Over midnight.
+    assert_eq!(too_late(&daily("23:55"), "2026-12-22 00:03"), None);
+
+    // The time of day alone does not do: on Tuesday, Monday's is a day ago,
+    // and on Sunday, last Monday's is six.
+    let mondays = weekly(&[Day::Mon], "02:00");
+    assert_eq!(too_late(&mondays, "2026-12-21 02:05"), None);
+    for late in ["2026-12-22 02:05", "2026-12-27 02:05", "2026-12-28 01:00"] {
+        let reason = too_late(&mondays, late).unwrap();
+        assert!(reason.contains("due at 2026-12-21 02:00"), "{reason}");
+    }
+
+    // Of a night's missed runs, the one it is nearly time for goes.
+    let often = every(6, "01:00");
+    assert_eq!(too_late(&often, "2026-12-21 07:05"), None);
+    let reason = too_late(&often, "2026-12-21 08:30").unwrap();
+    assert!(reason.contains("due at 2026-12-21 07:00"), "{reason}");
+}
+
+/// Central European time in 2026: an hour more from 29 March 01:00 UTC to
+/// 25 October 01:00 UTC.
+#[derive(Clone, Copy, Debug)]
+struct Europe;
+
+fn hours(hours: i32) -> FixedOffset {
+    FixedOffset::east_opt(hours * 3600).unwrap()
+}
+
+impl TimeZone for Europe {
+    type Offset = FixedOffset;
+
+    fn from_offset(_: &FixedOffset) -> Self {
+        Self
+    }
+
+    fn offset_from_local_date(&self, _: &NaiveDate) -> LocalResult<FixedOffset> {
+        unimplemented!("not asked for")
+    }
+
+    fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<FixedOffset> {
+        let is = |offset: i32| {
+            let utc = *local - hours(offset).fix();
+            self.offset_from_utc_datetime(&utc) == hours(offset)
+        };
+        match (is(2), is(1)) {
+            (true, true) => LocalResult::Ambiguous(hours(2), hours(1)),
+            (true, false) => LocalResult::Single(hours(2)),
+            (false, true) => LocalResult::Single(hours(1)),
+            (false, false) => LocalResult::None,
+        }
+    }
+
+    fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+        unimplemented!("not asked for")
+    }
+
+    fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+        let summer = moment("2026-03-29 01:00") <= *utc && *utc < moment("2026-10-25 01:00");
+        hours(if summer { 2 } else { 1 })
+    }
+}
+
+/// The nights the clock moves, a run started at any of the moments its time
+/// could mean is in time.
+#[test]
+fn a_run_on_the_night_the_clock_moves_is_not_taken_for_late() {
+    let at_utc = |text: &str| -> DateTime<Europe> {
+        Utc.from_utc_datetime(&moment(text)).with_timezone(&Europe)
+    };
+    let half_past_two = DueTimes::of(&daily("02:30")).unwrap();
+
+    // 29 March: 02:30 is skipped (01:59 is followed by 03:00, 01:00 UTC).
+    for in_time in ["2026-03-29 01:01", "2026-03-29 01:31"] {
+        assert_eq!(half_past_two.too_late(&at_utc(in_time)), None, "{in_time}");
+    }
+    assert!(half_past_two
+        .too_late(&at_utc("2026-03-29 07:00"))
+        .is_some_and(|reason| reason.contains("due at 2026-03-29 02:30")));
+
+    // 25 October: 02:30 comes at 00:30 and at 01:30 UTC.
+    for in_time in ["2026-10-25 00:31", "2026-10-25 01:31"] {
+        assert_eq!(half_past_two.too_late(&at_utc(in_time)), None, "{in_time}");
+    }
+    assert!(half_past_two
+        .too_late(&at_utc("2026-10-25 07:00"))
+        .is_some());
+    // An ordinary time that day, and the day after.
+    let night = DueTimes::of(&daily("06:00")).unwrap();
+    assert_eq!(night.too_late(&at_utc("2026-10-25 05:05")), None);
+    assert_eq!(night.too_late(&at_utc("2026-10-26 05:05")), None);
+    assert!(night.too_late(&at_utc("2026-10-26 04:05")).is_some());
+}
+
+/// What the unit gives the headless binary reads back as the same times.
+#[test]
+fn the_due_times_are_read_as_they_are_written() {
+    for (when, text) in [
+        (daily("02:00"), "02:00"),
+        (every(6, "01:00"), "01:00,07:00,13:00,19:00"),
+        (weekly(&[Day::Fri, Day::Mon], "02:30"), "Mon,Fri 02:30"),
+    ] {
+        let due = DueTimes::of(&when).unwrap();
+        assert_eq!(due.to_string(), text);
+        assert_eq!(text.parse::<DueTimes>().unwrap(), due);
+    }
+    assert!("mon 2:00".parse::<DueTimes>().is_ok());
+    for bad in [
+        "",
+        "Mon",
+        "Mon,",
+        "02:00,",
+        "25:00",
+        "Mo 02:00",
+        "Mon 02:00 x",
+        "Mon, Fri 02:00",
+    ] {
+        assert_eq!(
+            bad.parse::<DueTimes>(),
+            Err(ScheduleError::BadDue(bad.to_string())),
+            "{bad:?}"
+        );
+    }
+    assert!(DueTimes::of(&weekly(&[], "02:00")).is_err());
 }

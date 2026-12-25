@@ -371,7 +371,7 @@ The exit status:
 | 2 | The command line is not understood |
 | 3 | Every host that ran finished, but hosts were left out (production hosts, guarded lines, no stored login...). `--allow-skipped` makes this 0 |
 | 4 | Every host that ran finished, but the run could not be kept whole with the app's runs. `--allow-skipped` does not change it |
-| 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
+| 5 | With `--scheduled` only: nothing ran, because the logins are in the vault (or none can be read here), the digest differs, it started too late (`--due`), the job could not be planned or started, or no host can run. The app's runs list it as a run that did not run, saying why |
 
 The first that applies counts, in the order 5, 1, 4, 3. `--plan` exits with 0,
 or 1 when the digest differs. The whole output of each
@@ -420,6 +420,8 @@ skipped night shows where you look for the backups. That is when:
   the one you reviewed (the job was changed too), and then needs reviewing
   again with `--plan`;
 - the plan is not the one you reviewed: review it again with `--plan`;
+- it starts more than 10 minutes after its time, when you say with `--due`
+  when that is (below);
 - the saved job is gone (renamed or deleted since, or its entry in
   `_jobs.yaml` cannot be read): the run names it, as what it would have run
   is no longer known;
@@ -427,6 +429,15 @@ skipped night shows where you look for the backups. That is when:
   or the folder, filter or host of `--folder`, `--filter` or `--host`);
 - it cannot start: no host can run (the reason lists the hosts left out and
   why), a variable has no value, or the saved job now runs a Python script.
+
+`--due <when>` (with `--scheduled` only) says when the schedule is due, on
+this computer's clock: a time (`--due 02:00`), several (`--due 06:00,18:00`)
+or on some days of the week (`--due "Mon,Fri 02:00"`). A systemd timer whose
+time passes while the computer sleeps starts its service when the computer
+wakes up, and one with `Persistent=true` also after the computer was off:
+with `--due`, a change planned for the night does not go out in the morning.
+Leave it out where a late run is better than none, as for a backup. The
+schedules you set in the app on Linux have it.
 
 A run with `--scheduled` does not send a password again that a host refused
 in the last run of the same job, or that two hosts hung up on or did not

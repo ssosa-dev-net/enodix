@@ -73,7 +73,7 @@ pub(super) struct Client {
     ended: EndedWhy,
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
-    forward_agent: Option<SshAgent>,
+    forward_agent: Option<ForwardedAgent>,
     /// The remote port forwards (#126) of the terminal session, or of the
     /// connection without one, this is the device's connection of: the only
     /// `forwarded-tcpip` channels its server may open are for one of those
@@ -313,6 +313,10 @@ fn terminal_line_ends(text: &[u8]) -> Vec<u8> {
 /// Asks about the host keys of every hop of a session, one at a time.
 type SharedAsker = Arc<Mutex<HostKeyAsker>>;
 
+/// The agent a session forwards: the one its target names until an agent's
+/// key has logged in, then the agent that holds that key (#543).
+type ForwardedAgent = Arc<std::sync::Mutex<SshAgent>>;
+
 /// Why the connection could not be set up.
 #[derive(Debug)]
 pub(super) enum ClientError {
@@ -340,21 +344,22 @@ impl client::Handler for Client {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         let allowed = policy::in_force().agent_forwarding();
-        let (Some(which), Ok(allowed)) = (self.forward_agent.clone(), allowed) else {
+        let which = self
+            .forward_agent
+            .as_ref()
+            .map(|agent| agent.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        let (Some(which), Ok(allowed)) = (which, allowed) else {
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
             return Ok(());
         };
-        let Ok(mut local) = agent::connect_stream(&which, allowed).await else {
+        let Ok(local) = agent::connect_stream(&which, allowed).await else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
         reply.accept().await;
-        tokio::spawn(async move {
-            let mut remote = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
-        });
+        tokio::spawn(agent::join(channel.into_stream(), local));
         Ok(())
     }
 
@@ -1818,11 +1823,12 @@ async fn with_agents(
                 }
             };
             tried_keys += 1;
-            let tries = match &identity {
+            let mut tries = match &identity {
                 agent::Identity::Key(key) => Identity::of_key(key.clone()),
                 agent::Identity::Certificate(certificate) => Identity::of_certificate(certificate),
             }
             .signing_with(hash);
+            tries.agent = Some(agent.which.clone());
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -3434,6 +3440,10 @@ async fn log_in_with(
             jump_host: hop.jump_host.map(str::to_owned),
         }),
     })));
+    let forward_agent: Option<ForwardedAgent> = hop
+        .forward_agent
+        .clone()
+        .map(|which| Arc::new(std::sync::Mutex::new(which)));
     let client = Client {
         host: hop.host.to_owned(),
         port: hop.port,
@@ -3444,7 +3454,7 @@ async fn log_in_with(
         negotiated: Arc::clone(&negotiated),
         followed: hop.followed.clone(),
         ended: Arc::clone(&ended),
-        forward_agent: hop.forward_agent.clone(),
+        forward_agent: forward_agent.clone(),
         remote_forwards: hop.remote_forwards.clone(),
         authorities,
         revoked,
@@ -3603,6 +3613,13 @@ async fn log_in_with(
         OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
         error => error,
     })?;
+    // Before anything is asked of the device that could use it.
+    if let (Some(forwarded), Some(agent)) = (
+        &forward_agent,
+        identity.as_ref().and_then(|key| key.agent.clone()),
+    ) {
+        *forwarded.lock().unwrap_or_else(PoisonError::into_inner) = agent;
+    }
     if identity.as_ref().is_some_and(|key| key.signed_with_sha1) {
         agreed.sha1_login = Some(Sha1Login::under(legacy_crypto));
     }
