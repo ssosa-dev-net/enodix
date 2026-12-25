@@ -99,8 +99,29 @@ fn a_new_workspace_has_the_six_built_in_platforms() {
         assert_eq!(listed.source, PlatformSource::BuiltIn);
         assert_eq!(listed.error, None, "{}", listed.definition.name);
         assert!(!listed.definition.prompt.is_empty());
+        // No NX-OS device has been tried (#86).
+        assert_eq!(listed.unverified, listed.definition.name == "nxos");
     }
     assert!(workspace.problems().is_empty());
+}
+
+#[test]
+fn a_changed_platform_is_as_unverified_as_the_built_in_one() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("_platforms.yaml"),
+        "nxos:\n  config_min_lines: 20\nios:\n  config_min_lines: 20\nmine:\n  prompt: '[>#]'\n",
+    )
+    .unwrap();
+    let workspace = Workspace::open(temp.path()).unwrap();
+
+    let unverified: Vec<&str> = workspace
+        .platforms()
+        .iter()
+        .filter(|listed| listed.unverified)
+        .map(|listed| listed.definition.name.as_str())
+        .collect();
+    assert_eq!(unverified, ["nxos"]);
 }
 
 #[test]

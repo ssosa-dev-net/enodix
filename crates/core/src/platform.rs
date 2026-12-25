@@ -410,6 +410,10 @@ pub struct ListedPlatform {
     /// Why one of its patterns cannot be used, if one cannot: such a
     /// definition is not used (no host's platform finds it).
     pub error: Option<String>,
+    /// A built-in definition (changed or not) that no real device has shown
+    /// to be right ([`BuiltInPlatform::unverified`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 impl PlatformSource {
@@ -491,6 +495,9 @@ pub struct BuiltInPlatform {
     /// `logout_command`. Not part of the definition (nor its digest), so
     /// that a workspace's changed definition is not asked about again.
     pub logout_command: Option<&'static str>,
+    /// Written from the vendor's manuals only: the lab has no device of it.
+    /// Shown where a platform is chosen (#86).
+    pub unverified: bool,
 }
 
 impl BuiltInPlatform {
@@ -581,6 +588,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        unverified: false,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
         // SR Linux Configuration Basics Guide 24.10 (`tools platform chassis
@@ -617,6 +625,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        unverified: false,
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
         // EOS User Manual, Command-Line Interface, "Command Execution":
@@ -660,6 +669,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        unverified: false,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
             r"^(% ?(Unknown|Command incomplete|Incomplete|Ambiguous|Invalid|Bad|Error|Unavailable|Cannot|Can't|Malformed|Specify|Please)|Unknown command)",
@@ -715,6 +725,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        unverified: false,
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
         // Cisco IOS XE 17 System Management Configuration Guide, "Using the
@@ -761,6 +772,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        unverified: true,
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`,
         // `ERROR: ...`; a command the role or the AAA server does not allow:
         // `% Permission denied for the role`, `Error: AAA authorization
@@ -815,6 +827,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        unverified: false,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
             r"^(error:|syntax error|unknown command|missing argument|statement not found|invalid (command|value))",
@@ -857,6 +870,7 @@ pub fn built_in_platforms() -> Vec<ListedPlatform> {
             definition: platform.definition(),
             source: PlatformSource::BuiltIn,
             error: None,
+            unverified: platform.unverified,
         })
         .collect()
 }

@@ -156,6 +156,9 @@ try {
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
   ];
+  // All of /dev, not only /dev/pts (the serial console's end): a local tab
+  // opens a terminal through /dev/ptmx, and with /dev/pts alone that is a
+  // link to a node nobody may open.
   const container = (program) =>
     [
       "#!/bin/sh",
@@ -169,7 +172,7 @@ try {
       `  podman --cgroup-manager=cgroupfs run --rm -i --network host \\`,
       `  --userns=keep-id --env-host \\`,
       ...xdg.map((name) => `  -e ${name}="$${name}" \\`),
-      `  -e HOME=${quoted(home)} -v /tmp:/tmp -v /dev/pts:/dev/pts \\`,
+      `  -e HOME=${quoted(home)} -v /tmp:/tmp -v /dev:/dev \\`,
       `  ${IMAGE} ${program} "$@" 2>> ${quoted(log)}`,
       "",
     ].join("\n");
