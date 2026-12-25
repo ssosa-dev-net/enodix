@@ -71,7 +71,7 @@ async fn connects(target: SshTarget) {
     output_ending_with(&mut events, PROMPT).await;
 }
 
-async fn negotiation_fails(target: SshTarget) -> NegotiationFailure {
+async fn negotiation_fails(target: SshTarget) -> Box<NegotiationFailure> {
     let (_manager, mut events) = open(target).await;
     match next_state(&mut events).await {
         SessionState::Closed(CloseReason::Failed(OpenError::Negotiation(failure))) => failure,
@@ -168,6 +168,8 @@ async fn a_1024_bit_group_is_refused_even_with_legacy_crypto_on() {
     // With the switch off, it would not help either.
     let failure = negotiation_fails(target(server.port(), false)).await;
     assert_eq!(failure.refused_group_size, Some(1024));
+    let version = failure.version.as_deref().unwrap();
+    assert!(version.starts_with("SSH-2.0-"), "{version}");
     assert!(!failure.legacy_crypto_would_help());
     let message = OpenError::Negotiation(failure).to_string();
     assert!(

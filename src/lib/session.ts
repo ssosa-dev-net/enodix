@@ -199,6 +199,8 @@ export interface NegotiationFailure {
   kind: AlgorithmKind;
   /** What the device (or jump host) offered. */
   offered: AlgorithmLists;
+  /** What it calls its SSH software (`SSH-2.0-...`); null: not known. */
+  version: string | null;
   /** Whether the session had the legacy-crypto switch on. */
   legacyCrypto: boolean;
   /** Turning the legacy-crypto switch on would help. */

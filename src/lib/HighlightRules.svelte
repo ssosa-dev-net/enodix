@@ -64,6 +64,7 @@
               : `the highlight rule ${editing.shown.name}`
           }`,
     edited,
+    "highlights",
   );
   let error = $state<string | null>(null);
   let saving = $state(false);

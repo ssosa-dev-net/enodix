@@ -24,14 +24,14 @@ use enodix_core::job::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, SessionLogin,
 };
 use enodix_core::logging::{
-    check_logs_and_kept, wait_until_recorded, ActionRecord, KeptHere, LogFolder,
+    approve_suggestion, check_logs_and_kept, wait_until_recorded, ActionRecord, KeptHere, LogFolder,
 };
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, HostSession, HostWay, OpenOptions,
     RemoteForwardApprovals, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, TerminalSize,
 };
-use enodix_core::workspace::{HostId, HostMove};
+use enodix_core::workspace::{HostId, HostMove, Workspace};
 use log_world::{records, sha256};
 use serde_json::{json, Value};
 use support::agent::TestAgent;
@@ -636,6 +636,41 @@ async fn an_upload_of_a_host_renamed_meanwhile_is_under_its_new_name() {
     for line in &lines {
         assert_eq!(line["device"]["host"], "r2.yaml", "{line}");
     }
+}
+
+/// A tab's transfers go on after another workspace was opened, and that one's
+/// logs may go to another folder: the lines stay where their own workspace's
+/// logs go.
+#[tokio::test]
+async fn a_change_is_told_where_the_logs_of_its_own_workspace_go() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    place.record.set_workspace(Some(&place.lab.workspace));
+    server.serve_sftp(&place.lab.folder("device"));
+    let (browsers, id, _events) = place.browse().await;
+    let big = write(&place.lab.folder("local"), "a.bin", &"x".repeat(1 << 20));
+
+    server.sftp_quirks().hold_from(64 * 1024);
+    let (_, sent) = browsers.send(id, big, "/a.bin").unwrap();
+    half_way(&sent).await;
+    let suggested = place.lab.folder("suggested");
+    let other = place.lab.folder("other");
+    let settings = json!({ "log_folder": suggested }).to_string();
+    write(&other, "_workspace.yaml", &settings);
+    let mut other = Workspace::open(&other).unwrap();
+    other.ensure_id().unwrap();
+    let approvals = Approvals::in_data_folder(&place.data);
+    approve_suggestion(&other, &suggested.to_string_lossy(), &approvals).unwrap();
+    place.record.set_workspace(Some(&other));
+    assert_eq!(place.record.folder().unwrap(), suggested);
+    server.sftp_quirks().release();
+    done(sent).await;
+    browsers.make_folder(id, "/", "new").await.unwrap();
+
+    let lines = place.lines("fileChange");
+    let expected = [("upload", "/a.bin", "done"), ("newFolder", "/new", "done")];
+    assert_eq!(told(&lines), expected);
+    assert!(!suggested.join("integrity").exists());
 }
 
 /// A device with SCP only.

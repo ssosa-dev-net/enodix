@@ -1336,6 +1336,16 @@ pub(super) struct Receiver {
     over_total: bool,
     /// The ZFILE subpacket of the file held while the user is asked.
     held: Vec<u8>,
+    /// The file refused last, until the device offers another.
+    refused: Option<Refused>,
+}
+
+/// A file refused ([`Receiver::refuse`]).
+struct Refused {
+    /// Its ZFILE subpacket.
+    info: Vec<u8>,
+    /// Whether the device offered it once more since our ZSKIP.
+    again: bool,
 }
 
 impl Drop for Receiver {
@@ -1359,6 +1369,7 @@ impl Receiver {
             came_damaged: false,
             over_total: false,
             held: Vec::new(),
+            refused: None,
         }
     }
 
@@ -1513,6 +1524,19 @@ impl Receiver {
         if !matches!(self.phase, ReceivePhase::Init) {
             return;
         }
+        if let Some(refused) = self.refused.as_mut().filter(|refused| refused.info == info) {
+            // The file refused last, not another one: a ZRINIT of ours
+            // crossed the offer, or our ZSKIP came damaged. Not answered at
+            // once: where only the offer crossed, the device would take a
+            // second ZSKIP for the next file. Where it goes on with neither,
+            // the ZSKIP is said again.
+            refused.again = true;
+            transfer.deadline = transfer
+                .deadline
+                .min(now + REQUEST_INTERVAL.min(transfer.timeouts.reply));
+            return;
+        }
+        self.refused = None;
         let counted = transfer.counted();
         if counted >= MAX_RECEIVE_FILES {
             return transfer.fail(format!(
@@ -1563,12 +1587,12 @@ impl Receiver {
         let name = match checked_name(given) {
             Ok(name) => name,
             Err(reason) => {
-                return self.refuse(transfer, refused_name(given, reason), now);
+                return self.refuse(transfer, info, refused_name(given, reason), now);
             }
         };
         if size.is_some_and(|size| size > u64::from(u32::MAX)) {
             let reason = format!("{name}: larger than the 4 GiB ZMODEM can send");
-            return self.refuse(transfer, reason, now);
+            return self.refuse(transfer, info, reason, now);
         }
         if let Some(question) = self.allowance.too_large(&name, size) {
             return self.hold(transfer, info, question, now);
@@ -1587,7 +1611,7 @@ impl Receiver {
             None => self.allowance.unsized_room(),
         };
         if let Some(reason) = self.allowance.no_room(&self.folder, coming) {
-            return self.refuse(transfer, format!("{name}: {reason}"), now);
+            return self.refuse(transfer, info, format!("{name}: {reason}"), now);
         }
         let incoming = match Incoming::open(&self.folder, &name, (size, modified), self.resume) {
             Ok(incoming) => incoming,
@@ -1732,6 +1756,15 @@ impl Receiver {
                     } else {
                         transfer.fail(reason);
                     }
+                } else if self.refused.as_ref().is_some_and(|refused| refused.again) {
+                    // Offered again and nothing else since: our ZSKIP was
+                    // lost.
+                    if let Some(refused) = &mut self.refused {
+                        refused.again = false;
+                    }
+                    transfer.send(&hex_header(Header::at(ZSKIP, 0)));
+                    transfer.deadline = (now + REQUEST_INTERVAL.min(transfer.timeouts.reply))
+                        .min(self.asking_since + transfer.timeouts.start);
                 } else {
                     self.ask(transfer, now);
                 }
@@ -1779,8 +1812,13 @@ impl Receiver {
     }
 
     /// A file refused before it is made (its name, its size, no room for
-    /// it): counted as skipped, and the device told to go on to the next.
-    fn refuse(&mut self, transfer: &mut Transfer, reason: String, now: Instant) {
+    /// it; `info` is its ZFILE subpacket): counted as skipped, and the
+    /// device told to go on to the next.
+    fn refuse(&mut self, transfer: &mut Transfer, info: &[u8], reason: String, now: Instant) {
+        self.refused = Some(Refused {
+            info: info.to_vec(),
+            again: false,
+        });
         transfer.skip(reason);
         transfer.send(&hex_header(Header::at(ZSKIP, 0)));
         self.asking_since = now;
@@ -1839,7 +1877,7 @@ impl Receiver {
                     Some(size) => format!("{file}: {size} bytes, more than you agreed to take"),
                     None => format!("{file}: of no stated size, past what you agreed to take"),
                 };
-                self.refuse(transfer, reason, now);
+                self.refuse(transfer, &info, reason, now);
             }
         }
     }
