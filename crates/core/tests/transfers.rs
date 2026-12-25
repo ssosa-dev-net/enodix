@@ -1425,6 +1425,88 @@ async fn uploads_to_a_link_and_to_its_file_at_once_both_succeed() {
     }
 }
 
+/// #639: only uploads through a link are put in place alone. A request the
+/// device never answers holds up no upload that goes through none.
+#[tokio::test]
+async fn an_upload_that_is_stuck_at_its_end_holds_up_no_other() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("a.cfg"), "old").unwrap();
+    let local = TempDir::new().unwrap();
+    let stuck = local_file(&local, "a.cfg", &content(8 * MIB));
+    let other = local_file(&local, "b.cfg", &content(300_000));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let (_, mut first) = transfers.add(HOST, Transfer::upload(&stuck, "/a.cfg"));
+    moving(&mut first).await;
+    // The rename over the old file fails, and what is there is asked then.
+    server.sftp_quirks().never_answer("a.cfg");
+    server.sftp_quirks().release();
+    let part_is_whole = || part_size(remote.path(), ".a.cfg.part-") == Some(8 * MIB as u64);
+    until("the first is not whole", part_is_whole).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&other, "/b.cfg"));
+    assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
+    assert!(matches!(first.status(), Status::Running { .. }));
+}
+
+/// #639: a copy that waits while an upload through a link is put in place is
+/// whole, and is kept when the connection is lost meanwhile.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_that_waits_for_its_place_is_kept_when_the_connection_is_lost() {
+    use std::io::Write;
+    let (server, remote) = sftp_server().await;
+    assert!(link_chain(&remote));
+    let local = TempDir::new().unwrap();
+    let to_link = local_file(&local, "link.cfg", &content(8 * MIB));
+    // Read from a pipe, the copy ends when the test says so.
+    let pipe = local.path().join("b.cfg");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let transfers = engine(&server).await;
+    let upload = Transfer::upload(&pipe, "/b.cfg").keep_part(true);
+    let (_, mut waits) = transfers.add(HOST, upload);
+    let opening = tokio::task::spawn_blocking(move || fs::File::options().write(true).open(pipe));
+    let mut source = opening.await.unwrap().unwrap();
+    source.write_all(&content(1_000)).unwrap();
+    moving(&mut waits).await;
+
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let (_, mut first) = transfers.add(HOST, Transfer::upload(&to_link, "/link.cfg"));
+    moving(&mut first).await;
+    // Where the link leads is asked again just before the file is put in
+    // place, and never answered.
+    server.sftp_quirks().never_answer("run.cfg");
+    server.sftp_quirks().release();
+    let etc = remote.path().join("etc");
+    let part_is_whole = || part_size(&etc, ".run.cfg.part-") == Some(8 * MIB as u64);
+    until("the first is not whole", part_is_whole).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    drop(source);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let status = waits.status();
+    assert!(matches!(status, Status::Running { .. }), "{status:?}");
+    server.cut_connections().await;
+    match outcome(waits).await {
+        Outcome::Failed {
+            error: TransferError::Lost(_),
+            partial,
+        } => assert!(kept(&partial).starts_with("/.b.cfg.part-")),
+        other => panic!("not lost: {other:?}"),
+    }
+    assert_eq!(part_size(remote.path(), ".b.cfg.part-"), Some(1_000));
+}
+
+/// The size of the file in `folder` whose name starts with `prefix`.
+fn part_size(folder: &Path, prefix: &str) -> Option<u64> {
+    let name = names_in(folder)
+        .into_iter()
+        .find(|name| name.starts_with(prefix))?;
+    fs::metadata(folder.join(name)).ok().map(|part| part.len())
+}
+
 /// What is on the device after an upload over "the old image", with the
 /// server failing renames as `quirk` says: the outcome, and every file in
 /// the folder with its bytes.
