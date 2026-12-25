@@ -270,22 +270,28 @@ fn fit(run: &StoredRun, job: &SavedJob) -> Option<(usize, bool)> {
 
 /// Adds to `kept` the runs that say whether a schedule is held for a
 /// refused password, so that [`RunStore::held_logins`] answers the same
-/// without the others: a refusal with no accepted login after it, and the
-/// last accepted login after a refusal that is kept.
+/// without the others: a refusal with no accepted login after it that lets
+/// it go, and the last such login after a refusal that is kept.
 fn keep_refusals(runs: &[StoredRun], kept: &mut BTreeSet<usize>) {
     // In the order the holds are looked for in, newest first.
     let mut order: Vec<usize> = (0..runs.len()).collect();
     order.sort_by(|a, b| natural(&runs[*b].id).cmp(&natural(&runs[*a].id)));
-    // Where in `order` each profile was last accepted.
-    let mut accepted: BTreeMap<String, usize> = BTreeMap::new();
+    // Where in `order` each profile was last accepted, by a device or jump
+    // host and by a device: only the last lets go what rests on one (#658).
+    let mut accepted: [BTreeMap<String, usize>; 2] = Default::default();
     let mut refused: Vec<(String, &StoredRun)> = Vec::new();
     for (place, &at) in order.iter().enumerate() {
         let run = &runs[at];
         for login in &run.logins {
             let profile = folded(&login.profile);
-            if login.refused.is_none() {
-                accepted.entry(profile).or_insert(place);
-            } else if !accepted.contains_key(&profile)
+            let Some(why) = &login.refused else {
+                if !login.by_jump_host {
+                    accepted[1].entry(profile.clone()).or_insert(place);
+                }
+                accepted[0].entry(profile).or_insert(place);
+                continue;
+            };
+            if !accepted[usize::from(why.by_device)].contains_key(&profile)
                 && !refused.iter().any(|(other, seen)| {
                     *other == profile
                         && seen.target == run.target
@@ -304,7 +310,11 @@ fn keep_refusals(runs: &[StoredRun], kept: &mut BTreeSet<usize>) {
             if !kept.contains(&at) {
                 continue;
             }
-            for login in runs[at].logins.iter().filter(|l| l.refused.is_some()) {
+            for login in &runs[at].logins {
+                let Some(why) = &login.refused else {
+                    continue;
+                };
+                let accepted = &accepted[usize::from(why.by_device)];
                 if let Some(&later) = accepted.get(&folded(&login.profile)) {
                     if later < place {
                         kept.insert(order[later]);

@@ -360,7 +360,11 @@ async fn kept(
     target: &JobTarget,
     options: JobOptions,
 ) -> Ran {
-    let plan = lab.plan(target, &snippet("Check"));
+    // As the app plans it: the logins of jump hosts have their profiles.
+    let profiles =
+        Profiles::new(&lab.store, &lab.workspace).with_shared_jumps(&manager.shared_jumps());
+    let plan =
+        enodix_core::job::plan(&lab.workspace, &profiles, target, &snippet("Check")).unwrap();
     let mut recorder = runs.begin(&lab.id(), target, &plan).unwrap();
     let job = enodix_core::job::start(manager, plan, options).unwrap();
     let mut ran =
@@ -400,6 +404,7 @@ async fn a_schedule_is_held_after_a_refusal_until_something_is_done_about_it() {
     let [ProfileLogin {
         profile,
         refused: Some(login),
+        ..
     }] = &ran.report.logins[..]
     else {
         panic!("{:?}", ran.report.logins);
@@ -669,6 +674,40 @@ async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
     };
     assert_eq!(devices.iter().filter(got_it).count(), 2);
     assert_eq!(held_next(&lab, &runs, None).len(), 1);
+}
+
+/// The jump host in front of a device that refused the password accepts it in
+/// a later run, in which the device says nothing of it (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_that_lets_in_lets_go_no_schedule_a_device_holds() {
+    let bastion = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    device.quirks().refuse_password_method();
+    let jump = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+        bastion.port()
+    );
+    let lab = Lab::new(&[
+        ("_snippets.yaml", "Check: echo ok\n".to_string()),
+        ("b1.yaml", jump),
+        ("Site/r1.yaml", host(&device, "frr", "jump_host: b1.yaml\n")),
+    ]);
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let options = JobOptions::default();
+    let ran = kept(&support::manager(), &lab, &runs, &site, options.clone()).await;
+    assert_eq!(outcome(&ran).0, ["r1"], "{:?}", ran.report.hosts);
+    let held = held_next(&lab, &runs, None);
+    assert_eq!(held.len(), 1);
+    assert!(held[0].by_device);
+
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
+    // Another start of the app: no connection to the jump host is open yet.
+    let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+    assert!(ran.report.logins[0].by_jump_host, "{:?}", ran.report.logins);
+    assert_eq!(held_next(&lab, &runs, None), held);
 }
 
 #[tokio::test(flavor = "multi_thread")]

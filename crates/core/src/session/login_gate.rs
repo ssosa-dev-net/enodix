@@ -92,6 +92,8 @@ pub struct HeldLogin {
     pub at: String,
     /// Nobody refused it: they hung up on it or did not answer.
     pub unanswered: bool,
+    /// A device is among them, not only jump hosts.
+    pub by_device: bool,
 }
 
 impl fmt::Display for HeldLogin {
@@ -149,12 +151,23 @@ impl fmt::Display for NotTried {
 pub(crate) enum ProfileOutcome {
     /// A device accepted its password.
     Accepted,
+    /// Only a jump host did, and no device said anything against it.
+    AcceptedByJumpHost,
     /// No device did, and this one refused it, at `at` (RFC 3339).
-    Refused { host: String, at: String },
+    /// `by_device`: it is no jump host.
+    Refused {
+        host: String,
+        at: String,
+        by_device: bool,
+    },
     /// No device said anything, and it went to as many as a run sends it to
     /// ([`MOST_SENT`]), these: they hung up on it or did not answer. It went
-    /// to the first at `at` (RFC 3339).
-    Unanswered { hosts: Vec<String>, at: String },
+    /// to the first at `at` (RFC 3339). `by_device`: not only jump hosts.
+    Unanswered {
+        hosts: Vec<String>,
+        at: String,
+        by_device: bool,
+    },
 }
 
 /// A login of a run whose password the server hung up on or did not answer
@@ -418,13 +431,19 @@ impl LoginRun {
     pub(crate) fn holding(mut self, held: Vec<HeldLogin>) -> Self {
         for login in &held {
             let (host, at) = (login.host.clone(), login.at.clone());
+            let by_device = login.by_device;
             let outcome = if login.unanswered {
                 ProfileOutcome::Unanswered {
                     hosts: vec![host],
                     at,
+                    by_device,
                 }
             } else {
-                ProfileOutcome::Refused { host, at }
+                ProfileOutcome::Refused {
+                    host,
+                    at,
+                    by_device,
+                }
             };
             let outcomes = &mut locked(&self.outcomes)[Place::Device as usize];
             outcomes.insert(login.profile.clone(), outcome);
@@ -478,7 +497,7 @@ impl LoginRun {
         let [mut outcomes, of_jump_hosts] = locked(&self.outcomes).clone();
         let (accepted, refused): (Vec<_>, Vec<_>) = of_jump_hosts
             .into_iter()
-            .partition(|(_, outcome)| *outcome == ProfileOutcome::Accepted);
+            .partition(|(_, outcome)| *outcome == ProfileOutcome::AcceptedByJumpHost);
         let others = refused.into_iter().chain(self.unanswered());
         for (profile, outcome) in others.chain(accepted) {
             outcomes.entry(profile).or_insert(outcome);
@@ -501,9 +520,14 @@ impl LoginRun {
                     hosts.push(login.host.clone());
                 }
             }
+            let by_device = logins.iter().any(|login| login.place == Place::Device);
             for profile in logins.iter().filter_map(|login| login.profile.clone()) {
-                let (hosts, at) = (hosts.clone(), logins[0].at.clone());
-                unanswered.push((profile, ProfileOutcome::Unanswered { hosts, at }));
+                let outcome = ProfileOutcome::Unanswered {
+                    hosts: hosts.clone(),
+                    at: logins[0].at.clone(),
+                    by_device,
+                };
+                unanswered.push((profile, outcome));
             }
         }
         unanswered
@@ -520,8 +544,12 @@ impl LoginRun {
             silences.retain(|silence| silence.place != place);
         }
         if let Some(profile) = profile {
+            let outcome = match place {
+                Place::Device => ProfileOutcome::Accepted,
+                Place::JumpHost => ProfileOutcome::AcceptedByJumpHost,
+            };
             let outcomes = &mut locked(&self.outcomes)[place as usize];
-            outcomes.insert(profile.to_owned(), ProfileOutcome::Accepted);
+            outcomes.insert(profile.to_owned(), outcome);
         }
     }
 
@@ -918,6 +946,7 @@ impl Drop for LoginPass {
                 .or_insert_with(|| ProfileOutcome::Refused {
                     host: self.host.clone(),
                     at: now(),
+                    by_device: self.place == Place::Device,
                 });
         }
         self.run.gate.tell();
@@ -1482,6 +1511,7 @@ mod tests {
             // The same day by nearly every computer's clock.
             at: "2026-12-24T11:00:00+00:00".into(),
             unanswered: true,
+            by_device: true,
         };
         let (run, _cancel) = job(&gate(), false);
         let run = run.holding(vec![earlier.clone()]);
@@ -1500,9 +1530,15 @@ mod tests {
             "{why}"
         );
         let outcome = core_of(&run);
-        let Some(ProfileOutcome::Unanswered { hosts, at }) = outcome else {
+        let Some(ProfileOutcome::Unanswered {
+            hosts,
+            at,
+            by_device,
+        }) = outcome
+        else {
             panic!("{outcome:?}");
         };
+        assert!(by_device);
         assert_eq!((listed(&hosts), at), (earlier.host, earlier.at));
     }
 

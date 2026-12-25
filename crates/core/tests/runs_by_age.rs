@@ -41,7 +41,23 @@ fn accepted(profile: &str) -> ProfileLogin {
     ProfileLogin {
         profile: profile.into(),
         refused: None,
+        by_jump_host: false,
     }
+}
+
+/// A jump host alone accepted the password of `profile` (#658).
+fn accepted_by_a_jump_host(profile: &str) -> ProfileLogin {
+    ProfileLogin {
+        by_jump_host: true,
+        ..accepted(profile)
+    }
+}
+
+/// A jump host refused the password of `profile`.
+fn refused_by_a_jump_host(profile: &str) -> ProfileLogin {
+    let mut login = refused(profile);
+    login.refused.as_mut().unwrap().by_device = false;
+    login
 }
 
 fn refused(profile: &str) -> ProfileLogin {
@@ -51,7 +67,9 @@ fn refused(profile: &str) -> ProfileLogin {
             host: "r1".into(),
             at: Local::now().to_rfc3339(),
             unanswered: false,
+            by_device: true,
         }),
+        by_jump_host: false,
     }
 }
 
@@ -63,7 +81,9 @@ fn unanswered(profile: &str) -> ProfileLogin {
             host: "r1 and r2".into(),
             at: Local::now().to_rfc3339(),
             unanswered: true,
+            by_device: true,
         }),
+        by_jump_host: false,
     }
 }
 
@@ -529,4 +549,58 @@ fn deleting_by_age_never_holds_a_schedule_that_was_let_go() {
     assert_eq!(kept.left(WS), set(&[&refusal, &let_go, &core]));
     assert!(held(&kept, &step).is_empty());
     assert!(held(&kept, &other).is_empty());
+}
+
+/// A jump host may ask another directory than the devices: the password it
+/// accepts lets go what a jump host refused, and nothing that rests on a
+/// device (#658). Deleting runs by age changes neither.
+#[test]
+fn a_jump_host_that_accepts_a_password_lets_go_no_schedule_that_devices_hold() {
+    let step = JobStep::ConfigBackup;
+    let other = snippet("other", &[]);
+    for (by_a_device, still_held) in [(true, true), (false, false)] {
+        let kept = Kept::new();
+        let known = kept.known("{}\n");
+        let night = |days: i64, step: &JobStep, logins: Vec<ProfileLogin>| {
+            kept.run_in(WS, days, step, |run| run.logins = logins)
+        };
+        let mut stay = Vec::new();
+        if by_a_device {
+            stay.push(night(95, &step, vec![refused("lab")]));
+        }
+        // Let go by the next one, which hides no older hold.
+        let by_a_jump_host = night(90, &step, vec![refused_by_a_jump_host("lab")]);
+        let accepted_there = night(80, &other, vec![accepted_by_a_jump_host("lab")]);
+        night(70, &step, vec![]);
+        let holds: &[&str] = if still_held { &["lab"] } else { &[] };
+        assert_eq!(held(&kept, &step), holds);
+
+        kept.delete(known.as_ref());
+        assert_eq!(held(&kept, &step), holds);
+        let left = kept.left(WS);
+        for run in &stay {
+            assert!(left.contains(run), "{run}: {left:?}");
+        }
+        // The two go together, or the refusal would hold again.
+        assert!(!left.contains(&by_a_jump_host) || left.contains(&accepted_there));
+
+        night(50, &other, vec![accepted("lab")]);
+        assert!(held(&kept, &step).is_empty());
+    }
+}
+
+/// A run kept before #658 does not say who refused the password: its hold
+/// ends as it did then.
+#[test]
+fn a_hold_kept_by_an_older_version_ends_with_any_accepted_login() {
+    let kept = Kept::new();
+    let step = JobStep::ConfigBackup;
+    let old = "profile: lab\nrefused:\n  host: r1\n  at: 2026-12-01T00:00:00+00:00\n";
+    let old: ProfileLogin = serde_norway::from_str(old).unwrap();
+    kept.run_in(WS, 90, &step, |run| run.logins = vec![old]);
+    assert_eq!(held(&kept, &step), ["lab"]);
+    kept.run_in(WS, 80, &step, |run| {
+        run.logins = vec![accepted_by_a_jump_host("lab")];
+    });
+    assert!(held(&kept, &step).is_empty());
 }
