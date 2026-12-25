@@ -46,6 +46,10 @@
   import Download from "@lucide/svelte/icons/download";
   import FileIcon from "@lucide/svelte/icons/file";
   import Folder from "@lucide/svelte/icons/folder";
+  import FolderUp from "@lucide/svelte/icons/folder-up";
+  import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
+  import TextCursorInput from "@lucide/svelte/icons/text-cursor-input";
+  import Trash2 from "@lucide/svelte/icons/trash-2";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Link from "@lucide/svelte/icons/link";
   import Pencil from "@lucide/svelte/icons/pencil";
@@ -1486,7 +1490,9 @@
           ? "Hide this computer's folder"
           : "Show a folder of this computer beside the device's"}
         onclick={() => (localOpen = !localOpen)}
-        ><PanelLeft size={15} aria-hidden="true" />Local pane</button
+        ><PanelLeft size={15} aria-hidden="true" /><span class="label"
+          >Local pane</span
+        ></button
       >
       <button
         type="button"
@@ -1495,7 +1501,8 @@
         title="Upload files into this folder (or drop them on the tab)"
         disabled={phase.kind !== "connected"}
         onclick={chooseUploads}
-        ><Upload size={15} aria-hidden="true" />Upload</button
+        ><Upload size={15} aria-hidden="true" /><span class="label">Upload</span
+        ></button
       >
       <button
         type="button"
@@ -1504,7 +1511,9 @@
         title="Upload a whole folder into this folder"
         disabled={phase.kind !== "connected" || folderRunning(folderResult)}
         onclick={chooseUploadFolder}
-        ><Upload size={15} aria-hidden="true" />Upload folder</button
+        ><FolderUp size={15} aria-hidden="true" /><span class="label"
+          >Upload folder</span
+        ></button
       >
       <button
         type="button"
@@ -1515,7 +1524,9 @@
           !listing ||
           folderRunning(folderResult)}
         onclick={() => (syncing = true)}
-        ><FolderSync size={15} aria-hidden="true" />Synchronise…</button
+        ><FolderSync size={15} aria-hidden="true" /><span class="label"
+          >Synchronise…</span
+        ></button
       >
       <button
         type="button"
@@ -1526,9 +1537,9 @@
           : "Select files to download"}
         disabled={phase.kind !== "connected" || selected.length === 0}
         onclick={download}
-        ><Download size={15} aria-hidden="true" />Download{selected.length > 1
-          ? ` (${selected.length})`
-          : ""}</button
+        ><Download size={15} aria-hidden="true" /><span class="label"
+          >Download</span
+        >{selected.length > 1 ? ` (${selected.length})` : ""}</button
       >
     </form>
   {/if}
@@ -1929,7 +1940,9 @@
                           disabled={busy || phase.kind !== "connected"}
                           onclick={() =>
                             (editing = joinPath(listing!.folder, entry.name))}
-                          ><Pencil size={12} aria-hidden="true" /> Edit</button
+                          ><Pencil size={12} aria-hidden="true" /><span
+                            class="label">Edit</span
+                          ></button
                         >
                       {/if}
                       {#if entry.kind === "folder"}
@@ -1940,7 +1953,9 @@
                             phase.kind !== "connected" ||
                             folderRunning(folderResult)}
                           onclick={() => chooseDownloadFolder(entry)}
-                          >Download</button
+                          ><span class="narrow"
+                            ><Download size={12} aria-hidden="true" /></span
+                          ><span class="label">Download</span></button
                         >
                       {/if}
                       <button
@@ -1951,12 +1966,23 @@
                           : 'file'}"
                         disabled={busy || phase.kind !== "connected"}
                         onclick={() => (permissioning = entry)}
-                        >Permissions…</button
+                        ><span class="narrow"
+                          ><LockKeyhole size={12} aria-hidden="true" /></span
+                        ><span class="label">Permissions…</span></button
                       >
                       <button
                         data-files-entry-action="rename"
+                        title="Rename this {entry.kind === 'folder'
+                          ? 'folder'
+                          : 'file'}"
                         disabled={busy || phase.kind !== "connected"}
-                        onclick={() => startNaming(entry)}>Rename</button
+                        onclick={() => startNaming(entry)}
+                        ><span class="narrow"
+                          ><TextCursorInput
+                            size={12}
+                            aria-hidden="true"
+                          /></span
+                        ><span class="label">Rename</span></button
                       >
                       <button
                         class="danger"
@@ -1965,7 +1991,10 @@
                           ? "Delete this folder (it must be empty)"
                           : "Delete this file"}
                         disabled={busy || phase.kind !== "connected"}
-                        onclick={() => remove(entry)}>Delete</button
+                        onclick={() => remove(entry)}
+                        ><span class="narrow"
+                          ><Trash2 size={12} aria-hidden="true" /></span
+                        ><span class="label">Delete</span></button
                       >
                     </div>
                   </td>
@@ -2548,6 +2577,7 @@
     overflow-x: auto;
     scrollbar-width: thin;
     flex: none;
+    container: files-bar / inline-size;
   }
 
   .bar > :global(*) {
@@ -2573,6 +2603,7 @@
   }
 
   button.text {
+    position: relative;
     display: inline-flex;
     gap: var(--space-1);
     align-items: center;
@@ -2633,6 +2664,9 @@
     overflow: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
+    container: files-table / inline-size;
+    /* Its sticky header stays under the forms over the tab. */
+    isolation: isolate;
   }
 
   table {
@@ -2643,6 +2677,8 @@
   th {
     position: sticky;
     top: 0;
+    /* Over the rows' buttons, which are positioned too. */
+    z-index: 1;
     text-align: left;
     font-weight: var(--weight-semibold);
     color: var(--muted);
@@ -2677,6 +2713,7 @@
 
   td.name {
     width: 100%;
+    min-width: 8rem;
     max-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -2712,6 +2749,43 @@
     min-height: var(--control-height-small);
     padding: 0 var(--space-2);
     font-size: var(--text-xs);
+  }
+
+  td.actions button {
+    position: relative;
+    display: inline-flex;
+    gap: var(--space-1);
+    align-items: center;
+  }
+
+  .narrow {
+    display: none;
+  }
+
+  /* Without the room for words the buttons are their icons (their titles say
+     what they do): the path and the names need it. */
+  @container files-bar (max-width: 60rem) {
+    .label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+  }
+
+  @container files-table (max-width: 60rem) {
+    .label {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+
+    .narrow {
+      display: contents;
+    }
   }
 
   button.danger {
