@@ -4,7 +4,7 @@
 // on such a name would show only on Windows, after twenty minutes.
 
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -32,6 +32,13 @@ test("each area has a name of its own, a known state and earlier needs", () => {
 
 test("a whole run takes every area, in the table's order", () => {
   assert.deepEqual(planned(AREAS), AREAS);
+});
+
+test("CI runs every group on a pull request", () => {
+  const workflow = readFileSync(".github/workflows/ci.yml", "utf8");
+  const listed = /'pull_request' && '(\["[^']*\])' \|\|/.exec(workflow);
+  assert.ok(listed, "ci.yml lists the groups of a pull request");
+  assert.deepEqual(JSON.parse(listed[1]), groupsOf(AREAS));
 });
 
 test("the groups together take every area", () => {

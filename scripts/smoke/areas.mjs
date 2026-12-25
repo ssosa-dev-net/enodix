@@ -360,7 +360,7 @@ export const AREAS = [
   },
   {
     name: "fileJob",
-    group: "filesTab",
+    group: "jobs",
     start: "session",
     needs: ["filesTab"],
     run: fileJob,

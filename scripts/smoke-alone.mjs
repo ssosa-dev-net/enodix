@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { AREAS } from "./smoke/areas.mjs";
 import { planned } from "./smoke/plan.mjs";
 
-/** An area takes at most two minutes with those it needs. */
+/** Far more than an area takes with those it needs (about two minutes). */
 const LIMIT_MS = 10 * 60_000;
 
 const asked = process.argv.slice(2);
