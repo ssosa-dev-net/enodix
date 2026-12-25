@@ -10293,7 +10293,7 @@ async function detachedRunWindow({ evaluate, exists, clickOn, run, step }) {
     })()`),
   );
   step(`the run's window has the app's own frame, titled "${titled}"`);
-  await heldToItsPage(window.evaluate, showing.bind(null, window));
+  await heldToItsPage(window.evaluate, showing.bind(null, window), step);
   {
     const least = await narrowFrame(window.evaluate, "the run's window", 420);
     step(
@@ -10417,7 +10417,7 @@ async function closingTheMainWindow({ app, evaluate, step }) {
  * page does not use, open a window, or take the page to another address.
  * `showing` waits until the page shows its run.
  */
-async function heldToItsPage(evaluate, showing) {
+async function heldToItsPage(evaluate, showing, step) {
   for (const command of ["session_open", "secret_save", "host_save"]) {
     await evaluate(`(() => {
       window.__smokeRefused = null;
