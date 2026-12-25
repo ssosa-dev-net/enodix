@@ -292,7 +292,8 @@ it, and the terminals in tabs and split panes.
   with it), and stops a Python setup under way; the run then says
   "Cancelled: the app was closed while the job ran." If a session is
   connecting or connected in any window, a Files transfer runs or waits,
-  a job runs, or the description you typed for a folder is not saved, you
+  a job runs, or the description you typed for a folder, or an open form
+  for a platform or a highlight rule, is not saved, you
   are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
   Cancel, which has the focus); otherwise it closes at once. An edit still

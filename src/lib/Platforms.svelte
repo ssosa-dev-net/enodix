@@ -207,6 +207,26 @@
     },
   ];
 
+  /** A new definition's form as it opens. */
+  const NEW: PlatformDefinition = {
+    name: "",
+    otherNames: [],
+    prompt: "",
+    disablePaging: null,
+    privilegeCommand: null,
+    privilegePrompt: null,
+    showConfig: null,
+    ignoredLines: null,
+    errorPatterns: null,
+    pagerPattern: null,
+    quietTimeout: null,
+    commandTimeout: null,
+    checksumCommand: null,
+    checksumAlgorithm: null,
+    fileFolder: null,
+    guardedCommands: null,
+  };
+
   /** A definition as the form edits it: every value as text. */
   interface Form {
     name: string;
@@ -225,14 +245,20 @@
     builtIn: boolean;
     form: Form;
   } | null>(null);
-  closesWithWorkspace(() =>
-    editing === null
-      ? null
-      : `the form for ${
-          editing.opened === null
-            ? "a new platform"
-            : `the platform ${editing.opened.name}`
-        }`,
+  const edited = () =>
+    editing !== null &&
+    JSON.stringify(fromForm(editing.form)) !==
+      JSON.stringify(fromForm(toForm(editing.shown ?? NEW)));
+  closesWithWorkspace(
+    () =>
+      editing === null
+        ? null
+        : `the form for ${
+            editing.opened === null
+              ? "a new platform"
+              : `the platform ${editing.opened.name}`
+          }`,
+    edited,
   );
   let error = $state<string | null>(null);
   let saving = $state(false);
@@ -316,10 +342,7 @@
     shown: () => editing?.shown ?? null,
     listed: (name) => listedAs(name)?.definition ?? null,
     mine: () => editing && fromForm(editing.form),
-    edited: () =>
-      !!editing?.shown &&
-      JSON.stringify(fromForm(editing.form)) !==
-        JSON.stringify(fromForm(toForm(editing.shown))),
+    edited: () => !!editing?.shown && edited(),
     saving: () => saving,
     keep(now) {
       if (editing) editing.shown = now;
@@ -425,24 +448,7 @@
       opened: null,
       shown: null,
       builtIn: false,
-      form: toForm({
-        name: "",
-        otherNames: [],
-        prompt: "",
-        disablePaging: null,
-        privilegeCommand: null,
-        privilegePrompt: null,
-        showConfig: null,
-        ignoredLines: null,
-        errorPatterns: null,
-        pagerPattern: null,
-        quietTimeout: null,
-        commandTimeout: null,
-        checksumCommand: null,
-        checksumAlgorithm: null,
-        fileFolder: null,
-        guardedCommands: null,
-      }),
+      form: toForm(NEW),
     };
   }
 

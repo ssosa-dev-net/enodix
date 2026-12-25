@@ -24,6 +24,8 @@
     edits?: number;
     /** The folders whose description, as typed, is not saved (#650). */
     descriptions?: string[];
+    /** The forms with something typed that is not saved. */
+    forms?: string[];
     onquit: () => void;
     oncancel: () => void;
   }
@@ -36,6 +38,7 @@
     jobs = 0,
     edits = 0,
     descriptions = [],
+    forms = [],
     onquit,
     oncancel,
   }: Props = $props();
@@ -59,9 +62,16 @@
   );
   const unsaved = $derived(edits === 0 ? "" : unsavedEditsText(edits));
   const typed = $derived(
-    descriptions.length === 0
-      ? ""
-      : `what you typed as the description of ${descriptions.join(" and ")} is not saved`,
+    [
+      descriptions.length === 0
+        ? ""
+        : `what you typed as the description of ${descriptions.join(" and ")} is not saved`,
+      forms.length === 0
+        ? ""
+        : `${forms.join(" and ")} ${forms.length === 1 ? "is" : "are"} not saved`,
+    ]
+      .filter(Boolean)
+      .join("; "),
   );
   const running = $derived(
     jobs === 0

@@ -5,6 +5,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
 import App from "./App.svelte";
+import Platforms from "./lib/Platforms.svelte";
 import { saveHost, setWorkspace } from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { changePreferences, preferences } from "./lib/preferences.svelte";
@@ -139,4 +140,28 @@ test("it asks once the edits are written, and Cancel keeps it open", async () =>
   button("close")!.click();
   await settle();
   expect(shell.called("main_window_close")).toHaveLength(1);
+});
+
+test("it asks about a form that is not saved", async () => {
+  const { shell } = await opened();
+  const target = document.body.appendChild(document.createElement("div"));
+  const platforms = mount(Platforms, { target, props: { onclose() {} } });
+  flushSync();
+  target.querySelector<HTMLElement>("[data-platform-action=new]")!.click();
+  flushSync();
+  const name = target.querySelector<HTMLInputElement>("[name=platform-name]")!;
+  name.value = "ios-xr";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+
+  await shell.emit("tauri://close-requested", null);
+  await settle();
+  flushSync();
+  expect(shell.called("main_window_close")).toEqual([]);
+  expect(
+    document
+      .querySelector("[data-confirm-quit] p")!
+      .textContent!.replace(/\s+/g, " "),
+  ).toContain("The form for a new platform is not saved.");
+  await unmount(platforms);
+  target.remove();
 });

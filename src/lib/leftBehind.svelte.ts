@@ -9,21 +9,39 @@ import type { WorkspaceRoot } from "./madeFor";
 
 type Words = () => string | null;
 
-const open = new Set<Words>();
+interface Form {
+  words: Words;
+  /** Whether closing it loses what was typed. */
+  unsaved: () => boolean;
+}
+
+const open = new Set<Form>();
 
 /**
  * This component's form closes with the workspace it is for. `words` names
  * it as the notice does (`“Edit admin” in Credentials`), or is null
- * while none is open. Call during component setup.
+ * while none is open. `unsaved`: whether something typed in it is not saved,
+ * which closing the main window asks about. Call during component setup.
  */
-export function closesWithWorkspace(words: Words) {
-  open.add(words);
-  onDestroy(() => open.delete(words));
+export function closesWithWorkspace(
+  words: Words,
+  unsaved: () => boolean = () => false,
+) {
+  const form = { words, unsaved };
+  open.add(form);
+  onDestroy(() => open.delete(form));
 }
 
 /** The forms open now, as the notice names them. */
 export function openForms(): string[] {
-  return [...open].flatMap((words) => words() ?? []);
+  return [...open].flatMap(({ words }) => words() ?? []);
+}
+
+/** Those of them with something typed that is not saved. */
+export function unsavedForms(): string[] {
+  return [...open].flatMap(({ words, unsaved }) =>
+    unsaved() ? (words() ?? []) : [],
+  );
 }
 
 export const leftBehind = $state<{

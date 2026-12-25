@@ -193,7 +193,7 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
-  import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import { leftBehind, openForms, unsavedForms } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
@@ -2138,6 +2138,7 @@
     jobs: number;
     edits: number;
     descriptions: string[];
+    forms: string[];
   } | null>(null);
 
   /** How long closing waits for the edits, and the changes of the
@@ -2190,9 +2191,20 @@
     // One that changed on disk is the user's to choose: asked about, as the
     // choice may be out of sight.
     const descriptions = unsavedDescriptions();
-    if (live + transfers + jobs + edits + descriptions.length === 0)
-      await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs, edits, descriptions };
+    // Neither are the forms that no question above is about.
+    const forms = unsavedForms();
+    const lost = descriptions.length + forms.length;
+    if (live + transfers + jobs + edits + lost === 0) await closeMainWindow();
+    else
+      quitting = {
+        live,
+        elsewhere,
+        transfers,
+        jobs,
+        edits,
+        descriptions,
+        forms,
+      };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -3960,15 +3972,9 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs, edits, descriptions } = quitting}
   <ConfirmQuit
     product={name}
-    {live}
-    {elsewhere}
-    {transfers}
-    {jobs}
-    {edits}
-    {descriptions}
+    {...quitting}
     onquit={() => void closeMainWindow()}
     oncancel={() => (quitting = null)}
   />
