@@ -25,16 +25,28 @@
 //! watch can also end without a word (a network share's connection drops):
 //! [`WorkspaceWatcher::check_again`] lets the owner, whose refresh found the
 //! folder unreachable, have it watched anew at the next check.
+//!
+//! On a network share the system may not report what another computer
+//! writes: Linux never does (#543), and on Windows it is up to the server.
+//! There ([`share::is_on_share`]) the watcher also lists the folder's files
+//! every [`WatchOptions::compare_every`], and when the owner asks
+//! ([`WorkspaceWatcher::look_now`]: the user is back at the window), and
+//! reports the files whose times or sizes differ from the last listing.
+//! What the system reported too is then reported a second time, which costs
+//! the owner a refresh that finds nothing.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use notify::{EventKind, RecursiveMode, Watcher};
+
+mod share;
 
 /// How changes are batched, and how often the folder itself is checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +58,20 @@ pub struct WatchOptions {
     /// How often the watcher checks that the folder is still the one it
     /// watches, and looks for it while it is gone.
     pub check_every: Duration,
+    /// Where the files' own times are compared too.
+    pub compare: CompareFiles,
+    /// How often they are.
+    pub compare_every: Duration,
+}
+
+/// Where the watcher compares the files' times and sizes itself, besides
+/// what the system reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareFiles {
+    /// In a folder on a network share.
+    OnShares,
+    /// In any folder.
+    Always,
 }
 
 impl Default for WatchOptions {
@@ -54,6 +80,8 @@ impl Default for WatchOptions {
             quiet: Duration::from_millis(300),
             max_delay: Duration::from_millis(1500),
             check_every: Duration::from_secs(2),
+            compare: CompareFiles::OnShares,
+            compare_every: Duration::from_secs(60),
         }
     }
 }
@@ -81,6 +109,7 @@ pub struct WatchError {
 enum Message {
     Files(Vec<String>),
     CheckAgain,
+    LookNow,
     Stop,
 }
 
@@ -105,7 +134,8 @@ impl std::fmt::Debug for WorkspaceWatcher {
 impl WorkspaceWatcher {
     /// Starts watching the folder at `root`. `on_change` is called on a
     /// thread of the watcher's own with each batch of changes; once the
-    /// watcher is dropped it is not called again.
+    /// watcher is dropped it is not called again. What changed before this
+    /// returns may not be reported: refresh the workspace after it.
     pub fn start(
         root: impl AsRef<Path>,
         options: WatchOptions,
@@ -121,14 +151,19 @@ impl WorkspaceWatcher {
         let watch = system_watch(&root, &sender).map_err(error)?;
         let system: SystemWatch = Arc::new(Mutex::new(Some(watch)));
         let stopped = Arc::new(AtomicBool::new(false));
+        let compared = compares(&root, options.compare)
+            .then(|| Listing::of(&root).ok())
+            .flatten();
         let mut thread = WatchThread {
             root: root.clone(),
             options,
+            compared,
             system: Arc::clone(&system),
             sender: sender.clone(),
             stopped: Arc::clone(&stopped),
             identity,
             check_again: false,
+            look_now: false,
         };
         thread::Builder::new()
             .name("workspace-watcher".into())
@@ -147,6 +182,14 @@ impl WorkspaceWatcher {
     /// (a network share whose connection dropped) is so replaced.
     pub fn check_again(&self) {
         let _ = self.control.send(Message::CheckAgain);
+    }
+
+    /// The user is back at the window: on a network share, the files are
+    /// compared now rather than when it is next time to (not again within
+    /// [`WatchOptions::check_every`] of the last time). Nothing elsewhere,
+    /// where the system reports every change. Returns at once.
+    pub fn look_now(&self) {
+        let _ = self.control.send(Message::LookNow);
     }
 }
 
@@ -209,13 +252,26 @@ struct WatchThread {
     identity: Option<FolderIdentity>,
     /// The owner asked for the folder to be watched anew.
     check_again: bool,
+    /// The files as last listed, where they are compared.
+    compared: Option<Listing>,
+    /// The owner asked for the files to be compared now.
+    look_now: bool,
 }
 
 impl WatchThread {
     fn run(&mut self, receiver: &mpsc::Receiver<Message>, mut on_change: impl FnMut(Changes)) {
         let mut next_check = Instant::now() + self.options.check_every;
+        let mut last_compare = Instant::now();
         loop {
-            let wait = next_check.saturating_duration_since(Instant::now());
+            let next_compare = last_compare
+                + if self.look_now {
+                    self.options.check_every
+                } else {
+                    self.options.compare_every
+                };
+            let wait = next_check
+                .min(next_compare)
+                .saturating_duration_since(Instant::now());
             match receiver.recv_timeout(wait) {
                 Ok(Message::Files(files)) => {
                     let Some(files) = self.gather(receiver, files) else {
@@ -227,6 +283,10 @@ impl WatchThread {
                     on_change(Changes { files });
                 }
                 Ok(Message::CheckAgain) => self.check_again = true,
+                Ok(Message::LookNow) => {
+                    self.look_now = true;
+                    continue;
+                }
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -239,7 +299,40 @@ impl WatchThread {
                     on_change(Changes::default());
                 }
             }
+            if Instant::now() >= next_compare {
+                self.look_now = false;
+                let changes = self.compare_files();
+                last_compare = Instant::now();
+                if let Some(changes) = changes {
+                    if self.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    on_change(changes);
+                }
+            }
         }
+    }
+
+    /// Lists the files again, where they are compared: what differs from
+    /// the last listing, if anything. A folder that cannot be listed (gone,
+    /// or the share stopped answering halfway) keeps the last listing for
+    /// the next time; its going is [`Self::folder_changed`]'s to tell.
+    fn compare_files(&mut self) -> Option<Changes> {
+        if !compares(&self.root, self.options.compare) {
+            self.compared = None;
+            return None;
+        }
+        let now = Listing::of(&self.root).ok()?;
+        let files = match &self.compared {
+            Some(before) => before.differences(&now),
+            // Nothing to compare with: anything may have changed.
+            None => {
+                self.compared = Some(now);
+                return Some(Changes::default());
+            }
+        };
+        self.compared = Some(now);
+        (!files.is_empty()).then_some(Changes { files })
     }
 
     /// Gathers the batch `files` begins, until the folder is quiet or the
@@ -258,6 +351,7 @@ impl WatchThread {
             match receiver.recv_timeout(self.options.quiet.min(left)) {
                 Ok(Message::Files(more)) => files.extend(more),
                 Ok(Message::CheckAgain) => self.check_again = true,
+                Ok(Message::LookNow) => self.look_now = true,
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
                 Err(RecvTimeoutError::Timeout) => break,
             }
@@ -306,6 +400,123 @@ impl WatchThread {
         self.identity = Some(identity);
         self.check_again = false;
         true
+    }
+}
+
+/// Whether the files of the folder `root` are compared.
+fn compares(root: &Path, compare: CompareFiles) -> bool {
+    match compare {
+        CompareFiles::Always => true,
+        CompareFiles::OnShares => share::is_on_share(root),
+    }
+}
+
+/// The files and folders of a workspace folder, as the workspace's paths,
+/// each with what tells a changed file.
+#[derive(Debug, Default)]
+struct Listing(BTreeMap<String, Stamp>);
+
+/// What a file's change shows in, without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    /// A folder: only that it is there. Its files say the rest.
+    Folder,
+    File {
+        modified: Option<SystemTime>,
+        size: u64,
+        /// When the file itself, its times included, last changed: set by
+        /// the server, so a copy that keeps the old time shows too.
+        #[cfg(unix)]
+        changed: (i64, i64),
+    },
+}
+
+impl Stamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        if metadata.is_dir() {
+            return Self::Folder;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self::File {
+            modified: metadata.modified().ok(),
+            size: metadata.len(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+impl Listing {
+    /// Lists the folder `root` and everything below it: hidden entries left
+    /// out and symlinked folders not followed, as the workspace reads it.
+    /// What went meanwhile, or may not be read, is left out; any other
+    /// failure fails the whole, so that a share that stopped answering is
+    /// not taken for files that were deleted.
+    fn of(root: &Path) -> io::Result<Self> {
+        let mut listing = Self::default();
+        listing.add(root, "", std::fs::read_dir(root)?)?;
+        Ok(listing)
+    }
+
+    fn add(&mut self, folder: &Path, inside: &str, entries: std::fs::ReadDir) -> io::Result<()> {
+        let left_out = |error: &io::Error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            )
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = folder.join(entry.file_name());
+            let linked = entry.file_type()?.is_symlink();
+            let metadata = if linked {
+                std::fs::metadata(&path)
+            } else {
+                entry.metadata()
+            };
+            let stamp = match metadata {
+                Ok(metadata) => Stamp::of(&metadata),
+                // A link that leads nowhere, round in a circle or where this
+                // computer may not follow says nothing of the share.
+                Err(error) if linked || left_out(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let shown = if inside.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{inside}/{name}")
+            };
+            if stamp == Stamp::Folder && !linked {
+                match std::fs::read_dir(&path) {
+                    Ok(entries) => self.add(&path, &shown, entries)?,
+                    Err(error) if left_out(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            self.0.insert(shown, stamp);
+        }
+        Ok(())
+    }
+
+    /// The paths that are new, gone or changed in `after`, sorted.
+    fn differences(&self, after: &Self) -> Vec<String> {
+        let changed = after
+            .0
+            .iter()
+            .filter(|(path, stamp)| self.0.get(*path) != Some(*stamp));
+        let gone = self
+            .0
+            .iter()
+            .filter(|(path, _)| !after.0.contains_key(*path));
+        let mut files: Vec<String> = changed.chain(gone).map(|(path, _)| path.clone()).collect();
+        files.sort();
+        files
     }
 }
 
@@ -436,6 +647,48 @@ fn relative(path: &Path, prefixes: &[PathBuf]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the comparison alone says, with no system's watch beside it.
+    #[test]
+    fn comparing_two_listings_names_what_is_new_changed_and_gone() {
+        let root = tempfile::TempDir::new().unwrap();
+        let path = |file: &str| root.path().join(file);
+        std::fs::create_dir_all(path("Core")).unwrap();
+        std::fs::create_dir(path(".git")).unwrap();
+        for file in ["Core/r1.yaml", "Core/r2.yaml", "Core/r3.yaml", ".git/HEAD"] {
+            std::fs::write(path(file), "a").unwrap();
+        }
+        let before = Listing::of(root.path()).unwrap();
+        assert!(before
+            .differences(&Listing::of(root.path()).unwrap())
+            .is_empty());
+
+        std::fs::write(path("Core/r1.yaml"), "longer").unwrap();
+        std::fs::remove_file(path("Core/r2.yaml")).unwrap();
+        std::fs::create_dir(path("Edge")).unwrap();
+        std::fs::write(path("Edge/e1.yaml"), "a").unwrap();
+        std::fs::write(path(".git/HEAD"), "longer").unwrap();
+
+        assert_eq!(
+            before.differences(&Listing::of(root.path()).unwrap()),
+            ["Core/r1.yaml", "Core/r2.yaml", "Edge", "Edge/e1.yaml"]
+        );
+    }
+
+    /// One bad link does not end the comparing of all the rest.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cannot_be_followed_is_left_out_of_a_listing() {
+        let root = tempfile::TempDir::new().unwrap();
+        std::fs::write(root.path().join("r1.yaml"), "a").unwrap();
+        for (link, to) in [("loop.yaml", "loop.yaml"), ("gone.yaml", "nowhere")] {
+            std::os::unix::fs::symlink(to, root.path().join(link)).unwrap();
+        }
+
+        let listing = Listing::of(root.path()).unwrap();
+
+        assert_eq!(listing.0.keys().collect::<Vec<_>>(), ["r1.yaml"]);
+    }
 
     /// Not through a watcher: what of a new folder's files the system reports
     /// by itself depends on when it starts to watch the folder (#255).

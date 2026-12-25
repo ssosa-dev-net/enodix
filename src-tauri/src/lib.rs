@@ -622,6 +622,19 @@ impl Shell {
         Ok(view)
     }
 
+    /// Has the workspace's watcher look for changes the system did not
+    /// report ([`WorkspaceWatcher::look_now`]).
+    fn look_for_changes(&self) {
+        if let Some(watcher) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            watcher.look_now();
+        }
+    }
+
     /// Reloads the workspace at `root`, if it is still the open one, and
     /// sends it to the interface if anything differs (or it can no longer
     /// be reached, or is another workspace now). The app's own edits are
@@ -7329,6 +7342,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
             ) {
                 kept_layouts::moved(window.app_handle(), window.label());
+            }
+            // Back from elsewhere: a workspace on a network share may have
+            // changed unseen meanwhile (#543).
+            if matches!(event, tauri::WindowEvent::Focused(true)) {
+                window.state::<Shell>().look_for_changes();
             }
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;
