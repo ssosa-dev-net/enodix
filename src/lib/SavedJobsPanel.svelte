@@ -128,7 +128,7 @@
                 data-saved-job-delete={job.name}
                 title="Delete"
                 label={`Delete ${job.name}`}
-                onclick={() => removeJob(job.name)}
+                onclick={() => removeJob(job)}
               />
             </li>
           {/each}

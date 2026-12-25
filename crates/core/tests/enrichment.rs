@@ -4,8 +4,11 @@
 //! interpreter (`support::python::FakePython`) that hands back a prepared
 //! facts file, as the shipped script would.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -490,7 +493,7 @@ fn a_value_typed_after_the_preview_is_kept_unless_the_host_is_ticked() {
     );
 
     // A host deleted since the preview fails, naming why.
-    workspace.delete_host(&id("Site/r2.yaml")).unwrap();
+    workspace.delete_listed_host(&id("Site/r2.yaml")).unwrap();
     let report = enrich::apply(&mut workspace, &preview, &[id("Site/r2.yaml")]);
     let gone = report
         .failed

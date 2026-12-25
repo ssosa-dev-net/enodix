@@ -2,6 +2,10 @@
 //! like the terminal type, and the keys rewritten on their way to the
 //! device.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
+
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::keys::KeyMap;
@@ -280,7 +284,9 @@ fn a_reconnected_session_takes_the_keys_its_host_has_now() {
         )
         .unwrap(),
     );
-    workspace.delete_host(&HostId::new("Old/sw1.yaml")).unwrap();
+    workspace
+        .delete_listed_host(&HostId::new("Old/sw1.yaml"))
+        .unwrap();
     records.reconnected(SessionId(2), Transport::Ssh, &workspace);
     assert_eq!(
         records.route_input(&[SessionId(2)], InputOrigin::Typed, b"\x7f"),

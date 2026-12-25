@@ -2,8 +2,11 @@
 //! from a resolved host's fields, variables without a value, multi-line
 //! expansion, and the snippets file (editable from the app).
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::steps::{Step, Steps, Wait};
@@ -520,13 +523,16 @@ fn a_badly_defined_entry_is_never_written_over() {
 #[test]
 fn deleting_the_last_snippet_removes_the_file() {
     let (temp, mut workspace) = workspace_with(Some("A: a\nB: b\n"));
-    workspace.delete_snippet("a").unwrap();
+    let a = workspace.listed_snippet("a");
+    workspace.delete_snippet(&a).unwrap();
     assert_eq!(read(temp.path(), SNIPPETS_FILE), "B: b\n");
     assert!(matches!(
-        workspace.delete_snippet("a"),
-        Err(EditError::NotFound(_))
+        workspace.delete_snippet(&a),
+        Err(EditError::ChangedSinceShown { now: None, .. })
     ));
-    workspace.delete_snippet("B").unwrap();
+    workspace
+        .delete_snippet(&workspace.listed_snippet("B"))
+        .unwrap();
     assert!(!temp.path().join(SNIPPETS_FILE).exists());
     assert!(workspace.snippets().is_empty());
 }

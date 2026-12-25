@@ -15,11 +15,12 @@ use std::time::{Duration, SystemTime};
 
 use enodix_core::credentials::{
     vault_missing, vault_record_file, ActiveStore, AuthDraft, CredentialProfile, CredentialStore,
-    KeptLogin, LoginChoice, LoginKind, OneChange, ProfileAuth, ProfileDraft, Profiles, SecretValue,
-    StoreContents, StoreError, UndecidedLogin, Vault, VaultError, VaultStatus, VAULT_FILE,
+    KeptLogin, LoginChoice, LoginKind, OlderVaultFile, OneChange, ProfileAuth, ProfileDraft,
+    Profiles, SecretValue, StoreContents, StoreError, UndecidedLogin, Vault, VaultError,
+    VaultStatus, VAULT_FILE,
 };
 use enodix_core::workspace::Workspace;
-use support::credentials::{FailingStore, Failures, READ_REFUSED};
+use support::credentials::{FailingStore, Failures, Gate, READ_REFUSED};
 use tempfile::TempDir;
 
 const MASTER: &str = "correct horse battery staple";
@@ -1080,6 +1081,97 @@ fn a_late_comparison_with_an_older_file_put_back_loses_no_login() {
     store.compare_again();
     assert_eq!(password(&computer.keychain, "late").as_deref(), Some("l"));
     assert_eq!(password(&computer.unlocked(), "late").as_deref(), Some("l"));
+}
+
+/// An older file put back beside a keychain with a login of its own: the
+/// unlock moves that login into the file, and the user is still told that the
+/// file is an older one, at every start until they take it as the current one
+/// (#591). Also of a file only one save older, which one more would hide.
+#[test]
+fn a_login_taken_from_the_keychain_leaves_an_older_file_an_older_one() {
+    for saves in 1..=3 {
+        let computer = Computer::new();
+        let store = computer.started();
+        store.put(SCOPE, &profile("core", "old")).unwrap();
+        store.turn_on(MASTER, MASTER).unwrap();
+        let backup = fs::read(&computer.vault).unwrap();
+        for save in 1..=saves {
+            let newer = profile("core", &format!("newer {save}"));
+            store.put(SCOPE, &newer).unwrap();
+        }
+        drop(store);
+        fs::write(&computer.vault, backup).unwrap();
+
+        let older = Some(OlderVaultFile {
+            file: 1,
+            saved_here: 1 + saves,
+        });
+        for own in ["own", "another"] {
+            computer.keychain.put(SCOPE, &profile(own, "o")).unwrap();
+            let store = computer.unlocked();
+            assert_eq!(store.older_vault_file(), older, "{own}, {saves} saves");
+            assert_eq!(password(&store, own).as_deref(), Some("o"));
+            assert_eq!(password(&computer.file(), own).as_deref(), Some("o"));
+            assert_eq!(password(&computer.keychain, own), None);
+        }
+        let store = computer.unlocked();
+        assert_eq!(store.older_vault_file(), older, "{saves} saves");
+        store.put(SCOPE, &profile("edge", "e")).unwrap();
+        assert_eq!(store.older_vault_file(), None);
+        assert_eq!(computer.unlocked().older_vault_file(), None);
+    }
+}
+
+/// Nor does a copy of the app that has the newer logins open take such a file
+/// for one that the user accepted.
+#[test]
+fn a_login_taken_from_the_keychain_does_not_make_another_copy_follow_an_older_file() {
+    let computer = Computer::new();
+    let open = computer.started();
+    open.put(SCOPE, &profile("core", "old")).unwrap();
+    open.turn_on(MASTER, MASTER).unwrap();
+    let backup = fs::read(&computer.vault).unwrap();
+    open.put(SCOPE, &profile("core", "new")).unwrap();
+    fs::write(&computer.vault, backup).unwrap();
+    computer.keychain.put(SCOPE, &profile("own", "o")).unwrap();
+
+    let unlocked = computer.unlocked();
+    assert_eq!(password(&unlocked, "own").as_deref(), Some("o"));
+    // Accepting changes only the record, not how the file looks.
+    saved_a_while_ago(&computer.vault);
+    assert_eq!(password(&open, "core").as_deref(), Some("new"));
+    open.put(SCOPE, &profile("edge", "e")).unwrap_err();
+
+    unlocked.accept_vault_file().unwrap();
+    assert_eq!(password(&open, "core").as_deref(), Some("old"));
+    assert_eq!(password(&open, "own").as_deref(), Some("o"));
+}
+
+/// The master password is changed while a login is being read: the read goes
+/// on with the vault as it is sealed now, and is not told that it is locked.
+/// The keychain that appears holds the read between the two.
+#[test]
+fn a_login_read_while_the_master_password_changes_is_given_out() {
+    let gate = Gate::default();
+    let computer = Computer::with_keychain(FailingStore::gated(Failures::default(), gate.clone()));
+    let started = Arc::new(AtomicBool::new(false));
+    let store = computer.looking_for_a_keychain(&started, || {});
+    store.turn_on(MASTER, MASTER).unwrap();
+    store.put(SCOPE, &profile("core", "pw")).unwrap();
+    store.lock().unwrap();
+    store.unlock(MASTER).unwrap();
+
+    started.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| password(&store, "core"));
+        let reached = gate.wait_reached(Duration::from_secs(10));
+        let changed = store.change_password(MASTER, "another master", "another master");
+        gate.open();
+        assert!(reached, "the read asks the keychain first");
+        changed.unwrap();
+        assert_eq!(read.join().unwrap().as_deref(), Some("pw"));
+    });
+    assert_eq!(store.status(), VaultStatus::Unlocked);
 }
 
 /// Another copy turns the vault off while this one unlocks it: nothing says
