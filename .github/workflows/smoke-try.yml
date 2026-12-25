@@ -15,17 +15,7 @@ jobs:
       # One run shows what fails in every group.
       fail-fast: false
       matrix:
-        group:
-          [
-            "logins",
-            "terminals",
-            "jobs",
-            "everything",
-            "alone 0",
-            "alone 1",
-            "alone 2",
-            "alone 3",
-          ]
+        group: ["everything"]
     # The runner's own desktop (an interactive, unlocked session: the
     # clipboard works there, so no step is skipped; a desktop made by
     # run-on-desktop.py does not work on the runner, WebView2 cannot make its
