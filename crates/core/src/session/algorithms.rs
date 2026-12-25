@@ -227,6 +227,12 @@ const KEX_EXTENSIONS: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
 ];
 
+/// The same, of the app's own SFTP server ([`for_server`]).
+const SERVER_KEX_EXTENSIONS: &[kex::Name] = &[
+    kex::EXTENSION_SUPPORT_AS_SERVER,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
 const MODERN_HOST_KEYS: &[Algorithm] = &[
     Algorithm::Ed25519,
     Algorithm::Ecdsa {
@@ -303,6 +309,52 @@ fn lists(legacy_crypto: bool) -> Preferred {
         mac: list(MODERN_MACS, LEGACY_MACS, legacy_crypto).into(),
         ..Preferred::default()
     }
+}
+
+/// What the app's own SFTP server offers to devices: what a session offers
+/// with the legacy-crypto switch off, and nothing outdated ever. The SSH
+/// library's own list lacks the NIST curves, the only modern key exchanges
+/// of IOS-XE 17.3.
+pub(crate) fn for_server() -> Preferred {
+    let mut kex = MODERN_KEX.to_vec();
+    kex.extend_from_slice(SERVER_KEX_EXTENSIONS);
+    Preferred {
+        kex: kex.into(),
+        ..lists(false)
+    }
+}
+
+/// Says that a device and the app's own SFTP server have no algorithm of
+/// `kind` in common, with those the device offers (`theirs`): its server's
+/// log shows it.
+pub(crate) fn nothing_in_common(kind: &russh::AlgorithmKind, theirs: &[String]) -> String {
+    /// Of what the device says, which can be anything.
+    const SHOWN: usize = 300;
+    let kind = match kind {
+        russh::AlgorithmKind::Kex => AlgorithmKind::KeyExchange,
+        russh::AlgorithmKind::Key => AlgorithmKind::HostKey,
+        russh::AlgorithmKind::Cipher => AlgorithmKind::Cipher,
+        russh::AlgorithmKind::Mac => AlgorithmKind::Mac,
+        _ => return "no SSH algorithm in common with this server".into(),
+    };
+    let all = theirs
+        .iter()
+        .filter(|name| !name.starts_with("ext-info-") && !name.starts_with("kex-strict-"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut offers: String = all
+        .chars()
+        .filter(|c| matches!(c, ' '..='~'))
+        .take(SHOWN)
+        .collect();
+    if offers.len() < all.len() {
+        offers.push_str("...");
+    }
+    format!(
+        "no {kind} algorithm in common with this server, which takes no outdated one; the device \
+         offers {offers}. The TFTP and FTP servers need none"
+    )
 }
 
 /// The smallest group the SSH library lets a client take in a

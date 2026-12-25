@@ -345,6 +345,7 @@ impl SftpServer {
             auth_rejection_time: LOGIN_REJECTION_TIME,
             auth_rejection_time_initial: Some(Duration::ZERO),
             keys,
+            preferred: crate::session::for_server(),
             max_auth_attempts: MAX_LOGIN_REQUESTS,
             inactivity_timeout: Some(IDLE_TIMEOUT),
             nodelay: true,
@@ -692,11 +693,21 @@ async fn connection(
             },
         )
     };
+    // Else a device that finds no algorithm to agree on leaves no trace here,
+    // and may say no more itself than that it copied 0 bytes.
+    let ended_by = |error: &russh::Error| {
+        if let russh::Error::NoCommonAlgo { kind, theirs, .. } = error {
+            let reason = crate::session::nothing_in_common(kind, theirs);
+            let outcome = SftpOutcome::Refused { reason };
+            shared.log.add(peer, SftpOperation::Connect, "", outcome);
+        }
+    };
     let started =
         tokio::time::timeout_at(deadline, russh::server::run_stream(config, socket, device)).await;
     let mut session = match started {
         Ok(Ok(session)) => session,
-        Ok(Err(_)) => {
+        Ok(Err(error)) => {
+            ended_by(&error);
             shared.close(number, "").await;
             return;
         }
@@ -752,7 +763,9 @@ async fn connection(
     };
     // These only close it: its session then ends.
     tokio::select! {
-        _ = &mut session => {}
+        ended = &mut session => if let Err(error) = ended {
+            ended_by(&error);
+        },
         _ = log_in => {}
         _ = stay_answered => {}
         _ = keep_up => {}

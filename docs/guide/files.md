@@ -835,9 +835,14 @@ What a device cannot do:
   One connection may have 2 SFTP sessions open at once, and 1000 in all;
   after that the device has to connect again.
 
-A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
-ciphers, as old IOS releases) cannot connect: use the TFTP or the FTP
-server for it.
+The server offers the algorithms a session offers without
+[Legacy crypto](legacy-crypto.md#what-the-switch-changes), and no setting
+adds others. A device that only speaks legacy SSH algorithms (SHA-1 key
+exchange, CBC ciphers or `ssh-rsa` signatures, as old IOS releases) cannot connect: use the TFTP or
+the FTP server for it. The panel's log then says that there is no algorithm
+in common and what the device offers. Look there when a copy fails before
+the device asks for the password: IOS-XE may only say `0 bytes copied` and
+leave an empty file behind.
 
 ## An FTP server for old devices
 
