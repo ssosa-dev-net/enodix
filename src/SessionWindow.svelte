@@ -1124,11 +1124,12 @@
     const mark = keyMark();
     let connection;
     try {
-      connection = hostConnection(
-        workspace,
-        host,
-        await hostLogin(workspace, host.id),
-      );
+      const login = await hostLogin(workspace, host.id);
+      if (login.kind === "unreadable") {
+        error = `Cannot connect ${host.name}: ${login.reason}`;
+        return;
+      }
+      connection = hostConnection(workspace, host, login);
     } catch {
       // The profiles cannot be read: the main window says so, and asks.
       connection = null;

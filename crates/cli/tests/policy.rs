@@ -21,6 +21,12 @@ fn run_under(policy: &Path, args: &[&str]) -> Output {
 }
 
 fn run(policy: Option<&Path>, args: &[&str]) -> Output {
+    let no_data = std::env::temp_dir().join("enodix-test-policy-no-data");
+    run_in(&no_data, policy, args)
+}
+
+/// [`run`] with the data folder `data`.
+fn run_in(data: &Path, policy: Option<&Path>, args: &[&str]) -> Output {
     let own = Place::of_this_computer().unwrap();
     assert!(
         matches!(own.read(), Reading::Absent { .. }),
@@ -30,10 +36,7 @@ fn run(policy: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_enodix-cli"));
     command
         .args(args)
-        .env(
-            "ENODIX_DATA_DIR",
-            std::env::temp_dir().join("enodix-test-policy-no-data"),
-        )
+        .env("ENODIX_DATA_DIR", data)
         .env_remove("ENODIX_KEYCHAIN_PREFIX")
         .env_remove("ENODIX_POLICY_FILE");
     if let Some(file) = policy {
@@ -95,7 +98,7 @@ fn without_a_policy_it_says_so_and_no_command_says_anything() {
 #[test]
 fn a_policy_is_shown_in_words_and_as_json() {
     let (_folder, policy) =
-        file("legacy_crypto: forbidden\nupdate_check: required\nlog_folder: D:\\Logs\n");
+        file("legacy_crypto: forbidden\nupdate_check: required\nlog_colour: blue\n");
     let shown = run_under(&policy, &["policy"]);
     // A setting of a later version is named and is no failure.
     assert_eq!(status(&shown), 0, "{}", stderr(&shown));
@@ -106,7 +109,7 @@ fn a_policy_is_shown_in_words_and_as_json() {
              Outdated algorithms   forbidden\n  \
              Update check          required\n\
              Not applied as written\n  \
-             log_folder   unknown setting (line 3)\n",
+             log_colour   unknown setting (line 3)\n",
             policy.display()
         )
     );
@@ -126,12 +129,51 @@ fn a_policy_is_shown_in_words_and_as_json() {
                 {"setting": "update_check", "title": "Update check", "rule": "required"},
             ],
             "not_applied": [{
-                "kind": "unknown_setting", "setting": "log_folder", "line": 3,
+                "kind": "unknown_setting", "setting": "log_colour", "line": 3,
                 "what": "unknown setting",
             }],
             "notices": [],
             "also_changeable_by": [],
         })
+    );
+}
+
+/// A setting that takes a value is shown with it, in words and as JSON, and
+/// the rule beside it stays a word of its own.
+#[test]
+fn a_value_is_shown_with_its_setting() {
+    let folder = if cfg!(windows) {
+        r"D:\Session logs"
+    } else {
+        "/srv/session-logs"
+    };
+    let (_folder, policy) = file(&format!(
+        "session_logs: required\nlog_folder: {folder}\nlog_syslog: tls://logs.example.com\n"
+    ));
+    let shown = run_under(&policy, &["policy"]);
+    assert_eq!(status(&shown), 0, "{}", stderr(&shown));
+    let words = format!(
+        "  Session logs    required\n  \
+           Log folder      {folder}\n  \
+           Syslog server   tls://logs.example.com:6514\n"
+    );
+    assert!(stdout(&shown).contains(&words), "{}", stdout(&shown));
+    let checked = run(None, &["policy", "check", policy.to_str().unwrap()]);
+    assert_eq!(status(&checked), 0, "{}", stderr(&checked));
+    assert!(stdout(&checked).contains(&words), "{}", stdout(&checked));
+
+    let shown = run_under(&policy, &["policy", "--json"]);
+    let answer: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        answer["settings"],
+        json!([
+            {"setting": "session_logs", "title": "Session logs", "rule": "required"},
+            {"setting": "log_folder", "title": "Log folder", "rule": "set", "value": folder},
+            {
+                "setting": "log_syslog", "title": "Syslog server", "rule": "set",
+                "value": "tls://logs.example.com:6514",
+            },
+        ])
     );
 }
 
@@ -275,4 +317,47 @@ fn a_command_line_it_does_not_understand_is_refused() {
         assert_eq!(status(&output), 2, "{args:?}: {}", stderr(&output));
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+}
+
+/// With the vault off, a policy that requires it leaves nothing to log in
+/// with: neither the keychain nor anybody is asked, and a scheduled run is
+/// kept as one that did not run.
+#[test]
+fn a_vault_that_is_required_and_off_leaves_no_saved_login() {
+    let (folder, policy) = file("vault: required\n");
+    let workspace = folder.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join("r1.yaml"),
+        "address: 192.0.2.1\nplatform: frr\ncredential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("_workspace.yaml"), "id: ws-1\n").unwrap();
+    let data = folder.path().join("data");
+    let run = |args: &[&str]| {
+        let mut all = vec!["--test-run"];
+        all.extend_from_slice(args);
+        run_in(&data, Some(&policy), &all)
+    };
+    let why = "no saved login can be used: your organisation requires the vault, and it is off";
+    let ws = workspace.to_str().unwrap();
+    let refused = run(&["credentials", ws, "r1.yaml"]);
+    assert_eq!(status(&refused), 1, "{}", stderr(&refused));
+    assert!(stderr(&refused).contains(why), "{}", stderr(&refused));
+    assert!(refused.stdout.is_empty());
+
+    let nightly = [
+        "backup",
+        ws,
+        "--scheduled",
+        "Nightly",
+        "--expect-digest",
+        "00",
+    ];
+    let not_run = run(&nightly);
+    assert_eq!(status(&not_run), 5, "{}", stderr(&not_run));
+    assert!(stderr(&not_run).contains(why), "{}", stderr(&not_run));
+    // Which the policy says to an administrator, too.
+    let shown = stdout(&run(&["policy"]));
+    assert!(shown.contains("Vault"), "{shown}");
 }

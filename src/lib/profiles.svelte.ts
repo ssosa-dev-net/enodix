@@ -64,12 +64,14 @@ export async function refreshProfiles() {
 let following: Promise<unknown> | null = null;
 
 /** Asks for the profiles again whenever the core changed one on its own,
- * as a session saving a key's passphrase in it (#121), or the vault was
- * locked or unlocked (#96); once per window. */
+ * as a session saving a key's passphrase in it (#121), the vault was
+ * locked or unlocked (#96), or the policy changed; once per window. */
 export function followProfiles(): Promise<unknown> {
   following ??= Promise.all([
     listen("profiles-changed", () => void refreshProfiles()),
     onVaultChanged(() => void refreshProfiles()),
+    // It may require the vault (#176).
+    listen("policy-changed", () => void refreshProfiles()),
   ]);
   return following;
 }

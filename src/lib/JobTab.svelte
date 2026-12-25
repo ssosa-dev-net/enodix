@@ -43,6 +43,7 @@
   import CopyButton from "./CopyButton.svelte";
   import JobRoutes from "./JobRoutes.svelte";
   import JumpLoginCards from "./JumpLoginCards.svelte";
+  import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { goOnAnyway, inventory } from "./inventory.svelte";
@@ -248,6 +249,7 @@
   const outputs = $derived<Record<string, string>>(live?.outputs ?? {});
   const backups = $derived<Record<string, SaveOutcome>>(live?.backups ?? {});
   const gitStore = $derived(live?.gitStore ?? null);
+  const waits = $derived<Record<string, string>>(live?.waits ?? {});
   const progress = $derived<Record<string, [number, number | null]>>(
     live?.progress ?? {},
   );
@@ -1388,6 +1390,12 @@
         {gitOutcomeText(gitStore)}
       </p>
     {/if}
+    <LoginWarnings
+      hosts={plan.hosts.map(({ id, name }) => ({
+        name,
+        warnings: live?.loginWarnings[id],
+      }))}
+    />
     <div class="scroll results">
       {#each plan.hosts as host (host.id)}
         {@const state = states[host.id] ?? { kind: "waiting" }}
@@ -1406,6 +1414,11 @@
                 class="reason"
                 class:quiet={state.kind === "notTried"}
                 data-job-reason>{stateReason(state)}</span
+              >
+            {/if}
+            {#if waits[host.id]}
+              <span class="reason quiet" data-job-waits
+                >waits for {waits[host.id]}</span
               >
             {/if}
             {#if backups[host.id]}

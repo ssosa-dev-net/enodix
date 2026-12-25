@@ -10,6 +10,7 @@
     sharedJumps,
     type SharedJumpsInUse,
   } from "./jumps.svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     /** The dialog is gone: the terminal takes the keys again. */
@@ -46,13 +47,6 @@
     done();
   }
 
-  function onkeydown(event: KeyboardEvent) {
-    if (!asked || event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    done();
-  }
-
   const number = (count: number, one: string, more: string) =>
     `${count} ${count === 1 ? one : more}`;
 
@@ -73,11 +67,10 @@
   }
 </script>
 
-<svelte:window {onkeydown} />
-
 {#if asked}
   <div
     class="backdrop"
+    use:overWindow={done}
     role="dialog"
     aria-modal="true"
     aria-labelledby="close-jumps-title"
@@ -128,7 +121,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

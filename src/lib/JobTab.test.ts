@@ -870,6 +870,37 @@ describe("a password one host refuses is not sent to the others (#488)", () => {
     shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
   });
 
+  test("a host whose login waits for another's names it (#622)", async () => {
+    mountPlan(three());
+    await settle();
+    start().click();
+    await settle();
+    const live = liveJobs.jobs.find((job) => job.id === 1)!;
+    const waits = (name: string) =>
+      document.querySelector(
+        `[data-job-result="${name}.yaml"] [data-job-waits]`,
+      );
+    const what = "r1 to accept the same password";
+    for (const host of ["r1.yaml", "r2.yaml", "r3.yaml"])
+      apply(live, { kind: "state", host, state: { kind: "connecting" } });
+    for (const host of ["r2.yaml", "r3.yaml"])
+      apply(live, { kind: "waitsFor", host, what });
+    await settle();
+    expect(waits("r1")).toBeNull();
+    expect(waits("r2")?.textContent).toBe(`waits for ${what}`);
+    expect(waits("r3")?.textContent).toBe(`waits for ${what}`);
+
+    apply(live, { kind: "waitsFor", host: "r2.yaml", what: null });
+    apply(live, {
+      kind: "state",
+      host: "r3.yaml",
+      state: { kind: "cancelled" },
+    });
+    await settle();
+    expect(waits("r2")).toBeNull();
+    expect(waits("r3")).toBeNull();
+  });
+
   test("the hosts that were not tried say so, and Go on anyway plans them again", async () => {
     const again = {
       ...three(),
@@ -1054,4 +1085,50 @@ describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () 
     expect(document.querySelector("[data-job-summary]")).not.toBe(null);
     expect(notice()).toBe(null);
   });
+});
+
+test("a job says which hosts' logins a coming release refuses once it ended (#497)", async () => {
+  liveJobs.jobs = [];
+  shell.answer("jobs_live", () => []);
+  shell.answer("jobs_forget_finished", () => null);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  const plan = planned(1, SNIPPET, true);
+  mountPlan(plan);
+  await settle();
+  start().click();
+  await settle();
+  expect(document.querySelector("[data-login-warning]")).toBeNull();
+
+  const [{ id, name }] = plan.hosts;
+  apply(
+    liveJobs.jobs.find((job) => job.id === 1)!,
+    {
+      kind: "finished",
+      hosts: [
+        {
+          id,
+          name,
+          state: { kind: "done" },
+          output: "",
+          backup: null,
+          exit_status: null,
+          bytes: null,
+          login_warnings: ["this device did not say that it accepts SHA-2"],
+        },
+      ],
+    },
+  );
+  await settle();
+
+  expect(
+    document
+      .querySelector("[data-login-warning]")
+      ?.textContent?.replace(/\s+/g, " ")
+      .trim(),
+  ).toBe(`${name}: this device did not say that it accepts SHA-2.`);
+  expect(
+    document
+      .querySelector("[data-job-progress]")
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toContain("1 done, 0 failed of 1.");
 });

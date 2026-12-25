@@ -2,7 +2,7 @@
   // What a restored tab shows (#104): its closed bar. Nothing connected by
   // itself; the one button does, for this tab alone, so a production host
   // is named by the tab that reconnects it.
-  import { onMount, untrack } from "svelte";
+  import { onMount } from "svelte";
   import type { Environment } from "./workspace";
 
   interface Props {
@@ -29,7 +29,7 @@
     onconnect,
   }: Props = $props();
 
-  let button: HTMLButtonElement;
+  let button = $state<HTMLButtonElement>();
   const production = $derived(held || environment === "production");
 
   /** The second press of a double click never connects a production host:
@@ -46,13 +46,7 @@
   onMount(() => {
     const holder = document.activeElement;
     const free = holder === null || holder === document.body;
-    if (focused && !production && free) button.focus();
-  });
-
-  // Nor kept by a button that turns into a production host's: the next Enter
-  // was meant for the one before.
-  $effect(() => {
-    if (production) untrack(() => button.blur());
+    if (focused && !production && free) button?.focus();
   });
 </script>
 
@@ -71,9 +65,18 @@
         ? ", and a production host only here"
         : ""}.
     </p>
-    <button type="button" data-closed-connect bind:this={button} onclick={press}
-      >{production ? `Connect ${name} (production)` : "Connect"}</button
-    >
+    <!-- Another button once the host is production: the next Enter was meant
+      for the one before, and a dialog that closes gives the keys back to
+      nothing that has left the page. -->
+    {#key production}
+      <button
+        type="button"
+        data-closed-connect
+        bind:this={button}
+        onclick={press}
+        >{production ? `Connect ${name} (production)` : "Connect"}</button
+      >
+    {/key}
   </div>
 </div>
 

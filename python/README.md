@@ -288,7 +288,9 @@ jump hosts, one behind a proxy that is not tunnelled (a telnet or raw host,
 a tunnel that failed, or `tunnels=False`) does not keep its own address:
 its `hostname` and `port` are `None` and it gets no login, so its tasks
 fail rather than connect around the proxy, and `enodix.tunnel_error` says
-why.
+why. The same goes for a host whose jump host or proxy is set in the
+workspace but cannot be read (the export's `way_error`), whatever its
+protocol: `enodix.endpoint` refuses it too.
 
 Nothing is asked and nothing is trusted on your behalf. A host is not
 tunnelled, keeps its own address and carries the reason in

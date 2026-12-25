@@ -19,6 +19,7 @@
     type FileVersion,
     type SaveOptions,
   } from "./files";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     /** The Files tab's browser; null while it reconnects (the text stays,
@@ -90,7 +91,7 @@
         saved = file.text;
         text = file.text;
         version = file.version;
-        void tick().then(() => area?.focus());
+        void tick().then(() => focusUncovered(area));
       },
       (reason) => {
         if (!gone) refused = String(reason);
@@ -106,7 +107,7 @@
   async function ask(next: NonNullable<typeof question>) {
     question = next;
     await tick();
-    cancelButton?.focus();
+    focusUncovered(cancelButton);
   }
 
   function save() {

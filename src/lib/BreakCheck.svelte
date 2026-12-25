@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
+  import { focusUncovered } from "./overWindow";
   import type { BreakQuestion } from "./session";
 
   interface Props {
@@ -27,9 +28,9 @@
     if (!live || focused) return;
     focused = true;
     tick().then(() =>
-      card
-        .querySelector<HTMLButtonElement>("[data-break-answer=cancel]")
-        ?.focus(),
+      focusUncovered(
+        card.querySelector<HTMLButtonElement>("[data-break-answer=cancel]"),
+      ),
     );
   });
 

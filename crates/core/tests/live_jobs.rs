@@ -79,6 +79,7 @@ fn result(id: &str, state: HostState, output: &str) -> HostResult {
         facts: None,
         bytes: None,
         fetched: None,
+        login_warnings: Vec::new(),
     }
 }
 
@@ -137,6 +138,36 @@ fn events_are_kept_and_numbered_from_one() {
         }
     );
     assert!(!job.finished);
+}
+
+#[test]
+fn what_a_host_waits_for_stands_until_it_is_over_or_the_host_goes_on() {
+    let mut jobs = LiveJobs::default();
+    started(&mut jobs, 1, "run-a");
+    let waits = |id: &str, what: Option<&str>| JobEvent::WaitsFor {
+        host: host(id),
+        what: what.map(Into::into),
+    };
+    let r1 = "r1 to accept the same password";
+    for id in ["Madrid/r2.yaml", "Madrid/r3.yaml"] {
+        jobs.record(1, &waits(id, Some(r1)));
+        assert_eq!(jobs.jobs()[0].waits[&host(id)], r1);
+    }
+    jobs.record(1, &waits("Madrid/r2.yaml", None));
+    jobs.record(1, &state("Madrid/r3.yaml", HostState::Running));
+    assert!(jobs.jobs()[0].waits.is_empty());
+
+    // Whatever was still said is over with the job.
+    jobs.record(1, &waits("Madrid/r2.yaml", Some(r1)));
+    jobs.record(
+        1,
+        &JobEvent::Finished(JobReport {
+            hosts: vec![result("Madrid/r2.yaml", HostState::Cancelled, "")],
+            file: None,
+            logins: Vec::new(),
+        }),
+    );
+    assert!(jobs.jobs()[0].waits.is_empty());
 }
 
 #[test]
@@ -231,6 +262,7 @@ fn the_record_serialises_as_the_interface_reads_it() {
     started(&mut jobs, 7, "run-a");
     jobs.record(7, &output("Madrid/r1.yaml", "hello\n"));
     let value = serde_json::to_value(&jobs.jobs()[0]).unwrap();
+    assert_eq!(value["loginWarnings"], serde_json::json!({}));
     assert_eq!(value["id"], 7);
     assert_eq!(value["run"], "run-a");
     assert_eq!(value["outputs"]["Madrid/r1.yaml"], "hello\n");
@@ -238,4 +270,20 @@ fn the_record_serialises_as_the_interface_reads_it() {
     assert_eq!(value["finished"], false);
     assert_eq!(value["plan"]["step"]["kind"], "snippet");
     assert!(value["plan"]["missingVariables"].is_array());
+
+    let mut warned = result("Madrid/r1.yaml", HostState::Done, "hello\n");
+    warned.login_warnings = vec!["about its login".into()];
+    jobs.record(
+        7,
+        &JobEvent::Finished(JobReport {
+            hosts: vec![warned],
+            file: None,
+            logins: Vec::new(),
+        }),
+    );
+    let value = serde_json::to_value(&jobs.jobs()[0]).unwrap();
+    assert_eq!(
+        value["loginWarnings"],
+        serde_json::json!({ "Madrid/r1.yaml": ["about its login"] })
+    );
 }

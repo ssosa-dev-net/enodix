@@ -244,6 +244,34 @@ test("a host marked production in the main window meanwhile is named before it c
   expect(opens()).toMatchObject([{ tab: 2, id: "r1.yaml" }]);
 });
 
+test("the palette does not give the keyboard back to a button that now names production", async () => {
+  await show();
+  const button = '[data-tab="2"] [data-closed-connect]';
+  find(button)!.focus();
+  // The palette reads the workspace again as it opens.
+  const edited = workspace();
+  edited.host_safety["r1.yaml"] = edited.host_safety["r2.yaml"];
+  shell.answer("workspace_current", () => edited);
+  const press = (key: string, code: string, ctrlKey: boolean) =>
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key,
+        code,
+        ctrlKey,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  press("k", "KeyK", true);
+  await settled();
+  expect(find('[name="palette-query"]')).toBe(document.activeElement);
+  expect(text(button)).toBe("Connect r1 (production)");
+
+  press("Escape", "Escape", false);
+  await settled();
+  expect(document.activeElement).not.toBe(find(button));
+});
+
 test("the closed tabs are said in a row of the window, not over the panes", async () => {
   await show();
   const row = find("[data-closed-tabs]")!;

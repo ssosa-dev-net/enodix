@@ -75,9 +75,11 @@
   import PermissionsDialog from "./PermissionsDialog.svelte";
   import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
+  import { focusUncovered } from "./overWindow";
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
   import WaitsFor from "./WaitsFor.svelte";
+  import { saidToo } from "./notices";
   import { profiles } from "./profiles.svelte";
   import { onVaultChanged } from "./vault";
   import {
@@ -519,7 +521,10 @@
         prompt = { prompt: event.prompt, key: ++questions };
         break;
       case "notice":
-        notice = event.text;
+        notice =
+          phase.kind === "connecting"
+            ? saidToo(notice, event.text)
+            : event.text;
         // The device may have lowered how many run at once.
         if (browser !== null) void readParallel(browser);
         break;
@@ -774,10 +779,11 @@
     if (!ask) return question.run();
     transferQuestion = question;
     void tick().then(() =>
-      (question.kind === "upload" && production
-        ? transferCancel
-        : transferConfirm
-      )?.focus(),
+      focusUncovered(
+        question.kind === "upload" && production
+          ? transferCancel
+          : transferConfirm,
+      ),
     );
   }
 
@@ -1144,7 +1150,7 @@
       },
     };
     await tick();
-    transferConfirm?.focus();
+    focusUncovered(transferConfirm);
   }
 
   /** A local file for the SCP form's send, with the path on the device

@@ -143,6 +143,21 @@ test("what it asks for the host says the workspace it was opened in", async () =
   expect(calls()[0]).toMatchObject({ workspace: "/ws", host: "r1" });
 });
 
+test("a login is typed where the policy keeps the saved one from being used", async () => {
+  const why = "your organisation requires the vault, and it is off";
+  shell.answer("host_login", () => ({ kind: "withheld", profile: "lab", why }));
+  shown = mount(FilesTab, { target, props: { host: "r1" } });
+  await settle();
+  flushSync();
+  expect(target.textContent).toContain(
+    `The credential profile lab is not used: ${why}.`,
+  );
+  await logIn();
+  expect(calls()[0]).toMatchObject({
+    credentials: { username: "admin", password: "typed secret" },
+  });
+});
+
 test("Reconnect names the browser before and sends no password", async () => {
   await open();
   await lost();

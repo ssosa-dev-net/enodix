@@ -17,6 +17,8 @@
 // awaits something first takes a `keyMark()` then and asks with it after,
 // which asks nothing if the keyboard moved meanwhile.
 
+import { anyOver } from "./overWindow";
+
 /** How many times the keyboard moved (not counting `giveKeys`). */
 let moves = 0;
 /** `moves` when the keys were last asked for. */
@@ -69,13 +71,8 @@ export function givingKeys(): boolean {
   return giving;
 }
 
-/**
- * Focuses `target` if the keys were asked for and have not moved since;
- * returns whether it did. For every focus a terminal takes by itself later
- * (not for one given at the instant of a click or key on that terminal).
- */
-export function giveKeys(target: { focus(): void } | null | undefined) {
-  if (!target || !keysAsked()) return false;
+/** Focuses `target` as a move of the app's own. */
+function focus(target: { focus(): void }) {
   giving = true;
   try {
     target.focus();
@@ -83,5 +80,66 @@ export function giveKeys(target: { focus(): void } | null | undefined) {
     giving = false;
   }
   last = document.activeElement;
+}
+
+/** Whether nothing has the keyboard. */
+export function keysFree(): boolean {
+  const at = document.activeElement;
+  return at === null || at === document.body;
+}
+
+/** What had the keyboard as something closed that opens another in its place,
+ * and `moves` then. */
+let left: { by: (Element | null)[]; moves: number } | null = null;
+
+/** What had the keyboard before a dialog took it (`keysNow`). */
+export interface KeysBefore {
+  /** Gives the keyboard back to it (no move of the user's), unless it is
+   * somewhere: the user or the app put it there meanwhile. */
+  giveBack(): void;
+  /** For what closes before what was chosen in it opens (the palette, say):
+   * a dialog that opens next gives the keyboard back to what had it before
+   * this. */
+  leave(): void;
+  /** What had the keyboard here may close meanwhile: it goes back to what
+   * had it before `lower` then. */
+  before(lower: KeysBefore): void;
+  /** Those that may get it, the first that is still there. */
+  readonly had: readonly (Element | null)[];
+}
+
+/** Remembers what has the keyboard now, before a dialog takes it. */
+export function keysNow(): KeysBefore {
+  const had =
+    keysFree() && left?.moves === moves
+      ? [...left.by]
+      : [document.activeElement];
+  return {
+    had,
+    giveBack() {
+      if (!keysFree()) return;
+      const back = had.find(
+        (each) => each?.isConnected && each !== document.body,
+      );
+      if (back instanceof HTMLElement) focus(back);
+    },
+    leave() {
+      left = { by: [...had], moves };
+    },
+    before(lower) {
+      had.push(...lower.had);
+    },
+  };
+}
+
+/**
+ * Focuses `target` if the keys were asked for and have not moved since, and
+ * no dialog or question is over the window (#628); returns whether it did.
+ * For every focus a terminal takes by itself later
+ * (not for one given at the instant of a click or key on that terminal).
+ */
+export function giveKeys(target: { focus(): void } | null | undefined) {
+  if (!target || !keysAsked() || anyOver()) return false;
+  focus(target);
   return true;
 }

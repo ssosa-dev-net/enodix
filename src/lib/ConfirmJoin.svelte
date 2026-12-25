@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     /** The production sessions about to join, by their tab's name. */
@@ -16,7 +17,7 @@
 
   // Taken from the terminal, which would otherwise keep the keys. Enter by
   // reflex cancels: these are production devices.
-  onMount(() => cancel.focus());
+  onMount(() => focusUncovered(cancel));
 
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -21,7 +21,7 @@ use russh::{
     Disconnect, MethodKind, MethodSet, SshId,
 };
 
-use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
+use super::algorithms::{self, AlgorithmKind, NegotiationFailure, Sha1Login};
 use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
@@ -50,6 +50,7 @@ use zeroize::Zeroize;
 const KEEPALIVES_UNANSWERED: u32 = super::DEFAULT_KEEPALIVE_MAX;
 
 /// The client side of the connection: checks the server's host key.
+#[derive(Clone)]
 pub(super) struct Client {
     /// The host and port as the target names them: what keys are known by.
     host: String,
@@ -1513,7 +1514,7 @@ async fn authenticate(
             ask_after_refusal = true;
             let mut result = None;
             // The certificate first: a server that trusts its authority
-            // may not know the key itself.
+            // may not know the key itself. (russh signs with SHA-2 for one.)
             if let Some(certificate) = certificate {
                 let identity = Identity::of_certificate(&certificate);
                 let tried = connection
@@ -1529,7 +1530,7 @@ async fn authenticate(
                 Some(result) => result,
                 None => {
                     let hash = rsa_hash(connection, key.algorithm()).await?;
-                    let identity = Identity::of_key(key.public_key().clone());
+                    let identity = Identity::of_key(key.public_key().clone()).signing_with(hash);
                     let tried = connection
                         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, hash))
                         .await
@@ -1714,7 +1715,8 @@ fn refused_outright(result: &AuthResult) -> bool {
 }
 
 /// The hash an RSA key signs with: the best SHA-2 one the server accepts,
-/// else SHA-1 (`ssh-rsa`). Other key types have one algorithm.
+/// else SHA-1 (`ssh-rsa`), which the user is told about ([`Sha1Login`]).
+/// Other key types have one algorithm.
 async fn rsa_hash(
     connection: &Handle<Client>,
     algorithm: Algorithm,
@@ -1798,7 +1800,8 @@ async fn with_agents(
             let tries = match &identity {
                 agent::Identity::Key(key) => Identity::of_key(key.clone()),
                 agent::Identity::Certificate(certificate) => Identity::of_certificate(certificate),
-            };
+            }
+            .signing_with(hash);
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -2457,6 +2460,9 @@ async fn connect_device_once(
         Ok(connected) => connected,
         Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps.links, error).await),
     };
+    if access.has_a_reader() {
+        warn_of_sha1_logins([&logged_in.algorithms], prompter);
+    }
     let mut algorithms: Vec<_> = jumps
         .links
         .iter()
@@ -2472,6 +2478,23 @@ async fn connect_device_once(
         address,
         password,
     })
+}
+
+/// Tells the user which of `connections` a coming release refuses to log in
+/// to, as an RSA key signed the login with SHA-1 (#497); each once.
+fn warn_of_sha1_logins<'a>(
+    connections: impl IntoIterator<Item = &'a NegotiatedAlgorithms>,
+    prompter: &Prompter,
+) {
+    let mut warned = (prompter.warned.lock()).unwrap_or_else(PoisonError::into_inner);
+    for warning in connections
+        .into_iter()
+        .filter_map(NegotiatedAlgorithms::sha1_login_warning)
+    {
+        if warned.insert(warning.clone()) {
+            prompter.notice(&warning);
+        }
+    }
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -2773,6 +2796,7 @@ async fn connect_jumps_once(
         for hop in &used_again {
             prompter.notice(&hop.told());
         }
+        warn_of_sha1_logins(links.iter().map(JumpLink::algorithms), prompter);
     }
     Ok(Jumps {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
@@ -2812,6 +2836,12 @@ impl JumpConnections {
     /// logged in to before it was opened (#125).
     pub(super) fn shared(&self) -> (Vec<SharedJumpUse>, Vec<SharedJumpUse>) {
         (self.jumps.shared(), self.jumps.used_again.clone())
+    }
+
+    /// What each connection agreed on, in connect order.
+    pub(crate) fn algorithms(&self) -> Vec<NegotiatedAlgorithms> {
+        let links = self.jumps.links.iter();
+        links.map(|link| link.algorithms().clone()).collect()
     }
 
     /// Why what went over them ended, if a jump host's connection did.
@@ -3348,16 +3378,6 @@ async fn log_in_with(
         // certificate nothing trusts would only fall back to its key.
         preferred.host_key_certificates = preferred.key.clone();
     }
-    let config = Arc::new(client::Config {
-        preferred,
-        // A link that goes silent is lost once the device has answered no
-        // keepalive for about three keepalive intervals (by default, connect
-        // timeouts); none at all when the setting is off (#111).
-        keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
-        keepalive_max: hop.keepalive_max as usize,
-        gex: algorithms::group_exchange(legacy_crypto),
-        ..client::Config::default()
-    });
     let negotiated = Arc::default();
     let ended = EndedWhy::default();
     let shown = Arc::default();
@@ -3377,15 +3397,13 @@ async fn log_in_with(
         shown: Arc::clone(&shown),
         heard: heard.clone(),
         negotiated: Arc::clone(&negotiated),
-        followed: hop.followed,
+        followed: hop.followed.clone(),
         ended: Arc::clone(&ended),
-        forward_agent: hop.forward_agent,
-        remote_forwards: hop.remote_forwards,
+        forward_agent: hop.forward_agent.clone(),
+        remote_forwards: hop.remote_forwards.clone(),
         authorities,
         revoked,
     };
-    // What the server sends first, for reporting a failed negotiation.
-    let first_bytes = FirstBytes::new();
     // A proxy command's failure, said if the handshake then fails (#127).
     let mut watch = None;
     // And what ends it with the session: held from here, so that a
@@ -3399,68 +3417,103 @@ async fn log_in_with(
     // The address this computer's socket is connected to, when it goes
     // straight to the hop (#352).
     let mut address = None;
-    let connected = async {
-        let connected = match via {
-            None => {
-                let carried = super::proxy::open(
-                    hop.proxy,
-                    hop.host,
-                    hop.port,
-                    Some(hop.username),
-                    hop.connect_timeout,
-                    Some(asker),
-                )
-                .await?;
-                watch = carried.watch();
-                address = carried.device_address(hop.proxy);
-                guard = carried.guard();
-                command = carried.approved().cloned();
-                progress.set(Step::Handshake(first_bytes.clone()));
-                let stream =
-                    Recording::new(carried.boxed(), first_bytes.clone()).telling(heard.clone());
-                client::connect_stream(config, stream, client).await
+    // Connecting again without the group exchange (#130).
+    let mut fixed_group = false;
+    let connected = loop {
+        // What the server sends first, for reporting a failed negotiation.
+        let first_bytes = FirstBytes::new();
+        let config = Arc::new(client::Config {
+            preferred: preferred.clone(),
+            // A link that goes silent is lost once the device has answered no
+            // keepalive for about three keepalive intervals (by default, connect
+            // timeouts); none at all when the setting is off (#111).
+            keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
+            keepalive_max: hop.keepalive_max as usize,
+            gex: algorithms::group_exchange(legacy_crypto),
+            ..client::Config::default()
+        });
+        let client = client.clone();
+        let connected = async {
+            let connected = match via {
+                None => {
+                    let carried = super::proxy::open(
+                        hop.proxy,
+                        hop.host,
+                        hop.port,
+                        Some(hop.username),
+                        hop.connect_timeout,
+                        Some(asker),
+                    )
+                    .await?;
+                    watch = carried.watch();
+                    address = carried.device_address(hop.proxy);
+                    guard = carried.guard();
+                    command = carried.approved().cloned();
+                    progress.set(Step::Handshake(first_bytes.clone()));
+                    let stream =
+                        Recording::new(carried.boxed(), first_bytes.clone()).telling(heard.clone());
+                    client::connect_stream(config, stream, client).await
+                }
+                Some(via) => {
+                    let (stream, its_cut) = open_through(&via, hop.host, hop.port).await?;
+                    cut = its_cut;
+                    progress.set(Step::Handshake(first_bytes.clone()));
+                    let stream = Recording::new(stream, first_bytes.clone()).telling(heard.clone());
+                    client::connect_stream(config, stream, client).await
+                }
+            };
+            match connected {
+                Ok(connection) => Ok(connection),
+                Err(ClientError::Refused(error)) => Err(error),
+                // Not a byte from the device: it hung up before its banner.
+                Err(ClientError::Ssh(russh::Error::IO(_) | russh::Error::Disconnect))
+                    if first_bytes.is_empty() =>
+                {
+                    Err(OpenError::ClosedBeforeLogin)
+                }
+                Err(ClientError::Ssh(russh::Error::IO(error))) => Err(handshake_broke(&error)),
+                Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
+                    negotiation_failure(kind, theirs, &first_bytes.take(), legacy_crypto),
+                ),
+                // A group exchange whose group was refused, or another fault;
+                // without a group exchange there is no such group to read.
+                Err(ClientError::Ssh(russh::Error::KexInit)) if !fixed_group => Err(
+                    algorithms::refused_group(&first_bytes.take(), legacy_crypto)
+                        .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation),
+                ),
+                Err(ClientError::Ssh(russh::Error::WrongServerSig)) => {
+                    Err(OpenError::HostKeySignature)
+                }
+                Err(ClientError::Ssh(error)) => Err(protocol(error)),
             }
-            Some(via) => {
-                let (stream, its_cut) = open_through(&via, hop.host, hop.port).await?;
-                cut = its_cut;
-                progress.set(Step::Handshake(first_bytes.clone()));
-                let stream = Recording::new(stream, first_bytes.clone()).telling(heard.clone());
-                client::connect_stream(config, stream, client).await
-            }
-        };
-        match connected {
-            Ok(connection) => Ok(connection),
-            Err(ClientError::Refused(error)) => Err(error),
-            // Not a byte from the device: it hung up before its banner.
-            Err(ClientError::Ssh(russh::Error::IO(_) | russh::Error::Disconnect))
-                if first_bytes.is_empty() =>
-            {
-                Err(OpenError::ClosedBeforeLogin)
-            }
-            Err(ClientError::Ssh(russh::Error::IO(error))) => Err(handshake_broke(&error)),
-            Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
-                negotiation_failure(kind, theirs, &first_bytes.take(), legacy_crypto),
-            ),
-            // A group exchange whose group was refused, or another fault.
-            Err(ClientError::Ssh(russh::Error::KexInit)) => Err(algorithms::refused_group(
-                &first_bytes.take(),
-                legacy_crypto,
-            )
-            .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation)),
-            Err(ClientError::Ssh(russh::Error::WrongServerSig)) => Err(OpenError::HostKeySignature),
-            Err(ClientError::Ssh(error)) => Err(protocol(error)),
         }
-    }
-    .await;
-    // Needed only for a failed negotiation: stop keeping what arrives.
-    drop(first_bytes.take());
+        .await;
+        // Needed only for a failed negotiation: stop keeping what arrives.
+        drop(first_bytes.take());
+        match connected {
+            // The device's group was too small, and it offers a fixed one the
+            // session takes: once more, without the group exchange. The
+            // host key was not looked at yet, and no login tried.
+            Err(OpenError::Negotiation(failure))
+                if !fixed_group && failure.reached_without_group_exchange() =>
+            {
+                fixed_group = true;
+                algorithms::leave_out_group_exchange(&mut preferred);
+                // What carried the first connection is told to end.
+                guard = None;
+                cut = None;
+                progress.set(first_step(&hop, via.as_ref()));
+            }
+            connected => break connected,
+        }
+    };
     let mut connection = match connected {
         Ok(connection) => connection,
         Err(error) => return Err(blame_proxy_command(error, watch, hop.proxy).await),
     };
     progress.set(Step::At(ConnectStage::Login));
     prompter.login_begins();
-    let agreed = negotiated
+    let mut agreed = negotiated
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
@@ -3493,6 +3546,9 @@ async fn log_in_with(
         OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
         error => error,
     })?;
+    if identity.as_ref().is_some_and(|key| key.signed_with_sha1) {
+        agreed.sha1_login = Some(Sha1Login::under(legacy_crypto));
+    }
     if hop.jump_host.is_some() {
         *opener
             .lock()

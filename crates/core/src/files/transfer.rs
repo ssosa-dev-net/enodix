@@ -472,7 +472,7 @@ impl Placed {
                 "the new file is in place, but the old one could not be deleted: it is kept as {name}"
             )),
             Self::SavedAs { wanted, path } => Some(format!(
-                "{} was taken here, or another download was on its way to it: this file was saved as {}",
+                "the name {} was taken here, or another download was on its way to it: this file was saved as {}",
                 name_of(wanted),
                 name_of(path)
             )),

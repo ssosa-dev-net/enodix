@@ -42,6 +42,8 @@
 //!       if: /15\./                            # or `unless`: by the last output
 //! ```
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
@@ -181,6 +183,7 @@ pub enum ExpandError {
 /// message for each one defined badly (it is left out).
 pub(super) fn load(document: &Mapping) -> (Vec<Snippet>, Vec<String>) {
     let mut snippets: Vec<Snippet> = Vec::new();
+    let mut seen = HashSet::new();
     let mut errors = Vec::new();
     for (key, definition) in document {
         let Some(name) = scalar_text(key) else {
@@ -189,7 +192,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<Snippet>, Vec<String>) {
         };
         let name = name.trim();
         match parse(name, definition).and_then(|snippet| clean(&snippet)) {
-            Ok(snippet) if snippets.iter().any(|seen| same(&seen.name, &snippet.name)) => {
+            Ok(snippet) if !seen.insert(crate::names::trimmed_key(&snippet.name)) => {
                 errors.push(format!("snippet `{name}` is defined twice"));
             }
             Ok(snippet) => snippets.push(snippet),

@@ -83,6 +83,29 @@ pub fn wait_for_operator_lookup(limit: Duration) -> bool {
     true
 }
 
+/// The name of this user's own folder in a log folder that several users have
+/// (#176): that of the account, as the system says it, so that it is the same
+/// each time. Unlike [`this_machine`] it waits for the system, the first time.
+pub(crate) fn user_folder() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let user = system_user().or_else(account_number);
+        super::portable(&resolve(user, None, env_var, |_| None).user)
+    })
+}
+
+/// The account of a user the system has no name for.
+#[cfg(unix)]
+fn account_number() -> Option<String> {
+    // SAFETY: always succeeds.
+    Some(format!("uid {}", unsafe { libc::geteuid() }))
+}
+
+#[cfg(not(unix))]
+fn account_number() -> Option<String> {
+    None
+}
+
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }

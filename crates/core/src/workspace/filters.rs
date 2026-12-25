@@ -34,6 +34,8 @@
 //! A host is in a filter's view when it meets every condition. A filter
 //! defined badly is a problem on the file and is left out.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
 
@@ -79,7 +81,7 @@ pub struct SavedFilter {
 }
 
 /// How a condition's values are compared with a field's.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MatchKind {
     /// The whole value, ignoring case, `*` standing for any text.
@@ -119,7 +121,7 @@ impl MatchKind {
 /// text); for `text` each is words that must each be part of some field.
 /// With `negate` the condition holds when no value of the field matches
 /// (so also for a host without the field).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Condition {
     pub field: String,
     pub value: String,
@@ -299,6 +301,8 @@ pub(super) fn clean(filter: &SavedFilter) -> Result<SavedFilter, String> {
         return Err("the filter has no name".into());
     }
     let mut conditions: Vec<Condition> = Vec::new();
+    let mut tags = HashSet::new();
+    let mut fields = HashSet::new();
     for condition in &filter.conditions {
         let field = match condition.field.trim() {
             field if field == TAG || field == TEXT || FIELDS.contains(&field) => field.to_string(),
@@ -309,9 +313,10 @@ pub(super) fn clean(filter: &SavedFilter) -> Result<SavedFilter, String> {
         };
         let field = field.as_str();
         let mut values: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
         for value in std::iter::once(&condition.value).chain(&condition.alternatives) {
             let value = value.trim();
-            if !value.is_empty() && !values.iter().any(|seen| seen == value) {
+            if !value.is_empty() && seen.insert(value) {
                 values.push(value.to_string());
             }
         }
@@ -326,10 +331,10 @@ pub(super) fn clean(filter: &SavedFilter) -> Result<SavedFilter, String> {
         patterns::compile(&cleaned)?;
         let condition = cleaned;
         if field == TAG {
-            if !conditions.contains(&condition) {
+            if tags.insert(condition.clone()) {
                 conditions.push(condition);
             }
-        } else if conditions.iter().any(|seen| seen.field == field) {
+        } else if !fields.insert(field.to_string()) {
             return Err(format!("`{field}` appears twice"));
         } else {
             conditions.push(condition);

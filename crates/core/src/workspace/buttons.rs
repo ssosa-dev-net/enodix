@@ -18,11 +18,13 @@
 //! listed again (ignoring case). A pin naming no snippet stays on the bar,
 //! with why it cannot be sent.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::Serialize;
 use serde_norway::{Mapping, Value};
 
-use super::snippets::same;
 use super::{scalar_text, Origin, Snippet, Workspace};
+use crate::names::trimmed_key;
 use crate::workspace::HostId;
 
 /// The file at the workspace root holding the platforms' pins.
@@ -77,8 +79,8 @@ pub struct HostButton {
 }
 
 impl HostButton {
-    fn new(pin: &str, source: ButtonSource, snippets: &[Snippet]) -> Self {
-        let found = snippets.iter().find(|snippet| same(&snippet.name, pin));
+    /// `found` is the snippet called `pin`, if there is one.
+    fn new(pin: &str, source: ButtonSource, found: Option<&Snippet>) -> Self {
         Self {
             pin: pin.to_string(),
             source,
@@ -140,13 +142,13 @@ pub(super) fn names(value: &Value) -> Result<Vec<String>, ()> {
 
 /// `names` trimmed, blank ones dropped, each once (ignoring case).
 pub(super) fn clean(names: &[String]) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for name in names.iter().map(|name| name.trim()) {
-        if !name.is_empty() && !kept.iter().any(|seen| same(seen, name)) {
-            kept.push(name.to_string());
-        }
-    }
-    kept
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty() && seen.insert(trimmed_key(name)))
+        .map(str::to_string)
+        .collect()
 }
 
 impl Workspace {
@@ -157,10 +159,18 @@ impl Workspace {
         let Some(resolved) = self.resolve_host(id) else {
             return Vec::new();
         };
+        let snippets: HashMap<String, &Snippet> = self
+            .snippets
+            .iter()
+            .map(|snippet| (trimmed_key(&snippet.name), snippet))
+            .collect();
         let mut buttons: Vec<HostButton> = Vec::new();
+        let mut pinned = HashSet::new();
         let mut add = |pin: &str, source: ButtonSource| {
-            if !buttons.iter().any(|button| same(&button.pin, pin)) {
-                buttons.push(HostButton::new(pin, source, &self.snippets));
+            let key = trimmed_key(pin);
+            let snippet = snippets.get(&key).copied();
+            if pinned.insert(key) {
+                buttons.push(HostButton::new(pin, source, snippet));
             }
         };
         for pin in &resolved.settings.buttons {
@@ -173,12 +183,13 @@ impl Workspace {
         if let Some(platform) = resolved.settings.platform {
             let platform = platform.value;
             let definition = crate::platform::find(&self.platforms, &platform);
+            let called: HashSet<String> = std::iter::once(&platform)
+                .chain(definition.map(|definition| &definition.name))
+                .chain(definition.into_iter().flat_map(|found| &found.other_names))
+                .map(|name| trimmed_key(name))
+                .collect();
             for list in &self.buttons {
-                let applies = same(&list.platform, &platform)
-                    || definition.is_some_and(|definition| {
-                        definition.is_named(&list.platform) || definition.answers_to(&list.platform)
-                    });
-                if applies {
+                if called.contains(&trimmed_key(&list.platform)) {
                     for pin in &list.snippets {
                         add(
                             pin,

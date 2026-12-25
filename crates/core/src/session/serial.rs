@@ -595,8 +595,15 @@ pub(super) async fn run(
         }
         link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
+        let logged = link.once_logged();
         tokio::select! {
-            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() && !files.has_the_line() => {
+            answerable = async {
+                logged.await;
+                login_answer::answerable(login.as_ref()).await
+            }, if login_due.is_some() && !files.has_the_line() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Never an answer after a lock of the vault (#355), nor by
                 // a definition whose approval was taken back or cannot be
                 // read (#211).
@@ -686,6 +693,9 @@ pub(super) async fn run(
             () = written.notified(), if files.busy() => {}
         }
     };
+    // What became of the login is known now, and not only once the port is
+    // closed: a job that closed the session does not wait for long (#622).
+    drop(login);
     let step = files.end(&reason, link);
     if !step.to_device.is_empty() {
         let _ = jobs.send(Job::Write(super::Input::free(step.to_device)));

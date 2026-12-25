@@ -39,6 +39,8 @@ export interface LiveJob {
   target: JobTarget;
   plan: JobPlan;
   states: Record<string, HostState>;
+  /** What each host's login waits for now, if it does (#622); live only. */
+  waits: Record<string, string>;
   outputs: Record<string, string>;
   /** What a config backup kept, per host. */
   backups: Record<string, SaveOutcome>;
@@ -55,6 +57,9 @@ export interface LiveJob {
   bytes: Record<string, number>;
   /** A fetch job's file per host, once it was fetched. */
   fetched: Record<string, FetchedFile>;
+  /** What there is to know of the hosts' logins, though they worked (#497),
+   * once the job ended. */
+  loginWarnings: Record<string, string[]>;
   /** A file job's file, once it ended (with its hashes). */
   file: SentFile | null;
   finished: boolean;
@@ -111,6 +116,10 @@ export function liveJob(run: string): LiveJob | undefined {
 export function apply(job: LiveJob, event: JobEvent) {
   if (event.kind === "state") {
     job.states[event.host] = event.state;
+    delete job.waits[event.host];
+  } else if (event.kind === "waitsFor") {
+    if (event.what === null) delete job.waits[event.host];
+    else job.waits[event.host] = event.what;
   } else if (event.kind === "output") {
     job.outputs[event.host] = (job.outputs[event.host] ?? "") + event.text;
   } else if (event.kind === "backup") {
@@ -131,7 +140,9 @@ export function apply(job: LiveJob, event: JobEvent) {
       if (host.exit_status !== null) job.exits[host.id] = host.exit_status;
       if (host.bytes !== null) job.bytes[host.id] = host.bytes;
       if (host.fetched) job.fetched[host.id] = host.fetched;
+      if (host.login_warnings) job.loginWarnings[host.id] = host.login_warnings;
     }
+    job.waits = {};
     job.file = event.file ?? null;
     job.finished = true;
     liveJobs.revision += 1;
@@ -274,6 +285,7 @@ export async function launchJob(
       target,
       plan,
       states: {},
+      waits: {},
       outputs: {},
       backups: {},
       gitStore: null,
@@ -281,6 +293,7 @@ export async function launchJob(
       progress: {},
       bytes: {},
       fetched: {},
+      loginWarnings: {},
       file: null,
       finished: false,
       events: 0,

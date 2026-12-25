@@ -40,6 +40,8 @@
     inventory,
     revealHost,
   } from "./inventory.svelte";
+  import { keysNow } from "./keys";
+  import { ignoreHeld } from "./overWindow";
   import {
     findHost,
     findSnippets,
@@ -97,9 +99,18 @@
   let input = $state<HTMLInputElement>();
 
   // Take the keyboard from whatever had it (the terminal, say).
+  const keys = keysNow();
   $effect(() => {
     input?.focus();
   });
+
+  /** Closed with nothing chosen: the keyboard goes back to what had it. */
+  async function cancel() {
+    ignoreHeld();
+    onclose();
+    await tick();
+    keys.giveBack();
+  }
 
   // Every keystroke asks the core's index; a late answer to an older query
   // is dropped.
@@ -164,6 +175,7 @@
   }
 
   function run(action: PaletteAction) {
+    keys.leave();
     onclose();
     action.run();
   }
@@ -224,7 +236,7 @@
       else connect(hit);
     } else if (event.key === "Escape") {
       event.preventDefault();
-      onclose();
+      void cancel();
     }
   }
 </script>
@@ -233,7 +245,7 @@
 <div
   class="backdrop"
   onclick={(event) => {
-    if (event.target === event.currentTarget) onclose();
+    if (event.target === event.currentTarget) void cancel();
   }}
 >
   <div

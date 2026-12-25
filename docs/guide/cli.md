@@ -22,6 +22,10 @@ enodix-cli inventory C:\Work\inventory --filter "Arista in Madrid"
 enodix-cli inventory C:\Work\inventory --host core-r1.yaml --host Lab/sw1.yaml
 ```
 
+A host whose jump host or proxy is set but
+[cannot be read](inventory.md#problems-in-files) has the reason in
+`way_error` (null for the others): do not connect to its address.
+
 Problems with workspace files are printed as warnings and do not stop the
 export. It exits with 1 (and says why) for a missing workspace or an
 unknown folder, filter or host, and with 2 for a command line it does not
@@ -353,6 +357,11 @@ with their `state` and `backup`, `skipped` with their `reason`, `git`,
 ...}`; `ok` is true when every host that ran finished, and `unkept` says
 why the run could not be kept whole, if it could not. A `backup` that is far
 smaller than the version before has `shrunk`, with the lines `from` and `to`.
+A host that logged in, but in a way that
+[a coming release refuses](legacy-crypto.md#rsa-login-keys), is named in a
+warning below the summary and has `login_warnings` in the JSON (a list of
+texts, left out when there are none). It changes neither `ok` nor the exit
+status.
 The exit status:
 
 | Status | When |
@@ -420,10 +429,10 @@ skipped night shows where you look for the backups. That is when:
   why), a variable has no value, or the saved job now runs a Python script.
 
 A run with `--scheduled` does not send a password again that a host refused
-in the last run of the same job: the hosts with that credential profile are
-not tried, and it exits with 1. It goes on once the profile is changed in the
-app, or once you run the job without `--scheduled` (or from the app) and a
-host accepts the password.
+in the last run of the same job, or that two hosts hung up on or did not
+answer for: the hosts with that credential profile are not tried, and it exits
+with 1. It goes on once the profile is changed in the app, or once you run the
+job without `--scheduled` (or from the app) and a host accepts the password.
 
 Like a job in the app, `run` and `backup` write a line to the record of the
 session logs for the start, for each host's result and for the end, and to the
@@ -692,8 +701,10 @@ enodix-cli logs check --expect 3f9c...e1    # with a hash kept elsewhere
 enodix-cli logs check --copy /mnt/copies/NOC-PC7-1a2b3c4d
 ```
 
-Without a folder it takes the one in Preferences, or the app's own; a folder a
-workspace suggests has to be named. It only reads, and needs no running app.
+Without a folder it takes the one your organisation set
+([its policy](policy.md#session-logs)), the one in Preferences, or the app's own;
+a folder a workspace suggests has to be named. It only reads, and needs no
+running app.
 It prints a line for each log that is `missing`, `changed`, `added` or
 `unreadable` and for each place where the `record` does not hold together, the
 logs that were never finished, how many are from before the record began, and
@@ -800,6 +811,9 @@ this computer ([A policy for everybody on a computer](policy.md)):
 Policy of this computer: C:\Program Files\enodix policy\policy.yaml
   Outdated algorithms   forbidden
   Update check          forbidden
+  Session logs          required
+  Log folder            D:\Session logs
+  Vault                 required
 ```
 
 Without a policy it says so, and which file it would be. The exit status is 0,
@@ -808,8 +822,10 @@ why. A setting this version does not know is listed, but is no reason for a 1.
 
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
 is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
-and `rule`), `not_applied` (each with `kind`, `setting`, `line` and `what`),
-`notices` and `also_changeable_by`, with `"format": 1`.
+and `rule`, and with `value` where the rule is `set`: the folder, the server or
+the minutes, as text),
+`not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
+`also_changeable_by`, with `"format": 1`.
 
 `enodix-cli policy check <file>` reads a policy file anywhere, before you roll
 it out, and names what is not in order. The exit status is 1 if anything is, a
@@ -818,6 +834,10 @@ setting it does not know included. It does not check who can change the file.
 The policy holds for every command. When something is wrong with it, each command
 says so on standard error, as a warning, and goes on; its output and its exit
 status stay the same.
+
+Where the policy requires the vault and it is off, no saved login is given out,
+used or saved, and the command says so. The vault is turned on in the app
+([The vault](policy.md#the-vault)).
 
 ## The environment it reads
 

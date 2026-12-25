@@ -8,6 +8,7 @@
   import ForwardsSetting from "./ForwardsSetting.svelte";
   import IconButton from "./IconButton.svelte";
   import {
+    heldOr,
     heldSetting,
     heldSettingsOf,
     policy,
@@ -24,6 +25,7 @@
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
   import { proxyCommandProblem, proxyProblem } from "./proxy";
+  import { jumpHostOf } from "./ways";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
@@ -102,10 +104,16 @@
     /** The settings with this one changed; "" clears it. */
     set: (settings: Settings, value: string) => Settings;
     effective: (settings: EffectiveSettings) => Effective<unknown> | null;
+    /** Where a value is that cannot be read and keeps everything below from
+     * connecting (#620): nothing applies in its place. */
+    refuses?: (settings: EffectiveSettings) => Origin | null;
     /** What applies when nothing sets it and there is no default. */
     unset?: string;
     /** What the user should know about the setting, shown under it. */
     note?: string;
+    /** The note where the organisation's policy decides the setting, if
+     * another fits. */
+    noteHeld?: string;
     /** The note is a warning, shown whenever the setting is. */
     warns?: boolean;
     /** Why a value cannot be used, when that is plain to see. */
@@ -116,6 +124,10 @@
     ["on", "On"],
     ["off", "Off"],
   ];
+  const LOGGED =
+    "Every session is saved as a text file on this computer, outside the workspace. " +
+    "Logs can contain secrets shown on screen, such as passwords, keys or " +
+    "configurations a device prints.";
   const flag = (value: boolean | null) =>
     value === null ? "" : value ? "on" : "off";
   const toFlag = (value: string) => (value === "" ? null : value === "on");
@@ -265,6 +277,7 @@
       own: (s) => s.jump_host ?? "",
       set: (s, v) => ({ ...s, jump_host: toText(v) }),
       effective: (e) => e.jump_host,
+      refuses: (e) => e.unusable_jump_host,
       unset: "none (direct)",
       note:
         "Another host of the workspace, named by its id (folder and file, " +
@@ -277,6 +290,7 @@
       own: (s) => s.proxy ?? "",
       set: (s, v) => ({ ...s, proxy: toText(v) }),
       effective: (e) => e.proxy,
+      refuses: (e) => e.unusable_proxy,
       unset: "none (direct)",
       validate: proxyProblem,
       note:
@@ -294,6 +308,7 @@
       own: (s) => s.proxy_command ?? "",
       set: (s, v) => ({ ...s, proxy_command: toText(v) }),
       effective: (e) => e.proxy_command,
+      refuses: (e) => e.unusable_proxy,
       unset: "none",
       validate: proxyCommandProblem,
       note:
@@ -486,10 +501,8 @@
       own: (s) => flag(s.logging),
       set: (s, v) => ({ ...s, logging: toFlag(v) }),
       effective: (e) => e.logging,
-      note:
-        "Every session is saved as a text file on this computer, outside the workspace. " +
-        "Logs can contain secrets shown on screen, such as passwords, keys or " +
-        "configurations a device prints. Turn logging off for sensitive devices.",
+      note: `${LOGGED} Turn logging off for sensitive devices.`,
+      noteHeld: LOGGED,
     },
     {
       key: "verify_uploads",
@@ -1018,12 +1031,11 @@
       heldHere = [];
       return;
     }
+    type Field = "legacy_crypto" | "logging";
     const applying = Object.fromEntries(
       decided.map(({ field }) => [
         field,
-        settings[field as "legacy_crypto"] ??
-          effective?.[field as "legacy_crypto"]?.value ??
-          null,
+        settings[field as Field] ?? effective?.[field as Field]?.value ?? null,
       ]),
     );
     let current = true;
@@ -1084,6 +1096,16 @@
       row.own(saved ?? settings) === ""
     );
   }
+
+  /** Where a value of `row` is that keeps connections from being made. */
+  const refusing = (row: Row): Origin | null =>
+    (effective && row.refuses?.(effective)) ?? null;
+
+  /** Whether `row` is a proxy the item's jump host is reached without. */
+  const beside = (row: Row): boolean =>
+    row.key !== "jump_host" &&
+    item.kind === "host" &&
+    jumpHostOf(item.id, effective) !== null;
 
   /** What an overridden setting starts from: what applies now, unless it is
    * only assumed (choosing that very value must count as a change). */
@@ -1193,6 +1215,7 @@
 {#snippet settingRow(row: Row)}
   {@const own = row.own(settings)}
   {@const applied = effective ? row.effective(effective) : null}
+  {@const refused = refusing(row)}
   {@const edited = saved !== undefined && row.own(saved) !== own}
   {@const error = errors[row.key]}
   {@const held = heldAt(row.key)}
@@ -1201,7 +1224,7 @@
   {@const warning =
     row.warns === true ||
     (row.key === "logging" &&
-      (own === "" ? applied?.value === true : own === "on"))}
+      heldOr(held, own === "" ? applied?.value === true : own === "on"))}
   {@const describedBy =
     [
       error ? errorId(row) : null,
@@ -1233,6 +1256,17 @@
               <span class="chip-origin">Inherited</span>
             {:else if !effective}
               <span class="chip-value">…</span>
+            {:else if refused}
+              <span class="chip-value" data-refuses={row.key}
+                >cannot be read</span
+              >
+              <span class="chip-origin"
+                >{isOwn(refused, item)
+                  ? "Keeps the hosts below from connecting until it is put right"
+                  : beside(row)
+                    ? `${inheritedFrom(refused)}: not used behind a jump host`
+                    : `${inheritedFrom(refused)}: no connection until it is put right`}</span
+              >
             {:else if applied}
               <span class="chip-value">{show(applied.value)}</span>
               <span class="chip-origin"
@@ -1361,7 +1395,7 @@
         hidden={!warning && noteShown[row.key] !== true}
         data-setting-note={row.key}
       >
-        {row.note}
+        {held ? (row.noteHeld ?? row.note) : row.note}
       </p>
     {/if}
     {#each asks.filter((ask) => ask.setting === row.key) as ask (`${ask.kind}-${ask.held}`)}
@@ -1406,6 +1440,7 @@
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
     unread(row) ||
+    refusing(row) !== null ||
     asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}

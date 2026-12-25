@@ -4,7 +4,7 @@
   import SerialPortList from "./SerialPortList.svelte";
   import { pickKeyFile } from "./credentials";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { heldSetting } from "./policy.svelte";
+  import { heldOr, heldSetting } from "./policy.svelte";
   import {
     DEFAULT_SERIAL_PARAMETERS,
     type QuickConnectTarget,
@@ -129,7 +129,7 @@
             ? { kind: "key", keyFile: keyFile.trim() }
             : { kind: "agent" },
       ...through(),
-      legacyCrypto: heldLegacy?.value ?? legacyCrypto,
+      legacyCrypto: heldOr(heldLegacy, legacyCrypto),
       terminalType,
     });
   }
@@ -333,7 +333,7 @@
           name="legacy-crypto"
           type="checkbox"
           bind:checked={
-            () => heldLegacy?.value ?? legacyCrypto,
+            () => heldOr(heldLegacy, legacyCrypto),
             (value) => (legacyCrypto = value)
           }
           disabled={heldLegacy !== null}

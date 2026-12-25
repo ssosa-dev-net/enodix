@@ -719,6 +719,7 @@ pub(crate) fn open_store_unasked(data: &Path) -> Result<Opened, String> {
     if vault_missing(&vault, &record) {
         return Err(VaultError::Missing(vault.display().to_string()).to_string());
     }
+    may_use_the_keychain()?;
     if let Some(reason) = KeychainStore::unavailable() {
         return Err(format!(
             "no logins can be read: {PRODUCT} has no keychain here ({reason}), and a scheduled \
@@ -763,6 +764,7 @@ fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>
     if vault_missing(&vault, &vault_record_file(&local_folder()?)) {
         return Err(vault_is_missing(&vault));
     }
+    may_use_the_keychain().map_err(Failure::Error)?;
     // The same keychain the app uses, or none, for the same reason (#97).
     if let Some(reason) = KeychainStore::unavailable() {
         return Err(Failure::Error(format!(
@@ -770,6 +772,15 @@ fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>
         )));
     }
     Ok(Box::new(keychain(data)))
+}
+
+/// Refused where the policy requires the vault (#176), which is off here: the
+/// app turns it on.
+fn may_use_the_keychain() -> Result<(), String> {
+    match enodix_core::policy::in_force().logins_in_keychain() {
+        Ok(_permit) => Ok(()),
+        Err(why) => Err(format!("no saved login can be used: {why}")),
+    }
 }
 
 /// A login that the vault and the keychain both have, with different

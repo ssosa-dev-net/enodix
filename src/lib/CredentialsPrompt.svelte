@@ -2,6 +2,8 @@
   import type { WorkspaceRoot } from "./madeFor";
   import { onMount, untrack } from "svelte";
   import { effectiveSettings } from "./inventory.svelte";
+  import { giveKeys } from "./keys";
+  import { covered } from "./overWindow";
   import ProfileForm from "./ProfileForm.svelte";
   import type { Host } from "./workspace";
 
@@ -14,6 +16,8 @@
      * computer; null when it has none.
      */
     missingProfile: string | null;
+    /** What to say of a profile that is stored and not used now. */
+    withheld?: string;
     /**
      * Why the host's profile could not log in (its SSH agent did not
      * work), and the profile's username to start from.
@@ -29,6 +33,7 @@
     workspace,
     host,
     missingProfile,
+    withheld,
     fallback,
     onconnect,
     onprofile,
@@ -46,12 +51,17 @@
   /** Log in by hand although the host has a profile. */
   let byHand = $state(false);
   let passwordInput = $state<HTMLInputElement>();
+  let panel: HTMLElement;
 
   // After a failed agent login the terminal had focus, and the username
   // is known: start at the password. (`autofocus` cannot take focus from
-  // the terminal.)
+  // the terminal.) Nor from the host's row in the tree, where Enter asked
+  // for this form. It can come late, under a dialog opened meanwhile, which
+  // keeps the keyboard.
   onMount(() => {
+    if (covered(panel)) return;
     if (fallback) passwordInput?.focus();
+    else giveKeys(panel.querySelector("input"));
   });
 
   function submit(event: SubmitEvent) {
@@ -61,7 +71,7 @@
 </script>
 
 <main>
-  <div class="panel">
+  <div class="panel" bind:this={panel}>
     <h2>{host.name}</h2>
     <p>SSH to {host.address}:{effective.current?.port?.value ?? 22}</p>
 
@@ -89,6 +99,9 @@
           password instead.
         </p>
       {/if}
+      {#if withheld}
+        <p class="notice" role="status" data-login-withheld>{withheld}</p>
+      {/if}
       <form onsubmit={submit}>
         <label>
           Username
@@ -97,7 +110,7 @@
             name="username"
             bind:value={username}
             required
-            autofocus={!fallback}
+            autofocus={byHand}
             autocomplete="off"
             spellcheck="false"
           />
@@ -118,7 +131,7 @@
           <button type="button" onclick={oncancel}>Cancel</button>
         </div>
       </form>
-      {#if missingProfile === null && !fallback}
+      {#if missingProfile === null && !fallback && !withheld}
         <p class="hint" data-credentials-hint>
           Asked at each connection: to keep a login, name a credential profile
           in the Credential profile setting of this host's details.

@@ -4,6 +4,7 @@
   // and by a profile or secret saved where only the vault can keep it.
   // In a copy with a data folder of its own the keychain may hold logins of
   // the installed app too: they stay there unless asked for (#519).
+  import { vaultRequired } from "./policy.svelte";
   import { appName } from "./session";
   import {
     loginCount,
@@ -81,7 +82,10 @@
         ? "The vault is on, and holds the other logins of the keychain too."
         : `The vault is on, and holds the other logins of the keychain too, but for ${left} that this copy has under the same name with another value: they are still in the keychain.`;
     } catch (failure) {
-      return `The vault is on, but moving the other logins went wrong: ${vaultFailure(failure).message}. To try again, turn the vault off and on.`;
+      const again = vaultRequired()
+        ? "They are still in the keychain."
+        : "To try again, turn the vault off and on.";
+      return `The vault is on, but moving the other logins went wrong: ${vaultFailure(failure).message}. ${again}`;
     }
   }
 

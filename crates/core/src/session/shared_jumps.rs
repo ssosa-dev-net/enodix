@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use russh::client::Handle;
-use russh::keys::{PublicKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::Disconnect;
 use tokio::sync::{mpsc, watch};
 
@@ -289,6 +289,14 @@ impl JumpUse {
         self
     }
 
+    /// The console it was opened to let the job in: it took the password it
+    /// was sent, if one was (#622).
+    pub(crate) fn let_in(&self) {
+        if let Some(run) = &self.logins {
+            run.let_in();
+        }
+    }
+
     /// It is opened now by a manager whose gate is `gate`, to a workspace
     /// host if `origin` says which (#488).
     pub(super) fn log_in_through(
@@ -520,6 +528,8 @@ pub(super) struct Identity {
     /// Until when its certificate is valid, if it logged in with one
     /// (seconds since 1970).
     pub valid_until: Option<u64>,
+    /// It is an RSA key that signed the login with SHA-1 (#497).
+    pub signed_with_sha1: bool,
 }
 
 impl Identity {
@@ -527,13 +537,21 @@ impl Identity {
         Self {
             key,
             valid_until: None,
+            signed_with_sha1: false,
         }
+    }
+
+    /// The same, asked to sign with `hash`: for an RSA key, none is SHA-1.
+    pub(super) fn signing_with(mut self, hash: Option<HashAlg>) -> Self {
+        self.signed_with_sha1 = hash.is_none() && self.key.algorithm().is_rsa();
+        self
     }
 
     pub(super) fn of_certificate(certificate: &russh::keys::Certificate) -> Self {
         Self {
             key: PublicKey::from(certificate.public_key().clone()),
             valid_until: Some(certificate.valid_before()),
+            signed_with_sha1: false,
         }
     }
 }
@@ -1992,7 +2010,9 @@ impl<'a> Way<'a> {
         prompter: &Prompter,
     ) -> Result<(), OpenError> {
         let unattended = self.access.how.unattended;
-        if !unattended {
+        if self.access.of_job() {
+            prompter.job_waits_for(Some(&jump.name));
+        } else if !unattended {
             prompter.waits_for(Some(&jump.name));
         }
         // Nobody is there to hurry whoever is asked: a job waits for a
@@ -2029,7 +2049,9 @@ impl<'a> Way<'a> {
         };
         // Ends at a lock too, as any wait of a stored login does.
         let waited = prompter.user.during_anothers(asked, waiting).await;
-        if !unattended {
+        if self.access.of_job() {
+            prompter.job_waits_for(None);
+        } else if !unattended {
             prompter.waits_for(None);
         }
         let failed = match waited.ok_or(OpenError::VaultLocked)?? {
@@ -2371,6 +2393,13 @@ impl Prompter {
                 let _ = self.events.send(SessionEvent::Waiting(text));
             }
         }
+    }
+
+    /// [`Self::waits_for`] for a host of a job, whose window says it (#622):
+    /// another host of it or a tab logs in there.
+    fn job_waits_for(&self, name: Option<&str>) {
+        let text = name.map(|name| format!("the login to the jump host {name}"));
+        let _ = self.events.send(SessionEvent::Waiting(text));
     }
 }
 

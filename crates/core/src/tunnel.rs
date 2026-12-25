@@ -71,8 +71,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
-    open_first_hop_unattended, open_jump_chain_unattended, FullHops, HeldLogins, JumpConnections,
-    JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth, Unread, UnreadLimits,
+    open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
+    JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
+    SshAuth, Unread, UnreadLimits,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -81,12 +82,24 @@ pub use job::{TunnelPlanner, TunnelsWanted};
 pub use way::Way;
 
 /// How the tunnels behave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TunnelOptions {
     /// How much of a connection's output may wait for the program that
     /// reads it; more, and that connection is reset. All the connections
     /// over one chain count for [`UnreadLimits::total`].
     pub unread: UnreadLimits,
+    /// How long a proxy command that carries a connection may say nothing
+    /// once the program has ended its side, before the command is ended.
+    pub last_answer: Duration,
+}
+
+impl Default for TunnelOptions {
+    fn default() -> Self {
+        Self {
+            unread: UnreadLimits::default(),
+            last_answer: Duration::from_secs(60),
+        }
+    }
 }
 
 /// A host to tunnel to, as planned.
@@ -184,6 +197,8 @@ fn plan_those(
         };
         let proxied = host.proxy_route().is_some();
         let planned = match workspace.jump_chain(&host) {
+            // Whatever it is reached over: which way is not known (#620).
+            Err(error) if error.is_unreadable() => refused(error.to_string()),
             Ok(chain) if chain.is_empty() && !proxied => continue,
             Ok(chain)
                 if chain.is_empty() && matches!(protocol, Protocol::Telnet | Protocol::Raw) =>
@@ -250,10 +265,16 @@ fn request(
         .iter()
         .filter(|jump| jump.auth == SshAuth::Prompt);
     if let Some(jump) = asking.find(|jump| jump.owner.is_none()) {
-        return Err(format!(
-            "its jump host {} has no stored credential profile, and a tunnel cannot ask for its login",
-            jump.name
-        ));
+        return Err(match profiles.jump_login_withheld(&jump.name) {
+            Some(why) => format!(
+                "a tunnel cannot log in to its jump host {}: {why}",
+                jump.name
+            ),
+            None => format!(
+                "its jump host {} has no stored credential profile, and a tunnel cannot ask for its login",
+                jump.name
+            ),
+        });
     }
     let target = host.ssh_target(String::new(), String::new());
     let keys = known_hosts
@@ -334,6 +355,9 @@ pub enum TunnelEvent {
     ChainConnected { chain: Vec<String> },
     /// A chain could not be connected.
     ChainFailed { chain: Vec<String>, reason: String },
+    /// A login to a jump host worked, but a coming release refuses it: what
+    /// the user has to know (#497). Said once, as the tunnels open.
+    LoginWarning { warning: String },
     /// A connection to `host` could not be carried through, or broke. The
     /// reason starts `port <n>: ` when it was to another port than SSH's.
     Failed { host: HostId, reason: String },
@@ -346,6 +370,7 @@ impl fmt::Display for TunnelEvent {
             Self::ChainFailed { chain, reason } => {
                 write!(f, "cannot connect through {}: {reason}", chain.join(" > "))
             }
+            Self::LoginWarning { warning } => f.write_str(warning),
             Self::Failed { host, reason } => write!(f, "{host}: {reason}"),
         }
     }
@@ -536,20 +561,29 @@ impl Tunnels {
         for (key, chain) in chains.iter().filter(|(_, chain)| !chain.names.is_empty()) {
             let (key, chain, known_hosts) = (key.clone(), chain.clone(), known_hosts.clone());
             attempts.spawn(async move {
-                let failure = match chain.connect(&known_hosts).await {
+                let (failure, warnings) = match chain.connect(&known_hosts).await {
                     Ok(connections) => {
+                        let warnings =
+                            NegotiatedAlgorithms::login_warnings(&connections.algorithms());
                         *chain.connected.lock().await = Some(Arc::new(connections));
-                        None
+                        (None, warnings)
                     }
-                    Err(reason) => Some(reason),
+                    Err(reason) => (Some(reason), Vec::new()),
                 };
-                (key, failure)
+                (key, failure, warnings)
             });
         }
         let mut failures: HashMap<Vec<String>, Option<String>> = HashMap::new();
+        // Chains may share a jump host: it is named once.
+        let mut said = BTreeSet::new();
         while let Some(attempt) = attempts.join_next().await {
-            let (key, failure) = attempt.map_err(io::Error::other)?;
+            let (key, failure, warnings) = attempt.map_err(io::Error::other)?;
             failures.insert(key, failure);
+            for warning in warnings {
+                if said.insert(warning.clone()) {
+                    report(TunnelEvent::LoginWarning { warning });
+                }
+            }
         }
 
         let mut status = Vec::with_capacity(plan.hosts.len());
@@ -739,7 +773,7 @@ async fn carry(
         );
         let opening = async { opening.await.map_err(|error| error.to_string()) };
         let device = chain.unless_locked(opening).await?;
-        return pump_socket(socket, device).await;
+        return pump_socket(socket, device, options.last_answer).await;
     }
     let mut full = FullHops::default();
     let (connections, channel) = loop {
@@ -784,41 +818,95 @@ fn ended_whole(socket: &TcpStream) {
 }
 
 /// Moves bytes both ways between `socket` and the device's connection
-/// `device` (through a proxy, or a proxy command's) until both sides end.
-/// If that is cut off before the device ended its side, `socket` is reset;
-/// but a proxy command that dies looks like a device that ended.
-async fn pump_socket<D>(mut socket: TcpStream, device: D) -> Result<(), String>
-where
-    D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
+/// `device` (through a proxy, or a proxy command's) until both sides end;
+/// each may end first. If that is cut off before the device ended its side,
+/// or the proxy command failed, `socket` is reset. Once the program has
+/// ended its side, a proxy command that says nothing for `last_answer` is
+/// ended: not every one ends with its input (#613).
+async fn pump_socket(
+    mut socket: TcpStream,
+    mut device: Carried,
+    last_answer: Duration,
+) -> Result<(), String> {
     let _ = socket.set_nodelay(true);
     reset_if_cut_off(&socket);
+    device.ends_by_halves();
+    let command = device.ending();
     let (mut from_client, mut to_client) = socket.split();
     let (mut from_device, mut to_device) = tokio::io::split(device);
+    let (all_sent, is_all_sent) = watch::channel(false);
+    // Until the program has all the device sent. Either ends with an error
+    // once the whole is over: its reason, or none if there is nothing to
+    // report.
     let writing = async {
-        tokio::io::copy(&mut from_device, &mut to_client).await?;
+        let mut buffer = vec![0; 32 * 1024];
+        loop {
+            let silent = async {
+                // The sender is there as long as this is.
+                let _ = is_all_sent.clone().wait_for(|sent| *sent).await;
+                tokio::time::sleep(last_answer).await;
+            };
+            let read = tokio::select! {
+                read = from_device.read(&mut buffer) => read.map_err(broken)?,
+                () = silent, if command.is_some() => return Err(None),
+            };
+            if read == 0 {
+                break;
+            }
+            // The program going away is nothing to report.
+            to_client
+                .write_all(&buffer[..read])
+                .await
+                .map_err(|_| None)?;
+        }
+        if let Some(command) = &command {
+            if let Some(how) = command.failure().await {
+                return Err(Some(format!(
+                    "the proxy command failed ({how}), so the program's connection was reset"
+                )));
+            }
+        }
         ended_whole(to_client.as_ref());
-        to_client.shutdown().await?;
+        to_client.shutdown().await.map_err(|_| None)
+    };
+    // Until the program has sent all it had, or a command takes no more:
+    // what that means, the end of its output says. A socket that takes no
+    // more is broken, and must be said so here: an error is told once, so
+    // a read after it can look like an ordinary end.
+    let sending = async {
+        let mut buffer = vec![0; 32 * 1024];
+        loop {
+            let read = from_client.read(&mut buffer).await.map_err(|_| None)?;
+            let sent = async {
+                if read == 0 {
+                    return to_device.shutdown().await;
+                }
+                to_device.write_all(&buffer[..read]).await?;
+                to_device.flush().await
+            };
+            match sent.await {
+                Err(error) if command.is_none() => return Err(broken(error)),
+                Ok(()) if read > 0 => {}
+                _ => break,
+            }
+        }
+        all_sent.send_replace(true);
         Ok(())
     };
-    let sending = async {
-        tokio::io::copy(&mut from_client, &mut to_device).await?;
-        to_device.shutdown().await
-    };
     match tokio::try_join!(writing, sending) {
-        Ok(_) => Ok(()),
-        // The program going away is nothing to report.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::BrokenPipe
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(format!("the connection broke: {error}")),
+        Ok(_) | Err(None) => Ok(()),
+        Err(Some(reason)) => Err(reason),
+    }
+}
+
+/// What to report of a device's connection that broke: nothing if it was
+/// reset, as many devices end theirs once the program has gone.
+fn broken(error: io::Error) -> Option<String> {
+    match error.kind() {
+        io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => None,
+        _ => Some(format!("the connection broke: {error}")),
     }
 }
 

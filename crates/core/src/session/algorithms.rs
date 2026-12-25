@@ -213,6 +213,13 @@ const MODERN_KEX: &[kex::Name] = &[
 
 const LEGACY_KEX: &[kex::Name] = &[kex::DH_G14_SHA1, kex::DH_GEX_SHA1, kex::DH_G1_SHA1];
 
+/// The key exchanges left out when a session connects again because the
+/// device's group exchange sent too small a group (#130): the group
+/// exchange, and the fixed group of 1024 bits, which is as small. Every
+/// other fixed group has at least 2048 bits.
+const NOT_AFTER_A_SMALL_GROUP: &[kex::Name] =
+    &[kex::DH_GEX_SHA256, kex::DH_GEX_SHA1, kex::DH_G1_SHA1];
+
 /// Not algorithms: what the client supports (extension negotiation,
 /// OpenSSH's strict key exchange). Always offered, after the key exchanges.
 const KEX_EXTENSIONS: &[kex::Name] = &[
@@ -322,6 +329,31 @@ fn group_sizes(legacy_crypto: bool) -> GexParams {
     GexParams::new(LEGACY_GROUP_MIN, LEGACY_GROUP_PREFERRED, max).unwrap_or_default()
 }
 
+/// Takes the group exchange out of what a session offers, and the fixed
+/// group that is too small: for connecting again after
+/// [`NegotiationFailure::reached_without_group_exchange`]. Nothing is
+/// added.
+pub(super) fn leave_out_group_exchange(preferred: &mut Preferred) {
+    preferred.kex = preferred
+        .kex
+        .iter()
+        .filter(|name| !NOT_AFTER_A_SMALL_GROUP.contains(name))
+        .copied()
+        .collect::<Vec<_>>()
+        .into();
+}
+
+/// The key exchange a session and a device that offers `theirs` agree on
+/// once the group exchange is left out ([`leave_out_group_exchange`]).
+fn without_group_exchange(legacy_crypto: bool, theirs: &[String]) -> Option<String> {
+    let mut preferred = lists(legacy_crypto);
+    leave_out_group_exchange(&mut preferred);
+    offered(&preferred)
+        .key_exchange
+        .into_iter()
+        .find(|name| theirs.contains(name))
+}
+
 /// Whether a session takes a group of `size` bits.
 fn takes_group(legacy_crypto: bool, size: usize) -> bool {
     let sizes = group_sizes(legacy_crypto);
@@ -357,7 +389,11 @@ pub(super) fn prefer_stored_key_types(preferred: &mut Preferred, stored: &[Publi
 /// modern ones only with the legacy-crypto switch off, and then the
 /// [`LEGACY_ALGORITHMS`] with it on. What a policy says (#176) is not in it.
 pub fn offered_algorithms(legacy_crypto: bool) -> AlgorithmLists {
-    let preferred = lists(legacy_crypto);
+    offered(&lists(legacy_crypto))
+}
+
+/// The names of the algorithms in `preferred`.
+fn offered(preferred: &Preferred) -> AlgorithmLists {
     AlgorithmLists {
         key_exchange: preferred
             .kex
@@ -452,9 +488,30 @@ impl NegotiationFailure {
     /// not supported); `None` if the switch makes every kind work.
     pub fn unsupported_even_with_legacy_crypto(&self) -> Option<AlgorithmKind> {
         if let Some(size) = self.refused_group_bits() {
-            return (!takes_group(true, size)).then_some(AlgorithmKind::KeyExchange);
+            let reached = takes_group(true, size) || self.fixed_group_instead(true).is_some();
+            return (!reached).then_some(AlgorithmKind::KeyExchange);
         }
         first_mismatch(&offered_algorithms(true), &self.offered)
+    }
+
+    /// The fixed group a session agrees on with the device when it connects
+    /// again without the group exchange (#130), with the legacy-crypto
+    /// switch as given; `None` when the device offers none the session
+    /// takes, or the failure is not a group that was too small.
+    fn fixed_group_instead(&self, legacy_crypto: bool) -> Option<String> {
+        let size = self.refused_group_bits()?;
+        if size >= group_sizes(self.legacy_crypto).min_group_size() {
+            return None;
+        }
+        without_group_exchange(legacy_crypto, &self.offered.key_exchange)
+    }
+
+    /// Whether connecting again without the group exchange, with the same
+    /// settings, would reach the device (#130): it sent too small a group,
+    /// and offers a fixed one of at least 2048 bits that this session
+    /// offers too.
+    pub(super) fn reached_without_group_exchange(&self) -> bool {
+        self.fixed_group_instead(self.legacy_crypto).is_some()
     }
 
     /// Whether turning the legacy-crypto switch on would let the session
@@ -525,11 +582,13 @@ impl NegotiationFailure {
                 ""
             })
         } else if self.legacy_crypto_would_help() {
-            write!(
-                f,
-                "; turning on legacy crypto for this host would help (it takes groups of \
-                 {LEGACY_GROUP_MIN} bits)"
-            )
+            f.write_str("; turning on legacy crypto for this host would help (")?;
+            match self.fixed_group_instead(true) {
+                Some(fixed) if !takes_group(true, size) => {
+                    write!(f, "it connects with {fixed} instead)")
+                }
+                _ => write!(f, "it takes groups of {LEGACY_GROUP_MIN} bits)"),
+            }
         } else if self.legacy_crypto {
             f.write_str(", even with legacy crypto on")
         } else {
@@ -589,9 +648,70 @@ pub struct NegotiatedAlgorithms {
     /// The outdated algorithms among these ([`LEGACY_ALGORITHMS`]); empty
     /// when the connection is modern throughout.
     pub legacy: Vec<String>,
+    /// Set when an RSA key signed the login with SHA-1 (`ssh-rsa`), as the
+    /// server did not say that it accepts SHA-2 (#497).
+    pub sha1_login: Option<Sha1Login>,
+}
+
+/// What becomes of a login that an RSA key signed with SHA-1 (#497). Every
+/// one still works, whatever the legacy-crypto switch and the policy say;
+/// the release after the one that first warns refuses it with the switch
+/// off, as it does an `ssh-rsa` host key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sha1Login {
+    /// The switch is on: it goes on working.
+    Allowed,
+    /// The switch is off: it will need it.
+    NeedsLegacyCrypto,
+    /// The policy allows no outdated algorithms: it will be refused.
+    NotAllowed,
+}
+
+impl Sha1Login {
+    pub(super) fn under(legacy_crypto: LegacyCrypto) -> Self {
+        if legacy_crypto.is_on() {
+            Self::Allowed
+        } else if legacy_crypto.is_forbidden() {
+            Self::NotAllowed
+        } else {
+            Self::NeedsLegacyCrypto
+        }
+    }
 }
 
 impl NegotiatedAlgorithms {
+    /// What the user is told about a login by an RSA key that a coming
+    /// release refuses; `None` when there is nothing to do.
+    pub fn sha1_login_warning(&self) -> Option<String> {
+        let what_to_do = match self.sha1_login? {
+            Sha1Login::Allowed => return None,
+            Sha1Login::NeedsLegacyCrypto => {
+                "unless Legacy crypto is on for it. Turn that on, or use an Ed25519 or ECDSA key"
+            }
+            Sha1Login::NotAllowed => {
+                "because your organisation does not allow outdated algorithms. Use an Ed25519 or \
+                 ECDSA key"
+            }
+        };
+        let server = match &self.jump_host {
+            // It is shown in terminals, which a shared workspace's file name
+            // must not drive.
+            Some(name) => format!("the jump host {}", name.replace(char::is_control, " ")),
+            None => "this device".to_owned(),
+        };
+        Some(format!(
+            "{server} did not say that it accepts SHA-2 signatures, so your RSA key logged in \
+             with an outdated SHA-1 one. A coming release will refuse this login {what_to_do}"
+        ))
+    }
+
+    /// [`Self::sha1_login_warning`] of each of a connection's hops, for who
+    /// connects with nobody there to read it.
+    pub(crate) fn login_warnings(hops: &[Self]) -> Vec<String> {
+        hops.iter().filter_map(Self::sha1_login_warning).collect()
+    }
+
     pub(super) fn from_names(jump_host: Option<String>, names: &russh::Names) -> Self {
         let client_mac = names.client_mac.as_ref();
         let server_mac = names.server_mac.as_ref();
@@ -620,6 +740,7 @@ impl NegotiatedAlgorithms {
             cipher: names.cipher.as_ref().to_owned(),
             mac,
             legacy,
+            sha1_login: None,
         }
     }
 }

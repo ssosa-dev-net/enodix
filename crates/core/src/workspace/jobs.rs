@@ -29,7 +29,7 @@
 //! host is gone still loads, and says so when it is run (see
 //! [`crate::job::saved_job_problem`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_norway::{Mapping, Value};
@@ -146,6 +146,7 @@ fn kept_answers(answers: &BTreeMap<String, String>) -> BTreeMap<String, String> 
 /// message for each one defined badly (it is left out).
 pub(super) fn load(document: &Mapping) -> (Vec<SavedJob>, Vec<String>) {
     let mut jobs: Vec<SavedJob> = Vec::new();
+    let mut seen = HashSet::new();
     let mut errors = Vec::new();
     for (key, definition) in document {
         let Some(name) = scalar_text(key) else {
@@ -154,7 +155,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<SavedJob>, Vec<String>) {
         };
         let name = name.trim();
         match parse(name, definition).and_then(|job| clean(&job)) {
-            Ok(job) if jobs.iter().any(|seen| same(&seen.name, &job.name)) => {
+            Ok(job) if !seen.insert(crate::names::trimmed_key(&job.name)) => {
                 errors.push(format!("saved job `{name}` is defined twice"));
             }
             Ok(job) => jobs.push(job),

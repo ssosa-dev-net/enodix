@@ -3,6 +3,7 @@
   // transfers running or text not saved are asked about first (#538).
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     /** The layout's name; null: the one of the last run. */
@@ -21,20 +22,11 @@
 
   // Enter by reflex keeps the tabs.
   onMount(() => cancel.focus());
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
 </script>
-
-<svelte:window {onkeydown} />
 
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-layout-title"
@@ -78,8 +70,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    /* Under the questions asked on quitting, which can come meanwhile. */
-    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

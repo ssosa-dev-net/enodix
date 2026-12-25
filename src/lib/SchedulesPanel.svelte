@@ -13,6 +13,8 @@
   import type { StoredRun } from "./jobs";
   import { inventory, workspaceHere } from "./inventory.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
+  import { onlyTheVault } from "./policy.svelte";
+  import { profiles } from "./profiles.svelte";
   import { openRunTab } from "./views";
   import { scheduleNotice } from "./scheduleNotice.svelte";
   import {
@@ -86,6 +88,9 @@
 
   $effect(() => {
     void scheduleNotice.revision;
+    // Whether a scheduled run has logins goes by both.
+    void profiles.vault;
+    void onlyTheVault();
     if (!inventory.workspace?.root) {
       view = null;
       return;
@@ -312,9 +317,14 @@
       {/if}
       {#if view?.vault && !view.refused}
         <p class="warning" data-schedules-vault>
-          Your logins are in the vault, and nobody is there to unlock it when a
-          schedule runs, so each scheduled run is kept as not run (vault
-          locked). Schedules need the logins in the system keychain.
+          {#if onlyTheVault()}
+            {onlyTheVault()}, and nobody is there to unlock it when a schedule
+            runs, so each scheduled run is kept as not run.
+          {:else}
+            Your logins are in the vault, and nobody is there to unlock it when
+            a schedule runs, so each scheduled run is kept as not run (vault
+            locked). Schedules need the logins in the system keychain.
+          {/if}
         </p>
       {/if}
 

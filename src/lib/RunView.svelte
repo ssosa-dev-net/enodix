@@ -34,6 +34,7 @@
     openJob,
     workspaceHere,
   } from "./inventory.svelte";
+  import LoginWarnings from "./LoginWarnings.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -413,6 +414,12 @@
           {gitOutcomeText(run.git_store)}
         </p>
       {/if}
+      <LoginWarnings
+        hosts={run.hosts.map(({ id, name, login_warnings }) => ({
+          name,
+          warnings: live?.loginWarnings[id] ?? login_warnings,
+        }))}
+      />
       {#if run.cancel_reason}
         <!-- Not cancelled by the user (#124). -->
         <p class="note" data-run-cancel-reason>
@@ -580,6 +587,11 @@
                 class="reason"
                 class:quiet={state.kind === "notTried"}
                 data-run-reason>{stateReason(state)}</span
+              >
+            {/if}
+            {#if live?.waits[entry.id]}
+              <span class="reason quiet" data-run-waits
+                >waits for {live.waits[entry.id]}</span
               >
             {/if}
             {#if entry.destination}

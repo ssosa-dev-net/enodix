@@ -849,6 +849,17 @@ fn shared_id(flavor: Flavor, device: &str, hosts: &[HostId]) -> String {
     )
 }
 
+/// What [`shared_ids`] goes by: the device `host` is in each system it was
+/// synced from, with the system.
+pub(crate) fn synced_as(host: &Host) -> Vec<(&str, String)> {
+    let devices = Flavor::ALL.into_iter().map(|flavor| {
+        let device = marker_of(host, flavor.marker())?;
+        Some((device, host.synced_from(flavor.record())?))
+    });
+    // Which system's, by its place.
+    devices.map(Option::unwrap_or_default).collect()
+}
+
 /// The hosts below `tree` that carry the id of one device of one system, a
 /// problem for each such device: a sync writes none of them. Only hosts
 /// whose record names the same system count: without one, equal ids can be

@@ -182,8 +182,8 @@ export function lockVault() {
 }
 
 /** Calls `handle` with the vault's status each time it is locked or
- * unlocked, in any window (#96), or another copy of the app turned it on or
- * off (#520). Resolves to what stops it. */
+ * unlocked, turned on or off, in any window (#96) or by another copy of the
+ * app (#520). Resolves to what stops it. */
 export function onVaultChanged(handle: (status: VaultStatus) => void) {
   return listen<VaultStatus>("vault-changed", (event) => handle(event.payload));
 }

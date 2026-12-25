@@ -7,6 +7,7 @@
   // (Cancel or Close, Cancel focused).
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     /** The names of its sessions that are connecting or connected. */
@@ -58,23 +59,14 @@
     ).focus(),
   );
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
-
   const count = $derived(
     live.length === 1 ? "1 session" : `${live.length} sessions`,
   );
 </script>
 
-<svelte:window {onkeydown} />
-
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-close-window-title"
@@ -129,7 +121,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

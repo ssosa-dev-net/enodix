@@ -32,6 +32,14 @@ pub(crate) fn same_trimmed_name(a: &str, b: &str) -> bool {
     same_name(a.trim(), b.trim())
 }
 
+/// What a set or a map holds `name` by where names are the same as
+/// [`same_trimmed_name`] says: two of them are when these are equal.
+/// Looking a name up this way takes no longer in a long list, where
+/// comparing it with every entry takes quadratic time for the whole list.
+pub(crate) fn trimmed_key(name: &str) -> String {
+    folded(name.trim())
+}
+
 /// `name`, or `stem (n).ext` past the first.
 pub(crate) fn numbered(name: &str, copy: u32) -> String {
     if copy == 1 {

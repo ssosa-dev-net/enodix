@@ -8004,9 +8004,13 @@ async function snippets({
   // The command guard (#120): a snippet with a line that takes a device
   // down asks first, naming the line, with Cancel focused (the host is not
   // marked production: the preference asks, on by default). Cancelled,
-  // nothing is sent.
-  writeFileSync(file, "Guard check: |\n  guard-not-sent\n  reload\n");
-  writeFileSync(hostFile, `${hostText}buttons: [guard check]\n`);
+  // nothing is sent. The IOS line that replaces a trunk's VLAN list says
+  // what it does (#541).
+  writeFileSync(
+    file,
+    "Guard check: |\n  guard-not-sent\n  reload\n  sw tr al vl 10\n",
+  );
+  writeFileSync(hostFile, `${hostText}platform: ios\nbuttons: [guard check]\n`);
   await until("the guard check button", () =>
     exists(`${bar} [data-button="guard check"]`),
   );
@@ -8018,11 +8022,18 @@ async function snippets({
       return line && {
         count: card.querySelector("[data-guarded]").dataset.guarded,
         line: line.querySelector("code").textContent,
+        note:
+          card
+            .querySelector("[data-guarded-line='3'] [data-guarded-note]")
+            ?.textContent.includes("replaces the list of allowed VLANs") ?? false,
         focused: document.activeElement?.dataset.paste ?? null,
       };
     })()`),
   );
-  if (json(guarded) !== json({ count: "1", line: "reload", focused: "cancel" }))
+  if (
+    json(guarded) !==
+    json({ count: "2", line: "reload", note: true, focused: "cancel" })
+  )
     fail(`the guarded line was shown as ${json(guarded)}`);
   await screenshot("guarded-paste");
   await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
@@ -8034,7 +8045,7 @@ async function snippets({
   if ((await screen()).includes("guard-not-sent"))
     fail("a cancelled guarded paste sent a line");
   step(
-    "a snippet with reload asked first, naming the line, and Cancel sent nothing",
+    "a snippet with reload and a replaced VLAN list asked first, naming the lines, and Cancel sent nothing",
   );
 
   writeFileSync(hostFile, hostText);
@@ -13133,6 +13144,104 @@ async function jobs({
       "the RefusedJobs folder gone",
       async () => !(await exists(refusedRow)),
     );
+
+    // Two consoles that take the password and say nothing: the second host
+    // waits for the first and names it, and is not sent the password once
+    // the job is cancelled (#622).
+    let passwords = 0;
+    const quietConsole = createTcpServer((socket) => {
+      let lines = 0;
+      socket.on("error", () => {});
+      socket.on("data", (data) => {
+        // Telnet's own bytes hold no carriage return.
+        for (const byte of data) {
+          if (byte !== 13) continue;
+          lines += 1;
+          if (lines === 1) socket.write("\r\nPassword: ");
+          if (lines === 2) passwords += 1;
+        }
+      });
+      socket.write("\r\nUsername: ");
+    });
+    await new Promise((resolve) =>
+      quietConsole.listen(0, "127.0.0.1", resolve),
+    );
+    const quietPort = quietConsole.address().port;
+    connections.allow(quietPort);
+    const quietFolder = join(workspace, "QuietJobs");
+    mkdirSync(quietFolder, { recursive: true });
+    writeFileSync(
+      join(quietFolder, "_folder.yaml"),
+      `platform: frr\ncredential_profile: jobs-refused\nport: ${quietPort}\n`,
+    );
+    for (const name of ["quiet-1", "quiet-2"])
+      writeFileSync(
+        join(quietFolder, `${name}.yaml`),
+        "address: 127.0.0.1\nprotocol: telnet\nanswer_login: true\n",
+      );
+    const quietRow = 'nav button[data-item=folder][data-path="QuietJobs"]';
+    await until("the QuietJobs folder in the tree", () => exists(quietRow));
+    await sendWaitingLogins(evaluate, "the QuietJobs hosts");
+    await clickOn(quietRow);
+    await showDetails(evaluate);
+    await until("the QuietJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the QuietJobs folder's run-snippet tab", () =>
+      atStep("snippet"),
+    );
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the quiet job's pre-flight", () => atStep("preflight"));
+    await clickOn(`${dialog} [data-job=start]`);
+    const quietRows = () =>
+      evaluate(
+        `[...document.querySelectorAll("${dialog} [data-job-result]")].map((r) => ({ id: r.dataset.jobResult, state: r.dataset.hostState, waits: r.querySelector("[data-job-waits]")?.textContent ?? null }))`,
+      );
+    const waiting = await until(
+      "a host that names the one it waits for",
+      async () => {
+        const rows = await quietRows();
+        return passwords > 0 && rows.some(({ waits }) => waits) ? rows : null;
+      },
+    );
+    const waits = waiting.filter((row) => row.waits);
+    const trying = waiting.find((row) => !row.waits);
+    const tryingName = trying?.id.replace(/^QuietJobs\/|\.yaml$/g, "");
+    if (
+      waiting.length !== 2 ||
+      waits.length !== 1 ||
+      waits[0].waits !== `waits for ${tryingName} to accept the same password`
+    )
+      fail(`the hosts of a job that wait for a login: ${json(waiting)}`);
+    await screenshot("job-waits");
+    await clickOn(`${dialog} [data-job=cancel]`);
+    await until("the quiet job cancelled", () =>
+      exists(`${dialog} [data-job-progress][data-finished]`),
+    );
+    // What was on its way arrives.
+    await sleep(1000);
+    const quieted = await quietRows();
+    if (
+      passwords !== 1 ||
+      quieted.some(({ state, waits }) => state !== "cancelled" || waits)
+    )
+      fail(`${passwords} passwords, and after Cancel ${json(quieted)}`);
+    step(
+      "a host of a job named the one whose login it waited for, and was not sent the password after Cancel (#622)",
+    );
+    await clickOn(`${dialog} [data-job=close]`);
+    await until(
+      "the quiet job's tab closed",
+      async () => !(await exists(dialog)),
+    );
+    quietConsole.close();
+    rmSync(quietFolder, { recursive: true, force: true });
+    await until(
+      "the QuietJobs folder gone",
+      async () => !(await exists(quietRow)),
+    );
   } finally {
     rmSync(backupHostFile, { force: true });
     rmSync(renamedHostFile, { force: true });
@@ -14176,6 +14285,24 @@ async function keptLayouts({
     // Saved from the palette, under a name.
     await runPalette("layout-save", "layout");
     await until("the name asked", () => exists("[data-save-layout]"));
+    // Closing the window (as Alt+F4 does: the Close button is behind) asks
+    // over it (#628). Escape answers that alone, and the name has the
+    // keyboard again.
+    await windowCommand(evaluate, "close");
+    await until("the quit question over the name", () =>
+      exists("[data-confirm-quit]"),
+    );
+    await reachable(evaluate, "[data-quit=cancel]");
+    await pressKey(evaluate, "Escape");
+    await until(
+      "the quit question gone",
+      async () => !(await exists("[data-confirm-quit]")),
+    );
+    await until("the name with the keyboard again", () =>
+      evaluate(
+        `document.activeElement?.matches("[data-save-layout] [name=layout-name]")`,
+      ),
+    );
     // Filling the form submits it.
     await fillForm({ "layout-name": name }, "[data-save-layout] form");
     await until(
@@ -16889,6 +17016,47 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     );
     await clickOn(`${dialog} [data-job=dismiss]`);
     await until("the job tab closed", async () => !(await exists(dialog)));
+
+    // A jump host that cannot be read (#620): the host is not offered to
+    // connect to, around it. A misspelt key is named as a problem.
+    writeFileSync(
+      join(folder, "_folder.yaml"),
+      "jump_host: [jobs-r1.yaml]\nenviroment: lab\n",
+    );
+    await until("the unreadable jump host and the misspelt key", async () => {
+      const view = await invokeShell(evaluate, "workspace_current");
+      const said = view.problems
+        .filter((each) => each.file === "TwoJobs/_folder.yaml")
+        .map((each) => each.message);
+      return (
+        said.some((message) => message.includes("`jump_host`")) &&
+        said.some((message) => message.includes("if `environment` was meant"))
+      );
+    });
+    await showSideView(evaluate, "hosts");
+    await expandFolder(
+      evaluate,
+      'nav button[data-item=folder][data-path="TwoJobs"]',
+    );
+    await until("the lab host's row", () =>
+      exists(`nav [data-host="${labHost}"]`),
+    );
+    await clickOn(`nav [data-host="${labHost}"]`);
+    await showDetails(evaluate);
+    await until("the jump host said to be unreadable", () =>
+      exists('.side [data-details-unreadable="jump host"]'),
+    );
+    if (
+      !(await evaluate(
+        `document.querySelector(".side [data-connect=default]").disabled`,
+      ))
+    ) {
+      fail("a host whose jump host cannot be read can be connected to");
+    }
+    await screenshot("unreadable-jump-host");
+    step(
+      "a host whose jump host cannot be read is not connected to, and a misspelt key is named",
+    );
   } finally {
     rmSync(folder, { recursive: true, force: true });
     if (savedSnippets === null) rmSync(snippetsFile, { force: true });
@@ -21254,7 +21422,9 @@ async function legacyCrypto({
  * An administrator's policy (#176): while its file says so, outdated
  * algorithms and the update check are locked in the window, a host that
  * turns Legacy crypto on fails to negotiate and is offered no way round, and
- * a mistake in the file stays on screen. The file is gone again, and nothing
+ * a mistake in the file stays on screen. While it requires session logs, a
+ * session whose log cannot be written does not start; while it requires the
+ * vault, which is off, a card asks for it. The file is gone again, and nothing
  * locked, before the next step.
  */
 async function organisationPolicy({
@@ -21274,11 +21444,17 @@ async function organisationPolicy({
     );
   const hostRow = 'nav [data-host="Lab/policy-switch.yaml"]';
   const hostFile = join(workspace, "Lab", "policy-switch.yaml");
-  const hostText = `name: policy-switch\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\nlegacy_crypto: true\n`;
+  const hostText = `name: policy-switch\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\nlegacy_crypto: true\nlogging: false\n`;
   const legacy = `${HOST_EDITOR} [name=setting-legacy_crypto]`;
   const legacyHeld = `${HOST_EDITOR} [data-setting=legacy_crypto] [data-held=legacy_crypto]`;
+  const logging = `${HOST_EDITOR} [name=setting-logging]`;
+  const loggingHeld = `${HOST_EDITOR} [data-setting=logging] [data-held=session_logs]`;
   const checkBox = "[name=preference-check-for-updates]";
+  const logFolderField = "[name=preference-log-folder]";
   const notice = "[data-policy-notice]";
+  // A file where the policy's log folder would be, so that no log can be
+  // written there.
+  const logFolder = join(userData, "policy-logs");
   const report = async () => (await invokeShell(evaluate, "policy_get")).report;
 
   if ((await report()).set) {
@@ -21378,6 +21554,110 @@ async function organisationPolicy({
     await showHost();
     step("the preferences listed the policy and locked the update check");
 
+    // Session logs required: locked too, and no session without one.
+    writeFileSync(logFolder, "");
+    writeFileSync(
+      policyFile,
+      `session_logs: required\nlog_folder: '${logFolder}'\n`,
+    );
+    await until(
+      "Logging locked in the host's settings",
+      async () =>
+        (await disabled(logging)) === true &&
+        (await exists(`${loggingHeld}[data-held-overrides]`)),
+    );
+    const required = await text(loggingHeld);
+    if (!required.includes("your organisation requires it")) {
+      fail(`the locked Logging says: ${required}`);
+    }
+    await screenshot("policy-logging-setting");
+    await closeHostEditor(evaluate);
+    await doubleClick(hostRow);
+    await until("the login prompt while logs are required", async () =>
+      (await exists("main input[name=password]"))
+        ? (await text("main")).includes(`127.0.0.1:${OLD_DEVICE_PORT}`)
+        : false,
+    );
+    await fillForm({ username: USERNAME, password: PASSWORD }, "main form");
+    const ended = `${SHOWN_SESSION} [data-session-ended]`;
+    await until("the session refused for its log", () => exists(ended));
+    const refused = await text(ended);
+    if (
+      !refused.includes("your organisation requires a log of every session") ||
+      !(await exists(`${ended} [data-session-advice]`))
+    ) {
+      fail(`the session without a log says: ${refused}`);
+    }
+    await screenshot("policy-session-not-logged");
+    await click("New connection");
+    step(
+      "with session logs required, a session that cannot have one is refused",
+    );
+
+    // Preferences say where the logs go, and lock that.
+    await openPreferences(evaluate);
+    await until("the policy's log folder in the preferences", async () =>
+      (await exists(`${PREFERENCES} [data-policy-setting=log_folder]`))
+        ? (
+            await text(
+              `${PREFERENCES} [data-policy-setting=log_folder] [data-policy-value]`,
+            )
+          ).includes(logFolder)
+        : false,
+    );
+    if (
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=session_logs][data-policy-rule=required]`,
+      )) ||
+      (await disabled(logFolderField)) !== true ||
+      (await disabled("[data-log-folder-browse]")) !== true ||
+      !(await exists(`${PREFERENCES} [data-held=log_folder]`))
+    ) {
+      fail("the log folder is not locked in the preferences");
+    }
+    await screenshot("policy-log-folder");
+    await closePreferences(evaluate);
+    step("the preferences listed the policy's log folder and locked it");
+
+    // The vault required while it is off: a card leads to where it is turned
+    // on, and what the policy says of its locks is shown there.
+    writeFileSync(
+      policyFile,
+      "vault: required\nvault_lock_minutes: 15\nvault_lock_with_computer: required\n",
+    );
+    const vaultCard = "[data-vault-notice=required]";
+    await until("the card for the vault the policy requires", () =>
+      exists(vaultCard),
+    );
+    const asked = await text(vaultCard);
+    if (!asked.includes("Your organisation requires the vault")) {
+      fail(`the card for the required vault says: ${asked}`);
+    }
+    await screenshot("policy-vault-card");
+    await mouseClick(evaluate, `${vaultCard} button[data-vault-notice=open]`);
+    await until("the required vault in the preferences", () =>
+      exists(`${PREFERENCES} [data-vault-status=off] [data-held=vault]`),
+    );
+    // Its locks are shown among its settings once it is on; until then the
+    // policy's part lists them.
+    const minutes = `${PREFERENCES} [data-policy-setting=vault_lock_minutes] [data-policy-value]`;
+    if (
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=vault][data-policy-rule=required]`,
+      )) ||
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=vault_lock_with_computer][data-policy-rule=required]`,
+      )) ||
+      !(await exists(minutes)) ||
+      !(await text(minutes)).includes("15")
+    ) {
+      fail("the preferences do not list the policy's rules for the vault");
+    }
+    await screenshot("policy-vault-preferences");
+    await closePreferences(evaluate);
+    await showHost();
+    step("a policy that requires the vault asks for it, and leads to it");
+
     // A mistake: a notice that stays, and the other rules go on.
     writeFileSync(
       policyFile,
@@ -21405,6 +21685,7 @@ async function organisationPolicy({
   } finally {
     // With its folder: a copy that starts later finds neither.
     rmSync(dirname(policyFile), { recursive: true, force: true });
+    rmSync(logFolder, { force: true });
   }
 
   await until(
@@ -21412,7 +21693,8 @@ async function organisationPolicy({
     async () =>
       !(await report()).set &&
       !(await exists(notice)) &&
-      (await disabled(legacy)) === false,
+      (await disabled(legacy)) === false &&
+      (await disabled(logging)) === false,
   );
   await closeHostEditor(evaluate);
   // The next part starts there; the editor's tab left its neighbour shown.

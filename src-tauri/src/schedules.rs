@@ -8,7 +8,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use enodix_core::credentials::VaultStatus;
 use enodix_core::inventory::Limit;
 use enodix_core::job::{JobPlan, JobTarget, Unattended};
 use enodix_core::schedule::{
@@ -105,10 +104,6 @@ fn id_and_folder(workspace: &Workspace) -> Result<(String, PathBuf), String> {
     Ok((id, workspace.root().to_path_buf()))
 }
 
-fn vault_on(shell: &Shell) -> bool {
-    shell.credentials.status() != VaultStatus::Off
-}
-
 /// The schedules of the open workspace's id, when each is next due, which
 /// folder each runs, and whether schedules can be set here. Changes
 /// nothing: a schedule set in another copy of the workspace (the same id)
@@ -124,7 +119,7 @@ pub(crate) async fn schedules_list(app: AppHandle) -> Result<SchedulesView, Stri
 fn schedules_list_now(shell: &Shell, schedules: &Schedules) -> Result<SchedulesView, String> {
     let checked = schedules.checked().clone();
     let refused = schedules.scheduling.refused().map(str::to_string);
-    let vault = vault_on(shell);
+    let vault = shell.credentials.closed_to_schedules();
     let Ok(Ok((id, root))) = read(shell, id_and_folder) else {
         return Ok(SchedulesView {
             refused,
@@ -242,7 +237,7 @@ pub(crate) async fn schedule_plan(
             target,
             digest: plan.review_digest(),
             plan,
-            vault: vault_on(&shell),
+            vault: shell.credentials.closed_to_schedules(),
         })
     })
     .await?
