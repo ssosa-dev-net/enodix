@@ -34,7 +34,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{ScheduleError, ScheduleWhen};
+use super::{DueTimes, ScheduleError, ScheduleWhen};
 
 /// The app program's argument that starts it as the relay of a scheduled
 /// run (Windows): the next argument is a [`relay_token`]; the program
@@ -320,7 +320,8 @@ pub fn unit_name(product: &str, id: &str) -> String {
 
 /// What is registered for one scheduled run, as [`RunnerSettings`] say.
 /// `id` names it, `arguments` are the headless binary's
-/// ([`super::ScheduledRun::arguments`]), `since` the day its triggers
+/// ([`super::ScheduledRun::arguments`]; a systemd service also gets `--due`,
+/// see [`DueTimes`]), `since` the day its triggers
 /// start from, and `description` what Task Scheduler shows (the schedule's
 /// name and when it runs; never in a systemd unit).
 pub(crate) fn system_task(
@@ -387,7 +388,14 @@ pub(crate) fn system_task(
         }
         Runner::Systemd { cli } => {
             let mut words = vec![systemd_word(&absolute_text(cli, false)?)?];
-            for argument in &arguments {
+            // After the command: an option, before the `--` that ends them.
+            let due = format!("--due={}", DueTimes::of(when)?);
+            for argument in arguments
+                .iter()
+                .take(1)
+                .chain([&due])
+                .chain(arguments.iter().skip(1))
+            {
                 words.push(systemd_word(argument)?);
             }
             let environment = match &settings.data_folder {

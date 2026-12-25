@@ -18,6 +18,9 @@
 //!   13:30, 18:30 and 22:30, 4 hours apart around 22:30; an N that divides
 //!   24 is every N hours exactly.
 //! - [`ScheduleWhen::next_after`]: when it is next due after a moment.
+//! - [`DueTimes`]: the same times as the headless binary is given them
+//!   (`--due`), for a run that starts long after its time not to run
+//!   ([`DueTimes::too_late`], #543).
 //! - [`ScheduledRun::arguments`]: the headless binary's arguments for one
 //!   scheduled run (never a login: the digest pins the plan, the binary
 //!   reads the logins itself).
@@ -35,12 +38,14 @@ use crate::inventory::Limit;
 use crate::job::{self, JobPlan, JobStep, JobTarget, Unattended};
 use crate::workspace::Workspace;
 
+mod due;
 mod relay;
 mod scheduling;
 mod stored;
 mod system;
 mod task;
 
+pub use due::{DueTimes, LATEST_START_MINUTES};
 pub use relay::relay;
 pub use scheduling::{
     schedule_folder, scheduling_for, NewSchedule, ReconcileFailure, Reconciled, ScheduleFolder,
@@ -236,6 +241,11 @@ pub enum ScheduleError {
     BadDigest,
     #[error("a schedule's saved job needs a name")]
     BadJob,
+    #[error(
+        "{0:?} is not when a schedule is due: one or more times (HH:MM, 24-hour) with commas \
+         between them, after the days if it is not every day (Mon,Fri 02:00)"
+    )]
+    BadDue(String),
 }
 
 impl ScheduleWhen {

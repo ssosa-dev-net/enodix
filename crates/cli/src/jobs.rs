@@ -53,7 +53,7 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::preferences::Preferences;
-use enodix_core::schedule::{self, MOST_NAME_CHARACTERS};
+use enodix_core::schedule::{self, DueTimes, ScheduleError, MOST_NAME_CHARACTERS};
 use enodix_core::session::{LoginMethods, SessionManager};
 use enodix_core::workspace::{HostId, Workspace, JOBS_FILE};
 use serde::Serialize;
@@ -77,8 +77,9 @@ pub(crate) const SKIPPED_STATUS: u8 = 3;
 pub(crate) const NOT_KEPT_STATUS: u8 = 4;
 /// The exit status of a scheduled run (`--scheduled`, #329) that did not
 /// run at all: nobody can unlock the vault its logins are in, the keychain
-/// cannot read them, its plan is not the one reviewed, or it could not be
-/// planned or started. It is kept with the app's runs, saying why.
+/// cannot read them, its plan is not the one reviewed, it started too long
+/// after its time (`--due`, #543), or it could not be planned or started. It
+/// is kept with the app's runs, saying why.
 pub(crate) const NOT_RUN_STATUS: u8 = 5;
 
 /// The options of `run` and `backup` besides the limit, as given.
@@ -95,6 +96,9 @@ struct Switches {
     expect: Option<String>,
     /// The schedule that started the run (#329).
     scheduled: Option<String>,
+    /// When that schedule is due: a run that starts too long after it does
+    /// not run (#543).
+    due: Option<DueTimes>,
 }
 
 const PRODUCTION: &str = "--production";
@@ -105,6 +109,7 @@ const EXPECT: &str = "--expect-digest";
 const ALLOW_SKIPPED: &str = "--allow-skipped";
 const GO_ON_ANYWAY: &str = "--go-on-anyway";
 const SCHEDULED: &str = "--scheduled";
+const DUE: &str = "--due";
 
 /// `run <workspace> <saved job> [limit] [switches]`.
 pub fn run(args: &[String]) -> Result<(), Failure> {
@@ -246,6 +251,16 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
             }
             continue;
         }
+        if option == DUE {
+            let value = option_value(option, attached, &mut args)?;
+            let due = value
+                .parse()
+                .map_err(|error: ScheduleError| Failure::Usage(format!("{DUE}: {error}")))?;
+            if switches.due.replace(due).is_some() {
+                return Err(Failure::Usage(format!("{option} given twice")));
+            }
+            continue;
+        }
         let slot = match option {
             PRODUCTION => &mut switches.production,
             GUARDED => &mut switches.guarded,
@@ -269,6 +284,11 @@ fn switches(args: &[String]) -> Result<(Vec<String>, Switches), Failure> {
         return Err(Failure::Usage(format!(
             "{GUARDED} needs {EXPECT} <digest>, the digest {PLAN} shows for the lines you looked at: \
              it never says yes to lines nobody has seen"
+        )));
+    }
+    if switches.due.is_some() && switches.scheduled.is_none() {
+        return Err(Failure::Usage(format!(
+            "{DUE} is for a run a schedule starts: it needs {SCHEDULED} <name>"
         )));
     }
     if let Some(name) = &mut switches.scheduled {
@@ -472,6 +492,8 @@ fn unattended(
     intended: impl FnOnce(&Workspace) -> (JobTarget, JobStep),
     plan: impl FnOnce(&Workspace, &Profiles<'_>, &Unattended) -> Result<(JobTarget, JobPlan), String>,
 ) -> Result<Done, Failure> {
+    // Before anything that may take its time.
+    let too_late = switches.due.as_ref().and_then(DueTimes::too_late_here);
     // Running jobs from a script job would reach past its hosts.
     if std::env::var_os(job::script::TARGETS_VARIABLE).is_some() {
         return Err(Failure::Error(
@@ -555,6 +577,12 @@ fn unattended(
             not_run: Some(reason),
         })))
     };
+    // Not made up: what was planned for the night does not go out in the
+    // morning (#543).
+    if let Some(reason) = too_late {
+        let (target, step) = intended(&workspace);
+        return not_run(target, step, None, Vec::new(), reason);
+    }
     let store = if switches.scheduled.is_some() {
         match open_store_unasked(&settings) {
             Ok(store) => store,

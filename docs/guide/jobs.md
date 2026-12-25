@@ -543,7 +543,13 @@ How the app runs it:
   no console window, so nothing shows on screen.
 - On Linux, a systemd user timer and service (`enodix-schedule-<id>` in
   `~/.config/systemd/user`). It reads your saved logins from the Secret
-  Service, which answers only while you are logged in.
+  Service, which answers only while you are logged in. If the computer
+  sleeps through a time, systemd starts the run when it wakes up: more than
+  10 minutes late, it runs nothing and is listed as **not run**, "too late".
+  The same goes for a time that passed while the schedule's run before it was
+  still going, when that ends more than 10 minutes later.
+  That goes for the service started by hand at another time too: run the job
+  from the app instead.
 - A scheduled run never uses the vault or the open app's logins: with the
   vault on, each run is kept as **not run** (the Schedules list says so
   when you set one). Keep the logins a schedule needs in the system
@@ -866,7 +872,8 @@ Two things to know about the folders:
   send or a file fetch.
 - A schedule runs a saved job that runs a snippet, or the config backup;
   not a Python script. It runs only while you are logged on to this
-  computer, and a run missed then (the computer was off) is not made up.
+  computer, and a run missed then (the computer was off or asleep) is not
+  made up. On Linux a run that starts up to 10 minutes late still runs.
 - A job runs a snippet's steps on each host but does not show which step
   each host is at while it runs: the result says where a host stopped.
 - While a snippet's steps run, a pager (`--More--`) is not answered: on a
