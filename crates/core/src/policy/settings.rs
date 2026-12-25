@@ -15,6 +15,7 @@ use super::Policy;
 use crate::credentials::MAX_IDLE_LOCK_MINUTES;
 use crate::logging::SyslogAddress;
 use crate::preferences::Preferences;
+use crate::session::LONGEST_JUMP_LOGIN;
 use crate::workspace::Settings;
 
 macro_rules! settings {
@@ -52,6 +53,20 @@ settings! {
     VaultLockMinutes,
     /// Whether the vault locks when the computer locks or sleeps.
     VaultLockWithComputer,
+    /// Whether the user's SSH agent may be forwarded to a device.
+    AgentForwarding,
+    /// Whether port forwards open, of every kind.
+    PortForwards,
+    /// Whether this computer listens for scripts that reach a device through
+    /// a jump host or a proxy.
+    ScriptTunnels,
+    /// Whether the temporary TFTP, SFTP and FTP servers start.
+    TemporaryServers,
+    /// Whether a login to a jump host serves more than the session that made
+    /// it.
+    SharedJumpLogins,
+    /// For how many minutes such a login serves new sessions, at the most.
+    SharedJumpLoginMinutes,
 }
 
 /// What a policy says about a [`Setting`]. No rule at all leaves it to the
@@ -65,8 +80,8 @@ pub enum Rule {
 }
 
 impl Rule {
-    /// The word for it: in the file, but for [`Self::Set`], and in what
-    /// programs read.
+    /// The word for it: in the file, but for [`Self::Set`], and in
+    /// what programs read.
     pub fn word(&self) -> &'static str {
         match self {
             Self::Forbidden => "forbidden",
@@ -108,6 +123,11 @@ const A_FOLDER: &str = if cfg!(windows) {
 };
 const A_SERVER: &str = "tls://logs.example.com:6514";
 const SOME_MINUTES: &str = "15";
+const MORE_MINUTES: &str = "60";
+
+/// The most minutes a policy can let a jump host login be shared: longer
+/// than this it never is.
+const MOST_SHARED_MINUTES: u32 = (LONGEST_JUMP_LOGIN.as_secs() / 60) as u32;
 
 impl Setting {
     /// Its key in the policy file.
@@ -121,6 +141,12 @@ impl Setting {
             Self::Vault => "vault",
             Self::VaultLockMinutes => "vault_lock_minutes",
             Self::VaultLockWithComputer => "vault_lock_with_computer",
+            Self::AgentForwarding => "agent_forwarding",
+            Self::PortForwards => "port_forwards",
+            Self::ScriptTunnels => "script_tunnels",
+            Self::TemporaryServers => "temporary_servers",
+            Self::SharedJumpLogins => "shared_jump_logins",
+            Self::SharedJumpLoginMinutes => "shared_jump_login_minutes",
         }
     }
 
@@ -143,6 +169,12 @@ impl Setting {
             Self::Vault => "Vault",
             Self::VaultLockMinutes => "Minutes until the vault locks",
             Self::VaultLockWithComputer => "Vault locks with the computer",
+            Self::AgentForwarding => "Agent forwarding",
+            Self::PortForwards => "Port forwards",
+            Self::ScriptTunnels => "Tunnels for scripts",
+            Self::TemporaryServers => "Temporary servers",
+            Self::SharedJumpLogins => "Shared jump host logins",
+            Self::SharedJumpLoginMinutes => "Minutes a jump host login is shared",
         }
     }
 
@@ -156,6 +188,12 @@ impl Setting {
             Self::LogSyslog => vec![Rule::Set(A_SERVER.into())],
             Self::Vault | Self::VaultLockWithComputer => vec![Rule::Required],
             Self::VaultLockMinutes => vec![Rule::Set(SOME_MINUTES.into())],
+            Self::AgentForwarding
+            | Self::PortForwards
+            | Self::ScriptTunnels
+            | Self::TemporaryServers
+            | Self::SharedJumpLogins => vec![Rule::Forbidden],
+            Self::SharedJumpLoginMinutes => vec![Rule::Set(MORE_MINUTES.into())],
         }
     }
 
@@ -200,6 +238,25 @@ impl Setting {
                 "The vault locks when the computer locks or goes to sleep. This cannot be \
                  turned off."
             }
+            (Self::AgentForwarding, _) => {
+                "No session forwards the SSH agent to its device, whatever a workspace says."
+            }
+            (Self::PortForwards, _) => {
+                "No local, remote or dynamic port forward opens, neither a workspace's nor \
+                 the user's own."
+            }
+            (Self::ScriptTunnels, _) => {
+                "Scripts reach no device behind a jump host or a proxy: this computer opens no \
+                 port for them."
+            }
+            (Self::TemporaryServers, _) => "The temporary TFTP, SFTP and FTP servers do not start.",
+            (Self::SharedJumpLogins, _) => {
+                "Every session, job and tunnel logs in to its jump hosts itself."
+            }
+            (Self::SharedJumpLoginMinutes, _) => {
+                "A login to a jump host serves new sessions, jobs and tunnels for so many \
+                 minutes at most. After that, the next one logs in again."
+            }
         }
     }
 
@@ -209,9 +266,18 @@ impl Setting {
     /// applied.
     pub(super) fn when_wrong(self) -> Option<Rule> {
         match self {
-            Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
+            Self::LegacyCrypto
+            | Self::UpdateCheck
+            | Self::AgentForwarding
+            | Self::PortForwards
+            | Self::ScriptTunnels
+            | Self::TemporaryServers
+            | Self::SharedJumpLogins => Some(Rule::Forbidden),
             Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
-            Self::LogFolder | Self::LogSyslog | Self::VaultLockMinutes => None,
+            Self::LogFolder
+            | Self::LogSyslog
+            | Self::VaultLockMinutes
+            | Self::SharedJumpLoginMinutes => None,
         }
     }
 
@@ -220,9 +286,18 @@ impl Setting {
     /// not take something away for nothing.
     pub(super) fn when_kept_from_being_read(self) -> Option<Rule> {
         match self {
-            Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
+            Self::LegacyCrypto
+            | Self::UpdateCheck
+            | Self::AgentForwarding
+            | Self::PortForwards
+            | Self::ScriptTunnels
+            | Self::TemporaryServers
+            | Self::SharedJumpLogins => Some(Rule::Forbidden),
             Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
-            Self::LogFolder | Self::LogSyslog | Self::VaultLockMinutes => None,
+            Self::LogFolder
+            | Self::LogSyslog
+            | Self::VaultLockMinutes
+            | Self::SharedJumpLoginMinutes => None,
         }
     }
 
@@ -238,7 +313,12 @@ impl Setting {
             | Self::UpdateCheck
             | Self::SessionLogs
             | Self::Vault
-            | Self::VaultLockWithComputer => {
+            | Self::VaultLockWithComputer
+            | Self::AgentForwarding
+            | Self::PortForwards
+            | Self::ScriptTunnels
+            | Self::TemporaryServers
+            | Self::SharedJumpLogins => {
                 let rules = self.rules();
                 if let Some(rule) = rules.iter().find(|r| word.eq_ignore_ascii_case(r.word())) {
                     return Ok(Some(rule.clone()));
@@ -256,19 +336,24 @@ impl Setting {
                 .parse()
                 .map(|address: SyslogAddress| address.to_string())
                 .map_err(|_| format!("a server such as {A_SERVER}")),
-            Self::VaultLockMinutes => word
-                .parse()
-                .ok()
-                .filter(|minutes| (1..=MAX_IDLE_LOCK_MINUTES).contains(minutes))
-                .map(|minutes: u32| minutes.to_string())
-                .ok_or(format!(
-                    "a number of minutes from 1 to {MAX_IDLE_LOCK_MINUTES}, such as {SOME_MINUTES}"
-                )),
+            Self::VaultLockMinutes => minutes(word, MAX_IDLE_LOCK_MINUTES, SOME_MINUTES),
+            Self::SharedJumpLoginMinutes => minutes(word, MOST_SHARED_MINUTES, MORE_MINUTES),
         };
         value
             .map(|value| Some(Rule::Set(value)))
             .map_err(|what| format!("{ALLOWED}, or {what}"))
     }
+}
+
+/// `word` as a number of minutes from 1 to `most`, or what there is.
+fn minutes(word: &str, most: u32, such_as: &str) -> Result<String, String> {
+    word.parse()
+        .ok()
+        .filter(|minutes| (1..=most).contains(minutes))
+        .map(|minutes: u32| minutes.to_string())
+        .ok_or(format!(
+            "a number of minutes from 1 to {most}, such as {such_as}"
+        ))
 }
 
 /// One of the user's own settings that the policy decides: the interface
@@ -319,6 +404,8 @@ impl Policy {
             log_syslog,
             vault_lock_minutes,
             vault_lock_with_computer,
+            share_jump_hosts,
+            jump_host_grace_minutes,
             // No policy: how the program looks and is used.
             theme: _,
             font_family: _,
@@ -348,8 +435,6 @@ impl Policy {
             // No policy: nobody has asked for one.
             log_copy_folder: _,
             run_keep_days: _,
-            share_jump_hosts: _,
-            jump_host_grace_minutes: _,
             config_git_repository: _,
             config_git_repositories: _,
             config_git_mask_secrets: _,
@@ -410,6 +495,34 @@ impl Policy {
                 at_most: None,
             });
         }
+        if self.rule(Setting::SharedJumpLogins).is_some() {
+            held.push(Held {
+                field: "shareJumpHosts",
+                setting: Setting::SharedJumpLogins,
+                value: HeldValue::Switch(false),
+                overrides: *share_jump_hosts,
+                note: SET_BY_ORGANISATION.into(),
+                at_most: None,
+            });
+        } else if let Some(most) = self.jump_logins_shared_within() {
+            // Kept that long after its last use, it would be too old.
+            let value = (*jump_host_grace_minutes).min(most);
+            held.push(Held {
+                field: "jumpHostGraceMinutes",
+                setting: Setting::SharedJumpLoginMinutes,
+                value: HeldValue::Number(value),
+                overrides: *jump_host_grace_minutes != value,
+                note: match most {
+                    1 => {
+                        "Your organisation lets a login serve new tabs for 1 minute at most".into()
+                    }
+                    most => format!(
+                        "Your organisation lets a login serve new tabs for {most} minutes at most"
+                    ),
+                },
+                at_most: Some(most),
+            });
+        }
         held
     }
 
@@ -423,9 +536,8 @@ impl Policy {
             // Decided by a policy.
             legacy_crypto,
             logging,
-            // To be decided by one in a later step of #176.
-            agent_forwarding: _,
-            forwards: _,
+            agent_forwarding,
+            forwards,
             unusable_forwards: _,
             unusable_environment: _,
             unusable_telnet_tls: _,
@@ -506,6 +618,33 @@ impl Policy {
                 } else {
                     SET_BY_ORGANISATION.into()
                 },
+                at_most: None,
+            });
+        }
+        if self.rule(Setting::AgentForwarding).is_some() {
+            let overrides = *agent_forwarding == Some(true);
+            held.push(Held {
+                field: "agent_forwarding",
+                setting: Setting::AgentForwarding,
+                value: HeldValue::Switch(false),
+                overrides,
+                note: if overrides {
+                    "This workspace turns it on; your organisation does not allow it".into()
+                } else {
+                    SET_BY_ORGANISATION.into()
+                },
+                at_most: None,
+            });
+        }
+        if self.rule(Setting::PortForwards).is_some() {
+            held.push(Held {
+                field: "forwards",
+                setting: Setting::PortForwards,
+                value: HeldValue::Switch(false),
+                overrides: forwards.iter().any(|forward| !forward.is_off()),
+                note: "Your organisation does not allow port forwards: none of them opens on \
+                       this computer"
+                    .into(),
                 at_most: None,
             });
         }

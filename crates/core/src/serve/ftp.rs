@@ -63,6 +63,7 @@ use super::login::Login;
 use super::names;
 use super::quota::Quota;
 use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
+use crate::policy::{self, Forbidden, TemporaryServers};
 
 pub use super::door::{
     CONNECTIONS_PER_ADDRESS, IDLE_TIMEOUT, LOGIN_WAIT, MAX_CONNECTIONS,
@@ -173,6 +174,8 @@ pub enum FtpStartError {
     Listen { address: SocketAddr, reason: String },
     #[error("the server's login could not be made: {0}")]
     Login(String),
+    #[error(transparent)]
+    NotAllowed(#[from] Forbidden),
 }
 
 /// A server's state, for the window.
@@ -231,6 +234,8 @@ pub struct FtpServer {
 }
 
 struct Shared {
+    /// For the ports of its passive transfers.
+    allowed: TemporaryServers,
     root: PathBuf,
     address: SocketAddr,
     passive_ports: PassivePorts,
@@ -258,20 +263,22 @@ impl FtpServer {
     /// this computer's (or `0.0.0.0`). On some systems a port below 1024
     /// (21 included) needs privileges: the error says so.
     pub async fn start(options: FtpOptions) -> Result<Self, FtpStartError> {
+        let allowed = policy::in_force().temporary_servers()?;
         let root = std::fs::canonicalize(&options.folder)
             .map_err(|error| FtpStartError::Folder(error.to_string()))?;
         if !root.is_dir() {
             return Err(FtpStartError::Folder("it is not a folder".into()));
         }
         let login = Login::new().map_err(FtpStartError::Login)?;
-        let listener = listen(options.address).map_err(|error| FtpStartError::Listen {
-            address: options.address,
-            reason: super::listen_reason(
-                &error,
-                options.address.port(),
-                "an FTP server of this computer?",
-            ),
-        })?;
+        let listener =
+            listen(options.address, &allowed).map_err(|error| FtpStartError::Listen {
+                address: options.address,
+                reason: super::listen_reason(
+                    &error,
+                    options.address.port(),
+                    "an FTP server of this computer?",
+                ),
+            })?;
         let address = listener
             .local_addr()
             .map_err(|error| FtpStartError::Listen {
@@ -286,6 +293,7 @@ impl FtpServer {
         .unwrap_or_default();
         let life = Life::new(options.time_limit.min(MAX_TIME_LIMIT));
         let shared = Arc::new(Shared {
+            allowed,
             root,
             address,
             passive_ports: options.passive_ports,
@@ -415,6 +423,7 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     shared.life.ended(end);
     shared.closing.send_replace(Some(match end {
         ServerEnd::TimeUp => "the server's time limit was reached",
+        ServerEnd::NotAllowed => "the server is not allowed any more",
         _ => "the server was stopped",
     }));
     let deadline = tokio::time::Instant::now() + STOP_WAIT;

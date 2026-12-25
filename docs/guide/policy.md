@@ -13,6 +13,11 @@ log_syslog: tls://logs.example.com:6514
 vault: required
 vault_lock_minutes: 15
 vault_lock_with_computer: required
+agent_forwarding: forbidden
+port_forwards: forbidden
+script_tunnels: forbidden
+temporary_servers: forbidden
+shared_jump_login_minutes: 60 # or: shared_jump_logins: forbidden
 ```
 
 ## What a policy can and cannot hold
@@ -116,11 +121,19 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | `vault` | `required`, `allowed` | Logins are kept in the [vault](credentials.md#where-they-are-kept), behind a master password that enodix asks for at every start. While the vault is off, saved logins are not used and none can be saved. Once it is on, it cannot be turned off ([The vault](#the-vault)). | Logins that the user types when a device asks, and keys in an SSH agent. How hard the master password is to guess, beyond the 8 characters it needs. |
 | `vault_lock_minutes` | A number of minutes from 1 to 1440, such as `15`; `allowed` | The vault locks after so many minutes without input. A user can choose fewer, not more, and not never. | A user who has the vault off. What a [lock does not reach](credentials.md#locking-and-unlocking): open sessions stay connected. |
 | `vault_lock_with_computer` | `required`, `allowed` | The vault locks when the computer locks or goes to sleep, and nobody can turn that off. | A computer that enodix cannot hear lock: a Linux system without logind, and macOS. Set `vault_lock_minutes` as well. |
+| `agent_forwarding` | `forbidden`, `allowed` | No device gets the user's SSH agent ([Agent forwarding](sessions.md#agent-forwarding)), whatever a workspace says and whatever the user approved before. | An agent forwarded by another program, such as `ssh -A` in a local shell or on a device. |
+| `port_forwards` | `forbidden`, `allowed` | No [port forward](sessions.md#port-forwards) opens: local, dynamic or remote, from a workspace or the user's own, with a terminal or in the Port forwards tab. | Tunnels for scripts, which have the setting below. The way to a device through a jump host. |
+| `script_tunnels` | `forbidden`, `allowed` | Scripts get no [tunnel](cli.md#open-tunnels-to-hosts-behind-jump-hosts) to a device behind a jump host or a proxy: not in script jobs, not for **Fill in from devices**, not from `enodix-cli tunnel` and not in the Python bridge. | Devices that a script reaches directly. Snippets and other jobs of the app, which need no such tunnel. |
+| `temporary_servers` | `forbidden`, `allowed` | The temporary [TFTP](files.md#a-tftp-server-for-devices-that-fetch-files), [SFTP](files.md#an-sftp-server-for-devices-that-fetch-files) and [FTP](files.md#an-ftp-server-for-old-devices) servers do not start. | Files copied over a session or in the Files tab, which open no port on the computer. |
+| `shared_jump_logins` | `forbidden`, `allowed` | Every session, Files tab, job host and tunnel logs in to its jump hosts itself ([Shared connections to jump hosts](sessions.md#shared-connections-to-jump-hosts)). | A login that needs nobody to answer, such as one with a stored password: it is only made more often. |
+| `shared_jump_login_minutes` | A number of minutes from 1 to 720, such as `60`; `allowed` | A login to a jump host serves new sessions for so many minutes, counted from the login, instead of 12 hours. The next session after that logs in again. | Sessions that are open, and the hosts of a job that runs: they go on over the connection they have. |
 
 `allowed` leaves the setting to the user, the same as leaving the line out. The
 three about logs work alone or together: a folder or a server alone does not
 turn on the logs of a host whose workspace turned them off. So do the three about
-the vault: the two that say when it locks do not turn it on.
+the vault: the two that say when it locks do not turn it on. Where
+`shared_jump_logins` is `forbidden`, `shared_jump_login_minutes` has nothing to
+limit.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
 offer SHA-2, also while outdated algorithms are forbidden. A coming release will
@@ -223,6 +236,25 @@ computer that has to make config backups at night.
 The user can still choose **Start over**, which deletes the logins in the vault
 and leaves it off. It has to be turned on again before the next one is saved.
 
+### Agents, forwards, tunnels and servers
+
+These rules close ways that go round the network's own: a device that borrows the
+user's keys, a port that leads past a firewall, a server that nobody runs.
+
+- **Sessions open all the same.** A host whose workspace asks for the agent or
+  for port forwards connects without them, and nobody is asked. The terminal says
+  that the agent is not forwarded, and each forward is listed as failed, with the
+  reason. The Port forwards tab does not log in at all.
+- **What is open is closed to new use** within a minute of the rule. An open
+  session hands the agent out no more, although its header still says **Agent
+  forwarded** until it reconnects. A forward or a tunnel that is open takes no more
+  connections; those it carries go on. A temporary server stops, and what it was
+  carrying ends. Connections to jump hosts that are shared take no new session,
+  and close with the last one that uses them.
+- **A script behind a jump host** gets no address to connect to where
+  `script_tunnels` is `forbidden`: the host is listed as refused, with the reason,
+  and the Python bridge never goes round the jump host or the proxy by itself.
+
 ### Python scripts
 
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
@@ -260,7 +292,9 @@ no policy.
 
 A rule holds from the next connection. Sessions, transfers and jobs that are
 already connected go on, and a session that is open keeps the log it has. A new
-syslog server gets the logs from then on, those of open sessions too. When a
+syslog server gets the logs from then on, those of open sessions too. An open
+session hands out the agent no more, and open port forwards and tunnels take no
+more connections, once a rule forbids them; a temporary server stops. When a
 rule about the log folder goes, a tab that logs in the policy's folder goes on
 there, also when it reconnects; one that is opened anew uses the user's folder.
 
@@ -275,13 +309,18 @@ there without a file, enodix looks twice each time it starts, and every
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
-  quick connection too, and in Preferences the update check, the log folder, the
-  syslog server and whether the vault locks with the computer.
+  quick connection too, Agent forwarding, and in Preferences the update check, the
+  log folder, the syslog server, whether the vault locks with the computer and
+  whether logins to jump hosts are shared.
+- The port forwards of a host or a folder can still be changed, as the workspace's
+  files are shared, with a note that none of them opens on this computer. The
+  panels of the temporary servers say that they are not allowed.
 - Where the vault is required and off, a card in a corner of the window asks for
   it, and the Credentials view and the form of a login say why nothing is used or
   saved. Where it is on, **Turn off the vault…** is gone.
 - The minutes until the vault locks stay the user's to choose, up to the
-  policy's, with a note that says how many.
+  policy's, with a note that says how many. So does the time a connection to a jump
+  host is kept.
 - A device that needs outdated algorithms is refused, and the session says that
   your organisation does not allow them.
 - A session that must be logged and cannot be is refused, and says which file or
@@ -301,13 +340,13 @@ not mention.
 | What is wrong                                                                      | What happens                                                                                                                                                                                         |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A setting this version does not know                                               | It is listed as not applied, with no notice: it may be meant for a later version. Check for typing errors with `enodix-cli policy check`.                                                              |
-| A word a setting cannot have                                                       | `legacy_crypto` and `update_check` count as `forbidden`; `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
+| A word a setting cannot have                                                       | It counts as `forbidden`, for `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
 | A `log_folder` that is no full path on this computer, or a `log_syslog` that is no server | That setting is not applied: logs go where the user chose. The others apply as written.                                                                                                       |
-| A `vault_lock_minutes` that is no whole number from 1 to 1440                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
+| A number of minutes that is none, or too large                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
 | Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |
 | It is not text in UTF-8, it is larger than 256 KiB, or users may not read it        | An enodix that is running keeps the rules it read before. One that starts applies none.                                                                                                              |
-| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check, and requires session logs, the vault and its lock with the computer, until it can read the file. It tries again every five seconds. |
+| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts goes by every rule that is `forbidden` or `required` in the table above, until it can read the file. It tries again every five seconds. |
 
 Every row but the first shows a notice that stays until the file is put right:
 in a corner of the window, and on standard error of every `enodix-cli` command.

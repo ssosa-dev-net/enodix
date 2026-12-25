@@ -1458,8 +1458,8 @@ command's approval and the key or certificate it logged in with.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
   Preferences, **Share jump host logins**: never, only while something uses
   it, or 1 to 60 minutes after.
-- **12 hours at most.** A login serves new sessions for 12 hours, however much
-  the connection is used. The next session after that logs in again, and
+- **12 hours at most**, or less if [a policy](policy.md) says so. A login serves
+  new sessions for 12 hours, however much the connection is used. The next session after that logs in again, and
   answers the code or touches the key again. Nothing that is open is cut off:
   the old connection closes with its last session, and a job that was running
   goes on over it to its other hosts.

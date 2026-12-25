@@ -36,6 +36,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::policy::TemporaryServers;
 use crate::session::SessionManager;
 
 pub use addresses::{
@@ -216,9 +217,13 @@ pub fn typed_addresses(typed: &[String]) -> Result<Vec<IpAddr>, String> {
 /// socket bind beside one that still listens. UDP has no TIME_WAIT, and on
 /// Linux `SO_REUSEADDR` would let a second UDP socket share the port, so
 /// the TFTP port does without.
+///
+/// Every port a server listens on is taken here, so none is without the
+/// policy's leave (#176).
 pub(crate) fn bind_exclusive(
     address: std::net::SocketAddr,
     kind: socket2::Type,
+    _allowed: &TemporaryServers,
 ) -> std::io::Result<socket2::Socket> {
     use socket2::{Domain, Socket};
 

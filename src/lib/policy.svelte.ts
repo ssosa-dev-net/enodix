@@ -16,7 +16,13 @@ export type PolicySetting =
   | "log_syslog"
   | "vault"
   | "vault_lock_minutes"
-  | "vault_lock_with_computer";
+  | "vault_lock_with_computer"
+  | "agent_forwarding"
+  | "port_forwards"
+  | "script_tunnels"
+  | "temporary_servers"
+  | "shared_jump_logins"
+  | "shared_jump_login_minutes";
 /** `set`: a value counts, which stands beside it. */
 export type PolicyRule = "forbidden" | "required" | "set";
 

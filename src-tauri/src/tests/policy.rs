@@ -20,9 +20,9 @@ use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
 use super::app::{Heard, TestApp, COLS, ROWS};
-use super::job_records;
 use super::support::http::TestHttpServer;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
+use super::{job_records, jumps};
 use crate::policy::POLICY_CHANGED_EVENT;
 
 /// Set in the process a test runs in alone.
@@ -402,6 +402,55 @@ fn a_vault_that_is_required_is_asked_for_until_it_is_on() {
             assert_eq!(app.call("vault_turn_off", off), "off");
             changed.recv_timeout(SOON).expect("the windows are told");
             assert_eq!((needs(), schedules()), (json!(false), json!(false)));
+        },
+    );
+}
+
+/// The controls of what goes around the network's own rules, a server that
+/// runs and one that is started, and the shared connections to jump hosts,
+/// which the app itself lets go of.
+#[test]
+fn the_ways_around_are_closed_while_the_app_runs() {
+    alone(
+        "the_ways_around_are_closed_while_the_app_runs",
+        |policy: &TestPolicy| {
+            let temp = TempDir::new().unwrap();
+            let site = jumps::site();
+            let app = &site.app;
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            let session = site.logged_in();
+            session.close();
+            session.closed();
+            let kept = || site.shared().as_array().unwrap().len();
+            assert_eq!(kept(), 1, "for the next session");
+            let start = || {
+                let start = json!({
+                    "folder": temp.path(), "address": "127.0.0.1", "port": 0,
+                    "minutes": 5, "allowWrite": false, "anyAddress": true,
+                });
+                app.invoke("tftp_start", start)
+            };
+            assert_eq!(start().unwrap()["ended"], Value::Null);
+
+            policy.becomes(
+                "agent_forwarding: forbidden\nport_forwards: forbidden\n\
+                 temporary_servers: forbidden\nshared_jump_logins: forbidden\n",
+                &told,
+            );
+            let view = app.call("policy_get", json!({}));
+            assert_eq!(view["preferences"][0]["field"], "shareJumpHosts");
+            let settings = view["settings"].as_array().unwrap();
+            let held: Vec<_> = settings.iter().map(|held| &held["field"]).collect();
+            assert_eq!(held, ["agent_forwarding", "forwards"]);
+
+            jumps::eventually("the shared connection closed", || kept() == 0);
+            jumps::eventually("the server stopped", || {
+                app.call("tftp_status", json!({}))["ended"] == "notAllowed"
+            });
+            assert_eq!(
+                start().unwrap_err(),
+                "Your organisation does not allow the temporary servers."
+            );
         },
     );
 }

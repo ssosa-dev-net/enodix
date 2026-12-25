@@ -100,12 +100,12 @@ beforeEach(() => {
   shell.answer("serial_ports", () => []);
   // As the core notes it (`Policy::held_settings`).
   shell.answer("policy_held_settings", ({ settings }) => {
-    const { legacy_crypto, logging } = settings as Partial<Settings>;
+    const applied = settings as Partial<Settings>;
     return (policy.view?.settings ?? []).map((held) => {
       const [overrides, note] =
         held.field === "logging"
-          ? [logging === false, TURNED_OFF]
-          : [legacy_crypto === true, TURNED_ON];
+          ? [applied.logging === false, TURNED_OFF]
+          : [applied[held.field as "legacy_crypto"] === true, TURNED_ON];
       return { ...held, overrides, note: overrides ? note : NOTE };
     });
   });
@@ -335,6 +335,19 @@ test("a host's legacy crypto is locked, saying that the workspace turns it on", 
   expect(find(`${row} button`)).toBeNull();
   // Any other setting is edited as before.
   expect(find("[data-override=agent_forwarding]")).not.toBeNull();
+});
+
+test("a host's agent forwarding is locked in the same way", async () => {
+  const forbidden = view({ legacy: "forbidden" });
+  forbidden.settings[0].field = "agent_forwarding";
+  forbidden.settings[0].setting = "agent_forwarding";
+  await under(forbidden);
+  await settingsOf({ agent_forwarding: true }, {});
+  const row = "[data-setting=agent_forwarding]";
+  const select = find<HTMLSelectElement>(`${row} select`)!;
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].textContent).toBe("Off");
+  expect(text(`${row} [data-held=agent_forwarding]`)).toBe(TURNED_ON);
 });
 
 test("a host that leaves legacy crypto off is locked with the plain note", async () => {

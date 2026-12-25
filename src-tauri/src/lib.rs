@@ -7191,7 +7191,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let shared_jumps = app.state::<SessionManager>().shared_jumps();
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
-            policy::tell_windows(app.handle().clone(), locker.clone());
+            policy::tell_windows(app.handle().clone(), locker.clone(), shared_jumps.clone());
             app.manage(UserPreferences::new(preferences));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks

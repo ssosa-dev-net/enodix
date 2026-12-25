@@ -51,11 +51,18 @@
   /** The update check as the organisation's policy decides it (#176):
    * shown locked, and never saved as the user's own choice. */
   const heldCheck = $derived(heldPreference("checkForUpdates"));
+  /** Whether logins to jump hosts are shared at all, and for how long at
+   * most, where the policy decides it. */
+  const heldSharing = $derived(heldPreference("shareJumpHosts"));
+  const heldGrace = $derived(heldPreference("jumpHostGraceMinutes"));
+  const heldJumps = $derived(heldSharing ?? heldGrace);
+  const mostGrace = $derived(heldGrace?.atMost ?? Infinity);
+  const grace = $derived(Math.min(current.jumpHostGraceMinutes, mostGrace));
   /** The times offered, and one set by hand in the file. */
   const graceOffered = $derived(
-    [...new Set([...GRACE_MINUTES, current.jumpHostGraceMinutes])].sort(
-      (one, other) => one - other,
-    ),
+    [...new Set([...GRACE_MINUTES, grace])]
+      .filter((minutes) => minutes <= mostGrace)
+      .sort((one, other) => one - other),
   );
 
   /** The open workspace, which the git store's row is about (#531). */
@@ -651,9 +658,11 @@
         <select
           id="preference-shared-jumps"
           name="preference-shared-jumps"
-          value={current.shareJumpHosts
-            ? String(current.jumpHostGraceMinutes)
+          value={heldOr(heldSharing, current.shareJumpHosts)
+            ? String(grace)
             : "never"}
+          disabled={heldSharing !== null}
+          aria-describedby={heldJumps ? "held-shared-jumps" : undefined}
           title="Tabs, Files tabs, jobs and tunnels through the same jump host with the same login go over one connection to it"
           onchange={(event) => {
             const chosen = event.currentTarget.value;
@@ -676,11 +685,21 @@
             >
           {/each}
         </select>
-        <span class="hint"
-          >While a connection is open, the app and its jobs reach the hosts
-          behind it without asking for that login again, for 12 hours at most.</span
-        >
+        {#if !heldSharing}
+          <span class="hint"
+            >While a connection is open, the app and its jobs reach the hosts
+            behind it without asking for that login again{heldGrace
+              ? ""
+              : ", for 12 hours at most"}.</span
+          >
+        {/if}
       </span>
+      {#if heldJumps}
+        <span></span>
+        <p class="status" id="held-shared-jumps" data-held={heldJumps.setting}>
+          {heldJumps.note}
+        </p>
+      {/if}
 
       <label for="preference-config-git-repository">Config git store</label>
       <span>

@@ -44,6 +44,7 @@ use super::origin::HostOrigin;
 use super::own_forward::{with_own, HostForward, OwnForwards};
 use crate::approvals::{ApprovalFile, ApprovalKind};
 use crate::logging::ActionRecord;
+use crate::policy;
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "remote_forwards.json";
@@ -319,8 +320,8 @@ impl HostForwards {
 /// How a connection's forwards were settled.
 #[derive(Default)]
 pub(super) struct SettledForwards {
-    /// Where each remote one that opens goes, by name, or why its service
-    /// could not be looked up.
+    /// Where each remote one that opens goes, by name, and why one of any
+    /// kind cannot open.
     pub(super) targets: Vec<(String, Target)>,
     /// The names of those the user chose not to open.
     pub(super) denied: Vec<String>,
@@ -340,7 +341,7 @@ pub(super) async fn settle_all(
         match gate.settle(asker, timeout).await? {
             Settled::Open(at) if remote => settled.targets.push((name, Ok(at))),
             Settled::Open(_) => {}
-            Settled::Unresolved(reason) => settled.targets.push((name, Err(reason))),
+            Settled::Cannot(reason) => settled.targets.push((name, Err(reason))),
             Settled::Denied => settled.denied.push(name),
         }
     }
@@ -376,9 +377,10 @@ pub(super) enum Settled {
     Open(Vec<SocketAddr>),
     /// Not opened: it never listens, nor is it requested of the device.
     Denied,
-    /// Its service's host could not be looked up, and why: not asked about,
-    /// not requested.
-    Unresolved(String),
+    /// It cannot open, and why: its service's host could not be looked up,
+    /// or the policy allows no forward (#176). Not asked about, not
+    /// requested.
+    Cannot(String),
 }
 
 impl Gate {
@@ -391,10 +393,13 @@ impl Gate {
         asker: &mut impl AskForward,
         timeout: std::time::Duration,
     ) -> Option<Settled> {
+        if let Err(forbidden) = policy::in_force().port_forwards() {
+            return Some(Settled::Cannot(forbidden.to_string()));
+        }
         let target = if self.forward.is_remote() {
             match self.forward.resolve_target(timeout).await {
                 Ok(target) => target,
-                Err(reason) => return Some(Settled::Unresolved(reason)),
+                Err(reason) => return Some(Settled::Cannot(reason)),
             }
         } else {
             Vec::new()

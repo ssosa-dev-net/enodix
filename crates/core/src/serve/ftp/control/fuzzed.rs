@@ -15,6 +15,7 @@ use super::super::super::{AllowedPeers, Peers, DEFAULT_TIME_LIMIT, MAX_LOG};
 use super::super::{PassivePorts, DATA_WAIT, IDLE_TIMEOUT, LOGIN_WAIT};
 use super::*;
 use crate::fuzzing::OtherEnd;
+use crate::policy::Policy;
 
 /// Longer than any conversation here waits: one that is still at it hangs.
 /// The clock is the runtime's paused one, which jumps to the next deadline.
@@ -64,6 +65,7 @@ pub(crate) fn ftp(data: &[u8], folder: &Path) {
 async fn conversation(served: &Served, commands: &[u8], logs_in: bool, piece: usize, count: usize) {
     let life = Life::new(DEFAULT_TIME_LIMIT);
     let shared = Arc::new(Shared {
+        allowed: Policy::default().temporary_servers().unwrap(),
         root: served.root.clone(),
         address: SocketAddr::from(([127, 0, 0, 1], 21)),
         passive_ports: PassivePorts::ANY,

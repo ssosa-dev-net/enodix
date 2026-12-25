@@ -5,7 +5,7 @@
 //! **Nobody passes it on.** The core reads it by itself, and it acts at the
 //! last function each thing goes through, whoever asked: the app, the
 //! headless binary, a job, a tunnel. Those functions take a permit
-//! ([`LegacyCrypto`], [`OutdatedClient`], [`UpdatePermit`]) that only this
+//! ([`LegacyCrypto`], [`OutdatedClient`], [`PortForwards`], ...) that only this
 //! module can make, so a new way to connect that does not ask does not
 //! compile. A new sink asks [`in_force`]. Where logs go is asked in the same
 //! way, where a log folder is worked out and where a log starts.
@@ -13,7 +13,8 @@
 //! **Reading** is done by a thread of its own, at the start and then every
 //! minute ([`Watcher`]). A decision takes the last answer and never waits,
 //! but for the first reading of the process ([`Timing::first_answer`]).
-//! What runs goes on: a new policy holds from the next connection.
+//! What runs goes on: a new policy holds from the next connection, those
+//! over a port forward or a tunnel that is open included.
 //!
 //! **What a mistake costs** depends on who can have made it. An
 //! administrator's (a typing error, a wrong owner) closes nothing the
@@ -38,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::logging::{user_folder, SyslogAddress};
+use crate::session::JumpSharing;
 
 mod places;
 mod settings;
@@ -343,6 +345,23 @@ impl SessionLogs {
     }
 }
 
+/// Leave to hand a device the user's SSH agent, once.
+#[derive(Debug)]
+pub(crate) struct AgentForwarding(());
+
+/// Leave to open a port forward, or to carry one more connection over it.
+#[derive(Debug)]
+pub(crate) struct PortForwards(());
+
+/// Leave to listen for a script that goes through a jump host or a proxy,
+/// or to carry one more connection of it.
+#[derive(Debug)]
+pub(crate) struct ScriptTunnels(());
+
+/// Leave to take a port of this computer for a temporary server.
+#[derive(Debug)]
+pub(crate) struct TemporaryServers(());
+
 /// Something the policy does not allow, as the user reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Forbidden {
@@ -352,6 +371,17 @@ pub enum Forbidden {
     SystemSsh,
     #[error("Your organisation installs updates of this program.")]
     Updates,
+    #[error("your organisation does not allow agent forwarding")]
+    AgentForwarding,
+    #[error("your organisation does not allow port forwards")]
+    PortForwards,
+    #[error(
+        "your organisation does not allow tunnels for scripts, so scripts reach no device behind \
+         a jump host or a proxy"
+    )]
+    ScriptTunnels,
+    #[error("Your organisation does not allow the temporary servers.")]
+    TemporaryServers,
     /// A login read from or saved in the keychain (#176).
     #[error(
         "your organisation requires the vault, and it is off: turn it on in the app \
@@ -403,6 +433,56 @@ impl Policy {
                 required: rule == Some(Rule::Required),
             }),
         }
+    }
+
+    /// Asked before a session connects, which then neither asks the user nor
+    /// tells the device of the agent, and each time the device wants it.
+    pub(crate) fn agent_forwarding(&self) -> Result<AgentForwarding, Forbidden> {
+        self.unless_forbidden(Setting::AgentForwarding, Forbidden::AgentForwarding)?;
+        Ok(AgentForwarding(()))
+    }
+
+    pub(crate) fn port_forwards(&self) -> Result<PortForwards, Forbidden> {
+        self.unless_forbidden(Setting::PortForwards, Forbidden::PortForwards)?;
+        Ok(PortForwards(()))
+    }
+
+    pub(crate) fn script_tunnels(&self) -> Result<ScriptTunnels, Forbidden> {
+        self.unless_forbidden(Setting::ScriptTunnels, Forbidden::ScriptTunnels)?;
+        Ok(ScriptTunnels(()))
+    }
+
+    pub(crate) fn temporary_servers(&self) -> Result<TemporaryServers, Forbidden> {
+        self.unless_forbidden(Setting::TemporaryServers, Forbidden::TemporaryServers)?;
+        Ok(TemporaryServers(()))
+    }
+
+    fn unless_forbidden(&self, setting: Setting, why: Forbidden) -> Result<(), Forbidden> {
+        if self.forbids(setting) {
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// How logins to jump hosts are shared, where the user chose `chosen`.
+    pub(crate) fn jump_sharing(&self, chosen: JumpSharing) -> JumpSharing {
+        if self.forbids(Setting::SharedJumpLogins) {
+            return JumpSharing::never();
+        }
+        match self.jump_logins_shared_within() {
+            Some(minutes) => JumpSharing {
+                longest: chosen
+                    .longest
+                    .min(Duration::from_secs(u64::from(minutes) * 60)),
+                ..chosen
+            },
+            None => chosen,
+        }
+    }
+
+    fn jump_logins_shared_within(&self) -> Option<u32> {
+        let rule = self.rule(Setting::SharedJumpLoginMinutes)?;
+        rule.value()?.parse().ok()
     }
 
     /// Asked by what opens a session ([`crate::session`]) and by what starts

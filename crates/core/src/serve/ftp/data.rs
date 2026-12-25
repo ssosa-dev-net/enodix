@@ -77,10 +77,12 @@ impl Data {
             let port = first + ((start + step) % count) as u16;
             let mut address = ends.local;
             address.set_port(port);
-            let bound = bind_exclusive(address, socket2::Type::STREAM).and_then(|socket| {
-                socket.listen(PASSIVE_BACKLOG)?;
-                TcpListener::from_std(socket.into())
-            });
+            let bound = bind_exclusive(address, socket2::Type::STREAM, &shared.allowed).and_then(
+                |socket| {
+                    socket.listen(PASSIVE_BACKLOG)?;
+                    TcpListener::from_std(socket.into())
+                },
+            );
             match bound {
                 Ok(listener) => {
                     let port = listener.local_addr()?.port();

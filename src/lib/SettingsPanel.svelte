@@ -1026,12 +1026,15 @@
   // otherwise. What the workspace says stays in its files.
   let heldHere = $state<Held[]>([]);
   $effect(() => {
-    const decided = policy.view?.settings ?? [];
+    // The forwards' own section says what the policy decides of them.
+    const decided = (policy.view?.settings ?? []).filter(
+      ({ field }) => field !== "forwards",
+    );
     if (part !== "connection" || decided.length === 0) {
       heldHere = [];
       return;
     }
-    type Field = "legacy_crypto" | "logging";
+    type Field = "legacy_crypto" | "logging" | "agent_forwarding";
     const applying = Object.fromEntries(
       decided.map(({ field }) => [
         field,

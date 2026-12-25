@@ -21494,7 +21494,8 @@ async function legacyCrypto({
  * turns Legacy crypto on fails to negotiate and is offered no way round, and
  * a mistake in the file stays on screen. While it requires session logs, a
  * session whose log cannot be written does not start; while it requires the
- * vault, which is off, a card asks for it. The file is gone again, and nothing
+ * vault, which is off, a card asks for it; while it forbids forwards and the
+ * temporary servers, their screens say so. The file is gone again, and nothing
  * locked, before the next step.
  */
 async function organisationPolicy({
@@ -21727,6 +21728,53 @@ async function organisationPolicy({
     await closePreferences(evaluate);
     await showHost();
     step("a policy that requires the vault asks for it, and leads to it");
+
+    // The ways around the network's own rules: a host's agent forwarding and
+    // port forwards, the temporary servers and shared jump host logins.
+    writeFileSync(
+      policyFile,
+      "agent_forwarding: forbidden\nport_forwards: forbidden\ntemporary_servers: forbidden\nshared_jump_logins: forbidden\n",
+    );
+    const agent = `${HOST_EDITOR} [name=setting-agent_forwarding]`;
+    const forwards = `${HOST_EDITOR} [data-forwards-setting] [data-held=port_forwards]`;
+    await until(
+      "Agent forwarding locked in the host's settings",
+      async () => (await disabled(agent)) === true && (await exists(forwards)),
+    );
+    const noForwards = await text(forwards);
+    if (!noForwards.includes("does not allow port forwards")) {
+      fail(`the port forwards under the policy say: ${noForwards}`);
+    }
+    await screenshot("policy-forwards");
+    await openPreferences(evaluate);
+    await until(
+      "shared jump host logins locked in the preferences",
+      async () =>
+        (await disabled("[name=preference-shared-jumps]")) === true &&
+        (await exists(`${PREFERENCES} [data-held=shared_jump_logins]`)),
+    );
+    await closePreferences(evaluate);
+    await pressKey(evaluate, "k", "KeyK", CTRL);
+    await until("the palette", () => exists("input[name=palette-query]"));
+    await paletteChoose(
+      evaluate,
+      "tftp",
+      '[data-palette-command="tftp-server"]',
+    );
+    await until("the TFTP panel under the policy", () =>
+      exists("[data-dialog=tftp] [data-held=temporary_servers]"),
+    );
+    if ((await disabled("[data-tftp-start]")) !== true) {
+      fail("the TFTP server can be started under the policy");
+    }
+    await screenshot("policy-tftp-server");
+    await mouseClick(evaluate, "[data-tftp-close]");
+    await until(
+      "the TFTP panel closed",
+      async () => !(await exists("[data-dialog=tftp]")),
+    );
+    await showHost();
+    step("a policy closed forwards, temporary servers and shared jump logins");
 
     // A mistake: a notice that stays, and the other rules go on.
     writeFileSync(

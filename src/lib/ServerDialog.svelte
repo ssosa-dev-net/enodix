@@ -5,6 +5,7 @@
   import { onMount, type Snippet } from "svelte";
   import { keysFree } from "./keys";
   import { covered, overWindow } from "./overWindow";
+  import { policyRule } from "./policy.svelte";
   import type { ServerMarker } from "./serve";
 
   interface Props {
@@ -61,6 +62,11 @@
         onclick={onclose}>Close</button
       >
     </header>
+    {#if policyRule("temporary_servers") === "forbidden"}
+      <p class="note" data-held="temporary_servers">
+        Your organisation does not allow the temporary servers.
+      </p>
+    {/if}
     {@render children()}
   </div>
 </div>
@@ -95,6 +101,11 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+  }
+
+  .note {
+    margin: 0;
+    color: var(--muted);
   }
 
   h2 {

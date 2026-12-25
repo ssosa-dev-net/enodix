@@ -16,7 +16,7 @@ use enodix_core::policy::{
     Rule, Setting, Timing, Watcher, Writers, FILE_NAME, MAX_FILE_BYTES,
 };
 use enodix_core::preferences::Preferences;
-use enodix_core::workspace::Settings;
+use enodix_core::workspace::{ForwardSetting, Settings};
 use tempfile::TempDir;
 
 /// How long anything here may take.
@@ -113,9 +113,11 @@ const BOTH: &str = "legacy_crypto: forbidden\nupdate_check: required\n";
 #[test]
 fn each_word_a_setting_can_have() {
     use Setting::{
-        LegacyCrypto, LogFolder, LogSyslog, SessionLogs, UpdateCheck, Vault, VaultLockMinutes,
-        VaultLockWithComputer,
+        AgentForwarding, LegacyCrypto, LogFolder, LogSyslog, PortForwards, ScriptTunnels,
+        SessionLogs, SharedJumpLoginMinutes, SharedJumpLogins, TemporaryServers, UpdateCheck,
+        Vault, VaultLockMinutes, VaultLockWithComputer,
     };
+    let forbidden = Some(Rule::Forbidden);
     let set = |value: &str| Some(Rule::Set(value.into()));
     let folder = if cfg!(windows) {
         r"D:\Session logs"
@@ -154,6 +156,30 @@ fn each_word_a_setting_can_have() {
             "vault_lock_with_computer: required",
             VaultLockWithComputer,
             Some(Rule::Required),
+        ),
+        (
+            "agent_forwarding: forbidden",
+            AgentForwarding,
+            forbidden.clone(),
+        ),
+        ("agent_forwarding: allowed", AgentForwarding, None),
+        ("port_forwards: forbidden", PortForwards, forbidden.clone()),
+        (
+            "script_tunnels: forbidden",
+            ScriptTunnels,
+            forbidden.clone(),
+        ),
+        (
+            "temporary_servers: forbidden",
+            TemporaryServers,
+            forbidden.clone(),
+        ),
+        ("shared_jump_logins: forbidden", SharedJumpLogins, forbidden),
+        ("shared_jump_logins: allowed", SharedJumpLogins, None),
+        (
+            "shared_jump_login_minutes: 720",
+            SharedJumpLoginMinutes,
+            set("720"),
         ),
         (
             "legacy_crypto: forbidden",
@@ -211,12 +237,10 @@ fn no_file_is_no_policy() {
 }
 
 /// A key for a later version, or a typing error: named, and nothing else.
-/// The keys of the steps still to come are unknown ones too, rather than
-/// accepted and without effect.
 #[test]
 fn an_unknown_key_is_named_and_costs_nothing() {
     let policy = Site::with(
-        "agent_forwarding: forbidden\nlegacy_cripto: forbidden\nupdate_check: forbidden\n",
+        "a_later_setting: forbidden\nlegacy_cripto: forbidden\nupdate_check: forbidden\n",
     )
     .policy();
 
@@ -233,7 +257,7 @@ fn an_unknown_key_is_named_and_costs_nothing() {
         [
             (
                 MistakeKind::UnknownKey,
-                "line 1: agent_forwarding unknown setting".to_owned()
+                "line 1: a_later_setting unknown setting".to_owned()
             ),
             (
                 MistakeKind::UnknownKey,
@@ -294,6 +318,7 @@ fn a_value_that_is_none_is_not_applied() {
     let a_path = "(it can be: allowed, or a full path such as ";
     let a_server = "(it can be: allowed, or a server such as tls://logs.example.com:6514)";
     let minutes = "(it can be: allowed, or a number of minutes from 1 to 1440, such as 15)";
+    let shared_minutes = "(it can be: allowed, or a number of minutes from 1 to 720, such as 60)";
     let unseen = "has a character in it that cannot be seen; write it without double quotes";
     for (value, setting, said) in [
         ("log_folder: Session logs", Setting::LogFolder, a_path),
@@ -331,6 +356,16 @@ fn a_value_that_is_none_is_not_applied() {
             "vault_lock_minutes: true",
             Setting::VaultLockMinutes,
             minutes,
+        ),
+        (
+            "shared_jump_login_minutes: 0",
+            Setting::SharedJumpLoginMinutes,
+            shared_minutes,
+        ),
+        (
+            "shared_jump_login_minutes: 721",
+            Setting::SharedJumpLoginMinutes,
+            shared_minutes,
         ),
     ] {
         let policy = Site::with(format!("update_check: required\n{value}\n")).policy();
@@ -504,12 +539,21 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
         let policy = watcher.in_force();
         for &setting in Setting::ALL {
             let rule = match setting {
-                Setting::LegacyCrypto | Setting::UpdateCheck => Some(Rule::Forbidden),
+                Setting::LegacyCrypto
+                | Setting::UpdateCheck
+                | Setting::AgentForwarding
+                | Setting::PortForwards
+                | Setting::ScriptTunnels
+                | Setting::TemporaryServers
+                | Setting::SharedJumpLogins => Some(Rule::Forbidden),
                 Setting::SessionLogs | Setting::Vault | Setting::VaultLockWithComputer => {
                     Some(Rule::Required)
                 }
                 // Nothing is known of where, or how many.
-                Setting::LogFolder | Setting::LogSyslog | Setting::VaultLockMinutes => None,
+                Setting::LogFolder
+                | Setting::LogSyslog
+                | Setting::VaultLockMinutes
+                | Setting::SharedJumpLoginMinutes => None,
             };
             assert_eq!(policy.rule(setting), rule, "{setting:?}");
         }
@@ -1733,6 +1777,76 @@ fn the_controls_for_the_vaults_locks_are_held() {
     assert!(preferences.get("vaultLockWithComputer").is_some());
 }
 
+/// And for what goes around the network's own rules: a host's agent and
+/// forwards, and how logins to jump hosts are shared.
+#[test]
+fn the_controls_for_the_ways_around_are_held() {
+    let forward = |forward: &str| ForwardSetting {
+        name: "web".into(),
+        forward: forward.into(),
+    };
+    let policy = Policy::for_tests("agent_forwarding: forbidden\nport_forwards: forbidden\n");
+    for (agent, forwards, overridden) in [
+        (None, vec![], [false, false]),
+        (Some(false), vec![forward("off")], [false, false]),
+        (Some(true), vec![forward("L 8443:r1:443")], [true, true]),
+    ] {
+        let settings = Settings {
+            agent_forwarding: agent,
+            forwards,
+            ..Settings::default()
+        };
+        let held = policy.held_settings(&settings);
+        let shown = held.iter().map(|held| {
+            assert_eq!(held.value, HeldValue::Switch(false));
+            (held.field, held.overrides)
+        });
+        assert_eq!(
+            shown.collect::<Vec<_>>(),
+            [
+                ("agent_forwarding", overridden[0]),
+                ("forwards", overridden[1])
+            ]
+        );
+    }
+    let settings = serde_json::to_value(Settings::default()).unwrap();
+    assert!(settings.get("agent_forwarding").is_some() && settings.get("forwards").is_some());
+
+    let sharing = |policy: &str, share: bool, grace: u32| {
+        let chosen = Preferences {
+            share_jump_hosts: share,
+            jump_host_grace_minutes: grace,
+            ..Preferences::default()
+        };
+        let held = Policy::for_tests(policy).held_preferences(&chosen);
+        let [held] = &held[..] else {
+            panic!("one preference: {held:?}")
+        };
+        (held.field, held.value.clone(), held.overrides, held.at_most)
+    };
+    let never = "shared_jump_logins: forbidden\nshared_jump_login_minutes: 30\n";
+    for (share, overrides) in [(true, true), (false, false)] {
+        assert_eq!(
+            sharing(never, share, 5),
+            ("shareJumpHosts", HeldValue::Switch(false), overrides, None)
+        );
+    }
+    for (grace, holds) in [(0, 0), (5, 5), (60, 30)] {
+        assert_eq!(
+            sharing("shared_jump_login_minutes: 30\n", true, grace),
+            (
+                "jumpHostGraceMinutes",
+                HeldValue::Number(holds),
+                grace != holds,
+                Some(30)
+            )
+        );
+    }
+    let preferences = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(preferences.get("shareJumpHosts").is_some());
+    assert!(preferences.get("jumpHostGraceMinutes").is_some());
+}
+
 // ---- Nothing forgotten ----
 
 fn repository() -> PathBuf {
@@ -1743,10 +1857,10 @@ fn repository() -> PathBuf {
 #[test]
 fn every_setting_is_documented_and_tested() {
     let guide = fs::read_to_string(repository().join("docs/guide/policy.md")).unwrap();
-    let tests = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/policy_enforcement.rs"),
-    )
-    .unwrap();
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let tests = ["policy_enforcement.rs", "policy_ways_around.rs"]
+        .map(|file| fs::read_to_string(folder.join(file)).unwrap())
+        .concat();
     for &setting in Setting::ALL {
         let key = setting.file_key();
         let row = guide
