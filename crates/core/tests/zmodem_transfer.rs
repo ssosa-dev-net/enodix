@@ -862,7 +862,11 @@ async fn typing_waits_for_the_transfer_and_then_goes_out() {
     assert_eq!(statuses.last().unwrap().state, TransferState::Done);
     let seen = device_saw(device).await;
     assert_eq!(seen.ended, ZEnded::Done(vec![("image.bin".into(), data)]));
-    assert!(seen.after.ends_with(b"ls\r"), "{:?}", seen.after);
+    // Nothing to the program, which would lose it as it ends: to the shell,
+    // once that shows its prompt.
+    assert_eq!(seen.after, b"");
+    console.device.send(b"\r\nroot@sw1:~# ").unwrap();
+    console.device.received_ending_with(b"ls\r").await;
 }
 
 #[tokio::test]

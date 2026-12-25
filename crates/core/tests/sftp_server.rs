@@ -22,6 +22,7 @@ use enodix_core::session::{
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, TerminalSize,
 };
 use russh::keys::{Algorithm, PrivateKey};
+use russh::{cipher, kex, Preferred};
 use russh_sftp::protocol::{
     Close, FSetStat, FileAttributes, Open, OpenFlags, Packet, Read, StatusCode, Write,
 };
@@ -1766,4 +1767,75 @@ async fn a_file_or_folder_is_never_served_by_its_short_name() {
         fs::read(served.join("r1.cfg.enodix-partial")).unwrap(),
         b"half"
     );
+}
+
+/// The key exchanges IOS-XE 17.3 offers, as captured from one: three modern
+/// ones, over the NIST curves, and an outdated one.
+const IOS_XE_KEX: &[kex::Name] = &[
+    kex::ECDH_SHA2_NISTP256,
+    kex::ECDH_SHA2_NISTP384,
+    kex::ECDH_SHA2_NISTP521,
+    kex::DH_G14_SHA1,
+];
+
+#[tokio::test]
+async fn a_device_that_exchanges_keys_over_the_nist_curves_alone_fetches_a_file() {
+    let folder = folder();
+    fs::write(folder.served.join("img.bin"), b"image").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    for one in &IOS_XE_KEX[..3] {
+        let algorithms = Preferred {
+            kex: vec![*one].into(),
+            ..Preferred::default()
+        };
+        let mut device = SftpDevice::connect_offering(server.address(), Takes::AsRead, algorithms)
+            .await
+            .unwrap();
+        let status = server.status();
+        assert!(device.log_in(&status.username, &status.password).await);
+        let sftp = device.sftp().await.unwrap();
+        assert_eq!(sftp.read("img.bin").await.unwrap(), b"image");
+    }
+}
+
+/// Outdated algorithms are never taken, and the log says why the device got
+/// nothing: it may show only "0 bytes copied" itself.
+#[tokio::test]
+async fn a_device_with_outdated_algorithms_only_is_refused_and_logged() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let outdated = |algorithms| async {
+        let address = server.address();
+        let connected = SftpDevice::connect_offering(address, Takes::AsRead, algorithms).await;
+        assert!(connected.is_err());
+    };
+    outdated(Preferred {
+        kex: vec![kex::DH_G14_SHA1, kex::DH_G1_SHA1].into(),
+        ..Preferred::default()
+    })
+    .await;
+    let reason = refused(&settled(&server, SftpOperation::Connect, "").await);
+    assert_eq!(
+        reason,
+        "no key-exchange algorithm in common with this server, which takes no outdated one; \
+         the device offers diffie-hellman-group14-sha1, diffie-hellman-group1-sha1. The TFTP \
+         and FTP servers need none"
+    );
+    outdated(Preferred {
+        cipher: vec![cipher::AES_256_CBC, cipher::TRIPLE_DES_CBC].into(),
+        ..Preferred::default()
+    })
+    .await;
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = server.status();
+        if status.log.iter().any(|line| {
+            matches!(&line.outcome, SftpOutcome::Refused { reason }
+                if reason.contains("no cipher") && reason.contains("aes256-cbc, 3des-cbc"))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < until, "{:?}", status.log);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

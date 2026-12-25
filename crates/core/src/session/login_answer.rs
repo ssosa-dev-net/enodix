@@ -483,7 +483,8 @@ enum Question {
     Unsure,
     /// The device's prompt after the password went: it was taken (#488).
     LoggedIn,
-    /// The same, by a line that only looks like one ([`looks_like_a_prompt`]).
+    /// The same, by a line that only looks like one ([`looks_like_a_prompt`]),
+    /// or by a log message behind the prompt.
     OtherPrompt,
     /// A line that would look like one, but says that the password was refused
     /// (`Access denied. Retry>`, #658).
@@ -889,6 +890,11 @@ impl LoginWatch {
                     self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
                 } else if self.pass.is_some() && self.answered.password && self.refuses(&line) {
                     self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
+                } else if self.pass.is_some()
+                    && self.answered.password
+                    && self.writes_past_its_prompt(&line)
+                {
+                    self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
                 }
             }
             Stage::EnableSent => {
@@ -912,6 +918,9 @@ impl LoginWatch {
                 } else if self.refuses(&line) {
                     self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
                     return;
+                } else if self.writes_past_its_prompt(&line) {
+                    self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
+                    return;
                 } else {
                     return;
                 };
@@ -934,7 +943,16 @@ impl LoginWatch {
         self.past.completed(completed, None, |line| {
             !(limited && line.len() > MAX_QUESTION_LINE) && prompt.matches(line)
         });
-        self.past.prompt(&self.text.current_line()).is_some()
+        let line = self.text.current_line();
+        // Anything on it may be a question, or the start of a refusal.
+        line.trim().is_empty() && self.past.prompt("").is_some()
+    }
+
+    /// The same by the message shown now, which has no line end: IOS sends
+    /// none until something else is written. It may come in pieces, so it
+    /// counts only once it stays, as [`Question::OtherPrompt`] does.
+    fn writes_past_its_prompt(&self, line: &str) -> bool {
+        !self.said_no && !says_no(line) && self.past.prompt(line).is_some()
     }
 
     /// Whether the device let the login in, by a `line` after the password
@@ -1659,6 +1677,37 @@ mod tests {
                 watch.output(piece.as_bytes(), Instant::now());
             }
             // Its pass is over once the password was taken.
+            assert_eq!(!watch.watching(), taken, "{output:?}");
+        }
+    }
+
+    /// IOS sends no line end after the message, and it may come in pieces: a
+    /// refusal is not taken for a login meanwhile.
+    #[test]
+    fn a_log_message_with_no_line_end_says_so_only_once_it_stays() {
+        const MESSAGE: &str = "*Dec 24 10:00:00: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success";
+        const LINK: &str = "*Dec 24 10:00:00: %LINK-3-UPDOWN: Interface Gi2, changed state to up";
+        const REFUSED: &str = "\r\n%SEC_LOGIN-4-LOGIN_FAILED: ";
+        for (output, taken) in [
+            (format!("\r\nr1#\r\n{MESSAGE}"), true),
+            (format!("\r\n{MESSAGE}"), false),
+            (format!("\r\nr1#{REFUSED}Login failed"), false),
+            (format!("\r\nr1#{REFUSED}|Login failed"), false),
+            (format!("\r\nr1#{REFUSED}Login failed|\r\n{MESSAGE}"), false),
+            // Another message before it, which only this one ends.
+            (format!("\r\nr1#\r\n{LINK}|\r\nUsername: "), false),
+            (format!("\r\nr1#\r\n{LINK}|{REFUSED}|Login failed"), false),
+        ] {
+            let mut watch = watch();
+            watch.answered.password = true;
+            watch.stage = Stage::Answered;
+            watch.pass = Some(crate::session::login_gate::a_pass());
+            let now = Instant::now();
+            for piece in output.split('|') {
+                watch.output(piece.as_bytes(), now);
+                assert!(watch.watching(), "at once: {output:?}");
+            }
+            watch.due(now + OTHER_PROMPT_SETTLE);
             assert_eq!(!watch.watching(), taken, "{output:?}");
         }
     }

@@ -590,19 +590,22 @@ async fn typing_and_a_break_wait_for_the_end_and_the_log_holds_none_of_the_file(
     // Only what the device sent before the transfer was in place.
     assert!(shown.iter().all(|byte| *byte == b'C'), "{shown:?}");
     output_ending_with(&mut shell.events, TELNET_PROMPT).await;
-    let seen = server.modem_seen();
-    assert!(
-        seen[0].after.starts_with(b"held line\rgroup\r"),
-        "the device got {:?}",
-        String::from_utf8_lossy(&seen[0].after)
-    );
+    // At the prompt, once the program was over.
+    let typed = ["held line", "group"].map(String::from);
+    tokio::time::timeout(WAIT, async {
+        while !server.lines().ends_with(&typed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the device got {:?}", server.lines()));
+    assert_eq!(server.modem_seen()[0].after, b"");
     // The break came where it was sent: after `held `, before `line`.
     let breaks = server.before_breaks();
     assert_eq!(breaks.len(), 1);
     assert!(breaks[0].ends_with("held "), "{breaks:?}");
     shell.type_in("breaks\r");
-    let counted = output_ending_with(&mut shell.events, TELNET_PROMPT).await;
-    assert!(String::from_utf8_lossy(&counted).contains("1\r\n"));
+    output_ending_with(&mut shell.events, b"breaks\r\n1\r\ntest-telnet> ").await;
 
     shell.manager.close(shell.id).unwrap();
     while !matches!(next_state(&mut shell.events).await, SessionState::Closed(_)) {}

@@ -253,6 +253,25 @@ impl Lab {
         }
     }
 
+    /// `expected`, typed during the transfer, reaches the device at its
+    /// prompt, and nothing of it the program before (`rz` and `rx` lose what
+    /// comes while they end).
+    async fn gets_at_its_prompt(&mut self, expected: &'static str) {
+        self.terminal_is_back().await;
+        if let Some(program) = self.seen(1).await.first() {
+            let got = text(&program.after);
+            assert!(!got.contains("held"), "{:?}: {got:?}", self.kind);
+        }
+        let Some(line) = self.line() else {
+            output_containing(&mut self.events, expected).await;
+            return;
+        };
+        let enough = move |got: &[u8]| text(got).ends_with(expected);
+        let got = read_until(line, enough, WAIT).await;
+        // After what a cancelled program left unread.
+        assert!(text(&got).ends_with(expected), "{:?}: {got:?}", self.kind);
+    }
+
     fn zmodem_seen(&self) -> Vec<ZSeen> {
         match &self.device {
             Device::Serial(_) | Device::Raw(_) => self.record.zmodem(),
@@ -367,14 +386,9 @@ async fn a_cancel_by_the_user_tells_the_device_and_lets_go_of_what_was_typed() {
             TransferState::Cancelled { by_device: false },
             "{kind:?}"
         );
-        lab.terminal_is_back().await;
+        lab.gets_at_its_prompt("held line").await;
         let seen = &lab.seen(1).await[0];
         assert_eq!(seen.ended, Ended::CancelledBySession, "{kind:?}");
-        assert!(
-            text(&seen.after).ends_with("held line"),
-            "{kind:?}: the device got {:?}",
-            text(&seen.after)
-        );
     }
 }
 
@@ -393,13 +407,71 @@ async fn a_cancel_by_the_device_gives_the_terminal_back() {
             TransferState::Cancelled { by_device: true },
             "{kind:?}"
         );
-        lab.terminal_is_back().await;
+        lab.gets_at_its_prompt("held line").await;
         let seen = &lab.seen(1).await[0];
         assert_eq!(seen.ended, Ended::Cancelled, "{kind:?}");
-        assert!(
-            text(&seen.after).ends_with("held line"),
-            "{kind:?}: the device got {:?}",
-            text(&seen.after)
+    }
+}
+
+/// `rz` (#508's lab run): a line typed during a send went out with the
+/// closing `OO`, and `rz` took it with that.
+#[tokio::test]
+async fn what_is_typed_during_a_zmodem_send_goes_to_the_shell() {
+    for kind in KINDS {
+        let mut lab = Lab::open(kind).await;
+        let file = lab.file(&awkward(40_000));
+        lab.run("rz").await;
+        let action = TransferAction::Send(vec![file]);
+        lab.start_as(ModemProtocol::Zmodem, action, TransferTimeouts::default())
+            .await
+            .unwrap();
+        lab.type_in("held line");
+        let (status, _) = lab.ended().await;
+        assert_eq!(status.state, TransferState::Done, "{kind:?}: {status:?}");
+        lab.terminal_is_back().await;
+        let got = text(&lab.zmodem_seen()[0].after);
+        assert_eq!(got, "", "{kind:?}: rz got it");
+        match lab.line() {
+            Some(line) => {
+                let enough = |got: &[u8]| text(got).ends_with("held line");
+                assert_eq!(text(&read_until(line, enough, WAIT).await), "held line");
+            }
+            None => output_containing(&mut lab.events, "held line").await,
+        }
+    }
+}
+
+/// A device that shows nothing after a transfer gets what was typed all the
+/// same, a little later, and a transfer asked for meanwhile starts after it.
+#[tokio::test]
+async fn a_device_that_shows_no_prompt_gets_what_was_typed() {
+    for kind in HELD_LINES {
+        let mut lab = Lab::open(kind).await;
+        let file = lab.file(&awkward(5000));
+        let line = lab.line().unwrap();
+        let record = lab.record.clone();
+        let program = Program::parse("rx").unwrap();
+        let device = line.try_clone().unwrap();
+        std::thread::spawn(move || program.play(device, &record));
+        let send = || TransferAction::Send(vec![file.clone()]);
+        lab.start(send()).await.unwrap();
+        lab.type_in("held line");
+        let (status, _) = lab.ended().await;
+        assert_eq!(status.state, TransferState::Done, "{kind:?}: {status:?}");
+        // Taken only once the line went, so it is asked for beside the read.
+        let enough = |got: &[u8]| text(got).ends_with("held line");
+        let (started, got) = tokio::join!(lab.start(send()), async {
+            lab.seen(1).await;
+            read_until(line, enough, WAIT).await
+        });
+        started.unwrap();
+        assert_eq!(text(&got), "held line", "{kind:?}");
+        lab.manager.cancel_transfer(lab.id).unwrap();
+        let (status, _) = lab.ended().await;
+        assert_eq!(
+            status.state,
+            TransferState::Cancelled { by_device: false },
+            "{kind:?}"
         );
     }
 }
@@ -424,26 +496,14 @@ async fn what_is_typed_during_a_transfer_waits_for_its_end_in_order() {
         let (status, _) = lab.ended().await;
         assert_eq!(status.state, TransferState::Done, "{kind:?}: {status:?}");
         assert_eq!(status.retries, 0, "{kind:?}: {status:?}");
-        // At once, while what was held may still be on its way. Checked where
-        // the test holds the line: a shell may be back before it comes.
-        let expected = match &lab.device {
-            Device::Serial(_) | Device::Raw(_) => {
-                lab.type_in(" and more");
-                "held line and more"
-            }
-            Device::Ssh(_) | Device::Telnet(_) => "held line",
-        };
-        lab.terminal_is_back().await;
+        // At once, while what was held still waits.
+        lab.type_in(" and more");
+        lab.gets_at_its_prompt("held line and more").await;
         let seen = &lab.seen(1).await[0];
         let Ended::Done(files) = &seen.ended else {
             panic!("{kind:?}: {seen:?}");
         };
         assert!(files[0].1.starts_with(&data), "{kind:?}: the file changed");
-        let mut after = seen.after.clone();
-        if let Some(line) = lab.line() {
-            // A break holds the line longer than the program listens.
-            after.extend(read_until(line, move |_| false, Duration::from_secs(1)).await);
-        }
         match &lab.device {
             Device::Serial(device) => {
                 let breaks = device.breaks();
@@ -457,7 +517,6 @@ async fn what_is_typed_during_a_transfer_waits_for_its_end_in_order() {
             }
             Device::Ssh(_) | Device::Raw(_) => {}
         }
-        assert_eq!(text(&after), expected, "{kind:?}");
     }
 }
 
@@ -486,7 +545,7 @@ async fn a_transfer_waits_for_the_input_typed_before_it() {
         lab.type_in("held line");
         let (status, _) = lab.ended().await;
         assert_eq!(status.state, TransferState::Done, "{kind:?}: {status:?}");
-        lab.terminal_is_back().await;
+        lab.gets_at_its_prompt("held line").await;
         let seen = &lab.seen(1).await[0];
         assert!(
             text(&seen.before) == typed.concat(),
@@ -498,7 +557,6 @@ async fn a_transfer_waits_for_the_input_typed_before_it() {
             panic!("{kind:?}: {seen:?}");
         };
         assert!(files[0].1.starts_with(&data), "{kind:?}: the file changed");
-        assert_eq!(text(&seen.after), "held line", "{kind:?}");
     }
 }
 

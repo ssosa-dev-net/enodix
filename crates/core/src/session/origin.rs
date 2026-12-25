@@ -644,7 +644,9 @@ impl Profiles<'_> {
         // key and agent logins (#93): the host-key card says them.
         let moves = match way {
             HostWay::Serial => Vec::new(),
-            HostWay::Ssh { .. } | HostWay::Telnet | HostWay::Raw => self.address_changes(id)?,
+            HostWay::Ssh { .. } => self.address_changes(id)?,
+            HostWay::Telnet => self.address_changes_by(id, Some(LoginWay::Telnet))?,
+            HostWay::Raw => self.address_changes_by(id, None)?,
         };
         let mut login_answers = None;
         let (target, login, session_login) = match way {

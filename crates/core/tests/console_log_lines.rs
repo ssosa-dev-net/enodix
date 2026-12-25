@@ -1,6 +1,7 @@
 //! Jobs on a device that writes past its prompt (#513): a console shows a
 //! log message after the prompt, and IOS without `logging synchronous` does
-//! not show the prompt again. The job presses Enter, once, to see it, over
+//! not show the prompt again, nor sends a line end after the message (seen on
+//! IOS-XE 17.3; `ended` is a device that does). The job presses Enter, once, to see it, over
 //! telnet and on a serial line alike; a device that is only slow gets none.
 
 mod support;
@@ -25,6 +26,11 @@ const WITHIN: Duration = Duration::from_secs(60);
 
 /// What IOS shows on its console at every `end`.
 const CONFIGURED: &str = "*Dec 23 10:00:00.123: %SYS-5-CONFIG_I: Configured from console by lab";
+
+/// The message `text` of a device that ends its line.
+fn ended(text: &str) -> String {
+    format!("{text}\r\n")
+}
 
 const SNIPPETS: &str = r#"Change: "configure terminal\nend\nwrite memory"
 Change with steps:
@@ -131,6 +137,27 @@ async fn a_change_is_saved_over_telnet_though_a_log_line_follows_the_prompt() {
     let (device, lab) = telnet_lab().await;
     device.log_after("end", CONFIGURED);
     assert_change_saved(&device, &lab, "Change").await;
+}
+
+#[tokio::test]
+async fn a_change_is_saved_though_the_log_line_is_ended_or_another_follows() {
+    let message = "%SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: lab] at 20:24:22 UTC";
+    for name in ["Change", "Change with steps"] {
+        let (ending, one) = telnet_lab().await;
+        ending.log_after("end", &ended(CONFIGURED));
+        let (twice, two) = telnet_lab().await;
+        twice.log_after("end", message);
+        twice.log_after("end", CONFIGURED);
+        for (device, lab) in [(ending, one), (twice, two)] {
+            let ran = run_snippet(&support::manager(), &lab, name).await;
+            assert_done(&ran);
+            let lines = device.lines();
+            assert_eq!(
+                lines[1..],
+                ["configure terminal", "end", "", "write memory"]
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -257,7 +284,7 @@ async fn a_backup_holds_the_configuration_alone() {
 #[tokio::test]
 async fn a_backup_with_more_after_the_prompt_keeps_nothing() {
     let (device, lab) = telnet_lab().await;
-    device.log_with("show running-config", "interface Loopback0\r\nend");
+    device.log_with("show running-config", "interface Loopback0\r\nend\r\n");
     let plan = lab.plan(&folder(""), &JobStep::ConfigBackup);
     let options = JobOptions {
         configs: Some(ConfigStore::new(lab.folder("configs"))),
@@ -310,7 +337,7 @@ async fn a_console_whose_first_prompt_never_stays_is_said_to_be_logged_in() {
     let output = &ran.result("r1.yaml").output;
     let note = console_may_be_logged_in(
         "COM3",
-        "the console was not at its prompt (it showed nothing on its last line), so \"exit\" was not sent",
+        &format!("the console was not at its prompt (its last line is {CONFIGURED:?}), so \"exit\" was not sent"),
     );
     assert!(output.ends_with(&note), "{output}");
 }

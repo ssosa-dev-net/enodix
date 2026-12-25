@@ -65,6 +65,34 @@ function SmartAppControlOff {
   } catch { Say "Smart App Control could not be turned off: $_" }
 }
 
+# Windows Sandbox can name a WebView2 in its registry that is not on its
+# disk (seen on 2026-12-25: 158 named, only 159 there), and then no app can
+# show a page. The entries get the newest version that is there, for this run
+# only: the sandbox is thrown away, and the host is not touched.
+function WebView2Entry {
+  $id = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+  $update = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate"
+  $folder = "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application"
+  try {
+    $there = @(Get-ChildItem $folder -Directory -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -match '^\d+(\.\d+){3}$' -and (Test-Path (Join-Path $_.FullName "msedgewebview2.exe")) } |
+      Sort-Object { [version]$_.Name })
+    if (-not $there.Count) { return }
+    $newest = $there[-1]
+    foreach ($key in "$update\Clients\$id", "$update\ClientState\$id") {
+      $entry = Get-ItemProperty $key -ErrorAction SilentlyContinue
+      if ($entry.pv -and $there.Name -notcontains $entry.pv) {
+        Set-ItemProperty -Path $key -Name pv -Value $newest.Name
+        Say "WebView2 $($entry.pv) is named but not there: $key names $($newest.Name) for this run"
+      }
+      if ($entry.EBWebView -and -not (Test-Path (Join-Path $entry.EBWebView "msedgewebview2.exe"))) {
+        Set-ItemProperty -Path $key -Name EBWebView -Value $newest.FullName
+        Say "WebView2's folder $($entry.EBWebView) is not there: $key names $($newest.FullName) for this run"
+      }
+    }
+  } catch { Say "WebView2's entry could not be corrected: $_" }
+}
+
 # After a failure: the latest code-integrity events, which name the file a
 # policy refused and the policy.
 function CodeIntegrity {
@@ -185,6 +213,7 @@ try {
   Say "logged on; the run starts"
   $job = Get-Content (Join-Path $out "job.json") -Raw | ConvertFrom-Json
   SmartAppControlOff
+  WebView2Entry
   Facts
   if ($job.mode -eq "smoke") { $code = Smoke $job } else { $code = Installer $job }
 } catch {

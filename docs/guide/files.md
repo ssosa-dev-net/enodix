@@ -767,8 +767,8 @@ seconds).
 
 ## An SFTP server for devices that fetch files
 
-A device that can copy over SFTP (`copy sftp: flash:` on IOS-XE,
-`file copy sftp://...` on Junos, `copy sftp:` on NX-OS) can fetch a file
+A device that can copy over SFTP (`copy sftp: flash:` on IOS-XE, `sftp`
+from the shell on Junos, `copy sftp:` on NX-OS) can fetch a file
 from the app the same way, encrypted and with a login. **SFTP server** in
 the palette (Ctrl+K) opens its panel. Its **Folder**, **Address**,
 **Minutes**, **Answer any address** and **Also answer these addresses**
@@ -781,7 +781,9 @@ Once it listens, the panel shows:
 - **User name** and **Password**: made for this start, shown only here
   while it runs, never stored. Type them on the device, for example
   `copy sftp://user@192.0.2.10/c2900.bin flash:` (the device asks for the
-  password). The next start makes others.
+  password). On Junos, `file copy` takes no `sftp://` address: type
+  `start shell`, then `sftp -P 22 user@192.0.2.10:/junos.tgz` with the
+  server's port. The next start makes others.
 - The server's **host keys** (Ed25519, ECDSA and RSA), with their SHA-256
   fingerprints, also made for this start. Compare the one the device
   shows. As they change at each start, a device that remembers host keys
@@ -835,9 +837,14 @@ What a device cannot do:
   One connection may have 2 SFTP sessions open at once, and 1000 in all;
   after that the device has to connect again.
 
-A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
-ciphers, as old IOS releases) cannot connect: use the TFTP or the FTP
-server for it.
+The server offers the algorithms a session offers without
+[Legacy crypto](legacy-crypto.md#what-the-switch-changes), and no setting
+adds others. A device that only speaks legacy SSH algorithms (SHA-1 key
+exchange, CBC ciphers or `ssh-rsa` signatures, as old IOS releases) cannot connect: use the TFTP or
+the FTP server for it. The panel's log then says that there is no algorithm
+in common and what the device offers. Look there when a copy fails before
+the device asks for the password: IOS-XE may only say `0 bytes copied` and
+leave an empty file behind.
 
 ## An FTP server for old devices
 

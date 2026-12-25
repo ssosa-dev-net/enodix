@@ -1707,8 +1707,9 @@ has open, and its connection is then closed, within a few seconds. Then:
   app's. The panel shows their SHA-256 fingerprints, to compare with what
   the device shows. As they change with each start, a device that keeps
   known hosts will warn the next time: compare the fingerprint again.
-  The algorithms are russh's defaults (no SHA-1 key exchange, no CBC), so
-  a device that only speaks legacy SSH cannot connect.
+  The algorithms are those a session offers with Legacy crypto off (no
+  SHA-1 key exchange or signature, no CBC), and no setting adds others, so a device that
+  only speaks legacy SSH cannot connect.
 - **Only SFTP.** The `sftp` subsystem is the only thing served: a shell,
   a command (so `scp` too, unless it copies over SFTP, as OpenSSH's does
   since version 9), a terminal, an environment variable, X11, agent

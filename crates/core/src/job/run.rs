@@ -2435,7 +2435,11 @@ impl HostRunner {
     /// Takes output from the device: acknowledged at once, kept as text.
     fn take(&mut self, events: &SessionEvents, bytes: &[u8]) {
         events.acknowledge(bytes.len());
+        let shown = self.text.current_line_to_cursor();
         let lines = self.text.push(bytes);
+        let now = self.text.current_line_to_cursor();
+        self.past
+            .heard(&shown, lines.lines().next().unwrap_or(&now));
         if let Some(heard) = &mut self.login_heard {
             heard.completed(&lines);
         }

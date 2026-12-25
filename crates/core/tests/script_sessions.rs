@@ -270,8 +270,10 @@ async fn a_send_during_a_file_transfer_waits_for_its_end() {
     padded.resize(3072, support::modem::SUB);
     assert_eq!(files[0].1, padded);
     assert_eq!(seen.before, b"");
+    // At the prompt: not to the program, which may lose it as it ends.
     let after = String::from_utf8_lossy(&seen.after).into_owned();
-    assert!(after.starts_with("from-the-script"), "{after:?}");
+    assert!(!after.contains("from-the-script"), "{after:?}");
+    shown.shows("from-the-script").await;
     sending.await.unwrap().unwrap();
 }
 

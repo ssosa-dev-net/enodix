@@ -76,7 +76,11 @@ impl Waiter {
 
     /// Takes output from the session.
     fn take(&mut self, bytes: &[u8]) {
+        let shown = self.screen.current_line_to_cursor();
         let lines = self.screen.push(bytes);
+        let now = self.screen.current_line_to_cursor();
+        self.past
+            .heard(&shown, lines.lines().next().unwrap_or(&now));
         let mut answer = lines.as_str();
         if let Some(line) = &self.unseen {
             let mut end = 0;

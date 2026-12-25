@@ -1905,7 +1905,10 @@ A bar under the terminal shows the file, the bytes moved, the blocks and the
 retries, and has **Cancel**, which tells the device to stop as the protocol
 says. While a transfer runs the terminal shows nothing of what the device
 sends and holds what you type; when it ends the terminal has the line again,
-and what you typed meanwhile goes out then.
+and what you typed meanwhile goes out once the device is back at its prompt
+(it showed text and then nothing for a quarter of a second), or after 3
+seconds: a program such as `rz` loses what comes while it ends.
+If the session closes before that, it does not go out.
 
 - A damaged block is sent (or asked for) again, up to 10 times in a row. A
   device that does not start within a minute, or stops answering for 10

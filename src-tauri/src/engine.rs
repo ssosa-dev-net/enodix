@@ -31,6 +31,9 @@ use windows_sys::Win32::Globalization::{
     GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES, MAX_LOCALE_NAME,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+};
 
 use crate::AppHandle;
 
@@ -65,14 +68,59 @@ unsafe impl Sync for Carried {}
 /// unloaded by then.
 static ENVIRONMENT: OnceLock<Carried> = OnceLock::new();
 
-/// Makes the environment, before the first window. On the app's own thread.
-pub(crate) fn start(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+/// Makes the environment, before the first window, or says why it cannot be
+/// made. On the app's own thread.
+pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
     // Where Tauri has a window's data without being told.
-    let folder = app.path().app_local_data_dir()?;
-    std::fs::create_dir_all(&folder)?;
-    let _ = ENVIRONMENT.set(Carried(create(&folder)?));
+    let folder = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| format!("Its data folder cannot be found: {error}"))?;
+    std::fs::create_dir_all(&folder).map_err(|error| {
+        format!(
+            "Its data folder {} cannot be made: {error}",
+            folder.display()
+        )
+    })?;
+    let made = create(None, &folder).map_err(|error| broken(&error))?;
+    let _ = ENVIRONMENT.set(Carried(made));
     Ok(())
 }
+
+/// Says in a window of Windows' own why the app `name` ends: without the
+/// engine it has none to say it in, and a release build has no console. Left
+/// to Tauri, the failure would end the app with nothing shown. Returns once
+/// the user closed it.
+pub(crate) fn tell_it_cannot_start(name: &str, why: &str) {
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (text, title) = (wide(&format!("{name} cannot start.\n\n{why}")), wide(name));
+    // SAFETY: both texts end in a zero and outlive the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+}
+
+/// What to say when WebView2 fails with `error`.
+fn broken(error: &webview2_com::Error) -> String {
+    // Its own text for the others is for a developer.
+    let error = match error {
+        webview2_com::Error::WindowsError(error) => error.to_string(),
+        other => other.to_string(),
+    };
+    format!(
+        "Microsoft Edge WebView2, which draws its window, did not start.\n\n\
+         Windows says: {error}\n\n\
+         Repair Microsoft Edge WebView2 Runtime under Windows' installed apps, or install it from {DOWNLOAD}"
+    )
+}
+
+/// Microsoft's page for the engine.
+const DOWNLOAD: &str = "https://developer.microsoft.com/microsoft-edge/webview2";
 
 /// The environment for a window about to be built, on any thread. None when
 /// the app is ending, and no window can be built either.
@@ -86,8 +134,11 @@ pub(crate) fn environment(app: &AppHandle) -> Option<ICoreWebView2Environment> {
     rx.recv().ok()?.map(|carried| carried.0)
 }
 
-fn create(folder: &Path) -> webview2_com::Result<ICoreWebView2Environment> {
-    let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+/// The environment for the data `folder`, with the installed engine, or the
+/// one in the folder `engine`.
+fn create(engine: Option<&Path>, folder: &Path) -> webview2_com::Result<ICoreWebView2Environment> {
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    let (engine, folder) = (engine.map(wide), wide(folder));
     let options = ICoreWebView2EnvironmentOptions::from(options());
     let (tx, rx) = mpsc::channel();
     let made = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
@@ -99,12 +150,14 @@ fn create(folder: &Path) -> webview2_com::Result<ICoreWebView2Environment> {
             Ok(())
         },
     ));
-    // SAFETY: `folder` ends in a zero and outlives the call; the objects are
+    // SAFETY: the paths end in a zero and outlive the call; the objects are
     // used on this thread, whose messages `wait_with_pump` handles.
     unsafe {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         CreateCoreWebView2EnvironmentWithOptions(
-            PCWSTR::null(),
+            engine
+                .as_ref()
+                .map_or(PCWSTR::null(), |engine| PCWSTR(engine.as_ptr())),
             PCWSTR(folder.as_ptr()),
             &options,
             &made,
@@ -182,6 +235,18 @@ mod tests {
     use webview2_com::take_pwstr;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions3;
     use windows_core::{BOOL, PWSTR};
+
+    /// As with a broken WebView2: the folder that should hold it is empty.
+    #[test]
+    fn an_engine_that_cannot_start_is_told_with_the_reason() {
+        let (engine, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let error = create(Some(engine.path()), data.path()).err().unwrap();
+        let told = broken(&error);
+        assert!(told.contains("Windows says: "), "{told}");
+        assert!(told.contains("(0x8"), "no code: {told}");
+        assert!(!told.contains("HRESULT("), "{told}");
+        assert!(told.contains(DOWNLOAD), "{told}");
+    }
 
     /// Asked as the engine asks them.
     #[test]

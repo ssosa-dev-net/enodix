@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use russh::client::{self, AuthResult, DisconnectReason, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::ChannelMsg;
+use russh::{ChannelMsg, Preferred};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{Init, Packet};
 
@@ -93,6 +93,15 @@ impl SftpDevice {
     /// Connects to `server` as a device that takes what it is sent as
     /// `takes` says (no login yet).
     pub async fn connect_taking(server: SocketAddr, takes: Takes) -> Result<Self, Unreached> {
+        Self::connect_offering(server, takes, Preferred::default()).await
+    }
+
+    /// Connects to `server` as a device that offers only `algorithms`.
+    pub async fn connect_offering(
+        server: SocketAddr,
+        takes: Takes,
+        algorithms: Preferred,
+    ) -> Result<Self, Unreached> {
         let socket = match tokio::net::TcpStream::connect(server).await {
             Ok(socket) => socket,
             Err(_) => return Err(Unreached::Refused),
@@ -107,6 +116,7 @@ impl SftpDevice {
         };
         let mut config = client::Config {
             inactivity_timeout: Some(WAIT),
+            preferred: algorithms,
             ..Default::default()
         };
         match takes {
