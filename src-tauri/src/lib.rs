@@ -3821,6 +3821,8 @@ async fn job_plan(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    // The saved job it is a run of, planned again with other answers (#602).
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     off_app(app, move |app| {
         job_plan_now(
@@ -3831,11 +3833,13 @@ async fn job_plan(
             target,
             step,
             settings,
+            saved_job,
         )
     })
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
@@ -3844,6 +3848,7 @@ fn job_plan_now(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     keep_plan(
         &shell,
@@ -3854,6 +3859,7 @@ fn job_plan_now(
         |workspace, profiles| {
             job::plan(workspace, profiles, &target, &step)
                 .and_then(|plan| plan.with_settings(&settings.unwrap_or_default()))
+                .map(|plan| plan.of_saved_job(workspace, saved_job.as_deref()))
                 .map_err(|error| error.to_string())
         },
     )
@@ -4256,38 +4262,70 @@ struct RunsView {
     #[serde(flatten)]
     list: RunList,
     running: Vec<String>,
+    /// As of before they were read ([`RunStore::mark`]).
+    mark: String,
 }
 
 /// The open workspace's kept runs, newest first (none without an id).
 #[tauri::command]
-fn job_runs(shell: State<'_, Shell>, runs: State<'_, Runs>) -> Result<RunsView, String> {
+async fn job_runs(app: AppHandle) -> Result<RunsView, String> {
+    // Off the window's thread: read again every few seconds while a
+    // schedule's run goes on (#602).
+    off_app(app, move |app| {
+        job_runs_now(&app.state::<Shell>(), &app.state::<Runs>())
+    })
+    .await?
+}
+
+/// The id of the open workspace, if it has one.
+fn open_workspace_id(shell: &Shell) -> Result<Option<String>, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let Some(id) = workspace.id() else {
+    Ok(workspace.id().map(str::to_string))
+}
+
+fn job_runs_now(shell: &Shell, runs: &Runs) -> Result<RunsView, String> {
+    let Some(id) = open_workspace_id(shell)? else {
         return Ok(RunsView {
             list: RunList {
                 runs: Vec::new(),
                 damaged: Vec::new(),
             },
             running: Vec::new(),
+            mark: String::new(),
         });
     };
     Ok(RunsView {
-        list: runs.0.list(id).map_err(|error| error.to_string())?,
-        running: runs.0.running(id),
+        mark: runs.0.mark(&id).map_err(|error| error.to_string())?,
+        list: runs.0.list(&id).map_err(|error| error.to_string())?,
+        running: runs.0.running(&id),
     })
+}
+
+/// The mark of the open workspace's kept runs as they are now (#602): once it
+/// is not the one the runs were listed with, another program (a schedule's)
+/// added one, or one it keeps went on or ended.
+#[tauri::command]
+async fn job_runs_mark(app: AppHandle) -> Result<String, String> {
+    off_app(app, move |app| {
+        open_workspace_id(&app.state::<Shell>())?.map_or(Ok(String::new()), |id| {
+            let runs = app.state::<Runs>();
+            runs.0.mark(&id).map_err(|error| error.to_string())
+        })
+    })
+    .await?
 }
 
 /// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
 /// newest first: job runs, snippet steps and confirmed pastes (#153).
 #[tauri::command]
-fn activity_day(
-    activity: State<'_, ActivityLog>,
-    day: Option<String>,
-) -> Result<Vec<ActivityEntry>, String> {
-    activity
-        .day(&day.unwrap_or_else(ActivityLog::today))
-        .map_err(|error| error.to_string())
+async fn activity_day(app: AppHandle, day: Option<String>) -> Result<Vec<ActivityEntry>, String> {
+    off_app(app, move |app| {
+        app.state::<ActivityLog>()
+            .day(&day.unwrap_or_else(ActivityLog::today))
+            .map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// The preview last made of a "Fill in from devices" run: applying it
@@ -5766,10 +5804,8 @@ async fn session_reconnect(
     // A quick connection has no origin: it reconnects as made. A host's is
     // read again with the workspace held, which it is until the session has
     // its new target: no rename and no change of its login comes in between.
-    let guard = match manager.origin(session).map_err(failed)? {
-        None => None,
-        Some(_) => Some(shell.hold_workspace()),
-    };
+    let of_a_host = manager.origin(session).map_err(failed)?.is_some();
+    let guard = of_a_host.then(|| shell.hold_workspace());
     let mut record = None;
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
@@ -8741,6 +8777,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             schedules::schedule_remove,
             schedules::schedule_move_here,
             job_runs,
+            job_runs_mark,
             activity_day,
             job_run,
             job_run_output,

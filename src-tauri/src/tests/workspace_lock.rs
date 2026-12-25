@@ -17,16 +17,19 @@
 //!   workspace), fails the check, to be named so.
 //! - A function takes the workspace if it does so itself or calls one that
 //!   does (free functions by name, `Type::method`, and methods).
-//! - The workspace is held after `let guard = shell.hold_workspace();` until
-//!   the end of its block or `drop(guard)`; by a hold in a statement's
-//!   temporaries (`shell.hold_workspace().as_ref()…`, the scrutinee of a
-//!   `match`, `if let` or `while let`) for that whole statement; and
-//!   inside the closure given to a function that calls it while holding
-//!   it (`edit`, `relocate`, `with_profiles`…).
+//! - The workspace is held after `let guard = shell.hold_workspace();` (also
+//!   `….then(|| shell.hold_workspace())`) until the end of its block or
+//!   `drop(guard)`; by a hold in a statement's temporaries
+//!   (`shell.hold_workspace().as_ref()…`, the scrutinee of a `match`,
+//!   `if let` or `while let`) for that whole statement; and inside the
+//!   closure given to a function that calls it while holding it (`edit`,
+//!   `relocate`, `with_profiles`…).
 //!
 //! Calls inside macros are read as far as their arguments parse as
 //! expressions (`format!`, `eprintln!`…). A closure kept in a variable and
-//! called later is not followed.
+//! called later is not followed, nor is a guard that a function or a `match`
+//! gives back (`host_made`, for `session_open`): taking the workspace then
+//! panics in the tests that go that way (`HOLDING_WORKSPACE`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -558,7 +561,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The statement `let guard = shell.hold_workspace();`: the guard's name.
+    /// The statement `let guard = shell.hold_workspace();`, or the same given
+    /// to `.then(|| …)`: the guard's name.
     fn guard_bound(&self, local: &Local) -> Option<String> {
         let init = local.init.as_ref()?;
         if init.diverge.is_some() {
@@ -567,6 +571,13 @@ impl<'a> Scan<'a> {
         let Expr::MethodCall(call) = &*init.expr else {
             return None;
         };
+        let mut call = call;
+        if let (true, Some(Expr::Closure(closure))) = (call.method == "then", call.args.first()) {
+            let Expr::MethodCall(held) = &*closure.body else {
+                return None;
+            };
+            call = held;
+        }
         if call.method != "hold_workspace"
             || !call.args.is_empty()
             || !self.is_shell(&call.receiver)
@@ -914,6 +925,11 @@ fn a_guard_let_go_or_ended_with_its_block_holds_nothing() {
             drop(guard);
             local_start(shell, python);
         }
+        fn dropped_if_held(shell: &Shell, python: &PythonSetup, host: bool) {
+            let guard = host.then(|| shell.hold_workspace());
+            drop(guard);
+            local_start(shell, python);
+        }
         fn in_a_block(shell: &Shell, python: &PythonSetup) {
             let id = {
                 let guard = shell.hold_workspace();
@@ -940,6 +956,10 @@ fn a_lock_in_a_statements_temporaries_holds_it_for_the_statement() {
                 local_start(shell, python);
             }
         }
+        fn if_asked(shell: &Shell, python: &PythonSetup, host: bool) {
+            let guard = host.then(|| shell.hold_workspace());
+            local_start(shell, python);
+        }
         fn matched(shell: &Shell, python: &PythonSetup) {
             match shell.hold_workspace().as_ref() {
                 Some(_) => local_start(shell, python),
@@ -957,6 +977,7 @@ fn a_lock_in_a_statements_temporaries_holds_it_for_the_statement() {
     assert_eq!(
         callees(&checked),
         [
+            ("if_asked".to_owned(), "local_start".to_owned()),
             ("if_let".to_owned(), "local_start".to_owned()),
             ("mapped".to_owned(), "local_start".to_owned()),
             ("matched".to_owned(), "local_start".to_owned()),
