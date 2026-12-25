@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "run",
+  "description": "What a job run's own window may do (#77): call the commands its page uses, hear events but send none (the other windows act on them), pick files, and minimize, maximize, drag and close itself.",
+  "windows": ["run-*"],
+  "permissions": [
+    "run-window",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:window:default",
+    "dialog:allow-open",
+    "core:window:allow-close",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-start-dragging"
+  ]
+}

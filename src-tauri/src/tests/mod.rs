@@ -8,7 +8,8 @@
 //! `session_open`, `workspace_lock` checks that nothing that locks the
 //! workspace is called while it is held, `made_for` that a command which
 //! names something of a workspace says which, `in_order` that the main thread
-//! waits for no change of the workspace. The test servers are the core's
+//! waits for no change of the workspace, `window_commands` that each window is
+//! refused what its page does not use. The test servers are the core's
 //! (`crates/core/tests/support`).
 
 #[path = "../../../crates/core/tests/support/mod.rs"]
@@ -47,4 +48,5 @@ mod test_run;
 mod tftp;
 mod updater;
 mod vault_lock;
+mod window_commands;
 mod workspace_lock;

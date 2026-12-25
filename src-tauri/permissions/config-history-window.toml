@@ -1,0 +1,25 @@
+# One entry per command its page uses, in alphabetical order (#493). The app
+# refuses any other, so a new command goes in the list of each window that
+# calls it: `src/lib/windowCommands.test.ts` says which.
+
+[[permission]]
+identifier = "config-history-window"
+description = "What the page of a config history's own window may call (#78)."
+commands.allow = [
+    "app_name",
+    "config_backed_up",
+    "config_compare_hosts",
+    "config_diff",
+    "config_export",
+    "config_search",
+    "config_text_for_export",
+    "config_version",
+    "config_versions",
+    "jobs_live",
+    "preferences_get",
+    "smoke_run",
+    "vault_user_input",
+    "window_back_up",
+    "window_dock",
+    "workspace_current",
+]

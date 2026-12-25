@@ -83,7 +83,7 @@ use enodix_core::workspace::{
 };
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 /// The runtime the shell runs on: the system's webview, or, in the shell's
@@ -109,6 +109,7 @@ mod kept_layouts;
 mod layouts;
 mod logs;
 mod page_watch;
+mod pages;
 mod paste_wait;
 mod policy;
 mod preferences;
@@ -4759,7 +4760,7 @@ impl Consumer for Channels {
                 }
                 self.backup.send(outcome)
             }
-            // Read back with `session_forwards` / `forwards_list`.
+            // Read back with `forwards_list`.
             SessionEvent::Forwards(_) => {
                 let _ = self.app.emit(FORWARDS_CHANGED_EVENT, ());
                 Ok(())
@@ -6062,13 +6063,6 @@ fn session_zmodem_refuse(manager: State<'_, SessionManager>, id: u64) -> Result<
         .map_err(|error| error.to_string())
 }
 
-/// The port forwards of the session `id` as they are now (#21); none for
-/// a session that is not open.
-#[tauri::command]
-fn session_forwards(manager: State<'_, SessionManager>, id: u64) -> Vec<ForwardStatus> {
-    manager.forwards(SessionId(id)).unwrap_or_default()
-}
-
 /// One session's forwards, in the list of every open forward.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -6519,10 +6513,7 @@ fn open_detached(
     title: String,
     theme: Option<tauri::Theme>,
 ) -> Result<(), String> {
-    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
-        .additional_browser_args(WEBVIEW_ARGUMENTS)
-        .use_https_scheme(HTTPS_SCHEME)
-        .general_autofill_enabled(false)
+    pages::window(app, label)
         .title(title)
         .inner_size(900.0, 640.0)
         .min_inner_size(420.0, 320.0)
@@ -6641,8 +6632,14 @@ fn windows_close_detached(app: AppHandle) {
     }
 }
 
+/// What the build made of `tauri.conf.json`, the interface, and what each
+/// window may call (`capabilities/`, `permissions/`).
+fn context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
 pub fn run() {
-    let context = tauri::generate_context!();
+    let context = context();
     // Only a release build (`scripts/release.mjs`) configures the updater:
     // its public key and the release server's address. Only Windows
     // installs updates (`InstallKind::detect`): elsewhere the address is
@@ -7297,10 +7294,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let agent = scripts::start(app.handle(), &agent_folder, agent_store, access, activity);
             app.manage(CredentialAgent(agent));
             let title = product_name(app.handle());
-            let main = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::default())
-                .additional_browser_args(WEBVIEW_ARGUMENTS)
-                .use_https_scheme(HTTPS_SCHEME)
-                .general_autofill_enabled(false)
+            let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)
                 .min_inner_size(480.0, 320.0)
@@ -7535,7 +7529,6 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             runs::job_runs,
             runs::job_runs_mark,
             runs::activity_day,
-            runs::job_run,
             runs::job_run_output,
             runs::job_run_search,
             runs::job_compare,
@@ -7618,7 +7611,6 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_transfer_cancel,
             session_transfer_answer,
             session_zmodem_refuse,
-            session_forwards,
             forwards_list,
             forward_stop,
             tftp::tftp_offer,
