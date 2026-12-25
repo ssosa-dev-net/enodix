@@ -166,6 +166,68 @@ async fn a_raw_session_carries_a_file_transfer_as_it_is() {
     }
 }
 
+/// Closed while the device is answering a block, the session reads on until
+/// the device closes too: dropped at once, the connection would be reset, and
+/// a device that throws away what it has not read would lose the cancel (#659).
+#[tokio::test]
+async fn closing_during_a_transfer_takes_what_the_device_still_says() {
+    use std::io::{Read, Write};
+    const ACK: u8 = 6;
+    const CAN: u8 = 0x18;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut target = RawDevice::sending(Vec::new()).await.telnet_target();
+    target.port = listener.local_addr().unwrap().port();
+    let (started, block) = tokio::sync::oneshot::channel();
+    let device = tokio::task::spawn_blocking(move || {
+        let (mut line, _) = listener.accept().unwrap();
+        line.set_nodelay(true).unwrap();
+        // Asks for the file until the first block comes.
+        line.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut buffer = [0; 4096];
+        loop {
+            line.write_all(b"C").unwrap();
+            if line.read(&mut buffer).is_ok_and(|count| count > 0) {
+                break;
+            }
+        }
+        line.set_read_timeout(Some(WAIT)).unwrap();
+        started.send(()).unwrap();
+        // The cancel ends what the session sends.
+        let mut last = Vec::new();
+        loop {
+            let count = line.read(&mut buffer).expect("the line is up");
+            last.extend(&buffer[..count]);
+            if count == 0 || last.windows(2).any(|pair| pair == [CAN, CAN]) {
+                break;
+            }
+        }
+        assert!(last.contains(&CAN), "no cancel");
+        for _ in 0..4 {
+            line.write_all(&[ACK])
+                .expect("the connection was reset before the device was done");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let manager = support::manager();
+    let (id, _events) = open(&manager, SessionTarget::Raw(target)).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.bin");
+    fs::write(&file, awkward(100_000)).unwrap();
+    let request = TransferRequest {
+        protocol: ModemProtocol::Xmodem1k,
+        action: TransferAction::Send(vec![file]),
+        timeouts: TransferTimeouts::default(),
+        resume: false,
+        limits: enodix_core::session::ReceiveLimits::default(),
+    };
+    manager.start_transfer(id, request).await.unwrap();
+    tokio::time::timeout(WAIT, block).await.unwrap().unwrap();
+    manager.close(id).unwrap();
+    tokio::time::timeout(WAIT, device).await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn nothing_is_sent_on_a_raw_connection_before_the_user_types() {
     let (device, _manager, _id, _events) =

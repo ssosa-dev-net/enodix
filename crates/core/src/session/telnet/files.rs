@@ -112,18 +112,21 @@ impl Files {
     }
 
     /// The session ended for `reason`: so does the transfer ([`Driver::end`]).
+    /// Whether there was one, which the device is told now.
     pub(super) fn end(
         &mut self,
         reason: &CloseReason,
         telnet: &mut Telnet,
         to_device: &ToDevice,
         link: &mut Link,
-    ) {
+    ) -> bool {
         let step = self.driver.end(reason, link);
+        let ended = step.ended;
         let leftover = send(step, telnet, to_device);
         if !leftover.is_empty() {
             link.output(leftover);
         }
+        ended
     }
 }
 
