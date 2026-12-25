@@ -1,4 +1,5 @@
-//! Where a new session window opens (#90), in physical pixels.
+//! Where a session window opens, in physical pixels: a new one (#90), and
+//! one a kept layout brings back (#233).
 //!
 //! A logical position does not name one monitor when monitors have
 //! different display scaling: the windowing library resolves it by trying
@@ -7,6 +8,8 @@
 //! The size stays logical (the shell applies it at the scale of the
 //! monitor the window opens on), so the terminal keeps its columns and
 //! rows.
+
+use serde::{Deserialize, Serialize};
 
 /// How far a new session window opens from the calling window's corner,
 /// right and down, in logical pixels.
@@ -81,6 +84,93 @@ pub fn place_session_window(
         width,
         height,
     }
+}
+
+/// Where a window is and how large, as a kept layout holds it (#233), in
+/// the units of a [`Placement`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    pub x: i32,
+    pub y: i32,
+    pub width: f64,
+    pub height: f64,
+    /// Whether it fills its monitor. The rest then says where and how
+    /// large it is once it no longer does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
+}
+
+impl WindowPlace {
+    /// The place to keep of a window that is maximized now: `self` is
+    /// where it is on a monitor at `scale`, `normal` where it was last. It
+    /// keeps the size it goes back to, and its corner too unless that is on
+    /// another monitor than the one it fills now.
+    pub fn maximized_from(self, scale: f64, normal: Option<WindowPlace>) -> WindowPlace {
+        let normal = normal.unwrap_or(self);
+        let across = f64::from(self.x)..f64::from(self.x) + self.width * scale;
+        let down = f64::from(self.y)..f64::from(self.y) + self.height * scale;
+        let here = across.contains(&f64::from(normal.x)) && down.contains(&f64::from(normal.y));
+        let corner = if here { normal } else { self };
+        WindowPlace {
+            x: corner.x,
+            y: corner.y,
+            width: normal.width,
+            height: normal.height,
+            maximized: true,
+        }
+    }
+}
+
+/// A monitor there is now: its work area, and its display scaling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    pub area: PhysicalRect,
+    pub scale: f64,
+}
+
+/// Places a session window that was at `place` (#233): there, on the one of
+/// `screens` that shows most of it, shrunk and moved as
+/// [`place_session_window`] does so that all of it is in the work area.
+/// `None` when no screen shows any of it (its monitor is gone): the caller
+/// opens it as a new one, near a window that is on a screen.
+pub fn place_restored_window(
+    place: WindowPlace,
+    screens: &[Screen],
+    frame: Frame,
+) -> Option<Placement> {
+    let (left, top) = (i64::from(frame.left), i64::from(frame.top));
+    let mut best: Option<(i64, Placement)> = None;
+    for &Screen { area, scale } in screens {
+        // The file is input like any other: whatever size it says, the
+        // window fits the screen.
+        let width = sized(place.width, SESSION_WINDOW_MIN_SIZE.0, area.width, scale);
+        let height = sized(place.height, SESSION_WINDOW_MIN_SIZE.1, area.height, scale);
+        let across = (width * scale).round() as i64;
+        let down = (height * scale).round() as i64;
+        let (x, y) = (i64::from(place.x) + left, i64::from(place.y) + top);
+        let shown = overlap(x, across, area.x, area.width) * overlap(y, down, area.y, area.height);
+        if shown > best.map_or(0, |(most, _)| most) {
+            let placement = Placement {
+                x: clamp_i32(fit(x, across, area.x, area.width) - left),
+                y: clamp_i32(fit(y, down, area.y, area.height) - top),
+                width,
+                height,
+            };
+            best = Some((shown, placement));
+        }
+    }
+    best.map(|(_, placement)| placement)
+}
+
+/// `length` (logical), at least `least` and at most a screen's `span`.
+fn sized(length: f64, least: f64, span: u32, scale: f64) -> f64 {
+    length.max(least).min(f64::from(span) / scale)
+}
+
+/// How much of `length` from `at` lies in the span from `start`.
+fn overlap(at: i64, length: i64, start: i32, span: u32) -> i64 {
+    let start = i64::from(start);
+    ((at + length).min(start + i64::from(span)) - at.max(start)).max(0)
 }
 
 /// `at`, moved so that `length` from it lies inside the span from `start`.

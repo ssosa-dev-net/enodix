@@ -6,7 +6,11 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import App from "./App.svelte";
 import { setActiveTransfers, setUnsavedEdit } from "./lib/fileTransfers.svelte";
 import { edit, hostsWithUnsaved, revertAll } from "./lib/hostDrafts.svelte";
-import { inventory, setWorkspace } from "./lib/inventory.svelte";
+import {
+  inventory,
+  renameHostOrSay,
+  setWorkspace,
+} from "./lib/inventory.svelte";
 import type { Layout } from "./lib/layout";
 import { preferences } from "./lib/preferences.svelte";
 import {
@@ -18,7 +22,7 @@ import {
   type SessionChannels,
 } from "./test/shell";
 import { findHost } from "./lib/workspace";
-import { workspaceView } from "./test/workspace";
+import { rootAt, workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
 Element.prototype.scrollIntoView = () => {};
@@ -85,7 +89,9 @@ beforeEach(() => {
     layout: layout(9, []),
     tabs: [],
     released: [],
+    together: null,
     dropped: 0,
+    windows: [],
   }));
   // Files of a session window stay open: no reason to ask.
   shell.answer("session_windows_files", () => ({ transfers: 3, edits: 3 }));
@@ -288,4 +294,162 @@ test("a session that starts while the question waits is not closed", async () =>
 
   expect(restores()).toBe(0);
   expect(inventory.editError).toContain("Close the open sessions first");
+});
+
+/** The main window's one closed tab, for the host `HOST`. */
+const CLOSED = {
+  layout: {
+    ...layout(9, []),
+    root: { kind: "pane", id: 1, tabs: [5], active: 5 },
+    kinds: { "5": { kind: "session" } },
+  },
+  tabs: [
+    {
+      tab: 5,
+      saved: { kind: "host", host: HOST, protocol: "own", name: "r1" },
+      production: false,
+    },
+  ],
+  released: [] as number[],
+  together: null as number | null,
+  dropped: 0,
+  windows: [] as number[],
+};
+
+test("the session windows of a layout open after its own tabs, and why one could not is said", async () => {
+  await start();
+  shell.answer("layout_restore", () => ({ ...CLOSED, windows: [3, 4] }));
+  shell.answer("layout_open_windows", () => {
+    throw "the window could not be placed: no room";
+  });
+
+  await openLayout();
+
+  expect(shell.called("layout_open_windows").map((call) => call.args)).toEqual([
+    { windows: [3, 4] },
+  ]);
+  expect(inventory.editError).toContain("no room");
+  expect(find("[data-closed-tab]")).not.toBeNull();
+  expect(shell.called("session_open")).toHaveLength(0);
+});
+
+test("tabs that connect at once say when they were asked for as the session windows' do", async () => {
+  await start();
+  shell.answer("session_open", () => opened(7));
+  shell.answer("layout_restore", () => ({
+    ...CLOSED,
+    released: [5],
+    together: 1234,
+  }));
+
+  await openLayout();
+
+  expect(shell.called("layout_open_windows")).toHaveLength(0);
+  const [open] = shell.called("session_open");
+  expect(open.args).toMatchObject({ tab: 5, restored: true, together: 1234 });
+});
+
+test("a closed tab connects to its host by the id it was renamed to", async () => {
+  await start();
+  shell.answer("session_open", () => opened(7));
+  shell.answer("layout_restore", () => CLOSED);
+  shell.answer("layout_connect_restored", () => ({
+    released: [5],
+    leftProduction: 0,
+  }));
+  await openLayout();
+
+  shell.answer("host_rename", () => ({
+    workspace: workspaceView("/ws", [{ id: "core.yaml", name: "core" }], 2),
+    result: "core.yaml",
+    moved: [{ from: HOST, to: "core.yaml" }],
+    notRewritten: [],
+    left: [],
+  }));
+  await renameHostOrSay(rootAt("/ws"), HOST, "core");
+  await settled();
+  expect(text("[data-closed-tab] .name")).toBe("core");
+  await click("[data-closed-connect]");
+
+  const [open] = shell.called("session_open");
+  expect(open.args).toMatchObject({
+    target: { kind: "host", id: "core.yaml" },
+    name: "core",
+  });
+});
+
+test("the closed tabs of a session window that died come here, still closed", async () => {
+  await start();
+  await shell.emit("closed-arrived", {
+    closed: {
+      workspace: "/ws",
+      tabs: CLOSED.tabs,
+      released: [],
+      together: null,
+    },
+    layout: CLOSED.layout,
+  });
+  await settled();
+
+  expect(find("[data-closed-tab]")).not.toBeNull();
+  expect(find("[data-connect-all]")).not.toBeNull();
+  expect(shell.called("session_open")).toHaveLength(0);
+});
+
+/** The main window's layout and closed tabs once tab 6 came to it too. */
+function arrival(revision: number) {
+  return {
+    closed: {
+      workspace: "/ws",
+      tabs: [...CLOSED.tabs, { ...CLOSED.tabs[0], tab: 6 }],
+      released: [],
+      together: null,
+    },
+    layout: {
+      ...CLOSED.layout,
+      root: { kind: "pane", id: 1, tabs: [5, 6], active: 5 },
+      kinds: { "5": { kind: "session" }, "6": { kind: "session" } },
+      revision,
+    },
+  };
+}
+
+test("closed tabs that arrive before the answer to a restore stay", async () => {
+  await start();
+  shell.answer("layout_restore", async () => {
+    await shell.emit("closed-arrived", arrival(10));
+    return CLOSED;
+  });
+
+  await openLayout();
+  await settled();
+
+  expect(document.querySelectorAll('[role="tab"][data-tab]')).toHaveLength(2);
+  expect(document.querySelectorAll("[data-closed-tab]")).toHaveLength(2);
+  expect(text("[data-closed-tabs]")).toContain("2 tabs are closed");
+});
+
+test("closed tabs that arrive with an older layout are only those still there", async () => {
+  await start();
+  shell.answer("layout_restore", () => CLOSED);
+  await openLayout();
+
+  await shell.emit("closed-arrived", arrival(8));
+  await settled();
+
+  expect(text("[data-closed-tabs]")).toContain("1 tab is closed");
+});
+
+test("closed tabs that arrive leave the keys where they are", async () => {
+  await start();
+  const field = document.createElement("input");
+  document.body.append(field);
+  field.focus();
+
+  await shell.emit("closed-arrived", arrival(10));
+  await settled();
+
+  expect(find("[data-closed-connect]")).not.toBeNull();
+  expect(document.activeElement).toBe(field);
+  field.remove();
 });

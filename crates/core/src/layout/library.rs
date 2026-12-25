@@ -1,5 +1,6 @@
 //! Where saved layouts are kept (#104): the one the app had when it last
-//! ran, offered at the next start, and layouts the user saved under a name.
+//! ran, offered at the next start, and layouts the user saved under a name,
+//! each with its session windows (#233).
 //! Both belong to a workspace (a host is named by its id, which only means
 //! something there), in `layouts.json` in the settings folder.
 //!
@@ -25,7 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{Layout, SavedLayout, SavedNode, SavedTab};
+use super::placement::WindowPlace;
+use super::{SavedLayout, SavedNode, SavedTab, SavedWindow, SavedWindows};
 
 /// The format this version writes.
 pub const VERSION: u64 = 1;
@@ -124,20 +126,44 @@ fn read_layout(value: &Value) -> Option<SavedLayout> {
     Some(layout)
 }
 
+/// [`read_layout`], with the session windows beside it (#233). One that
+/// cannot be read, or holds no tab this version knows, is left out; one
+/// whose place cannot be read opens as a new window does.
+fn read_windows(value: &Value) -> Option<SavedWindows> {
+    let main = read_layout(value)?;
+    let windows = value
+        .get("windows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|window| {
+            let layout = read_layout(window).filter(|layout| layout.tab_count() > 0)?;
+            let place = window.get("place");
+            let place = place.and_then(|place| WindowPlace::deserialize(place).ok());
+            Some(SavedWindow { layout, place })
+        })
+        .collect();
+    Some(SavedWindows { main, windows })
+}
+
 /// What the app offers to bring back at a start.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Offered {
+    /// In every window.
     pub tabs: usize,
     pub panes: usize,
+    /// How many of the windows are session windows (#233).
+    pub windows: usize,
     /// The hosts' labels, in reading order.
     pub names: Vec<String>,
 }
 
 impl Offered {
-    fn of(layout: &SavedLayout) -> Self {
+    fn of(layout: &SavedWindows) -> Self {
         Self {
             tabs: layout.tab_count(),
             panes: layout.pane_count(),
+            windows: layout.windows.len(),
             names: layout.names(),
         }
     }
@@ -147,7 +173,7 @@ impl Offered {
 struct Held {
     /// The workspace the offer is about and the layout it holds; `None`
     /// before the first look, or once taken or dismissed.
-    offer: Option<(String, Option<SavedLayout>)>,
+    offer: Option<(String, Option<SavedWindows>)>,
 }
 
 /// The saved layouts, in the settings folder.
@@ -212,15 +238,22 @@ impl LayoutStore {
         {
             return;
         }
-        let layout = self.load().last.get(workspace).and_then(read_layout);
+        // One whose tabs cannot be read is nothing to offer.
+        let layout = self
+            .load()
+            .last
+            .get(workspace)
+            .and_then(read_windows)
+            .filter(|windows| windows.tab_count() > 0);
         held.offer = Some((workspace.to_string(), layout));
     }
 
-    /// What this run's layout is now, kept for the next start. One without
-    /// a tab is not kept: it would replace a layout worth offering with
-    /// nothing. The offer of this launch is read first (see the module).
-    pub fn remember(&self, workspace: &str, layout: &Layout) -> io::Result<()> {
-        let saved = layout.save();
+    /// What this run's windows are now, kept for the next start. Without a
+    /// tab in any of them they are not kept: that would replace a layout
+    /// worth offering with nothing. The offer of this launch is read first
+    /// (see the module).
+    pub fn remember(&self, workspace: &str, windows: impl Into<SavedWindows>) -> io::Result<()> {
+        let saved = windows.into();
         let mut held = self.lock();
         self.look(&mut held, workspace);
         if saved.tab_count() == 0 {
@@ -245,23 +278,23 @@ impl LayoutStore {
     }
 
     /// The layout on offer, which is then no longer offered.
-    pub fn take_offer(&self, workspace: &str) -> Option<SavedLayout> {
+    pub fn take_offer(&self, workspace: &str) -> Option<SavedWindows> {
         let mut held = self.lock();
         self.look(&mut held, workspace);
         held.offer.as_mut().and_then(|(_, layout)| layout.take())
     }
 
-    /// Saves `layout` under `name` for the workspace, in place of one of
+    /// Saves `windows` under `name` for the workspace, in place of one of
     /// that name. A name is trimmed and cannot be empty or longer than
     /// [`MAX_NAME`].
     pub fn save_named(
         &self,
         workspace: &str,
         name: &str,
-        layout: &Layout,
+        windows: impl Into<SavedWindows>,
     ) -> Result<(), NamedError> {
         let name = checked(name)?;
-        let saved = layout.save();
+        let saved = windows.into();
         if saved.tab_count() == 0 {
             return Err(NamedError::Empty);
         }
@@ -292,9 +325,9 @@ impl LayoutStore {
     }
 
     /// The layout saved as `name`.
-    pub fn named(&self, workspace: &str, name: &str) -> Option<SavedLayout> {
+    pub fn named(&self, workspace: &str, name: &str) -> Option<SavedWindows> {
         let _held = self.lock();
-        read_layout(self.load().named.get(workspace)?.get(name.trim())?)
+        read_windows(self.load().named.get(workspace)?.get(name.trim())?)
     }
 
     /// Forgets the layout saved as `name`; whether there was one.
@@ -313,7 +346,7 @@ impl LayoutStore {
     }
 }
 
-fn to_value(layout: &SavedLayout) -> io::Result<Value> {
+fn to_value(layout: &SavedWindows) -> io::Result<Value> {
     serde_json::to_value(layout).map_err(io::Error::other)
 }
 

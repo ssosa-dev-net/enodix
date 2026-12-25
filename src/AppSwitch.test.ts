@@ -178,6 +178,8 @@ async function startRestored() {
       },
     ],
     released: [],
+    windows: [],
+    together: 1,
     dropped: 0,
   }));
   await start();

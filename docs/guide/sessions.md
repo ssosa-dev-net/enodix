@@ -329,14 +329,27 @@ through a production jump host is left for its own button too.
 
 Only sessions to hosts of the workspace, shells on your computer and the host
 editor, snippets, preferences and similar tabs are kept; a quick connection
-is not (it holds a password you typed), and nor are session windows. A host
+is not (it holds a password you typed). A host
 you deleted meanwhile is left out and the app says so. A layout with no tab
 never replaces the one the last run left, so closing every tab on purpose
 does not stop the next start from offering the old one.
 
+[Session windows](#a-terminal-in-its-own-window) are kept too, each with its
+tabs, panes and sizes and where it was on the screen, and the card says how
+many there are. They come back with the main window, every tab closed under
+the same rules: each window has its own **Connect all**, which
+connects that window's hosts and leaves the production ones to their own
+buttons. A window comes back maximized if it was, and one that was on a
+screen you no longer have opens on a screen you do. A Files tab or a
+duplicate of a session in a session window is not kept. A closed tab of a
+session window cannot be moved or docked back until you connect it.
+
 To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
 a name (say "Core routers"), and later choose **Open layout: Core routers**.
-Opening one replaces the tabs, so close the open sessions first. It asks before
+A layout saved this way has its session windows too.
+Opening one replaces the tabs, so close the open sessions first. A session
+window with a session or a Files tab stays open beside those of the layout;
+one with nothing but closed tabs goes. It asks before
 it closes a host or snippet editor with unsaved changes, or a Files tab with
 unsaved text or a transfer running or waiting; **Cancel** keeps your tabs as
 they are. **Delete layout** forgets it.

@@ -261,7 +261,7 @@ fn files_tabs_are_not_kept_with_a_saved_layout_in_either_window() {
 }
 
 #[test]
-fn a_session_window_restores_its_sessions_and_a_files_tab_but_no_other_view() {
+fn a_session_window_restores_its_sessions_and_no_view_whatever_the_file_says() {
     let saved = saved_pane(vec![
         host_tab("core/r1"),
         SavedTab::View {
@@ -279,7 +279,9 @@ fn a_session_window_restores_its_sessions_and_a_files_tab_but_no_other_view() {
     assert!(!restored.layout.shows_views());
     assert_eq!(restored.tabs.len(), 1, "the session waits to be connected");
     assert_eq!(restored.layout.save().tab_count(), 1);
-    assert!(restored.layout.view_tab(&files("core/r1")).is_some());
+    // A Files tab connects as it opens, a production host's too: none is ever
+    // kept, so one in the file was put there by hand.
+    assert!(restored.layout.view_tab(&files("core/r1")).is_none());
     assert!(restored
         .layout
         .view_tab(&View::new("preferences", None))
@@ -387,7 +389,7 @@ fn switching_workspace_closes_the_files_tabs_of_the_session_windows() {
     open_files(&mut windows, mixed, "core/r1");
     let main = open_files(&mut windows, MAIN, "core/r1");
 
-    let (closed, changed) = windows.close_session_window_files();
+    let (closed, changed) = windows.session_windows_leave_workspace();
 
     assert_eq!(closed, vec![only_files], "nothing else was in it");
     assert_eq!(changed, vec![mixed]);
