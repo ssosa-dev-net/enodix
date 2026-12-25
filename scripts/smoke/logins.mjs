@@ -1466,6 +1466,7 @@ export async function organisationPolicy({
   click,
   fillForm,
   doubleClick,
+  status,
   screenshot,
   step,
 }) {
@@ -1845,11 +1846,14 @@ export async function organisationPolicy({
       (await disabled(logging)) === false,
   );
   await closeHostEditor(evaluate);
-  // The next part starts there; the editor's tab left its neighbour shown.
-  if (!(await exists(".slot.connect"))) await click("New connection");
-  await until("the connect view after the policy", () =>
-    exists(".slot.connect"),
-  );
+  // The editor's tab left its neighbour shown: one that has ended goes back to
+  // the connect view, where the next part starts in the whole row.
+  if ((await status()) !== "Connected") {
+    if (!(await exists(".slot.connect"))) await click("New connection");
+    await until("the connect view after the policy", () =>
+      exists(".slot.connect"),
+    );
+  }
   rmSync(hostFile);
   await until(
     "the policy's host gone from the tree",
