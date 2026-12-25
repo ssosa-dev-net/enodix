@@ -1449,9 +1449,12 @@ system's certificate authorities).
   an installed copy offers that. The updater then fetches `latest.json`
   again (its user agent names the updater and its version), downloads the
   installer, checks its signature against the release key and runs it. A
+  release build may also carry the public half of a spare key, kept offline
+  for the day the release key is lost: a release signed with that one is
+  checked against it in the same way, and no other key is accepted. A
   portable copy, and every copy on Linux, only shows the release's page,
   which opens in your browser.
-- The signature also names the version it was signed for (the release key
+- The signature also names the version it was signed for (the key
   signs that too), and the updater installs only when it is the version
   `latest.json` announces. So the release server, or someone who can
   change its answer, cannot offer an older signed release as a newer one:

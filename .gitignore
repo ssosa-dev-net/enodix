@@ -6,8 +6,8 @@
 /src-tauri/gen/
 
 # Release signing keys and certificates never belong in the repository (see
-# docs/dev/releasing.md); only the public key, src-tauri/updater-key.pub, is
-# committed. The test fixtures' throwaway keys are tracked and stay so.
+# docs/dev/releasing.md); only the public keys, src-tauri/updater-key.pub and
+# updater-spare-key.pub, are committed. The test fixtures' throwaway keys are tracked and stay so.
 *.key
 *.pfx
 *.p12

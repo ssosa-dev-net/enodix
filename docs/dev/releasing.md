@@ -158,7 +158,9 @@ build script, the npm tools) never sees them.
 
 ### If the updater key is lost or leaks
 
-What happens to the copies people have installed, by what went wrong:
+What happens to the copies people have installed, by what went wrong, when
+they were built without a spare key (next section; with one, sign with that
+instead):
 
 - **Lost** (the key file or its password, with every backup). Nothing
   breaks on their computers: installed copies keep working and keep asking
@@ -191,54 +193,19 @@ backup is recorded there as the maintainer's password manager only.
 > opened once after it was made. The agent that wrote this section did not
 > look for the key or its backup and invented no location.
 
-### A second key the app already trusts (not built yet)
+### The spare key
 
-#175 asks for a way out of the "lost or leaked" cases above that needs no
-reinstall: a second key that installed copies already trust. What the
-updater allows, as of `tauri-plugin-updater` 2.14.1 (the version in
-`Cargo.lock`):
+The app can be built with a second public key, `src-tauri/updater-spare-key.pub`,
+which installed copies trust beside the release key (#175). If the release key
+is lost or leaks, the next release is signed with the spare key, and every
+copy that knows it updates itself: nobody has to install by hand. How to make
+it, how to use it on that day and what it does not cover is in
+[The spare update key](spare-update-key.md).
 
-- Its configuration takes **one** public key (`plugins.updater.pubkey`, a
-  string), and its check of a download (`verify_signature`) tries that one
-  key. `latest.json` carries one signature per platform. So a second key
-  cannot be added through the configuration or the manifest.
-- It lets the app choose the key when it runs: `UpdaterBuilder::pubkey`
-  replaces the configured key, and `Update::verify(bytes)` checks a
-  download against it without installing anything.
-
-A plan that fits, which needs a change to the app (a ticket of its own):
-
-1. Make a standby key pair the same way as the release key, with its own
-   password. Its private half is kept **offline only** (the encrypted USB
-   stick and the password manager), never as a repository secret until it
-   is needed.
-2. Build both public halves into the app (`src-tauri/updater-key.pub` and a
-   standby file beside it). The shell's install command checks the
-   download against the release key first and, only if that check fails,
-   builds the updater again with the standby key and checks with it;
-   `update::updater_config_installs` holds the standby key to the same
-   rules. Releases keep signing with the release key.
-3. If the release key is lost or leaks, sign the next release with the
-   standby key: every copy built after step 2 installs it by itself. That
-   release then carries a new standby key, and the old release key is
-   dropped from the app.
-
-What the standby key does and does not cover:
-
-- **Lost release key.** This is where it helps: copies built after step 2
-  move to the standby key with an ordinary update, and no one has to
-  install a release by hand.
-- **Leaked release key.** It gives a way to ship the release that drops
-  the leaked key, but it does not stop that key working until then: an
-  installed copy keeps trusting the leaked key, so anyone holding it who
-  can serve a manifest can still push a signed update, until the copy
-  installs a release that no longer carries it. Copies that are not
-  updated, or that an attacker reaches first, stay exposed; the advice of
-  "If the updater key is lost or leaks" (tell users, publish the new
-  checksums) still applies.
-
-Copies older than step 2 still need the hand-installed release of "If the
-updater key is lost or leaks".
+> **OWNER TODO:** make the spare key before the next release, and write here
+> where its two copies are (not the password). Until its public half is in the
+> repository, releases are built without one and the cases above hold as
+> written.
 
 ## Checking the update path
 
@@ -252,15 +219,16 @@ npm run test:installer:sandbox -- --old <folder>\enodix_<previous>_x64-setup.exe
 
 `test:update:build` builds two signed installers with
 `scripts/release.mjs`: an old one (version 0.0.1) and a new one (the current
-version), both with a test public key and `https://localhost:8443/latest.json`
+version), both with two test public keys (a release key and a spare one) and `https://localhost:8443/latest.json`
 built in, which is how a release is built too (the address and key are build
 settings; no run-time setting changes the key). It
 replaces `target/release/enodix.exe`. In the sandbox, which trusts a
 certificate it makes for localhost, a server offers (a) the **old** signed
 installer under version 99.0.0: the notice shows, Install and restart fails
-and the installed copy stays as it is; and (b) the new installer: the
-installed old copy installs it by itself and the new version starts. It takes
-about five minutes more than the plain installer check. Paste its output into
+and the installed copy stays as it is; (b) the new installer: the
+installed old copy installs it by itself and the new version starts; and
+(c), to the old copy installed again, the new installer signed with the spare
+key (#175): it installs that too. It takes about ten minutes more than the plain installer check. Paste its output into
 the release's ticket.
 
 What it cannot show, which is yours to do on a release (**owner steps**), since
@@ -472,9 +440,8 @@ repository's settings or offline:
 3. **An offline copy of the updater key**: the key file and its password on
    a medium that is not online (the encrypted USB stick of step 3 above),
    recorded in the OWNER TODO of "If the updater key is lost or leaks".
-4. **A plan for a second key**: "A second key the app already trusts"
-   above. It needs a ticket for the app's side before the standby key
-   means anything.
+4. **The spare key**, made as [The spare update key](spare-update-key.md)
+   says and kept offline; the app's side is built.
 
 ### The Rust toolchain
 

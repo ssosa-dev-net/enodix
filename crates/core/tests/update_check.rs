@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use enodix_core::preferences::Preferences;
 use enodix_core::update::{
-    updater_config_installs, InstallKind, InstallRefused, UpdateAction, UpdateChecker,
+    updater_config_installs, InstallKind, InstallRefused, SpareKey, UpdateAction, UpdateChecker,
     UpdateSource, UpdateSourceError, UpdateStatus, UpdaterConfigError, INSTALLED_MARKER,
     PACKAGE_MARKER, PORTABLE_MARKER,
 };
@@ -587,6 +587,55 @@ fn updater_config(change: impl FnOnce(&mut serde_json::Value)) -> serde_json::Va
 #[test]
 fn the_release_scripts_updater_configuration_installs() {
     assert_eq!(updater_config_installs(&updater_config(|_| {})), Ok(()));
+}
+
+const UPDATER_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../src-tauri/src/tests/fixtures/updater/"
+);
+
+/// A throwaway key or signature of the shell's updater tests.
+fn updater_fixture(name: &str) -> String {
+    std::fs::read_to_string(format!("{UPDATER_FIXTURES}{name}")).unwrap()
+}
+
+/// The spare key (#175) says which signatures are for it to check: its own,
+/// not the release key's, nor anything unreadable.
+#[test]
+fn the_spare_key_knows_its_own_signatures() {
+    let config = updater_config(|config| {
+        config["pubkey"] = updater_fixture("throwaway.key.pub").into();
+        config["sparePubkey"] = updater_fixture("spare.key.pub").into();
+    });
+    assert_eq!(updater_config_installs(&config), Ok(()));
+    let spare = SpareKey::of_config(&config).unwrap();
+    assert_eq!(spare.pubkey(), updater_fixture("spare.key.pub").trim());
+    assert!(spare.signed(&updater_fixture("new.bin.spare.sig")));
+    assert!(!spare.signed(&updater_fixture("new.bin.sig")));
+    for unreadable in ["", "c2lnbmF0dXJl", "not base64", spare.pubkey()] {
+        assert!(!spare.signed(unreadable), "{unreadable}");
+    }
+}
+
+/// A build with no spare key, with something that is no key, or with the
+/// release key given twice trusts the release key alone.
+#[test]
+fn a_build_without_a_usable_spare_key_has_none() {
+    let release = updater_fixture("throwaway.key.pub");
+    for spare in [
+        serde_json::Value::Null,
+        "".into(),
+        "nonsense".into(),
+        updater_fixture("new.bin.spare.sig").into(),
+        release.clone().into(),
+    ] {
+        let config = updater_config(|config| {
+            config["pubkey"] = release.clone().into();
+            config["sparePubkey"] = spare;
+        });
+        assert_eq!(SpareKey::of_config(&config), None, "{config}");
+    }
+    assert_eq!(SpareKey::of_config(&updater_config(|_| {})), None);
 }
 
 /// Without `requireSignedVersion` the updater would accept a signature
