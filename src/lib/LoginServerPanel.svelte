@@ -11,6 +11,7 @@
   import ServeFields from "./ServeFields.svelte";
   import ServerDialog from "./ServerDialog.svelte";
   import ServerLog from "./ServerLog.svelte";
+  import { policyRule } from "./policy.svelte";
   import {
     bytesText,
     checkStart,
@@ -247,8 +248,12 @@
         >
       </label>
       <div class="buttons">
-        <button type="submit" {...mark("start")} disabled={busy || !offer}
-          >Start</button
+        <button
+          type="submit"
+          {...mark("start")}
+          disabled={busy ||
+            !offer ||
+            policyRule("temporary_servers") === "forbidden"}>Start</button
         >
       </div>
     </form>

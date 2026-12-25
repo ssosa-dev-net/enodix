@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use super::life::{Clock, Life};
 use super::rates::{Rate, Rates};
 use super::{AllowedPeers, ServerEnd, PEERS_REFRESH};
+use crate::policy::TemporaryServers;
 
 /// Connections at once, from all addresses.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -346,8 +347,11 @@ impl Drop for Place {
 }
 
 /// The server's port: on Windows bound exclusively.
-pub(super) fn listen(address: SocketAddr) -> std::io::Result<TcpListener> {
-    let socket = super::bind_exclusive(address, socket2::Type::STREAM)?;
+pub(super) fn listen(
+    address: SocketAddr,
+    allowed: &TemporaryServers,
+) -> std::io::Result<TcpListener> {
+    let socket = super::bind_exclusive(address, socket2::Type::STREAM, allowed)?;
     socket.listen(128)?;
     TcpListener::from_std(socket.into())
 }

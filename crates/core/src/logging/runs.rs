@@ -483,7 +483,7 @@ impl Kept {
 }
 
 /// Whether two names of a computer, or of a folder, are one for this system.
-fn same(one: &str, other: &str) -> bool {
+pub(crate) fn same(one: &str, other: &str) -> bool {
     one == other || (cfg!(windows) && fold(one) == fold(other))
 }
 

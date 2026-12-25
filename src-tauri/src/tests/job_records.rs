@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
+use super::support::unlistened_port;
 use super::syslog::{kinds, SyslogServer};
 
 /// A workspace with a host that nobody answers at, an app that has a login
@@ -20,9 +21,7 @@ pub(super) fn started(root: &Path) -> (TestApp, Value) {
     fs::write(root.join("_workspace.yaml"), "id: ws-1\n").unwrap();
     fs::write(root.join("_snippets.yaml"), "Show: show version\n").unwrap();
     fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: 'x>'\n").unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let port = unlistened_port();
     let host =
         format!("address: 127.0.0.1\nport: {port}\nplatform: frr\ncredential_profile: lab\n");
     fs::write(root.join("r1.yaml"), host).unwrap();
@@ -108,6 +107,29 @@ fn a_job_is_recorded_sent_to_the_syslog_server_and_checked_with_the_logs() {
     assert_eq!(check["passed"], true, "{check}");
     assert_eq!(check["runs"]["deleted"][0]["why"], "user");
     app.workspace_answers();
+}
+
+/// The shell hands the config history the record too (#617): the check looks at
+/// its versions, and one that moves with its host is told.
+#[test]
+fn a_hosts_config_history_is_recorded_and_checked_with_the_logs() {
+    let temp = TempDir::new().unwrap();
+    let (app, _) = started(&temp.path().join("workspace"));
+    let folder = app.data_folder().join("configs").join("ws-1").join("r1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("2026-12-22_10-00-00Z.txt"), "hostname r1\n").unwrap();
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "core" }));
+
+    let moved = |line: &Value| line["kind"] == "versionsMoved";
+    let lines = lines_with(&app.data_folder().join("logs"), moved);
+    let line = lines.iter().find(|line| moved(line)).unwrap();
+    assert_eq!(line["host"], "r1", "{line}");
+    assert_eq!(line["to"], "core", "{line}");
+    assert_eq!(line["versions"], json!(["2026-12-22_10-00-00Z"]));
+    let check = app.call("logs_check", json!({}));
+    assert_eq!(check["passed"], true, "{check}");
+    assert_eq!(check["configs"]["notRecorded"], 1, "{check}");
 }
 
 /// Where logs go is where this goes: the folder chosen in Preferences, the

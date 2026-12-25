@@ -109,6 +109,7 @@ pub fn carry(
         }
     }
     if let Some(id) = workspace.id() {
+        configs.know_workspace(workspace);
         let configs_root = configs.root().join(id);
         for moved in moves {
             // A path that cannot hold configurations never had any.
@@ -117,7 +118,19 @@ pub fn carry(
             };
             let result = match configs.host_folder(id, &moved.to) {
                 Ok(to) => configs.while_not_saving(|| {
-                    move_files(&from, &to, &configs_root, &mut Vec::new(), || false)
+                    let mut moved = Vec::new();
+                    let result = move_files(&from, &to, &configs_root, &mut moved, || false);
+                    // The folder went whole: only the case of its name changed.
+                    let whole = moved.iter().any(|went| went.to == to);
+                    let files = match whole {
+                        true => files_in(&to).unwrap_or_default(),
+                        false => {
+                            let files = moved.iter().filter_map(|went| went.to.file_name());
+                            files.map(ToOwned::to_owned).collect()
+                        }
+                    };
+                    configs.record_moved(id, &from, &to, &files);
+                    result
                 }),
                 Err(error) if files_in(&from).is_ok_and(|files| !files.is_empty()) => {
                     Err(error.to_string())

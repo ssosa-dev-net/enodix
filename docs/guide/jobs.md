@@ -716,7 +716,9 @@ Nornir inventory, which shows it only the hosts of this job and hands over
 only their logins. Pre-flight and the production question are the same as
 for any job, and the script's output is kept like the other runs, as one
 output. It needs a Python interpreter chosen in Preferences. How to write
-such a script is in the [Python guide](../../python/README.md).
+such a script is in the [Python guide](../../python/README.md). Your
+organisation can forbid these jobs with a
+[policy](policy.md#what-a-workspace-may-do); the tab then says so.
 
 Pre-flight names the hosts that have **Legacy crypto** on. The Python
 libraries make their own connection and cannot reach a device that has only

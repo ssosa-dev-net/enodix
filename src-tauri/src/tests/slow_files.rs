@@ -339,9 +339,15 @@ fn a_workspace_opened_while_the_tabs_are_kept_is_offered_its_own() {
     let other = temp.path().join("other");
     fs::create_dir(&other).unwrap();
     fs::write(other.join("core-sw1.yaml"), "address: 192.0.2.9\n").unwrap();
-    app.open_workspace(&other);
+    // Each by the folder the app says it opened: it is not the one named
+    // here where the temporary folder is a link.
+    let opened = |folder: &Path| {
+        let shown = app.open_workspace(folder);
+        PathBuf::from(shown["root"].as_str().expect("its folder"))
+    };
+    let other = opened(&other);
     app.call("layout_edit", tab("other before", &other));
-    app.open_workspace(&root);
+    let root = opened(&root);
     app.all_written();
     let file = app.data_folder().join(LAYOUTS);
     let kept = fs::read(&file).unwrap();

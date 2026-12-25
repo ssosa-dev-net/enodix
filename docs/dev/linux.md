@@ -112,7 +112,8 @@ npm run test:linux-desktop -- --app <file>.AppImage
 
 `scripts/linux-desktop-check.mjs` runs on Linux, or from Windows in WSL
 (the tree is copied as for `test:linux`, `ENODIX_WSL_DIR` and
-`ENODIX_WSL_DISTRO` apply). It drives the app over WebDriver:
+`ENODIX_WSL_DISTRO` apply). It drives the app, started with `--smoke` (its
+terminals can be read only in a test run), over WebDriver:
 `tauri-driver` in front of WebKitGTK's `WebKitWebDriver`. WebDriver clicks,
 double-clicks and types through the web view's input path and refuses a
 click on a control something is drawn over, and the script reads the page

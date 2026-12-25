@@ -219,7 +219,7 @@ impl RunStore {
             let file = aside.folder.join(NOTE_FILE);
             let file = NoteFile {
                 file,
-                all: all.clone(),
+                all: Some(all.clone()),
                 last_try,
             };
             let when = when.min(Local::now());
@@ -417,16 +417,32 @@ fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
 #[derive(Debug, Clone)]
 pub(crate) struct NoteFile {
     pub(crate) file: PathBuf,
-    all: Vec<PathBuf>,
+    /// `None`: it is for one record, and a file of its own that goes once that
+    /// is told ([`Self::of_one`]).
+    all: Option<Vec<PathBuf>>,
     /// It has waited for so long that a log folder of before that cannot be
     /// told now counts as told.
     pub(crate) last_try: bool,
 }
 
 impl NoteFile {
+    /// The note `file`, which is for one record only.
+    pub(crate) fn of_one(file: PathBuf, last_try: bool) -> Self {
+        Self {
+            file,
+            all: None,
+            last_try,
+        }
+    }
+
     /// What it says is in the record of `log_folder`, or never will be. If all
     /// were told, it goes, and what was the run's folder with it.
     pub(crate) fn recorded(&self, log_folder: &Path) {
+        let Some(all) = &self.all else {
+            // One that stays is told again, which says the same.
+            let _ = fs::remove_file(&self.file);
+            return;
+        };
         let _one = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(folder) = self.file.parent().map(Path::to_path_buf) else {
             return;
@@ -436,7 +452,7 @@ impl NoteFile {
             return;
         };
         note.told.push(log_folder.to_path_buf());
-        let everywhere = self.all.iter().all(|folder| note.told.contains(folder));
+        let everywhere = all.iter().all(|folder| note.told.contains(folder));
         if !(everywhere && aside.remove().is_ok_and(|removed| removed)) {
             // If it cannot be written, the line is there once more later.
             let _ = note.write(&aside.folder);

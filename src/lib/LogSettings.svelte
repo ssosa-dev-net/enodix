@@ -131,17 +131,31 @@
   const logs = (count: number) => (count === 1 ? "1 log" : `${count} logs`);
   const jobRuns = (count: number) =>
     count === 1 ? "1 job run" : `${count} job runs`;
-  // The logs, and the job runs if the record tells of any (#495).
+  const versions = (count: number) =>
+    count === 1 ? "1 config version" : `${count} config versions`;
+  // The logs, and the job runs (#495) and the versions in the config history
+  // (#617) if the record tells of any.
   const unchanged = $derived.by(() => {
     if (!checked) return "";
     const runs = checked.runs.unchanged;
-    return logs(checked.unchanged) + (runs > 0 ? ` and ${jobRuns(runs)}` : "");
+    const configs = checked.configs.unchanged;
+    const all = [logs(checked.unchanged)];
+    if (runs > 0) all.push(jobRuns(runs));
+    if (configs > 0) all.push(versions(configs));
+    const last = all.pop();
+    return all.length > 0 ? `${all.join(", ")} and ${last}` : `${last}`;
   });
   const runsChanged = $derived(
     checked?.runs.deleted.filter((run) => run.changed).length ?? 0,
   );
   const runsElsewhere = $derived(
     (checked?.runs.elsewhere ?? []).reduce((sum, { runs }) => sum + runs, 0),
+  );
+  const versionsElsewhere = $derived(
+    (checked?.configs.elsewhere ?? []).reduce(
+      (sum, { versions }) => sum + versions,
+      0,
+    ),
   );
 
   const suggestion = $derived(settings?.root.suggestion ?? null);
@@ -347,6 +361,40 @@
             <p class="hint" data-log-check-runs="not-recorded">
               Not checked: {jobRuns(checked.runs.notRecorded)} this record does not
               tell of, from before it did or recorded in another log folder.
+            </p>
+          {/if}
+          {#if checked.configs.gone.length > 0}
+            <div class="hint" data-log-check-configs="gone">
+              <p>
+                Gone: {versions(checked.configs.gone.length)}. Whether the app
+                deleted them is in the record of the log folder that took over
+                since.
+              </p>
+              <ul>
+                {#each checked.configs.gone.slice(0, SHOWN) as name (name)}
+                  <li><code>{visible(name)}</code></li>
+                {/each}
+              </ul>
+              {@render more(checked.configs.gone.length)}
+            </div>
+          {/if}
+          {#if checked.configs.deleted.length > 0}
+            <p class="hint" data-log-check-configs="deleted">
+              {versions(checked.configs.deleted.length)} deleted by the app (a host's
+              setting "Keep backup versions"), as the record says.
+            </p>
+          {/if}
+          {#if versionsElsewhere > 0}
+            <p class="hint" data-log-check-configs="elsewhere">
+              Not checked: {versions(versionsElsewhere)} kept on another computer
+              or in another folder.
+            </p>
+          {/if}
+          {#if checked.configs.notRecorded > 0}
+            <p class="hint" data-log-check-configs="not-recorded">
+              Not checked: {versions(checked.configs.notRecorded)} this record does
+              not tell of: from before it did, recorded in another log folder, or
+              put there by somebody else.
             </p>
           {/if}
           {#if checked.last}

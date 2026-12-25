@@ -62,6 +62,14 @@ How to build, test and send a change is in
 
 ## The shell
 
+- **Each window may call the commands its page uses, and no others.** They are
+  listed in `src-tauri/permissions/`, one file per kind of window, and a
+  command in no list is refused everywhere. A new command goes in the list of
+  each window that calls it; `src/lib/windowCommands.test.ts` names what is
+  missing or no longer used. A check of the window's label in a command stays
+  as a second one.
+- **Every window is built by `pages::window`** (`src-tauri/src/pages.rs`), which
+  keeps its page at the app's own address and lets it open no window.
 - **What changes the workspace holds it, and what reads it does not.**
   `shell.hold_workspace()` is for a change, and for what no change may come in
   between of, such as reading a login and connecting with it. It waits for a

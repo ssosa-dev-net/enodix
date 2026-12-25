@@ -123,14 +123,21 @@ fn a_policy_is_shown_in_words_and_as_json() {
             "format": 1,
             "set": true,
             "file": policy.display().to_string(),
+            "group_policy": null,
             "fully_applied": true,
             "settings": [
-                {"setting": "legacy_crypto", "title": "Outdated algorithms", "rule": "forbidden"},
-                {"setting": "update_check", "title": "Update check", "rule": "required"},
+                {
+                    "setting": "legacy_crypto", "title": "Outdated algorithms",
+                    "rule": "forbidden", "source": "file",
+                },
+                {
+                    "setting": "update_check", "title": "Update check", "rule": "required",
+                    "source": "file",
+                },
             ],
             "not_applied": [{
                 "kind": "unknown_setting", "setting": "log_colour", "line": 3,
-                "what": "unknown setting",
+                "what": "unknown setting", "source": "file",
             }],
             "notices": [],
             "also_changeable_by": [],
@@ -167,11 +174,17 @@ fn a_value_is_shown_with_its_setting() {
     assert_eq!(
         answer["settings"],
         json!([
-            {"setting": "session_logs", "title": "Session logs", "rule": "required"},
-            {"setting": "log_folder", "title": "Log folder", "rule": "set", "value": folder},
+            {
+                "setting": "session_logs", "title": "Session logs", "rule": "required",
+                "source": "file",
+            },
+            {
+                "setting": "log_folder", "title": "Log folder", "rule": "set",
+                "value": folder, "source": "file",
+            },
             {
                 "setting": "log_syslog", "title": "Syslog server", "rule": "set",
-                "value": "tls://logs.example.com:6514",
+                "value": "tls://logs.example.com:6514", "source": "file",
             },
         ])
     );
@@ -360,4 +373,68 @@ fn a_vault_that_is_required_and_off_leaves_no_saved_login() {
     // Which the policy says to an administrator, too.
     let shown = stdout(&run(&["policy"]));
     assert!(shown.contains("Vault"), "{shown}");
+}
+
+/// The folders a workspace may be opened from hold for every command, and
+/// are listed for a program as a list.
+#[test]
+fn a_workspace_from_another_folder_is_refused() {
+    let ours = workspace();
+    let theirs = workspace();
+    let below = ours.path().join("region");
+    fs::create_dir(&below).unwrap();
+    let ours = ours.path().display();
+    let (_folder, policy) = file(&format!("workspace_folders: ['{ours}']\n"));
+
+    let listed = run_under(&policy, &["inventory", below.to_str().unwrap()]);
+    assert_eq!(status(&listed), 0, "{}", stderr(&listed));
+    for command in ["inventory", "tunnel", "backup"] {
+        let refused = run_under(&policy, &[command, theirs.path().to_str().unwrap()]);
+        let said = stderr(&refused);
+        assert_eq!(status(&refused), 1, "{command}: {said}");
+        assert!(
+            said.contains(&format!(
+                "your organisation allows workspaces in these folders only: {ours}"
+            )),
+            "{command}: {said}"
+        );
+    }
+
+    let shown = run_under(&policy, &["policy", "--json"]);
+    let answer: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        answer["settings"],
+        json!([{
+            "setting": "workspace_folders", "title": "Workspace folders", "rule": "set",
+            "values": [ours.to_string()], "source": "file",
+        }])
+    );
+}
+
+/// The files Windows reads, where it looks for them; a second time replaces
+/// them.
+#[test]
+fn the_template_for_group_policy_is_written_to_a_folder() {
+    let temp = TempDir::new().unwrap();
+    let folder = temp.path().join("PolicyDefinitions");
+    for _ in 0..2 {
+        let written = run(None, &["policy", "template", folder.to_str().unwrap()]);
+        assert_eq!(status(&written), 0, "{}", stderr(&written));
+        let files = [
+            folder.join("enodix.admx"),
+            folder.join("en-US").join("enodix.adml"),
+        ];
+        assert_eq!(
+            stdout(&written),
+            files
+                .each_ref()
+                .map(|file| format!("{}\n", file.display()))
+                .concat()
+        );
+        let [settings, text] = files.map(|file| fs::read_to_string(file).unwrap());
+        assert!(settings.contains("<policy name=\"legacy_crypto\" class=\"Machine\""));
+        assert!(text.contains(">Outdated algorithms: forbidden</string>"));
+    }
+    let nowhere = run(None, &["policy", "template"]);
+    assert_eq!(status(&nowhere), 2, "{}", stderr(&nowhere));
 }

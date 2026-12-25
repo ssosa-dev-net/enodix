@@ -64,7 +64,9 @@ export interface LogNamePreview {
 export interface LogFinding {
   kind: "record" | "missing" | "changed" | "added" | "unreadable";
   /** The log, below the log folder, or the record's file; of a job run,
-   * `jobs/`, the workspace's id, the run's and the file (#495). */
+   * `jobs/`, the workspace's id, the run's and the file (#495); of a version
+   * in the config history, `configs/`, the workspace's id, the host and the
+   * version's file (#617). */
   file: string;
   /** What is wrong, in a sentence without its full stop. */
   detail: string;
@@ -98,8 +100,24 @@ export interface RunCheck {
   actions: number;
 }
 
-/** The logs, and the job runs, compared with the record beside the logs
- * (#154). */
+/** What the record says of the versions in the config history, compared with
+ * those kept here (#617). */
+export interface ConfigCheck {
+  /** As they were kept. */
+  unchanged: number;
+  /** Deleted by the app, as the record says. */
+  deleted: { file: string; at: string }[];
+  /** Not there; another log folder's record tells of them since. */
+  gone: string[];
+  /** Kept on another computer or in another folder, so not checked. */
+  elsewhere: { computer: string; folder: string; versions: number }[];
+  /** Here, and not in this record: from before it told of them, in that of
+   * another log folder, or put there by somebody. */
+  notRecorded: number;
+}
+
+/** The logs, the job runs and the config history, compared with the record
+ * beside the logs (#154). */
 export interface LogCheck {
   folder: string;
   /** It was checked as a folder logs are copied to. */
@@ -124,10 +142,11 @@ export interface LogCheck {
   earlier: string[];
   last: { file: string; at: string | null; hash: string } | null;
   runs: RunCheck;
+  configs: ConfigCheck;
 }
 
-/** Checks the folder logs go to now and the job runs kept here; reads every
- * log and every run, so it takes a while. */
+/** Checks the folder logs go to now, and the job runs and the config history
+ * kept here; reads all of them, so it takes a while. */
 export function checkLogs(): Promise<LogCheck> {
   return invoke<LogCheck>("logs_check");
 }

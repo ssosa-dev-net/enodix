@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::diff::DiffLine;
 use enodix_core::job::results::by_age::KnownJobs;
-use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit, StoredRun};
+use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit};
 use enodix_core::workspace::MadeFor;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
@@ -111,16 +111,6 @@ fn asked_of_runs<T, E: ToString>(
 ) -> Result<T, String> {
     let id = workspace_id(&app.state::<Shell>(), made_for)?;
     ask(&app.state::<Runs>().0, &id).map_err(|error| error.to_string())
-}
-
-/// One kept run of the open workspace.
-#[tauri::command]
-pub(super) async fn job_run(
-    app: AppHandle,
-    workspace: MadeFor,
-    run: String,
-) -> Result<StoredRun, String> {
-    ask_runs(app, workspace, move |runs, id| runs.run(id, &run)).await
 }
 
 /// One host's output in a kept run of the open workspace.

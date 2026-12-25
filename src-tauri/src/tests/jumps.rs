@@ -18,14 +18,14 @@ use super::support::{TestSshServer, PASSWORD, USERNAME};
 
 /// The app on a workspace with `r1` behind `bastion`, which has no stored
 /// login, their host keys trusted.
-struct Site {
+pub(super) struct Site {
     temp: TempDir,
     bastion: TestSshServer,
     _device: TestSshServer,
-    app: TestApp,
+    pub(super) app: TestApp,
 }
 
-fn site() -> Site {
+pub(super) fn site() -> Site {
     let bastion = block_on(TestSshServer::start());
     let device = block_on(TestSshServer::start_device("r1"));
     let temp = TempDir::new().unwrap();
@@ -96,7 +96,7 @@ impl Site {
     }
 
     /// A terminal on `r1` that logged in to the bastion.
-    fn logged_in(&self) -> TestSession<'_> {
+    pub(super) fn logged_in(&self) -> TestSession<'_> {
         let session = self.open();
         let prompt = session.prompt();
         self.app.call(
@@ -111,7 +111,7 @@ impl Site {
         session
     }
 
-    fn shared(&self) -> Value {
+    pub(super) fn shared(&self) -> Value {
         self.app.call("shared_jumps_list", json!({}))
     }
 
@@ -126,7 +126,7 @@ impl Site {
     }
 }
 
-fn eventually(what: &str, check: impl Fn() -> bool) {
+pub(super) fn eventually(what: &str, check: impl Fn() -> bool) {
     let until = Instant::now() + SESSION_WAIT;
     while !check() {
         assert!(Instant::now() < until, "never: {what}");
@@ -134,12 +134,23 @@ fn eventually(what: &str, check: impl Fn() -> bool) {
     }
 }
 
+/// The next event, but for what the login says it waits for: one given up a
+/// moment ago can still have its turn at the jump host, or at the same
+/// password (#255).
 fn next(events: &Receiver<InvokeResponseBody>) -> Value {
-    let body = events.recv_timeout(SESSION_WAIT).expect("an event");
-    let InvokeResponseBody::Json(json) = body else {
-        panic!("an event as bytes");
-    };
-    serde_json::from_str(&json).unwrap()
+    loop {
+        let body = events.recv_timeout(SESSION_WAIT).expect("an event");
+        let InvokeResponseBody::Json(json) = body else {
+            panic!("an event as bytes");
+        };
+        let event: Value = serde_json::from_str(&json).unwrap();
+        let text = event["text"].as_str().unwrap_or_default();
+        let waits = event["kind"] == "waiting"
+            || text.starts_with("waiting for the login to the jump host");
+        if !waits {
+            return event;
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 <script lang="ts">
   import Button from "./Button.svelte";
+  import WorkspaceFoldersNote from "./WorkspaceFoldersNote.svelte";
   import { tick } from "svelte";
   import { keysFree } from "./keys";
   import { covered, overWindow } from "./overWindow";
@@ -222,6 +223,7 @@
       <p class="empty">No workspace yet: create one or add a folder.</p>
     {/if}
 
+    <WorkspaceFoldersNote />
     {#if error}
       <p class="error" role="alert" data-workspace-error>{error}</p>
     {/if}

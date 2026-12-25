@@ -161,8 +161,14 @@ impl TestApp {
             updater_plugin: false,
             watch_computer: false,
         };
+        let mut context = mock_context(noop_assets());
+        // Which window may call what, as the app itself is built (#493).
+        std::mem::swap(
+            context.runtime_authority_mut(),
+            crate::context::<MockRuntime>().runtime_authority_mut(),
+        );
         let mut app = with_app(builder, start)
-            .build(mock_context(noop_assets()))
+            .build(context)
             .expect("the app builds");
         // The app's setup runs with the event loop's first turn; the mock
         // runtime's loop does nothing more.
@@ -258,6 +264,23 @@ impl TestApp {
         let window = self
             .session_window(window)
             .unwrap_or_else(|| panic!("the session window {window} is not open"));
+        self.invoke_in(&window, command, args)
+    }
+
+    /// Calls `command` from the page of a window labelled `label`, of the
+    /// kind that label says. Opened now if it is not there: as far as its
+    /// commands go, a window is its label.
+    pub fn invoke_from_label(
+        &self,
+        label: &str,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, Value> {
+        let window = self._app.get_webview_window(label).unwrap_or_else(|| {
+            crate::pages::window(self._app.handle(), label)
+                .build()
+                .expect("the window opens")
+        });
         self.invoke_in(&window, command, args)
     }
 

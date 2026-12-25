@@ -785,7 +785,7 @@ impl Lease {
         self.pool.upgrade().is_some_and(|pool| {
             let state = pool.state();
             let retired = state.hops.get(&self.hop.id).and_then(|kept| kept.retired);
-            retired == Some(Retired::Old) || self.hop.oldest.is_past(state.sharing.longest)
+            retired == Some(Retired::Old) || self.hop.oldest.is_past(state.sharing().longest)
         })
     }
 
@@ -976,7 +976,8 @@ enum Outcome {
 
 #[derive(Default)]
 struct State {
-    sharing: JumpSharing,
+    /// What the user chose: [`Self::sharing`] says what holds.
+    chosen: JumpSharing,
     unread: UnreadLimits,
     hops: HashMap<u64, Kept>,
     logins: HashMap<HopKey, Login>,
@@ -993,6 +994,12 @@ struct State {
 }
 
 impl State {
+    /// How connections are shared now: as the user chose, as far as the
+    /// policy lets them (#176).
+    fn sharing(&self) -> JumpSharing {
+        crate::policy::in_force().jump_sharing(self.chosen)
+    }
+
     /// Whether a profile that logs in on `way` was changed or deleted since
     /// it was read.
     fn outdated(&self, way: &[HopFacts]) -> bool {
@@ -1070,7 +1077,7 @@ impl Pool {
     fn due(&self) -> (Vec<Kept>, Option<Instant>) {
         let mut state = self.state();
         let now = Instant::now();
-        let JumpSharing { grace, longest, .. } = state.sharing;
+        let JumpSharing { grace, longest, .. } = state.sharing();
         let mut next: Option<Instant> = None;
         let mut aged = false;
         for kept in state.hops.values_mut() {
@@ -1261,7 +1268,7 @@ impl SharedJumps {
     pub fn set_sharing(&self, sharing: JumpSharing) {
         {
             let mut state = self.0.state();
-            state.sharing = JumpSharing {
+            state.chosen = JumpSharing {
                 enabled: sharing.enabled,
                 grace: sharing
                     .grace
@@ -1269,15 +1276,31 @@ impl SharedJumps {
                 longest: sharing.longest.min(LONGEST_JUMP_LOGIN),
             };
         }
-        if sharing.enabled {
+        // By the choice alone: this is called as the app starts, when the
+        // policy may not have been read yet.
+        self.look_again(sharing.enabled);
+    }
+
+    /// Goes by the policy as it is now (#176), which may let connections be
+    /// shared for a shorter time than before, or not at all: as if the user
+    /// had chosen that ([`Self::set_sharing`]). To be called when it has
+    /// changed; what opens a session asks it by itself.
+    pub fn follow_policy(&self) {
+        self.look_again(self.sharing().enabled);
+    }
+
+    fn look_again(&self, enabled: bool) {
+        if enabled {
             self.0.tell();
         } else {
             self.retire(Retired::Never, |_| true);
         }
     }
 
+    /// How connections are shared now: as chosen, as far as the policy lets
+    /// them.
     pub fn sharing(&self) -> JumpSharing {
-        self.0.state().sharing
+        self.0.state().sharing()
     }
 
     /// How much unread output a connection through one may leave waiting.
@@ -1288,6 +1311,7 @@ impl SharedJumps {
     /// The connections kept now, the longest kept first.
     pub fn list(&self) -> Vec<SharedJump> {
         let state = self.0.state();
+        let longest = state.sharing().longest;
         let mut listed: Vec<SharedJump> = state
             .hops
             .values()
@@ -1298,7 +1322,7 @@ impl SharedJumps {
                     hop: kept.hop.shown(),
                     sessions: users.sessions,
                     jobs: users.jobs,
-                    closing: !kept.takes_new(state.sharing.longest),
+                    closing: !kept.takes_new(longest),
                 }
             })
             .collect();
@@ -1522,7 +1546,7 @@ impl SharedJumps {
     fn open_as_far(&self, jump_hosts: &[JumpHost], proxy: Option<&Proxy>) -> Option<OpenWay> {
         let keys = self.keys(jump_hosts, proxy);
         let state = self.0.state();
-        if !state.sharing.enabled {
+        if !state.sharing().enabled {
             return None;
         }
         keys.iter().enumerate().rev().find_map(|(index, key)| {
@@ -1540,7 +1564,7 @@ impl SharedJumps {
     pub(crate) fn lease(&self, connection: u64, user: JumpUser) -> Option<Vec<Lease>> {
         let mut state = self.0.state();
         let kept = state.hops.get(&connection)?;
-        if !kept.takes_new(state.sharing.longest) || kept.close || kept.hop.handle.is_closed() {
+        if !kept.takes_new(state.sharing().longest) || kept.close || kept.hop.handle.is_closed() {
             return None;
         }
         let hop = kept.hop.clone();
@@ -1652,11 +1676,12 @@ fn find(state: &State, key: &HopKey, job: Option<&JobJumps>) -> Option<Arc<Share
             && !kept.hop.handle.is_closed()
             && wanted.as_ref().is_none_or(|user| *user == kept.hop.user)
     };
+    let longest = state.sharing().longest;
     let current = state
         .hops
         .values()
         .filter(usable)
-        .find(|kept| kept.takes_new(state.sharing.longest))
+        .find(|kept| kept.takes_new(longest))
         .map(|kept| kept.hop.clone());
     current.or_else(|| {
         let held = locked(&job?.0.held).get(key).map(|lease| lease.hop.id)?;
@@ -1829,7 +1854,7 @@ impl<'a> Way<'a> {
                 None => access.closes.unwrap_or(state.closes),
             };
             access.closes = Some(closes);
-            state.sharing.enabled
+            state.sharing().enabled
         };
         (shares || access.how.job.is_some()).then_some(Self {
             pool,
@@ -2181,7 +2206,7 @@ impl Leading {
                     })
                 })
             });
-            if !stands || retired || nobodys || !before_goes_on || !state.sharing.enabled {
+            if !stands || retired || nobodys || !before_goes_on || !state.sharing().enabled {
                 Err(logged_in)
             } else {
                 let now = Instant::now();

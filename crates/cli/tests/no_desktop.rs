@@ -37,6 +37,10 @@ const WINSTA_ALL_ACCESS: u32 = 0x037F | 0x0002_0000;
 /// Long enough for a busy machine; a binary that waits for typing waits
 /// for ever.
 const GIVE_UP_AFTER_MS: u32 = 60_000;
+/// How a program ends whose console the system did not get to start, or ended
+/// (STATUS_DLL_INIT_FAILED, STATUS_CONTROL_C_EXIT): on a desktop nobody sees
+/// that happens now and then on a busy machine (#255).
+const CONSOLE_GONE: [u32; 2] = [0xC000_0142, 0xC000_013A];
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -78,10 +82,24 @@ impl Station {
         }
     }
 
+    /// [`Station::run_once`], again while the system ended the binary's
+    /// console before it said anything: that is no answer of the binary's.
+    fn run(&self, args: &[&str], env: &[(&str, &Path)], folder: &Path) -> (u32, String) {
+        let mut ran = self.run_once(args, env, folder);
+        for _ in 0..4 {
+            if !(CONSOLE_GONE.contains(&ran.0) && ran.1.is_empty()) {
+                break;
+            }
+            eprintln!("{args:?}: no console ({:#x}), started again", ran.0);
+            ran = self.run_once(args, env, folder);
+        }
+        ran
+    }
+
     /// Runs the binary there with a new console, `env` added to this
     /// process's environment; its exit code and what it wrote to stderr.
     /// Panics if it is still running after [`GIVE_UP_AFTER_MS`].
-    fn run(&self, args: &[&str], env: &[(&str, &Path)], folder: &Path) -> (u32, String) {
+    fn run_once(&self, args: &[&str], env: &[(&str, &Path)], folder: &Path) -> (u32, String) {
         let err_path = folder.join("stderr.txt");
         let input = inheritable(File::open("NUL").unwrap());
         let output = inheritable(File::create(folder.join("stdout.txt")).unwrap());
@@ -253,7 +271,7 @@ fn with_a_vault_and_nobody_to_type_it_is_refused_instead_of_waiting() {
             ],
             temp.path(),
         );
-        assert_eq!(code, 1, "{args:?}: {said}");
+        assert_eq!(code, 1, "{args:?} ({code:#x}): {said}");
         assert!(
             said.contains("nobody can type the vault's master password here"),
             "{said}"

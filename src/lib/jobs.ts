@@ -725,10 +725,6 @@ export function listRuns() {
   return invoke<RunList>("job_runs");
 }
 
-export function readRun(workspace: WorkspaceRoot, run: string) {
-  return invoke<StoredRun>("job_run", { workspace, run });
-}
-
 export function runOutput(workspace: WorkspaceRoot, output: OutputRef) {
   return invoke<string>("job_run_output", { workspace, output });
 }

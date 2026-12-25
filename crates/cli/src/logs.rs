@@ -1,6 +1,7 @@
-//! `logs check` (#154): checks a folder of session logs, and the job runs its
-//! record tells of (#495), against that record
-//! (`enodix_core::logging::check_logs_and_runs`), and says which are missing,
+//! `logs check` (#154): checks a folder of session logs, and the job runs
+//! (#495) and the versions in the config history (#617) its record tells of,
+//! against that record
+//! (`enodix_core::logging::check_logs_and_kept`), and says which are missing,
 //! changed or were added. It only reads.
 //!
 //! And where a job this program runs is recorded: with the app's logs
@@ -14,12 +15,13 @@ use std::time::{Duration, Instant};
 
 use enodix_core::activity::ActivityLog;
 use enodix_core::approvals::Approvals;
+use enodix_core::configs::ConfigStore;
 use enodix_core::data_folders;
 use enodix_core::import::netbox::visible;
 use enodix_core::job::results::RunStore;
 use enodix_core::logging::{
-    check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings, ActionRecord,
-    LogCheck, LogCopies, LogFindingKind, LogFolder, WhyDeleted,
+    check_logs_and_kept, choose_root, finish_with_the_app, read_copy_settings, ActionRecord,
+    KeptHere, LogCheck, LogCopies, LogFindingKind, LogFolder, WhyDeleted,
 };
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::Workspace;
@@ -202,8 +204,12 @@ fn check(args: &[String]) -> Result<(), Failure> {
         }
         None => own_folder()?,
     };
-    let jobs = data_folders::located(&data_folder()?, &local_folder()?).jobs;
-    let checked = check_logs_and_runs(&folder, expect, copy, &RunStore::new(jobs));
+    let folders = data_folders::located(&data_folder()?, &local_folder()?);
+    let here = KeptHere {
+        runs: Some(&RunStore::new(folders.jobs)),
+        configs: Some(&ConfigStore::new(folders.configs)),
+    };
+    let checked = check_logs_and_kept(&folder, expect, copy, here);
     let checked = checked.map_err(|error| {
         Failure::Error(format!(
             "the logs in {} cannot be checked: {error}",
@@ -341,6 +347,7 @@ fn told(check: &LogCheck) -> String {
         check.unfinished.len()
     ));
     text.push_str(&told_of_runs(check));
+    text.push_str(&told_of_configs(check));
     if !check.deleted.is_empty() {
         text.push_str(&format!(
             "{} deleted by {PRODUCT} by age (Keep logs), as the record says{}\n",
@@ -381,6 +388,12 @@ fn told(check: &LogCheck) -> String {
             count(since.started.len(), "log")
         ));
     }
+    if !since.kept_versions.is_empty() {
+        text.push_str(&format!(
+            "{} kept after the entry with the hash given; --json names them\n",
+            count(since.kept_versions.len(), "config version")
+        ));
+    }
     if !since.started_runs.is_empty() {
         text.push_str(&format!(
             "{} started after the entry with the hash given; --json names them\n",
@@ -399,7 +412,11 @@ fn told(check: &LogCheck) -> String {
         && check.runs.unfinished.is_empty()
         && check.runs.not_whole.is_empty()
         && check.runs.elsewhere.is_empty()
-        && since.finished_runs.is_empty();
+        && since.finished_runs.is_empty()
+        && check.configs.deleted.is_empty()
+        && check.configs.gone.is_empty()
+        && check.configs.elsewhere.is_empty()
+        && since.moved_versions.is_empty();
     match check.kept_found {
         Some(true) if !check.passed => text.push_str(
             "The hash given is still in the record, but that does not say that nothing was changed: see what is listed above\n",
@@ -410,6 +427,9 @@ fn told(check: &LogCheck) -> String {
             );
             if check.runs.unchanged > 0 {
                 text.push_str(", and no job run");
+            }
+            if check.configs.unchanged > 0 {
+                text.push_str(", and no config version");
             }
             text.push('\n');
         }
@@ -525,6 +545,68 @@ fn told_of_runs(check: &LogCheck) -> String {
                 1 => "1 entry".to_owned(),
                 n => format!("{n} entries"),
             }
+        ));
+    }
+    text
+}
+
+/// What was found of the versions in the config history. Those the app deleted
+/// are named with a hash kept elsewhere.
+fn told_of_configs(check: &LogCheck) -> String {
+    let configs = &check.configs;
+    let since = check.since_kept.clone().unwrap_or_default();
+    let mut text = String::new();
+    for file in &configs.gone {
+        text.push_str(&format!(
+            "gone       config version {}: whether {PRODUCT} deleted or moved it is in the record of the log folder that took over since\n",
+            visible(file)
+        ));
+    }
+    let named = check.kept_found.is_some();
+    for version in configs.deleted.iter().filter(|_| named) {
+        text.push_str(&format!(
+            "deleted    config version {}: {}, as the record says{}\n",
+            visible(&version.file),
+            visible(&version.at),
+            if since.deleted_versions.contains(&version.file) {
+                " after the entry with the hash given"
+            } else {
+                ""
+            }
+        ));
+    }
+    for version in &since.moved_versions {
+        text.push_str(&format!(
+            "moved      config version {}: {} since {}, as the record says\n",
+            visible(&version.from),
+            visible(&version.file),
+            visible(&version.at)
+        ));
+    }
+    if configs.unchanged > 0 {
+        text.push_str(&format!(
+            "{} unchanged since they were kept\n",
+            count(configs.unchanged, "config version")
+        ));
+    }
+    if !configs.deleted.is_empty() && !named {
+        text.push_str(&format!(
+            "{} deleted by {PRODUCT} (Keep backup versions), as the record says; --json names them\n",
+            count(configs.deleted.len(), "config version")
+        ));
+    }
+    for place in &configs.elsewhere {
+        text.push_str(&format!(
+            "{} not checked: kept on {}, in {}\n",
+            count(place.versions, "config version"),
+            visible(&place.computer),
+            visible(&place.folder)
+        ));
+    }
+    if configs.not_recorded > 0 {
+        text.push_str(&format!(
+            "{} here that this record does not tell of: from before it did, recorded in another log folder, or put there by somebody else\n",
+            count(configs.not_recorded, "config version")
         ));
     }
     text

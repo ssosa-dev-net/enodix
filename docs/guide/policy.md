@@ -1,8 +1,9 @@
 # A policy for everybody on a computer
 
 An administrator can decide some settings of enodix for everybody who uses a
-computer, with a file that only an administrator can write. Nobody needs one:
-without the file, enodix works as it always has.
+computer, with a file that only an administrator can write, or on Windows with
+[Group Policy](#group-policy). Nobody needs one: without it, enodix works as it
+always has.
 
 ```yaml
 legacy_crypto: forbidden
@@ -13,6 +14,15 @@ log_syslog: tls://logs.example.com:6514
 vault: required
 vault_lock_minutes: 15
 vault_lock_with_computer: required
+agent_forwarding: forbidden
+port_forwards: forbidden
+script_tunnels: forbidden
+temporary_servers: forbidden
+shared_jump_login_minutes: 60 # or: shared_jump_logins: forbidden
+script_jobs: forbidden
+proxy_commands: forbidden
+workspace_folders:
+  - /srv/network # on Windows: C:\Network
 ```
 
 ## What a policy can and cannot hold
@@ -29,7 +39,7 @@ boundary:
 
 | Way round                                                                                                      | Why the policy cannot stop it                                                                                                                                                                 |
 | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself (see [Python scripts](#python-scripts)).                                                                                               |
+| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself (see [Python scripts](#python-scripts)); `script_jobs: forbidden` ends those jobs.                                                                                               |
 | An older enodix                                                                                                | Versions before this one do not know about policies.                                                                                                                                          |
 | A changed enodix                                                                                               | The source is public. The Windows installer installs for one user and needs no administrator, and there is a portable zip and an AppImage, so users can replace the program they run.         |
 | A debugger, or a program that starts enodix with fewer rights than the user has, so that it cannot read the file | The program runs as the user, who can change it while it runs.                                                                                                                                 |
@@ -100,6 +110,43 @@ change it.
 A file that others can change still counts: its rules are applied, and a notice
 says who can change it.
 
+## Group Policy
+
+On Windows, the same settings can come from Group Policy. `enodix-cli` writes the
+template for its editor, two files, to a folder:
+
+```powershell
+enodix-cli policy template C:\Temp\enodix-template
+```
+
+Copy `enodix.admx` and the folder `en-US` with `enodix.adml` to
+`C:\Windows\PolicyDefinitions`, or for a domain to the central store,
+`\\example.com\SYSVOL\example.com\Policies\PolicyDefinitions`. The editor then
+shows the settings under Computer Configuration, Administrative Templates,
+enodix. The text is in English. Write the template anew after an update that
+brings settings, and copy it over the old one.
+
+- **Enabled** sets the rule in the name of the setting, such as "Agent
+  forwarding: forbidden", or the value that you give there.
+- **Disabled** and **Not configured** leave the setting to the user.
+
+Group Policy writes each setting as a value of the same name as in the file to
+the registry key `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\enodix`. Another tool that
+manages computers can write there directly: a text (`REG_SZ`) such as `forbidden`,
+a number of minutes (`REG_DWORD`, or as text), and for `workspace_folders` a list
+(`REG_MULTI_SZ`, or a text with one folder). enodix reads the key in the computer's
+part of the registry only. A key below a user's own part counts for nothing, as
+the user could write it.
+
+**With a file as well**, the rules of both hold. Where both give a setting
+another value (a folder, a number of minutes, `required` and `forbidden`), Group
+Policy's counts. `allowed`, which **Disabled** writes, takes nothing away: a rule
+in the file goes on. Preferences and `enodix-cli policy` then say for each rule
+where it comes from.
+
+Try the settings on one computer before you give them to all: run `gpupdate`
+there and then `enodix-cli policy`, which shows what counts and what does not.
+
 ## The settings
 
 Write one setting on each line, as `key: value`. Do not put double quotes
@@ -116,11 +163,22 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | `vault` | `required`, `allowed` | Logins are kept in the [vault](credentials.md#where-they-are-kept), behind a master password that enodix asks for at every start. While the vault is off, saved logins are not used and none can be saved. Once it is on, it cannot be turned off ([The vault](#the-vault)). | Logins that the user types when a device asks, and keys in an SSH agent. How hard the master password is to guess, beyond the 8 characters it needs. |
 | `vault_lock_minutes` | A number of minutes from 1 to 1440, such as `15`; `allowed` | The vault locks after so many minutes without input. A user can choose fewer, not more, and not never. | A user who has the vault off. What a [lock does not reach](credentials.md#locking-and-unlocking): open sessions stay connected. |
 | `vault_lock_with_computer` | `required`, `allowed` | The vault locks when the computer locks or goes to sleep, and nobody can turn that off. | A computer that enodix cannot hear lock: a Linux system without logind, and macOS. Set `vault_lock_minutes` as well. |
+| `agent_forwarding` | `forbidden`, `allowed` | No device gets the user's SSH agent ([Agent forwarding](sessions.md#agent-forwarding)), whatever a workspace says and whatever the user approved before. | An agent forwarded by another program, such as `ssh -A` in a local shell or on a device. |
+| `port_forwards` | `forbidden`, `allowed` | No [port forward](sessions.md#port-forwards) opens: local, dynamic or remote, from a workspace or the user's own, with a terminal or in the Port forwards tab. | Tunnels for scripts, which have the setting below. The way to a device through a jump host. |
+| `script_tunnels` | `forbidden`, `allowed` | Scripts get no [tunnel](cli.md#open-tunnels-to-hosts-behind-jump-hosts) to a device behind a jump host or a proxy: not in script jobs, not for **Fill in from devices**, not from `enodix-cli tunnel` and not in the Python bridge. | Devices that a script reaches directly. Snippets and other jobs of the app, which need no such tunnel. |
+| `temporary_servers` | `forbidden`, `allowed` | The temporary [TFTP](files.md#a-tftp-server-for-devices-that-fetch-files), [SFTP](files.md#an-sftp-server-for-devices-that-fetch-files) and [FTP](files.md#an-ftp-server-for-old-devices) servers do not start. | Files copied over a session or in the Files tab, which open no port on the computer. |
+| `shared_jump_logins` | `forbidden`, `allowed` | Every session, Files tab, job host and tunnel logs in to its jump hosts itself ([Shared connections to jump hosts](sessions.md#shared-connections-to-jump-hosts)). | A login that needs nobody to answer, such as one with a stored password: it is only made more often. |
+| `shared_jump_login_minutes` | A number of minutes from 1 to 720, such as `60`; `allowed` | A login to a jump host serves new sessions for so many minutes, counted from the login, instead of 12 hours. The next session after that logs in again. | Sessions that are open, and the hosts of a job that runs: they go on over the connection they have. |
+| `script_jobs` | `forbidden`, `allowed` | No [job runs a Python script](jobs.md#python-scripts-as-jobs) of a workspace. | **Fill in from devices**, which runs a part of enodix's own package and no file of the workspace. A script that a user starts in a shell. |
+| `proxy_commands` | `forbidden`, `allowed` | enodix starts no [proxy command](sessions.md#proxy-commands), for sessions, files, jobs, forwards and tunnels, not even one the user approved before. A host behind one is not reached, and never connected to directly instead. | SOCKS5 and HTTP proxies and jump hosts, which start no program. The clients of [secret managers](credentials.md) and the local shells, which the user chooses and not a workspace. |
+| `workspace_folders` | A full path, such as `/srv/network` or `C:\Network`, or a list of them; `allowed` | A workspace is opened or made only in one of these folders or in a folder below one: in the window, in `enodix-cli`, by a schedule and in the Python bridge ([What a workspace may do](#what-a-workspace-may-do)). | Who can write in those folders. A workspace that is open when the rule comes: it stays open until it is closed. |
 
 `allowed` leaves the setting to the user, the same as leaving the line out. The
 three about logs work alone or together: a folder or a server alone does not
 turn on the logs of a host whose workspace turned them off. So do the three about
-the vault: the two that say when it locks do not turn it on.
+the vault: the two that say when it locks do not turn it on. Where
+`shared_jump_logins` is `forbidden`, `shared_jump_login_minutes` has nothing to
+limit.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
 offer SHA-2, also while outdated algorithms are forbidden. A coming release will
@@ -223,6 +281,60 @@ computer that has to make config backups at night.
 The user can still choose **Start over**, which deletes the logins in the vault
 and leaves it off. It has to be turned on again before the next one is saved.
 
+### Agents, forwards, tunnels and servers
+
+These rules close ways that go round the network's own: a device that borrows the
+user's keys, a port that leads past a firewall, a server that nobody runs.
+
+- **Sessions open all the same.** A host whose workspace asks for the agent or
+  for port forwards connects without them, and nobody is asked. The terminal says
+  that the agent is not forwarded, and each forward is listed as failed, with the
+  reason. The Port forwards tab does not log in at all.
+- **What is open is closed to new use** within a minute of the rule. An open
+  session hands the agent out no more, although its header still says **Agent
+  forwarded** until it reconnects. A forward or a tunnel that is open takes no more
+  connections; those it carries go on. A temporary server stops, and what it was
+  carrying ends. Connections to jump hosts that are shared take no new session,
+  and close with the last one that uses them.
+- **A script behind a jump host** gets no address to connect to where
+  `script_tunnels` is `forbidden`: the host is listed as refused, with the reason,
+  and the Python bridge never goes round the jump host or the proxy by itself.
+
+### What a workspace may do
+
+A workspace is often written by somebody else, in a shared repository. It can
+name a script for a job and a program that carries a connection. enodix asks the
+user before it starts such a program, and these rules take the question away.
+
+**The folders workspaces are opened from** are a list, or one path:
+
+```yaml
+workspace_folders:
+  - C:\Network
+  - \\files\network\workspaces
+```
+
+- Everything below a folder counts too. Links and mapped drives are followed
+  first, so a link inside `C:\Network` that leads to another folder does not open
+  that one, and `N:\workspaces` opens where `N:` is that share. On Windows, upper
+  and lower case are the same.
+- Write a share as the users open it. `\\files` and `\\files.example.com` are two
+  names, even if they are one server: list both if both are in use.
+- The rule is as good as the rights on the folders. Where every user can write,
+  any workspace can be put there.
+- `~` and variables such as `%USERPROFILE%` are not known: a user could give them
+  another meaning. `C:\Users` allows workspaces in the users' own folders.
+- A path in the list that is no full one is left out, and a notice says so; the
+  others count. When none is left, the setting is not applied.
+
+A user who opens another folder is told which ones are allowed, and so is one
+whose last workspace is not in one of them when enodix starts. The list of known
+workspaces stays as it is.
+
+A schedule for a workspace elsewhere runs nothing. As the workspace is not
+opened, no run is kept either: the computer's own scheduler shows that the task
+ended with an error.
+
 ### Python scripts
 
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
@@ -253,15 +365,21 @@ status is 1 when the policy there is not applied as it should be
 
 ## When a change counts
 
-enodix reads the file when it starts and once a minute while it runs. A new rule
-holds within a minute. A rule taken out of the file stops within a minute and
-five seconds: enodix looks twice, so that a file being replaced is not taken for
-no policy.
+enodix reads the file, and on Windows what Group Policy wrote, when it starts and
+once a minute while it runs. A new rule holds within a minute. A rule taken out
+of the policy stops within a minute and five seconds: enodix looks twice, so that
+a file being replaced, or Group Policy writing its values again, is not taken for
+no policy. Windows itself fetches a change of Group Policy only every 90 minutes
+or so, or with `gpupdate`.
 
 A rule holds from the next connection. Sessions, transfers and jobs that are
 already connected go on, and a session that is open keeps the log it has. A new
-syslog server gets the logs from then on, those of open sessions too. When a
-rule about the log folder goes, a tab that logs in the policy's folder goes on
+syslog server gets the logs from then on, those of open sessions too. An open
+session hands out the agent no more, and open port forwards and tunnels take no
+more connections, once a rule forbids them; a temporary server stops. An open
+workspace stays open and can be worked in.
+
+When a rule about the log folder goes, a tab that logs in the policy's folder goes on
 there, also when it reconnects; one that is opened anew uses the user's folder.
 
 To end the policy, remove its folder and not only the file. While the folder is
@@ -271,17 +389,26 @@ there without a file, enodix looks twice each time it starts, and every
 ## What users see
 
 - **Preferences** has a section **Set by your organisation**: what the policy
-  decides, what is not applied and why, where the file is and when it was last
+  decides, what is not applied and why, where the policy is and when it was last
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
-  quick connection too, and in Preferences the update check, the log folder, the
-  syslog server and whether the vault locks with the computer.
+  quick connection too, Agent forwarding, and in Preferences the update check, the
+  log folder, the syslog server, whether the vault locks with the computer and
+  whether logins to jump hosts are shared.
+- The port forwards of a host or a folder can still be changed, as the workspace's
+  files are shared, with a note that none of them opens on this computer. The
+  panels of the temporary servers say that they are not allowed.
+- A proxy command can still be changed in the same way, with a note that it does
+  not run on this computer. A job that runs a script says that it is not allowed,
+  and does not start.
+- Where workspaces are chosen, the window says which folders are allowed.
 - Where the vault is required and off, a card in a corner of the window asks for
   it, and the Credentials view and the form of a login say why nothing is used or
   saved. Where it is on, **Turn off the vault…** is gone.
 - The minutes until the vault locks stay the user's to choose, up to the
-  policy's, with a note that says how many.
+  policy's, with a note that says how many. So does the time a connection to a jump
+  host is kept.
 - A device that needs outdated algorithms is refused, and the session says that
   your organisation does not allow them.
 - A session that must be logged and cannot be is refused, and says which file or
@@ -296,18 +423,20 @@ policy forbids (`forbidden_algorithms`).
 ## When something is wrong with the file
 
 A mistake costs only what it touches. It never closes something the policy does
-not mention.
+not mention. The same goes for the values of Group Policy, and what is wrong with
+one of the two costs the other nothing.
 
 | What is wrong                                                                      | What happens                                                                                                                                                                                         |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A setting this version does not know                                               | It is listed as not applied, with no notice: it may be meant for a later version. Check for typing errors with `enodix-cli policy check`.                                                              |
-| A word a setting cannot have                                                       | `legacy_crypto` and `update_check` count as `forbidden`; `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
+| A word a setting cannot have                                                       | It counts as `forbidden`, for `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
 | A `log_folder` that is no full path on this computer, or a `log_syslog` that is no server | That setting is not applied: logs go where the user chose. The others apply as written.                                                                                                       |
-| A `vault_lock_minutes` that is no whole number from 1 to 1440                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
+| A path in `workspace_folders` that is no full one | It is left out, and the rest of the list applies. When none is left, that setting is not applied: workspaces open from anywhere. |
+| A number of minutes that is none, or too large                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
-| Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |
+| Others can change the file, or the registry key of Group Policy                    | Its rules apply.                                                                                                                                                                                     |
 | It is not text in UTF-8, it is larger than 256 KiB, or users may not read it        | An enodix that is running keeps the rules it read before. One that starts applies none.                                                                                                              |
-| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check, and requires session logs, the vault and its lock with the computer, until it can read the file. It tries again every five seconds. |
+| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts goes by every rule that is `forbidden` or `required` in the table above, until it can read the file. It tries again every five seconds. |
 
 Every row but the first shows a notice that stays until the file is put right:
 in a corner of the window, and on standard error of every `enodix-cli` command.

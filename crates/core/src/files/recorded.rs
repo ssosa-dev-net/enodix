@@ -13,8 +13,10 @@
 //! been made is there as failed. So is a file the device refused once its bytes
 //! had begun to go, or over SCP, where nobody can say what is left of it.
 
+use std::sync::atomic::Ordering;
+
 use super::sftp::FileError;
-use super::transfer::{Direction, Outcome, Partial, Transfer};
+use super::transfer::{Direction, Outcome, Partial, Transfer, Wrote};
 use crate::logging::{ActionRecord, Device, Entry, FileChangeKind, JobResult};
 
 /// A device, and where the changes made on it are recorded.
@@ -98,14 +100,12 @@ impl DeviceRecord {
         }
     }
 
-    /// Records what the transfer `transfer` came to. `wrote` is the path it
-    /// went to, the file behind a link that has its name (#639): `None` if
-    /// it never began, or a fault ended it.
+    /// Records what the transfer `transfer` came to, which `wrote` this.
     pub(super) fn transferred(
         &self,
         host: &str,
         transfer: &Transfer,
-        wrote: Option<&str>,
+        wrote: &Wrote,
         outcome: &Outcome,
     ) {
         if transfer.direction != Direction::Upload {
@@ -115,7 +115,7 @@ impl DeviceRecord {
             true => FileChangeKind::Edit,
             false => FileChangeKind::Upload,
         };
-        let mut change = Change::of(kind, wrote.unwrap_or(&transfer.remote));
+        let mut change = Change::of(kind, wrote.path.get().unwrap_or(&transfer.remote));
         let result = match outcome {
             Outcome::Failed {
                 partial: Partial::Nothing,
@@ -128,7 +128,10 @@ impl DeviceRecord {
             Outcome::Failed {
                 partial: Partial::Kept { .. },
                 ..
-            } if wrote.is_none() => return,
+            }
+            | Outcome::Cancelled {
+                partial: Partial::Kept { .. },
+            } if !wrote.began.load(Ordering::Acquire) => return,
             Outcome::Failed { .. } => JobResult::Failed,
             Outcome::Cancelled { .. } => JobResult::Cancelled,
             Outcome::Done(done) => {

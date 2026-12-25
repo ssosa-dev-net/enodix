@@ -689,8 +689,8 @@ enodix-cli logins accept ~/inventory     # asks
 
 ## Check the session logs
 
-`enodix-cli logs check` compares a folder of session logs, and the job runs kept
-on this computer, with the record of hashes the app keeps beside the logs
+`enodix-cli logs check` compares a folder of session logs, and the job runs and
+the config history kept on this computer, with the record of hashes the app keeps beside the logs
 ([Sessions](sessions.md#checking-that-the-logs-were-not-changed) says what
 that proves and what it does not):
 
@@ -724,6 +724,14 @@ were deleted by hand (with `--expect` those deleted by age as well), and how
 many are kept somewhere else or are not in this record
 ([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 
+A line about a version in the config history names it
+`configs/<workspace id>/<host>/<version>.txt` (`gone`, `deleted` and `moved`
+without the `configs/`). `gone` is one that is not there and that another log
+folder's record tells of since: that is no error. With `--expect`, `deleted` and
+`moved` name the versions the app deleted, and those that went along with their
+host after that entry
+([The config history in the record](sessions.md#the-config-history-in-the-record)).
+
 That the hash is still there says nothing by itself; the last line says what
 follows from it and the rest together.
 
@@ -748,17 +756,22 @@ and `entries` (of the record), `unchanged` (a count), `findings` (each with
 which are counts, `unfinished` and `notWhole`, which are names of runs,
 `deleted`, each with `run`, `what`, `at`, `why`, which is `user` or `age`, and
 `changed` (whether its description had been changed by then), and `elsewhere`,
-each with `computer`, `folder` and how many `runs`), `keptFound` (whether the `--expect` hash was
+each with `computer`, `folder` and how many `runs`), `configs` (the versions in
+the config history: `folder`, `unchanged` and `notRecorded`, which are counts,
+`gone`, which are file names, `deleted`, each with `file` and `at`, and
+`elsewhere`, each with `computer`, `folder` and how many `versions`), `keptFound` (whether the `--expect` hash was
 found; null without one) and `sinceKept` (what the entries after it say of
 the logs: `moved`, each with `from`, `file` and `at`, and `deleted`,
 `finished`, `restored` and `started`, which are file names, and `deletedRuns`,
-`finishedRuns` and `startedRuns`; null if there is none).
+`finishedRuns` and `startedRuns`, and for the config history `deletedVersions`,
+`keptVersions` and `movedVersions`, the last each with `from`, `file` and `at`;
+null if there is none).
 
 It ends with status 0 when everything is as recorded, 1 when something is not
 or the folder has no record, and 2 for a command line it does not understand.
 Unfinished logs and job runs, logs not copied for that reason, what is from
-before the record began, and job runs kept somewhere else do not change the
-status.
+before the record began, versions that are `gone`, and job runs and versions kept
+somewhere else do not change the status.
 
 ## Remove every saved login
 
@@ -816,20 +829,31 @@ Policy of this computer: C:\Program Files\enodix policy\policy.yaml
   Vault                 required
 ```
 
+On Windows the policy can also come from
+[Group Policy](policy.md#group-policy). The first line then names its registry
+key, and with a policy file as well, each line says which of the two it comes
+from.
+
 Without a policy it says so, and which file it would be. The exit status is 0,
 or 1 when there is a policy that is not applied as it should be: the output says
 why. A setting this version does not know is listed, but is no reason for a 1.
 
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
-is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
-and `rule`, and with `value` where the rule is `set`: the folder, the server or
-the minutes, as text),
-`not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
-`also_changeable_by`, with `"format": 1`.
+is a policy), `file`, `group_policy` (the registry key; either is `null` where
+there is none), `fully_applied`, `settings` (each with `setting`, `title`,
+`rule` and `source`, which is `file` or `group_policy`, and with `value` where the
+rule is `set`: the folder, the server or the minutes, as text; `workspace_folders`
+has `values` instead, a list), `not_applied` (each with `kind`, `setting`, `line`,
+`what` and `source`), `notices` and `also_changeable_by`, with `"format": 1`.
 
 `enodix-cli policy check <file>` reads a policy file anywhere, before you roll
 it out, and names what is not in order. The exit status is 1 if anything is, a
 setting it does not know included. It does not check who can change the file.
+
+`enodix-cli policy template <folder>` writes the template for the Group Policy
+editor to a folder, `enodix.admx` and `en-US\enodix.adml`, and prints both paths.
+It makes the folder if it is not there, and replaces a template that is
+([Group Policy](policy.md#group-policy)). It runs on Linux too.
 
 The policy holds for every command. When something is wrong with it, each command
 says so on standard error, as a warning, and goes on; its output and its exit
@@ -838,6 +862,11 @@ status stay the same.
 Where the policy requires the vault and it is off, no saved login is given out,
 used or saved, and the command says so. The vault is turned on in the app
 ([The vault](policy.md#the-vault)).
+
+Where the policy says which folders workspaces are opened from, a command given
+another one ends with an error that names them. No proxy command is started
+where the policy forbids them: a host behind one is refused
+([What a workspace may do](policy.md#what-a-workspace-may-do)).
 
 ## The environment it reads
 

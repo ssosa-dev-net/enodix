@@ -31,6 +31,8 @@ pub enum ServerEnd {
     /// The computer slept (or its clock jumped): it does not listen on
     /// after a resume, maybe on another network (#352).
     Slept,
+    /// The policy does not allow it any more (#176).
+    NotAllowed,
 }
 
 /// A server's life: when it started and stops, the stop asked of it, why
@@ -186,6 +188,9 @@ impl Clock {
                     self.last_check = now;
                     if slept {
                         return ServerEnd::Slept;
+                    }
+                    if crate::policy::in_force().temporary_servers().is_err() {
+                        return ServerEnd::NotAllowed;
                     }
                     if now_millis() >= self.life.stops_at {
                         return ServerEnd::TimeUp;

@@ -73,7 +73,7 @@ use tokio::sync::{mpsc, watch};
 use crate::credentials::{ManagedSecret, SecretFailure, SecretValue};
 use crate::known_hosts::{HostKey, KnownHosts};
 use crate::logging::{LogDetails, LogFailure, LogNotes, LogReporter, Logger, SessionLog};
-use crate::policy::Forbidden;
+use crate::policy::{self, Forbidden};
 pub use crate::workspace::{Encoding, EnterSends, LocalEcho, TerminalType};
 pub use agent::{list_agent_keys, AgentKey};
 pub(crate) use agent_approval::KEPT_KEYS;
@@ -142,8 +142,8 @@ pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };
 pub(crate) use proxy_command::{
-    app_folder, inside, is_program, leads_inside, refuse_program, refuse_program_text, search_path,
-    working_folder,
+    app_folder, inside, is_program, leads_inside, real_path, refuse_program, refuse_program_text,
+    search_path, working_folder,
 };
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,
@@ -3069,7 +3069,7 @@ impl SessionManager {
         // A shell on this computer shows no device; a job is recorded as one.
         let of_a_device = !matches!(entry.target, SessionTarget::Local(_));
         let required_log = (of_a_device && !entry.options.of_a_job)
-            .then(|| crate::policy::in_force().session_logs())
+            .then(|| policy::in_force().session_logs())
             .filter(|logs| logs.are_required())
             .map(|_| RequiredLog::new());
         let log_details = log
@@ -3124,13 +3124,19 @@ impl SessionManager {
         // A session to a workspace host whose settings ask to forward the
         // agent settles it with the user before connecting; one opened by
         // its target alone forwards only if its options say so in so many
-        // words.
-        let forward_unasked = entry.options.forward_agent_without_asking;
-        let channel_agent = entry.channel_agent;
+        // words. None does where the policy forbids it, and nobody is asked
+        // (#176).
+        let agent_forbidden = policy::in_force().agent_forwarding().err();
+        let agent_wanted = entry.target.agent_forwarding() && !channel;
+        let forward_unasked =
+            entry.options.forward_agent_without_asking && agent_forbidden.is_none();
+        let channel_agent = entry.channel_agent && agent_forbidden.is_none();
         let agent_live = entry.agent_live.clone();
         agent_live.store(false, Ordering::Release);
         let agent_gate = match (&entry.target, &entry.origin) {
-            (SessionTarget::Ssh(ssh), Some(origin)) if !channel && ssh.agent_forwarding => {
+            (SessionTarget::Ssh(ssh), Some(origin))
+                if agent_wanted && agent_forbidden.is_none() =>
+            {
                 Some(agent_approval::Gate {
                     key: AgentForwardingKey {
                         workspace: origin.workspace_identity(),
@@ -3253,6 +3259,9 @@ impl SessionManager {
                         };
                         target.agent_forwarding = forward;
                     } else {
+                        if let Some(forbidden) = agent_forbidden.filter(|_| agent_wanted) {
+                            link.say(&format!("The agent is not forwarded: {forbidden}"));
+                        }
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);

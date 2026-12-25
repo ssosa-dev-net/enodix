@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use enodix_core::credentials::VaultLocker;
 use enodix_core::policy::{self, Held, PolicyReport};
+use enodix_core::session::SharedJumps;
 use enodix_core::workspace::Settings;
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -29,11 +30,13 @@ pub(super) struct PolicyView {
 }
 
 /// Tells the windows of every change of the policy, as long as the app
-/// runs, and `locker`, which drops the logins it takes out of use. Called on
-/// the thread that reads it.
-pub(super) fn tell_windows(app: AppHandle, locker: Arc<VaultLocker>) {
+/// runs, `locker`, which drops the logins it takes out of use, and `jumps`,
+/// which closes the shared connections it allows no more. Called on the
+/// thread that reads it.
+pub(super) fn tell_windows(app: AppHandle, locker: Arc<VaultLocker>, jumps: SharedJumps) {
     policy::on_change(move || {
         locker.follow_policy();
+        jumps.follow_policy();
         let _ = app.emit(POLICY_CHANGED_EVENT, ());
     });
 }

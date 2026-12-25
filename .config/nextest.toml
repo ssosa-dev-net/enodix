@@ -33,3 +33,12 @@ test-group = "secret-service"
 
 [profile.ci]
 fail-fast = false
+
+# `npm run stress`: the tests repeated beside a build. A test that hangs is
+# ended there and counts as failed, or the list of that night would be lost.
+[profile.stress]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[profile.stress.junit]
+path = "junit.xml"

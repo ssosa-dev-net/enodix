@@ -180,6 +180,16 @@ impl VaultLocker {
         Ok(locked)
     }
 
+    /// Drops everything an unlock gave, as [`Self::lock`] does, once the store
+    /// has locked the vault itself: it found that another copy of the app
+    /// turned it on or changed its master password
+    /// ([`ActiveStore::on_noticed`]). The vault is not locked again: this may
+    /// come a moment later, and the user can have begun to unlock it (#255).
+    pub fn store_has_locked(&self) {
+        self.forget_remembered();
+        self.forget_unlocked();
+    }
+
     /// To be called as the app starts, and each time the policy has changed
     /// (#176) or the vault was turned on or off. A policy that begins to
     /// require the vault while it is off keeps the keychain's logins from

@@ -1,4 +1,5 @@
-//! The policy file's text: one `key: word` per line.
+//! What a policy says: the file's text, one `key: word` per line or a key
+//! and a list, and the values Group Policy writes, one for each key.
 //!
 //! A mistake costs as little as possible. An unknown key is named and
 //! nothing else happens; a wrong value counts for its own key only; and in
@@ -10,7 +11,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_norway::Value;
 
-use super::settings::{Rule, Setting};
+use super::places::Data;
+use super::settings::{Rule, Setting, Takes};
+use super::Source;
 use crate::workspace::depth;
 
 /// A policy file larger than this is refused.
@@ -19,11 +22,13 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// The longest piece of the file a message repeats.
 const SHOWN: usize = 60;
 
-/// Something in the policy file that is not applied as written.
+/// Something in the policy that is not applied as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mistake {
     pub kind: MistakeKind,
+    /// Where it is.
+    pub source: Source,
     /// The key it is about, as written; `None` for the file as a whole.
     pub key: Option<String>,
     /// The line, counted from 1, when it is known.
@@ -51,6 +56,55 @@ pub(super) struct Contents {
     pub(super) mistakes: Vec<Mistake>,
 }
 
+/// Reads the values Group Policy wrote. The registry does not tell upper
+/// from lower case in their names, so neither does this.
+pub(super) fn of_values(values: &[(String, Data)]) -> Contents {
+    let mut contents = Contents::default();
+    for (name, data) in values {
+        let Some(setting) = Setting::of_key(&name.to_ascii_lowercase()) else {
+            contents.mistakes.push(Mistake::unknown(name, None));
+            continue;
+        };
+        let rule = match value_of(data) {
+            Ok(value) => rule_in(setting, &value),
+            Err(what) => Err(WrongValue::from(what.to_owned())),
+        };
+        contents.take(setting, None, rule);
+    }
+    for mistake in &mut contents.mistakes {
+        mistake.source = Source::GroupPolicy;
+    }
+    contents
+}
+
+/// `data` as the same setting has it in a file.
+fn value_of(data: &Data) -> Result<Value, &'static str> {
+    let text = |text: &String| match text.trim() {
+        "" => Ok(Value::Null),
+        word if word.contains(is_unseen) => Err("has a character in it that cannot be seen"),
+        word => Ok(Value::String(word.into())),
+    };
+    match data {
+        Data::Text(word) => text(word),
+        Data::Number(number) => Ok(Value::Number((*number).into())),
+        Data::List(items) => {
+            let items: Vec<&String> = items
+                .iter()
+                .filter(|item| !item.trim().is_empty())
+                .collect();
+            match items.is_empty() {
+                true => Ok(Value::Null),
+                false => items
+                    .into_iter()
+                    .map(text)
+                    .collect::<Result<_, _>>()
+                    .map(Value::Sequence),
+            }
+        }
+        Data::Other => Err("is no text, no number and no list"),
+    }
+}
+
 /// Reads a policy file's bytes; the error is why it is no text.
 pub(super) fn read(bytes: &[u8]) -> Result<Contents, String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
@@ -76,12 +130,7 @@ fn parse(text: &str) -> Contents {
                 let line = line_of(text, &key);
                 match Setting::of_key(&key) {
                     Some(setting) => contents.take(setting, line, rule_in(setting, &value)),
-                    None => contents.mistakes.push(Mistake {
-                        kind: MistakeKind::UnknownKey,
-                        key: Some(cut(&key)),
-                        line,
-                        what: "unknown setting".into(),
-                    }),
+                    None => contents.mistakes.push(Mistake::unknown(&key, line)),
                 }
             }
             contents
@@ -104,6 +153,18 @@ fn parse(text: &str) -> Contents {
     }
 }
 
+impl Mistake {
+    fn unknown(key: &str, line: Option<usize>) -> Self {
+        Self {
+            kind: MistakeKind::UnknownKey,
+            source: Source::File,
+            key: Some(cut(key)),
+            line,
+            what: "unknown setting".into(),
+        }
+    }
+}
+
 impl Contents {
     fn take(
         &mut self,
@@ -111,14 +172,16 @@ impl Contents {
         line: Option<usize>,
         rule: Result<Option<Rule>, WrongValue>,
     ) {
-        let rule = rule.unwrap_or_else(|WrongValue(what)| {
-            let instead = setting.when_wrong();
-            let counts = match &instead {
-                Some(rule) => format!("counts as \"{}\"", rule.written()),
-                None => "not applied".into(),
+        let rule = rule.unwrap_or_else(|WrongValue { what, rest }| {
+            let counts = match (&rest, setting.when_wrong()) {
+                (Some(_), _) => "the rest of the list counts".into(),
+                (None, Some(rule)) => format!("counts as \"{}\"", rule.written()),
+                (None, None) => "not applied".into(),
             };
+            let instead = rest.or_else(|| setting.when_wrong());
             self.mistakes.push(Mistake {
                 kind: MistakeKind::WrongValue,
+                source: Source::File,
                 key: Some(setting.file_key().into()),
                 line,
                 what: format!("{what}; {counts}"),
@@ -131,27 +194,64 @@ impl Contents {
     }
 }
 
-/// What is wrong with a value.
-struct WrongValue(String);
+/// What is wrong with a value, and what is left of a list without it.
+struct WrongValue {
+    what: String,
+    rest: Option<Rule>,
+}
+
+impl From<String> for WrongValue {
+    fn from(what: String) -> Self {
+        Self { what, rest: None }
+    }
+}
 
 fn rule_in(setting: Setting, value: &Value) -> Result<Option<Rule>, WrongValue> {
     let wrong = |words: String| {
-        WrongValue(match value {
+        WrongValue::from(match value {
             Value::Null => format!("has no value (it can be: {words})"),
             _ => format!("cannot be \"{}\" (it can be: {words})", cut(&shown(value))),
         })
     };
     match value {
+        Value::Sequence(items) if setting.takes() == Takes::Folders && !items.is_empty() => {
+            rule_of_list(setting, items)
+        }
         // A path in double quotes: YAML makes a tab of the `\t` in "D:\temp",
         // and another line of the `\L` in "D:\Logs".
-        Value::String(word) if word.trim().contains(is_unseen) => Err(WrongValue(
+        Value::String(word) if word.trim().contains(is_unseen) => Err(WrongValue::from(
             "has a character in it that cannot be seen; write it without double quotes, in \
              which \\ has a meaning of its own"
-                .into(),
+                .to_owned(),
         )),
         Value::String(word) => setting.rule_of(word).map_err(wrong),
         Value::Number(number) => setting.rule_of(&number.to_string()).map_err(wrong),
         _ => Err(wrong(setting.rule_of("").err().unwrap_or_default())),
+    }
+}
+
+/// The rule of a list: all of its values that mean something, and what is
+/// wrong with the first one that means nothing.
+fn rule_of_list(setting: Setting, items: &[Value]) -> Result<Option<Rule>, WrongValue> {
+    let mut values: Vec<String> = Vec::new();
+    let mut wrong = None;
+    for item in items {
+        match rule_in(setting, item) {
+            Ok(Some(Rule::SetTo(more))) => values.extend(more),
+            // "allowed" beside values says nothing.
+            Ok(_) => {
+                wrong = wrong.or(Some(format!(
+                    "cannot have \"{}\" in its list",
+                    cut(&shown(item))
+                )))
+            }
+            Err(WrongValue { what, .. }) => wrong = wrong.or(Some(what)),
+        }
+    }
+    let rest = (!values.is_empty()).then_some(Rule::SetTo(values));
+    match wrong {
+        Some(what) => Err(WrongValue { what, rest }),
+        None => Ok(rest),
     }
 }
 
@@ -167,6 +267,7 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
         rules: BTreeMap::new(),
         mistakes: vec![Mistake {
             kind: MistakeKind::NotYaml,
+            source: Source::File,
             key: None,
             line,
             what,
@@ -175,22 +276,22 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
     for &setting in Setting::ALL {
         let mut found = text.lines().enumerate().filter_map(|(index, line)| {
             let (key, value) = key_and_rest(line)?;
-            (key == setting.file_key()).then_some((index + 1, value))
+            let value = || rule_of_line(setting, value, text.lines().skip(index + 1));
+            (key == setting.file_key()).then(|| (index + 1, value()))
         });
-        let Some((line, value)) = found.next() else {
+        let Some((line, rule)) = found.next() else {
             continue;
         };
-        let rule = rule_of_line(setting, value);
         // Given twice: which one was meant is not to be guessed.
-        let contradicted = found.find(|(_, other)| match (&rule, rule_of_line(setting, other)) {
-            (Ok(one), Ok(other)) => *one != other,
+        let contradicted = found.find(|(_, other)| match (&rule, other) {
+            (Ok(one), Ok(other)) => one != other,
             _ => false,
         });
         match contradicted {
             Some((again, _)) => contents.take(
                 setting,
                 Some(again),
-                Err(WrongValue(format!("is on line {line} already"))),
+                Err(format!("is on line {line} already").into()),
             ),
             None => contents.take(setting, Some(line), rule),
         }
@@ -198,7 +299,31 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
     contents
 }
 
-fn rule_of_line(setting: Setting, value: &str) -> Result<Option<Rule>, WrongValue> {
+/// `value` is what follows the key; `below` the lines after it, which hold
+/// its list if it has one.
+fn rule_of_line<'a>(
+    setting: Setting,
+    value: &str,
+    below: impl Iterator<Item = &'a str>,
+) -> Result<Option<Rule>, WrongValue> {
+    match value_of_line(value) {
+        Value::Null if setting.takes() == Takes::Folders => {
+            let items = below
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map_while(|line| line.strip_prefix('-'))
+                .map(value_of_line)
+                .collect::<Vec<_>>();
+            match items.is_empty() {
+                true => rule_in(setting, &Value::Null),
+                false => rule_in(setting, &Value::Sequence(items)),
+            }
+        }
+        value => rule_in(setting, &value),
+    }
+}
+
+fn value_of_line(value: &str) -> Value {
     // A comment needs a space before it.
     let value = match value.find(" #").or_else(|| value.find("\t#")) {
         Some(comment) => &value[..comment],
@@ -209,11 +334,10 @@ fn rule_of_line(setting: Setting, value: &str) -> Result<Option<Rule>, WrongValu
         .into_iter()
         .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
         .unwrap_or(value);
-    let value = match word {
+    match word {
         "" => Value::Null,
         word => Value::String(word.into()),
-    };
-    rule_in(setting, &value)
+    }
 }
 
 /// The key a line starts with (quotes taken off) and what follows its

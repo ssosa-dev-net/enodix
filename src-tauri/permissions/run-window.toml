@@ -1,0 +1,23 @@
+# One entry per command its page uses, in alphabetical order (#493). The app
+# refuses any other, so a new command goes in the list of each window that
+# calls it: `src/lib/windowCommands.test.ts` says which.
+
+[[permission]]
+identifier = "run-window"
+description = "What the page of a job run's own window may call (#77)."
+commands.allow = [
+    "app_name",
+    "job_cancel",
+    "job_compare",
+    "job_run_export",
+    "job_run_output",
+    "job_run_search",
+    "job_runs",
+    "job_runs_mark",
+    "jobs_live",
+    "preferences_get",
+    "smoke_run",
+    "vault_user_input",
+    "window_dock",
+    "workspace_current",
+]

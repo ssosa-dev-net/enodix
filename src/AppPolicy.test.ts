@@ -35,6 +35,7 @@ function view(rule: PolicyRule | null, notices: string[] = []): PolicyView {
     report: {
       set: rule !== null || notices.length > 0,
       file: "/etc/enodix/policy.yaml",
+      groupPolicy: null,
       settings: rule
         ? [
             {
@@ -42,6 +43,7 @@ function view(rule: PolicyRule | null, notices: string[] = []): PolicyView {
               title: "Update check",
               rule,
               explanation: "",
+              source: "file",
             },
           ]
         : [],

@@ -44,6 +44,7 @@ use super::names::{self, NameRefusal};
 use super::quota::Quota;
 use super::rates::{Rate, Rates};
 use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
+use crate::policy::{self, Forbidden, TemporaryServers};
 
 #[cfg(any(test, fuzzing))]
 pub(super) mod fuzzed;
@@ -185,6 +186,8 @@ pub enum TftpStartError {
     Folder(String),
     #[error("{address} cannot be listened on: {reason}")]
     Listen { address: SocketAddr, reason: String },
+    #[error(transparent)]
+    NotAllowed(#[from] Forbidden),
 }
 
 /// What a request asked for.
@@ -316,12 +319,13 @@ impl TftpServer {
     /// this computer's (or `0.0.0.0`). On some systems a port below 1024
     /// (69 included) needs privileges: the error says so.
     pub async fn start(options: TftpOptions) -> Result<Self, TftpStartError> {
+        let allowed = policy::in_force().temporary_servers()?;
         let root = std::fs::canonicalize(&options.folder)
             .map_err(|error| TftpStartError::Folder(error.to_string()))?;
         if !root.is_dir() {
             return Err(TftpStartError::Folder("it is not a folder".into()));
         }
-        let socket = bind(options.address).map_err(|error| TftpStartError::Listen {
+        let socket = bind(options.address, &allowed).map_err(|error| TftpStartError::Listen {
             address: options.address,
             reason: super::listen_reason(&error, options.address.port(), "another TFTP server?"),
         })?;
@@ -1482,8 +1486,8 @@ async fn receive_file(
 /// The server's port: on Windows with `SO_EXCLUSIVEADDRUSE`, so that no
 /// other program can bind the same address and port beside it (with
 /// `SO_REUSEADDR`) and take its requests.
-fn bind(address: SocketAddr) -> std::io::Result<UdpSocket> {
-    let socket = super::bind_exclusive(address, socket2::Type::DGRAM)?;
+fn bind(address: SocketAddr, allowed: &TemporaryServers) -> std::io::Result<UdpSocket> {
+    let socket = super::bind_exclusive(address, socket2::Type::DGRAM, allowed)?;
     UdpSocket::from_std(socket.into())
 }
 

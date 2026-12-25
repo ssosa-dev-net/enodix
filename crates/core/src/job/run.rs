@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
-use super::script::{self, ScriptOptions};
+use super::file::or_cancelled;
+use super::script::{self, Leave, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
     fetch, file,
@@ -25,6 +26,7 @@ use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::{HandedIn, PlainText};
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
+use crate::policy::Forbidden;
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
     JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions,
@@ -345,6 +347,9 @@ pub enum StartError {
     /// The policy requires logs (#176), and nothing records this job.
     #[error("your organisation requires a record of every job, and this one would have none")]
     NotRecorded,
+    /// The policy does not allow what the job does.
+    #[error(transparent)]
+    NotAllowed(#[from] Forbidden),
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -406,6 +411,9 @@ pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
         if plan.workspace.is_none() {
             return Err(StartError::NoWorkspaceId);
         }
+    }
+    if let Some(script) = &plan.script {
+        Leave::for_script(script)?;
     }
     if plan.step.runs_script() && options.script.is_none() {
         return Err(StartError::NoPython);
@@ -574,7 +582,9 @@ fn start_now(
             .script
             .as_ref()
             .expect("plan keeps the script of a script step");
+        let leave = Leave::for_script(planned)?;
         script::spawn(
+            leave,
             &plan,
             planned,
             script,
@@ -1221,6 +1231,7 @@ impl HostRunner {
         place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
+        let job_cancel = cancel.clone();
         let cancelled = async move {
             // An error means the job's handle is gone: run to the end.
             if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
@@ -1288,7 +1299,7 @@ impl HostRunner {
                     }
                 }
                 self.drive(&host, &mut session, Open::Connect).await
-            } => state,
+            } => or_cancelled(state, &job_cancel),
         };
         let result = self.finish(host, session, state).await;
         drop(permit);

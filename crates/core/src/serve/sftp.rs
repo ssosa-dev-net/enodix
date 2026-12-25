@@ -70,6 +70,7 @@ use super::login::Login;
 use super::names;
 use super::quota::Quota;
 use super::{AllowedPeers, Peers, ServerEnd, ServerWatch, PEERS_REFRESH};
+use crate::policy::{self, Forbidden};
 
 pub use super::door::{
     CONNECTIONS_PER_ADDRESS, IDLE_TIMEOUT, LOGIN_WAIT, MAX_CONNECTIONS,
@@ -171,6 +172,8 @@ pub enum SftpStartError {
     Listen { address: SocketAddr, reason: String },
     #[error("the server's keys could not be made: {0}")]
     Keys(String),
+    #[error(transparent)]
+    NotAllowed(#[from] Forbidden),
 }
 
 /// A host key of the server, as a device shows it.
@@ -296,6 +299,7 @@ impl SftpServer {
     /// this computer's (or `0.0.0.0`). On some systems a port below 1024
     /// (22 included) needs privileges: the error says so.
     pub async fn start(options: SftpOptions) -> Result<Self, SftpStartError> {
+        let allowed = policy::in_force().temporary_servers()?;
         let root = std::fs::canonicalize(&options.folder)
             .map_err(|error| SftpStartError::Folder(error.to_string()))?;
         if !root.is_dir() {
@@ -306,14 +310,15 @@ impl SftpServer {
             .map_err(|error| SftpStartError::Keys(error.to_string()))?
             .map_err(SftpStartError::Keys)?;
         let login = Login::new().map_err(SftpStartError::Keys)?;
-        let listener = listen(options.address).map_err(|error| SftpStartError::Listen {
-            address: options.address,
-            reason: super::listen_reason(
-                &error,
-                options.address.port(),
-                "an SSH server of this computer?",
-            ),
-        })?;
+        let listener =
+            listen(options.address, &allowed).map_err(|error| SftpStartError::Listen {
+                address: options.address,
+                reason: super::listen_reason(
+                    &error,
+                    options.address.port(),
+                    "an SSH server of this computer?",
+                ),
+            })?;
         let address = listener
             .local_addr()
             .map_err(|error| SftpStartError::Listen {
@@ -565,6 +570,7 @@ async fn serve(
     shared
         .close_all(match end {
             ServerEnd::TimeUp => "the server's time limit was reached",
+            ServerEnd::NotAllowed => "the server is not allowed any more",
             _ => "the server was stopped",
         })
         .await;
