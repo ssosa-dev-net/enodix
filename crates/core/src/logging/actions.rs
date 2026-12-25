@@ -24,9 +24,11 @@
 //!
 //! **Which log folder** is that of the logs at the moment: the policy's, else
 //! the user's, else the one the open workspace suggests if that is approved,
-//! else the app's own. A job takes it once, as it begins, so all lines of a run are in one
-//! chain; the run keeps which ([`crate::job::results::RunRecord`]), so that
-//! it was deleted is told there too, whichever is the one of now.
+//! else the app's own. A config version and a change in the Files tab go where
+//! those of their own workspace go, whichever is open then. A job takes it
+//! once, as it begins, so all lines of a run are in one chain; the run keeps
+//! which ([`crate::job::results::RunRecord`]), so that it was deleted is told
+//! there too, whichever is the one of now.
 
 use std::collections::HashMap;
 use std::fmt;
