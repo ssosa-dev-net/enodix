@@ -71,10 +71,7 @@ fn the_panel_starts_a_server_a_device_fetches_from_and_stops_it() {
 
     let stopped = app.call("tftp_stop", json!({}));
     assert_eq!(stopped["ended"], "stopped");
-    assert_eq!(
-        block_on(tftp::get(address, "r1.cfg")).unwrap_err(),
-        tftp::Failure::NoReply
-    );
+    assert!(block_on(tftp::ignored(address, "r1.cfg")));
 }
 
 #[test]
@@ -96,10 +93,7 @@ fn a_server_limited_to_the_open_sessions_answers_no_one_without_them() {
     assert_eq!(status["peers"], json!([]));
     assert_eq!(status["peersFollowSessions"], true);
     let address: std::net::SocketAddr = status["address"].as_str().unwrap().parse().unwrap();
-    assert_eq!(
-        block_on(tftp::get(address, "r1.cfg")).unwrap_err(),
-        tftp::Failure::NoReply
-    );
+    assert!(block_on(tftp::ignored(address, "r1.cfg")));
     app.call("tftp_stop", json!({}));
 }
 

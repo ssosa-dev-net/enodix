@@ -432,3 +432,36 @@ fn relative(path: &Path, prefixes: &[PathBuf]) -> Option<String> {
     }
     (!names.is_empty()).then(|| names.join("/"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not through a watcher: what of a new folder's files the system reports
+    /// by itself depends on when it starts to watch the folder (#255).
+    #[test]
+    fn a_new_folder_counts_with_everything_in_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let folder = root.path().join("Pulled");
+        std::fs::create_dir_all(folder.join("Core")).unwrap();
+        std::fs::create_dir(folder.join(".git")).unwrap();
+        for file in ["r1.yaml", "Core/r2.yaml", ".git/HEAD"] {
+            std::fs::write(folder.join(file), "").unwrap();
+        }
+        let created = notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+            .add_path(folder);
+
+        let mut files = relevant_files(&created, &[root.path().to_path_buf()]).unwrap();
+        files.sort();
+
+        assert_eq!(
+            files,
+            [
+                "Pulled",
+                "Pulled/Core",
+                "Pulled/Core/r2.yaml",
+                "Pulled/r1.yaml"
+            ]
+        );
+    }
+}

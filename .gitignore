@@ -51,3 +51,6 @@ venv/
 .DS_Store
 Thumbs.db
 desktop.ini
+# What a Unix shell on Windows leaves of `> NUL`; Windows cannot delete it by
+# that name.
+NUL

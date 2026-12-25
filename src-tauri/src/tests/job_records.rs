@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
+use super::support::unlistened_port;
 use super::syslog::{kinds, SyslogServer};
 
 /// A workspace with a host that nobody answers at, an app that has a login
@@ -20,9 +21,7 @@ pub(super) fn started(root: &Path) -> (TestApp, Value) {
     fs::write(root.join("_workspace.yaml"), "id: ws-1\n").unwrap();
     fs::write(root.join("_snippets.yaml"), "Show: show version\n").unwrap();
     fs::write(root.join("_platforms.yaml"), "mine:\n  prompt: 'x>'\n").unwrap();
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let port = unlistened_port();
     let host =
         format!("address: 127.0.0.1\nport: {port}\nplatform: frr\ncredential_profile: lab\n");
     fs::write(root.join("r1.yaml"), host).unwrap();

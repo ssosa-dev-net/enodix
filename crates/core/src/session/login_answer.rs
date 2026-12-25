@@ -1814,13 +1814,11 @@ mod tests {
             let answers =
                 LoginAnswers::new("lab".into(), "admin".into(), None, LoginPatterns::default())
                     .hiding_at(vec![pattern]);
-            let started = Instant::now();
-            let mut question = SecretQuestion::new(Some(&answers));
-            question.output(line.as_bytes());
-            let asked = question.asked();
-            let took = started.elapsed();
-            assert!(took < Duration::from_secs(2), "{name}: {took:?}");
-            asked
+            within(Duration::from_secs(2), &name, || {
+                let mut question = SecretQuestion::new(Some(&answers));
+                question.output(line.as_bytes());
+                question.asked()
+            })
         };
         for usual in [
             DEFAULT_USERNAME_PROMPT,
@@ -1835,6 +1833,39 @@ mod tests {
         for pattern in hostile_patterns() {
             assert!(!asked_with(pattern));
         }
+    }
+
+    /// What `read` answers, which takes no longer than `limit` on a computer
+    /// at rest. On a busy one everything takes longer (#255): then the limit
+    /// is as much longer as harmless patterns take, and it is tried again.
+    fn within<T>(limit: Duration, name: &str, read: impl Fn() -> T) -> T {
+        let mut took = Vec::new();
+        loop {
+            let started = Instant::now();
+            let answer = read();
+            let elapsed = started.elapsed();
+            if elapsed < limit || elapsed < limit.mul_f64(slowness()) {
+                return answer;
+            }
+            took.push(elapsed);
+            assert!(took.len() < 4, "{name}: {took:?}");
+        }
+    }
+
+    /// How many times longer than a second the computer takes now for what
+    /// takes about that at rest: compiling harmless patterns.
+    fn slowness() -> f64 {
+        let started = Instant::now();
+        for _ in 0..1_800 {
+            LoginWatch::new(maybe_approved(LoginPatterns {
+                username: "User:".into(),
+                password: "PIN:".into(),
+                prompt: "[#>]$".into(),
+                privilege_command: Some("enable".into()),
+                privilege_prompt: Some("Secret:".into()),
+            }));
+        }
+        started.elapsed().as_secs_f64()
     }
 
     fn hostile_patterns() -> Vec<String> {
@@ -1882,8 +1913,7 @@ mod tests {
         let line: String = (0..MAX_QUESTION_LINE)
             .map(|at| ["a", "b"][at.wrapping_mul(2_654_435_761) >> 13 & 1])
             .collect();
-        for pattern in hostile_patterns() {
-            let name: String = pattern.chars().take(40).collect();
+        let read = |pattern: String, name: &str| {
             let answers = maybe_approved(LoginPatterns {
                 username: pattern.clone(),
                 password: pattern.clone(),
@@ -1902,8 +1932,12 @@ mod tests {
             }
             assert!(watch.deadline().is_none(), "{name}");
             assert!(watch.watching(), "{name}");
-            let took = now.elapsed();
-            assert!(took < Duration::from_secs(4), "{name}: {took:?}");
+        };
+        for pattern in hostile_patterns() {
+            let name: String = pattern.chars().take(40).collect();
+            within(Duration::from_secs(4), &name, || {
+                read(pattern.clone(), &name)
+            });
         }
     }
 

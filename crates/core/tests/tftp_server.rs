@@ -23,7 +23,7 @@ use enodix_core::session::{
 };
 use support::proxies::TestProxy;
 use support::telnet::TestTelnetServer;
-use support::tftp::{self, Failure};
+use support::tftp;
 use support::TestSshServer;
 use tempfile::TempDir;
 
@@ -501,9 +501,7 @@ async fn an_address_not_allowed_gets_no_reply_and_is_logged() {
     let other: IpAddr = "192.0.2.1".parse().unwrap();
     let server = start(options(&folder, Peers::Only(vec![other]))).await;
 
-    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
-
-    assert_eq!(failure, Failure::NoReply);
+    assert!(tftp::ignored(server.address(), "image.bin").await);
     let status = server.status();
     assert_eq!(status.peers, Some(vec![other]));
     assert!(refused(&last_for(&status, "image.bin")).contains("not allowed"));
@@ -547,8 +545,7 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
     assert_eq!(server.status().peers, Some(vec![]));
 
     // No session: 127.0.0.1 is not answered.
-    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
-    assert_eq!(failure, Failure::NoReply);
+    assert!(tftp::ignored(server.address(), "image.bin").await);
 
     // A session to a device on 127.0.0.1, by name, opens: it is answered
     // at once.
@@ -581,8 +578,7 @@ async fn limited_to_the_open_sessions_it_answers_their_devices_only() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let failure = tftp::get(server.address(), "image.bin").await.unwrap_err();
-    assert_eq!(failure, Failure::NoReply);
+    assert!(tftp::ignored(server.address(), "image.bin").await);
 }
 
 /// An SSH session reached straight gives its socket's address too.
@@ -666,10 +662,7 @@ async fn sessions_through_a_jump_host_or_a_proxy_allow_nothing_by_themselves() {
 
     let server = start(options(&folder, open_sessions(&manager))).await;
     assert_eq!(server.status().peers, Some(vec![]));
-    assert_eq!(
-        tftp::get(server.address(), "image.bin").await.unwrap_err(),
-        Failure::NoReply
-    );
+    assert!(tftp::ignored(server.address(), "image.bin").await);
     server.stop().await;
 
     // The address the user typed for them.
@@ -690,6 +683,8 @@ async fn the_time_limit_stops_it_and_frees_the_port() {
     let folder = folder();
     fs::write(folder.served.join("image.bin"), b"image").unwrap();
     let mut options = options(&folder, Peers::Any);
+    // Its port is listened on again below.
+    options.address.set_ip(support::own_loopback());
     options.time_limit = Duration::from_millis(1500);
     let server = start(options).await;
     let address = server.address();
@@ -703,10 +698,7 @@ async fn the_time_limit_stops_it_and_frees_the_port() {
 
     assert!(!server.listening());
     assert_eq!(server.status().ended, Some(TftpEnd::TimeUp));
-    assert_eq!(
-        tftp::get(address, "image.bin").await.unwrap_err(),
-        Failure::NoReply
-    );
+    assert!(tftp::ignored(address, "image.bin").await);
     std::net::UdpSocket::bind(address).expect("the port is still held");
 }
 

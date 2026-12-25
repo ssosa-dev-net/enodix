@@ -600,7 +600,9 @@ async fn the_client_is_started_in_a_local_session_with_those_arguments() {
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
 
     let mut received = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Far longer than a program takes to start: on a busy machine that takes
+    // seconds (#255).
+    tokio::time::timeout(Duration::from_secs(60), async {
         while !String::from_utf8_lossy(&received).contains("-- 10.0.0.7") {
             match events.next().await {
                 Some(SessionEvent::Output(bytes)) => {

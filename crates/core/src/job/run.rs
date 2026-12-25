@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 
+use super::file::or_cancelled;
 use super::script::{self, ScriptOptions};
 use super::HOST_VAULT_LOCKED;
 use super::{
@@ -1221,6 +1222,7 @@ impl HostRunner {
         place: Place,
         mut cancel: watch::Receiver<bool>,
     ) -> HostResult {
+        let job_cancel = cancel.clone();
         let cancelled = async move {
             // An error means the job's handle is gone: run to the end.
             if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
@@ -1288,7 +1290,7 @@ impl HostRunner {
                     }
                 }
                 self.drive(&host, &mut session, Open::Connect).await
-            } => state,
+            } => or_cancelled(state, &job_cancel),
         };
         let result = self.finish(host, session, state).await;
         drop(permit);
