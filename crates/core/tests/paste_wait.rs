@@ -347,7 +347,7 @@ async fn a_paste_goes_on_though_a_log_message_follows_the_prompt() {
     let shown = consume(events);
     // Once a moment after the prompt, once in one piece with it.
     server.log_after("term", CONFIGURED);
-    server.log_with("write memory", CONFIGURED);
+    server.log_with("write memory", &format!("{CONFIGURED}\r\n"));
 
     let waits = PasteWaits::new();
     waits.begin(&manager, id, None).unwrap();
@@ -370,7 +370,7 @@ async fn a_changed_prompt_counts_only_when_a_log_message_follows_it() {
     // `end` changes the prompt: the log message says that it was one. A line
     // that only looks like a prompt is output of a device that may ask
     // something next.
-    let changed = format!("end\r\nr1#\r\n{CONFIGURED}\r\n");
+    let changed = format!("end\r\nr1#\r\n{CONFIGURED}");
     let ((ended, at_end), (installed, at_install)) = tokio::join!(
         answered_with("end", &changed),
         answered_with("install", "install\r\n----->\r\nCopying\r\n"),
@@ -392,13 +392,13 @@ async fn assert_no_enter(answer: &str) {
 #[tokio::test]
 async fn a_device_that_may_be_busy_or_asks_gets_no_enter() {
     // No prompt yet, only a log message: still at work.
-    let busy = format!("reload\r\n{CONFIGURED}\r\n");
+    let busy = format!("reload\r\n{CONFIGURED}");
     // The question is on the line shown.
     let asks = format!("reload\r\nr1#\r\n{CONFIGURED}\r\nProceed with reload? [confirm]");
     // The prompt came before the line's echo: the line is still running.
     let before = format!("\r\n{CONFIGURED}\r\nr1#\r\n{CONFIGURED}\r\nreload\r\n");
     // It never showed the line, so whose prompt that is cannot be told.
-    let unseen = format!("\r\nr1#\r\n{CONFIGURED}\r\n");
+    let unseen = format!("\r\nr1#\r\n{CONFIGURED}");
     tokio::join!(
         assert_no_enter(&busy),
         assert_no_enter(&asks),
@@ -442,7 +442,7 @@ async fn prompt_hidden<F: Future<Output = ()>>(
     waits.begin(&manager, id, None).unwrap();
     send(&manager, id, "end");
     console.received_ending_with(b"end\r").await;
-    let hidden = format!("end\r\nr1#\r\n{CONFIGURED}\r\n");
+    let hidden = format!("end\r\nr1#\r\n{CONFIGURED}");
     console.send(hidden.as_bytes()).unwrap();
     let (waited, ()) = tokio::join!(
         waits.after_line(id, 1, "end", Duration::ZERO, Duration::from_secs(9)),
@@ -459,7 +459,7 @@ async fn prompt_hidden<F: Future<Output = ()>>(
 async fn enter_is_pressed_once_in_a_wait() {
     let (waited, typed) = prompt_hidden(|console, _, _, _| async move {
         console.received_ending_with(b"\r").await;
-        let again = format!("\r\nr1#\r\n{CONFIGURED}\r\n");
+        let again = format!("\r\nr1#\r\n{CONFIGURED}");
         console.send(again.as_bytes()).unwrap();
     })
     .await;
@@ -479,6 +479,20 @@ async fn no_enter_is_pressed_behind_a_line_someone_else_sent() {
     .await;
     assert!(timed_out(&waited), "{waited:?}");
     assert_eq!(typed, "");
+}
+
+/// The same with that line only half shown, right behind the message: Enter
+/// would send it.
+#[tokio::test]
+async fn no_enter_is_pressed_behind_what_someone_else_types() {
+    for typed_there in ["reload", " "] {
+        let (waited, typed) = prompt_hidden(|console, _, _, _| async move {
+            console.send(typed_there.as_bytes()).unwrap();
+        })
+        .await;
+        assert!(timed_out(&waited), "{typed_there:?}: {waited:?}");
+        assert_eq!(typed, "", "{typed_there:?}");
+    }
 }
 
 #[tokio::test]

@@ -317,7 +317,8 @@ impl TestTelnetServer {
     /// From now on, [`LOG_DELAY`] after the prompt that follows `line` (the
     /// login: [`AFTER_LOGIN`]), the device shows `message` on a line of its
     /// own, and no prompt after it, as a console does without `logging
-    /// synchronous`.
+    /// synchronous`. As on IOS, no line end comes after the message either:
+    /// a device that sends one has it in `message`.
     pub fn log_after(&self, line: &str, message: &str) {
         let mut logs = self.console.logs.lock().unwrap();
         logs.push((line.to_string(), message.to_string()));
@@ -1037,7 +1038,7 @@ impl Device {
         let logs: Vec<_> = self.console.logs.lock().unwrap().clone();
         for (_, message) in logs.iter().filter(|(after, _)| after == line) {
             tokio::time::sleep(LOG_DELAY).await;
-            self.send(format!("\r\n{message}\r\n").into_bytes()).await?;
+            self.send(format!("\r\n{message}").into_bytes()).await?;
         }
         Ok(())
     }
@@ -1047,7 +1048,7 @@ impl Device {
         let logs = self.console.logs_at_once.lock().unwrap();
         logs.iter()
             .filter(|(after, _)| after == line)
-            .flat_map(|(_, message)| format!("\r\n{message}\r\n").into_bytes())
+            .flat_map(|(_, message)| format!("\r\n{message}").into_bytes())
             .collect()
     }
 

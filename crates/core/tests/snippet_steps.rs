@@ -951,6 +951,46 @@ async fn steps_run_on_a_serial_session() {
     );
 }
 
+/// Behind the log message that hides the prompt stands a line that someone
+/// at the console's other end types: Enter would send it (#513).
+#[tokio::test]
+async fn no_enter_goes_behind_what_someone_else_types() {
+    let ports = VirtualSerialPorts::new();
+    let console = ports.add("COM3", "USB Serial Port");
+    let manager = SessionManager::with_serial_ports(
+        known_hosts(),
+        OutputOptions::default(),
+        Arc::new(ports.clone()),
+    );
+    let (id, _shown) = connected(
+        &manager,
+        SessionTarget::Serial(SerialTarget {
+            port: "COM3".into(),
+            parameters: SerialParameters::default(),
+        }),
+        b"",
+    )
+    .await;
+    let runs = StepRuns::new();
+    let step = Step {
+        timeout_secs: Some(6),
+        ..Step::send("end")
+    };
+    let steps = Steps::new(vec![step, Step::send("write memory")]);
+    let mut run = start(&runs, &manager, id, plan(steps));
+    console.received_ending_with(b"end\r").await;
+    console
+        .send(b"end\r\nr1#\r\n*Dec 23 10:00:00: %SYS-5-CONFIG_I: Configured from console by lab")
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    console.send(b"reload").unwrap();
+    let end = ended(&mut run).await.1;
+    assert!(matches!(end, RunEnd::TimedOut { .. }), "{end:?}");
+    manager.write(id, b"over".to_vec()).unwrap();
+    let received = console.received_ending_with(b"over").await;
+    assert_eq!(received, b"over");
+}
+
 #[tokio::test]
 async fn a_run_starts_only_as_its_safety_allows() {
     let (_server, manager, id, shown) = device(false).await;

@@ -283,9 +283,12 @@ answering off for it.
 A device shows its log messages on the console wherever the cursor is. IOS
 without `logging synchronous` does not show its prompt again after one, as
 with the `%SYS-5-CONFIG_I` message at every `end`: the device is ready, but
-its last line is empty. When a whole prompt line was shown since the last line
-was sent, only whole lines came after it and the device has been quiet for 3
-seconds, the job presses Enter once, to see the prompt again. The steps of a
+its last line is the message, or empty. When a whole prompt line was shown
+since the last line was sent, the last line is now a log message (or empty,
+with other lines before it) and the device has been quiet for 3 seconds, the
+job presses Enter once, to see the prompt again. It does not when something
+else was written behind the message, as when someone at the same console types
+there. The steps of a
 snippet do the same, in a job and in a terminal, and so do a
 [paste that waits for the prompt](sessions.md#paste-safety) and the job before
 it logs out of a serial console (unless you stopped it in the middle of a

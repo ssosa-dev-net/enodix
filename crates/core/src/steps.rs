@@ -1948,6 +1948,11 @@ impl Screen {
         self.text.current_line()
     }
 
+    /// The same, with the blanks before the cursor.
+    pub(crate) fn current_line_to_cursor(&self) -> String {
+        self.text.current_line_to_cursor()
+    }
+
     pub(crate) fn all(&self) -> String {
         let mut all = self.done.clone();
         all.push_str(&self.text.current_line());
@@ -2281,7 +2286,11 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
 
     /// Takes output from the session.
     fn take(&mut self, bytes: &[u8]) {
+        let shown = self.screen.text.current_line_to_cursor();
         let lines = self.screen.push(bytes);
+        let now = self.screen.text.current_line_to_cursor();
+        self.past
+            .heard(&shown, lines.lines().next().unwrap_or(&now));
         let at = self.at.as_deref();
         self.past
             .completed(&lines, at, |line| whole_prompt(&self.plan.prompt_end, line));

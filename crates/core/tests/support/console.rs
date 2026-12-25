@@ -262,7 +262,7 @@ fn serve_open(mut stream: TcpStream, open: usize, seen: &Mutex<Seen>, stop: &Ato
 fn messages(logs: &[(String, String)], line: &str) -> Vec<String> {
     logs.iter()
         .filter(|(after, _)| after == line)
-        .map(|(_, message)| format!("\r\n{message}\r\n"))
+        .map(|(_, message)| format!("\r\n{message}"))
         .collect()
 }
 
