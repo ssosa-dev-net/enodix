@@ -15,14 +15,15 @@ fn each_tools_import_writes_the_hosts_its_own_preview_showed() {
     let root = temp.path().join("campus");
     fs::create_dir_all(&root).unwrap();
     let app = TestApp::start();
-    app.open_workspace(&root);
+    // As the shell names it: Windows may call the folder something shorter.
+    let workspace = app.open_workspace(&root)["root"].clone();
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/core/tests/fixtures")
         .canonicalize()
         .unwrap();
     let import = |command: &str, tool: &str| -> Value {
         let mut args = json!({
-            "workspace": root, "tool": tool, "target": "", "profiles": [],
+            "workspace": workspace, "tool": tool, "target": "", "profiles": [],
         });
         if command == "session_import_run" {
             args["replace"] = json!([]);
@@ -67,7 +68,7 @@ fn each_tools_import_writes_the_hosts_its_own_preview_showed() {
     let refused = app
         .invoke(
             "session_import_preview",
-            json!({ "workspace": root, "tool": "securecrt", "target": "", "profiles": [] }),
+            json!({ "workspace": workspace, "tool": "securecrt", "target": "", "profiles": [] }),
         )
         .unwrap_err();
     assert_eq!(refused, json!("no session file has been read"));
