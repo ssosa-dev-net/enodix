@@ -5,7 +5,14 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import FolderApprovalNotice from "./FolderApprovalNotice.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { reactiveProps } from "../test/reactive.svelte";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 import { rootAt } from "../test/workspace";
 
 let shell: FakeShell;
@@ -85,4 +92,41 @@ test("an unreadable file of approved folders says so, and still asks", async () 
     target.querySelector("[data-folder-approval-unreadable]")?.textContent,
   ).toContain("login-places.json");
   expect(target.querySelector("[data-folder-approval-folders]")).toBeNull();
+});
+
+// The file that keeps the approvals can be slow to read (#494).
+test("an answer asked for before the yes, or before a later one, is not shown", async () => {
+  const asks: Pending<unknown>[] = [];
+  shell.answer("workspace_folder_access", () => {
+    const asked = pending<unknown>();
+    asks.push(asked);
+    return asked.promise;
+  });
+  const props = reactiveProps({
+    root: rootAt("D:\\copy"),
+    revision: 1,
+    onapproved: () => {},
+  });
+  shown = mount(FolderApprovalNotice, { target, props });
+  flushSync();
+  props.revision = 2;
+  flushSync();
+  asks[1]!.resolve(unapproved);
+  await settle();
+  asks[0]!.resolve({ kind: "approved" });
+  await settle();
+  expect(card()).not.toBeNull();
+
+  props.revision = 3;
+  flushSync();
+  target
+    .querySelector<HTMLButtonElement>(
+      '[data-folder-approval-action="approve"]',
+    )!
+    .click();
+  await settle();
+  expect(card()).toBeNull();
+  asks[2]!.resolve(unapproved);
+  await settle();
+  expect(card()).toBeNull();
 });

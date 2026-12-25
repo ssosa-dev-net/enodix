@@ -1,7 +1,8 @@
 //! What is sent to devices outside a session's own log, in the record of the
 //! log folder (#495): a job run began, a host of it ended, it ended, it was
 //! deleted; a snippet's steps started; a paste was confirmed; a script was
-//! let into sessions and sent lines; an approval was given or taken back.
+//! let into sessions and sent lines; an approval was given or taken back; a
+//! backup was made on login, a file or folder changed in the Files tab (#616).
 //!
 //! They are lines of the one record the logs have ([`super::integrity`]):
 //! the same chain of hashes, the same copies, the same syslog server. So
@@ -14,7 +15,8 @@
 //! **What a line never holds** is output, text sent or a secret: only names,
 //! counts and digests. Why a host failed can quote what the device said, so
 //! that is left to the run's own description, whose hash is in the line of
-//! the run's end.
+//! the run's end. The text saved in the editor is not even there as a hash: a
+//! short one can be guessed from that.
 //!
 //! **No setting turns it off.** Whether a session is logged is a host's
 //! setting, which others who write the workspace can change; what is sent to
@@ -130,15 +132,17 @@ impl ActionRecord {
         }
     }
 
-    /// Records that an approval of `kind` was given or taken back.
+    /// Records that an approval was given or taken back; `once`: given for
+    /// the session that asked only.
     pub(crate) fn keep_approval(
         &self,
         approval: ApprovalKind,
-        given: bool,
+        (given, once): (bool, bool),
         covers: serde_json::Map<String, serde_json::Value>,
     ) {
         self.keep(|by| Entry::Approval {
             given,
+            once,
             approval,
             by,
             covers,

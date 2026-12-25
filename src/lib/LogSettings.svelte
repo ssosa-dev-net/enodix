@@ -31,16 +31,20 @@
   let template = $state(preferences.current.logFileName);
   let preview = $state<LogNamePreview | null>(null);
 
+  /** The readings asked for: only the last one is shown, since an earlier
+   * one can answer after it. */
+  let readings = 0;
   async function reload() {
+    const mine = ++readings;
     const root = workspaceHere();
     try {
       const found = await logSettings();
-      if (root !== workspaceHere()) return;
+      if (mine !== readings || root !== workspaceHere()) return;
       settings = found;
       suggestedBy = root;
       failed = null;
     } catch (error) {
-      failed = String(error);
+      if (mine === readings) failed = String(error);
     }
   }
 

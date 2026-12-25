@@ -73,3 +73,126 @@ fn each_tools_import_writes_the_hosts_its_own_preview_showed() {
         .unwrap_err();
     assert_eq!(refused, json!("no session file has been read"));
 }
+
+/// From a file whose disk is slow (#494): the window goes on meanwhile, and
+/// what is imported is what was chosen last.
+#[cfg(unix)]
+mod slow {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+
+    use super::super::app::answer_of;
+    use super::super::in_order::{file_that_does_not_answer, is_used, once_read, opened};
+
+    /// What the dialog asks for once the file is mapped: its columns as names
+    /// and addresses, into the top folder.
+    fn preview() -> Value {
+        json!({
+            "mapping": [
+                { "kind": "field", "field": "name" },
+                { "kind": "field", "field": "address" },
+            ],
+            "target": "",
+            "splitPort": false,
+            "profiles": [],
+        })
+    }
+
+    #[test]
+    fn a_file_that_is_slow_to_read_holds_nothing_up() {
+        let (app, _, temp) = opened();
+        let main = app.main_thread();
+        let slow = temp.path().join("hosts.csv");
+        file_that_does_not_answer(&slow);
+
+        let read = main.send("csv_import_read", json!({ "path": slow }));
+        let session = temp.path().join("core-sw9");
+        fs::write(&session, "HostName=192.0.2.9\nProtocol=ssh\n").unwrap();
+        let sessions = main.send(
+            "session_import_read",
+            json!({ "tool": "putty", "path": session }),
+        );
+        is_used(&main);
+        // An edit is made meanwhile too: it does not wait for the file.
+        main.call(
+            "host_create",
+            json!({ "folder": "", "name": "core-sw2", "address": "192.0.2.2" }),
+        );
+        let read_beside = answer_of("session_import_read", &sessions);
+        assert_eq!(read_beside, Ok(json!(1)));
+        assert!(
+            read.recv_timeout(Duration::ZERO).is_err(),
+            "the file is still read"
+        );
+
+        let mut disk = once_read(&slow);
+        disk.write_all(b"name,address\ncore-sw3,192.0.2.3\n")
+            .unwrap();
+        drop(disk);
+        let view = answer_of("csv_import_read", &read).expect("the file is read");
+        assert_eq!(view["headers"], json!(["name", "address"]));
+        let shown = main.call("csv_import_preview", preview());
+        assert!(shown.to_string().contains("core-sw3"), "{shown}");
+    }
+
+    #[test]
+    fn the_file_chosen_last_is_the_one_imported() {
+        let (app, _, temp) = opened();
+        let main = app.main_thread();
+        let slow = temp.path().join("old.csv");
+        file_that_does_not_answer(&slow);
+        let fast = temp.path().join("new.csv");
+        fs::write(&fast, "name,address\nnew-sw1,192.0.2.4\n").unwrap();
+
+        // The dialog was closed while the first was read, and opened again.
+        let first = main.send("csv_import_read", json!({ "path": slow }));
+        let mut disk = once_read(&slow);
+        main.call("csv_import_read", json!({ "path": fast }));
+        disk.write_all(b"name,address\nold-sw1,192.0.2.5\n")
+            .unwrap();
+        drop(disk);
+        let late = answer_of("csv_import_read", &first).expect_err("it is not kept");
+        assert!(
+            late.to_string().contains("another file was chosen"),
+            "{late}"
+        );
+
+        let shown = main.call("csv_import_preview", preview());
+        assert!(shown.to_string().contains("new-sw1"), "{shown}");
+        assert!(!shown.to_string().contains("old-sw1"), "{shown}");
+    }
+
+    /// An SSH config is read by its preview, so an earlier preview that comes
+    /// late must not be what is imported.
+    #[test]
+    fn the_ssh_config_shown_last_is_the_one_imported() {
+        let (app, _, temp) = opened();
+        let main = app.main_thread();
+        let slow = temp.path().join("old_config");
+        file_that_does_not_answer(&slow);
+        let fast = temp.path().join("new_config");
+        fs::write(&fast, "Host new-sw1\n  HostName 192.0.2.4\n").unwrap();
+        let shown_for = |path: Option<&Path>| json!({ "path": path, "target": "", "profiles": [] });
+
+        let first = main.send("ssh_config_import_preview", shown_for(Some(&slow)));
+        let mut disk = once_read(&slow);
+        main.call("ssh_config_import_preview", shown_for(Some(&fast)));
+        disk.write_all(b"Host old-sw1\n  HostName 192.0.2.5\n")
+            .unwrap();
+        drop(disk);
+        let late = answer_of("ssh_config_import_preview", &first).expect_err("it is not kept");
+        assert!(
+            late.to_string().contains("another file was chosen"),
+            "{late}"
+        );
+
+        // Shown again without a file: the one read last.
+        let shown = main.call("ssh_config_import_preview", shown_for(None));
+        assert!(shown.to_string().contains("new-sw1"), "{shown}");
+        assert!(!shown.to_string().contains("old-sw1"), "{shown}");
+    }
+}

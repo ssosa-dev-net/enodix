@@ -8,7 +8,14 @@ import RunView from "./RunView.svelte";
 import { apply, liveJobs, type LiveJob } from "./jobs.svelte";
 import { jobDrafts } from "./jobTabs.svelte";
 import type { RunList, StoredRun } from "./jobs";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import { reactiveProps } from "../test/reactive.svelte";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 import { rootAt, workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
@@ -258,4 +265,105 @@ test("the run of a saved job that is gone names it and cannot be run again (#532
   expect(document.querySelector("[data-run-action=again]")).toBeNull();
   expect(document.querySelector("[data-save-job]")).toBeNull();
   expect(document.querySelector("[data-run-action=delete]")).not.toBeNull();
+});
+
+// Kept output can be large, or on a slow disk (#494).
+test("a host's output is shown under that host only, however long it is read", async () => {
+  const host = (id: string) =>
+    ({
+      id: `${id}.yaml`,
+      name: id,
+      address: "192.0.2.1",
+      state: { kind: "done" },
+      file: `output/${id}.txt`,
+    }) as StoredRun["hosts"][number];
+  const reads = new Map<string, Pending<string>>();
+  shell.answer("job_run_output", ({ output }) => {
+    const read = pending<string>();
+    reads.set((output as { host: string }).host, read);
+    return read.promise;
+  });
+  await show(kept({ hosts: [host("r1"), host("r2"), host("r3")] }));
+  const output = () => document.querySelector("[data-run-output]")!;
+  const choose = async (id: string) => {
+    document
+      .querySelector<HTMLButtonElement>(`[data-run-host="${id}.yaml"]`)!
+      .click();
+    await settle();
+  };
+  const answer = async (id: string, how: (read: Pending<string>) => void) => {
+    how(reads.get(`${id}.yaml`)!);
+    await settle();
+  };
+  expect(output().textContent).toBe("Reading the output…");
+  await answer("r1", (read) => read.resolve("hostname r1\n"));
+  expect(output().textContent).toBe("hostname r1\n");
+
+  await choose("r2");
+  expect(output().getAttribute("data-run-output")).toBe("r2.yaml");
+  expect(output().textContent).toBe("Reading the output…");
+  // It is left again: neither its output nor why it has none is shown.
+  await choose("r3");
+  await answer("r2", (read) => read.reject("r2 cannot be read"));
+  expect(output().textContent).toBe("Reading the output…");
+  expect(document.body.textContent).not.toContain("r2 cannot be read");
+
+  await answer("r3", (read) => read.reject("r3 cannot be read"));
+  expect(output().textContent).toBe("");
+  expect(document.body.textContent).toContain("r3 cannot be read");
+});
+
+test("what was found in one run is not shown once another is", async () => {
+  const run = (id: string) =>
+    kept({
+      id,
+      hosts: [
+        {
+          id: "r1.yaml",
+          name: "r1",
+          address: "192.0.2.1",
+          state: { kind: "done" },
+          file: "output/r1.txt",
+        } as StoredRun["hosts"][number],
+      ],
+    });
+  const runs = [run("2026-12-20_02-00-00"), run("2026-12-21_02-00-00")];
+  shell.answer("job_runs", (): RunList => ({
+    runs,
+    damaged: [],
+    running: [],
+    mark: "1",
+  }));
+  shell.answer("job_run_output", () => "hostname r1\n");
+  const found = pending<unknown>();
+  shell.answer("job_run_search", () => found.promise);
+  const props = reactiveProps({ run: runs[0].id, onclose: () => {} });
+  component = mount(RunView, { target: document.body, props });
+  await settle();
+  const box = document.querySelector<HTMLInputElement>("[name=run-search]")!;
+  box.value = "hostname";
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  document
+    .querySelector<HTMLFormElement>("[data-run-search]")!
+    .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  await settle();
+  expect(shell.called("job_run_search")[0]?.args.run).toBe(runs[0].id);
+
+  props.run = runs[1].id;
+  await settle();
+  found.resolve([
+    {
+      host: "r1.yaml",
+      name: "r1",
+      count: 1,
+      lines: [{ number: 1, text: "hostname r1" }],
+    },
+  ]);
+  await settle();
+  expect(document.querySelector("[data-search-hits]")).toBeNull();
+  // And the next search goes.
+  expect(
+    document.querySelector<HTMLButtonElement>("[data-run-action=search]")!
+      .disabled,
+  ).toBe(false);
 });

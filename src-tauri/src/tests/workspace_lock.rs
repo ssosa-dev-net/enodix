@@ -1,29 +1,35 @@
-//! Nothing that locks the workspace is called while it is held (#70).
+//! Nothing that takes the workspace is called while it is held (#70).
 //!
-//! `Shell::workspace` locks a `std::sync::Mutex`, which does not lock twice
-//! on one thread: 0.8.0's system ssh tab held the guard and called
-//! `local_start`, which locks it again, and the tab never opened while
-//! every later workspace command waited for ever. This check reads the
-//! shell's own source (every `.rs` file of `src-tauri/src` outside
-//! `tests`) and fails on any such call, whether or not a test runs it.
+//! `Shell::hold_workspace` locks a `std::sync::Mutex`, which does not lock
+//! twice on one thread: 0.8.0's system ssh tab held the guard and called
+//! `local_start`, which locked it again, and the tab never opened while
+//! every later workspace command waited for ever. Reading it
+//! (`Shell::workspace`) waits for nothing since #494, but who holds it would
+//! read it as it was before the change. This check reads the shell's own
+//! source (every `.rs` file of `src-tauri/src` outside `tests`) and fails on
+//! any such call, whether or not a test runs it.
 //!
 //! What it knows:
-//! - The lock is a call of `workspace()` on the `Shell`: a value named
-//!   `shell`, `self` in `impl Shell`, or `….state::<Shell>()`. Any other
+//! - The workspace is taken by a call of `hold_workspace()` or `workspace()`
+//!   on the `Shell`: a value named `shell`, `self` in `impl Shell`, or
+//!   `….state::<Shell>()`. Any other `….hold_workspace()`, and any other
 //!   `….workspace()` but `profiles.workspace()` (the `Profiles`' borrowed
-//!   workspace, no lock) fails the check, to be named so.
-//! - A function locks the workspace if it takes the lock or calls one
-//!   that does (free functions by name, `Type::method`, and methods).
-//! - The workspace is held after `let guard = shell.workspace();` until
-//!   the end of its block or `drop(guard)`; by a lock in a statement's
-//!   temporaries (`shell.workspace().as_ref()…`, the scrutinee of a
-//!   `match`, `if let` or `while let`) for that whole statement; and
-//!   inside the closure given to a function that calls it while holding
-//!   the lock (`read`, `edit`, `with_profiles`…).
+//!   workspace), fails the check, to be named so.
+//! - A function takes the workspace if it does so itself or calls one that
+//!   does (free functions by name, `Type::method`, and methods).
+//! - The workspace is held after `let guard = shell.hold_workspace();` (also
+//!   `….then(|| shell.hold_workspace())`) until the end of its block or
+//!   `drop(guard)`; by a hold in a statement's temporaries
+//!   (`shell.hold_workspace().as_ref()…`, the scrutinee of a `match`,
+//!   `if let` or `while let`) for that whole statement; and inside the
+//!   closure given to a function that calls it while holding it (`edit`,
+//!   `relocate`, `with_profiles`…).
 //!
 //! Calls inside macros are read as far as their arguments parse as
 //! expressions (`format!`, `eprintln!`…). A closure kept in a variable and
-//! called later is not followed.
+//! called later is not followed, nor is a guard that a function or a `match`
+//! gives back (`host_made`, for `session_open`): taking the workspace then
+//! panics in the tests that go that way (`HOLDING_WORKSPACE`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -38,13 +44,21 @@ use syn::{
     ImplItem, Item, Local, Macro, Pat, Signature, Stmt, StmtMacro, Token, Type,
 };
 
-/// The lock itself.
-const LOCK: &str = "Shell::workspace";
+/// What holds it.
+pub const HOLD: &str = "Shell::hold_workspace";
+
+/// What reads it.
+const READ: &str = "Shell::workspace";
+
+/// The methods of those two, called on something that is not the shell.
+const TAKING: [&str; 2] = ["hold_workspace", "workspace"];
 
 /// A function of the source, by its name (`read`, `Shell::open`).
 struct Function {
     name: String,
     file: String,
+    /// It is a command, and whether it is `async`.
+    command: Option<bool>,
     /// The type of its `impl`, for `self`.
     owner: Option<String>,
     /// Its arguments' names, receiver left out.
@@ -91,7 +105,7 @@ impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}:{}: {} calls {} while it holds the workspace, and {} locks it again",
+            "{}:{}: {} calls {} while it holds the workspace, and {} takes it again",
             self.file, self.line, self.function, self.callee, self.callee
         )
     }
@@ -99,7 +113,7 @@ impl std::fmt::Display for Fault {
 
 /// What the source says.
 #[derive(Default)]
-struct Source {
+pub struct Source {
     functions: Vec<Function>,
     /// Every `impl` type's methods, by method name.
     methods: BTreeMap<String, BTreeSet<String>>,
@@ -111,7 +125,7 @@ struct Source {
 
 impl Source {
     /// `files`: (file name, text).
-    fn parse(files: &[(String, String)]) -> Self {
+    pub fn parse(files: &[(String, String)]) -> Self {
         let mut source = Self::default();
         for (file, text) in files {
             let parsed = syn::parse_file(text).unwrap_or_else(|error| panic!("{file}: {error}"));
@@ -128,7 +142,12 @@ impl Source {
             match item {
                 Item::Fn(function) => {
                     self.free.insert(function.sig.ident.to_string());
-                    self.add(file, None, &function.sig, &function.block);
+                    let command = function.attrs.iter().any(|attribute| {
+                        let last = attribute.path().segments.last();
+                        last.is_some_and(|last| last.ident == "command")
+                    });
+                    let command = command.then_some(function.sig.asyncness.is_some());
+                    self.add(file, None, command, &function.sig, &function.block);
                 }
                 Item::Impl(block) => {
                     let Type::Path(owner) = &*block.self_ty else {
@@ -144,7 +163,7 @@ impl Source {
                                 .entry(method.sig.ident.to_string())
                                 .or_default()
                                 .insert(owner.clone());
-                            self.add(file, Some(&owner), &method.sig, &method.block);
+                            self.add(file, Some(&owner), None, &method.sig, &method.block);
                         }
                     }
                 }
@@ -159,7 +178,14 @@ impl Source {
         }
     }
 
-    fn add(&mut self, file: &str, owner: Option<&str>, signature: &Signature, body: &Block) {
+    fn add(
+        &mut self,
+        file: &str,
+        owner: Option<&str>,
+        command: Option<bool>,
+        signature: &Signature,
+        body: &Block,
+    ) {
         let name = match owner {
             Some(owner) => format!("{owner}::{}", signature.ident),
             None => signature.ident.to_string(),
@@ -192,6 +218,7 @@ impl Source {
         self.functions.push(Function {
             name,
             file: file.to_owned(),
+            command,
             owner: owner.map(str::to_owned),
             params,
             locals: bindings.0,
@@ -200,11 +227,30 @@ impl Source {
         });
     }
 
-    /// What the source's functions do with the lock: which ones take it,
-    /// which closures run under it, and every call made holding it.
+    /// The commands, each with whether it is `async`.
+    pub fn commands(&self) -> BTreeMap<String, bool> {
+        self.functions
+            .iter()
+            .filter_map(|function| Some((function.name.clone(), function.command?)))
+            .collect()
+    }
+
+    /// The functions that call `called`, themselves or through others, and
+    /// `called` itself.
+    pub fn callers_of(&self, called: &str) -> BTreeSet<String> {
+        self.check_taking(&[called]).lockers
+    }
+
+    /// What the source's functions do with the workspace: which ones take
+    /// it, which closures run while it is held, and every call made then.
     fn check(&self) -> Checked {
+        self.check_taking(&[HOLD, READ])
+    }
+
+    /// [`Self::check`], where only calling one of `taking` takes it.
+    fn check_taking(&self, taking: &[&str]) -> Checked {
         let mut checked = Checked {
-            lockers: BTreeSet::from([LOCK.to_owned()]),
+            lockers: taking.iter().map(|&taking| taking.to_owned()).collect(),
             ..Checked::default()
         };
         // Until nothing changes: a function that calls a locker locks; a
@@ -245,15 +291,15 @@ impl Source {
 
 #[derive(Default)]
 struct Checked {
-    /// The functions that lock the workspace, the lock itself included.
+    /// The functions that take the workspace, the two that do so themselves
+    /// included.
     lockers: BTreeSet<String>,
     /// For each function that runs some of its arguments holding the lock,
     /// their positions.
     under_lock: BTreeMap<String, BTreeSet<usize>>,
-    /// Every call made holding the lock of a function that locks it.
+    /// Every call made holding it of a function that takes it.
     faults: Vec<Fault>,
-    /// `….workspace()` calls on something this check cannot tell is the
-    /// shell.
+    /// [`TAKING`] called on something this check cannot tell is the shell.
     unknown: Vec<String>,
 }
 
@@ -424,11 +470,11 @@ impl<'a> Scan<'a> {
         if self.is_shell(&call.receiver) {
             return vec![format!("Shell::{method}")];
         }
-        if method == "workspace" && call.args.is_empty() {
+        if TAKING.contains(&method.as_str()) && call.args.is_empty() {
             let receiver = quote_of(&call.receiver);
-            if receiver != "profiles" {
+            if method != "workspace" || receiver != "profiles" {
                 self.unknown.push(format!(
-                    "{}: {}: `{receiver}.workspace()`",
+                    "{}: {}: `{receiver}.{method}()`",
                     self.function.file, self.function.name
                 ));
             }
@@ -468,7 +514,7 @@ impl<'a> Scan<'a> {
         if let Some(callee) = locker {
             self.locks = true;
             if self.held {
-                if callee == LOCK && self.own > 0 {
+                if callee == HOLD && self.own > 0 {
                     self.own -= 1;
                 } else {
                     self.faults.push(Fault {
@@ -515,7 +561,8 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// The statement `let guard = shell.workspace();`: the guard's name.
+    /// The statement `let guard = shell.hold_workspace();`, or the same given
+    /// to `.then(|| …)`: the guard's name.
     fn guard_bound(&self, local: &Local) -> Option<String> {
         let init = local.init.as_ref()?;
         if init.diverge.is_some() {
@@ -524,7 +571,17 @@ impl<'a> Scan<'a> {
         let Expr::MethodCall(call) = &*init.expr else {
             return None;
         };
-        if call.method != "workspace" || !call.args.is_empty() || !self.is_shell(&call.receiver) {
+        let mut call = call;
+        if let (true, Some(Expr::Closure(closure))) = (call.method == "then", call.args.first()) {
+            let Expr::MethodCall(held) = &*closure.body else {
+                return None;
+            };
+            call = held;
+        }
+        if call.method != "hold_workspace"
+            || !call.args.is_empty()
+            || !self.is_shell(&call.receiver)
+        {
             return None;
         }
         match &local.pat {
@@ -681,7 +738,9 @@ impl<'ast> Visit<'ast> for TopLocks<'_, '_> {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
-        if call.method == "workspace" && call.args.is_empty() && self.scan.is_shell(&call.receiver)
+        if call.method == "hold_workspace"
+            && call.args.is_empty()
+            && self.scan.is_shell(&call.receiver)
         {
             self.count += 1;
         }
@@ -759,17 +818,17 @@ fn callees(checked: &Checked) -> Vec<(String, String)> {
 }
 
 #[test]
-fn the_shell_never_locks_the_workspace_while_it_holds_it() {
+fn the_shell_never_takes_the_workspace_while_it_holds_it() {
     let checked = Source::parse(&shell_sources()).check();
     assert!(
         checked.unknown.is_empty(),
-        "cannot tell whether these lock the workspace; call the shell `shell`:\n{}",
+        "cannot tell whether these take the workspace; call the shell `shell`:\n{}",
         checked.unknown.join("\n")
     );
     let faults: Vec<String> = checked.faults.iter().map(ToString::to_string).collect();
     assert!(faults.is_empty(), "\n{}", faults.join("\n"));
-    // The check sees what it must: helpers that lock, and helpers that
-    // run their closure holding the lock.
+    // The check sees what it must: helpers that take it, and helpers that
+    // run their closure holding it.
     for locker in [
         "local_start",
         "read",
@@ -781,14 +840,14 @@ fn the_shell_never_locks_the_workspace_while_it_holds_it() {
     ] {
         assert!(
             checked.lockers.contains(locker),
-            "{locker} locks the workspace"
+            "{locker} takes the workspace"
         );
     }
     for (helper, closure) in [
-        ("read", 1),
-        ("read_of", 2),
         ("edit", 2),
-        ("with_profiles_of", 2),
+        ("edit_adding_host", 2),
+        ("relocate", 2),
+        ("with_profiles", 2),
     ] {
         assert!(
             checked
@@ -800,7 +859,7 @@ fn the_shell_never_locks_the_workspace_while_it_holds_it() {
     }
 }
 
-/// `local_start` as the shell has it: it locks the workspace for a moment.
+/// `local_start` as the shell has it: it reads the workspace.
 const LOCAL_START: &str = r#"
 fn local_start(shell: &Shell, python: &PythonSetup) -> (Option<PathBuf>, Vec<(String, String)>) {
     let root = shell
@@ -810,10 +869,10 @@ fn local_start(shell: &Shell, python: &PythonSetup) -> (Option<PathBuf>, Vec<(St
     (local_start_folder(root.as_deref()), Vec::new())
 }
 
-fn read<T>(shell: &Shell, query: impl FnOnce(&Workspace) -> T) -> Result<T, String> {
-    let guard = shell.workspace();
-    let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    Ok(query(workspace))
+fn edit<T>(shell: &Shell, change: impl FnOnce(&mut Workspace) -> T) -> Result<T, String> {
+    let mut guard = shell.hold_workspace();
+    let workspace = guard.as_mut().ok_or("no workspace is open")?;
+    Ok(change(workspace))
 }
 "#;
 
@@ -828,7 +887,7 @@ fn the_system_ssh_tab_of_0_8_0_is_caught() {
         r#"
         async fn session_open(shell: State<'_, Shell>, python: State<'_, PythonSetup>) {
             let client = ask_client_algorithms(None).await;
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
             let (folder, environment) = local_start(&shell, &python);
         }
@@ -848,7 +907,7 @@ fn the_same_arm_as_fixed_passes() {
         r#"
         async fn session_open(shell: State<'_, Shell>, python: State<'_, PythonSetup>) {
             let (folder, environment) = local_start(&shell, &python);
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
         }
         "#,
@@ -861,20 +920,25 @@ fn a_guard_let_go_or_ended_with_its_block_holds_nothing() {
     let checked = with_local_start(
         r#"
         fn dropped(shell: &Shell, python: &PythonSetup) {
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let id = guard.as_ref().map(|w| w.id());
+            drop(guard);
+            local_start(shell, python);
+        }
+        fn dropped_if_held(shell: &Shell, python: &PythonSetup, host: bool) {
+            let guard = host.then(|| shell.hold_workspace());
             drop(guard);
             local_start(shell, python);
         }
         fn in_a_block(shell: &Shell, python: &PythonSetup) {
             let id = {
-                let guard = shell.workspace();
+                let guard = shell.hold_workspace();
                 guard.as_ref().map(|w| w.id())
             };
             local_start(shell, python);
         }
         fn a_condition(shell: &Shell, python: &PythonSetup) {
-            if shell.workspace().is_some() {
+            if shell.hold_workspace().is_some() {
                 local_start(shell, python);
             }
         }
@@ -888,31 +952,36 @@ fn a_lock_in_a_statements_temporaries_holds_it_for_the_statement() {
     let checked = with_local_start(
         r#"
         fn if_let(shell: &Shell, python: &PythonSetup) {
-            if let Some(workspace) = shell.workspace().as_ref() {
+            if let Some(workspace) = shell.hold_workspace().as_ref() {
                 local_start(shell, python);
             }
         }
+        fn if_asked(shell: &Shell, python: &PythonSetup, host: bool) {
+            let guard = host.then(|| shell.hold_workspace());
+            local_start(shell, python);
+        }
         fn matched(shell: &Shell, python: &PythonSetup) {
-            match shell.workspace().as_ref() {
+            match shell.hold_workspace().as_ref() {
                 Some(_) => local_start(shell, python),
                 None => (Vec::new(), None),
             };
         }
         fn mapped(shell: &Shell, python: &PythonSetup) {
-            let found = shell.workspace().as_ref().map(|_| local_start(shell, python));
+            let found = shell.hold_workspace().as_ref().map(|_| local_start(shell, python));
         }
         fn twice(shell: &Shell) {
-            compare(shell.workspace().as_ref(), shell.workspace().as_ref());
+            compare(shell.hold_workspace().as_ref(), shell.hold_workspace().as_ref());
         }
         "#,
     );
     assert_eq!(
         callees(&checked),
         [
+            ("if_asked".to_owned(), "local_start".to_owned()),
             ("if_let".to_owned(), "local_start".to_owned()),
             ("mapped".to_owned(), "local_start".to_owned()),
             ("matched".to_owned(), "local_start".to_owned()),
-            ("twice".to_owned(), "Shell::workspace".to_owned()),
+            ("twice".to_owned(), "Shell::hold_workspace".to_owned()),
         ]
     );
 }
@@ -925,18 +994,18 @@ fn a_closure_run_under_the_lock_and_helpers_of_helpers_are_followed() {
             local_start(shell, python).0.unwrap()
         }
         fn in_a_closure(shell: &Shell, python: &PythonSetup) {
-            read(shell, |workspace| start_here(shell, python));
+            edit(shell, |workspace| start_here(shell, python));
         }
         fn passed_by_name(shell: &Shell) {
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let names = guard.iter().map(start_here);
         }
         fn in_a_macro(shell: &Shell, python: &PythonSetup) {
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             eprintln!("{:?}", start_here(shell, python));
         }
         fn by_state(app: &AppHandle, python: &PythonSetup) {
-            let guard = app.state::<Shell>().workspace();
+            let guard = app.state::<Shell>().hold_workspace();
             start_here(&app.state::<Shell>(), python);
         }
         "#,
@@ -952,11 +1021,11 @@ fn a_closure_run_under_the_lock_and_helpers_of_helpers_are_followed() {
     );
 }
 
-/// A method of the shell's that locks the workspace for a moment.
+/// A method of the shell's that takes the workspace for a moment.
 const ROOT_NOW: &str = r#"
 impl Shell {
     fn root_now(&self) -> Option<PathBuf> {
-        self.workspace()
+        self.hold_workspace()
             .as_ref()
             .map(|workspace| workspace.root().to_path_buf())
     }
@@ -971,31 +1040,31 @@ fn the_shell_by_another_name_is_the_shell() {
             "session.rs",
             r#"
             fn typed(shell: State<'_, Shell>) {
-                let guard = shell.workspace();
+                let guard = shell.hold_workspace();
                 let me: &Shell = &shell;
                 let _root = me.root_now();
             }
 
             fn bound(shell: State<'_, Shell>) {
-                let guard = shell.workspace();
+                let guard = shell.hold_workspace();
                 let me = &shell;
                 let _root = me.root_now();
             }
 
             fn argument(held: &Shell) {
-                let guard = held.workspace();
+                let guard = held.hold_workspace();
                 let _root = held.root_now();
             }
 
             fn cloned(app: &AppHandle) {
                 let shell = app.state::<Shell>();
                 let again = shell.inner().clone();
-                let guard = again.workspace();
+                let guard = again.hold_workspace();
                 let _root = again.root_now();
             }
 
             fn field(app: &App) {
-                let guard = app.shell.workspace();
+                let guard = app.shell.hold_workspace();
                 let _root = app.shell.root_now();
             }
             "#,
@@ -1023,7 +1092,7 @@ fn a_lock_this_check_cannot_name_fails_it() {
             r#"
             fn other(held: &Thing, profiles: &Profiles<'_>) {
                 let mine = profiles.workspace();
-                let guard = held.workspace();
+                let guard = held.hold_workspace();
                 let _root = held.root_now();
                 // A chain names what it is: not the shell.
                 let _file = OpenOptions::new().append(true).open(path);
@@ -1034,7 +1103,7 @@ fn a_lock_this_check_cannot_name_fails_it() {
     assert_eq!(
         checked.unknown,
         [
-            "session.rs: other: `held.workspace()`",
+            "session.rs: other: `held.hold_workspace()`",
             "session.rs: other: `held.root_now(…)`",
         ]
     );

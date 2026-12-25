@@ -8,7 +8,13 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import LogSettingsSection from "./LogSettings.svelte";
 import type { LogSettings } from "./logs";
 import { preferences } from "./preferences.svelte";
-import { fakeShell, settle, type FakeShell } from "../test/shell";
+import {
+  fakeShell,
+  pending,
+  settle,
+  type FakeShell,
+  type Pending,
+} from "../test/shell";
 
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
@@ -419,4 +425,29 @@ test("a place the core refuses is said beside the field and not kept", async () 
   await change(input("preference-log-copy-folder"), "copies");
   expect(text("[data-log-copy-refused]")).toContain("not a full path");
   expect(input("preference-log-copy-folder").value).toBe("");
+});
+
+// The approvals and the folders are on a disk that can be slow (#494).
+test("the folder shown is the one read last, whichever answers last", async () => {
+  await start(BASE);
+  const chosen = (folder: string): LogSettings => ({
+    ...BASE,
+    root: { ...BASE.root, folder, source: "preference" },
+  });
+  const reads: Pending<unknown>[] = [];
+  shell.answer("log_settings", () => {
+    const read = pending<unknown>();
+    reads.push(read);
+    return read.promise;
+  });
+  await change(input("preference-log-folder"), "E:\\first");
+  await settle();
+  await change(input("preference-log-folder"), "E:\\second");
+  await settle();
+  expect(reads).toHaveLength(2);
+  reads[1]!.resolve(chosen("E:\\second"));
+  await settle();
+  reads[0]!.resolve(chosen("E:\\first"));
+  await settle();
+  expect(text("[data-log-folder-now]")).toContain("E:\\second");
 });

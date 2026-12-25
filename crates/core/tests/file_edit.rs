@@ -15,6 +15,7 @@ use enodix_core::files::{
     Outcome, SaveOptions, SaveOutcome, Status, TextEncoding, TransferId, TransferWatch,
     EDIT_MAX_BYTES, PARALLEL_DEFAULT, SCRATCH_KEPT,
 };
+use support::links::{is_link, link_chain, linked};
 use support::scp::ScpQuirk;
 use support::{known_hosts, TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -895,31 +896,11 @@ async fn a_save_after_scp_was_turned_off_fails_with_the_devices_words() {
     );
 }
 
-/// The symbolic link `at` to `target`, or `false` where this computer lets
-/// nobody make one (Windows without the right to).
-fn linked(target: &str, at: &Path) -> bool {
-    #[cfg(unix)]
-    let made = std::os::unix::fs::symlink(target, at);
-    #[cfg(windows)]
-    // Windows follows no `/` inside a link.
-    let made = std::os::windows::fs::symlink_file(target.replace('/', "\\"), at);
-    made.inspect_err(|error| eprintln!("skipped: no symbolic link could be made ({error})"))
-        .is_ok()
-}
-
-fn is_link(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|there| there.file_type().is_symlink())
-}
-
 /// A folder with `etc/run.cfg`, and `link.cfg` that leads there through
 /// another link; `None` where no link can be made.
 fn linked_file() -> Option<TempDir> {
     let remote = TempDir::new().unwrap();
-    fs::create_dir(remote.path().join("etc")).unwrap();
-    fs::write(remote.path().join("etc/run.cfg"), "a\n").unwrap();
-    let made = linked("run.cfg", &remote.path().join("etc/current.cfg"))
-        && linked("etc/current.cfg", &remote.path().join("link.cfg"));
-    made.then_some(remote)
+    link_chain(&remote).then_some(remote)
 }
 
 /// #594: Save used to rename its copy over the link, which left a plain file
@@ -990,9 +971,9 @@ async fn a_change_to_a_linked_file_during_the_save_is_not_overwritten() {
 }
 
 /// #594: a link that is turned to another file while the save waits for its
-/// turn brings the question, and the answer writes where it leads then. Where
-/// the device does not say where it leads, a linked file deleted meanwhile
-/// does not cost the link.
+/// turn is followed to where it leads then, whose file is not the one opened:
+/// Save asks, and the answer writes there. Where the device does not say where
+/// it leads, a linked file deleted meanwhile does not cost the link.
 #[tokio::test]
 async fn a_link_that_changes_while_the_save_waits_is_asked_about() {
     for follows in [true, false] {
@@ -1024,11 +1005,16 @@ async fn a_link_that_changes_while_the_save_waits_is_asked_about() {
         }
         server.sftp_quirks().release();
 
-        let outcome = saving.await.unwrap();
-        assert!(
-            matches!(outcome, SaveOutcome::Changed { .. }),
-            "follows {follows}: {outcome:?}"
-        );
+        let outcome = saving.await;
+        if follows {
+            assert!(
+                matches!(outcome, Ok(SaveOutcome::Changed { .. })),
+                "{outcome:?}"
+            );
+        } else {
+            let error = outcome.unwrap_err().to_string();
+            assert!(error.contains("what it leads to is not there"), "{error}");
+        }
         assert!(is_link(&remote.path().join("link.cfg")));
         if follows {
             assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
@@ -1068,7 +1054,7 @@ async fn a_link_the_device_does_not_follow_is_asked_about_and_kept() {
     match saved(false, true).await.unwrap() {
         SaveOutcome::Saved { note, .. } => {
             let note = note.expect("the direct write is said");
-            assert!(note.contains("where the link leads"), "{note}");
+            assert!(note.contains("behind the link at that name"), "{note}");
         }
         other => panic!("expected a save, got {other:?}"),
     }

@@ -3,6 +3,7 @@
 // or fail, or find that the file changed on disk meanwhile (#596).
 
 import { onDestroy } from "svelte";
+import { doneWithin } from "./hostSaves";
 import { editsEnded } from "./inventory.svelte";
 
 /** A folder's description in the details, which shows both versions if it
@@ -23,18 +24,14 @@ export function listDescription(description: Description) {
   onDestroy(() => open.delete(description));
 }
 
-/** How long a save may take before the window goes on without it. */
-const PATIENCE_MS = 2000;
-
-/** Resolves once the fields left so far are saved, or not (`failedEdits`,
- * `unsavedDescriptions`), or take too long. */
-export async function leftFieldsSaved(): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
+/** Resolves once the fields left so far, and every edit made before, are
+ * saved, or not (`failedEdits`, `unsavedDescriptions`); after `atMost`
+ * milliseconds at the latest. */
+export function leftFieldsSaved(atMost: number): Promise<void> {
+  return doneWithin(
     Promise.allSettled([editsEnded(), ...[...open].map((one) => one.saved())]),
-    new Promise((done) => (timer = setTimeout(done, PATIENCE_MS))),
-  ]);
-  clearTimeout(timer);
+    atMost,
+  );
 }
 
 /** The folders whose description, as typed, is not saved. */

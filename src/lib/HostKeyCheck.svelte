@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
-  import { focusUncovered } from "./overWindow";
+  import { giveToCard } from "./keys";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
 
   interface Props {
@@ -48,7 +48,7 @@
           : "[data-decision=trustOnce]";
     // After the buttons are enabled in the DOM.
     tick().then(() =>
-      focusUncovered(card.querySelector<HTMLButtonElement>(selector)),
+      giveToCard(card.querySelector<HTMLButtonElement>(selector)),
     );
   });
 </script>

@@ -295,7 +295,8 @@ it, and the terminals in tabs and split panes.
   a job runs, or the description you typed for a folder is not saved, you
   are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
-  Cancel, which has the focus); otherwise it closes at once. A field of a
+  Cancel, which has the focus); otherwise it closes at once. An edit still
+  being written is waited for first, up to 15 seconds in all. A field of a
   folder's details that you were still in is saved first. If that fails, or
   asks about comments it would remove, the window stays open. A script's
   processes end with the app even when it crashes or is killed.

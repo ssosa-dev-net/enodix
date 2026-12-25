@@ -42,6 +42,8 @@
 
 mod certificates;
 mod failed_uploads;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 
 pub use certificates::{
     entry_name as certificate_entry_name, CertificateFingerprint,
@@ -348,7 +350,15 @@ impl KnownHosts {
             Line::Entry { patterns, .. } => {
                 // A hashed name for the host goes too: left, its old key
                 // would make the new one look changed.
+                let before = patterns.len();
                 patterns.retain(|p| !names(std::slice::from_ref(p), &pattern));
+                if patterns.len() < before {
+                    // A line that now began with what no host's name starts
+                    // with would be read as something it did not say: a
+                    // trusted authority (`@`), or a line for the next host.
+                    let first = patterns.iter().position(|p| starts_a_line(p));
+                    patterns.drain(..first.unwrap_or(patterns.len()));
+                }
                 !patterns.is_empty()
             }
             Line::Other(_) => true,
@@ -365,6 +375,11 @@ impl KnownHosts {
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether a line that starts with `pattern` is read as a line for it.
+fn starts_a_line(pattern: &str) -> bool {
+    !pattern.is_empty() && !pattern.starts_with(['#', '@', MARK])
 }
 
 /// One line of the file.
@@ -427,14 +442,7 @@ impl Store {
                 let Some(text) = text else {
                     return Ok(Vec::new());
                 };
-                // A byte-order mark some editors put at the start of a file
-                // is no part of its first line. It is not kept on a save.
-                Ok(text
-                    .strip_prefix('\u{feff}')
-                    .unwrap_or(&text)
-                    .lines()
-                    .map(Line::parse)
-                    .collect())
+                Ok(lines_of(&text).map(Line::parse).collect())
             }
         }
     }
@@ -483,6 +491,24 @@ impl Store {
             Self::Memory(_) => "memory".into(),
         }
     }
+}
+
+/// The byte order mark, which some editors put at the start of a file.
+const MARK: char = '\u{feff}';
+
+/// The lines of a file. A byte order mark is no part of the first line, nor
+/// of a later one where such files were put together, with blanks around it
+/// or not (#601). None is kept on a save.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(|line| {
+        let bare = line.trim_start_matches(|c: char| c.is_whitespace() || c == MARK);
+        let marked = line[..line.len() - bare.len()].contains(MARK);
+        if marked {
+            bare
+        } else {
+            line
+        }
+    })
 }
 
 /// The text of `file`, `None` if there is none. Windows can leave the name

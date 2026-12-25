@@ -5,7 +5,7 @@
 //! gives are those of the values as the app reads them.
 
 use std::mem::MaybeUninit;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use unsafe_libyaml_norway::{
     yaml_event_delete, yaml_event_t, yaml_parser_delete, yaml_parser_initialize, yaml_parser_parse,
@@ -55,7 +55,7 @@ pub(super) enum Kind {
 
 /// How a scalar is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Style {
+pub(in crate::workspace) enum Style {
     Plain,
     /// `'text'`
     Single,
@@ -218,12 +218,12 @@ fn bare_start(text: &str, span: &Range<usize>) -> (usize, usize, Vec<Range<usize
 }
 
 /// What the parser says, with the document and stream events left out.
-struct Event {
-    what: What,
+pub(in crate::workspace) struct Event {
+    pub(in crate::workspace) what: What,
     span: Range<usize>,
 }
 
-enum What {
+pub(in crate::workspace) enum What {
     Scalar(Style),
     Alias,
     Sequence { flow: bool },
@@ -305,6 +305,20 @@ fn node_from(text: &str, first: Event, events: &mut impl Iterator<Item = Event>)
 
 /// The events of `text`; `None` if it cannot be parsed.
 fn events(text: &str) -> Option<Vec<Event>> {
+    let mut events = Vec::new();
+    each_event(text, |event| {
+        events.push(event);
+        ControlFlow::Continue(())
+    })?;
+    Some(events)
+}
+
+/// Gives `take` each event of `text` as it is read, until that breaks off;
+/// `None` if the text cannot be parsed.
+pub(in crate::workspace) fn each_event(
+    text: &str,
+    mut take: impl FnMut(Event) -> ControlFlow<()>,
+) -> Option<()> {
     /// Frees what the parser holds, however this function is left.
     struct Parser(*mut yaml_parser_t);
     impl Drop for Parser {
@@ -327,7 +341,6 @@ fn events(text: &str) -> Option<Vec<Event>> {
         let parser = Parser(place.as_mut_ptr());
         yaml_parser_set_encoding(parser.0, YAML_UTF8_ENCODING);
         yaml_parser_set_input_string(parser.0, text.as_ptr(), text.len() as u64);
-        let mut events = Vec::new();
         loop {
             let mut event = MaybeUninit::<yaml_event_t>::uninit();
             if yaml_parser_parse(parser.0, event.as_mut_ptr()).fail {
@@ -356,10 +369,12 @@ fn events(text: &str) -> Option<Vec<Event>> {
             let span = event.start_mark.index as usize..event.end_mark.index as usize;
             yaml_event_delete(event);
             if let Some(what) = what {
-                events.push(Event { what, span });
+                if take(Event { what, span }).is_break() {
+                    return Some(());
+                }
             }
             if ended {
-                return Some(events);
+                return Some(());
             }
         }
     }

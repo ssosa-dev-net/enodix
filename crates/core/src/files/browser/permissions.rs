@@ -59,7 +59,7 @@ impl FileBrowsers {
             });
         }
         let path = self.permissions_path(id, folder, name)?;
-        self.browser(id)?.sftp.set_mode(&path, mode).await?;
+        self.browser(id)?.set_mode(&path, mode).await?;
         // The change is made by now: a failed read-back says so, and is not
         // taken for a failed change.
         self.read_permissions(id, &path)

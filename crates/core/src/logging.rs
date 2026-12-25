@@ -71,7 +71,9 @@ pub use syslog::{SyslogAddress, SyslogTransport};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
 pub(crate) use actions::{Chain, HandedIn};
-pub(crate) use integrity::{hex, ActionKind, By, Entry, JobHostName, JobResult, KeptFile};
+pub(crate) use integrity::{
+    hex, ActionKind, By, Device, Entry, FileChangeKind, JobHostName, JobResult, KeptFile,
+};
 use integrity::{Event, Identity, Outside};
 #[cfg(windows)]
 pub(crate) use machine::system_user;

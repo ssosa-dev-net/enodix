@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { focusUncovered } from "./overWindow";
+  import { giveToCard, markField } from "./keys";
   import type { AskingDevice, LoginPrompt } from "./session";
 
   interface Props {
@@ -80,7 +80,7 @@
   onMount(() => {
     const inputs = [...form.querySelectorAll("input")];
     const first = inputs.find((_, index) => !answers[index]) ?? inputs[0];
-    focusUncovered(first, { preventScroll: true });
+    giveToCard(first, { preventScroll: true });
     if (form.parentElement) form.parentElement.scrollTop = 0;
   });
 
@@ -104,6 +104,7 @@
     data-device-question={device ? "" : undefined}
     bind:this={form}
     onsubmit={submit}
+    onfocusin={markField}
     aria-label={device ? `Login questions from ${asker}` : "Login questions"}
   >
     {#if device}

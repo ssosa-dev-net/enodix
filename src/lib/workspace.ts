@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
 import { keptComments, mayGo, type LostComments } from "./lostComments.svelte";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
@@ -1109,11 +1110,12 @@ export function hostWebLinks(
  * Opens the host `id`'s web link `name` in the default browser and returns
  * the URL; rejected with the reason unless it is an http or https URL.
  */
-export function openWebLink(
+export async function openWebLink(
   workspace: WorkspaceRoot,
   id: string,
   name: string,
 ): Promise<string> {
+  await hostSavesDone();
   return invoke("web_link_open", { workspace, id, name });
 }
 
@@ -1886,18 +1888,20 @@ export interface HostsDeleted {
   failed: HostFailure[];
 }
 
-export function connectPlan(
+export async function connectPlan(
   workspace: WorkspaceRoot,
   selection: HostSelection,
 ) {
+  await hostSavesDone();
   return invoke<ConnectPlan>("hosts_connect_plan", { workspace, selection });
 }
 
-export function settingPlan(
+export async function settingPlan(
   workspace: WorkspaceRoot,
   ids: string[],
   edit: SettingEdit,
 ) {
+  await hostSavesDone();
   return invoke<SettingPlan>("hosts_setting_plan", { workspace, ids, edit });
 }
 
@@ -1955,11 +1959,12 @@ export interface HostsSaved {
  * Writes the hosts `filter` shows to `path` (JSON for a `.json` name, else
  * CSV in the import's columns).
  */
-export function exportHostsTo(
+export async function exportHostsTo(
   workspace: WorkspaceRoot,
   filter: SavedFilter,
   path: string,
 ) {
+  await hostSavesDone();
   return invoke<HostsSaved>("hosts_export", { workspace, filter, path });
 }
 

@@ -16,6 +16,8 @@ use crate::workspace::{CustomField, HostId, Settings, Workspace};
 
 pub mod ansible;
 pub mod csv;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 pub mod mobaxterm;
 pub mod netbox;
 pub mod nornir;

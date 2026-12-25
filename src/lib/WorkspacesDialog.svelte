@@ -26,7 +26,8 @@
 
   let { onswitch, onopen, onclose }: Props = $props();
 
-  let known = $state<KnownWorkspace[]>([]);
+  /** Null until each folder was looked for. */
+  let known = $state<KnownWorkspace[] | null>(null);
   let query = $state("");
   let active = $state(0);
   let error = $state<string | null>(null);
@@ -39,7 +40,7 @@
 
   const shown = $derived.by(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return known.filter((workspace) =>
+    return (known ?? []).filter((workspace) =>
       words.every((word) =>
         `${workspace.name} ${workspace.path}`.toLowerCase().includes(word),
       ),
@@ -49,7 +50,7 @@
   // Several workspaces may share a folder name: those show their path too.
   const shared = $derived.by(() => {
     const counts = new Map<string, number>();
-    for (const workspace of known) {
+    for (const workspace of known ?? []) {
       const name = workspace.name.toLowerCase();
       counts.set(name, (counts.get(name) ?? 0) + 1);
     }
@@ -59,10 +60,15 @@
   listWorkspaces().then(
     (list) => {
       known = list;
-      // The open one is first, being the most recent: offer the next.
-      active = list.length > 1 && list[0].open ? 1 : 0;
+      // The open one is first, being the most recent: offer the next, unless
+      // something was typed meanwhile, whose first match is offered.
+      const next = list.length > 1 && list[0].open && !query.trim();
+      active = next ? 1 : 0;
     },
-    (reason) => (error = String(reason)),
+    (reason) => {
+      known = [];
+      error = String(reason);
+    },
   );
 
   // Take the keyboard from whatever had it (the terminal, say).
@@ -208,7 +214,9 @@
         </li>
       {/each}
     </ul>
-    {#if known.length > 0 && shown.length === 0}
+    {#if known === null}
+      <p class="empty">Looking for the folders…</p>
+    {:else if known.length > 0 && shown.length === 0}
       <p class="empty">No workspace matches.</p>
     {:else if known.length === 0}
       <p class="empty">No workspace yet: create one or add a folder.</p>

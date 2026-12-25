@@ -45,10 +45,13 @@ fn saved() -> (TempDir, PathBuf, TestApp) {
 }
 
 fn restore(app: &TestApp) -> Value {
-    app.call(
-        "layout_restore",
-        json!({ "source": { "kind": "named", "name": "Both" } }),
-    )
+    read_and_restore(app, json!({ "kind": "named", "name": "Both" }))
+}
+
+/// Opens the layout `source` as the main page does: read first.
+pub fn read_and_restore(app: &TestApp, source: Value) -> Value {
+    app.call("layout_read", json!({ "source": source }));
+    app.call("layout_restore", json!({ "source": source }))
 }
 
 fn local() -> Value {
@@ -174,12 +177,9 @@ fn a_layout_cannot_be_saved_or_opened_without_a_workspace_or_a_name() {
     assert!(app
         .invoke("layout_save_named", json!({ "name": "x" }))
         .is_err());
-    assert!(app
-        .invoke(
-            "layout_restore",
-            json!({ "source": { "kind": "named", "name": "x" } })
-        )
-        .is_err());
+    let source = json!({ "source": { "kind": "named", "name": "x" } });
+    assert!(app.invoke("layout_read", source.clone()).is_err());
+    assert!(app.invoke("layout_restore", source).is_err());
     assert_eq!(app.call("layout_names", json!({})), json!([]));
 }
 
@@ -229,7 +229,7 @@ fn describe_for(app: &TestApp, tab: u64, host: &str, root: &Path) {
 /// Restores the layout `source` and opens its session windows, as the main
 /// page does.
 fn restore_with_windows(app: &TestApp, source: Value) -> (Value, Vec<u64>) {
-    let restored = app.call("layout_restore", json!({ "source": source }));
+    let restored = read_and_restore(app, source);
     let windows = restored["windows"].clone();
     app.call("layout_open_windows", json!({ "windows": windows }));
     let windows = serde_json::from_value(windows).unwrap();
@@ -251,6 +251,7 @@ fn the_next_start_offers_the_session_windows_and_opens_them_with_closed_tabs() {
         "kind": "local", "shell": null
     } } }),
     );
+    app.all_written();
     drop(app);
 
     let app = start_on(&data);
@@ -331,6 +332,7 @@ fn a_layout_saved_by_name_keeps_its_session_windows() {
         (&json!(first), &json!(third))
     );
     // The place it was at is kept with it (the test's windows have none).
+    app.all_written();
     let kept = fs::read_to_string(data.path().join("layouts.json")).unwrap();
     let kept: Value = serde_json::from_str(&kept).unwrap();
     let named = kept["named"].as_object().unwrap().values().next().unwrap();
@@ -481,6 +483,7 @@ fn the_closed_tabs_of_a_window_that_stopped_answering_come_to_the_main_window() 
         "{listed}"
     );
     // Kept as the main window's from now on, beside its own.
+    app.all_written();
     let kept = fs::read_to_string(data.path().join("layouts.json")).unwrap();
     let kept: Value = serde_json::from_str(&kept).unwrap();
     let last = kept["last"].as_object().unwrap().values().next().unwrap();
@@ -499,7 +502,7 @@ fn no_session_window_opens_once_the_main_window_has_closed() {
     let (app, _) = with_session_window(&data, &root);
     app.call("layout_save_named", json!({ "name": "Both" }));
     let source = json!({ "kind": "named", "name": "Both" });
-    let restored = app.call("layout_restore", json!({ "source": source }));
+    let restored = read_and_restore(&app, source);
     let window = restored["windows"][0].as_u64().unwrap();
 
     app.main_window_goes();

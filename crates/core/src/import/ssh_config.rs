@@ -47,6 +47,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -108,7 +109,7 @@ enum Applies {
     /// The lines before the first `Host` or `Match`.
     All,
     /// A `Host` line's patterns (`!` ones excluding).
-    Host(Vec<String>),
+    Host(Arc<Patterns>),
     /// A `Match` block: never applied.
     Match,
 }
@@ -124,7 +125,7 @@ struct Block {
     /// in, outermost first: its lines apply only to a name that matches
     /// each of them too, as `ssh` reads an included file only while the
     /// block of its `Include` is in force.
-    within: Vec<Vec<String>>,
+    within: Vec<Arc<Patterns>>,
     lines: Vec<Line>,
 }
 
@@ -211,7 +212,7 @@ impl SshConfig {
 
     /// Adds the lines of `text`, the contents of file number `file`, read
     /// while the `Host` blocks of `within` are in force.
-    fn feed(&mut self, text: &str, file: usize, depth: usize, within: &[Vec<String>]) {
+    fn feed(&mut self, text: &str, file: usize, depth: usize, within: &[Arc<Patterns>]) {
         // Notepad and other Windows editors may start the file with a
         // byte-order mark, which would hide the first keyword.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -224,7 +225,7 @@ impl SshConfig {
                 self.blocks.push(Block {
                     file,
                     line: line.line,
-                    applies: Applies::Host(line.args),
+                    applies: Applies::Host(Arc::new(Patterns::new(line.args))),
                     within: within.to_vec(),
                     lines: Vec::new(),
                 });
@@ -394,13 +395,20 @@ impl SshConfig {
             let Applies::Host(patterns) = &block.applies else {
                 continue;
             };
-            for pattern in patterns {
+            let mut unreached_here = HashSet::new();
+            for pattern in &patterns.written {
                 if pattern.starts_with('!') || pattern.contains(['*', '?']) {
+                    continue;
+                }
+                let name = pattern.to_lowercase();
+                if seen.contains(&name) || unreached_here.contains(&name) {
                     continue;
                 }
                 if !block_applies(block, pattern) {
                     unreached.push((pattern.clone(), block));
-                } else if seen.insert(pattern.to_lowercase()) {
+                    unreached_here.insert(name);
+                } else {
+                    seen.insert(name);
                     names.push((pattern.clone(), block.line, block.file));
                 }
             }
@@ -412,12 +420,12 @@ impl SshConfig {
                 !seen.contains(&name.to_lowercase()) && listed.insert(name.to_lowercase())
             })
             .map(|(name, block)| {
-                let own = matches!(&block.applies, Applies::Host(patterns) if host_matches(patterns, &name));
+                let own = matches!(&block.applies, Applies::Host(patterns) if patterns.take(&name));
                 let reason = if own {
                     let under = block
                         .within
                         .iter()
-                        .map(|patterns| format!("Host {}", patterns.join(" ")))
+                        .map(|patterns| format!("Host {}", patterns.written.join(" ")))
                         .collect::<Vec<_>>()
                         .join(", then ");
                     format!(
@@ -664,33 +672,78 @@ fn seconds(written: &str) -> Option<u32> {
 fn block_applies(block: &Block, name: &str) -> bool {
     let own = match &block.applies {
         Applies::All => true,
-        Applies::Host(patterns) => host_matches(patterns, name),
+        Applies::Host(patterns) => patterns.take(name),
         Applies::Match => false,
     };
-    own && block
-        .within
-        .iter()
-        .all(|patterns| host_matches(patterns, name))
+    own && block.within.iter().all(|patterns| patterns.take(name))
 }
 
-/// Whether a `Host` line's patterns take `name`: one matches it and no
-/// `!` one does.
-fn host_matches(patterns: &[String], name: &str) -> bool {
-    let mut matched = false;
-    for pattern in patterns {
-        match pattern.strip_prefix('!') {
-            Some(negated) if wildcard(negated, name) => return false,
-            Some(_) => {}
-            None => matched |= wildcard(pattern, name),
+/// The patterns of a `Host` line. The plain names among them are looked up,
+/// as one line can hold thousands (#601).
+#[derive(Debug, Clone)]
+struct Patterns {
+    /// As in the file.
+    written: Vec<String>,
+    /// Those with no `*` or `?`, in lower case.
+    plain: PatternsOf<HashSet<String>>,
+    /// The others, in lower case.
+    wild: PatternsOf<Vec<Vec<char>>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PatternsOf<T> {
+    /// These take a name.
+    taken: T,
+    /// These leave it out: written with a `!`, which is not kept here.
+    left_out: T,
+}
+
+impl Patterns {
+    fn new(written: Vec<String>) -> Self {
+        let mut plain = PatternsOf::<HashSet<String>>::default();
+        let mut wild = PatternsOf::<Vec<Vec<char>>>::default();
+        for pattern in &written {
+            let (pattern, left_out) = match pattern.strip_prefix('!') {
+                Some(negated) => (negated.to_lowercase(), true),
+                None => (pattern.to_lowercase(), false),
+            };
+            if pattern.contains(['*', '?']) {
+                let pattern = pattern.chars().collect();
+                let list = [&mut wild.taken, &mut wild.left_out];
+                list[usize::from(left_out)].push(pattern);
+            } else {
+                let list = [&mut plain.taken, &mut plain.left_out];
+                list[usize::from(left_out)].insert(pattern);
+            }
+        }
+        Self {
+            written,
+            plain,
+            wild,
         }
     }
-    matched
+
+    /// Whether they take `name`: one matches it and no `!` one does.
+    fn take(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        if self.plain.left_out.contains(&name) {
+            return false;
+        }
+        let plain = self.plain.taken.contains(&name);
+        let name: Vec<char> = name.chars().collect();
+        let any = |patterns: &[Vec<char>]| patterns.iter().any(|pattern| fits(pattern, &name));
+        (plain || any(&self.wild.taken)) && !any(&self.wild.left_out)
+    }
 }
 
 /// OpenSSH's patterns: `*` any run of characters, `?` one, ignoring case.
 fn wildcard(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
-    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let lower = |text: &str| text.to_lowercase().chars().collect::<Vec<char>>();
+    fits(&lower(pattern), &lower(name))
+}
+
+/// [`wildcard`] for a pattern and a name in lower case.
+fn fits(pattern: &[char], name: &[char]) -> bool {
     let (mut p, mut n) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while n < name.len() {
@@ -1772,9 +1825,15 @@ mod tests {
         assert!(wildcard("c*1*", "core1x"));
         assert!(!wildcard("*.lab", "core1.prod"));
         assert!(!wildcard("r?", "r10"));
-        assert!(host_matches(&["*".into(), "!bastion".into()], "r1"));
-        assert!(!host_matches(&["*".into(), "!bastion".into()], "Bastion"));
-        assert!(!host_matches(&["!bastion".into()], "r1"));
+        let take = |line: &str, name| {
+            Patterns::new(line.split(' ').map(str::to_owned).collect()).take(name)
+        };
+        assert!(take("* !bastion", "r1"));
+        assert!(!take("* !bastion", "Bastion"));
+        assert!(!take("!bastion", "r1"));
+        assert!(take("r1 R2 !r?x", "r2"));
+        assert!(!take("r1 r2 !*2", "R2"));
+        assert!(!take("r1 r2", "r3"));
     }
 
     #[test]

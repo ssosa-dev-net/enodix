@@ -1035,7 +1035,7 @@ impl FileBrowsers {
             if is_under(&broken, &folder.rel).is_some() {
                 continue;
             }
-            if let Err(reason) = make_remote(&browser.sftp, &folder.remote).await {
+            if let Err(reason) = make_remote(&browser, &folder.remote).await {
                 broken.push((folder.rel.clone(), reason));
             }
         }
@@ -1503,9 +1503,9 @@ async fn delete_one(
                 return Err(changed());
             }
             let done = if delete.folder {
-                sftp.delete_folder(path).await
+                browser.delete_folder(path).await
             } else {
-                super::delete_file(link, sftp, path).await
+                browser.delete_file(link, path).await
             };
             done.map_err(|error| error.to_string())
         }

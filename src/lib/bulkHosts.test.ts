@@ -256,6 +256,25 @@ describe("connecting to a selection", () => {
     expect(inventory.dialog).toBeNull();
   });
 
+  // #494: the plan waits for the edits made before it. What the user opened
+  // meanwhile stays, and its next key says yes to nothing.
+  test("a question that comes late replaces no dialog opened meanwhile", async () => {
+    const plan = pending<unknown>();
+    shell.answer("hosts_connect_plan", () => plan.promise);
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    const newHost = { title: "New host", fields: [], confirm: "Add" };
+    inventory.dialog = { ...newHost, onconfirm: async () => null };
+
+    plan.resolve({ ...PLAN, production: ["Madrid/r1.yaml"] });
+    await settle();
+    expect(inventory.dialog?.title).toBe("New host");
+    expect(opened).toEqual([]);
+    expect(inventory.editError).toContain("Nothing was connected");
+  });
+
   test("asks again when production hosts are among them, naming them", async () => {
     shell.answer("hosts_connect_plan", () => ({
       ...PLAN,
@@ -650,6 +669,29 @@ describe("deleting a folder (#516)", () => {
     expect(shell.called("folder_delete")[2].args.deletion).toEqual({
       withContents: { files: 3, hosts: 3, unreadHosts: 0, seen: 7 },
     });
+  });
+
+  test("says so when the dialog was closed before that was answered (#494)", async () => {
+    let files = 1;
+    shell.answer("folder_delete", () => ({
+      kind: "needsConfirmation",
+      contents: { files, hosts: files, unreadHosts: 0, seen: 7 },
+      holds: files === 1 ? "1 host" : `${files} hosts`,
+    }));
+    show();
+    rightClick('[data-item="folder"][data-path="Paris"]');
+    choose("delete");
+    await settle();
+    files = 3;
+    const answered = dialog()!.onconfirm({});
+    inventory.dialog = null;
+    expect(await answered).toBeNull();
+    await new Promise((done) => setTimeout(done, 1));
+    expect(inventory.dialog).toBeNull();
+    expect(inventory.editError).toBe(
+      "Paris was not deleted: it now holds 3 hosts. Delete it again to say that everything in it may go.",
+    );
+    inventory.editError = null;
   });
 
   test("an empty one goes without a question", async () => {

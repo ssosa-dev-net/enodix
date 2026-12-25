@@ -5,7 +5,7 @@
 //! closed when its tab closes (`host_forwards_close`), and all are closed
 //! with the main window, the only one that shows the tab.
 
-use enodix_core::credentials::AddressChange;
+use enodix_core::credentials::{AddressChange, ProfileError, Profiles};
 use enodix_core::session::{
     ForwardConnectionEvent, ForwardConnectionId, ForwardConnections, ForwardStatus,
     HostKeyDecision, HostWay, QuestionId, RemoteForwardDecision, TypedLogin,
@@ -27,7 +27,7 @@ pub(super) struct ForwardTabs {
 /// open, none of them open yet: empty when it has none. Refused, saying
 /// why, for a host not reached over SSH.
 #[tauri::command]
-pub(super) fn host_forwards_planned(
+pub(super) async fn host_forwards_planned(
     shell: State<'_, Shell>,
     tabs: State<'_, ForwardTabs>,
     workspace: MadeFor,
@@ -70,7 +70,12 @@ pub(super) async fn host_forwards_open(
         credentials.map(|Prompted { username, password }| TypedLogin { username, password });
     // A lock while the login is read keeps nothing of it (#96).
     let as_of = tabs.connections.locks();
-    let (session, forwards) = with_profiles_of(&shell, &workspace, |profiles| {
+    // Held until the connection is there, so that a rename finds it, and no
+    // change of its login comes in between.
+    let guard = shell.hold_workspace();
+    let open = workspace.among(guard.as_ref()).map_err(String::from)?;
+    let profiles = shell.profiles(open);
+    let worked_out = |profiles: &Profiles<'_>| {
         profiles.forwards_refusal(&host)?;
         let again = before.filter(|_| typed.is_none()).and_then(|before| {
             let confirmed = confirmed.as_deref().unwrap_or_default();
@@ -87,11 +92,14 @@ pub(super) async fn host_forwards_open(
             .map(|host| host.port_forwards())
             .unwrap_or_default();
         Ok(Ok((session, forwards)))
-    })??;
+    };
+    let (session, forwards) =
+        worked_out(&profiles).map_err(|error: ProfileError| error.to_string())??;
     let (id, mut events) = tabs
         .connections
         .open(session, forwards, as_of, before)
         .map_err(|error| error.to_string())?;
+    drop(guard);
     tauri::async_runtime::spawn(async move {
         while let Some(event) = events.recv().await {
             if on_event.send(event).is_err() {

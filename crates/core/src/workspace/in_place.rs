@@ -30,10 +30,10 @@ use std::ops::Range;
 use serde_norway::{Mapping, Value};
 
 use super::written::{self, scalar_text};
-use super::TAGS;
+use super::{depth, TAGS};
 use outline::{line_text_end, Kind, Node, Outline, Style};
 
-mod outline;
+pub(super) mod outline;
 
 /// A byte order mark, which some Windows editors write.
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -103,6 +103,11 @@ pub(super) fn rewrite(text: &str, wanted: &Mapping) -> Result<Rewrite, String> {
             let new = written::to_text(wanted)
                 .map_err(|error| error.to_string())?
                 .replace('\n', line_end);
+            // What an alias stood for is written out in each place.
+            if depth::nested_deeper_than(&new, depth::MAX_NESTING) {
+                let most = depth::MAX_NESTING;
+                return Err(format!("it would be nested deeper than {most} levels"));
+            }
             (lost(&new), new)
         }
     };

@@ -6,6 +6,7 @@
 mod support;
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::import::nornir::{
     GroupFolder, NornirError, NornirFile, NornirImport, NornirImportError, NornirInventory,
@@ -1551,6 +1552,49 @@ in-group:
     assert_eq!(read(&root, "Empty/napalm-only.yaml"), "address: 10.0.0.4\n");
     // The host's own plugin port is more specific than its group's port.
     assert!(read(&root, "Empty/in-group.yaml").contains("port: 2222"));
+}
+
+#[test]
+fn an_inventory_nested_very_deep_is_refused_at_once() {
+    // The YAML library takes minutes to refuse these (#601).
+    let started = Instant::now();
+    for before in [
+        "a:\n  ",
+        "--- ",
+        "---a: ",
+        "a: it\n  \"s\nb: ",
+        "a: it\n  's\nb: ",
+        "a: |1\n  \"\nb: ",
+        "a: b #\"\nc: ",
+        "a: b\rc: ",
+        "? - ",
+    ] {
+        let deep = format!("{before}{}", "{a: ".repeat(60_000));
+        for error in [
+            NornirInventory::parse(&deep, None, None).unwrap_err(),
+            NornirInventory::parse("r1:\n", Some(&deep), None).unwrap_err(),
+            NornirInventory::parse("r1:\n", None, Some(&deep)).unwrap_err(),
+            NornirInventory::parse_ansible(&deep).unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("nested deeper"),
+                "{before:?}: {error}"
+            );
+        }
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// As deep as the YAML library reads, and no less.
+#[test]
+fn an_inventory_may_be_nested_as_deep_as_the_library_reads() {
+    let nested = |levels: usize| format!("r1: {}{}", "{a: ".repeat(levels), "}".repeat(levels));
+    // The file's own mapping is one more.
+    let inventory = NornirInventory::parse(&nested(127), None, None);
+    assert!(inventory.is_ok(), "{inventory:?}");
+    let error = NornirInventory::parse(&nested(128), None, None).unwrap_err();
+    assert!(error.to_string().contains("nested deeper"), "{error}");
 }
 
 #[test]

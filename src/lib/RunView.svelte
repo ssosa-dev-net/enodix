@@ -68,7 +68,12 @@
 
   /** The host whose output is shown. */
   let host = $state<string | null>(null);
-  let output = $state("");
+  /** The output read last, and what of. */
+  let read = $state.raw({ run: "", host: "", text: "" });
+  /** The shown host's; null while it is read. */
+  const output = $derived(
+    read.run === selected && read.host === host ? read.text : null,
+  );
   let query = $state("");
   let hits = $state<SearchHit[] | null>(null);
   /** The two outputs to compare: a host of this run, and "<run>|<host>" (neither can hold a "|"). */
@@ -150,20 +155,22 @@
     const id = selected;
     const shown = host;
     const job = live;
-    if (!id || !shown) {
-      output = "";
-      return;
-    }
+    if (!id || !shown) return;
     if (job && !job.finished) {
-      output = job.outputs[shown] ?? "";
+      read = { run: id, host: shown, text: job.outputs[shown] ?? "" };
       return;
     }
     void liveJobs.revision;
+    const isShown = () => selected === id && host === shown;
     runOutput(workspace, { run: id, host: shown }).then(
       (text) => {
-        if (selected === id && host === shown) output = text;
+        if (isShown()) read = { run: id, host: shown, text };
       },
-      (reason) => (error = String(reason)),
+      (reason) => {
+        if (!isShown()) return;
+        read = { run: id, host: shown, text: "" };
+        error = String(reason);
+      },
     );
   });
 
@@ -261,7 +268,9 @@
     const id = selected;
     if (!id) return;
     return attempt(async () => {
-      hits = query.trim() ? await searchRun(workspace, id, query) : null;
+      const found = query.trim() ? await searchRun(workspace, id, query) : null;
+      // Another run is shown by now.
+      if (selected === id) hits = found;
     });
   }
 
@@ -298,11 +307,12 @@
     const [otherRun, otherHost] = compareNew.split("|");
     const id = run.id;
     return attempt(async () => {
-      diff = await compareOutputs(
+      const lines = await compareOutputs(
         workspace,
         { run: id, host: compareOld },
         { run: otherRun, host: otherHost },
       );
+      if (selected === id) diff = lines;
     });
   }
 
@@ -651,7 +661,12 @@
         {/each}
       </div>
 
-      <pre class="output" data-run-output={host ?? ""}>{output}</pre>
+      <pre
+        class="output"
+        data-run-output={host ?? ""}>{#if host && output === null}<span
+            class="note"
+            data-run-reading>Reading the output…</span
+          >{:else}{output ?? ""}{/if}</pre>
 
       <form
         class="row"

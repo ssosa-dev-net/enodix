@@ -56,6 +56,8 @@ mod buttons;
 pub(crate) mod depth;
 mod discard;
 mod filters;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 mod highlights;
 mod identity;
 pub(crate) mod import;
@@ -2361,11 +2363,24 @@ impl Workspace {
     /// a save made while the owner loads the workspace without holding it
     /// cannot leave those changes out (#146).
     pub fn note_changes(&mut self, changed: &[String]) -> bool {
-        if !self.outside_pending && self.agrees_with_disk(changed) {
+        if self.has_read(changed) {
             return false;
         }
-        self.outside_pending = true;
+        self.expect_reload();
         true
+    }
+
+    /// Whether a batch of changes needs no reading, as
+    /// [`Self::note_changes`] says it, noting nothing: for an owner that
+    /// must copy the workspace to change it (#494).
+    pub fn has_read(&self, changed: &[String]) -> bool {
+        !self.outside_pending && self.agrees_with_disk(changed)
+    }
+
+    /// Notes changes from outside that [`Self::has_read`] says are not read
+    /// yet.
+    pub fn expect_reload(&mut self) {
+        self.outside_pending = true;
     }
 
     /// Whether changes from outside were noted ([`Self::note_changes`]) and

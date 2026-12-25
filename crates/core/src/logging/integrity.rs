@@ -8,10 +8,10 @@
 //! written to it), logs moved with their host, the keep-for-days setting
 //! deleted one; and what [`super::actions`] hands in: a job run began, one of
 //! its hosts ended, it ended, it was deleted, a snippet's steps, a paste, a
-//! script's lines, an approval. Each line holds the SHA-256 of the line before
-//! it, and the
-//! first line of a day that of the last line of the day before, so a line
-//! that was changed, removed or put in shows ([`super::check`]).
+//! script's lines, an approval, a backup made on login, a file changed on a
+//! device. Each line holds the SHA-256 of the line before it, and the first
+//! line of a day that of the last line of the day before, so a line that was
+//! changed, removed or put in shows ([`super::check`]).
 //!
 //! **What it proves, and what it does not.** The chain is not signed: there
 //! is no secret in it, and whoever can write the log folder can change a log
@@ -244,12 +244,83 @@ pub(crate) enum Entry {
     /// An approval kept on this computer was given, or taken back.
     Approval {
         given: bool,
+        /// It was given for the session that asked only, and is kept nowhere.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
         approval: ApprovalKind,
         by: By,
         /// What it covers, but for what can hold a secret
         /// ([`crate::approvals`]).
         covers: serde_json::Map<String, serde_json::Value>,
     },
+    /// The config backup made as the user logged in to a host (#616). Why one
+    /// failed is not in it, as for a job's host.
+    LoginBackup {
+        by: By,
+        device: Device,
+        result: JobResult,
+        /// When it began.
+        started: String,
+        /// The lines it was to be sent, with secrets hidden, as SHA-256
+        /// ([`Entry::JobHost`]); `None` for one that got no channel, and so was
+        /// sent none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_digest: Option<String>,
+    },
+    /// Something was changed on a device from the Files tab (#616), or was
+    /// begun to be: `failed` if it may have come only halfway, or the device
+    /// did not say. It is written once that ended; what the device refused is
+    /// not there, unless that may have left something (a file over SCP, or one
+    /// whose bytes had begun to go).
+    FileChange {
+        change: FileChangeKind,
+        by: By,
+        device: Device,
+        /// Of the file or folder on the device.
+        path: String,
+        /// For one that was renamed: the path it was given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        /// For new permissions: those, as `ls -l` in octal ("0644").
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        /// How long the file is that was sent whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        /// Of an uploaded file that was sent whole. Not of one saved in the
+        /// editor: a short text typed there could be guessed from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        result: JobResult,
+    },
+}
+
+/// A device that something was done on, as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Device {
+    /// The id of its host's workspace, or, for one without an id, `path:` and
+    /// its folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace: Option<String>,
+    /// Its host's id.
+    pub(crate) host: String,
+    pub(crate) address: String,
+    pub(crate) port: u16,
+}
+
+/// What an [`Entry::FileChange`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FileChangeKind {
+    /// A file was sent to it.
+    Upload,
+    /// A file was saved on it in the editor.
+    Edit,
+    Delete,
+    Rename,
+    NewFolder,
+    Permissions,
 }
 
 /// Who did it, as [`crate::job::results::Operator`] has it.
@@ -333,7 +404,9 @@ impl Entry {
             | Self::JobNotRun { .. }
             | Self::RunDeleted { .. }
             | Self::Action { .. }
-            | Self::Approval { .. } => (&[][..], None, None),
+            | Self::Approval { .. }
+            | Self::LoginBackup { .. }
+            | Self::FileChange { .. } => (&[][..], None, None),
         };
         some.iter().chain(one).chain(other).map(String::as_str)
     }
@@ -395,6 +468,13 @@ impl Event {
             Self::Noted { note, .. } => note.as_ref(),
             _ => None,
         }
+    }
+
+    /// The note of one that is tried for the last time, for a log folder that
+    /// is not the one of now.
+    fn last_elsewhere(&self) -> Option<&NoteFile> {
+        self.note()
+            .filter(|note| note.last_try && self.is_elsewhere())
     }
 }
 
@@ -921,12 +1001,39 @@ impl Recorder {
         if !can || self.root.join(RECORD_FOLDER).is_dir() {
             return false;
         }
+        self.give_up_last();
         let mut waiting = self.lock();
         waiting.events.retain(|(_, event)| !event.is_elsewhere());
         *unsure = None;
         drop(waiting);
         self.changed.notify_all();
         true
+    }
+
+    /// Lets go of what was tried for the last time for a log folder of before,
+    /// with its notes: they would wait for good. Not while the lines of a
+    /// failed write are unsure: those are counted by their place among the
+    /// events.
+    fn give_up_last(&self) {
+        let last: Vec<NoteFile> = {
+            let waiting = self.lock();
+            let events = waiting.events.iter();
+            let last = events.filter_map(|(_, event)| event.last_elsewhere());
+            last.cloned().collect()
+        };
+        if last.is_empty() {
+            return;
+        }
+        // It is as good as told. Not under the lock: the notes are files.
+        for note in &last {
+            note.recorded(&self.root);
+        }
+        let gone = |event: &Event| {
+            let note = event.last_elsewhere();
+            note.is_some_and(|note| last.iter().any(|last| last.file == note.file))
+        };
+        self.lock().events.retain(|(_, event)| !gone(event));
+        self.changed.notify_all();
     }
 
     fn run(&self) {
@@ -955,9 +1062,11 @@ impl Recorder {
                     .recorded(&self.root, &to.app, &progress.written, of_now);
             }
             let done = events.iter().take(progress.done.events).enumerate();
-            for (_, (_, event)) in done.filter(|(n, _)| !progress.unknown.contains(n)) {
+            for (n, (_, event)) in done {
                 if let Some(note) = event.note() {
-                    note.recorded(&self.root);
+                    if note.last_try || !progress.unknown.contains(&n) {
+                        note.recorded(&self.root);
+                    }
                 }
             }
             {
@@ -982,6 +1091,10 @@ impl Recorder {
                         waiting.problem = Some(error.to_string());
                         waiting.failures += 1;
                         waiting.hurry = false;
+                    }
+                    // Another copy of the app is no reason to give up.
+                    if unsure.is_none() && error.kind() != io::ErrorKind::WouldBlock {
+                        self.give_up_last();
                     }
                     self.changed.notify_all();
                     self.pause(pause);
@@ -1076,8 +1189,12 @@ impl Recorder {
             let mut lines = std::mem::take(&mut tried.lines);
             lines.truncate(there);
             let record = std::mem::take(&mut tried.record);
+            let unknown = std::mem::take(&mut tried.unknown);
             *unsure = None;
             if there > 0 {
+                // What is there was made without these, whatever can be said
+                // of them by now.
+                progress.unknown = unknown;
                 // The rest with the next batch.
                 progress.add(&record, lines);
                 return Ok(());
@@ -1245,6 +1362,8 @@ struct Unsure {
     /// Where in it they were to go.
     at: u64,
     lines: Vec<Added>,
+    /// [`Progress::unknown`] as the lines were made.
+    unknown: BTreeSet<usize>,
 }
 
 impl Unsure {
@@ -1594,14 +1713,18 @@ impl OpenRecord {
             .and_then(|()| self.file.sync_data());
         if let Err(error) = written {
             let _ = self.file.set_len(self.end);
+            // What is done already is not in the next batch.
+            let done = progress.done.events;
             for line in &mut lines {
-                // What is done already is not in the next batch.
-                line.done.events = line.done.events.saturating_sub(progress.done.events);
+                line.done.events = line.done.events.saturating_sub(done);
             }
+            let unknown = progress.unknown.iter();
+            let unknown = unknown.filter_map(|n| n.checked_sub(done)).collect();
             *unsure = Some(Unsure {
                 record: self.name.clone(),
                 at: self.end,
                 lines,
+                unknown,
             });
             return Err(error);
         }
@@ -1637,6 +1760,78 @@ mod tests {
         let check = super::super::check_logs(temp.path(), None).unwrap();
         assert!(check.passed, "{check:?}");
         assert_eq!((check.unchanged, check.unfinished.len()), (1, 0));
+    }
+
+    /// A share can take the lines of a write and fail it all the same. Of a
+    /// deleted run that was left out of them, as nothing could be said of it
+    /// then, the record was told nothing: its note must stay.
+    #[test]
+    fn what_a_failed_write_left_out_is_not_told_when_its_lines_are_there() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let folder = temp.path().join(RECORD_FOLDER);
+        crate::private::make_folders(&folder).unwrap();
+        let by: By = crate::job::results::Operator::here("1.2.3").into();
+        let action = |what: &str| {
+            Event::Entry(Entry::Action {
+                action: ActionKind::Steps,
+                by: by.clone(),
+                what: what.to_owned(),
+                sessions: Vec::new(),
+                digest: None,
+            })
+        };
+        let deleted = Event::Noted {
+            entry: Entry::RunDeleted {
+                id: Some("one".into()),
+                run: "lab/2026-01-01_000000".into(),
+                by: by.clone(),
+                why: WhyDeleted::User,
+                after_days: None,
+                description: None,
+            },
+            note: None,
+            if_known: true,
+            elsewhere: false,
+        };
+        let now = chrono::Local::now();
+        let events = [
+            (now, action("first")),
+            (now, deleted),
+            (now, action("last")),
+        ];
+
+        // Two of the three got into the lines of a batch, whose write says that
+        // it failed.
+        let earlier = || (now, Vec::new());
+        let day = now.format("%Y-%m-%d").to_string();
+        let mut open = OpenRecord::begin(&folder, &day, now, None, &earlier).unwrap();
+        for n in [0, 2] {
+            let Event::Entry(entry) = &events[n].1 else {
+                unreachable!()
+            };
+            let when_in = Done {
+                events: n + 1,
+                lost: 0,
+            };
+            open.push(now, entry.clone(), when_in);
+        }
+        let texts: Vec<_> = open.lines.iter().map(|line| line.text.clone()).collect();
+        let path = folder.join(&open.name);
+        open.file = File::open(&path).unwrap();
+        let mut progress = Progress::default();
+        progress.unknown.insert(1);
+        let mut unsure = None;
+        assert!(open.write(&mut progress, &mut unsure).is_err());
+        assert_eq!(progress.done.events, 0);
+        fs::write(&path, texts.join("\n") + "\n").unwrap();
+
+        let recorder = recorder(temp.path());
+        let mut progress = Progress::default();
+        recorder
+            .append(&events, 0, &mut unsure, &mut progress)
+            .unwrap();
+        assert_eq!(progress.done.events, 3);
+        assert_eq!(progress.unknown, BTreeSet::from([1]));
     }
 
     #[test]

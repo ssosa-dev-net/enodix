@@ -5,6 +5,8 @@
 mod support;
 
 use std::fs;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -625,6 +627,61 @@ fn damaged_runs_are_listed_apart_and_bad_names_are_refused() {
     }
     assert!(runs.delete(ws, &format!("../{ws}")).is_err());
     assert!(runs.root().join(ws).is_dir());
+}
+
+/// The folder a run is copied to can be on a slow disk (#494): here the copy
+/// waits at a file that says nothing until the test lets it.
+#[cfg(unix)]
+#[test]
+fn a_run_being_copied_holds_up_no_other_and_is_not_deleted() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _store, planned) = site(&temp);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let ws = id(&workspace);
+    let mut kept = runs.begin(ws, &folder("Site"), &planned).unwrap();
+    record_finished(&mut kept, &planned, &["one\n", "two\n"]);
+    let kept = kept.id().to_string();
+    let chosen = temp.path().join("chosen");
+    fs::create_dir(&chosen).unwrap();
+    let slow = runs.root().join(ws).join(&kept).join("output/Site/r1.txt");
+    fs::remove_file(&slow).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&slow).status();
+    assert!(made.unwrap().success());
+
+    let copying = std::thread::spawn({
+        let (runs, ws, kept, chosen) = (runs.clone(), ws.to_string(), kept.clone(), chosen.clone());
+        move || runs.export(&ws, &kept, &chosen)
+    });
+    let until = Instant::now() + Duration::from_secs(20);
+    while !chosen.join(&kept).exists() {
+        assert!(Instant::now() < until, "the copy does not begin");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The next job starts, and is asked about, meanwhile.
+    let (started, start) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let (runs, ws, planned) = (runs.clone(), ws.to_string(), planned.clone());
+        move || {
+            let next = runs.begin(&ws, &folder("Site"), &planned).unwrap();
+            let running = runs.running(&ws);
+            let _ = started.send((next.id().to_string(), running));
+        }
+    });
+    let (next, running) = start
+        .recv_timeout(Duration::from_secs(20))
+        .expect("a job starts while a run is copied");
+    assert_eq!(running, [next]);
+    assert!(matches!(
+        runs.delete(ws, &kept),
+        Err(ResultsError::BeingCopied(_))
+    ));
+    assert!(runs.root().join(ws).join(&kept).join(RUN_FILE).is_file());
+
+    // It is no file that can be copied: nothing is left of half a copy.
+    drop(fs::OpenOptions::new().write(true).open(&slow).unwrap());
+    copying.join().unwrap().unwrap_err();
+    assert!(!chosen.join(&kept).exists());
+    runs.delete(ws, &kept).unwrap();
 }
 
 #[test]

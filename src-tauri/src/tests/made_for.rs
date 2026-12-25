@@ -17,6 +17,7 @@ use syn::{Attribute, FnArg, Item, Signature, Type};
 use tempfile::TempDir;
 
 use super::app::TestApp;
+use super::layouts::read_and_restore;
 use super::workspace_lock::shell_sources;
 
 /// The types of what is not said by the interface, or cannot name anything
@@ -596,10 +597,7 @@ fn a_closed_tab_of_another_workspace_is_neither_connected_nor_kept_for_this_one(
     };
     open_tab(&twins.left, "of the workspace left");
     app.call("layout_save_named", json!({ "name": "One" }));
-    let restored = app.call(
-        "layout_restore",
-        json!({ "source": { "kind": "named", "name": "One" } }),
-    );
+    let restored = read_and_restore(app, json!({ "kind": "named", "name": "One" }));
     let tab = restored["tabs"][0]["tab"].clone();
     app.open_workspace(Path::new(&twins.open));
 
@@ -614,10 +612,7 @@ fn a_closed_tab_of_another_workspace_is_neither_connected_nor_kept_for_this_one(
     // What this workspace keeps of the window has only its own tab.
     open_tab(&twins.open, "of the open one");
     app.call("layout_save_named", json!({ "name": "Two" }));
-    let kept = app.call(
-        "layout_restore",
-        json!({ "source": { "kind": "named", "name": "Two" } }),
-    );
+    let kept = read_and_restore(app, json!({ "kind": "named", "name": "Two" }));
     let names: Vec<_> = kept["tabs"]
         .as_array()
         .unwrap()

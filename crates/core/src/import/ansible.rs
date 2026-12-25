@@ -24,8 +24,9 @@ use std::path::Path;
 
 use serde_norway::{Mapping, Value};
 
-use super::nornir::{mapping, scalar_text, Entry, NornirError, NornirFile, NornirInventory};
-use crate::workspace::written;
+use super::nornir::{
+    mapping, scalar_text, yaml_value, Entry, NornirError, NornirFile, NornirInventory,
+};
 
 /// The most hosts one range makes, and the deepest `children` followed.
 const MAX_RANGE: usize = 4096;
@@ -55,10 +56,8 @@ impl NornirInventory {
     /// Reads the text of an Ansible inventory, YAML or INI.
     pub fn parse_ansible(text: &str) -> Result<Self, NornirError> {
         let text = text.trim_start_matches('\u{FEFF}');
-        let parsed = matches!(
-            written::parse(text),
-            Ok(Value::Mapping(_)) | Ok(Value::Null)
-        ) && !text.trim_start().starts_with('[');
+        let parsed = matches!(yaml_value(text), Ok(Value::Mapping(_)) | Ok(Value::Null))
+            && !text.trim_start().starts_with('[');
         // Text that is not YAML is read as INI only when it looks like INI;
         // else the YAML error is the answer.
         if !parsed && !looks_like_ini(text) {

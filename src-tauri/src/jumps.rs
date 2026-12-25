@@ -80,7 +80,8 @@ pub(super) fn tunnel_planner(app: &AppHandle, root: String) -> TunnelPlanner {
     TunnelPlanner::new(move |asked| {
         let shell = app.state::<Shell>();
         let known_hosts = app.state::<SessionManager>().known_hosts();
-        let guard = shell.workspace();
+        // Held: no change of a login comes in between.
+        let guard = shell.hold_workspace();
         let workspace = guard
             .as_ref()
             .filter(|workspace| workspace.root().display().to_string() == root)
@@ -198,7 +199,7 @@ pub(super) async fn job_jumps_log_in(
         // Its tasks run on the app's runtime.
         let _entered = tauri::async_runtime::handle().inner().enter();
         let login = {
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let workspace = guard.as_ref().ok_or("no workspace is open")?;
             let profiles = shell.profiles(workspace);
             shown

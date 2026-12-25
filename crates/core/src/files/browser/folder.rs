@@ -632,7 +632,7 @@ impl FileBrowsers {
                         }
                     }
                     let made = match &browser {
-                        Some(browser) => make_remote(&browser.sftp, &folder.remote).await,
+                        Some(browser) => make_remote(browser, &folder.remote).await,
                         None => Err("not connected".to_owned()),
                     };
                     if let Err(reason) = made {
@@ -884,10 +884,10 @@ pub(super) async fn make_local(path: &Path) -> Result<(), String> {
 
 /// Makes the folder `path` on the device; one that is already a folder is
 /// fine.
-pub(super) async fn make_remote(sftp: &crate::files::sftp::Sftp, path: &str) -> Result<(), String> {
-    match sftp.make_folder(path).await {
+pub(super) async fn make_remote(browser: &super::Browser, path: &str) -> Result<(), String> {
+    match browser.make_folder(path).await {
         Ok(()) => Ok(()),
-        Err(FileError::AlreadyExists { .. }) => match sftp.stat(path).await {
+        Err(FileError::AlreadyExists { .. }) => match browser.sftp.stat(path).await {
             Ok(entry) if entry.kind == EntryKind::Folder => Ok(()),
             _ => Err(format!("{path} is there and is not a folder")),
         },

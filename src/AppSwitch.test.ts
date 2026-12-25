@@ -15,6 +15,7 @@ import { deleteSnippet } from "./lib/workspace";
 import {
   opened,
   fakeShell,
+  pending,
   sessionEvents,
   settle,
   type FakeShell,
@@ -281,6 +282,26 @@ test("a host asked about before the switch gets no login form after it", async (
   );
 });
 
+// #494: the list still shows the old name while the rename is written.
+test("a host renamed while its login was asked for gets no login form", async () => {
+  await start();
+  let refuse!: (error: string) => void;
+  shell.answer("host_login", () => new Promise((_, no) => (refuse = no)));
+  find(`[data-item="host"][data-path="${HOST}"]`)!.dispatchEvent(
+    new MouseEvent("dblclick", { bubbles: true }),
+  );
+  await settled();
+  setWorkspace(workspaceView(A, [{ id: "edge-sw1.yaml", name: "edge-sw1" }]));
+  refuse(`${HOST} not found`);
+  await settled();
+
+  expect(document.body.textContent).not.toContain("SSH to ");
+  expect(document.body.textContent).toContain(
+    "core-sw1 was renamed, moved or deleted meanwhile.",
+  );
+  inventory.editError = null;
+});
+
 test("a login form that opens during the switch closes with it", async () => {
   await startRestored();
   let login!: (login: unknown) => void;
@@ -359,7 +380,8 @@ test("nor does one asked before the switch and answered after it", async () => {
   );
 });
 
-test("the question about a snippet closes with its workspace, the session stays", async () => {
+/** A session whose snippet asks for its variable; what the session gets. */
+async function askedForVlan() {
   const snippet = {
     name: "Show VLAN",
     group: null,
@@ -382,10 +404,16 @@ test("the question about a snippet closes with its workspace, the session stays"
   await shell.emit("main-window-request", asked(A, "systemSsh"));
   await settled();
   const [open] = shell.called("session_open");
-  sessionEvents(open.args as unknown as SessionChannels).connected();
+  const events = sessionEvents(open.args as unknown as SessionChannels);
+  events.connected();
   await settled();
   await click('[data-snippet="Show VLAN"]');
   expect(find("[data-snippet-variables]")).not.toBeNull();
+  return events;
+}
+
+test("the question about a snippet closes with its workspace, the session stays", async () => {
+  await askedForVlan();
 
   await switchToB();
 
@@ -395,6 +423,32 @@ test("the question about a snippet closes with its workspace, the session stays"
   );
   expect(find('[data-tab="1"]')).not.toBeNull();
 });
+
+test.each(["cancel", "send"])(
+  "a login question under a snippet's variables has the keyboard after %s (#656)",
+  async (answer) => {
+    const events = await askedForVlan();
+    const vlan = find<HTMLInputElement>("[data-variable=vlan]")!;
+    expect(document.activeElement).toBe(vlan);
+
+    // The session connects again, by itself.
+    events.waiting(null);
+    events.prompt({
+      id: 1,
+      name: "",
+      instructions: "",
+      questions: [{ text: "Password: ", echo: false }],
+    });
+    await settled();
+    const password = find("[data-login-prompt] input");
+    expect(password).not.toBeNull();
+    expect(document.activeElement).toBe(vlan);
+
+    await click(`[data-snippet-variables-${answer}]`);
+    expect(find("[data-snippet-variables]")).toBeNull();
+    expect(document.activeElement).toBe(password);
+  },
+);
 
 test("the question about lost comments closes with its workspace, and nothing is saved", async () => {
   await start("hosts");
@@ -493,6 +547,29 @@ test("the jump host picked for a quick connection goes with its workspace", asyn
   expect(notice()).toContain(
     "Closed with the workspace site-a: the jump host core-sw1 in Quick connect.",
   );
+});
+
+test("of two folders chosen, the one chosen last is opened", async () => {
+  // The first is on a server that takes its time to say what it holds.
+  const looked = pending<string>();
+  shell.answer("workspace_restore", () => null);
+  shell.answer("workspaces_list", () => [
+    { path: A, name: "site-a", open: false, available: true },
+    { path: B, name: "site-b", open: false, available: true },
+  ]);
+  shell.answer("workspace_folder_kind", ({ path }) =>
+    path === A ? looked.promise : "workspace",
+  );
+  await start();
+  await click(`[data-welcome-workspace="${A}"]`);
+
+  await switchToB();
+  expect(inventory.workspace?.root).toBe(B);
+
+  looked.resolve("other");
+  await settled();
+  expect(find("[data-confirm-open-folder]")).toBeNull();
+  expect(shell.called("workspace_open")).toHaveLength(1);
 });
 
 test("a switch that closes nothing says nothing", async () => {

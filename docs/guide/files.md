@@ -83,7 +83,8 @@ hidden files included, each with its size, time and permissions.
   as nobody can say whether the file changed. When a changed file can also
   only be written directly, each question comes once. A file opened through
   a link is written where the link leads, and the link stays; an SFTP device
-  that does not say where it leads is asked about with **Write directly**.
+  that does not say where it leads, or that takes no new file from your login
+  in that folder, is asked about with **Write directly**.
   On a device that passes a link off as a plain file, the link is replaced.
   A production host asks
   before every Save. A permission denied or a full disk shows in the editor
@@ -414,8 +415,19 @@ direction, name, progress and speed.
   deleted afterwards, the transfer says it is kept under its other name.
 - The replacing file keeps the old file's permissions (a script stays
   executable, a private file stays private), but not its owner: a login
-  that is not root cannot give a file away. A symbolic link at the name is
-  replaced by the file, not written through.
+  that is not root cannot give a file away.
+- A symbolic link at the name stays, and the file it leads to is replaced
+  the same way; the hidden copy is then in that file's folder. A link whose
+  file is gone gets it back where the link leads, if that folder is there. If
+  the link is turned to something else during the upload, the upload fails and
+  replaces nothing. A link to something that is not a file (`/dev/null`)
+  fails the upload before a byte is sent. If the device does not say where
+  the link leads, or its folder takes no new file from your login, the file
+  behind the link can only be written in place: the transfer fails before a
+  byte is sent, the Files tab offers **Overwrite in place**, and a file job
+  does it when its **overwrite** box is ticked. A device that passes a link
+  off as a plain file has the link replaced, as nothing shows that it is one.
+  **Synchronise** leaves links alone.
 - A device that cannot rename at all (rare) can only overwrite a file in
   place, and a failure part-way then leaves a partial file where the old
   one was. The app finds this out before it sends a byte: the transfer
@@ -956,6 +968,9 @@ Which device platforms and versions this was tried on is in the
 - A file job's kept run holds the file's name, size and hashes and each
   host's outcome, as plain files beside the other job results. It does not
   hold the file.
+- What the Files tab changes on a device is in the record beside the session
+  logs: which file on which host, and how it ended, never what is in it
+  ([what is in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 - Host keys are checked as for a terminal. A job never trusts a key: a
   host whose key is not trusted yet fails until you connect to it once.
 
