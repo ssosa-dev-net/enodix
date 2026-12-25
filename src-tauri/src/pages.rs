@@ -7,7 +7,7 @@
 use tauri::webview::NewWindowResponse;
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
-use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME, WEBVIEW_ARGUMENTS};
+use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME};
 
 /// WebKitGTK's page about its own graphics, which the Linux desktop check
 /// (`scripts/linux-desktop-check.mjs`) reads in a run started with `--smoke`.
@@ -24,12 +24,38 @@ pub(crate) fn window(
 ) -> WebviewWindowBuilder<'_, Runtime, AppHandle> {
     let own = own_address(app);
     let smoke = app.state::<TestRun>().smoke;
-    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
-        .additional_browser_args(WEBVIEW_ARGUMENTS)
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
         .use_https_scheme(HTTPS_SCHEME)
         .general_autofill_enabled(false)
         .on_navigation(move |to| may_go(&own, to, smoke))
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // What the engine is started with (#447). A window without it would be
+    // started otherwise than the others, which the engine refuses.
+    #[cfg(all(windows, not(test)))]
+    if let Some(environment) = crate::engine::environment(app) {
+        return window.with_environment(environment);
+    }
+    window
+}
+
+/// What each window gets as soon as its webview is there, whoever builds it:
+/// on Windows, the browser's own keys off, F5 and Ctrl+R above all (#543).
+/// They stay under `tauri dev`, to load a changed page anew.
+pub(crate) fn as_opened() -> tauri::plugin::TauriPlugin<Runtime> {
+    tauri::plugin::Builder::new("pages")
+        .on_webview_ready(|webview| {
+            #[cfg(all(windows, not(test)))]
+            if !tauri::is_dev() {
+                let _ = webview.with_webview(|platform| {
+                    if let Err(error) = crate::engine::keys_to_the_page(&platform) {
+                        eprintln!("the web engine keeps its own keys: {error}");
+                    }
+                });
+            }
+            #[cfg(not(all(windows, not(test))))]
+            let _ = webview;
+        })
+        .build()
 }
 
 /// Where the app's pages are: the address Tauri gives them, or the

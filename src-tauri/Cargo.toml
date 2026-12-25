@@ -59,9 +59,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 # Tauri's webview uses.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.39"
+# The types its functions take (#447): the version it uses itself.
+windows-core = "0.62"
 # The computer locking or going to sleep (#96): a hidden window's session
-# and power notifications.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
+# and power notifications. The engine's language and COM (#447).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2.0"

@@ -98,6 +98,10 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
 mod computer_lock;
+// The shell's tests have no webview.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod engine;
 mod files;
 mod forwards;
 mod ftp;
@@ -134,23 +138,6 @@ use runs::delete_old_runs;
 /// What the app takes from its environment and command line (#98): the
 /// core decides which variables a run honours (`enodix_core::launch`).
 use enodix_core::launch::{Launch, CREDENTIAL_STORE_VARIABLE, DATA_DIR_VARIABLE};
-
-/// What every window's WebView2 is started with (#115). wry's own defaults
-/// (no mini menu, no PDF menu, no SmartScreen, sound without a click),
-/// which giving any arguments replaces, and three more: left to itself
-/// WebView2 fetches Edge's configuration from `config.edge.skype.com` (with
-/// a client id, the OS version and the install date), looks the name
-/// `wpad` up for a proxy script and, a minute in, asks
-/// `edge.microsoft.com` for component updates and downloads them. The page
-/// is the app's own and never leaves the computer, so it needs no
-/// background networking, no proxy and no components. The nine features
-/// after wry's three are Edge's sign-in with the Windows account (#135):
-/// on a computer signed in to a Microsoft account the engine's sign-in
-/// library (OneAuth) otherwise fetches that account's profile from
-/// Microsoft's Office servers a few seconds after a start; see
-/// docs/trust.md. Every window must use the same arguments: WebView2
-/// refuses another set for the same data folder.
-pub(crate) const WEBVIEW_ARGUMENTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msOneAuthWAM,msForceOneAuthWAM,msOneAuthIDHRD,msLoadOneAuthInBackground,msImplicitSignin,msImplicitSignInNetworkRetry,msM365LinksImplicitSignin,msSeamlessWebToBrowserSignIn,msEnableWebToBrowserSignIn --autoplay-policy=no-user-gesture-required --disable-background-networking --no-proxy-server --disable-component-update";
 
 /// The app's pages and its commands are addressed to the engine as
 /// `https://tauri.localhost` and `https://ipc.localhost`, never `http://`
@@ -6661,7 +6648,8 @@ pub fn run() {
     let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(pages::as_opened());
     if let Some(updater) = updater {
         builder = builder.plugin(updater);
     }
@@ -7302,6 +7290,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let agent = scripts::start(app.handle(), &agent_folder, agent_store, access, activity);
             app.manage(CredentialAgent(agent));
             let title = product_name(app.handle());
+            #[cfg(all(windows, not(test)))]
+            engine::start(app.handle())?;
             let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)
