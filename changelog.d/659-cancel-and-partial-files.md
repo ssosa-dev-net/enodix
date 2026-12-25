@@ -7,4 +7,5 @@ Fixed
 - An SFTP upload that writes over a file in place (a device that cannot rename,
   or **Overwrite in place**) leaves the partial file at its name when it fails
   or is cancelled, as the guide says, and the transfer says so. The app removed
-  it, which left no file there at all [659].
+  it, which left no file there at all. **Synchronise** never copies such a file back
+  from the device, and sends it again [659].

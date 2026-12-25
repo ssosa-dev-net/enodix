@@ -196,7 +196,8 @@ hidden files included, each with its size, time and permissions.
   run (the dialog says so too). A mirror does not depend on it, except for
   the warning about replacing a newer file.
 
-  **Failed uploads.** A file on the device whose upload failed its checksum
+  **Failed uploads.** A file on the device whose upload failed its checksum,
+  or was cut short while it was written over the old one in place,
   is never copied from the device, whatever its time says. A mirror up sends
   it again. Both ways does too, unless the file was written to on the device
   since: then, as in a mirror down or when there is no local file, it is
@@ -433,7 +434,8 @@ direction, name, progress and speed.
   the old one was: the app does not remove it, and the transfer says so. The app finds this out before it sends a byte: the transfer
   fails at once saying so, and the Files tab offers **Overwrite in place**.
   A file job overwrites in place when its **overwrite** box is ticked, and
-  **Synchronise** only a file whose last upload failed its checksum. A new
+  **Synchronise** only a file whose last upload failed its checksum or was cut
+  short in place. A new
   file needs no choice: nothing is there to lose. Over SCP, which cannot
   rename either, an upload always writes to the file's own name, and says
   so; a download over SCP uses a `.part` file like the others.

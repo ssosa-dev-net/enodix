@@ -2520,6 +2520,11 @@ async fn run(
         }
     };
     let outcome = transferring.await;
+    if let Outcome::Failed { partial, .. } | Outcome::Cancelled { partial } = &outcome {
+        if *partial == Partial::RemainsInPlace {
+            link.note_cut_short(remote).await;
+        }
+    }
     match outcome {
         Outcome::Done(done) if transfer.direction == Direction::Upload => {
             let asked = matches!(transfer.check, UploadCheck::Command(_));

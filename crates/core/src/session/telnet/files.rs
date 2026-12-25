@@ -23,6 +23,8 @@ pub(super) struct Files {
     /// When the device must have answered about BINARY, once it was asked for
     /// the transfer that waits to start.
     answer_by: Option<Instant>,
+    /// When the last transfer ended.
+    ended: Option<Instant>,
 }
 
 const NO_TELNET: &str = "this port does not speak telnet, so the file could not pass unchanged: \
@@ -52,6 +54,7 @@ impl Files {
         let written = to_device.idle();
         let line = self.line(telnet, written);
         let step = self.driver.step(written, line, link);
+        self.note_end(&step);
         send(step, telnet, to_device)
     }
 
@@ -112,7 +115,8 @@ impl Files {
     }
 
     /// The session ended for `reason`: so does the transfer ([`Driver::end`]).
-    /// Whether there was one, which the device is told now.
+    /// Whether there was one, which the device is told now, or one ended just
+    /// before, so that what it was told may still be on its way.
     pub(super) fn end(
         &mut self,
         reason: &CloseReason,
@@ -121,12 +125,19 @@ impl Files {
         link: &mut Link,
     ) -> bool {
         let step = self.driver.end(reason, link);
-        let ended = step.ended;
+        self.note_end(&step);
         let leftover = send(step, telnet, to_device);
         if !leftover.is_empty() {
             link.output(leftover);
         }
-        ended
+        self.ended
+            .is_some_and(|at| at.elapsed() < super::CLOSE_FLUSH)
+    }
+
+    fn note_end(&mut self, step: &Step) {
+        if step.ended {
+            self.ended = Some(Instant::now());
+        }
     }
 }
 

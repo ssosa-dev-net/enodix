@@ -1,6 +1,6 @@
 //! The uploads that failed their check on the device (#522), per host and
 //! port: files that are on a device under their own name but did not arrive
-//! as they were sent. Until such a file is sent again or found to be right,
+//! as they were sent, or only in part (#659). Until such a file is sent again or found to be right,
 //! nothing may take it for a good copy: a synchronisation never copies it
 //! back, and a file job never counts it as already there. A file at its own
 //! name whose check is still under way is noted too
@@ -51,7 +51,7 @@ impl FailedUpload {
              device's file may be damaged: it is not copied; compare again when the check is over, \
              or send the file again"
         } else {
-            "its last upload failed its checksum, so the device's file may be damaged: it is not \
+            "its last upload failed its checksum or was cut short, so the device's file may be damaged: it is not \
              copied from the device; send it again, or delete it there"
         }
     }
