@@ -682,7 +682,7 @@ class ProxyTunnels(JumpHostsTest):
                         self.assertIn(reason, str(refused.exception))
         # Put right, it is reached at its own address again.
         self.workspace.write("unread/_folder.yaml", "description: lab\n")
-        inventory = EnodixInventory(str(self.workspace.root), hosts=hosts, tunnels=False).load()
+        inventory = EnodixInventory(str(self.workspace.root), hosts=hosts, credentials=False, tunnels=False).load()
         self.assertEqual(inventory.hosts["unread/r1.yaml"].hostname, "127.0.0.1")
 
     def cut_off(self, host: Any) -> str:
