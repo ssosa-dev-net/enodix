@@ -15,6 +15,7 @@ import { markRawKey } from "./keyBindings";
 import { askForKeys } from "./keys";
 import type { HandedOn } from "./groupPaste";
 import { preferences } from "./preferences.svelte";
+import { testRun } from "./smokeRun";
 import type { PasteSafety } from "./workspace";
 import plans from "../test/paste-plans.json";
 import {
@@ -61,6 +62,8 @@ let planned = 0;
 let clipboard: string;
 
 beforeEach(() => {
+  // The screen is read as the smoke test reads it, from the page's handle.
+  testRun.smoke = true;
   shell = fakeShell();
   // The core takes the yes for a plan it still has (#116).
   shell.answer("paste_approve", () => true);
@@ -1275,6 +1278,17 @@ describe("terminal input faults", () => {
       lines.push(xterm.buffer.active.getLine(i)!.translateToString(true));
     return lines.join("\n");
   };
+
+  test.for([true, false])(
+    "the page has the smoke test's handles only in a test run (%s)",
+    async (smoke) => {
+      testRun.smoke = smoke;
+      await openTab();
+      const terminal = document.querySelector(".terminal")!;
+      for (const handle of ["xterm", "highlights", "input"])
+        expect(handle in terminal, handle).toBe(smoke);
+    },
+  );
 
   test("Alt+click does not move the device's cursor", async () => {
     await openTab();

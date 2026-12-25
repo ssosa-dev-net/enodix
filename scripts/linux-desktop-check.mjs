@@ -457,7 +457,11 @@ async function startApp(env) {
       );
     return call("POST", "/session", {
       capabilities: {
-        alwaysMatch: { "tauri:options": { application: options.app } },
+        // --smoke: only a test run's page has the terminal's handle, which
+        // `screen` reads, and may show webkit://gpu (#493).
+        alwaysMatch: {
+          "tauri:options": { application: options.app, args: ["--smoke"] },
+        },
       },
     });
   });
