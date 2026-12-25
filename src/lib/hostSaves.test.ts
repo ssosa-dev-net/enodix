@@ -6,6 +6,8 @@ import { hostSavesDone, queueSave } from "./hostSaves";
 import { hostLogin } from "./credentials";
 import {
   inventory,
+  remove,
+  removeHostsOf,
   rename,
   renameTo,
   saveHost,
@@ -212,3 +214,30 @@ test("a folder's description is queued with the saves, and says what is on disk"
   expect(await described).toBeInstanceOf(ChangedOnDisk);
   expect(inventory.editError).toBeNull();
 });
+
+// The core deletes only what is as the window showed it (#596).
+test.each([
+  ["host_delete", () => remove({ kind: "host", id: "r1" })],
+  ["hosts_delete", () => removeHostsOf(["r1"])],
+])(
+  "what is deleted right after a change of it is as that left it (%s)",
+  async (command, asks) => {
+    shell.answer(command, () => ({
+      workspace: workspaceView("/ws", [], 9),
+      result: { failed: [] },
+    }));
+    void saveHost(WS, "r1", { address: "10.0.0.2" });
+    await settle();
+    asks();
+    const deleted = inventory.dialog!.onconfirm({});
+    await settle();
+    expect(shell.called(command)).toEqual([]);
+
+    writes[0]!.resolve(saved(0));
+    expect(await deleted).toBeNull();
+    const shown = [shell.called(command)[0]!.args.shown].flat();
+    expect(shown).toEqual([
+      expect.objectContaining({ id: "r1", address: "10.0.0.2" }),
+    ]);
+  },
+);

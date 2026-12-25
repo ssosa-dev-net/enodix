@@ -18,7 +18,7 @@ import {
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
-import { queueSave } from "./hostSaves";
+import { hostSavesDone, queueSave } from "./hostSaves";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -1319,15 +1319,26 @@ function afterDelete(path: string) {
 const WHERE_DELETED_GOES =
   "It goes to the recycle bin where that is possible; otherwise it cannot be brought back.";
 
+/** What `find` gives of the open workspace, to delete it as it was shown;
+ * null: nothing. The user's own saves still on their way count as shown:
+ * they are written before the delete. */
+function asShown<T>(find: (tree: Folder) => T | null): Promise<T> | null {
+  const workspace = workspaceHere();
+  const look = () => {
+    const here = inventory.workspace;
+    if (!here || here.root !== workspace) return null;
+    return $state.snapshot(find(here.tree)) as T | null;
+  };
+  const now = look();
+  return now && hostSavesDone().then(() => look() ?? now);
+}
+
 export function remove(item: Item) {
   const workspace = workspaceHere();
   const name = itemName(item);
-  const tree = inventory.workspace?.tree;
-  if (!tree) return;
   if (item.kind === "host") {
-    const host = api.findHost(tree, item.id);
-    if (!host) return;
-    const shown = $state.snapshot(host);
+    const shown = asShown((tree) => api.findHost(tree, item.id) ?? null);
+    if (!shown) return;
     inventory.dialog = {
       title: "Delete host",
       message: `Delete ${name} and its file ${item.id}? ${WHERE_DELETED_GOES}`,
@@ -1336,31 +1347,33 @@ export function remove(item: Item) {
       danger: true,
       onconfirm: () =>
         inDialogQueued(async () => {
-          apply(await api.deleteHost(workspace, shown));
+          apply(await api.deleteHost(workspace, await shown));
           afterDelete(item.id);
         }),
     };
     return;
   }
-  const folder = api.findFolder(tree, item.path);
-  if (!folder) return;
-  const shown = $state.snapshot(folder);
+  const shown = asShown((tree) => api.findFolder(tree, item.path) ?? null);
+  if (!shown) return;
+  const notDeleted = (holds: string) =>
+    (inventory.editError = `${name} was not deleted: ${holds}. Delete it again to say that everything in it may go.`);
   /** Deletes the folder, or says what it holds and the question to ask
    * first. */
   const deleted = async (
     confirmed: api.FolderContents | null,
   ): Promise<{ holds: string; question: DialogRequest } | null> => {
-    const answer = await api.deleteFolder(workspace, shown, confirmed);
+    const answer = await api.deleteFolder(workspace, await shown, confirmed);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
       afterDelete(item.path);
       return null;
     }
-    const { contents, holds } = answer;
+    const { contents } = answer;
+    const holds = `${confirmed ? "it now holds" : "it holds"} ${answer.holds}`;
     const files = contents.files === 1 ? "1 file" : `${contents.files} files`;
     const question: DialogRequest = {
       title: "Delete folder",
-      message: `${name} ${confirmed ? "changed meanwhile: it now holds" : "holds"} ${holds}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
+      message: `${name} ${confirmed ? `changed meanwhile: ${holds}` : `holds ${answer.holds}`}. Delete the folder and everything in it? ${WHERE_DELETED_GOES}`,
       fields: [],
       confirm: `Delete ${files}`,
       danger: true,
@@ -1369,7 +1382,10 @@ export function remove(item: Item) {
         return inDialogQueued(async () => {
           // It holds something else by now: asked about again.
           const again = await deleted(contents);
-          if (again) thenAsk(asked, again.question);
+          if (!again) return;
+          // Closed before it was answered: said, since they agreed to it.
+          if (inventory.dialog !== asked) notDeleted(again.holds);
+          else thenAsk(asked, again.question);
         });
       },
     };
@@ -1382,11 +1398,8 @@ export function remove(item: Item) {
     if (!left) return;
     // On a slow file server another dialog may be open by now: what is
     // typed there stays.
-    if (inventory.dialog) {
-      inventory.editError = `${name} was not deleted: it holds ${left.holds}. Delete it again to say that everything in it may go.`;
-      return;
-    }
-    inventory.dialog = left.question;
+    if (inventory.dialog) notDeleted(left.holds);
+    else inventory.dialog = left.question;
   });
 }
 
@@ -1667,14 +1680,13 @@ export function moveHostsOf(ids: string[]) {
 export function removeHostsOf(ids: string[]) {
   const workspace = workspaceHere();
   const count = countOf(ids.length);
-  const wanted = new Set(ids);
-  const shown = inventory.workspace
-    ? $state.snapshot(
-        api
-          .allHosts(inventory.workspace.tree)
-          .filter((host) => wanted.has(host.id)),
-      )
-    : [];
+  let listed = new Map<string, Host>();
+  const shown = asShown((tree) => {
+    const before = listed;
+    listed = new Map(api.allHosts(tree).map((host) => [host.id, host]));
+    // One renamed meanwhile is sent as it was: the core says it is gone.
+    return ids.flatMap((id) => listed.get(id) ?? before.get(id) ?? []);
+  });
   inventory.dialog = {
     title: `Delete ${count}`,
     message: `Delete ${count}? Each goes to the recycle bin where that is possible; otherwise it cannot be brought back. Their files:`,
@@ -1684,7 +1696,8 @@ export function removeHostsOf(ids: string[]) {
     danger: true,
     onconfirm: () =>
       inDialogQueued(async () => {
-        const answer = apply(await api.deleteHosts(workspace, shown));
+        const hosts = (await shown) ?? [];
+        const answer = apply(await api.deleteHosts(workspace, hosts));
         clearSelection();
         reportFailures("The files could not be deleted", answer.failed);
       }),
