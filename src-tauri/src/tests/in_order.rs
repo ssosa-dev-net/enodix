@@ -6,9 +6,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+#[cfg(unix)]
+use std::io::Write;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::test::{mock_builder, mock_context, noop_assets};
@@ -60,7 +63,7 @@ fn every_command_run_in_order_is_named_as_what_it_is() {
 }
 
 /// A workspace with one host, opened in the app.
-fn opened() -> (TestApp, PathBuf, TempDir) {
+pub fn opened() -> (TestApp, PathBuf, TempDir) {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -72,7 +75,7 @@ fn opened() -> (TestApp, PathBuf, TempDir) {
 
 /// What the window asks for while it is used: each answers at once, and shows
 /// the workspace with only the host it had.
-fn is_used(main: &MainThread<'_>) {
+pub fn is_used(main: &MainThread<'_>) {
     let shown = main.call("workspace_current", json!({}));
     assert_eq!(hosts(&shown), ["core-sw1.yaml"]);
     let found = main.call("workspace_search", json!({ "query": "sw", "limit": 5 }));
@@ -105,7 +108,11 @@ fn the_main_thread_answers_while_an_edit_waits() {
     let creating = app.while_workspace_is_held(|| {
         let creating = main.send("host_create", new_host("core-sw2"));
         is_used(&main);
-        assert!(creating.try_recv().is_err(), "the edit still waits");
+        assert_eq!(
+            creating.try_recv().err(),
+            Some(TryRecvError::Empty),
+            "the edit still waits"
+        );
         creating
     });
     let created = answer_of("host_create", &creating).expect("the host is created");
@@ -115,8 +122,30 @@ fn the_main_thread_answers_while_an_edit_waits() {
     assert_eq!(hosts(&shown), ["core-sw1.yaml", "core-sw2.yaml"]);
 }
 
+/// Puts at `path` what a file on a disk that does not answer looks like: a
+/// named pipe, whose reader waits until something is written into it.
+#[cfg(unix)]
+pub fn file_that_does_not_answer(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.expect("mkfifo runs").success());
+}
+
+/// Waits until the app reads the file at `path`, one of those, and returns
+/// what it is written with: the disk answers once this is dropped.
+#[cfg(unix)]
+pub fn once_read(path: &std::path::Path) -> fs::File {
+    let (opened, reader) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    // The system opens it to write once somebody reads it.
+    std::thread::spawn(move || opened.send(fs::OpenOptions::new().write(true).open(path)));
+    reader
+        .recv_timeout(COMMAND_WAIT)
+        .expect("the app reads the file")
+        .expect("the file opens")
+}
+
 /// A disk that does not answer in the middle of an edit: the file it reads
-/// next is a pipe, which says nothing until something is written into it.
+/// next says nothing until something is written into it.
 #[cfg(unix)]
 #[test]
 fn the_main_thread_answers_while_the_disk_does_not() {
@@ -127,20 +156,20 @@ fn the_main_thread_answers_while_the_disk_does_not() {
         .join(enodix_core::credentials::LOGIN_PLACES_FILE);
     let kept = fs::read_to_string(&places).unwrap();
     fs::remove_file(&places).unwrap();
-    let made = std::process::Command::new("mkfifo").arg(&places).status();
-    assert!(made.expect("mkfifo runs").success());
+    file_that_does_not_answer(&places);
 
     let creating = main.send("host_create", new_host("core-sw2"));
-    // Its file is there, so the edit is under way: it reads the pipe next.
-    let until = Instant::now() + COMMAND_WAIT;
-    while !root.join("core-sw2.yaml").exists() {
-        assert!(Instant::now() < until, "the host's file was never written");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut disk = once_read(&places);
+    assert!(root.join("core-sw2.yaml").exists(), "the edit is under way");
     is_used(&main);
-    assert!(creating.try_recv().is_err(), "the edit still waits");
+    assert_eq!(
+        creating.try_recv().err(),
+        Some(TryRecvError::Empty),
+        "the edit still waits"
+    );
 
-    fs::write(&places, kept).unwrap();
+    disk.write_all(kept.as_bytes()).unwrap();
+    drop(disk);
     answer_of("host_create", &creating).expect("the host is created");
     let shown = main.call("workspace_current", json!({}));
     assert_eq!(hosts(&shown), ["core-sw1.yaml", "core-sw2.yaml"]);
@@ -182,6 +211,11 @@ fn quitting_waits_for_the_edits_sent() {
     let ended = app.while_workspace_is_held(|| {
         main.send("host_create", new_host("core-sw2"));
         main.send("host_create", new_host("core-sw3"));
+        // One that goes on by itself once it started.
+        let step = json!({ "kind": "snippet", "name": "Show version" });
+        let target = json!({ "kind": "folder", "path": "" });
+        let job = json!({ "name": "Versions", "step": step, "target": target });
+        main.send("saved_job_save", json!({ "previous": null, "job": job }));
         // The main thread is through with both once it answers this one.
         main.call("app_name", json!({}));
         let ended = app.quit();
@@ -196,6 +230,61 @@ fn quitting_waits_for_the_edits_sent() {
     for host in ["core-sw2.yaml", "core-sw3.yaml"] {
         assert!(root.join(host).exists(), "{host} was not written");
     }
+    let jobs = &app.workspace_answers()["saved_jobs"];
+    assert_eq!(jobs[0]["name"], "Versions", "{jobs}");
+}
+
+/// A login is read and used in one go, so that a rename or a new password
+/// comes before it or after, whichever thread makes that change.
+#[test]
+fn what_logs_in_waits_for_the_change_under_way() {
+    let (app, _, _temp) = opened();
+    let main = app.main_thread();
+    let tab = app.open_tab();
+    let (mut open, _channels) = app.session_channels();
+    // It has no login, so it is reached the way that needs none.
+    open["target"] = json!({ "kind": "telnet", "id": "core-sw1.yaml" });
+    open["tab"] = json!(tab);
+    open["name"] = json!("core-sw1");
+    open["title"] = json!("core-sw1");
+    let sent = app.while_workspace_is_held(|| {
+        let sent = [
+            ("host_login", json!({ "id": "core-sw1.yaml" })),
+            ("host_forwards_planned", json!({ "host": "core-sw1.yaml" })),
+            ("session_open", open),
+        ]
+        .map(|(command, args)| (command, main.send(command, args)));
+        std::thread::sleep(Duration::from_millis(300));
+        for (command, answered) in &sent {
+            assert_eq!(
+                answered.try_recv().err(),
+                Some(TryRecvError::Empty),
+                "{command} waits"
+            );
+        }
+        sent
+    });
+    for (command, answered) in sent {
+        answer_of(command, &answered)
+            .unwrap_or_else(|refused| panic!("{command} was refused: {refused}"));
+    }
+}
+
+#[test]
+fn a_change_broken_off_by_a_fault_is_not_shown() {
+    let (app, _, _temp) = opened();
+    let broken = catch_unwind(AssertUnwindSafe(|| {
+        app.change_workspace(|workspace| {
+            *workspace = None;
+            panic!("a fault, on purpose");
+        })
+    }));
+    assert!(broken.is_err());
+    // Nor does the next change start from it.
+    let created = app.call("host_create", new_host("core-sw2"));
+    assert_eq!(created["result"], "core-sw2.yaml");
+    let shown = app.workspace_answers();
+    assert_eq!(hosts(&shown), ["core-sw1.yaml", "core-sw2.yaml"]);
 }
 
 #[test]

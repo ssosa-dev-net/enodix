@@ -18,7 +18,9 @@ afterEach(async () => {
   setWorkspace(null);
 });
 
-test("the window closes once the last edit is written", async () => {
+/** The app with a workspace of one host, whose saves are written when the
+ * test says so. */
+async function opened() {
   const shell = fakeShell();
   // What the window reads as it starts: nothing to show.
   for (const list of [
@@ -69,7 +71,11 @@ test("the window closes once the last edit is written", async () => {
   shown = mount(App, { target: document.body });
   await settle();
   flushSync();
+  return { shell, writes, written };
+}
 
+test("the window closes once the last edit is written", async () => {
+  const { shell, writes, written } = await opened();
   void saveHost(rootAt("/ws"), "r1", { address: "10.0.0.2" });
   void saveHost(rootAt("/ws"), "r1", { description: "the new one" });
   await shell.emit("tauri://close-requested", null);
@@ -83,6 +89,38 @@ test("the window closes once the last edit is written", async () => {
   expect(shell.called("main_window_close")).toEqual([]);
 
   writes[1]!.resolve(written(3));
+  await settle();
+  expect(shell.called("main_window_close")).toHaveLength(1);
+});
+
+// The question is the last word: "Cancel" keeps everything open, also while
+// an edit is still being written.
+test("it asks once the edits are written, and Cancel keeps it open", async () => {
+  const { shell, writes, written } = await opened();
+  shell.answer("session_windows_live", () => 1);
+  const button = (answer: string) =>
+    document.querySelector<HTMLButtonElement>(`[data-quit="${answer}"]`);
+
+  void saveHost(rootAt("/ws"), "r1", { address: "10.0.0.2" });
+  await shell.emit("tauri://close-requested", null);
+  // Impatient: asked to close again while it waits. One question.
+  await shell.emit("tauri://close-requested", null);
+  await settle();
+  expect(button("cancel")).toBeNull();
+
+  writes[0]!.resolve(written(2));
+  await settle();
+  flushSync();
+  expect(document.querySelectorAll('[data-quit="cancel"]')).toHaveLength(1);
+  button("cancel")!.click();
+  await settle();
+  expect(button("cancel")).toBeNull();
+  expect(shell.called("main_window_close")).toEqual([]);
+
+  await shell.emit("tauri://close-requested", null);
+  await settle();
+  flushSync();
+  button("close")!.click();
   await settle();
   expect(shell.called("main_window_close")).toHaveLength(1);
 });

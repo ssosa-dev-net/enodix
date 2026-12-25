@@ -332,6 +332,12 @@ impl TestApp {
         action()
     }
 
+    /// Changes the workspace as an edit does, holding it meanwhile.
+    pub fn change_workspace(&self, change: impl FnOnce(&mut Option<crate::Workspace>)) {
+        let shell = self._app.state::<crate::Shell>();
+        change(&mut shell.hold_workspace());
+    }
+
     /// The app quits: what it finishes first (`end_with_the_app`), on a
     /// thread of its own. Told once it is done.
     pub fn quit(&self) -> Receiver<()> {
@@ -421,7 +427,7 @@ impl TestApp {
 
     /// The size and the eight channels a terminal passes to
     /// `session_open` and `session_reconnect`, and the ones a test reads.
-    fn session_channels(&self) -> (Value, Channels) {
+    pub fn session_channels(&self) -> (Value, Channels) {
         let (on_output, output) = self.channel();
         let (on_state, states) = self.channel();
         let (on_prompt, prompts) = self.channel();
@@ -539,7 +545,7 @@ fn tab_showing(windows: &enodix_core::layout::Windows, id: u64) -> enodix_core::
 }
 
 /// The channels of a session a test reads.
-struct Channels {
+pub struct Channels {
     output: Receiver<InvokeResponseBody>,
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,

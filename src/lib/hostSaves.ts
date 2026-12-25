@@ -1,10 +1,12 @@
 // Host and folder saves run one after another, each on the item as the last
 // one left it, so that a quick second edit never sends a copy that undoes
-// the first. The next is sent once the one before is answered, which on a
-// file server can take a while (#494), and the window goes on meanwhile. The
-// shell keeps the order of what it was sent, but knows nothing of a save
-// still waiting here: whoever acts on hosts (connects, plans a job) waits
-// for these first.
+// the first. Renames, moves and deletes are queued with them, so that no
+// save names a host by the path it had. The next is sent once the one before
+// is answered, which on a file server can take a while (#494), and the
+// window goes on meanwhile. The shell keeps the order of what it was sent,
+// but knows nothing of what still waits here: whoever acts on hosts
+// (connects, plans a job) waits for these first. Never from inside one of
+// them: it would wait for itself.
 
 let last: Promise<unknown> = Promise.resolve();
 

@@ -1066,6 +1066,12 @@ async function inDialog(edit: () => Promise<void>): Promise<string | null> {
   }
 }
 
+/** [`attempt`] and [`inDialog`] for an edit queued with the host saves. */
+const attemptQueued = (edit: () => Promise<void>) =>
+  queueSave(() => attempt(edit));
+const inDialogQueued = (edit: () => Promise<void>) =>
+  queueSave(() => inDialog(edit));
+
 /** Something at `from` now lives at `to`: keep the selection and expansion. */
 function moved(from: string, to: string) {
   if (from === to) return;
@@ -1219,7 +1225,7 @@ async function moveItem(workspace: WorkspaceRoot, item: Item, folder: string) {
 
 /** Renames without a dialog (from the side panel). */
 export function renameTo(workspace: WorkspaceRoot, item: Item, name: string) {
-  return attempt(() => renameItem(workspace, item, name));
+  return attemptQueued(() => renameItem(workspace, item, name));
 }
 
 export function rename(item: Item) {
@@ -1228,14 +1234,15 @@ export function rename(item: Item) {
     title: item.kind === "host" ? "Rename host" : "Rename folder",
     fields: [{ name: "name", label: "Name", value: itemName(item) }],
     confirm: "Rename",
-    onconfirm: ({ name }) => inDialog(() => renameItem(workspace, item, name)),
+    onconfirm: ({ name }) =>
+      inDialogQueued(() => renameItem(workspace, item, name)),
   };
 }
 
 /** Moves an item into a folder (drag and drop, or the move dialog). */
 export function moveInto(item: Item, folder: string) {
   const workspace = workspaceHere();
-  return attempt(() => moveItem(workspace, item, folder));
+  return attemptQueued(() => moveItem(workspace, item, folder));
 }
 
 /** Whether `item` may be dropped into the folder at `folder`. */
@@ -1270,7 +1277,7 @@ export function move(item: Item) {
     ],
     confirm: "Move",
     onconfirm: ({ folder }) =>
-      inDialog(() => moveItem(workspace, item, folder)),
+      inDialogQueued(() => moveItem(workspace, item, folder)),
   };
 }
 
@@ -1299,7 +1306,7 @@ export function remove(item: Item) {
       confirm: "Delete",
       danger: true,
       onconfirm: () =>
-        inDialog(async () => {
+        inDialogQueued(async () => {
           apply(await api.deleteHost(workspace, item.id));
           afterDelete(item.id);
         }),
@@ -1308,11 +1315,17 @@ export function remove(item: Item) {
   }
   // An empty folder goes at once; one with files in it asks first, hosts or
   // not: the tree does not show them all (#516).
-  attempt(async () => {
+  void attemptQueued(async () => {
     const answer = await api.deleteFolder(workspace, item.path, false);
     if (answer.kind === "deleted") {
       apply({ workspace: answer.workspace, result: null });
       afterDelete(item.path);
+      return;
+    }
+    // On a slow file server another dialog may be open by now: what is
+    // typed there stays.
+    if (inventory.dialog) {
+      inventory.editError = `${name} was not deleted: it holds ${answer.holds}. Delete it again to say that everything in it may go.`;
       return;
     }
     const files = answer.files === 1 ? "1 file" : `${answer.files} files`;
@@ -1323,7 +1336,7 @@ export function remove(item: Item) {
       confirm: `Delete ${files}`,
       danger: true,
       onconfirm: () =>
-        inDialog(async () => {
+        inDialogQueued(async () => {
           const confirmed = await api.deleteFolder(workspace, item.path, true);
           if (confirmed.kind === "deleted") {
             apply({ workspace: confirmed.workspace, result: null });
@@ -1336,9 +1349,11 @@ export function remove(item: Item) {
 
 // --- Acting on several hosts at once (#147) ---
 
-/** Shows `request` once the dialog now open has closed itself (a dialog
- * that answers null closes after it answers, which would close this one). */
-function thenAsk(request: DialogRequest) {
+/** Shows `request` once the dialog `asked` has closed itself (a dialog
+ * that answers null closes after it answers, which would close this one).
+ * Not if the user closed it before it answered: they left it there. */
+function thenAsk(asked: DialogRequest | null, request: DialogRequest) {
+  if (inventory.dialog !== asked) return;
   setTimeout(() => (inventory.dialog = request), 0);
 }
 
@@ -1503,6 +1518,7 @@ export function editSettingOf(ids: string[]) {
     confirm: "Review the files",
     onconfirm: ({ setting, value }) =>
       inDialog(async () => {
+        const asked = inventory.dialog;
         const held = heldSetting(setting);
         if (held) throw new Error(`${held.note}. It cannot be changed here.`);
         const edit: api.SettingEdit = {
@@ -1520,7 +1536,7 @@ export function editSettingOf(ids: string[]) {
           edit.setting;
         const files = plan.willChange.length === 1 ? "file" : "files";
         const untouched = plan.unchanged.length;
-        thenAsk({
+        thenAsk(asked, {
           title: `Write ${label} to ${plan.willChange.length} ${files}`,
           message:
             (edit.value === null
@@ -1533,7 +1549,7 @@ export function editSettingOf(ids: string[]) {
           fields: [],
           confirm: `Write ${plan.willChange.length} ${files}`,
           onconfirm: () =>
-            inDialog(async () => {
+            inDialogQueued(async () => {
               const written = apply(
                 await api.writeSetting(workspace, ids, edit),
               );
@@ -1563,7 +1579,7 @@ export function moveHostsOf(ids: string[]) {
     ],
     confirm: "Move",
     onconfirm: ({ folder }) =>
-      inDialog(async () => {
+      inDialogQueued(async () => {
         const selected = inventory.several;
         const relocation = await api.moveHosts(workspace, ids, folder);
         apply(relocation);
@@ -1608,7 +1624,7 @@ export function removeHostsOf(ids: string[]) {
     confirm: `Delete ${count}`,
     danger: true,
     onconfirm: () =>
-      inDialog(async () => {
+      inDialogQueued(async () => {
         const answer = apply(await api.deleteHosts(workspace, ids));
         clearSelection();
         reportFailures("The files could not be deleted", answer.failed);
@@ -1680,9 +1696,8 @@ export function renameHostOrSay(
   id: string,
   name: string,
 ) {
-  // Queued with the saves, so that none writes the host's old path.
-  return queueSave(() =>
-    inDialog(() => renameItem(workspace, { kind: "host", id }, name)),
+  return inDialogQueued(() =>
+    renameItem(workspace, { kind: "host", id }, name),
   );
 }
 
@@ -1691,7 +1706,7 @@ export function setFolderDescription(
   path: string,
   description: string,
 ) {
-  return attempt(async () => {
+  return attemptQueued(async () => {
     apply(await api.setFolderDescription(workspace, path, description));
   });
 }

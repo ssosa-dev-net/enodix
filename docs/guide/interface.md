@@ -282,7 +282,8 @@ it, and the terminals in tabs and split panes.
   connecting or connected in any window, a Files transfer runs or waits,
   or a job runs, you are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
-  Cancel, which has the focus); otherwise it closes at once. A script's
+  Cancel, which has the focus); otherwise it closes at once. An edit still
+  being written is waited for first, up to 15 seconds in all. A script's
   processes end with the app even when it crashes or is killed.
 - **Session windows**: a session can move to a window of its
   own, live, with its scrollback and screen: "Open in new window" in its

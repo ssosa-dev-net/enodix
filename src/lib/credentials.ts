@@ -9,6 +9,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type { ManagedSecrets } from "./secretManagers";
 import { visible } from "./visible";
 import type { Protocol } from "./workspace";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 /** A stored profile, without its secrets. */
@@ -320,11 +321,12 @@ export function deleteSecret(workspace: WorkspaceRoot, name: string) {
  * How the host logs in over `protocol`, or over its own protocol setting
  * if none is given.
  */
-export function hostLogin(
+export async function hostLogin(
   workspace: WorkspaceRoot,
   id: string,
   protocol: Protocol | null = null,
 ) {
+  await hostSavesDone();
   return invoke<HostLogin>("host_login", { workspace, id, protocol });
 }
 

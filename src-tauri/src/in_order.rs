@@ -94,6 +94,7 @@ pub(crate) const START: &[&str] = &[
     "session_open",
     "session_reconnect",
     "files_open",
+    "host_forwards_planned",
     "host_forwards_open",
     "host_login",
     "login_address_accept",
@@ -104,8 +105,10 @@ pub(crate) const START: &[&str] = &[
     "schedule_plan",
     "schedule_set",
     "schedule_move_here",
+    // What reads the hosts' config history: a rename moves it.
+    "config_search",
     // Edits that reach the keychain or the system's scheduler too, on the
-    // blocking pool.
+    // blocking pool (`edit_off_main`).
     "saved_job_save",
     "saved_job_delete",
     "csv_import_preview",
@@ -120,7 +123,13 @@ pub(crate) const START: &[&str] = &[
 /// file server that answers takes a moment.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
-/// The commands sent and not yet run ([`RUN`]) or started ([`START`]).
+/// How long one that started ([`START`]) counts as unfinished: an edit among
+/// them says that it is under way ([`InOrder::under_way`]) as soon as the
+/// app's runtime gets to it.
+const START_WAIT: Duration = Duration::from_secs(1);
+
+/// The commands sent and not yet run ([`RUN`]) or started ([`START`]), and
+/// the edits that go on after they started ([`InOrder::under_way`]).
 #[derive(Clone, Default)]
 pub(crate) struct InOrder(Arc<Unfinished>);
 
@@ -137,6 +146,19 @@ impl Unfinished {
     }
 }
 
+/// One of them, until this is dropped.
+pub(crate) struct UnderWay(Arc<Unfinished>);
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        let mut left = self.0.lock();
+        *left -= 1;
+        if *left == 0 {
+            self.0.none.notify_all();
+        }
+    }
+}
+
 impl InOrder {
     /// What answers the app's commands: `commands`, called on the thread the
     /// command came in on, or, for the ones named here, on the one thread
@@ -146,41 +168,47 @@ impl InOrder {
         commands: impl Fn(Invoke<Runtime>) -> bool + Send + Sync + 'static,
     ) -> impl Fn(Invoke<Runtime>) -> bool + Send + Sync + 'static {
         let commands = Arc::new(commands);
-        let (send, sent) = mpsc::channel::<Invoke<Runtime>>();
+        let (send, sent) = mpsc::channel::<(Invoke<Runtime>, UnderWay)>();
         let run = commands.clone();
-        let unfinished = self.0.clone();
         std::thread::Builder::new()
             .name("in order".into())
             .spawn(move || {
                 // Some of them start work on the app's runtime.
                 let runtime = tauri::async_runtime::handle();
                 let _entered = runtime.inner().enter();
-                for invoke in sent {
+                for (invoke, under_way) in sent {
                     let (command, answer) =
                         (invoke.message.command().to_owned(), invoke.resolver.clone());
                     // One that fails this way holds up none of the next.
                     if catch_unwind(AssertUnwindSafe(|| run(invoke))).is_err() {
                         answer.reject(format!("{command} failed: the app has a fault"));
                     }
-                    let mut left = unfinished.lock();
-                    *left -= 1;
-                    if *left == 0 {
-                        unfinished.none.notify_all();
+                    if START.contains(&command.as_str()) {
+                        runtime.inner().spawn(async move {
+                            tokio::time::sleep(START_WAIT).await;
+                            drop(under_way);
+                        });
                     }
                 }
             })
             .expect("the system starts a thread");
-        let unfinished = self.0.clone();
+        let all = self.clone();
         move |invoke| {
             let command = invoke.message.command();
             if !RUN.contains(&command) && !START.contains(&command) {
                 return commands(invoke);
             }
-            *unfinished.lock() += 1;
             // The thread is there as long as the app, and this with it.
-            let _ = send.send(invoke);
+            let _ = send.send((invoke, all.under_way()));
             true
         }
+    }
+
+    /// An edit that the app, as it quits, waits for until the answer is
+    /// dropped.
+    pub(crate) fn under_way(&self) -> UnderWay {
+        *self.0.lock() += 1;
+        UnderWay(self.0.clone())
     }
 
     /// Waits for the commands sent so far, for at most `at_most`. Whether

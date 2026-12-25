@@ -2089,11 +2089,6 @@
    * before is written (#494). */
   const SAVES_WAIT_MS = 5000;
 
-  async function quit() {
-    await hostSavesDone(SAVES_WAIT_MS);
-    await closeMainWindow();
-  }
-
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
   // every window and every session, and cancels every job (#124): asked
   // once if a session is opening or connected in any window, a transfer or
@@ -2105,6 +2100,9 @@
     // field being typed in is committed first, so that it is asked about.
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
+    // Before anything is asked, so that "Close all" closes at once and
+    // Cancel leaves everything open.
+    await hostSavesDone(SAVES_WAIT_MS);
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -2112,7 +2110,9 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs + edits === 0) await quit();
+    // Asked to close twice while it waited: one question.
+    if (quitting) return;
+    if (live + transfers + jobs + edits === 0) await closeMainWindow();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
 
@@ -2188,6 +2188,8 @@
     }
     let next;
     try {
+      // An edit of this one still waiting would be refused in the next.
+      await hostSavesDone();
       next = await open();
     } catch (error) {
       return String(error);
@@ -3831,7 +3833,7 @@
     {transfers}
     {jobs}
     {edits}
-    onquit={() => void quit()}
+    onquit={() => void closeMainWindow()}
     oncancel={() => {
       quitting = null;
       requestKeys();

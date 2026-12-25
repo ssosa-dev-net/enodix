@@ -808,6 +808,12 @@ impl std::ops::DerefMut for WorkspaceGuard<'_> {
 
 impl Drop for WorkspaceGuard<'_> {
     fn drop(&mut self) {
+        // A change that a fault broke off is not shown: the next one starts
+        // from what is.
+        if self.changed && std::thread::panicking() {
+            self.changed = false;
+            *self.held = Arc::clone(&self.shell.workspace.shown());
+        }
         self.show();
         HOLDING_WORKSPACE.set(false);
     }
@@ -1996,6 +2002,21 @@ async fn off_app<T: Send + 'static>(
         .map_err(|error| error.to_string())
 }
 
+/// [`off_app`] for an edit of the workspace that reaches the keychain or the
+/// system's scheduler too: the app, as it quits, waits for it as for the
+/// others (#494).
+async fn edit_off_main<T: Send + 'static>(
+    app: AppHandle,
+    edit: impl FnOnce(&AppHandle) -> T + Send + 'static,
+) -> Result<T, String> {
+    let under_way = app.state::<InOrder>().under_way();
+    off_app(app, move |app| {
+        let _under_way = under_way;
+        edit(app)
+    })
+    .await
+}
+
 /// Unlocks the vault for as long as the app runs. The password is used for
 /// this call only.
 #[tauri::command]
@@ -2587,13 +2608,13 @@ fn profile_login(
 }
 
 /// Asks the credential profiles of the workspace `made_for` something, if
-/// it is the open one.
+/// it is the open one: held, so that no change of a login comes in between.
 fn with_profiles_of<T>(
     shell: &Shell,
     made_for: &MadeFor,
     query: impl FnOnce(&Profiles<'_>) -> Result<T, ProfileError>,
 ) -> Result<T, String> {
-    let guard = shell.workspace();
+    let guard = shell.hold_workspace();
     let workspace = made_for.among(guard.as_ref())?;
     query(&shell.profiles(workspace)).map_err(|error| error.to_string())
 }
@@ -3261,7 +3282,7 @@ async fn csv_import_run(
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         csv_import_run_now(
             app.state::<Shell>(),
             app.state::<CsvFile>(),
@@ -3381,7 +3402,7 @@ async fn ssh_config_import_run(
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         ssh_config_import_run_now(
             app.state::<Shell>(),
             app.state::<SshConfigFiles>(),
@@ -3532,7 +3553,7 @@ async fn session_import_run(
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         session_import_run_now(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
@@ -3767,7 +3788,8 @@ fn keep_plan(
     let as_of = plans.lock().locks();
     let logins_as_of = manager.logins_generation();
     let kept = {
-        let guard = shell.workspace();
+        // Held: no change of a login comes in between.
+        let guard = shell.hold_workspace();
         let workspace = made_for.among(guard.as_ref())?;
         let mut plan = plan(workspace, &shell.profiles(workspace))?;
         plan.check_host_keys(&manager.known_hosts());
@@ -3918,7 +3940,7 @@ async fn saved_job_save(
     previous: Option<String>,
     job: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         saved_job_save_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
@@ -3968,7 +3990,7 @@ async fn saved_job_delete(
     workspace: MadeFor,
     name: String,
 ) -> Result<Edited<Option<String>>, Refused> {
-    off_app(app, move |app| {
+    edit_off_main(app, move |app| {
         saved_job_delete_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
@@ -4022,7 +4044,7 @@ fn saved_job_plan_now(
     name: String,
 ) -> Result<PlannedAgain, String> {
     let (target, plan) = {
-        let guard = shell.workspace();
+        let guard = shell.hold_workspace();
         let workspace = workspace.among(guard.as_ref())?;
         job::plan_saved(workspace, &shell.profiles(workspace), &name)
             .map_err(|error| error.to_string())?
@@ -4554,7 +4576,6 @@ async fn config_search(
             walk(child, ids);
         }
     }
-    // The workspace's lock is let go before anything is awaited.
     let (id, hosts) = {
         let guard = shell.workspace();
         let workspace = workspace.among(guard.as_ref())?;
@@ -4705,7 +4726,10 @@ async fn session_open(
         .map_err(|error| error.to_string())?;
     // A lock while the login is worked out keeps nothing of it (#96).
     let logins_as_of = manager.logins_generation();
-    let (made, mut options, record) = match target {
+    // `held`: the workspace, for one of its hosts, until its session is
+    // recorded, so that a rename finds the session and no change of its
+    // login comes in between.
+    let (made, mut options, record, held) = match target {
         ConnectTarget::Quick {
             host,
             port,
@@ -4727,15 +4751,15 @@ async fn session_open(
                 terminal_type,
             };
             let target = {
-                // Locked once, here: the target is built under it.
-                let guard = shell.workspace();
+                // Held while its jump host's login is read.
+                let guard = shell.hold_workspace();
                 let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
                 let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_ssh_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Ssh(target);
             let record = SessionRecord::new(&name, &title).through(&target);
-            (Made::Quick(target), quick_options(log), record)
+            (Made::Quick(target), quick_options(log), record, None)
         }
         ConnectTarget::QuickTelnet {
             host,
@@ -4752,14 +4776,14 @@ async fn session_open(
                 terminal_type,
             };
             let target = {
-                let guard = shell.workspace();
+                let guard = shell.hold_workspace();
                 let open = quick_workspace(&quick.jump_host, workspace, guard.as_ref())?;
                 let profiles = open.map(|workspace| shell.profiles(workspace));
                 quick_telnet_target(profiles.as_ref(), quick).map_err(|error| error.to_string())?
             };
             let target = SessionTarget::Telnet(target);
             let record = SessionRecord::new(&name, &title).through(&target);
-            (Made::Quick(target), quick_options(log), record)
+            (Made::Quick(target), quick_options(log), record, None)
         }
         ConnectTarget::QuickSerial { port, parameters } => {
             let log = Some(quick_log(&shell, &port, ticket.as_deref()));
@@ -4768,6 +4792,7 @@ async fn session_open(
                 Made::Quick(target),
                 quick_options(log),
                 SessionRecord::new(&name, &title),
+                None,
             )
         }
         ConnectTarget::Local { shell: which } => {
@@ -4789,16 +4814,16 @@ async fn session_open(
                 Made::Quick(target),
                 OpenOptions::default(),
                 SessionRecord::new(&name, &title),
+                None,
             )
         }
         ConnectTarget::SystemSsh { workspace, id } => {
             // The client is asked what it knows by the session, in the tab
             // (#413), not here: a slow first answer would hold the tab back.
-            // Before the workspace is locked below: it locks it too (a
-            // second lock of the same mutex never returned). Only its
+            // Before the workspace is held below: it reads it too. Only its
             // environment: the client starts in its own private folder.
             let (_, environment) = local_start(&shell, &python);
-            let guard = shell.workspace();
+            let guard = shell.hold_workspace();
             let workspace = workspace.among(guard.as_ref())?;
             let profiles = shell.profiles(workspace);
             let host = profiles
@@ -4836,7 +4861,7 @@ async fn session_open(
                 attended: true,
                 ..OpenOptions::default()
             };
-            (Made::Quick(target), options, record)
+            (Made::Quick(target), options, record, Some(guard))
         }
         ConnectTarget::Host {
             workspace,
@@ -4912,6 +4937,7 @@ async fn session_open(
     // the connected state says it again.
     let agent_forwarded = manager.agent_forwarded(id).unwrap_or(false);
     records.record(id, record.clone());
+    drop(held);
     tabs.attach(window, tab, id, transport);
     let consumer = relays.start(
         id,
@@ -4951,6 +4977,10 @@ enum Made {
     /// works it out again).
     Host(HostSession),
 }
+
+/// What a session is opened to, with its options and record; for a host of
+/// the workspace, the workspace too, held.
+type HostMade<'a> = (Made, OpenOptions, SessionRecord, Option<WorkspaceGuard<'a>>);
 
 /// The open workspace, for a quick connection through `jump_host` (none: it
 /// takes nothing from it): refused unless `workspace`, the one the jump host
@@ -5014,10 +5044,11 @@ fn local_start(
 }
 
 /// A session to the host `id` of the workspace `made_for`, if it is the open
-/// one, reached `way`, with its options and record, as the host is now.
+/// one, reached `way`, with its options and record, as the host is now; and
+/// the workspace, held since before its login was read.
 #[allow(clippy::too_many_arguments)]
-fn host_made(
-    shell: &Shell,
+fn host_made<'a>(
+    shell: &'a Shell,
     configs: &Configs,
     made_for: &MadeFor,
     id: HostId,
@@ -5025,8 +5056,8 @@ fn host_made(
     name: &str,
     title: &str,
     ticket: Option<&str>,
-) -> Result<(Made, OpenOptions, SessionRecord), String> {
-    let guard = shell.workspace();
+) -> Result<HostMade<'a>, String> {
+    let guard = shell.hold_workspace();
     let workspace = made_for.among(guard.as_ref())?;
     let profiles = shell.profiles(workspace);
     let session = profiles
@@ -5038,7 +5069,7 @@ fn host_made(
     let record = SessionRecord::for_host(workspace, &id, transport, name, title)
         .unwrap_or_else(|| SessionRecord::new(name, title))
         .through(&session.target);
-    Ok((Made::Host(session), options, record))
+    Ok((Made::Host(session), options, record, Some(guard)))
 }
 
 /// What a session to a workspace host does beside connecting, as the
@@ -5732,13 +5763,19 @@ async fn session_reconnect(
     let automatic = automatic.unwrap_or(false);
     // Read before the login is: a lock meanwhile refuses to keep it (#96).
     let logins_as_of = manager.logins_generation();
-    // A quick connection has no origin: it reconnects as made.
+    // A quick connection has no origin: it reconnects as made. A host's is
+    // read again with the workspace held, which it is until the session has
+    // its new target: no rename and no change of its login comes in between.
+    let guard = match manager.origin(session).map_err(failed)? {
+        None => None,
+        Some(_) => Some(shell.hold_workspace()),
+    };
     let mut record = None;
     let worked_out = match manager.origin(session).map_err(failed)? {
         None => None,
         Some(origin) => {
-            let guard = shell.workspace();
-            let open = guard.as_ref().map(|workspace| shell.profiles(workspace));
+            let open = guard.as_deref().and_then(Option::as_ref);
+            let open = open.map(|workspace| shell.profiles(workspace));
             // The automatic reconnect follows no address change (#93).
             let worked_out = if automatic {
                 Reconnection::work_out_automatically(&origin, open.as_ref())
@@ -5756,7 +5793,7 @@ async fn session_reconnect(
                 Ok(Reconnection::Again(host)) => {
                     // Its Backspace and Delete keys (#100) and its break
                     // sequence (#136) are the host's now.
-                    if let Some(workspace) = guard.as_ref() {
+                    if let Some(workspace) = guard.as_deref().and_then(Option::as_ref) {
                         let transport = host.target.transport();
                         record = records.reconnected(session, transport, workspace);
                     }
@@ -5792,6 +5829,7 @@ async fn session_reconnect(
         Some((None, note)) => (as_made(), Some(note)),
         None => (as_made(), None),
     };
+    drop(guard);
     let events = events.map_err(|error| match error {
         enodix_core::session::SessionError::VaultLocked => ReconnectFailure {
             locked: true,

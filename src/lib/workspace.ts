@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
 import { lostWords, mayGo, type LostComments } from "./lostComments.svelte";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
@@ -1843,18 +1844,20 @@ export interface HostsDeleted {
   failed: HostFailure[];
 }
 
-export function connectPlan(
+export async function connectPlan(
   workspace: WorkspaceRoot,
   selection: HostSelection,
 ) {
+  await hostSavesDone();
   return invoke<ConnectPlan>("hosts_connect_plan", { workspace, selection });
 }
 
-export function settingPlan(
+export async function settingPlan(
   workspace: WorkspaceRoot,
   ids: string[],
   edit: SettingEdit,
 ) {
+  await hostSavesDone();
   return invoke<SettingPlan>("hosts_setting_plan", { workspace, ids, edit });
 }
 

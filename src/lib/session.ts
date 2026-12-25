@@ -1167,7 +1167,9 @@ export async function openSession(
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
       await writing.get(id);
-      await hostSavesDone();
+      // The one that comes by itself waits for no save: one may wait for the
+      // user, who may be away.
+      if (!automatic) await hostSavesDone();
       const lost = droppedPasted.get(id) ?? 0;
       droppedPasted.delete(id);
       // New channels: the old ones ended with the old connection.

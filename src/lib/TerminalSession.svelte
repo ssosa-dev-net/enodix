@@ -1065,6 +1065,12 @@
       ({ note, record }) => {
         if (record) reconnecting.record = record;
         if (note) noteReconnect(note);
+        // Closed while it still waited for an edit (#494): that close found
+        // no connection.
+        if (closing) {
+          void reconnecting.close();
+          return;
+        }
         // The terminal may have changed size while the shell was
         // reconnecting (the closed notice goes away at once): a resize
         // sent before the new connection existed reached the old one.
