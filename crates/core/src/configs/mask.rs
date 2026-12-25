@@ -884,28 +884,37 @@ fn exempt(whole: &Whole, captures: &Captures) -> bool {
         || (last == "pre-shared-key" && first == "hostname")
 }
 
+fn is_setting_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+/// Whether `word` is `name=value`, and not a cipher in base64, which may end
+/// in `=` or `==`.
+fn is_name_and_value(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, value)| {
+        is_setting_name(name) && !value.is_empty() && !value.starts_with('=')
+    })
+}
+
 /// Whether a rule's keyword is itself the value of a RouterOS setting
 /// (`auth-method=pre-shared-key peer=x`, `authentication-types=wpa2-psk
 /// name=x`): what follows it is the next setting.
 fn is_a_setting_s_value(text: &str, captures: &Captures, next: &str) -> bool {
-    let is_name = |name: &str| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-    };
     let start = captures.get(0).expect("a match").start();
     let word = text[..start]
         .rfind(char::is_whitespace)
         .map_or(&text[..start], |at| text[at..start].trim_start());
     !captures[0].starts_with(char::is_whitespace)
         && word.split_once('=').is_some_and(|(name, value)| {
-            is_name(name)
+            is_setting_name(name)
                 && value
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
         })
-        && next.split_once('=').is_some_and(|(name, _)| is_name(name))
+        && is_name_and_value(next)
 }
 
 /// What a key chain's name may follow in place of a key.
@@ -965,7 +974,7 @@ fn mask_line(line: &str) -> (String, bool) {
             let next = captures.get(0).map_or("", |all| &whole.text[all.end()..]);
             let next = next.split_whitespace().next();
             if rule.after == After::Any
-                || (rule.after == After::Settings && next.is_none_or(|word| word.contains('=')))
+                || (rule.after == After::Settings && next.is_none_or(is_name_and_value))
             {
                 return format!("{}{MASK}{after}", &captures[1]);
             }

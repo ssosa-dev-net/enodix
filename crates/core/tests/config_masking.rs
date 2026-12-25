@@ -1147,6 +1147,14 @@ fn what_is_known_of_routeros_uncovers_no_other_secret() {
             false,
         ),
         ("auth=password Pr0be", "auth=password <masked>", false),
+        ("auth=password Pr0be==", "auth=password <masked>", false),
+        ("mode=psk 5 Pr0be=", "mode=psk 5 <masked>", false),
+        ("private-key=ab Pr0be=", "private-key=<masked>", true),
+        (
+            "/snmp/community/add name=Pr0be",
+            "/snmp/community/add name=<masked>",
+            false,
+        ),
         ("private-key=my Pr0be", "private-key=<masked>", true),
         (
             "set url ftp://u:Pr0be@192.0.2.1/ comment hello",

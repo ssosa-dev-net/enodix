@@ -47,8 +47,11 @@ impl Places {
         let is = |word: &str| first.eq_ignore_ascii_case(word);
         if indent == 0 {
             // `/snmp/community add name=x`, on one line.
-            let menu = menu_of(words.split(" add ").next().unwrap_or(""));
-            let menu = menu.split(" set ").next().unwrap_or("");
+            let menu = menu_of(words);
+            let menu = [" add ", " set "]
+                .iter()
+                .find_map(|command| menu.split_once(command))
+                .map_or("", |(menu, _)| menu);
             match menu {
                 "snmp community" => return COMMUNITY_NAME,
                 "zerotier" => return ZEROTIER,
