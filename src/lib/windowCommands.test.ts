@@ -61,7 +61,8 @@ async function used(view: string, without?: string): Promise<string[]> {
 }
 
 /** A kind of window: its page, the part of it that this window never shows,
- * and the commands of buttons it does not have there (`detached`). */
+ * and the commands of buttons it does not have there (`detached`): a button
+ * that comes to be shown there takes its command off this list by hand. */
 interface Kind {
   window: string;
   view: string;

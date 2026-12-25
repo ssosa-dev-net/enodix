@@ -10433,15 +10433,18 @@ async function heldToItsPage(evaluate, showing) {
   }
   // An address of this computer where nothing listens.
   const elsewhere = "https://127.0.0.1:1/";
-  if (!(await evaluate(`window.open(${JSON.stringify(elsewhere)}) === null`)))
-    fail("the run's window opened another window");
+  // Counted: a refused window.open still returns an object in WebView2.
+  const windows = (await pageTargets()).length;
   await evaluate(`(() => {
+    window.open(${JSON.stringify(elsewhere)});
     window.__smokeStays = true;
     window.location.href = ${JSON.stringify(elsewhere)};
   })()`);
   await sleep(1000);
   if ((await evaluate("window.__smokeStays")) !== true)
     fail("the run's window left the app's page");
+  if ((await pageTargets()).length !== windows)
+    fail("the run's window opened another window");
   await showing("held to its page");
   step(
     "the run's window was refused commands its page does not use, opened no window and stayed on the app's page",

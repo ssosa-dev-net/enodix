@@ -309,10 +309,11 @@ export function resetLayout(): Promise<Layout> {
 
 /**
  * For the end-to-end test only (#141), in a run started with `--smoke`
- * (`testRun`); nothing in the app sets these. While the page holds a promise in `__smokeHoldLayoutAnswers`, the core's
- * answers wait for it, as on a computer too busy to answer at once; once
- * the page has set `__smokeLayoutInFlight` (to 0), it counts the edits sent
- * and not yet answered.
+ * (`testRun`); nothing in the app sets these. While the page holds a
+ * promise in `__smokeHoldLayoutAnswers`, the core's answers wait for it, as
+ * on a computer too busy to answer at once; once the page has set
+ * `__smokeLayoutInFlight` (to 0), it counts the edits sent and not yet
+ * answered.
  */
 interface SmokeHooks {
   __smokeHoldLayoutAnswers?: Promise<void>;

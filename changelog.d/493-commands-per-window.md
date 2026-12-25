@@ -1,6 +1,7 @@
 Security
 
-- Each window of the app may now ask the app only for what its own page uses.
+- Each window may now use only those of the app's commands that its own page
+  needs.
   The window that shows a job run, for example, can no longer log in to a
   device, type into a session or change a host, even if somebody managed to
   run a script of their own in it. No window goes to another address or opens
