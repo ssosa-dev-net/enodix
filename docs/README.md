@@ -45,3 +45,7 @@ who changes the code, the others are for maintainers:
   updater key and publishing with GitHub Actions.
 - [The spare update key](dev/spare-update-key.md): the second key installed
   copies can trust, how to make it and when to use it.
+- [Signed Linux packages, and the apt and dnf repositories](dev/linux-repositories.md):
+  how to turn them on, and what to do when the key is lost.
+- [For an outside security reviewer](dev/security-review.md): who is trusted
+  with what, where to look first, and what is known already.
