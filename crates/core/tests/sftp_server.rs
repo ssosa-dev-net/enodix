@@ -714,6 +714,7 @@ async fn stopping_closes_the_connections_and_removes_the_uploads_going_on() {
     fs::write(folder.served.join("image.bin"), vec![3u8; 100_000]).unwrap();
     let mut options = options(&folder, Peers::Any);
     options.allow_write = true;
+    options.address.set_ip(support::own_loopback());
     let server = start(options).await;
     let device = device(&server).await;
     let sftp = device.sftp().await.unwrap();

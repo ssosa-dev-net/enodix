@@ -480,6 +480,7 @@ async fn a_passive_port_not_used_is_closed_after_a_short_wait() {
     fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
     let mut options = options(&folder, Peers::Any);
     options.data_wait = Duration::from_secs(1);
+    options.address.set_ip(support::own_loopback());
     let server = start(options).await;
     let mut device = device(&server).await;
     let port = device.passive_port(Way::Epsv).await;
@@ -977,6 +978,7 @@ async fn the_time_limit_closes_everything_and_the_port_is_free_at_once() {
     fs::write(folder.served.join("big.bin"), vec![5u8; 40_000_000]).unwrap();
     let mut limited = taking_uploads(&folder);
     limited.time_limit = Duration::from_secs(3);
+    limited.address.set_ip(support::own_loopback());
     let server = start(limited).await;
     let address = server.address();
     let status = server.status();
