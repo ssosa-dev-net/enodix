@@ -110,6 +110,29 @@ fn a_job_is_recorded_sent_to_the_syslog_server_and_checked_with_the_logs() {
     app.workspace_answers();
 }
 
+/// The shell hands the config history the record too (#617): the check looks at
+/// its versions, and one that moves with its host is told.
+#[test]
+fn a_hosts_config_history_is_recorded_and_checked_with_the_logs() {
+    let temp = TempDir::new().unwrap();
+    let (app, _) = started(&temp.path().join("workspace"));
+    let folder = app.data_folder().join("configs").join("ws-1").join("r1");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("2026-12-22_10-00-00Z.txt"), "hostname r1\n").unwrap();
+
+    app.call("host_rename", json!({ "id": "r1.yaml", "name": "core" }));
+
+    let moved = |line: &Value| line["kind"] == "versionsMoved";
+    let lines = lines_with(&app.data_folder().join("logs"), moved);
+    let line = lines.iter().find(|line| moved(line)).unwrap();
+    assert_eq!(line["host"], "r1", "{line}");
+    assert_eq!(line["to"], "core", "{line}");
+    assert_eq!(line["versions"], json!(["2026-12-22_10-00-00Z"]));
+    let check = app.call("logs_check", json!({}));
+    assert_eq!(check["passed"], true, "{check}");
+    assert_eq!(check["configs"]["notRecorded"], 1, "{check}");
+}
+
 /// Where logs go is where this goes: the folder chosen in Preferences, the
 /// one the open workspace suggests once that is approved, the app's own.
 #[test]

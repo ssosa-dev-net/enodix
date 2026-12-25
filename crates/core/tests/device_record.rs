@@ -23,7 +23,9 @@ use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     LoginBackup, LoginBackupDecision, LoginBackupGate, LoginBackupOutcome, SessionLogin,
 };
-use enodix_core::logging::{check_logs_and_runs, wait_until_recorded, ActionRecord, LogFolder};
+use enodix_core::logging::{
+    check_logs_and_kept, wait_until_recorded, ActionRecord, KeptHere, LogFolder,
+};
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, HostSession, HostWay, OpenOptions,
     RemoteForwardApprovals, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
@@ -96,7 +98,11 @@ impl Place {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         let runs = RunStore::new(self.data.join("jobs"));
-        let check = check_logs_and_runs(&self.logs, None, false, &runs).unwrap();
+        let here = KeptHere {
+            runs: Some(&runs),
+            ..KeptHere::default()
+        };
+        let check = check_logs_and_kept(&self.logs, None, false, here).unwrap();
         assert!(check.passed, "{check:?}");
         // All but the first line, that begins the day.
         assert_eq!(check.runs.actions, lines.len() - 1);

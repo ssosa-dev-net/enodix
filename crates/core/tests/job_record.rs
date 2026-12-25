@@ -29,8 +29,8 @@ use enodix_core::job::{
     self, HostResult, HostState, JobEvent, JobOptions, JobPlan, JobReport, JobStep, JobTarget,
 };
 use enodix_core::logging::{
-    check_logs, check_logs_and_runs, wait_until_recorded, ActionRecord, LogCheck, LogCopies,
-    LogFindingKind, LogFolder, WhyDeleted,
+    check_logs, check_logs_and_kept, wait_until_recorded, ActionRecord, KeptHere, LogCheck,
+    LogCopies, LogFindingKind, LogFolder, WhyDeleted,
 };
 use enodix_core::session::{AgentApprovals, AgentForwardingKey};
 use enodix_core::workspace::{HostId, Workspace};
@@ -42,6 +42,20 @@ use syslog::{kinds, SyslogServer};
 use tempfile::TempDir;
 
 const LONG: Duration = Duration::from_secs(60);
+
+/// The check of the log folder `folder` with the job runs `runs`.
+fn check_logs_and_runs(
+    folder: &Path,
+    kept: Option<&str>,
+    copy: bool,
+    runs: &RunStore,
+) -> std::io::Result<LogCheck> {
+    let here = KeptHere {
+        runs: Some(runs),
+        ..KeptHere::default()
+    };
+    check_logs_and_kept(folder, kept, copy, here)
+}
 
 /// A computer's data: its job runs, its approvals and its logs, all in the
 /// record of the log folder.

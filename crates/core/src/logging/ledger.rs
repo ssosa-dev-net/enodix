@@ -597,7 +597,11 @@ impl Ledger {
             | Entry::Action { .. }
             | Entry::Approval { .. }
             | Entry::LoginBackup { .. }
-            | Entry::FileChange { .. } => return Ok(()),
+            | Entry::FileChange { .. }
+            | Entry::VersionKept { .. }
+            | Entry::VersionsDeleted { .. }
+            | Entry::VersionsMoved { .. }
+            | Entry::HistoryElsewhere { .. } => return Ok(()),
         };
         // One that does not say it well happened right after the one before.
         let before = self.events.last().map(|event| event.when);

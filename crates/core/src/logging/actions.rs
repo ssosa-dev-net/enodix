@@ -28,6 +28,7 @@
 //! chain; the run keeps which ([`crate::job::results::RunRecord`]), so that
 //! it was deleted is told there too, whichever is the one of now.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -62,7 +63,34 @@ struct Place {
     preference: String,
     /// What the open workspace suggests.
     suggested: Option<Suggested>,
+    /// What each workspace suggests that was open since the start, by its id:
+    /// a job goes on when another one is opened.
+    known: HashMap<String, Option<Suggested>>,
     approvals: Approvals,
+}
+
+impl Place {
+    /// What `workspace` suggests, which is kept.
+    fn know(&mut self, workspace: &Workspace) -> Option<Suggested> {
+        let suggested = Suggested::by(workspace);
+        if let Some(id) = workspace.id() {
+            self.known.insert(id.to_owned(), suggested.clone());
+        }
+        suggested
+    }
+
+    fn chain(self) -> Chain {
+        let to = self.own.outside();
+        let own = self.own.root();
+        let root = choose(own, &self.preference, self.suggested, &self.approvals).folder;
+        Chain {
+            own: own.to_path_buf(),
+            root,
+            to,
+            app_version: self.app_version,
+            elsewhere: false,
+        }
+    }
 }
 
 impl fmt::Debug for ActionRecord {
@@ -82,6 +110,7 @@ impl ActionRecord {
             app_version: app_version.to_owned(),
             preference: String::new(),
             suggested: None,
+            known: HashMap::new(),
             approvals,
         });
     }
@@ -96,7 +125,15 @@ impl ActionRecord {
     /// The open workspace is `workspace` now, or as it is now.
     pub fn set_workspace(&self, workspace: Option<&Workspace>) {
         if let Some(place) = self.lock().as_mut() {
-            place.suggested = workspace.and_then(Suggested::by);
+            place.suggested = workspace.and_then(|workspace| place.know(workspace));
+        }
+    }
+
+    /// Takes note of the log folder that `workspace` suggests, open or not
+    /// ([`Self::of_workspace`]).
+    pub(crate) fn know(&self, workspace: &Workspace) {
+        if let Some(place) = self.lock().as_mut() {
+            place.know(workspace);
         }
     }
 
@@ -112,16 +149,17 @@ impl ActionRecord {
     /// The record of the log folder of now; `None` if nothing is recorded.
     pub(crate) fn now(&self) -> Option<Chain> {
         // Not under the lock: the approvals are a file.
-        let place = self.lock().clone()?;
-        let to = place.own.outside();
-        let own = place.own.root();
-        let root = choose(own, &place.preference, place.suggested, &place.approvals).folder;
-        Some(Chain {
-            root,
-            to,
-            app_version: place.app_version,
-            elsewhere: false,
-        })
+        Some(self.lock().clone()?.chain())
+    }
+
+    /// The record of the log folder of the workspace with the id `workspace`,
+    /// also while another one is open: that of now if it was never told of it.
+    pub(crate) fn of_workspace(&self, workspace: &str) -> Option<Chain> {
+        let mut place = self.lock().clone()?;
+        if let Some(suggested) = place.known.remove(workspace) {
+            place.suggested = suggested;
+        }
+        Some(place.chain())
     }
 
     /// Records what `entry` makes of who does it, if anything is recorded.
@@ -187,6 +225,8 @@ impl HandedIn {
 #[derive(Debug, Clone)]
 pub(crate) struct Chain {
     root: PathBuf,
+    /// The app's own log folder.
+    own: PathBuf,
     to: Outside,
     app_version: String,
     /// It is not the log folder of now.
@@ -197,6 +237,11 @@ impl Chain {
     /// Its log folder.
     pub(crate) fn folder(&self) -> &Path {
         &self.root
+    }
+
+    /// The app's own log folder, which may be this one.
+    pub(crate) fn own_folder(&self) -> &Path {
+        &self.own
     }
 
     /// This user on this computer.
