@@ -36,6 +36,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    SE_OBJECT_TYPE, SE_REGISTRY_KEY,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, CheckTokenMembership, CreateWellKnownSid, DuplicateTokenEx, GetAce,
@@ -58,6 +59,9 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, KEY_ALL_ACCESS, KEY_EXECUTE, KEY_READ, KEY_SET_VALUE, KEY_WRITE,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -89,12 +93,43 @@ const CHANGES_FILE: u32 =
 const CHANGES_FOLDER: u32 =
     FILE_ADD_FILE | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER;
 
-const FILE_RIGHTS: GENERIC_MAPPING = GENERIC_MAPPING {
-    GenericRead: FILE_GENERIC_READ,
-    GenericWrite: FILE_GENERIC_WRITE,
-    GenericExecute: FILE_GENERIC_EXECUTE,
-    GenericAll: FILE_ALL_ACCESS,
+/// The rights over a registry key that let somebody change what it holds.
+const CHANGES_KEY: u32 = KEY_SET_VALUE | DELETE | WRITE_DAC | WRITE_OWNER;
+
+/// Something whose rights are looked at: a file or folder, or a key.
+struct Kind {
+    object: SE_OBJECT_TYPE,
+    rights: GENERIC_MAPPING,
+}
+
+const FILES: Kind = Kind {
+    object: SE_FILE_OBJECT,
+    rights: GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    },
 };
+
+const KEYS: Kind = Kind {
+    object: SE_REGISTRY_KEY,
+    rights: GENERIC_MAPPING {
+        GenericRead: KEY_READ,
+        GenericWrite: KEY_WRITE,
+        GenericExecute: KEY_EXECUTE,
+        GenericAll: KEY_ALL_ACCESS,
+    },
+};
+
+/// Those who can change what was read.
+#[derive(Default)]
+pub(super) struct Changers {
+    /// ... and should not.
+    pub(super) changeable_by: Vec<Account>,
+    /// ... which is normal.
+    pub(super) others: Vec<Account>,
+}
 
 /// Asked of Windows, which reads it from a part of the registry only an
 /// administrator can write; `%ProgramFiles%` is the user's.
@@ -130,22 +165,23 @@ fn try_read(file: &Path, writers: &Writers) -> Result<Reading, Reading> {
         .map_err(|status| failed(status, true))?;
     let bytes = contents(&file)?;
 
-    let mut read = FileRead {
-        bytes,
-        ..FileRead::default()
-    };
     if writers.anyone {
-        return Ok(Reading::Read(read));
+        return Ok(Reading::Read(FileRead {
+            bytes,
+            ..FileRead::default()
+        }));
     }
+    let mut who = Changers::default();
     let user = asked_about(writers.user);
     let own_sid = own_sid();
     let mut judge = |handle: &Handle, changes: u32| {
         judge(
-            handle,
+            handle.0,
+            &FILES,
             changes,
             user.as_ref(),
             own_sid.as_deref(),
-            &mut read,
+            &mut who,
         );
     };
     judge(&file, CHANGES_FILE);
@@ -156,11 +192,31 @@ fn try_read(file: &Path, writers: &Writers) -> Result<Reading, Reading> {
         if !parent.eq_ignore_ascii_case(&here) {
             match open_folder(parent) {
                 Ok(parent) => judge(&parent, CHANGES_FOLDER),
-                Err(_) => add(&mut read.changeable_by, Account::Unknown),
+                Err(_) => add(&mut who.changeable_by, Account::Unknown),
             }
         }
     }
-    Ok(Reading::Read(read))
+    Ok(Reading::Read(FileRead {
+        bytes,
+        changeable_by: who.changeable_by,
+        others: who.others,
+    }))
+}
+
+/// Who can change what the registry key `key` holds. The keys above it are
+/// not looked at, as the folders above the policy file's are not.
+pub(super) fn judge_key(key: HKEY, user: AskUser) -> Changers {
+    let mut who = Changers::default();
+    let user = asked_about(user);
+    judge(
+        key,
+        &KEYS,
+        CHANGES_KEY,
+        user.as_ref(),
+        own_sid().as_deref(),
+        &mut who,
+    );
+    who
 }
 
 /// The folder of `file` as the object manager names it, by the computer's
@@ -384,15 +440,16 @@ fn final_path(handle: &Handle) -> Option<String> {
     }
 }
 
-/// Adds to `read` those who may do `changes` to what `handle` is of.
-/// `user` is asked with `AccessCheck`; the groups everybody is in, and all
-/// others, are found in the list of rights.
+/// Adds to `who` those who may do `changes` to what `handle`, a `kind`, is
+/// of. `user` is asked with `AccessCheck`; the groups everybody is in, and
+/// all others, are found in the list of rights.
 fn judge(
-    handle: &Handle,
+    handle: HANDLE,
+    kind: &Kind,
     changes: u32,
     user: Option<&Handle>,
     own_sid: Option<&str>,
-    read: &mut FileRead,
+    who: &mut Changers,
 ) {
     let mut owner: PSID = ptr::null_mut();
     let mut rights: *mut ACL = ptr::null_mut();
@@ -401,8 +458,8 @@ fn judge(
     // `owner` and `rights` point into it.
     let status = unsafe {
         GetSecurityInfo(
-            handle.0,
-            SE_FILE_OBJECT,
+            handle,
+            kind.object,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             ptr::null_mut(),
@@ -412,32 +469,32 @@ fn judge(
         )
     };
     if status != 0 || descriptor.is_null() {
-        add(&mut read.changeable_by, Account::Unknown);
+        add(&mut who.changeable_by, Account::Unknown);
         return;
     }
-    if user.is_some_and(|user| may(user, descriptor, changes)) {
-        add(&mut read.changeable_by, Account::ThisUser);
+    if user.is_some_and(|user| may(user, descriptor, kind, changes)) {
+        add(&mut who.changeable_by, Account::ThisUser);
     }
     if rights.is_null() {
         // No list at all: everything is allowed to everybody.
-        add(&mut read.changeable_by, Account::Everyone);
+        add(&mut who.changeable_by, Account::Everyone);
     } else {
         // SAFETY: the list of the descriptor, which still lives.
-        for sid in unsafe { with_rights(rights, changes) } {
-            place(&sid, own_sid, user.is_some(), read);
+        for sid in unsafe { with_rights(rights, kind, changes) } {
+            place(&sid, own_sid, user.is_some(), who);
         }
     }
     // Whoever owns it can always give themselves the rights.
     // SAFETY: the descriptor's owner.
     if let Some(sid) = unsafe { sid_text(owner) } {
-        place(&sid, own_sid, user.is_some(), read);
+        place(&sid, own_sid, user.is_some(), who);
     }
     // SAFETY: allocated by `GetSecurityInfo`.
     unsafe { LocalFree(descriptor) };
 }
 
-/// Puts the account `sid`, which can change the file, where it belongs.
-fn place(sid: &str, own_sid: Option<&str>, user_asked: bool, read: &mut FileRead) {
+/// Puts the account `sid`, which can change the policy, where it belongs.
+fn place(sid: &str, own_sid: Option<&str>, user_asked: bool, who: &mut Changers) {
     const EXPECTED: [&str; 5] = [
         // SYSTEM, Administrators and the Windows installer's own account.
         "S-1-5-18",
@@ -458,9 +515,9 @@ fn place(sid: &str, own_sid: Option<&str>, user_asked: bool, read: &mut FileRead
         _ => None,
     };
     if let Some(everybody) = everybody {
-        add(&mut read.changeable_by, everybody);
+        add(&mut who.changeable_by, everybody);
     } else if !EXPECTED.contains(&sid) && !(user_asked && own_sid == Some(sid)) {
-        add(&mut read.others, Account::Sid(sid.to_owned()));
+        add(&mut who.others, Account::Sid(sid.to_owned()));
     }
 }
 
@@ -470,7 +527,7 @@ fn place(sid: &str, own_sid: Option<&str>, user_asked: bool, read: &mut FileRead
 /// # Safety
 ///
 /// `rights` is a valid access control list.
-unsafe fn with_rights(rights: *const ACL, changes: u32) -> Vec<String> {
+unsafe fn with_rights(rights: *const ACL, kind: &Kind, changes: u32) -> Vec<String> {
     let mut refused: Vec<(String, u32)> = Vec::new();
     let mut found = Vec::new();
     for index in 0..u32::from((*rights).AceCount) {
@@ -484,13 +541,13 @@ unsafe fn with_rights(rights: *const ACL, changes: u32) -> Vec<String> {
         if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
             continue;
         }
-        let kind = u32::from(header.AceType);
-        let allows = kind == ACCESS_ALLOWED_ACE_TYPE || kind == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
-        if !allows && kind != ACCESS_DENIED_ACE_TYPE {
+        let says = u32::from(header.AceType);
+        let allows = says == ACCESS_ALLOWED_ACE_TYPE || says == ACCESS_ALLOWED_CALLBACK_ACE_TYPE;
+        if !allows && says != ACCESS_DENIED_ACE_TYPE {
             continue;
         }
         let mut mask = (*entry).Mask;
-        MapGenericMask(&mut mask, &FILE_RIGHTS);
+        MapGenericMask(&mut mask, &kind.rights);
         let sid = ptr::addr_of!((*entry).SidStart).cast_mut().cast::<c_void>();
         let Some(sid) = sid_text(sid) else { continue };
         if allows {
@@ -509,7 +566,7 @@ unsafe fn with_rights(rights: *const ACL, changes: u32) -> Vec<String> {
 }
 
 /// Whether the person `user` stands for may do any of `changes`.
-fn may(user: &Handle, descriptor: PSECURITY_DESCRIPTOR, changes: u32) -> bool {
+fn may(user: &Handle, descriptor: PSECURITY_DESCRIPTOR, kind: &Kind, changes: u32) -> bool {
     let mut privileges = [0u64; 64];
     let mut length = std::mem::size_of_val(&privileges) as u32;
     let mut granted = 0u32;
@@ -521,7 +578,7 @@ fn may(user: &Handle, descriptor: PSECURITY_DESCRIPTOR, changes: u32) -> bool {
             descriptor,
             user.0,
             MAXIMUM_ALLOWED,
-            &FILE_RIGHTS,
+            &kind.rights,
             privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
             &mut length,
             &mut granted,

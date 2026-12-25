@@ -1,8 +1,13 @@
 <script lang="ts">
   // The Preferences view's "Set by your organisation" (#176): only while
-  // this computer has a policy. What it decides, what of its file is not
-  // applied and why, who else can change the file, and when it was read.
-  import { policy, refreshPolicy, type PolicyReport } from "./policy.svelte";
+  // this computer has a policy. What it decides, what of it is not applied
+  // and why, who else can change it, where it is and when it was read.
+  import {
+    policy,
+    refreshPolicy,
+    type PolicyReport,
+    type PolicySource,
+  } from "./policy.svelte";
 
   /** `shown`: the view is on screen (a hidden tab stays mounted);
    * `active`: its pane is the one in use. */
@@ -21,11 +26,23 @@
   const valuesOf = ({ value, values }: Decided) =>
     values ?? (value === undefined ? [] : [value]);
 
+  /** Who says so, where the policy has two sources. */
+  const saidBy = (source: PolicySource) =>
+    report?.file && report.groupPolicy
+      ? source === "file"
+        ? " (policy file)"
+        : " (Group Policy)"
+      : "";
+
   const clock = new Intl.DateTimeFormat(undefined, {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
   });
+  /** The end of the sentence that says where the policy is. */
+  const readAt = $derived(
+    report?.readAtMs ? `, last read at ${clock.format(report.readAtMs)}.` : ".",
+  );
 </script>
 
 {#if report}
@@ -48,7 +65,7 @@
             {:else}
               <span class="rule">{each.rule}</span>
             {/each}
-            {each.explanation}
+            {each.explanation}{saidBy(each.source)}
           </dd>
         {/each}
       </dl>
@@ -65,7 +82,9 @@
         {#each report.notApplied as mistake, index (index)}
           <li data-policy-not-applied={mistake.kind}>
             {#if mistake.key}<code>{mistake.key}</code>{/if}
-            {mistake.what}{mistake.line ? ` (line ${mistake.line})` : ""}
+            {mistake.what}{mistake.line
+              ? ` (line ${mistake.line})`
+              : ""}{saidBy(mistake.source)}
           </li>
         {/each}
       </ul>
@@ -76,9 +95,14 @@
       </p>
     {/if}
     <p class="hint">
-      From <code data-policy-file>{report.file}</code>{report.readAtMs
-        ? `, last read at ${clock.format(report.readAtMs)}`
-        : ""}.
+      From
+      {#if report.groupPolicy}
+        Group Policy (<code data-policy-key>{report.groupPolicy}</code
+        >){report.file ? " and" : readAt}
+      {/if}
+      {#if report.file}
+        <code data-policy-file>{report.file}</code>{readAt}
+      {/if}
     </p>
   </section>
 {/if}

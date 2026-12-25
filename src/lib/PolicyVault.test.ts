@@ -38,11 +38,13 @@ function under(
     report: {
       set: true,
       file: "/etc/policy.yaml",
+      groupPolicy: null,
       settings: Object.entries(rules).map(([setting, rule]) => ({
         setting: setting as PolicySetting,
         title: setting,
         rule,
         explanation: "",
+        source: "file",
       })),
       notApplied: [],
       fullyApplied: true,

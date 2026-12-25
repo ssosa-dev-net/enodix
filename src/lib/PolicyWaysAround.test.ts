@@ -37,7 +37,10 @@ function under(
     report: {
       set: true,
       file: "/etc/policy.yaml",
-      settings: [{ setting, title: setting, rule, explanation: "" }],
+      groupPolicy: null,
+      settings: [
+        { setting, title: setting, rule, explanation: "", source: "file" },
+      ],
       notApplied: [],
       fullyApplied: true,
       notices: [],

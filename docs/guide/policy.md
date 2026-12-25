@@ -1,8 +1,9 @@
 # A policy for everybody on a computer
 
 An administrator can decide some settings of enodix for everybody who uses a
-computer, with a file that only an administrator can write. Nobody needs one:
-without the file, enodix works as it always has.
+computer, with a file that only an administrator can write, or on Windows with
+[Group Policy](#group-policy). Nobody needs one: without it, enodix works as it
+always has.
 
 ```yaml
 legacy_crypto: forbidden
@@ -108,6 +109,43 @@ change it.
 
 A file that others can change still counts: its rules are applied, and a notice
 says who can change it.
+
+## Group Policy
+
+On Windows, the same settings can come from Group Policy. `enodix-cli` writes the
+template for its editor, two files, to a folder:
+
+```powershell
+enodix-cli policy template C:\Temp\enodix-template
+```
+
+Copy `enodix.admx` and the folder `en-US` with `enodix.adml` to
+`C:\Windows\PolicyDefinitions`, or for a domain to the central store,
+`\\example.com\SYSVOL\example.com\Policies\PolicyDefinitions`. The editor then
+shows the settings under Computer Configuration, Administrative Templates,
+enodix. The text is in English. Write the template anew after an update that
+brings settings, and copy it over the old one.
+
+- **Enabled** sets the rule in the name of the setting, such as "Agent
+  forwarding: forbidden", or the value that you give there.
+- **Disabled** and **Not configured** leave the setting to the user.
+
+Group Policy writes each setting as a value of the same name as in the file to
+the registry key `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\enodix`. Another tool that
+manages computers can write there directly: a text (`REG_SZ`) such as `forbidden`,
+a number of minutes (`REG_DWORD`, or as text), and for `workspace_folders` a list
+(`REG_MULTI_SZ`, or a text with one folder). enodix reads the key in the computer's
+part of the registry only. A key below a user's own part counts for nothing, as
+the user could write it.
+
+**With a file as well**, the rules of both hold. Where both give a setting
+another value (a folder, a number of minutes, `required` and `forbidden`), Group
+Policy's counts. `allowed`, which **Disabled** writes, takes nothing away: a rule
+in the file goes on. Preferences and `enodix-cli policy` then say for each rule
+where it comes from.
+
+Try the settings on one computer before you give them to all: run `gpupdate`
+there and then `enodix-cli policy`, which shows what counts and what does not.
 
 ## The settings
 
@@ -327,10 +365,12 @@ status is 1 when the policy there is not applied as it should be
 
 ## When a change counts
 
-enodix reads the file when it starts and once a minute while it runs. A new rule
-holds within a minute. A rule taken out of the file stops within a minute and
-five seconds: enodix looks twice, so that a file being replaced is not taken for
-no policy.
+enodix reads the file, and on Windows what Group Policy wrote, when it starts and
+once a minute while it runs. A new rule holds within a minute. A rule taken out
+of the policy stops within a minute and five seconds: enodix looks twice, so that
+a file being replaced, or Group Policy writing its values again, is not taken for
+no policy. Windows itself fetches a change of Group Policy only every 90 minutes
+or so, or with `gpupdate`.
 
 A rule holds from the next connection. Sessions, transfers and jobs that are
 already connected go on, and a session that is open keeps the log it has. A new
@@ -349,7 +389,7 @@ there without a file, enodix looks twice each time it starts, and every
 ## What users see
 
 - **Preferences** has a section **Set by your organisation**: what the policy
-  decides, what is not applied and why, where the file is and when it was last
+  decides, what is not applied and why, where the policy is and when it was last
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
@@ -383,7 +423,8 @@ policy forbids (`forbidden_algorithms`).
 ## When something is wrong with the file
 
 A mistake costs only what it touches. It never closes something the policy does
-not mention.
+not mention. The same goes for the values of Group Policy, and what is wrong with
+one of the two costs the other nothing.
 
 | What is wrong                                                                      | What happens                                                                                                                                                                                         |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -393,7 +434,7 @@ not mention.
 | A path in `workspace_folders` that is no full one | It is left out, and the rest of the list applies. When none is left, that setting is not applied: workspaces open from anywhere. |
 | A number of minutes that is none, or too large                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
-| Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |
+| Others can change the file, or the registry key of Group Policy                    | Its rules apply.                                                                                                                                                                                     |
 | It is not text in UTF-8, it is larger than 256 KiB, or users may not read it        | An enodix that is running keeps the rules it read before. One that starts applies none.                                                                                                              |
 | It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts goes by every rule that is `forbidden` or `required` in the table above, until it can read the file. It tries again every five seconds. |
 

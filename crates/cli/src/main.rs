@@ -67,6 +67,7 @@ Usage:
   {NAME} logs check [<log folder>] [--copy] [--expect <hash>] [--json]
   {NAME} policy [--json]
   {NAME} policy check <file>
+  {NAME} policy template <folder>
   {NAME} clear-keychain --yes
   {NAME} unregister-schedules --yes
   {NAME} [--test-run] [--approval-from-stdin] <command> <arguments>
@@ -236,7 +237,7 @@ logs        check reads a folder of session logs (without one, the folder
             recorded; 1: something is not, or there is no record. --json
             prints {{\"format\": 1, \"passed\": ..., \"findings\": [...], ...}}.
 policy      prints what an administrator has decided for everybody who uses
-            this computer, what of the policy file is not applied and why, and
+            this computer, what of the policy is not applied and why, and
             who else can change it (--json: as JSON). Exit status 1 when the
             policy is not applied as it should be; a setting this version does
             not know is named and is no failure. Any other command says what is
@@ -244,6 +245,8 @@ policy      prints what an administrator has decided for everybody who uses
             check reads a policy file anywhere, before it is rolled out:
             status 1 for anything wrong with it, an unknown setting too. It
             does not check who can change the file.
+            template writes the settings for the Group Policy editor of
+            Windows to a folder, as an ADMX and an ADML file.
 clear-keychain
             removes every credential profile and named secret {PRODUCT}
             keeps in the system keychain, of every workspace, and says how

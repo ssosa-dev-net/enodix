@@ -1,11 +1,14 @@
-//! Where the policy file is, reading it so that nobody who may only read it
-//! can hold it up for the others, and who could have written it.
+//! Where the policy is (a file, and on Windows a part of the registry),
+//! reading it so that nobody who may only read it can hold it up for the
+//! others, and who could have written it.
 //!
-//! The place is a constant of the core and no environment variable names
-//! it: whoever starts the program controls those.
+//! The places are constants of the core and no environment variable names
+//! them: whoever starts the program controls those.
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod registry;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -16,8 +19,21 @@ use unix as system;
 #[cfg(windows)]
 use windows as system;
 
+#[cfg(windows)]
+pub(super) use registry::read as read_group_policy;
+#[cfg(windows)]
+pub use registry::read_users_key_for_tests;
+
 /// The policy file's name.
 pub const FILE_NAME: &str = "policy.yaml";
+
+/// The key Group Policy writes the settings to, below the computer's own
+/// part of the registry. Windows lets only administrators write below
+/// `Policies`.
+pub(super) const GROUP_POLICY_SUBKEY: &str = r"SOFTWARE\Policies\enodix";
+
+/// The same in full, as the registry's editor shows it.
+pub const GROUP_POLICY_KEY: &str = r"HKEY_LOCAL_MACHINE\SOFTWARE\Policies\enodix";
 
 /// Where a policy file is, and who may have written it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +98,16 @@ impl Place {
     }
 }
 
-/// What came of reading the policy file.
+/// What came of reading the policy file, or what Group Policy wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reading {
-    /// There is none; `folder`: but its folder is there.
+    /// There is none; `folder`: but its folder is there, or its key or the
+    /// one above was written to a moment ago, so that one may be on its way.
     Absent { folder: bool },
-    /// What is in it, and who could have written that.
+    /// What is in the file, and who could have written that.
     Read(FileRead),
+    /// The same for what Group Policy wrote.
+    Values(ValuesRead),
     /// It cannot be read, and only an administrator, or nobody, can have
     /// caused that: it is too large, or users may not read it.
     Unreadable(String),
@@ -107,7 +126,29 @@ pub struct FileRead {
     pub others: Vec<Account>,
 }
 
-/// Somebody with the right to change the policy file.
+/// The settings Group Policy wrote, as they were read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValuesRead {
+    /// What each value is called and holds.
+    pub values: Vec<(String, Data)>,
+    /// Somebody wrote to them a moment ago: there may be more to come.
+    pub being_written: bool,
+    /// As [`FileRead`]'s.
+    pub changeable_by: Vec<Account>,
+    pub others: Vec<Account>,
+}
+
+/// What a value in the registry holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Data {
+    Text(String),
+    Number(u32),
+    List(Vec<String>),
+    /// Something no setting is written as.
+    Other,
+}
+
+/// Somebody with the right to change the policy.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Account {
     /// The person running the program.

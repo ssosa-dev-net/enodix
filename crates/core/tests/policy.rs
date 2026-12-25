@@ -2039,6 +2039,8 @@ fn no_program_replaces_the_policy() {
                 "Policy::for_tests",
                 "Place::for_tests",
                 "reading_with",
+                "and_group_policy",
+                "read_users_key_for_tests",
             ] {
                 assert!(!text.contains(never), "{name} calls {never}");
             }

@@ -26,6 +26,8 @@ export type PolicySetting =
   | "script_jobs"
   | "proxy_commands"
   | "workspace_folders";
+/** Where a rule comes from: Windows' Group Policy, or the policy file. */
+export type PolicySource = "group_policy" | "file";
 /** `set`: a value counts, which stands beside it. */
 export type PolicyRule = "forbidden" | "required" | "set";
 
@@ -47,7 +49,10 @@ export interface Held {
 export interface PolicyReport {
   /** There is a policy; without one the rest is empty. */
   set: boolean;
+  /** The policy file, if there is one. */
   file: string | null;
+  /** The registry key, if Group Policy wrote settings there. */
+  groupPolicy: string | null;
   settings: {
     setting: PolicySetting;
     title: string;
@@ -57,10 +62,12 @@ export interface PolicyReport {
     /** The same for a setting that takes a list. */
     values?: string[];
     explanation: string;
+    source: PolicySource;
   }[];
-  /** What stands in the file and does not count as written. */
+  /** What stands in it and does not count as written. */
   notApplied: {
     kind: "unknownKey" | "wrongValue" | "notYaml";
+    source: PolicySource;
     key: string | null;
     line: number | null;
     what: string;
@@ -68,9 +75,9 @@ export interface PolicyReport {
   fullyApplied: boolean;
   /** What everybody is told for as long as it is so, in whole sentences. */
   notices: string[];
-  /** Other accounts that can change the file, which is normal. */
+  /** Other accounts that can change it, which is normal. */
   alsoChangeableBy: string[];
-  /** When the file was last read, in milliseconds since 1970 (a failed
+  /** When it was last read, in milliseconds since 1970 (a failed
    * attempt does not count). */
   readAtMs: number | null;
 }

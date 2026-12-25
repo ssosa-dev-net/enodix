@@ -34,6 +34,7 @@ const TURNED_OFF = "This workspace turns it off; your organisation requires it";
 const NO_REPORT: PolicyReport = {
   set: false,
   file: null,
+  groupPolicy: null,
   settings: [],
   notApplied: [],
   fullyApplied: true,
@@ -55,6 +56,7 @@ function view(
       title: "Outdated algorithms",
       rule: rules.legacy,
       explanation: "SSH connections use modern algorithms only.",
+      source: "file",
     });
   if (rules.updates)
     settings.push({
@@ -62,6 +64,7 @@ function view(
       title: "Update check",
       rule: rules.updates,
       explanation: "About the check.",
+      source: "file",
     });
   const required = rules.updates === "required";
   return {
@@ -167,6 +170,7 @@ test("Preferences lists what the organisation has set and where from", async () 
         notApplied: [
           {
             kind: "unknownKey",
+            source: "file",
             key: "legacy_cripto",
             line: 5,
             what: "unknown setting",
@@ -186,6 +190,56 @@ test("Preferences lists what the organisation has set and where from", async () 
   expect(text("[data-policy-changeable-by]")).toContain("CORP\\Server Admins");
   expect(text("[data-policy-file]")).toBe(FILE);
   expect(find("[data-policy-problem]")).toBeNull();
+});
+
+/** Which of two sources decides is only said where there are two. */
+test("Preferences says what comes from Group Policy", async () => {
+  const key = "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\enodix";
+  const from = () =>
+    text("[data-policy]")
+      .replace(/\s+/g, " ")
+      .match(/From .*/)?.[0];
+  const { report } = view({ legacy: "forbidden", updates: "required" });
+  const settings: PolicyReport["settings"] = [
+    { ...report.settings[0], source: "group_policy" },
+    report.settings[1],
+  ];
+  const notApplied: PolicyReport["notApplied"] = [
+    {
+      kind: "unknownKey",
+      source: "group_policy",
+      key: "log_colour",
+      line: null,
+      what: "unknown setting",
+    },
+  ];
+  await under(
+    view({}, { groupPolicy: key, settings, notApplied, readAtMs: null }),
+  );
+  await show(PreferencesView, {});
+  expect(from()).toBe(`From Group Policy (${key}) and ${FILE}.`);
+  const decided = (setting: string) =>
+    text(`[data-policy-setting=${setting}]`).trim();
+  expect(decided("legacy_crypto")).toMatch(/\(Group Policy\)$/);
+  expect(decided("update_check")).toMatch(/\(policy file\)$/);
+  expect(text("[data-policy-not-applied]").trim()).toBe(
+    "log_colour unknown setting (Group Policy)",
+  );
+
+  await under(
+    view(
+      {},
+      {
+        file: null,
+        groupPolicy: key,
+        settings: settings.slice(0, 1),
+        notApplied,
+        readAtMs: null,
+      },
+    ),
+  );
+  expect(from()).toBe(`From Group Policy (${key}).`);
+  expect(decided("legacy_crypto")).toMatch(/algorithms only\.$/);
 });
 
 test("a policy that is not in order says why in Preferences", async () => {
@@ -394,6 +448,7 @@ function logsView(): PolicyView {
     rule: value === undefined ? ("required" as const) : ("set" as const),
     ...(value === undefined ? {} : { value }),
     explanation: "About it.",
+    source: "file" as const,
   });
   const settings = [
     rule("session_logs"),

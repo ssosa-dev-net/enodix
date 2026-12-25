@@ -1,4 +1,5 @@
-//! The policy file's text: one `key: word` per line, or a key and a list.
+//! What a policy says: the file's text, one `key: word` per line or a key
+//! and a list, and the values Group Policy writes, one for each key.
 //!
 //! A mistake costs as little as possible. An unknown key is named and
 //! nothing else happens; a wrong value counts for its own key only; and in
@@ -10,7 +11,9 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_norway::Value;
 
+use super::places::Data;
 use super::settings::{Rule, Setting, Takes};
+use super::Source;
 use crate::workspace::depth;
 
 /// A policy file larger than this is refused.
@@ -19,11 +22,13 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024;
 /// The longest piece of the file a message repeats.
 const SHOWN: usize = 60;
 
-/// Something in the policy file that is not applied as written.
+/// Something in the policy that is not applied as written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Mistake {
     pub kind: MistakeKind,
+    /// Where it is.
+    pub source: Source,
     /// The key it is about, as written; `None` for the file as a whole.
     pub key: Option<String>,
     /// The line, counted from 1, when it is known.
@@ -51,6 +56,55 @@ pub(super) struct Contents {
     pub(super) mistakes: Vec<Mistake>,
 }
 
+/// Reads the values Group Policy wrote. The registry does not tell upper
+/// from lower case in their names, so neither does this.
+pub(super) fn of_values(values: &[(String, Data)]) -> Contents {
+    let mut contents = Contents::default();
+    for (name, data) in values {
+        let Some(setting) = Setting::of_key(&name.to_ascii_lowercase()) else {
+            contents.mistakes.push(Mistake::unknown(name, None));
+            continue;
+        };
+        let rule = match value_of(data) {
+            Ok(value) => rule_in(setting, &value),
+            Err(what) => Err(WrongValue::from(what.to_owned())),
+        };
+        contents.take(setting, None, rule);
+    }
+    for mistake in &mut contents.mistakes {
+        mistake.source = Source::GroupPolicy;
+    }
+    contents
+}
+
+/// `data` as the same setting has it in a file.
+fn value_of(data: &Data) -> Result<Value, &'static str> {
+    let text = |text: &String| match text.trim() {
+        "" => Ok(Value::Null),
+        word if word.contains(is_unseen) => Err("has a character in it that cannot be seen"),
+        word => Ok(Value::String(word.into())),
+    };
+    match data {
+        Data::Text(word) => text(word),
+        Data::Number(number) => Ok(Value::Number((*number).into())),
+        Data::List(items) => {
+            let items: Vec<&String> = items
+                .iter()
+                .filter(|item| !item.trim().is_empty())
+                .collect();
+            match items.is_empty() {
+                true => Ok(Value::Null),
+                false => items
+                    .into_iter()
+                    .map(text)
+                    .collect::<Result<_, _>>()
+                    .map(Value::Sequence),
+            }
+        }
+        Data::Other => Err("is no text, no number and no list"),
+    }
+}
+
 /// Reads a policy file's bytes; the error is why it is no text.
 pub(super) fn read(bytes: &[u8]) -> Result<Contents, String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
@@ -76,12 +130,7 @@ fn parse(text: &str) -> Contents {
                 let line = line_of(text, &key);
                 match Setting::of_key(&key) {
                     Some(setting) => contents.take(setting, line, rule_in(setting, &value)),
-                    None => contents.mistakes.push(Mistake {
-                        kind: MistakeKind::UnknownKey,
-                        key: Some(cut(&key)),
-                        line,
-                        what: "unknown setting".into(),
-                    }),
+                    None => contents.mistakes.push(Mistake::unknown(&key, line)),
                 }
             }
             contents
@@ -104,6 +153,18 @@ fn parse(text: &str) -> Contents {
     }
 }
 
+impl Mistake {
+    fn unknown(key: &str, line: Option<usize>) -> Self {
+        Self {
+            kind: MistakeKind::UnknownKey,
+            source: Source::File,
+            key: Some(cut(key)),
+            line,
+            what: "unknown setting".into(),
+        }
+    }
+}
+
 impl Contents {
     fn take(
         &mut self,
@@ -120,6 +181,7 @@ impl Contents {
             let instead = rest.or_else(|| setting.when_wrong());
             self.mistakes.push(Mistake {
                 kind: MistakeKind::WrongValue,
+                source: Source::File,
                 key: Some(setting.file_key().into()),
                 line,
                 what: format!("{what}; {counts}"),
@@ -205,6 +267,7 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
         rules: BTreeMap::new(),
         mistakes: vec![Mistake {
             kind: MistakeKind::NotYaml,
+            source: Source::File,
             key: None,
             line,
             what,

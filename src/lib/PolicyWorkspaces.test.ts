@@ -26,6 +26,7 @@ function under(
     report: {
       set: true,
       file: "/etc/enodix/policy.yaml",
+      groupPolicy: null,
       settings,
       notApplied: [],
       fullyApplied: true,

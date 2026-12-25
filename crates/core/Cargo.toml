@@ -168,6 +168,9 @@ tokio = { workspace = true, features = ["test-util"] }
 # chosen hash. Both are already in the tree through russh.
 curve25519-dalek = "5"
 signature = "3"
+# Reads the Group Policy template (tests/policy_group.rs). Already in the
+# tree through Tauri.
+quick-xml = "0.42"
 # The certificates of the in-process TLS telnet device (#133), made at run
 # time: a test authority, device certificates it signs, self-signed ones.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

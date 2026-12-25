@@ -132,7 +132,7 @@ impl Serialize for Rule {
 }
 
 /// The word that means "no rule": people will write it.
-const ALLOWED: &str = "allowed";
+pub(super) const ALLOWED: &str = "allowed";
 
 /// What a setting is given in the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,13 +151,15 @@ pub(super) enum Takes {
 
 /// A folder and a server as an administrator may write them, for what is
 /// said about a value that is none.
+const WINDOWS_FOLDER: &str = r"D:\Session logs";
+const WINDOWS_WORKSPACES: &str = r"C:\Network";
 const A_FOLDER: &str = if cfg!(windows) {
-    r"D:\Session logs"
+    WINDOWS_FOLDER
 } else {
     "/srv/session-logs"
 };
 const A_WORKSPACE_FOLDER: &str = if cfg!(windows) {
-    r"C:\Network"
+    WINDOWS_WORKSPACES
 } else {
     "/srv/network"
 };
@@ -442,6 +444,16 @@ impl Setting {
                 self.takes().described(&such_as)
             )),
         }
+    }
+
+    /// What it takes, in words, with an example for Windows.
+    pub(super) fn on_windows(self) -> String {
+        let such_as = match self {
+            Self::LogFolder => WINDOWS_FOLDER.into(),
+            Self::WorkspaceFolders => WINDOWS_WORKSPACES.into(),
+            _ => self.rules().first().map(Rule::written).unwrap_or_default(),
+        };
+        self.takes().described(&such_as)
     }
 }
 
