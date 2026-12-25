@@ -274,7 +274,7 @@ jobs:
             libudev-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libssl-dev patchelf file xdg-utils rpm2cpio cpio squashfs-tools \
             webkit2gtk-driver xdotool x11-utils imagemagick wmctrl socat \
-            openssh-client python3-venv python3-gi gir1.2-gtk-3.0 \
+            openssh-client openssh-server python3-venv python3-gi gir1.2-gtk-3.0 \
             xvfb dbus xfwm4 xfce4-panel xfce4-settings xfce4-whiskermenu-plugin \
             xdg-desktop-portal-gtk gnome-themes-extra thunar epiphany-browser \
             desktop-file-utils

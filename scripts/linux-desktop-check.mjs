@@ -21,7 +21,7 @@
 // window as the X server has it (ImageMagick's `import`, found by
 // `xdotool`).
 //
-// It starts, on ports 24722-24729 of 127.0.0.1: the example SSH server
+// It starts, on ports 24722-24730 of 127.0.0.1: the example SSH server
 // (with telnet), a release server for the update check, and tauri-driver.
 // It starts an ssh-agent of its own holding the test key. The app gets a
 // temporary data folder (ENODIX_DATA_DIR) and temporary XDG folders, so
@@ -35,6 +35,11 @@
 // A serial console is opened on a pseudo terminal that `socat` forwards
 // to a TCP port the script plays the device on (as a console server's
 // port reached with `socat pty,... tcp:...` looks).
+//
+// An `sshd` of this computer, started as the user who runs the check and
+// offering only the MAC `hmac-md5`, plays the old device that the app's SSH
+// library cannot reach (#82): the failure card must offer the system ssh tab,
+// and that tab must log in, with the test key in the check's agent.
 //
 // `--desktop xfce|gnome` (#58) runs all of it inside a real desktop
 // session out of sight (scripts/linux-desktop-session.mjs: XFCE on a
@@ -60,8 +65,9 @@
 // what the desktop's opener then does.
 //
 // Needs, besides those two: Rust (to build the example server),
-// openssh-client (ssh-agent, ssh-add), python3 with venv, socat, and the
-// app's package installed (/usr/bin/enodix-cli, used from the shell).
+// openssh-client (ssh-agent, ssh-add), openssh-server (its sshd program, not
+// its service), python3 with venv, socat, and the app's package installed
+// (/usr/bin/enodix-cli, used from the shell).
 
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -77,7 +83,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 
 import {
@@ -94,6 +100,7 @@ const RELEASE_PORT = 24724;
 const DRIVER_PORT = 24727;
 const NATIVE_PORT = 24728;
 const CONSOLE_PORT = 24729;
+const OLD_DEVICE_PORT = 24730;
 const USERNAME = "engineer";
 const PASSWORD = "correct horse";
 const MASTER_PASSWORD = "linux desktop master";
@@ -157,6 +164,8 @@ const openedFile = join(temp, "opened.txt");
 /** What the desktop's opener got as its environment (with --desktop). */
 const openerEnvironmentFile = join(temp, "opener-environment.txt");
 const consolePort = join(temp, "ttyCONSOLE");
+/** What the old device's sshd logs (startOldDevice). */
+const oldDeviceLog = join(temp, "old-device.log");
 const pictures = options.pictures ?? join(temp, "pictures");
 const children = [];
 /** The desktop session, with --desktop (startDesktop). */
@@ -228,8 +237,8 @@ function alive(pid) {
 }
 
 /** The workspace: hosts logging in with a password, a key and the agent
- * (profiles of those names), a telnet host, one with a web link, and a
- * Jobs folder with a script. */
+ * (profiles of those names), a telnet host, one with a web link, the old
+ * device, and a Jobs folder with a script. */
 function createWorkspace() {
   mkdirSync(join(workspace, "Lab"), { recursive: true });
   mkdirSync(join(workspace, "Jobs"), { recursive: true });
@@ -247,6 +256,10 @@ function createWorkspace() {
   writeFileSync(
     join(workspace, "Lab", "sw-telnet.yaml"),
     `name: sw-telnet\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\n`,
+  );
+  writeFileSync(
+    join(workspace, "Lab", "sw-old.yaml"),
+    `name: sw-old\naddress: 127.0.0.1\nport: ${OLD_DEVICE_PORT}\ncredential_profile: lab-old\n`,
   );
   writeFileSync(
     join(workspace, "Jobs", "jobs-r1.yaml"),
@@ -362,6 +375,7 @@ async function startServers() {
     encoding: "utf8",
   });
   if (added.status !== 0) fail(`ssh-add: ${added.stderr}`);
+  await startOldDevice();
   // The update check's manifest, and the pages a browser opens (each
   // visit recorded with the browser's name for itself).
   const release = { requests: 0, visits: [] };
@@ -393,6 +407,73 @@ async function startServers() {
   );
   release.close = () => server.close();
   return release;
+}
+
+/** The old device: an `sshd` that offers `hmac-md5` as its only MAC, with a
+ * cipher that needs one (a cipher with its own integrity check would do
+ * without, and the app could connect). It runs as this user, who alone can
+ * log in to it, with the test key; instead of a shell it answers each line
+ * typed. */
+async function startOldDevice() {
+  const folder = join(temp, "old-device");
+  mkdirSync(folder);
+  const hostKey = join(folder, "host_key");
+  const made = spawnSync(
+    "ssh-keygen",
+    ["-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", hostKey],
+    { encoding: "utf8" },
+  );
+  if (made.status !== 0) fail(`ssh-keygen: ${made.stderr}`);
+  copyFileSync(
+    join(ROOT, "crates/core/tests/fixtures/keys/rsa_client.pub"),
+    join(folder, "authorized_keys"),
+  );
+  const device = join(folder, "device.sh");
+  writeFileSync(
+    device,
+    [
+      "#!/bin/sh",
+      "printf 'sw-old> '",
+      "while read -r line; do printf 'answer to %s\\nsw-old> ' \"$line\"; done",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const config = join(folder, "sshd_config");
+  writeFileSync(
+    config,
+    [
+      `Port ${OLD_DEVICE_PORT}`,
+      "ListenAddress 127.0.0.1",
+      `HostKey ${hostKey}`,
+      "Ciphers aes256-ctr",
+      "MACs hmac-md5",
+      `AuthorizedKeysFile ${join(folder, "authorized_keys")}`,
+      "PasswordAuthentication no",
+      "KbdInteractiveAuthentication no",
+      // The folder is in the temporary one, which others may write to.
+      "StrictModes no",
+      `PidFile ${join(folder, "sshd.pid")}`,
+      `ForceCommand ${device}`,
+      // The log then names the algorithms agreed on.
+      "LogLevel DEBUG1",
+      "",
+    ].join("\n"),
+  );
+  // sshd wants its full path. As root (a container) it also wants the folder
+  // it keeps its unprivileged half in.
+  if (process.getuid() === 0) mkdirSync("/run/sshd", { recursive: true });
+  const sshd = "/usr/sbin/sshd";
+  if (!existsSync(sshd))
+    fail("sshd is needed for the old device (apt-get install openssh-server)");
+  await startProcess(
+    sshd,
+    ["-D", "-f", config, "-E", oldDeviceLog],
+    process.env,
+    () =>
+      existsSync(oldDeviceLog) &&
+      readFileSync(oldDeviceLog, "utf8").includes("Server listening"),
+  );
 }
 
 /** The app's environment: temporary data and XDG folders, the agent, the
@@ -1472,10 +1553,10 @@ async function vaultOnly(page) {
     "saving a profile explained there is no keychain, turned the vault on and saved it",
   );
 
-  const profile = async (name, kind, fields) => {
+  const profile = async (name, kind, fields, username = USERNAME) => {
     await page.click(`${view} [data-profile-new]`);
     await page.type(`${view} [name=profile-name]`, name);
-    await page.type(`${view} [name=profile-username]`, USERNAME);
+    await page.type(`${view} [name=profile-username]`, username);
     await page.js(
       `const select = document.querySelector(arguments[0]);
        select.value = arguments[1];
@@ -1494,7 +1575,8 @@ async function vaultOnly(page) {
   };
   await profile("lab-key", "private_key", { "profile-key-file": keyFile });
   await profile("lab-agent", "agent", {});
-  step("a key profile and an agent profile were saved into the vault");
+  await profile("lab-old", "agent", {}, userInfo().username);
+  step("a key profile and two agent profiles were saved into the vault");
 
   await openPreferences(page);
   await page.click("[data-vault=turn-off]");
@@ -1706,6 +1788,72 @@ async function closeLiveTab(page, tab) {
     `the tab ${tab} closed`,
     async () => !(await tabIds(page)).includes(tab),
   );
+}
+
+/** 4 (an old device, #82). A device that offers only `hmac-md5`: the app
+ * refuses it, the failure card offers the system ssh tab, and that tab asks
+ * about the host key, logs in and carries what is typed. The device's own
+ * log says that `hmac-md5` was used. */
+async function systemSsh(page) {
+  const before = await tabIds(page);
+  await page.doubleClick('nav [data-host="Lab/sw-old.yaml"]');
+  const failed = await until("the old device's tab", async () =>
+    (await tabIds(page)).find((id) => !before.includes(id)),
+  );
+  const card = `.slot[data-tab="${failed}"] [data-negotiation-failure=unsupported]`;
+  await until("the failure card with the system ssh", () =>
+    page.exists(`${card} [data-system-ssh]`),
+  );
+  const offered = await page.js(
+    `return [...document.querySelectorAll(arguments[0] + " [data-offered=mac] code")].map((name) => name.textContent)`,
+    card,
+  );
+  if (offered.join() !== "hmac-md5")
+    fail(`the failure card lists the MACs ${JSON.stringify(offered)}`);
+  const advice = await page.text(`${card} [data-advice]`);
+  if (!advice.includes("Legacy crypto would not help"))
+    fail(`the failure card says: ${advice}`);
+  await page.picture("4-old-device-refused");
+  step(
+    "a device that offers only hmac-md5 was refused; the failure card says so and offers the system ssh",
+  );
+
+  await page.click(`${card} [data-system-ssh]`);
+  // The local tab takes the failed one's place, under an id of its own.
+  const tab = await until("the system ssh tab", () =>
+    page.js(
+      `return document.querySelector("[data-session-protocol=local]")?.closest(".slot")?.dataset.tab`,
+    ),
+  );
+  const slot = `.slot[data-tab="${tab}"]`;
+  if ((await page.text(`${slot} [data-insecure]`)).trim() !== "Insecure")
+    fail("the system ssh tab is not marked insecure");
+  // The client is asked what it supports, then fetches the key (#408).
+  const trust = trustButton(slot);
+  await until(
+    "the old device's host key asked about",
+    () => page.exists(trust),
+    75000,
+  );
+  await page.click(trust);
+  await until("the old device's prompt", async () =>
+    (await screen(page, slot)).includes("sw-old>"),
+  );
+  await focusTerminal(page, slot);
+  await page.typeKeys("show version\r");
+  await until("the old device's answer", async () =>
+    (await screen(page, slot)).includes("answer to show version"),
+  );
+  const agreed = readFileSync(oldDeviceLog, "utf8").match(
+    /kex: client->server cipher: (\S+) MAC: (\S+)/g,
+  );
+  if (!agreed?.at(-1).endsWith("MAC: hmac-md5"))
+    fail(`the old device's log names other algorithms: ${agreed}`);
+  await page.picture("4-system-ssh");
+  step(
+    `the system ssh tab, marked Insecure, asked about the host key and logged in with hmac-md5 (${agreed.at(-1)}); typing reached the device`,
+  );
+  await closeLiveTab(page, tab);
 }
 
 /** A console on a pseudo terminal: `socat` makes one at `consolePort`
@@ -2179,6 +2327,7 @@ async function main() {
     await workspaceAndViews(page);
     await vaultOnly(page);
     await terminal(page, await sessions(page));
+    await systemSsh(page);
     await serialConsole(page);
     await python(page);
     await opener(page);

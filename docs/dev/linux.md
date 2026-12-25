@@ -121,7 +121,9 @@ to check what is shown. It starts the example SSH server (with telnet),
 an `ssh-agent` of its own holding the test key, a release server for the
 update check and the app with a temporary data folder and temporary XDG
 folders (the user's own `~/.local/share` is never touched), on ports
-24722-24729. The desktop's openers (`xdg-open` and the others the app
+24722-24730. An `sshd` that offers only `hmac-md5` plays the old device
+that the app hands to the system's ssh client (#82): the failure card must
+offer that tab, and the tab must log in. The desktop's openers (`xdg-open` and the others the app
 tries; under WSL first `powershell.exe`, which hands links to Windows'
 browser) are replaced on the app's PATH by scripts that record what they
 were asked to open. Pictures of the window go to `--pictures <folder>`
@@ -129,7 +131,8 @@ were asked to open. Pictures of the window go to `--pictures <folder>`
 as the X server has it. It needs, once, in the distribution (as root):
 
 ```
-apt-get install webkitgtk-webdriver xdotool imagemagick openssh-client socat
+apt-get install webkitgtk-webdriver xdotool imagemagick openssh-client \
+  openssh-server socat
 # webkit2gtk-driver on releases before Ubuntu 26.04
 ```
 
