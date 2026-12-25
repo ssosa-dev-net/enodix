@@ -15,7 +15,7 @@
 //! than [`MAX_WAITING_REQUESTS`] waiting ends the connection, and so do
 //! answers it does not take for [`super::ANSWER_WAIT`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -24,7 +24,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use russh::server::Msg;
-use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
@@ -77,6 +77,8 @@ pub(super) struct Flow {
     over: Notify,
     /// Whether the connection has ended, or is being ended.
     ended: watch::Sender<bool>,
+    /// Whether russh's session has let go of the socket.
+    socket_closed: watch::Sender<bool>,
     /// Channels whose session is not done yet, closed or not.
     sessions: AtomicUsize,
     channels: AtomicU64,
@@ -89,6 +91,8 @@ struct FlowState {
     socket_moved: Instant,
     /// The channels whose answer waits, and since when.
     answers_wait: HashMap<u64, Instant>,
+    /// The channels neither side has closed.
+    open: HashSet<ChannelId>,
     too_many: bool,
     /// The socket gives errors only ([`Flow::cut`]).
     cut: bool,
@@ -104,6 +108,7 @@ impl Flow {
                 socket_waits: None,
                 socket_moved: Instant::now(),
                 answers_wait: HashMap::new(),
+                open: HashSet::new(),
                 too_many: false,
                 cut: false,
                 socket_reader: None,
@@ -111,6 +116,7 @@ impl Flow {
             }),
             over: Notify::new(),
             ended: watch::channel(false).0,
+            socket_closed: watch::channel(false).0,
             sessions: AtomicUsize::new(0),
             channels: AtomicU64::new(0),
         })
@@ -147,6 +153,16 @@ impl Flow {
         self.over.notify_one();
     }
 
+    /// Channels open now, whether SFTP was asked for on them or not.
+    pub(super) fn open(&self) -> usize {
+        self.lock().open.len()
+    }
+
+    /// The channel is closed, or about to be; whether it was open.
+    pub(super) fn closed(&self, channel: ChannelId) -> bool {
+        self.lock().open.remove(&channel)
+    }
+
     /// Channels whose session is not done yet: a closed one may still work
     /// through what was sent before.
     pub(super) fn sessions(&self) -> usize {
@@ -157,6 +173,14 @@ impl Flow {
     /// and their sessions end once they are done with the request at hand.
     pub(super) fn end(&self) {
         self.ended.send_replace(true);
+    }
+
+    /// Waits until russh's session is done with the socket: once told to
+    /// disconnect, it sends that and reads on until the device closes its
+    /// side.
+    pub(super) async fn socket_closed(&self) {
+        let mut closed = self.socket_closed.subscribe();
+        let _ = closed.wait_for(|closed| *closed).await;
     }
 
     /// Ends the socket for the session that uses it, whatever it waits for.
@@ -208,6 +232,12 @@ pub(super) struct Socket<S> {
 impl<S> Socket<S> {
     pub(super) fn new(socket: S, flow: Arc<Flow>) -> Self {
         Self { socket, flow }
+    }
+}
+
+impl<S> Drop for Socket<S> {
+    fn drop(&mut self) {
+        self.flow.socket_closed.send_replace(true);
     }
 }
 
@@ -514,6 +544,9 @@ async fn send_answers(channel: ChannelWriteHalf<Msg>, line: Arc<Line>, flow: Arc
         let state = line.lock();
         state.started && state.left && state.ended && !state.gone
     };
+    // Before the device hears of it: it may open the next at once. russh
+    // does not say when the device closes a channel that is closed here.
+    flow.closed(channel.id());
     if in_order {
         let _ = channel.exit_status(0).await;
     }
@@ -537,6 +570,7 @@ impl Requests {
             taker: Notify::new(),
             sender: Notify::new(),
         });
+        flow.lock().open.insert(channel.id());
         let (requests, answers) = channel.split();
         tokio::spawn(take_requests(requests, line.clone(), flow.clone()));
         tokio::spawn(send_answers(answers, line.clone(), flow.clone()));
