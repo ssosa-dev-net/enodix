@@ -366,7 +366,7 @@ Beside the builds (#175):
    `SHA256SUMS.txt`), and each `*.cdx.json` must open as JSON listing
    components. Then attach the evidence to the release's ticket and promote
    the pre-release (see "The release gate"). Then step 6 below (an installed copy of the
-   previous version offers the update) and step 7 (clean up).
+   previous version offers the update), step 7 (the baseline) and step 8 (clean up).
 6. After promoting, run the Distribute workflow by hand (next section). Check
    that its run is green, and follow the winget pull request it opens until
    Microsoft's moderators merge it.
@@ -422,16 +422,20 @@ one. Nothing is tagged until all of this holds:
    why, and which version was last. The ticket names what the run would have
    covered. A lab that cannot be reached is such a reason; it is never
    passed over in silence.
-3. **Pre-release first.** The workflow publishes every release as a
+3. **A measurement**, when a Windows computer can make one: how fast the window
+   is and how much memory it takes, against the release before. See
+   [Measuring a release](#measuring-a-release). A figure that is 20 percent
+   worse or more needs an explanation on the ticket before the tag.
+4. **Pre-release first.** The workflow publishes every release as a
    pre-release (`--prerelease`, never `--latest`), so the updater and
    `releases/latest` do not see it. Promote it (edit the release, untick
    "pre-release", tick "latest") only after the evidence is attached and the
    release has been installed from its files. Then run Distribute.
-4. **No tag mid-wave.** Tag only when the wave of tickets is finished and
+5. **No tag mid-wave.** Tag only when the wave of tickets is finished and
    CI, smoke job included, has passed on that very commit (and the lab run,
    when condition 2 asks for one). Any later merge, a fix included, means they
    are run again.
-5. **Two settings of the repository are not set today**: a required reviewer
+6. **Two settings of the repository are not set today**: a required reviewer
    on the `release` environment, and a tag ruleset on `v*` so that only the
    maintainer can create those tags. They are optional hardening, not a
    condition of a release; a workflow cannot make them (#175, and "What the
@@ -453,8 +457,64 @@ commit overtaken that way has no green run, and the gate refuses it until
 CI is re-run on that commit. It also publishes only pre-releases, and does
 not start Distribute. A run by hand (not a tag) prints the gate's failures
 as warnings and goes on, since it publishes nothing. It cannot tell whether
-the smoke output and the lab's result file exist, or whether the wave is
+the smoke output, the lab's result file and the measurement exist, or whether the wave is
 over: those are for whoever cuts the release.
+
+### Measuring a release
+
+`scripts/measure.mjs` starts the built app several times, with a made-up
+workspace of thousands of hosts and with busy terminals, and writes down times,
+frames per second and memory (#505). It needs Windows, and about the same quiet
+from the computer each time: close other programs, and build nothing meanwhile.
+
+**Before the tag**, on the commit to be tagged. Unpack the portable zip of the
+last release into a folder first, and give that folder:
+
+```
+npm run app:build
+npm run measure:hidden -- --against <folder with the last release's enodix.exe>
+npm run measure:hidden -- --hosts 20000 --folders 200 --parts hosts --against <the same folder>
+```
+
+The two versions take turns, so other work on the computer slows both alike.
+Paste both tables (they are at the end of `target/measure-hidden.log`, which
+the second run writes anew) into the release's ticket. Then read the column
+**change**:
+
+- **20 percent worse or more, in a row that says `WORSE`**: find out why before
+  the tag. Either it is fixed, or the ticket says what users get for it. Worse
+  means more for a time, for memory (`heap...MB`) and for page elements
+  (`...DomNodes`), and less for `...Fps` and `...MBps`.
+- **`WORSE` by less than that**: name it on the ticket.
+- **20 percent or more without `WORSE`**: the script says `WORSE` only from a
+  limit of its own on (25 percent for most figures, 50 for the longest frames,
+  and some more for small ones), and not when the runs differed among themselves
+  by as much. Run it once more. If it stays, treat it as the first case, unless
+  it is a time below 100 ms or less than 10 MB of memory.
+- **`NOT JUDGED`** at the end gives the reason, most often a busy computer. Run it
+  again later; it is no pass.
+
+If no computer can make the measurement, the ticket says so and why. That does
+not stop the release.
+
+**After the release**, make the baseline again
+(`scripts/measure-baseline.json`), so that it describes the version people
+have. On a quiet computer, with that version built from its tag:
+
+```
+npm run measure:hidden -- --save
+npm run measure:hidden -- --hosts 20000 --folders 200 --parts hosts --save
+```
+
+Run both. Saving replaces only the figures it has just measured, so with one
+left out, old figures stay under the new date. `NOT SAVED` means that the
+computer was not quiet. Commit the file in a pull request. Between releases,
+`npm run measure:hidden` alone compares the current build with it, on the same
+computer only.
+
+The baseline in the repository is still the one of 28 November 2026, made
+before the script wrote down the computer's state. The script therefore judges
+nothing against it; the first `--save` ends that.
 
 ### What the maintainer sets by hand (#175)
 
@@ -705,7 +765,10 @@ not on PyPI.
    `--backend x11` and `--app <the AppImage>`), then check what it cannot
    on a real desktop with the list in `docs/dev/linux.md`.
 
-7. Clean up, so build output does not pile up (it reached hundreds of
+7. Make the performance baseline again ([Measuring a
+   release](#measuring-a-release)).
+
+8. Clean up, so build output does not pile up (it reached hundreds of
    gigabytes once). Everything published can be downloaded again:
    - in `target/dist/`, keep only the folder of the release just
      published (the next release's installer check needs its
