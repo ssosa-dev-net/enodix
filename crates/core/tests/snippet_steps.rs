@@ -1943,7 +1943,7 @@ async fn the_echo_of_a_line_ending_like_a_prompt_does_not_end_its_wait() {
     let (_, end) = ended(&mut events).await;
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
     let text = shown.text();
-    for (line, next) in lines.iter().zip(["retype", "retype", "echo next"]) {
+    for (line, next) in lines.iter().zip([lines[1], lines[2], "echo next"]) {
         assert!(
             text.contains(&format!("r1# {line}\r\nr1# {next}")),
             "the echo of {line:?} was taken for the prompt: {text:?}"
