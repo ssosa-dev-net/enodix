@@ -393,7 +393,9 @@ a config backup whose [git store](config-backups.md#keep-a-copy-in-a-git-reposit
 list says so and the run's tab says why. Each device shows as done, failed (with the
 reason), not tried (after another one refused the password, see
 [A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
-output.
+output. A warning above them names the devices whose login
+[a coming release refuses](legacy-crypto.md#rsa-login-keys), if there are any;
+they count as done all the same.
 
 From a run you can:
 

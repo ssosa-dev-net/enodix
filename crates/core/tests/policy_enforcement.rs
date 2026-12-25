@@ -36,8 +36,8 @@ use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     system_ssh_target_asking, AlgorithmKind, CloseReason, HostSession, HostWay, LocalTarget,
     NegotiationFailure, OpenError, OpenOptions, Reconnection, SessionEvent, SessionEvents,
-    SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
-    TypedLogin, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
+    SessionId, SessionManager, SessionState, SessionTarget, Sha1Login, SshAuth, SshTarget,
+    TerminalSize, TypedLogin, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::update::{InstallKind, InstallRefused, UpdateChecker, UpdateSource, UpdateStatus};
@@ -486,8 +486,8 @@ fn marking_program(folder: &std::path::Path, mark: &std::path::Path) -> PathBuf 
 }
 
 /// RSA login keys may still sign with SHA-1 on a server that offers no
-/// SHA-2 (the guide says so): refusing them would lock people out of
-/// servers that are otherwise modern enough.
+/// SHA-2, for one more release (#497, the guide says so): the user is told
+/// that this login will be refused, and not to turn on what is not allowed.
 #[tokio::test]
 async fn legacy_crypto_forbidden_leaves_rsa_login_keys_alone() {
     let _in_force = policy(NO_LEGACY);
@@ -509,8 +509,33 @@ async fn legacy_crypto_forbidden_leaves_rsa_login_keys_alone() {
         },
         ..asking_for_legacy(server.port())
     };
-    opens(&manager(), target).await.unwrap();
+    let manager = manager();
+    let (_id, mut events) = manager.open(SessionTarget::Ssh(target), SIZE);
+    let mut shown = Vec::new();
+    let agreed = tokio::time::timeout(SOON, async {
+        loop {
+            match events.next().await.expect("it goes on") {
+                SessionEvent::Output(bytes) => {
+                    events.acknowledge(bytes.len());
+                    shown.extend(bytes);
+                }
+                SessionEvent::Algorithms(algorithms) => return algorithms,
+                SessionEvent::State(SessionState::Closed(reason)) => panic!("{reason:?}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("in time");
+    assert!(settled(&mut events).await.is_ok());
     assert_eq!(server.quirks().signatures(), ["ssh-rsa"]);
+    assert_eq!(agreed[0].sha1_login, Some(Sha1Login::NotAllowed));
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(
+        shown.contains("your organisation does not allow outdated algorithms"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Legacy crypto"), "{shown}");
 }
 
 // ---- Updates ----

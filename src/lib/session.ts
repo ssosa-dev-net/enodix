@@ -223,6 +223,10 @@ export interface NegotiatedAlgorithms {
   mac: string;
   /** The outdated (legacy-crypto) algorithms among these. */
   legacy: string[];
+  /** Set when an RSA key signed the login with SHA-1 (#497). It works; a
+   * coming release refuses it unless Legacy crypto is on ("allowed"), and
+   * always where the organisation's policy forbids that ("notAllowed"). */
+  sha1Login: "allowed" | "needsLegacyCrypto" | "notAllowed" | null;
 }
 
 /** Questions the server asks while logging in (keyboard-interactive). */

@@ -434,6 +434,20 @@ export function stateReason(state: HostState): string | null {
     : null;
 }
 
+/** Each warning about the hosts' logins (#497) once, with the names of the
+ * hosts it is about: many are often behind one jump host. */
+export function groupedWarnings(
+  hosts: { name: string; warnings: string[] | undefined }[],
+): { warning: string; names: string[] }[] {
+  const names = new Map<string, string[]>();
+  for (const host of hosts) {
+    for (const warning of host.warnings ?? []) {
+      names.set(warning, [...(names.get(warning) ?? []), host.name]);
+    }
+  }
+  return [...names].map(([warning, names]) => ({ warning, names }));
+}
+
 /** What is said once hosts were not tried (#488), above "Go on anyway". */
 export function notTriedText(hosts: number): string {
   const were = hosts === 1 ? "1 host was" : `${hosts} hosts were`;
@@ -460,6 +474,8 @@ export interface HostResult {
   bytes: number | null;
   /** For a fetch job: what was fetched. */
   fetched?: FetchedFile | null;
+  /** What there is to know of its logins, though they worked (#497). */
+  login_warnings?: string[];
 }
 
 /** The file a fetch job brought from a host. */
@@ -636,6 +652,8 @@ export interface RunHost {
   bytes?: number;
   /** For a fetch job: what was fetched, where, with its checksums. */
   fetched?: FetchedFile;
+  /** What there is to know of its logins, though they worked (#497). */
+  login_warnings?: string[];
 }
 
 /** A kept run, as its description says. */

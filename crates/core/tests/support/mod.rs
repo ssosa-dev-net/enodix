@@ -348,6 +348,11 @@ pub fn rsa_client_key() -> PathBuf {
     core_folder().join("tests/fixtures/keys/rsa_client")
 }
 
+/// An RSA client key as [`rsa_client_key`], which no server accepts.
+pub fn rsa_stranger_key() -> PathBuf {
+    core_folder().join("tests/fixtures/keys/rsa_stranger")
+}
+
 /// A DSA host key (OpenSSH format, no passphrase), for servers restricted
 /// to `ssh-dss`. A throwaway test key.
 pub fn dsa_host_key() -> PathBuf {

@@ -104,6 +104,33 @@ test("a run started otherwise names no schedule", async () => {
   );
 });
 
+test("a run says which hosts' logins a coming release refuses (#497)", async () => {
+  const host = (name: string, login_warnings?: string[]) =>
+    ({
+      id: `Site/${name}.yaml`,
+      name,
+      address: "192.0.2.1",
+      state: { kind: "done" },
+      file: `output/Site/${name}.txt`,
+      login_warnings,
+    }) as StoredRun["hosts"][number];
+  const bastion = "the jump host b did not say that it accepts SHA-2";
+  const device = "this device did not say that it accepts SHA-2";
+  await show(
+    kept({
+      hosts: [host("r1", [bastion]), host("r2"), host("r3", [bastion, device])],
+    }),
+  );
+  const said = [...document.querySelectorAll("[data-login-warning]")].map(
+    (line) => line.textContent?.replace(/\s+/g, " ").trim(),
+  );
+  expect(said).toEqual([`r1, r3: ${bastion}.`, `r3: ${device}.`]);
+  // They count as done all the same.
+  expect(document.querySelector("header .meta")?.textContent).toContain(
+    "3 done",
+  );
+});
+
 test("a run that held hosts after a refused password says why, and goes on anyway (#488)", async () => {
   const host = (name: string, state: unknown) =>
     ({
@@ -181,6 +208,7 @@ test("a run still going names the host that another's login waits for (#622)", a
       progress: {},
       bytes: {},
       fetched: {},
+      loginWarnings: {},
       file: null,
       finished: false,
       events: 0,

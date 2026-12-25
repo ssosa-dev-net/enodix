@@ -57,6 +57,9 @@ export interface LiveJob {
   bytes: Record<string, number>;
   /** A fetch job's file per host, once it was fetched. */
   fetched: Record<string, FetchedFile>;
+  /** What there is to know of the hosts' logins, though they worked (#497),
+   * once the job ended. */
+  loginWarnings: Record<string, string[]>;
   /** A file job's file, once it ended (with its hashes). */
   file: SentFile | null;
   finished: boolean;
@@ -137,6 +140,7 @@ export function apply(job: LiveJob, event: JobEvent) {
       if (host.exit_status !== null) job.exits[host.id] = host.exit_status;
       if (host.bytes !== null) job.bytes[host.id] = host.bytes;
       if (host.fetched) job.fetched[host.id] = host.fetched;
+      if (host.login_warnings) job.loginWarnings[host.id] = host.login_warnings;
     }
     job.waits = {};
     job.file = event.file ?? null;
@@ -289,6 +293,7 @@ export async function launchJob(
       progress: {},
       bytes: {},
       fetched: {},
+      loginWarnings: {},
       file: null,
       finished: false,
       events: 0,

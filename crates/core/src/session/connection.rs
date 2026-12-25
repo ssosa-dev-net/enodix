@@ -468,6 +468,7 @@ impl Askers {
                 // Whoever answers its questions can touch a security key.
                 attended: !jumps.unattended(),
                 jumps: jumps.clone(),
+                warned: Arc::default(),
             },
             asker: HostKeyAsker {
                 events: asked,

@@ -132,3 +132,22 @@ test("a number the device lowered shows after its notice", async () => {
     target.querySelector<HTMLInputElement>("[data-files-parallel]")!.value,
   ).toBe("2");
 });
+
+test("what a login says of two hosts stays, one after the other (#497)", async () => {
+  await show();
+  const said = () =>
+    target.querySelector("[data-files-notice]")?.textContent ?? null;
+  await send({ kind: "notice", text: "the jump host bastion took SHA-1" });
+  await send({ kind: "notice", text: "this device took SHA-1" });
+  await send({
+    kind: "connected",
+    notice: null,
+    listing: LISTING,
+    kept: false,
+  });
+  expect(said()).toBe(
+    "the jump host bastion took SHA-1; this device took SHA-1",
+  );
+  await send({ kind: "notice", text: "The device does not take that many" });
+  expect(said()).toBe("The device does not take that many");
+});

@@ -991,8 +991,7 @@ impl Route {
             () = link.close_requested(&replies) => return Err(CloseReason::ClosedLocally),
         };
         let chain = connected.map_err(super::ssh::failed_to_open)?;
-        let (shared, used_again) = chain.shared();
-        link.goes_through(shared, used_again);
+        link.goes_through_chain(&chain);
         Ok(Self {
             chain: Arc::new(chain),
             host: target.host.host.clone(),

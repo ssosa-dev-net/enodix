@@ -24,6 +24,7 @@ function job(): LiveJob {
     progress: {},
     bytes: {},
     fetched: {},
+    loginWarnings: {},
     file: null,
     finished: false,
     events: 0,
@@ -50,6 +51,25 @@ test("a backup's retention note is kept for its host", () => {
   expect(live.retention).toEqual({
     "Site/r1.yaml": "The workspace asks to keep only 1 version: not approved",
   });
+});
+
+test("a login that worked with a warning is kept for its host (#497)", () => {
+  const live = job();
+  const host = (id: string) => ({
+    id,
+    name: id,
+    state: { kind: "done" as const },
+    output: "",
+    backup: null,
+    exit_status: null,
+    bytes: null,
+  });
+  apply(live, {
+    kind: "finished",
+    hosts: [{ ...host("r1.yaml"), login_warnings: ["SHA-1"] }, host("r2.yaml")],
+  });
+  expect(live.states["r1.yaml"]).toEqual({ kind: "done" });
+  expect(live.loginWarnings).toEqual({ "r1.yaml": ["SHA-1"] });
 });
 
 test("what a host waits for goes once it is over, or the host goes on", () => {

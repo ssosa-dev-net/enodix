@@ -72,8 +72,8 @@ use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
     open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
-    JumpConnections, JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth, Unread,
-    UnreadLimits,
+    JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
+    SshAuth, Unread, UnreadLimits,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -355,6 +355,9 @@ pub enum TunnelEvent {
     ChainConnected { chain: Vec<String> },
     /// A chain could not be connected.
     ChainFailed { chain: Vec<String>, reason: String },
+    /// A login to a jump host worked, but a coming release refuses it: what
+    /// the user has to know (#497). Said once, as the tunnels open.
+    LoginWarning { warning: String },
     /// A connection to `host` could not be carried through, or broke. The
     /// reason starts `port <n>: ` when it was to another port than SSH's.
     Failed { host: HostId, reason: String },
@@ -367,6 +370,7 @@ impl fmt::Display for TunnelEvent {
             Self::ChainFailed { chain, reason } => {
                 write!(f, "cannot connect through {}: {reason}", chain.join(" > "))
             }
+            Self::LoginWarning { warning } => f.write_str(warning),
             Self::Failed { host, reason } => write!(f, "{host}: {reason}"),
         }
     }
@@ -557,20 +561,29 @@ impl Tunnels {
         for (key, chain) in chains.iter().filter(|(_, chain)| !chain.names.is_empty()) {
             let (key, chain, known_hosts) = (key.clone(), chain.clone(), known_hosts.clone());
             attempts.spawn(async move {
-                let failure = match chain.connect(&known_hosts).await {
+                let (failure, warnings) = match chain.connect(&known_hosts).await {
                     Ok(connections) => {
+                        let warnings =
+                            NegotiatedAlgorithms::login_warnings(&connections.algorithms());
                         *chain.connected.lock().await = Some(Arc::new(connections));
-                        None
+                        (None, warnings)
                     }
-                    Err(reason) => Some(reason),
+                    Err(reason) => (Some(reason), Vec::new()),
                 };
-                (key, failure)
+                (key, failure, warnings)
             });
         }
         let mut failures: HashMap<Vec<String>, Option<String>> = HashMap::new();
+        // Chains may share a jump host: it is named once.
+        let mut said = BTreeSet::new();
         while let Some(attempt) = attempts.join_next().await {
-            let (key, failure) = attempt.map_err(io::Error::other)?;
+            let (key, failure, warnings) = attempt.map_err(io::Error::other)?;
             failures.insert(key, failure);
+            for warning in warnings {
+                if said.insert(warning.clone()) {
+                    report(TunnelEvent::LoginWarning { warning });
+                }
+            }
         }
 
         let mut status = Vec::with_capacity(plan.hosts.len());

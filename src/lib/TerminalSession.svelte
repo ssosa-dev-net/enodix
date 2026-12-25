@@ -874,14 +874,25 @@
     xterm?.focus();
   }
 
-  /** The connections that use outdated algorithms (legacy crypto). */
-  const legacy = $derived(algorithms.filter((a) => a.legacy.length > 0));
+  /** The connections that use outdated algorithms (legacy crypto), an RSA
+   * login key's SHA-1 signature included (#497). */
+  const legacy = $derived(
+    algorithms.filter((a) => a.legacy.length > 0 || a.sha1Login),
+  );
   const legacyTitle = $derived(
     legacy
-      .map(
-        (a) =>
-          `${a.jumpHost ? `Jump host ${a.jumpHost}` : "This device"}: ${a.legacy.join(", ")}`,
-      )
+      .map((a) => {
+        const names = a.sha1Login
+          ? [...a.legacy, "ssh-rsa (login key's signature)"]
+          : a.legacy;
+        const then =
+          a.sha1Login === "needsLegacyCrypto"
+            ? "\nA coming release will refuse this login unless Legacy crypto is on for it"
+            : a.sha1Login === "notAllowed"
+              ? "\nA coming release will refuse this login: your organisation does not allow outdated algorithms"
+              : "";
+        return `${a.jumpHost ? `Jump host ${a.jumpHost}` : "This device"}: ${names.join(", ")}${then}`;
+      })
       .join("\n"),
   );
 
@@ -3053,6 +3064,7 @@
       <span
         class="marker legacy"
         data-legacy-crypto={legacy.map((a) => a.legacy.join(",")).join(";")}
+        data-sha1-login={legacy.find((a) => a.sha1Login)?.sha1Login}
         title={`Outdated algorithms in use:\n${legacyTitle}`}
       >
         Legacy crypto

@@ -123,8 +123,10 @@ turn on the logs of a host whose workspace turned them off. So do the three abou
 the vault: the two that say when it locks do not turn it on.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
-offer SHA-2, also while outdated algorithms are forbidden. Use Ed25519 or ECDSA
-login keys to rule that out.
+offer SHA-2, also while outdated algorithms are forbidden. A coming release will
+refuse those logins under this rule; until then a session warns about each
+([RSA login keys](legacy-crypto.md#rsa-login-keys)). Use Ed25519 or ECDSA login
+keys to rule SHA-1 out now and to be ready for the change.
 
 ### Session logs
 

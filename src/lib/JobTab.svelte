@@ -43,6 +43,7 @@
   import CopyButton from "./CopyButton.svelte";
   import JobRoutes from "./JobRoutes.svelte";
   import JumpLoginCards from "./JumpLoginCards.svelte";
+  import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
   import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
   import { goOnAnyway, inventory } from "./inventory.svelte";
@@ -1389,6 +1390,12 @@
         {gitOutcomeText(gitStore)}
       </p>
     {/if}
+    <LoginWarnings
+      hosts={plan.hosts.map(({ id, name }) => ({
+        name,
+        warnings: live?.loginWarnings[id],
+      }))}
+    />
     <div class="scroll results">
       {#each plan.hosts as host (host.id)}
         {@const state = states[host.id] ?? { kind: "waiting" }}

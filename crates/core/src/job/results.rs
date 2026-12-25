@@ -305,6 +305,12 @@ pub struct RunHost {
     /// run (#153).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_digest: Option<String>,
+    /// What the user has to know of the logins to it and to its jump hosts,
+    /// though they worked (#497): [`HostResult::login_warnings`].
+    ///
+    /// [`HostResult::login_warnings`]: super::HostResult::login_warnings
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_warnings: Vec<String>,
 }
 
 /// A host pre-flight skipped, and why.
@@ -727,6 +733,7 @@ impl RunStore {
             started: None,
             ended: None,
             sent_digest: None,
+            login_warnings: Vec::new(),
         };
         let missing = !plan.missing_variables.is_empty();
         let (hosts, targets) = match &plan.step {
@@ -1351,6 +1358,7 @@ impl RunRecorder {
                     entry.exit_status = result.exit_status;
                     entry.bytes = result.bytes;
                     entry.fetched.clone_from(&result.fetched);
+                    entry.login_warnings.clone_from(&result.login_warnings);
                     if result.facts.is_some() {
                         self.run.facts.clone_from(&result.facts);
                     }

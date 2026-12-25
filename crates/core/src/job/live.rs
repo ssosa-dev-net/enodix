@@ -57,6 +57,9 @@ pub struct LiveJob {
     pub bytes: BTreeMap<HostId, u64>,
     /// A fetch job's file per host, once it was fetched.
     pub fetched: BTreeMap<HostId, FetchedFile>,
+    /// What the user has to know of the hosts' logins, though they worked
+    /// (#497): [`HostResult::login_warnings`](super::HostResult::login_warnings).
+    pub login_warnings: BTreeMap<HostId, Vec<String>>,
     /// A file job's file, once it ended (with its hashes).
     pub file: Option<SentFile>,
     /// Whether its last event (the report) has come.
@@ -83,6 +86,7 @@ impl LiveJob {
             progress: BTreeMap::new(),
             bytes: BTreeMap::new(),
             fetched: BTreeMap::new(),
+            login_warnings: BTreeMap::new(),
             file: None,
             finished: false,
             events: 0,
@@ -130,6 +134,10 @@ impl LiveJob {
                     }
                     if let Some(fetched) = &result.fetched {
                         self.fetched.insert(result.id.clone(), fetched.clone());
+                    }
+                    if !result.login_warnings.is_empty() {
+                        self.login_warnings
+                            .insert(result.id.clone(), result.login_warnings.clone());
                     }
                 }
                 self.waits.clear();

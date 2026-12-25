@@ -244,6 +244,7 @@ fn end(recorder: &mut RunRecorder, plan: &JobPlan, text: &str) -> Result<(), Res
         facts: None,
         bytes: None,
         fetched: None,
+        login_warnings: Vec::new(),
     });
     let report = JobReport {
         hosts: hosts.collect(),

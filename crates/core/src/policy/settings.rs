@@ -165,7 +165,8 @@ impl Setting {
             (Self::LegacyCrypto, _) => {
                 "SSH connections use modern algorithms only, whatever a workspace says. \
                  The tab with the system's ssh is closed too. An RSA login key may still \
-                 sign with SHA-1 on a server that does not offer SHA-2."
+                 sign with SHA-1 on a server that does not offer SHA-2; a coming release refuses \
+                 that too."
             }
             (Self::UpdateCheck, Rule::Forbidden) => {
                 "The program does not look for a newer version and installs none."

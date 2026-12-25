@@ -58,7 +58,7 @@ pub(crate) mod fuzzed {
     pub(crate) use super::telnet::fuzzed::telnet;
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -81,7 +81,7 @@ pub use agent_approval::{
 pub(crate) use algorithms::outdated_algorithms;
 pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
-    NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
+    NegotiationFailure, Sha1Login, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
 pub use anti_idle::{
     AntiIdle, AntiIdleQuestion, AntiIdleText, Keepalive, MultiSendSessions, SessionSet,
@@ -870,9 +870,12 @@ pub enum SessionEvent {
     /// [`SessionManager::decide_remote_forward`] (or closing) decides.
     RemoteForward(RemoteForwardQuestion),
     /// The algorithms each connection of the session agreed on, in connect
-    /// order (jump hosts first, the device last). Sent once, just before
+    /// order (jump hosts first, the device last; for a telnet, raw or system
+    /// ssh session the jump hosts alone). Sent once, just before
     /// [`SessionState::Connected`]; a session using any of the outdated
-    /// [`LEGACY_ALGORITHMS`] says so in [`NegotiatedAlgorithms::legacy`].
+    /// [`LEGACY_ALGORITHMS`] says so in [`NegotiatedAlgorithms::legacy`],
+    /// and one an RSA key logged in to with SHA-1 in
+    /// [`NegotiatedAlgorithms::sha1_login`].
     Algorithms(Vec<NegotiatedAlgorithms>),
     /// The session's log could not be written (a full disk, a folder that
     /// cannot be created, ...). The session goes on, no longer logged.
@@ -3215,6 +3218,8 @@ impl SessionManager {
                 automatic,
                 jumps,
                 used_again: Vec::new(),
+                jump_algorithms: Vec::new(),
+                warned: Arc::default(),
                 login_waits: None,
                 carried_by: None,
                 attended,
@@ -4178,6 +4183,11 @@ struct Link {
     jumps: JumpAccess,
     /// The shared ones it goes over that it did not log in to, for its log.
     used_again: Vec<SharedJumpUse>,
+    /// What the connections to its jump hosts agreed on, until it is
+    /// connected ([`Link::goes_through_chain`]).
+    jump_algorithms: Vec<NegotiatedAlgorithms>,
+    /// [`Prompter::warned`], over every try to connect.
+    warned: Arc<Mutex<BTreeSet<String>>>,
     /// A console's login question waits for another host's login (#488):
     /// what was said of it last, if anything was yet.
     login_waits: Option<Option<String>>,
@@ -4759,6 +4769,7 @@ impl Link {
             automatic: self.automatic,
             jumps: self.jumps.clone(),
             attended: self.attended && !self.jumps.unattended(),
+            warned: self.warned.clone(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -5037,6 +5048,16 @@ impl Link {
         }
     }
 
+    /// [`Self::goes_through`] for a session that is not SSH's own, behind
+    /// the jump hosts of `chain`: its owner learns what those connections
+    /// agreed on once it is connected. What their logins told the user went to
+    /// the pane past the log, so that is noted there too (#497).
+    fn goes_through_chain(&mut self, chain: &ssh::JumpConnections) {
+        let (shared, used_again) = chain.shared();
+        self.goes_through(shared, used_again);
+        self.jump_algorithms = chain.algorithms();
+    }
+
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
         let _ = self.events.send(SessionEvent::Algorithms(algorithms));
     }
@@ -5064,12 +5085,21 @@ impl Link {
         }
         let connected = state == SessionState::Connected;
         self.connected.store(connected, Ordering::Release);
+        let mut login_warnings = Vec::new();
+        if connected && !self.jump_algorithms.is_empty() {
+            let algorithms = std::mem::take(&mut self.jump_algorithms);
+            login_warnings = NegotiatedAlgorithms::login_warnings(&algorithms);
+            self.algorithms(algorithms);
+        }
         let _ = self.events.send(SessionEvent::State(state));
         if connected {
             self.start_log();
             // Dropped if it is not logged, as any note.
             for hop in std::mem::take(&mut self.used_again) {
                 self.log_notes.note(&hop.told());
+            }
+            for warning in login_warnings {
+                self.log_notes.note(&warning);
             }
             if let Some(when_connected) = &self.when_connected {
                 when_connected(&self.events);
@@ -5134,6 +5164,7 @@ pub(crate) async fn open_jump_chain_unattended(
         automatic: false,
         jumps: jumps.clone(),
         attended: false,
+        warned: Arc::default(),
     };
     let asker = HostKeyAsker {
         events,
@@ -5231,6 +5262,9 @@ struct Prompter {
     /// Somebody is there to touch a security key (#124,
     /// [`OpenOptions::attended`]).
     attended: bool,
+    /// The logins the user was warned about ([`ssh::warn_of_sha1_logins`]):
+    /// not again when the device is connected to once more.
+    warned: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -5343,10 +5377,15 @@ impl Prompter {
     }
 
     /// Tells the user something in the pane, in the dim style of the login
-    /// banners. Never given a secret.
+    /// banners. Never given a secret. It may name a host as the workspace
+    /// does, which must not drive the terminal.
     fn notice(&self, text: &str) {
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         if let Some(notices) = &self.notices {
-            let _ = notices.send(text.to_owned());
+            let _ = notices.send(text);
             return;
         }
         let line = format!("\x1b[2m--- {text} ---\x1b[0m\r\n");

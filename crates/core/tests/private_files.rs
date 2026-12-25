@@ -185,6 +185,7 @@ fn a_job_run_is_only_the_users() {
                 facts: None,
                 bytes: None,
                 fetched: None,
+                login_warnings: Vec::new(),
             }],
             file: None,
             logins: Vec::new(),

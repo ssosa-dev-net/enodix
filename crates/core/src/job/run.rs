@@ -27,8 +27,9 @@ use crate::logging::{HandedIn, PlainText};
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
-    JumpUse, LoginHeard, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
-    SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
+    JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions,
+    RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, SshTarget, TerminalSize,
 };
 use crate::steps::JobRun;
 use crate::workspace::HostId;
@@ -282,6 +283,11 @@ pub struct HostResult {
     /// For a fetch job: the file that was fetched (`None` when nothing
     /// was).
     pub fetched: Option<FetchedFile>,
+    /// What the user has to know of the logins to it and to its jump hosts
+    /// (an RSA key that signed with SHA-1, #497), though they worked: the
+    /// state says nothing of it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub login_warnings: Vec<String>,
 }
 
 /// The file a fetch job brought from a host.
@@ -539,6 +545,7 @@ fn ended_before_it_began(hosts: Vec<(HostId, String)>, state: &HostState) -> Vec
         facts: None,
         bytes: None,
         fetched: None,
+        login_warnings: Vec::new(),
     });
     events.push(JobEvent::Finished(JobReport {
         hosts: hosts.collect(),
@@ -693,6 +700,7 @@ fn start_now(
                     facts: None,
                     bytes: None,
                     fetched: None,
+                    login_warnings: Vec::new(),
                 }
             });
             hosts.push(result);
@@ -806,6 +814,8 @@ struct HostRunner {
     /// While a snippet's steps run (#162): the answers to secret-looking
     /// variables, never kept in the output should the device echo them.
     step_secrets: Vec<String>,
+    /// [`HostResult::login_warnings`].
+    login_warnings: Vec<String>,
 }
 
 /// How long a pager line must stay the last thing shown before it is
@@ -1197,6 +1207,7 @@ impl HostRunner {
             allowed: Allowed::Definition,
             barred: false,
             step_secrets: Vec::new(),
+            login_warnings: Vec::new(),
         }
     }
 
@@ -1325,6 +1336,7 @@ impl HostRunner {
             facts: None,
             bytes: None,
             fetched: None,
+            login_warnings: self.login_warnings,
         }
     }
 
@@ -2188,9 +2200,11 @@ impl HostRunner {
                         .manager
                         .decide_remote_forward(id, RemoteForwardDecision::DoNotOpen);
                 }
+                Some(SessionEvent::Algorithms(algorithms)) => {
+                    self.login_warnings = NegotiatedAlgorithms::login_warnings(&algorithms);
+                }
                 Some(
-                    SessionEvent::Algorithms(_)
-                    | SessionEvent::LogFailed(_)
+                    SessionEvent::LogFailed(_)
                     | SessionEvent::Backup(_)
                     | SessionEvent::Forwards(_)
                     | SessionEvent::Transfer(_)
