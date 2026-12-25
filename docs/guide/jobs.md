@@ -66,6 +66,8 @@ A host is skipped when:
 - a jump host on its way has no stored credential profile, and the app is not
   connected to it now (see
   [below](#hosts-behind-a-jump-host-that-asks));
+- its jump host or its proxy is set but
+  [cannot be read](inventory.md#problems-in-files);
 - its private key is encrypted and no passphrase is stored or was given in
   this run of the app (a job cannot ask for one: connect to the host in a
   terminal and tick **Remember until the app closes**, or save it in the
@@ -100,9 +102,10 @@ it.
 If the `_folder.yaml` of a folder has a [problem](inventory.md#problems-in-files),
 the list names the file, what is wrong with it and the job's hosts below that
 folder, the skipped ones too: a setting they should get from it, such as a
-jump host, may be missing. It does not stop the job. Where the file's
-`environment` cannot be read, those hosts count as production and are
-confirmed with the others.
+credential profile, may be missing. It does not stop the job. Where the
+file's `environment` cannot be read, those hosts count as production and are
+confirmed with the others. Where its jump host or proxy cannot be read, they
+are skipped: the job could reach them only around it.
 
 ### Hosts behind a jump host that asks
 

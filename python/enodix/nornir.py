@@ -114,7 +114,8 @@ tunnelled), even when no tunnel is opened. A host reached through a proxy
 jump hosts; one that is not (a telnet or raw host, a failed tunnel, or
 tunnels off) is never connected to directly: its ``hostname`` and
 ``port`` are ``None`` and it gets no login, so its tasks fail, and
-``enodix.tunnel_error`` says why.
+``enodix.tunnel_error`` says why. So does a host whose jump host or proxy is
+set in the workspace but cannot be read (the export's ``way_error``).
 """
 
 from __future__ import annotations
@@ -142,9 +143,11 @@ from ._tunnel import (
     _behind_any,
     answer,
     behind as _behind,
+    cut_off as _cut_off,
     direct_host_keys,
     host_key_options,
     ports_of,
+    way_error as _way_error,
 )
 
 __all__ = ["EnodixInventory", "build_inventory"]
@@ -300,9 +303,15 @@ def _allowed(value: Any) -> Dict[str, frozenset]:
 def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Each host's login (by host id), each from a check of that host
     (#395): never one host's answer for another of the same profile. A
-    refused host stops the load, naming every refused host and why."""
+    refused host stops the load, naming every refused host and why. One
+    that nothing may connect to (:func:`_way_error`) is not asked for: it
+    gets no login, and does not keep the others from loading."""
     root = exported["workspace"]["root"]
-    ids = [host["id"] for host in exported["hosts"] if host["settings"]["credential_profile"]]
+    ids = [
+        host["id"]
+        for host in exported["hosts"]
+        if host["settings"]["credential_profile"] and not _way_error(host)
+    ]
     if not ids:
         return {}
     try:
@@ -392,7 +401,11 @@ def build_inventory(
     for exported_host in exported["hosts"]:
         tunnel = dict(tunnelled.get(exported_host["id"]) or {})
         # Why a host behind jump hosts with no tunnel entry has none.
-        missing = no_chain_reason(exported_host) if _telnet_behind(exported_host) else tunnel_failure or "it is not tunnelled"
+        missing = (
+            _way_error(exported_host)
+            or (no_chain_reason(exported_host) if _telnet_behind(exported_host) else tunnel_failure)
+            or "it is not tunnelled"
+        )
         if _behind_any(exported_host) and not tunnel:
             tunnel = {"error": missing}
         ports = _ports(exported_host, tunnel_ports, tunnelled.get(exported_host["id"]), missing)
@@ -413,7 +426,7 @@ def build_inventory(
             refused.append(f"{host.name} ({error})")
         # A proxied host with no tunnel has no address: its reason is the
         # tunnel's, not a host key.
-        cut_off = bool(exported_host.get("proxy")) and host.data["enodix"]["tunnel"] is None
+        cut_off = _cut_off(exported_host) and host.data["enodix"]["tunnel"] is None
         data = host.data["enodix"]
         if data["login_withheld"] and not cut_off:
             # Withheld for its agent key (#262) once its host key is checked
@@ -470,8 +483,8 @@ def build_inventory(
     if refused:
         LOG.warning(
             "%d host(s) behind jump hosts or a proxy could not be tunnelled (enodix.tunnel_error); "
-            "those behind jump hosts keep their own address, those behind a proxy get none and "
-            "no login, so their tasks fail: %s",
+            "those behind jump hosts keep their own address, those behind a proxy, or whose jump "
+            "host or proxy cannot be read, get none and no login, so their tasks fail: %s",
             len(refused),
             "; ".join(refused),
         )
@@ -526,8 +539,9 @@ def _host(
     listening = "port" in tunnel
     # Reached through a proxy and not tunnelled (#127): never connected to
     # directly, which would skip the proxy and look its name up here. It
-    # gets no address, no port and no login; its tasks fail.
-    cut_off = bool(exported.get("proxy")) and not listening
+    # gets no address, no port and no login; its tasks fail. The same for one
+    # whose jump host or proxy cannot be read (#620).
+    cut_off = _cut_off(exported) and not listening
     data["enodix"] = {
         "id": exported["id"],
         "name": exported["name"],
@@ -623,7 +637,8 @@ def _host(
     data["enodix"]["login_plugins"] = granted
     data["enodix"]["unchecked_plugins"] = unchecked
     data["enodix"]["login_withheld"] = (
-        f"it is reached through a proxy and not tunnelled: {tunnel.get('error') or 'no tunnel'}"
+        _way_error(exported)
+        or f"it is reached through a proxy and not tunnelled: {tunnel.get('error') or 'no tunnel'}"
         if login is not None and cut_off
         else _withheld_reason("host_keys" in exported)
         if login is not None and ssh and checked is None and not granted

@@ -24,6 +24,7 @@
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
   import { proxyCommandProblem, proxyProblem } from "./proxy";
+  import { jumpHostOf } from "./ways";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
@@ -102,6 +103,9 @@
     /** The settings with this one changed; "" clears it. */
     set: (settings: Settings, value: string) => Settings;
     effective: (settings: EffectiveSettings) => Effective<unknown> | null;
+    /** Where a value is that cannot be read and keeps everything below from
+     * connecting (#620): nothing applies in its place. */
+    refuses?: (settings: EffectiveSettings) => Origin | null;
     /** What applies when nothing sets it and there is no default. */
     unset?: string;
     /** What the user should know about the setting, shown under it. */
@@ -265,6 +269,7 @@
       own: (s) => s.jump_host ?? "",
       set: (s, v) => ({ ...s, jump_host: toText(v) }),
       effective: (e) => e.jump_host,
+      refuses: (e) => e.unusable_jump_host,
       unset: "none (direct)",
       note:
         "Another host of the workspace, named by its id (folder and file, " +
@@ -277,6 +282,7 @@
       own: (s) => s.proxy ?? "",
       set: (s, v) => ({ ...s, proxy: toText(v) }),
       effective: (e) => e.proxy,
+      refuses: (e) => e.unusable_proxy,
       unset: "none (direct)",
       validate: proxyProblem,
       note:
@@ -294,6 +300,7 @@
       own: (s) => s.proxy_command ?? "",
       set: (s, v) => ({ ...s, proxy_command: toText(v) }),
       effective: (e) => e.proxy_command,
+      refuses: (e) => e.unusable_proxy,
       unset: "none",
       validate: proxyCommandProblem,
       note:
@@ -1085,6 +1092,16 @@
     );
   }
 
+  /** Where a value of `row` is that keeps connections from being made. */
+  const refusing = (row: Row): Origin | null =>
+    (effective && row.refuses?.(effective)) ?? null;
+
+  /** Whether `row` is a proxy the item's jump host is reached without. */
+  const beside = (row: Row): boolean =>
+    row.key !== "jump_host" &&
+    item.kind === "host" &&
+    jumpHostOf(item.id, effective) !== null;
+
   /** What an overridden setting starts from: what applies now, unless it is
    * only assumed (choosing that very value must count as a change). */
   function prefill(row: Row): string {
@@ -1193,6 +1210,7 @@
 {#snippet settingRow(row: Row)}
   {@const own = row.own(settings)}
   {@const applied = effective ? row.effective(effective) : null}
+  {@const refused = refusing(row)}
   {@const edited = saved !== undefined && row.own(saved) !== own}
   {@const error = errors[row.key]}
   {@const held = heldAt(row.key)}
@@ -1233,6 +1251,17 @@
               <span class="chip-origin">Inherited</span>
             {:else if !effective}
               <span class="chip-value">…</span>
+            {:else if refused}
+              <span class="chip-value" data-refuses={row.key}
+                >cannot be read</span
+              >
+              <span class="chip-origin"
+                >{isOwn(refused, item)
+                  ? "Keeps the hosts below from connecting until it is put right"
+                  : beside(row)
+                    ? `${inheritedFrom(refused)}: not used behind a jump host`
+                    : `${inheritedFrom(refused)}: no connection until it is put right`}</span
+              >
             {:else if applied}
               <span class="chip-value">{show(applied.value)}</span>
               <span class="chip-origin"
@@ -1406,6 +1435,7 @@
   {@const isSet = (row: Row) =>
     row.own(settings) !== "" ||
     unread(row) ||
+    refusing(row) !== null ||
     asks.some((ask) => ask.setting === row.key) ||
     (saved !== undefined && row.own(saved) !== row.own(settings))}
   {@const mine = fold ? rows.filter(isSet) : rows}

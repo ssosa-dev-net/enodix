@@ -22,6 +22,10 @@ enodix-cli inventory C:\Work\inventory --filter "Arista in Madrid"
 enodix-cli inventory C:\Work\inventory --host core-r1.yaml --host Lab/sw1.yaml
 ```
 
+A host whose jump host or proxy is set but
+[cannot be read](inventory.md#problems-in-files) has the reason in
+`way_error` (null for the others): do not connect to its address.
+
 Problems with workspace files are printed as warnings and do not stop the
 export. It exits with 1 (and says why) for a missing workspace or an
 unknown folder, filter or host, and with 2 for a command line it does not

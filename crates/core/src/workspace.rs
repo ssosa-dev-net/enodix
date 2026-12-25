@@ -41,6 +41,7 @@ use serde_norway::{Mapping, Value};
 
 use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, Highlighter, ListedRule};
+use crate::import::netbox::{shared_ids, synced_as};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use crate::session::{
@@ -63,6 +64,7 @@ mod jobs;
 mod jumps;
 mod kind;
 mod made_for;
+mod misspelt;
 mod moves;
 mod no_replace;
 mod patterns;
@@ -89,7 +91,7 @@ pub use highlights::HIGHLIGHTS_FILE;
 pub(crate) use identity::read_workspace_id;
 pub use identity::{workspace_id_at, WORKSPACE_FILE};
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
-pub use jumps::JumpChainError;
+pub use jumps::{JumpChainError, UnreadableWay};
 pub use kind::{folder_kind, FolderKind};
 pub use made_for::{MadeFor, NotItsWorkspace};
 pub use moves::{HostMove, Moved};
@@ -1028,7 +1030,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
-        problems.extend(crate::import::netbox::shared_ids(&tree));
+        problems.extend(shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -2030,7 +2032,13 @@ impl Workspace {
                     how: "was changed",
                 });
             }
-            apply_settings(document, shown, edit, set_folder_key)
+            // What was shown comes from the window, which is not told that the
+            // proxy cannot be read (#620): the file says it.
+            let shown = Settings {
+                unusable_proxy: now.unusable_proxy,
+                ..shown.clone()
+            };
+            apply_settings(document, &shown, edit, set_folder_key)
         })
     }
 
@@ -2376,9 +2384,10 @@ impl Workspace {
     /// is read back rather than the document written trusted, so that what
     /// is in memory is what is on disk. Returns false, changing nothing,
     /// where a reload is needed instead: the file does not read as a host,
-    /// or the host's name changed (its place among its folder's hosts, and
+    /// the host's name changed (its place among its folder's hosts, and
     /// which of two names in two Unicode forms counts as the first, depend
-    /// on it).
+    /// on it), or the save may have changed the [`Self::problems`]: the file
+    /// has or had one, or the host is another device's of a sync (#624).
     fn take_in_written_host(&mut self, id: &HostId) -> bool {
         let (folder_path, file_name) = id.split();
         let Some(stem) = yaml_stem(file_name) else {
@@ -2387,7 +2396,13 @@ impl Workspace {
         let Ok(document) = read_mapping(&self.root.join(id.as_str())) else {
             return false;
         };
-        // A forward left out is a problem to show: a reload says it.
+        if self.problems.iter().any(|known| known.file == id.as_str()) {
+            return false;
+        }
+        // A key misspelt or a forward left out is a problem to show.
+        if !misspelt::in_host(&document).is_empty() {
+            return false;
+        }
         let Ok((fresh, dropped)) = host_from_document(id.clone(), stem, document) else {
             return false;
         };
@@ -2406,7 +2421,13 @@ impl Workspace {
             return false;
         };
         match folder.hosts.get_mut(index) {
-            Some(slot) if slot.id == *id && slot.name == fresh.name => *slot = fresh,
+            Some(slot)
+                if slot.id == *id
+                    && slot.name == fresh.name
+                    && synced_as(slot) == synced_as(&fresh) =>
+            {
+                *slot = fresh;
+            }
             _ => return false,
         }
         let roles = &self.roles;
@@ -3298,6 +3319,9 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             // Reserved for workspace-wide definitions.
         } else if let Some(stem) = yaml_stem(&entry_name) {
             match read_mapping(&entry.path()).and_then(|document| {
+                for message in misspelt::in_host(&document) {
+                    problems.push(problem(&entry_path, message));
+                }
                 host_from_document(HostId::new(entry_path.clone()), stem, document)
             }) {
                 Ok((host, dropped)) => {
@@ -3322,19 +3346,32 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
 /// Reads the folder settings file at `path` into `folder`; returns what is
 /// wrong with it. Each key counts by itself: one that cannot be used is
 /// left out alone (#514). A file that cannot be read at all may have said
-/// anything, so the hosts below count as production.
+/// anything, so the hosts below count as production, and are not connected
+/// to where it may name a jump host or a proxy (#620).
 fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
-    let document = match read_mapping(path) {
+    let text = read_file_text(path);
+    let document = match text
+        .as_deref()
+        .map_err(Clone::clone)
+        .and_then(parse_mapping)
+    {
         Ok(document) => document,
         Err(message) => {
-            folder.settings.unusable_environment = true;
-            return vec![format!(
+            let settings = &mut folder.settings;
+            settings.unusable_environment = true;
+            (settings.unusable_jump_host, settings.unusable_proxy) =
+                settings::may_set_a_way(text.as_deref().ok());
+            let mut said = format!(
                 "{message}; none of its settings count, and {}",
                 settings::COUNTS_AS_PRODUCTION
-            )];
+            );
+            if settings.unusable_jump_host || settings.unusable_proxy {
+                said = format!("{said}; {}", settings::MAY_REFUSE_BELOW);
+            }
+            return vec![said];
         }
     };
-    let mut problems = Vec::new();
+    let mut problems = misspelt::in_folder(&document);
     folder.description = optional_text(&document, DESCRIPTION).unwrap_or_else(|message| {
         problems.push(settings::left_out(&message));
         None
@@ -3417,11 +3454,15 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Reads a YAML file whose top level must be a mapping (see
 /// [`parse_mapping`]).
 fn read_mapping(path: &Path) -> Result<Mapping, String> {
-    let text = read_text(path).map_err(|error| match error.kind() {
+    parse_mapping(&read_file_text(path)?)
+}
+
+/// [`read_text`], its error in the words of a [`Problem`].
+fn read_file_text(path: &Path) -> Result<String, String> {
+    read_text(path).map_err(|error| match error.kind() {
         io::ErrorKind::FileTooLarge => error.to_string(),
         _ => format!("cannot read file: {error}"),
-    })?;
-    parse_mapping(&text)
+    })
 }
 
 /// The text of a workspace file. One above [`MAX_FILE_BYTES`] fails with

@@ -184,6 +184,8 @@ fn plan_those(
         };
         let proxied = host.proxy_route().is_some();
         let planned = match workspace.jump_chain(&host) {
+            // Whatever it is reached over: which way is not known (#620).
+            Err(error) if error.is_unreadable() => refused(error.to_string()),
             Ok(chain) if chain.is_empty() && !proxied => continue,
             Ok(chain)
                 if chain.is_empty() && matches!(protocol, Protocol::Telnet | Protocol::Raw) =>

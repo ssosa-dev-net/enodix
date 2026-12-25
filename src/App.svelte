@@ -2556,6 +2556,12 @@
     // Another workspace opened meanwhile: nothing is asked for a host it
     // does not have, or has as another device (#518).
     if (leftMeanwhile(workspace, host.name)) return false;
+    if (login.kind === "unreadable") {
+      // Nothing to log in to (#620); several at once are counted.
+      if (!quiet)
+        inventory.editError = `Cannot connect ${host.name}: ${login.reason}`;
+      return false;
+    }
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;
