@@ -80,6 +80,9 @@ jobs:
           fi
           grep -q "^## $version\$" CHANGELOG.md || { echo "CHANGELOG.md has no section ## $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A bad file must stop the release here, not after every build.
+      - name: The key of the Linux packages, if there is one, is a public key
+        run: node scripts/linux-packages.mjs check
 
   gate:
     name: Release gate
@@ -192,6 +195,49 @@ jobs:
             !target/dist/${{ needs.version.outputs.version }}/SHA256SUMS.txt
           if-no-files-found: error
 
+  # Signs the Linux packages with the project's key for them (#174,
+  # docs/dev/linux-repositories.md): inside each .rpm, and as a file beside
+  # each .deb and .AppImage. A job of its own, so that the builds (every
+  # crate's build script, the npm tools) never see that key. Its public half,
+  # src-tauri/linux-packages-key.asc, turns signing on: while the repository
+  # has none, this job hands the packages on as the builds left them. Once it
+  # is there, a key that is missing or another one fails the release.
+  sign-linux:
+    name: Sign the Linux packages
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    # The environment holding the key.
+    environment: release
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: linux-*
+          path: built
+      - name: rpm, to sign with
+        if: hashFiles('src-tauri/linux-packages-key.asc') != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm gnupg gpgv
+      - name: Sign the packages, if there is a key
+        env:
+          LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
+          LINUX_SIGNING_KEY_PASSWORD: ${{ secrets.LINUX_SIGNING_KEY_PASSWORD }}
+        run: node scripts/linux-packages.mjs sign built/linux-x64 built/linux-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-linux-x64
+          path: built/linux-x64/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-linux-arm64
+          path: built/linux-arm64/*
+          if-no-files-found: error
+
   # The bills of materials (CycloneDX 1.5, JSON) of what each platform's
   # build is made of: the Rust tree of the app and of enodix-cli for each
   # target (Cargo.lock resolved for that target, build dependencies
@@ -256,7 +302,7 @@ jobs:
   # alike, so that a run by hand tries this step too.
   collect:
     name: Release files
-    needs: [version, windows, linux, sbom]
+    needs: [version, windows, sign-linux, sbom]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -300,10 +346,17 @@ jobs:
           done
           node scripts/release-files.mjs latest --platforms windows-x86_64,windows-aarch64 \
             dist/latest.json built/windows-x64/latest.json built/windows-arm64/latest.json
-          take linux-x64 "${product}_${VERSION}_amd64.deb" "${product}-${VERSION}-1.x86_64.rpm" \
-            "${product}_${VERSION}_amd64.AppImage"
-          take linux-arm64 "${product}_${VERSION}_arm64.deb" "${product}-${VERSION}-1.aarch64.rpm" \
-            "${product}_${VERSION}_aarch64.AppImage"
+          # With a signing key, a signature beside each file but the .rpm,
+          # which holds its own.
+          take_linux() {
+            files=("$2" "$3" "$4")
+            if [ -f src-tauri/linux-packages-key.asc ]; then files+=("$2.asc" "$4.asc"); fi
+            take "$1" "${files[@]}"
+          }
+          take_linux signed-linux-x64 "${product}_${VERSION}_amd64.deb" \
+            "${product}-${VERSION}-1.x86_64.rpm" "${product}_${VERSION}_amd64.AppImage"
+          take_linux signed-linux-arm64 "${product}_${VERSION}_arm64.deb" \
+            "${product}-${VERSION}-1.aarch64.rpm" "${product}_${VERSION}_aarch64.AppImage"
           sbom="${product}_${VERSION}_sbom"
           files=("${sbom}-npm.cdx.json")
           for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do

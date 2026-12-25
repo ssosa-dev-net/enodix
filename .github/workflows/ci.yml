@@ -108,6 +108,16 @@ jobs:
       - name: Release files tests (latest.json, the architectures, the lab's result file)
         run: npm run test:release-files
 
+      # Real packages, a throwaway key, and apt and dnf reading the
+      # repositories made of them.
+      - name: Linux package signing and repositories tests
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm createrepo-c apt-utils dnf
+          npm run test:linux-packages
+        env:
+          ENODIX_REQUIRE_PACKAGE_TOOLS: "1"
+
       - name: Lint (clippy, svelte-check)
         run: npm run lint
 

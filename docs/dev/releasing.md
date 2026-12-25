@@ -43,6 +43,7 @@ two commands above, and there is no `latest.json` to publish.
 | `enodix-<version>-1.x86_64.rpm`     | Fedora/RHEL/openSUSE package, the same files.                                    |
 | `enodix_<version>_amd64.AppImage`   | One file that runs without installing; `enodix-cli` and the wheels are inside it. |
 | `enodix_<version>_arm64.deb`, `enodix-<version>-1.aarch64.rpm`, `enodix_<version>_aarch64.AppImage` | The same for Linux on ARM64 (#172). |
+| `*.deb.asc`, `*.AppImage.asc`       | The signatures of the Linux packages, once their key exists ([Signed Linux packages](linux-repositories.md)). An .rpm holds its own. |
 | `SHA256SUMS.txt`                     | SHA-256 of every other file, in `sha256sum` format.                              |
 | `enodix_<version>_sbom-*.cdx.json`  | CycloneDX bills of materials, written by the release workflow only (below).      |
 
@@ -300,6 +301,9 @@ building anything, one that fails the gate's automatic checks.
 
 Beside the builds (#175):
 
+- The `sign-linux` job signs the Linux packages, once the repository holds the
+  public half of a key for them; until then it hands them on as they are
+  ([Signed Linux packages](linux-repositories.md), #174).
 - The `sbom` job writes the bills of materials with `cargo-cyclonedx`
   (pinned in the job; `taiki-e/install-action` installs the project's
   release binary fresh each run, checked against a SHA-256 digest) and
@@ -357,7 +361,7 @@ Beside the builds (#175):
    (`gh release download v<version> --repo ssosa-dev-net/enodix`):
 
    ```sh
-   for f in enodix_*; do gh attestation verify "$f" --repo ssosa-dev-net/enodix \
+   for f in enodix[_-]*; do gh attestation verify "$f" --repo ssosa-dev-net/enodix \
      --signer-workflow ssosa-dev-net/enodix/.github/workflows/release.yml \
      --source-ref refs/tags/v<version> --deny-self-hosted-runners || echo "FAILED: $f"; done
    ```
@@ -535,6 +539,9 @@ repository's settings or offline:
 4. **A plan for a second key**: "A second key the app already trusts"
    above. It needs a ticket for the app's side before the standby key
    means anything.
+5. **The signing key of the Linux packages, and GitHub Pages** for their
+   repositories: the steps are in [Signed Linux
+   packages](linux-repositories.md#turn-it-on) (#174).
 
 ### The Rust toolchain
 
@@ -578,8 +585,10 @@ comment on the pull request.
 ## PyPI and winget
 
 `.github/workflows/distribute.yml` puts a published release on PyPI (the
-Python bridge's wheel, as `enodix`) and in winget (the installer, as
-`ssosa-dev-net.enodix`; the ID never changes). The Release workflow does
+Python bridge's wheel, as `enodix`), in winget (the installer, as
+`ssosa-dev-net.enodix`; the ID never changes) and, once their key exists, the
+Linux packages in the apt and dnf repositories ([Signed Linux
+packages](linux-repositories.md)). The Release workflow does
 not start it: you run it once the pre-release has been promoted, so that
 nothing reaches PyPI or winget before the release gate is met. It builds nothing: it
 downloads the release's portable zip and `SHA256SUMS.txt`, checks the one
@@ -594,7 +603,7 @@ ARM64) and the job checks the manifest names each one's SHA-256.
 To run it (after promoting, a failed run, or a release made from your
 computer):
 Actions, Distribute, Run workflow, from `main`, with the version without
-the `v`. Each half can be left out. Running it again is safe: PyPI skips a
+the `v`. Each part can be left out. Running it again is safe: PyPI skips a
 version it already has, and Komac stops if a pull request for the version
 is open.
 
