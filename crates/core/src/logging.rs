@@ -407,7 +407,7 @@ impl MovedFile {
     /// Moves `from` to `to`, unless something is there.
     pub(crate) fn rename_new(from: PathBuf, to: PathBuf) -> io::Result<Self> {
         let at = chrono::Local::now();
-        crate::workspace::rename_new(&from, &to)?;
+        crate::workspace::rename_open_new(&from, &to)?;
         Ok(Self { from, to, at })
     }
 }
@@ -1681,10 +1681,15 @@ impl NewFile {
         Ok(there.metadata()?.len() == 0 && Identity::of(&there) == Identity::of(&self.output.file))
     }
 
-    /// Deletes the file, which is in `folder`: its log is not to be.
+    /// Deletes the file, its log is not to be: from `folder`, or from where
+    /// the log is if it was moved there with others.
     fn remove(self, log: &SessionLog, folder: &Path) {
-        let path = folder.join(&self.name);
-        if !self.is_at(&path).unwrap_or(false) || fs::remove_file(&path).is_err() {
+        let now = log.place.settled();
+        let is_there = |folder: &&Path| self.is_at(&folder.join(&self.name)).unwrap_or(false);
+        let Some(folder) = [folder, &now].into_iter().find(is_there) else {
+            return;
+        };
+        if fs::remove_file(folder.join(&self.name)).is_err() {
             return;
         }
         let root = log.root();

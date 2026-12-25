@@ -128,7 +128,9 @@ async fn quitting_waits_for_no_log_that_was_given_up_at_close() {
     assert_eq!(text.matches("# Ended: ").count(), 1, "{text}");
     // The other test expects every log of the process to be finished.
     drop(answer);
+    let answered = Instant::now();
     while !finish_with_the_app(Duration::from_secs(20)) {
+        assert!(answered.elapsed() < support::WAIT);
         thread::sleep(Duration::from_millis(10));
     }
 }
