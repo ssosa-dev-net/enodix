@@ -27,7 +27,7 @@ use crate::logging::PlainText;
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
-    JumpUse, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
+    JumpUse, LoginHeard, LoginPrompt, OpenError, OpenOptions, RemoteForwardDecision, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::steps::JobRun;
@@ -645,6 +645,9 @@ struct HostRunner {
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
     answered_login: bool,
+    /// What the device shows after the password of such a login, until the
+    /// first prompt (#622).
+    login_heard: Option<LoginHeard>,
     /// The password the session answers the login with (telnet, #134),
     /// until the first prompt: what a device that echoes it shows is kept
     /// as [`HIDDEN_SECRET`].
@@ -1048,6 +1051,7 @@ impl HostRunner {
             pressed_enter: false,
             in_steps: false,
             answered_login: false,
+            login_heard: None,
             login_secret: None,
             logins_as_of: None,
             jumps: JumpUse::unattended(),
@@ -1344,6 +1348,9 @@ impl HostRunner {
         self.driven_by = Some(patterns.clone());
         self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
         if self.answered_login {
+            let answers = work.console.as_ref();
+            let answers = answers.and_then(|console| console.origin.login_answers());
+            self.login_heard = answers.map(LoginHeard::of);
             self.login_secret = work
                 .console
                 .as_ref()
@@ -1366,9 +1373,11 @@ impl HostRunner {
         let first = self.wait_for(events, &patterns, false, Expect::First).await;
         // The login is over: what the device shows from now is its own.
         self.login_secret = None;
+        let heard = self.login_heard.take();
         match first {
             Ok(Shown::Prompt) => {
-                if self.answered_login {
+                let prompt = self.at.as_deref().unwrap_or_default();
+                if heard.is_some_and(|heard| heard.let_in(prompt, self.whole_lines)) {
                     self.jumps.let_in();
                 }
             }
@@ -2175,6 +2184,11 @@ impl HostRunner {
                     quiet_until = now + quiet;
                     limit = now + longest;
                 }
+                Ok(Some(SessionEvent::LoginAnswered(answered))) => {
+                    if let Some(heard) = &mut self.login_heard {
+                        heard.answered(&answered);
+                    }
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(NoPrompt::Closed(CloseReason::ClosedLocally)),
             }
@@ -2254,6 +2268,9 @@ impl HostRunner {
     fn take(&mut self, events: &SessionEvents, bytes: &[u8]) {
         events.acknowledge(bytes.len());
         let lines = self.text.push(bytes);
+        if let Some(heard) = &mut self.login_heard {
+            heard.completed(&lines);
+        }
         if let Some(watch) = &mut self.watch {
             let prompt = self.at.as_deref().unwrap_or("");
             watch.lines(&lines, prompt);

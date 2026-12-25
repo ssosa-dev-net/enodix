@@ -525,10 +525,9 @@ impl LoginRun {
         }
     }
 
-    /// The console of this run's host shows its first prompt to whoever
-    /// drives it. If a password went there, the device took it, also when
-    /// the login was no longer watched by then: a prompt may come late, or
-    /// after a lot of output.
+    /// The console of this run's host let in whoever drives it. If a password
+    /// went there, the device took it, also when the login was no longer
+    /// watched by then: a prompt may come late, or after a lot of output.
     pub(crate) fn let_in(&self) {
         let sent = locked(&self.sent).take();
         if let Some(key) = sent {

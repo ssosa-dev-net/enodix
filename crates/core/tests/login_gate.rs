@@ -599,38 +599,76 @@ async fn one_device_that_hangs_up_holds_no_schedule() {
     assert_eq!(held_next(&lab, &runs, None), []);
 }
 
+/// Consoles that ask for a login and answer it with `after`, and then each
+/// line with `prompt`; the workspace they are in, as `Site/r1`, `Site/r2`, …
+async fn consoles(count: usize, after: &[u8], prompt: &[u8]) -> (Vec<RawDevice>, Lab) {
+    let shown = [after, prompt].concat();
+    let next = [b"\r\n", prompt].concat();
+    let mut answers: Vec<&[u8]> = vec![b"\r\nPassword: ", &shown];
+    answers.extend([&next[..]; 6]);
+    let mut devices = Vec::new();
+    let mut files = vec![("_snippets.yaml".to_string(), "Check: size\n".to_string())];
+    for n in 1..=count {
+        let device = RawDevice::answering(b"\r\nUsername: ", &answers).await;
+        let more = "protocol: telnet\nanswer_login: true\n";
+        files.push((
+            format!("Site/r{n}.yaml"),
+            host_at(device.port(), "ios", more),
+        ));
+        devices.push(device);
+    }
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.clone()))
+        .collect();
+    (devices, Lab::new(&files))
+}
+
 /// Consoles that show so much after the password that the session no longer
 /// looks for their prompt, and the job still finds it (#622).
 #[tokio::test(flavor = "multi_thread")]
 async fn consoles_that_let_the_job_in_late_hold_no_schedule() {
     let line = [&[b'='; 78][..], b"\r\n"].concat();
-    let long = [&line.repeat(500)[..], b"r1#"].concat();
-    let mut answers: Vec<&[u8]> = vec![b"\r\nPassword: ", &long];
-    answers.extend([&b"\r\nr1#"[..]; 6]);
-    let greeting = b"\r\nUsername: ";
-    let consoles = [
-        RawDevice::answering(greeting, &answers).await,
-        RawDevice::answering(greeting, &answers).await,
-    ];
-    let host = |of: &RawDevice| {
-        let more = "protocol: telnet\nanswer_login: true\n";
-        host_at(of.port(), "ios", more)
-    };
-    let lab = Lab::new(&[
-        ("_snippets.yaml", "Check: size\n".to_string()),
-        ("Site/r1.yaml", host(&consoles[0])),
-        ("Site/r2.yaml", host(&consoles[1])),
-    ]);
-    lab.put(with_password(USERNAME, PASSWORD));
+    for prompt in [&b"r1#"[..], b"<HUAWEI>"] {
+        let (_devices, lab) = consoles(2, &line.repeat(500), prompt).await;
+        lab.put(with_password(USERNAME, PASSWORD));
+        let runs = RunStore::new(lab.folder("runs"));
+        let site = folder("Site");
+        let options = JobOptions::default();
+        let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+        assert_eq!(outcome(&ran).2.len(), 2, "{:?}", ran.report.hosts);
+        let logins = &ran.report.logins;
+        assert_eq!(logins.len(), 1, "{logins:?}");
+        assert_eq!(logins[0].refused, None);
+        assert_eq!(held_next(&lab, &runs, None), []);
+    }
+}
+
+/// The job goes on at a line that ends as a prompt does, but the device
+/// refused the password before it: that lets nobody else send it (#622).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
+    let (devices, lab) = consoles(5, b"\r\nAccess denied\r\n", b"<HUAWEI>").await;
+    lab.put(with_password(USERNAME, WRONG));
     let runs = RunStore::new(lab.folder("runs"));
-    let manager = support::manager();
     let site = folder("Site");
-    let ran = kept(&manager, &lab, &runs, &site, JobOptions::default()).await;
-    assert_eq!(outcome(&ran).2.len(), 2, "{:?}", ran.report.hosts);
-    let logins = &ran.report.logins;
-    assert_eq!(logins.len(), 1, "{logins:?}");
-    assert_eq!(logins[0].refused, None);
-    assert_eq!(held_next(&lab, &runs, None), []);
+    let ran = kept(
+        &support::manager(),
+        &lab,
+        &runs,
+        &site,
+        JobOptions::default(),
+    )
+    .await;
+    assert_eq!(outcome(&ran).1.len(), 3, "{:?}", ran.report.hosts);
+    let got_it = |device: &&RawDevice| {
+        let received = device.received();
+        received
+            .windows(WRONG.len())
+            .any(|bytes| bytes == WRONG.as_bytes())
+    };
+    assert_eq!(devices.iter().filter(got_it).count(), 2);
+    assert_eq!(held_next(&lab, &runs, None).len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

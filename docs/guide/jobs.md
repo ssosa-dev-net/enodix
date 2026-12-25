@@ -555,8 +555,8 @@ How the app runs it:
   schedule too: run the job yourself once it is over. One device alone holds
   nothing, as it may have trouble of its own, so a schedule for a single
   device that hangs up on a wrong password sends it in each run. A jump host
-  that accepts the password does not count here: it says nothing of the
-  devices behind it.
+  that accepted the password in that run does not count here: it says nothing
+  of the devices behind it.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.

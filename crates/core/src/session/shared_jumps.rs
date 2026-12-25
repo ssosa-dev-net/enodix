@@ -289,8 +289,8 @@ impl JumpUse {
         self
     }
 
-    /// The console it was opened to shows its first prompt: it took the
-    /// password it was sent, if one was (#622).
+    /// The console it was opened to let the job in: it took the password it
+    /// was sent, if one was (#622).
     pub(crate) fn let_in(&self) {
         if let Some(run) = &self.logins {
             run.let_in();

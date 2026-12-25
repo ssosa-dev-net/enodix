@@ -833,8 +833,7 @@ impl LoginWatch {
         let completed = self.text.push(bytes);
         self.pending = None;
         if self.pass.is_some() && self.answered.password {
-            let said = completed.to_lowercase();
-            self.said_no |= REFUSALS.iter().any(|refusal| said.contains(refusal));
+            self.said_no |= says_no(&completed);
             if self.wrote_past_its_prompt(&completed) {
                 self.logged_in();
                 self.past = PastPrompt::default();
@@ -1410,6 +1409,51 @@ async fn looked_up(approval: &PlatformApproval) -> std::io::Result<bool> {
     looked.map_err(std::io::Error::other).flatten()
 }
 
+/// Whether the `lines` after a password say that it was refused.
+fn says_no(lines: &str) -> bool {
+    let lines = lines.to_lowercase();
+    REFUSALS.iter().any(|refusal| lines.contains(refusal))
+}
+
+/// What a job hears of the login to a console whose questions the session
+/// answers (#622). It reads on where [`LoginWatch`] has given up, for a device
+/// that is slow or shows a lot first.
+pub(crate) struct LoginHeard {
+    username: String,
+    /// A line after the password says that it was refused.
+    said_no: bool,
+}
+
+impl LoginHeard {
+    pub(crate) fn of(answers: &LoginAnswers) -> Self {
+        Self {
+            username: answers.username.clone(),
+            said_no: false,
+        }
+    }
+
+    /// The session answered a question: a banner before the password says
+    /// nothing of it.
+    pub(crate) fn answered(&mut self, answered: &LoginAnswered) {
+        if answered.password {
+            self.said_no = false;
+        }
+    }
+
+    /// The device completed `lines`.
+    pub(crate) fn completed(&mut self, lines: &str) {
+        self.said_no |= says_no(lines);
+    }
+
+    /// Whether the device took the password, now that the job takes `line`
+    /// for the prompt: as for the watch, one that the platform's pattern
+    /// matches `whole` says so, and any other only if it looks like one and
+    /// follows no refusal.
+    pub(crate) fn let_in(&self, line: &str, whole: bool) -> bool {
+        whole || (!self.said_no && looks_like_a_prompt(line, &self.username))
+    }
+}
+
 /// Whether `line`, not ended yet, looks like a prompt that the platform's
 /// pattern does not know ([`ENDS_A_PROMPT`]). It may name the `username`,
 /// whatever that is.
@@ -1480,6 +1524,43 @@ mod tests {
             watch.pass = Some(crate::session::login_gate::a_pass());
             watch.output(output.as_bytes(), Instant::now());
             assert_eq!(watch.pending.is_some(), prompt, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_takes_a_prompt_of_no_pattern_for_a_login_only_without_a_refusal() {
+        let answers = LoginAnswers::new(
+            "lab".into(),
+            "admin".into(),
+            Some("secret".into()),
+            LoginPatterns::default(),
+        );
+        let password = LoginAnswered {
+            profile: "lab".into(),
+            username: true,
+            password: true,
+            enable: false,
+        };
+        for (before, after, line, whole, let_in) in [
+            ("", "Welcome\n", "<HUAWEI>", false, true),
+            ("", "Access denied\n", "<HUAWEI>", false, false),
+            ("", "Welcome\n", "Enter username>", false, false),
+            // The banner before the password is not its answer.
+            (
+                "Access is denied to all others\n",
+                "",
+                "<HUAWEI>",
+                false,
+                true,
+            ),
+            // As for the watch, the platform's own prompt says it all.
+            ("", "Access is denied to all others\n", "r1#", true, true),
+        ] {
+            let mut heard = LoginHeard::of(&answers);
+            heard.completed(before);
+            heard.answered(&password);
+            heard.completed(after);
+            assert_eq!(heard.let_in(line, whole), let_in, "{after:?} {line:?}");
         }
     }
 
