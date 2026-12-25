@@ -6648,7 +6648,8 @@ pub fn run() {
     let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(pages::as_opened());
     if let Some(updater) = updater {
         builder = builder.plugin(updater);
     }

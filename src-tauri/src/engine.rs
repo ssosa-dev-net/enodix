@@ -9,18 +9,24 @@
 //!
 //! WebView2's objects belong to the app's own thread, where its messages are
 //! handled, and are used and counted only there.
+//!
+//! Also here: the browser's own keys, which every window has off (#543).
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{mpsc, OnceLock};
 
+use tauri::webview::PlatformWebview;
 use tauri::Manager;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2AcceleratorKeyPressedEventArgs2,
+    ICoreWebView2Environment, ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3,
 };
-use webview2_com::{CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler};
-use windows_core::PCWSTR;
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2EnvironmentCompletedHandler,
+};
+use windows_core::{Interface, PCWSTR};
 use windows_sys::Win32::Globalization::{
     GetUserDefaultUILanguage, LCIDToLocaleName, LOCALE_ALLOW_NEUTRAL_NAMES, MAX_LOCALE_NAME,
 };
@@ -141,12 +147,41 @@ fn language() -> String {
     String::from_utf16_lossy(&name[..length])
 }
 
+/// Turns the browser's own keys off in a window (#543): F5 and Ctrl+R load
+/// its page anew, which ends the sessions of the main window. Every key
+/// still reaches the page, and so the terminal in it.
+///
+/// The setting for all of them holds from the page's next load, which a
+/// window of the app may never see, so each key is told as it is pressed
+/// too. An engine too old for the second has the first.
+pub(crate) fn keys_to_the_page(platform: &PlatformWebview) -> windows_core::Result<()> {
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+        if let Some(args) = args {
+            let args = args.cast::<ICoreWebView2AcceleratorKeyPressedEventArgs2>()?;
+            // SAFETY: the engine's own event, on its thread.
+            unsafe { args.SetIsBrowserAcceleratorKeyEnabled(false)? };
+        }
+        Ok(())
+    }));
+    let controller = platform.controller();
+    let mut token = 0;
+    // SAFETY: COM calls on the webview's own thread, where `with_webview`
+    // runs this.
+    unsafe {
+        controller.add_AcceleratorKeyPressed(&handler, &mut token)?;
+        let settings = controller.CoreWebView2()?.Settings()?;
+        settings
+            .cast::<ICoreWebView2Settings3>()?
+            .SetAreBrowserAcceleratorKeysEnabled(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use webview2_com::take_pwstr;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2EnvironmentOptions3;
-    use windows_core::{Interface, BOOL, PWSTR};
+    use windows_core::{BOOL, PWSTR};
 
     /// Asked as the engine asks them.
     #[test]

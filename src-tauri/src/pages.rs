@@ -38,6 +38,26 @@ pub(crate) fn window(
     window
 }
 
+/// What each window gets as soon as its webview is there, whoever builds it:
+/// on Windows, the browser's own keys off, F5 and Ctrl+R above all (#543).
+/// They stay under `tauri dev`, to load a changed page anew.
+pub(crate) fn as_opened() -> tauri::plugin::TauriPlugin<Runtime> {
+    tauri::plugin::Builder::new("pages")
+        .on_webview_ready(|webview| {
+            #[cfg(all(windows, not(test)))]
+            if !tauri::is_dev() {
+                let _ = webview.with_webview(|platform| {
+                    if let Err(error) = crate::engine::keys_to_the_page(&platform) {
+                        eprintln!("the web engine keeps its own keys: {error}");
+                    }
+                });
+            }
+            #[cfg(not(all(windows, not(test))))]
+            let _ = webview;
+        })
+        .build()
+}
+
 /// Where the app's pages are: the address Tauri gives them, or the
 /// development server's under `tauri dev`.
 fn own_address(app: &AppHandle) -> Url {
