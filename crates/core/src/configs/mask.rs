@@ -11,8 +11,9 @@
 //!   OpenVPN or other static key, on any platform), and a run of lines of
 //!   nothing but hexadecimal groups (an IOS certificate or public key, up
 //!   to its `quit`), become one line holding [`MASK`]. A block with no end
-//!   is masked to the end of the text. This is the one place lines are
-//!   dropped: the rest of the text keeps its lines.
+//!   is masked to the end of the text. Lines are dropped here and where a
+//!   RouterOS export breaks one line into several and it holds a secret
+//!   (`Output::push_joined`): the rest of the text keeps its lines.
 //! - **Rules**, one line at a time, keeping everything around the secret
 //!   (the command, the type, what is known to follow it), so a masked
 //!   configuration still reads and diffs like the real one, except that a
@@ -23,7 +24,10 @@
 //!   password` or `password` line. The rules know Cisco IOS, IOS XE and
 //!   NX-OS, Arista EOS, Junos (`set` and braces), Nokia SR Linux, FRR, and
 //!   the private keys of WireGuard and VyOS, whatever the host's platform
-//!   is. A platform definition adds its own ([`MaskRules`]).
+//!   is, and Cisco ASA and IOS-XR, FortiOS, PAN-OS, AOS-CX and RouterOS
+//!   from their manuals only (#160). A platform definition adds its own
+//!   ([`MaskRules`]). Where only the lines above tell what a line holds,
+//!   it is read with a word before it that says so (`mask/place.rs`).
 //! - **The rest of the line** after a masked secret (`mask/tail.rs`): kept
 //!   as far as its words are known to follow a secret (`RO`, `role x`).
 //!   From the first one that is not, the line is masked and reported.
@@ -38,6 +42,7 @@
 //! comment line). Secrets the rules cannot tell from other text stay: see
 //! `docs/guide/config-backups.md`. The regex crate has no look-around.
 
+mod place;
 mod tail;
 
 use std::cell::OnceCell;
@@ -64,13 +69,22 @@ const VALUE: &str = r#"(?:"[^"]*"|'[^']*'|[^\s;{]+|[;{][^\s;}]\S*)"#;
 /// `5`, `7`, `8a`, `9`, `sha512`, [`is_type`]) or a word that describes
 /// the secret ([`DESCRIBING`]). None, one or more, always followed by the
 /// value: the last word of a line is the value, whatever it reads.
-const TYPES: &str = r"(?:(?:\d{1,2}[a-z]?|sha-?\d{1,3}|scrypt|hmac-md5|md5|clear|cleartext|clear-text|encrypted|enc|cipher|ciphertext|plain|plaintext|plain-text|text|string|key)\s+)*";
+const TYPES: &str = r"(?:(?:\d{1,2}[a-z]?|sha-?\d{1,3}|scrypt|hmac-md5|md5|clear|cleartext|clear-text|encrypted|enc|password6|cipher|ciphertext|plain|plaintext|plain-text|text|string|key)\s+)*";
 
 /// How the name of a secret ends in `name=value`.
 const NAMED: &str = "(?:password|passwd|passphrase|secret|pre-shared-key|psk|community)";
 
+/// The other names of a secret in RouterOS's `name=value`, from its list of
+/// menus with sensitive parameters. `public-key` and `static-transmit-key`
+/// are none.
+const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-9]+-)*(?:auth|enc|encryption|private|preshared|protection|md5)-key|static-key-\d)";
+
+/// A value after `name=`: a word, or what is quoted, where `\"` does not end
+/// it. A quote with no end takes the rest of the line.
+const NAMED_VALUE: &str = r#"(?:"(?:[^"\\]|\\.)*(?:"\S*|\\?$)|'[^']*(?:'\S*|$)|\S+)"#;
+
 /// The words of [`TYPES`] that describe a secret (#489): FRR and IOS-XR
-/// `clear`, FortiOS `ENC`, AOS-CX `ciphertext`, PAN-OS `key`.
+/// `clear` and `password6`, FortiOS `ENC`, AOS-CX `ciphertext`, PAN-OS `key`.
 const DESCRIBING: &[&str] = &[
     "hmac-md5",
     "md5",
@@ -79,6 +93,7 @@ const DESCRIBING: &[&str] = &[
     "clear-text",
     "encrypted",
     "enc",
+    "password6",
     "cipher",
     "ciphertext",
     "plain",
@@ -216,6 +231,10 @@ fn is_snmp_server_user(line: &str) -> bool {
 /// may name only the host's VRF or interface.
 fn holds_a_community(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
+    // ASA and AOS-CX name it: `host inside 10.0.0.1 community x`.
+    if names_its_community(&line) {
+        return false;
+    }
     let after_host = line
         .split_whitespace()
         .skip_while(|word| *word != "host")
@@ -230,8 +249,17 @@ fn holds_a_community(line: &str) -> bool {
     !words.any(|word| word == "version") || {
         let mut words = line.split_whitespace();
         words.by_ref().any(|word| word == "version");
-        !matches!(words.next(), Some("3"))
+        !matches!(words.next(), Some("3" | "v3"))
     }
+}
+
+/// Whether an `snmp-server host` line says `community` before its community.
+fn names_its_community(line: &str) -> bool {
+    let mut words = line
+        .split_whitespace()
+        .skip_while(|word| !word.eq_ignore_ascii_case("host"))
+        .skip(2);
+    words.any(|word| word.eq_ignore_ascii_case("community")) && words.next().is_some()
 }
 
 fn names_a_server(line: &str) -> bool {
@@ -338,13 +366,18 @@ fn knows_no_auth(line: &str) -> bool {
 
 /// Settings of passwords that hold none, masked as a password otherwise:
 /// EOS `password minimum length 8`, `password encryption-key common`,
-/// NX-OS `password secure-mode`.
+/// NX-OS `password secure-mode`, AOS-CX `password complexity`, IOS-XR
+/// `password inheritance-disable` and LDP's `10.0.0.1:0 password disable`.
 fn is_password_setting(line: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN
         .get_or_init(|| {
             Regex::new(
-                r"(?i)^\s*(?:no\s+)?password\s+(?:minimum\s+length\s+\d+|encryption-key\s+common|secure-mode)\s*$",
+                r"(?ix)^\s*(?:
+                    (?:no\s+)?password\s+(?:minimum\s+length\s+\d+|encryption-key\s+common
+                        |secure-mode|complexity|inheritance-disable)
+                    | \d+\.\d+\.\d+\.\d+:\d+\s+password\s+disable
+                )\s*$",
             )
             .expect("a valid pattern")
         })
@@ -355,7 +388,7 @@ fn is_password_setting(line: &str) -> bool {
 fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let (v, t) = (VALUE, TYPES);
+        let (v, t, named) = (VALUE, TYPES, NAMED_VALUE);
         let make = |pattern: String, only: fn(&str) -> bool, whole: bool| Rule {
             pattern: Regex::new(&pattern).expect("a masking rule is a valid pattern"),
             only,
@@ -371,8 +404,26 @@ fn rules() -> &'static [Rule] {
                 r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}(?:\s+=\s*|=\s+))(\S.*)"
             )),
             whole(format!(
-                r#"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}=)("[^"]*(?:"\S*|$)|'[^']*(?:'\S*|$)|\S+)"#
+                r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}=)({named})"
             )),
+            whole(format!(
+                r"(?i)((?:^|\s)(?:[\w-]+\.)*{ROUTEROS_NAMED}=)({named})"
+            )),
+            // What only the line's place tells (`mask/place.rs`): RouterOS
+            // `/snmp community` `name=x`, FortiOS `set name "x"`, ZeroTier.
+            whole(format!(
+                r"(?i)(^{}(?:.*?\s)?name=)({named})", place::COMMUNITY_NAME
+            )),
+            whole(format!(
+                r"(?i)(^{}\s*set\s+name\s+)(\S.*)", place::COMMUNITY_NAME
+            )),
+            whole(format!(
+                r"(?i)(^{}(?:.*?\s)?identity=)({named})", place::ZEROTIER
+            )),
+            // PAN-OS: whatever its master key encrypts starts this way.
+            whole(r#"()("?-AQ==[^\s";<]+"?)"#.to_string()),
+            // ASA's Cloud Web Security key.
+            whole(r"(?i)(^\s*license\s+)([0-9a-f]{32})\s*$".to_string()),
             // EOS TerminAttr's `-cvauth=key,x` (`token` names a file).
             whole(r"(?i)(auth=key,)(\S+)".to_string()),
             // Type 0 is clear text, which IOS takes to the end of the line
@@ -406,7 +457,42 @@ fn rules() -> &'static [Rule] {
             // `password [level n] [0|5|7|8|8a|9] x`, `secret [sha512|scrypt|0..9] x`:
             // enable, username, line, bgp neighbor, ppp, ospf, tacacs...
             rule(
-                format!(r"(?i)(\b(?:password|secret)\s+(?:level\s+\d+\s+)?{t})({v})"),
+                format!(r"(?i)(\b(?:password|passwd|secret)\s+(?:level\s+\d+\s+)?{t})({v})"),
+                always,
+            ),
+            // PAN-OS `authpwd x`, ASA `radius-common-pw x`, AOS-CX
+            // `auth-pass ciphertext x`.
+            rule(
+                format!(
+                    r"(?i)(\b(?:authpwd|privpwd|radius-common-pw|auth-pass|priv-pass)\s+{t})({v})"
+                ),
+                always,
+            ),
+            // ASA `logging ftp-server 10.0.0.1 /path user [8] x`.
+            rule(
+                format!(r"(?i)(\blogging\s+ftp-server\s+\S+\s+\S+\s+\S+\s+{t})({v})"),
+                always,
+            ),
+            // ASA `aaa-server T (inside) host 10.0.0.1 x timeout 20`.
+            rule(
+                format!(
+                    r"(?i)(^\s*aaa-server\s+\S+\s+(?:\([^)]*\)\s+)?host\s+\S+\s+)({v})"
+                ),
+                always,
+            ),
+            // ASA `ldap-dn cn=admin,o=example x`.
+            rule(
+                format!(r#"(?i)(\bldap-dn\s+(?:"[^"]*"|\S+)\s+)({v})"#),
+                always,
+            ),
+            // ASA `failover key [8|hex] x`.
+            rule(
+                format!(r"(?i)(\bfailover\s+key\s+(?:hex\s+)?{t})({v})"),
+                always,
+            ),
+            // ASA `authentication key eigrp 100 [8] x key-id 1`.
+            rule(
+                format!(r"(?i)(\bauthentication\s+key\s+eigrp\s+\d+\s+{t})({v})"),
                 always,
             ),
             // Junos `encrypted-password "..."`, `plain-text-password-value`,
@@ -450,6 +536,15 @@ fn rules() -> &'static [Rule] {
                     r"(?i)(\bsnmp-server\s+host\s+\S+\s+(?:vrf\s+\S+\s+)?(?:(?:traps|informs)\s+)?(?:version\s+\S+\s+)?{t})({v})"
                 ),
                 holds_a_community,
+            ),
+            // ASA `snmp-server host inside 10.0.0.1 community x`, AOS-CX
+            // `host 10.0.0.1 trap version v2c community x`, PAN-OS `snmptrap
+            // T version v2c server S community x`.
+            rule(
+                format!(
+                    r"(?i)(\b(?:snmp-server\s+host\s+\S+|snmptrap)\s(?:.*?\s)?community\s+{t})({v})"
+                ),
+                always,
             ),
             // `snmp-server user u g v3 auth md5 x priv aes 128 x`, NX-OS
             // `auth md5 0xAB priv 0xCD localizedkey`, `priv aes-128 x`,
@@ -519,9 +614,11 @@ fn rules() -> &'static [Rule] {
             ),
             // VRRP `vrrp 1 authentication text x`, NX-OS `authentication
             // text x`, EOS `vrrp 1 peer authentication text x`, RIP
-            // `ip rip authentication string x`.
+            // `ip rip authentication string x`, IOS-XR `text-authentication x`.
             rule(
-                format!(r"(?i)(\bauthentication\s+(?:text|string)\s+{t})({v})"),
+                format!(
+                    r"(?i)(\b(?:authentication\s+(?:text|string)|text-authentication)\s+{t})({v})"
+                ),
                 always,
             ),
             // NHRP `ip nhrp authentication x`.
@@ -545,15 +642,16 @@ fn rules() -> &'static [Rule] {
                 always,
             ),
             // OSPFv3 with IPsec: `authentication ipsec spi 256 md5 [7] x`,
-            // `encryption ipsec spi 256 esp aes-cbc 128 x sha1 x`.
+            // `encryption ipsec spi 256 esp aes-cbc 128 x sha1 x`, IOS-XR
+            // `esp aes 256 clear x authentication sha1 password x`.
             rule(
                 format!(
-                    r"(?i)(\bspi\s+\d+\s+esp\s+(?:aes-cbc\s+\d+|aes-\d+-cbc|3des-cbc|3des|des-cbc|des)\s+{t})({v})"
+                    r"(?i)(\bspi\s+\d+\s+esp\s+(?:aes-cbc\s+\d+|aes-\d+-cbc|aes(?:\s+(?:128|192|256))?|3des-cbc|3des|des-cbc|des)\s+(?:password\s+)?{t})({v})"
                 ),
                 always,
             ),
             rule(
-                format!(r"(?i)(\bspi\s+\d+\s(?:.*?\s)?(?:md5|sha1)\s+(?:passphrase\s+)?{t})({v})"),
+                format!(r"(?i)(\bspi\s+\d+\s(?:.*?\s)?(?:md5|sha1)\s+(?:passphrase\s+|password\s+)?{t})({v})"),
                 always,
             ),
             // A crypto map's manual keys: `set session-key inbound ah 300 x`.
@@ -628,8 +726,9 @@ fn is_free_text(line: &str) -> bool {
 }
 
 /// Free text that does not start its line but is all that follows:
-/// `neighbor 10.0.0.1 description x`, `10 remark x`, Junos `set ...
-/// description "x"`.
+/// `neighbor 10.0.0.1 description x`, `10 remark x`, Junos and PAN-OS `set
+/// ... description "x"`, FortiOS `set comments "x"`, ASA `name 10.0.0.1 h1
+/// description x`.
 fn free_text_later() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
@@ -637,8 +736,10 @@ fn free_text_later() -> &'static Regex {
             r#"(?ix)^\s*(?:
             neighbor\s+\S+\s+description\s
             | (?:ip|ipv6)\s+prefix-list\s+\S+\s+description\s
+            | name\s+\S+\s+\S+\s+description\s
+            | set\s+(?:description|comments?)\s+(?:"(?:[^"\\]|\\.)*"|\S+)\s*$
             | (?:(?:ipv6\s+)?access-list\s+\S+\s+)?(?:(?:sequence\s+)?\d+\s+)?remark\s
-            | set\s(?P<before>[^"']*)\sdescription\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
+            | set\s(?P<before>[^"']*)\s(?:description|comment)\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
             )"#,
         )
         .expect("a valid pattern")
@@ -659,7 +760,12 @@ fn settings() -> &'static Regex {
             | \bsxp\s+connection\s+peer\s.*\spassword\s+() (?:default|none)(?:\s|$)
             | \bpassword\s+() shared-secret\s+() profile\s
             | \bshared-secret\s+() profile\s
-            | \b(?:area|domain)-password\s+() key-chain\s
+            | \b(?:area|domain|lsp|hello)-password\s+() key-?chain\s
+            | \bauthentication\s+key\s+() eigrp\s+\d+\s
+            | \bfailover\s+key\s+() hex\s
+            | \bauth\s+\S+\s+() auth-pass\s
+            | \bpriv\s+\S+\s+() priv-pass\s
+            | ^\s*aaa-server\s+\S+\s+(?:\([^)]*\)\s+)?host\s+\S+\s+() timeout\s+\d+\s*$
             | \bpassphrase\s+() (?:lifetime|warntime|gracetime)\s",
         )
         .expect("a valid pattern")
@@ -728,6 +834,13 @@ fn exempt(whole: &Whole, captures: &Captures) -> bool {
     if whole.is_setting(at) {
         return true;
     }
+    // `cak=<masked>`: the `name=value` rule was here.
+    if value == MASK && captures[1].ends_with('=') {
+        return true;
+    }
+    if is_a_setting_s_value(whole.text, captures) {
+        return true;
+    }
     let last = captures[1]
         .split_whitespace()
         .next_back()
@@ -747,6 +860,26 @@ fn exempt(whole: &Whole, captures: &Captures) -> bool {
     }
     (directly && NOT_A_SECRET.contains(&first.as_str()))
         || (last == "pre-shared-key" && first == "hostname")
+}
+
+/// Whether a rule's keyword is itself the value of a RouterOS setting
+/// (`auth-method=pre-shared-key peer=x`, `authentication-types=wpa2-psk
+/// name=x`): what follows it is the next setting.
+fn is_a_setting_s_value(text: &str, captures: &Captures) -> bool {
+    let start = captures.get(0).expect("a match").start();
+    let word = text[..start]
+        .rfind(char::is_whitespace)
+        .map_or(&text[..start], |at| text[at..start].trim_start());
+    !captures[0].starts_with(char::is_whitespace)
+        && word.split_once('=').is_some_and(|(name, value)| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
+        })
 }
 
 /// What a key chain's name may follow in place of a key.
@@ -1143,6 +1276,7 @@ fn indent(line: &str) -> &str {
 /// What masking builds, line by line.
 struct Output<'a> {
     rules: &'a MaskRules,
+    places: place::Places,
     lines: Vec<String>,
     flagged: Vec<usize>,
 }
@@ -1154,24 +1288,73 @@ impl Output<'_> {
 
     /// One line outside a block: rules, the platform's, then the check.
     fn push_masked(&mut self, line: &str, cr: &str) {
-        let (mut text, mut flagged) = if is_free_text(line) {
-            (line.to_string(), false)
-        } else {
-            mask_line(line)
-        };
-        if let Some(extra) = &self.rules.extra {
-            text = mask_extra(&text, extra);
-        }
-        if !is_free_text(line) {
-            if let Some(checked) = check_line(&text) {
-                text = checked;
-                flagged = true;
-            }
-        }
+        let (text, flagged) = self.mask(line);
+        self.push_flagged(text, flagged, cr);
+    }
+
+    fn push_flagged(&mut self, text: String, flagged: bool, cr: &str) {
         if flagged {
             self.flagged.push(self.lines.len() + 1);
         }
         self.push(text, cr);
+    }
+
+    /// `line` masked, and whether it is to be reported.
+    fn mask(&mut self, line: &str) -> (String, bool) {
+        // The rules and the check read what `before` says as the line's
+        // own first word; it holds no secret, so it comes off unchanged.
+        let before = self.places.of(line);
+        let free = is_free_text(line);
+        let (mut text, mut flagged) = if free {
+            (line.to_string(), false)
+        } else {
+            let (text, flagged) = mask_line(&format!("{before}{line}"));
+            (without(before, text), flagged)
+        };
+        if let Some(extra) = &self.rules.extra {
+            text = mask_extra(&text, extra);
+        }
+        if !free {
+            if let Some(checked) = check_line(&format!("{before}{text}")) {
+                text = without(before, checked);
+                flagged = true;
+            }
+        }
+        (text, flagged)
+    }
+
+    /// The lines of a RouterOS export that are one, broken with `\`: masked
+    /// as one, since a break may stand inside a secret. They stay as they
+    /// are when nothing in them is masked, and become one line otherwise.
+    fn push_joined(&mut self, broken: &[&str]) {
+        let mut joined = String::new();
+        for (index, line) in broken.iter().enumerate() {
+            let line = split_cr(line).0;
+            let line = if index == 0 { line } else { line.trim_start() };
+            let goes_on = index + 1 < broken.len();
+            joined.push_str(if goes_on {
+                line.strip_suffix('\\').unwrap_or(line)
+            } else {
+                line
+            });
+        }
+        let (text, flagged) = self.mask(&joined);
+        if text == joined {
+            for line in broken {
+                self.lines.push((*line).to_string());
+            }
+        } else {
+            let cr = split_cr(broken[broken.len() - 1]).1;
+            self.push_flagged(text, flagged, cr);
+        }
+    }
+}
+
+/// `text` without the word [`place::Places::of`] put before it.
+fn without(before: &str, text: String) -> String {
+    match text.strip_prefix(before) {
+        Some(rest) => rest.to_string(),
+        None => text,
     }
 }
 
@@ -1189,6 +1372,7 @@ pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Output {
         rules,
+        places: place::Places::default(),
         lines: Vec::with_capacity(lines.len()),
         flagged: Vec::new(),
     };
@@ -1258,7 +1442,18 @@ pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
             out.push(format!("{spaces}{MASK}"), cr);
             continue;
         }
-        out.push_masked(line, cr);
+        let first = index - 1;
+        while index < lines.len()
+            && place::goes_on(line, split_cr(lines[index]).0)
+            && split_cr(lines[index - 1]).0.ends_with('\\')
+        {
+            index += 1;
+        }
+        if index > first + 1 {
+            out.push_joined(&lines[first..index]);
+        } else {
+            out.push_masked(line, cr);
+        }
     }
     Masked {
         text: out.lines.join("\n"),

@@ -1,0 +1,98 @@
+//! Secrets that only the place of their line tells (#160): FortiOS writes a
+//! community as `set name "x"` under `config system snmp community`,
+//! RouterOS as `name=x` in the menu `/snmp community`, IOS-XR a trap host
+//! as ` host 10.0.0.1 ...` under `snmp-server vrf X`. Such a line is read by
+//! the rules and the check with a word before it that says where it stands
+//! ([`Places::of`]); the word is taken off again.
+
+/// What stands before a line that names an SNMP community `name`.
+pub(super) const COMMUNITY_NAME: &str = "community-name: ";
+
+/// The same for ZeroTier's `identity=`, which holds its private key.
+pub(super) const ZEROTIER: &str = "zerotier-identity: ";
+
+/// Where the line being read stands.
+#[derive(Default)]
+pub(super) struct Places {
+    /// The lines this one is indented under, each with its indentation.
+    parents: Vec<(usize, String)>,
+    /// The RouterOS menu that applies, its words separated by one space.
+    menu: String,
+}
+
+impl Places {
+    /// What to read before `line`, the next one of the configuration, or
+    /// nothing.
+    pub(super) fn of(&mut self, line: &str) -> &'static str {
+        let words = line.trim();
+        if words.is_empty() {
+            return "";
+        }
+        let indent = line.len() - line.trim_start().len();
+        while self.parents.last().is_some_and(|(at, _)| *at >= indent) {
+            self.parents.pop();
+        }
+        if line.starts_with('/') && !line.contains('=') {
+            self.menu = line
+                .split(|c: char| c == '/' || c.is_whitespace())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+        }
+        let before = self.before(indent, words);
+        if !words.starts_with(['!', '#']) {
+            self.parents.push((indent, words.to_ascii_lowercase()));
+        }
+        before
+    }
+
+    fn before(&self, indent: usize, words: &str) -> &'static str {
+        let first = words.split_whitespace().next().unwrap_or("");
+        let is = |word: &str| first.eq_ignore_ascii_case(word);
+        if indent == 0 {
+            return match self.menu.as_str() {
+                "snmp community" if is("add") || is("set") => COMMUNITY_NAME,
+                "zerotier" if is("add") || is("set") => ZEROTIER,
+                _ => "",
+            };
+        }
+        let parent = self.parents.last().map_or("", |(_, line)| line.as_str());
+        if is("host") && parent.starts_with("snmp-server vrf ") {
+            // IOS-XR.
+            "snmp-server "
+        } else if is("authentication") && parent.starts_with("hsrp ") {
+            // IOS-XR and NX-OS.
+            "standby "
+        } else if is("set")
+            && self
+                .parents
+                .iter()
+                .rev()
+                .take(2)
+                .any(|(_, line)| line == "config system snmp community")
+        {
+            // FortiOS, under its `edit 1`.
+            COMMUNITY_NAME
+        } else if is("community")
+            && self
+                .parents
+                .iter()
+                .any(|(_, line)| line.starts_with("snmptrap"))
+        {
+            // PAN-OS with braces.
+            "snmptrap "
+        } else {
+            ""
+        }
+    }
+}
+
+/// Whether `line` is one of a RouterOS export that goes on in the next one:
+/// it breaks long lines with a `\` and four spaces, also between
+/// `password=` and its value and inside of a value.
+pub(super) fn goes_on(line: &str, next: &str) -> bool {
+    line.ends_with('\\')
+        && next.starts_with("    ")
+        && (line.starts_with("add ") || line.starts_with("set ") || line.starts_with('/'))
+}

@@ -51,12 +51,16 @@ const SNMP: Known = Known {
         "udp-port",
         "vrf",
         "source-interface",
+        "version",
+        "port",
+        "access-level",
     ],
 };
 
-/// A user's login, and a SIP one (`password 7 x realm y`).
+/// A user's login, a SIP one (`password 7 x realm y`) and ASA's `vpdn
+/// username x password y store-local`.
 const USER: Known = Known {
-    alone: &[],
+    alone: &["store-local"],
     with_one: &["role", "privilege", "expire", "group", "realm"],
 };
 
@@ -72,6 +76,7 @@ const SERVER: Known = Known {
         "priority",
         "weight",
         "idle-time",
+        "time-window",
         "vrf",
         "source-interface",
     ],
@@ -79,7 +84,7 @@ const SERVER: Known = Known {
 
 const PRE_SHARED: Known = Known {
     alone: &["no-xauth"],
-    with_one: &["hostname"],
+    with_one: &["hostname", "netmask"],
 };
 
 const ISIS: Known = Known {
@@ -92,7 +97,26 @@ const ISIS: Known = Known {
         "validate",
         "send-only",
     ],
+    with_one: &["level"],
+};
+
+/// An NTP server's key on AOS-CX.
+const NTP: Known = Known {
+    alone: &["trusted"],
     with_one: &[],
+};
+
+/// ASA `authentication key eigrp 100 x key-id 1`, `rip authentication key x
+/// key_id 1`.
+const ROUTING_KEY: Known = Known {
+    alone: &[],
+    with_one: &["key-id", "key_id"],
+};
+
+/// IOS-XR `digest secret 7 x hash MD5`.
+const DIGEST: Known = Known {
+    alone: &[],
+    with_one: &["hash"],
 };
 
 /// Key chains, MACsec and HSRP's `key-string x timeout 30`.
@@ -116,7 +140,13 @@ const SAP: Known = Known {
 
 /// Words that start another secret on the same line, which its own rule
 /// has masked.
-const NEXT_SECRET: &[&str] = &["password", "secret", "key", "auth", "priv", "md5", "sha1"];
+const NEXT_SECRET: &[&str] = &[
+    "password", "secret", "key", "auth", "priv", "md5", "sha1", "cak",
+];
+
+/// Words between one of [`NEXT_SECRET`] and its secret that name it once
+/// more: AOS-CX `priv aes priv-pass x`, IOS-XR `authentication md5 password x`.
+const NAMED_AGAIN: &[&str] = &["password", "auth-pass", "priv-pass"];
 
 /// Ciphers between `priv` and its key.
 const CIPHERS: &[&str] = &["aes", "des", "3des", "des56", "128", "192", "256"];
@@ -256,6 +286,8 @@ pub(super) struct Line {
     ospf: bool,
     ntp: bool,
     pre_shared: bool,
+    /// OSPFv3 with IPsec.
+    spi: bool,
     known: Vec<&'static Known>,
 }
 
@@ -279,6 +311,9 @@ impl Line {
             ),
             (has("key"), &KEY),
             (has("sap pmk"), &SAP),
+            (lower.trim_start().starts_with("ntp "), &NTP),
+            (has("authentication key "), &ROUTING_KEY),
+            (has("digest secret "), &DIGEST),
         ] {
             if is {
                 known.push(words);
@@ -290,6 +325,7 @@ impl Line {
             ospf: has(" ospf "),
             ntp: lower.trim_start().starts_with("ntp "),
             pre_shared,
+            spi: has(" spi "),
             known,
         }
     }
@@ -315,11 +351,15 @@ impl Line {
         let word = word.as_str();
         self.is_alone(word)
             || self.takes_one(word)
-            || NEXT_SECRET.contains(&word)
+            || self.is_next_secret(word)
             || matches!(word, "receive-lifetime" | "transmit-lifetime")
             || (self.snmp && matches!(word, "ro" | "rw" | "access"))
             || (self.pre_shared && word == "address")
             || self.is_ntp_type(word, last)
+    }
+
+    fn is_next_secret(&self, word: &str) -> bool {
+        NEXT_SECRET.contains(&word) || (self.spi && word == "authentication")
     }
 
     /// `ntp authentication-key 1 md5 x 7`: the type comes last.
@@ -359,11 +399,13 @@ impl Line {
         if self.takes_one(word) {
             return words.get(1).map(|_| 2);
         }
-        if NEXT_SECRET.contains(&word) {
+        if self.is_next_secret(word) {
             let between = words[1..]
                 .iter()
                 .take(MOST_TYPES)
-                .take_while(|word| is_qualifier(word) || is_cipher(word))
+                .take_while(|word| {
+                    is_qualifier(word) || is_cipher(word) || NAMED_AGAIN.contains(word)
+                })
                 .count();
             let value = words.get(1 + between)?.trim_end_matches(';');
             return (value == SECRET || value == MASK).then_some(2 + between);
