@@ -571,6 +571,12 @@ pub enum Partial {
     /// what it left (#347).
     #[error("a partial file may remain: the transfer stopped before it could tell")]
     Unknown,
+    /// The device was asked to put the new file at its name, or to open the
+    /// one there to write over it, and whether it did is not known (#616).
+    #[error(
+        "the device did not say whether it did it: the file there may be the old one, the new one or empty"
+    )]
+    MayBeReplaced,
     #[error("a partial local file remains; it could not be removed ({reason})")]
     RemainsLocally { reason: String },
 }
@@ -2926,9 +2932,7 @@ async fn place_upload(
             let partial = match (remove_remote(sftp, temp).await, &error) {
                 // It is not at that name, and the device did not say that it
                 // did not rename it.
-                (Partial::Nothing, error) if !matches!(error, TransferError::Device(_)) => {
-                    Partial::Unknown
-                }
+                (Partial::Nothing, error) if !refused(error) => Partial::MayBeReplaced,
                 (partial, _) => partial,
             };
             return fail(error, partial);
@@ -3011,13 +3015,19 @@ async fn device_step<T>(
     .await
 }
 
+/// Whether the device answered, with a no. SFTP that ends under a request is
+/// no answer.
+fn refused(error: &TransferError) -> bool {
+    matches!(error, TransferError::Device(error) if *error != FileError::SessionEnded)
+}
+
 /// What a stop before the first byte leaves: the file the probe made at
 /// the temporary name. In place there is none, but opening the file empties
 /// it: `may_be_open` says that the device was asked to, and did not refuse.
 async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str, may_be_open: bool) -> Partial {
     match (in_place, may_be_open) {
         (false, _) => remove_remote(sftp, temp).await,
-        (true, true) => Partial::Unknown,
+        (true, true) => Partial::MayBeReplaced,
         (true, false) => Partial::Nothing,
     }
 }
@@ -3480,8 +3490,7 @@ async fn sftp_upload(
                 let partial = if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    let refused = matches!(error, TransferError::Device(_));
-                    let may_be_open = asked.load(Ordering::Acquire) && !refused;
+                    let may_be_open = asked.load(Ordering::Acquire) && !refused(&error);
                     before_bytes(sftp, in_place, &temp, may_be_open).await
                 };
                 return Outcome::Failed { error, partial };

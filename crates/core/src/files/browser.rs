@@ -184,6 +184,8 @@ struct Browser {
     connection: Arc<FileConnection>,
     host: HostName,
     record: Arc<DeviceRecord>,
+    /// SFTP is over, be the connection up or not: no request is sent any more.
+    over: AtomicBool,
 }
 
 /// What changes the device over SFTP, but for transfers: only through these, so
@@ -238,9 +240,12 @@ impl Browser {
     ) -> Result<(), FileError> {
         // Nothing is sent any more then, and what is left of a folder or a
         // synchronisation is asked for all the same.
-        let lost = self.sftp.lost_reason().is_some();
+        let over = self.over.load(Ordering::Acquire) || self.sftp.lost_reason().is_some();
         let answer = request.await;
-        if !lost {
+        if let Err(FileError::ConnectionLost | FileError::SessionEnded) = &answer {
+            self.over.store(true, Ordering::Release);
+        }
+        if !over {
             self.record.answered(&self.host.get(), change, &answer);
         }
         answer
@@ -1914,6 +1919,7 @@ async fn run(
         connection,
         host: host.clone(),
         record,
+        over: AtomicBool::new(false),
     });
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach {
         browser: Some(browser.clone()),

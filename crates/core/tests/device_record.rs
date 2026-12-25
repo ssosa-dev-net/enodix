@@ -433,6 +433,69 @@ async fn what_is_asked_for_after_the_connection_was_lost_is_not_recorded() {
     assert!(failed.count() <= 1, "{told:?}");
 }
 
+/// SFTP can end with the connection still up. What it was asked for last may
+/// have been done; what is asked for after it was never sent.
+#[tokio::test]
+async fn sftp_that_ends_leaves_one_line_for_what_it_was_asked_last() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    let device = place.lab.folder("device");
+    write(&device, "b.txt", "old");
+    server.serve_sftp(&device);
+
+    let (browsers, id, _events) = place.browse().await;
+    let local = place.lab.folder("wide");
+    for n in 0..50 {
+        fs::create_dir(local.join(format!("{n:02}"))).unwrap();
+    }
+    server.sftp_quirks().quit_after("20");
+    let plan = browsers.plan_upload_folder(id, &local, "/").await.unwrap();
+    drop(browsers.start_folder(plan.id, false).await);
+    assert!(device.join("wide/20").exists());
+    assert!(!device.join("wide/21").exists());
+    let lines = place.lines("fileChange");
+    let failed = told(&lines);
+    let failed = failed.iter().filter(|(_, _, result)| *result == "failed");
+    let failed: Vec<_> = failed.collect();
+    assert_eq!(failed, [&("newFolder", "/wide/20", "failed")]);
+
+    // Written in place, opening it emptied it.
+    let (browsers, id, _events) = place.browse().await;
+    server.sftp_quirks().refuse_rename();
+    server.sftp_quirks().quit_after("b.txt");
+    let local = write(&place.lab.folder("local"), "a.txt", "new");
+    let (_, sent) = browsers.send_in_place(id, local, "/b.txt").unwrap();
+    let ended = outcome(sent).await;
+    assert!(matches!(ended, Outcome::Failed { .. }), "{ended:?}");
+    assert_eq!(fs::read_to_string(device.join("b.txt")).unwrap(), "");
+    let lines = place.lines("fileChange");
+    let last = told(&lines);
+    assert_eq!(last.last(), Some(&("upload", "/b.txt", "failed")));
+}
+
+/// Saved through a link, the file it leads to is what changed (#594).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_save_through_a_link_names_the_file_it_leads_to() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    let device = place.lab.folder("device");
+    write(&device, "etc/run.cfg", "a\n");
+    std::os::unix::fs::symlink("etc/run.cfg", device.join("link.cfg")).unwrap();
+    server.serve_sftp(&device);
+    let (browsers, id, _events) = place.browse().await;
+
+    let opened = browsers.edit_open(id, "/link.cfg").await.unwrap();
+    let options = SaveOptions::default();
+    let (format, version) = (&opened.format, &opened.version);
+    let saved = browsers.edit_save(id, "/link.cfg", "b\n", format, version, options);
+    let saved = saved.await.unwrap();
+    assert!(matches!(saved, SaveOutcome::Saved { .. }), "{saved:?}");
+    let lines = place.lines("fileChange");
+    assert_eq!(told(&lines), [("edit", "/etc/run.cfg", "done")]);
+    assert_eq!(lines[0].get("sha256"), None);
+}
+
 async fn half_way(watch: &TransferWatch) {
     let sending = async {
         while !matches!(watch.status(), Status::Running { done, .. } if done > 0) {
