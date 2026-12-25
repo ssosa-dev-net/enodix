@@ -12,6 +12,7 @@ import { preferences } from "./lib/preferences.svelte";
 import {
   fakeShell,
   opened,
+  pending,
   sessionEvents,
   settle,
   type FakeShell,
@@ -364,4 +365,21 @@ test("a tab opened from the palette is described, for the layout kept", async ()
     workspace: "/ws",
     saved: { kind: "host", host: "r1.yaml", protocol: "own", name: "r1" },
   });
+});
+
+test("Connect all leaves the keyboard where the user put it meanwhile", async () => {
+  await show();
+  const released = pending<unknown>();
+  shell.answer("layout_connect_restored", () => released.promise);
+  await click("[data-connect-all]");
+  const field = document.body.appendChild(document.createElement("input"));
+  field.focus();
+  released.resolve({ released: [2], leftProduction: 1 });
+  await settled();
+  sessionEvents(
+    shell.called("session_open")[0].args as unknown as SessionChannels,
+  ).connected();
+  await settled();
+  expect(document.activeElement).toBe(field);
+  field.remove();
 });
