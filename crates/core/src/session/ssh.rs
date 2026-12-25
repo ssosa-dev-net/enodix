@@ -2348,11 +2348,38 @@ enum JumpLink {
 }
 
 struct OwnLink {
-    handle: Handle<Client>,
+    handle: Arc<Handle<Client>>,
+    /// Dropped with it: ends what [`OwnLink::open`] still waits for.
+    held: watch::Sender<()>,
     algorithms: NegotiatedAlgorithms,
     _guard: CommandGuard,
     /// Closes the channel it goes over, on a shared jump host's.
     _cut: Option<HopCut>,
+}
+
+impl OwnLink {
+    /// A channel to `host:port` as the jump host reaches them. It is opened
+    /// by a task of its own, which ends with the link: a channel the jump
+    /// host confirms after its asker has gone is closed, as others may go
+    /// over the connection too (a script's tunnels).
+    async fn open(&self, host: &str, port: u16) -> Result<Channel<client::Msg>, russh::Error> {
+        let handle = self.handle.clone();
+        let mut held = self.held.subscribe();
+        let host = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opening = handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+            let opened = tokio::select! {
+                opened = opening => opened,
+                // Nothing is ever sent: the link has gone, and with this
+                // the connection.
+                _ = held.changed() => return,
+            };
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        let opened = answered.await.unwrap_or(Err(russh::Error::Disconnect));
+        opened.map(Unclaimed::take)
+    }
 }
 
 impl JumpLink {
@@ -2915,7 +2942,8 @@ async fn connect_jumps_once(
                 JumpLink::Shared(lease)
             }
             Err(own) => JumpLink::Own(Box::new(OwnLink {
-                handle: own.handle,
+                handle: Arc::new(own.handle),
+                held: watch::Sender::new(()),
                 algorithms: own.algorithms,
                 _guard: own.guard,
                 _cut: own.cut,
@@ -3273,11 +3301,7 @@ async fn channel_through(
     port: u16,
 ) -> Result<Channel<client::Msg>, OpenError> {
     let opened = match via.link {
-        JumpLink::Own(own) => {
-            own.handle
-                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-                .await
-        }
+        JumpLink::Own(own) => own.open(host, port).await,
         JumpLink::Shared(lease) => hop_channel::open(lease, host, port).await,
     };
     opened.map_err(|error| {

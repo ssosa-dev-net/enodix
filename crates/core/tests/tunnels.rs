@@ -1076,6 +1076,48 @@ async fn a_port_closed_on_the_device() {
     assert_eq!(bastion.connections(), 1);
 }
 
+/// A connection the jump host opens only after the connect timeout is closed
+/// there, though the tunnels go on over the same login (#626).
+#[tokio::test]
+async fn a_connection_opened_too_late_is_closed_on_the_jump_host() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start_device("r1").await;
+    let (_temp, ws) = workspace(&[
+        (
+            "_folder.yaml",
+            "credential_profile: lab\nconnect_timeout: 2\n".into(),
+        ),
+        ("bastion.yaml", host(bastion.port(), "")),
+        ("r1.yaml", host(router.port(), "jump_host: bastion.yaml\n")),
+    ]);
+    let store = store(&ws);
+    let (tunnels, _events) = open(
+        &ws,
+        &store,
+        support::known_hosts(),
+        &["r1.yaml"],
+        TunnelOptions::default(),
+    )
+    .await;
+    let port = port(&tunnels, "r1.yaml");
+    let quirks = bastion.quirks();
+    quirks.confirm_forwards_after(Duration::from_millis(2500));
+
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    closed(&mut socket).await;
+    tokio::time::timeout(support::WAIT, async {
+        while quirks.forwards_open() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the jump host still has the connection open");
+
+    quirks.confirm_forwards_after(Duration::ZERO);
+    assert!(banner(port).await.starts_with("SSH-2.0-"));
+    assert_eq!(bastion.logins(), 1);
+}
+
 /// The jump host drops every connection: the extra port's connection
 /// closes with today's reason, naming the port, and the next connects the
 /// chain again.
