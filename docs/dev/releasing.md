@@ -702,8 +702,11 @@ not on PyPI.
 6. Check: an installed copy of the previous version shows the notice
    (**Check now** in Preferences), and installing works. On Linux, install
    the .deb in WSL and run `npm run test:linux-desktop` (also with
-   `--backend x11` and `--app <the AppImage>`), then check what it cannot
-   on a real desktop with the list in `docs/dev/linux.md`.
+   `--backend x11` and `--app <the AppImage>`), then with
+   `--desktop gnome`, and `npm run test:linux-fedora`. Write the version
+   checked into the README ("Linux desktops") and `docs/dev/linux.md`. Then
+   check what they cannot on a real desktop with the list in
+   `docs/dev/linux.md`.
 
 7. Clean up, so build output does not pile up (it reached hundreds of
    gigabytes once). Everything published can be downloaded again:

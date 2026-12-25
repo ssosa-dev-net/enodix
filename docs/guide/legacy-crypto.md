@@ -307,8 +307,10 @@ In order of preference:
    SSH-1 is not: use an older OpenSSH client (a build from before these were
    removed, run by hand), telnet or the console port. "Known to the client"
    is what `ssh -Q` lists; a device can still refuse the connection for
-   another reason, and this was checked by having the client read the
-   arguments, not by connecting to an old device.
+   another reason. This list was checked by having the client read the
+   arguments, not by connecting to an old device. Only `hmac-md5` is also
+   tried by logging in: every night the tab opens on a current OpenSSH server
+   that is limited to it.
 
 If you need a device that none of these reach, please report what the
 negotiation message lists as offered.

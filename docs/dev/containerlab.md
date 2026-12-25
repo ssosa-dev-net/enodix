@@ -262,7 +262,8 @@ now), and sshd 7.5 offers `rsa-sha2-512` and `rsa-sha2-256` beside
 `ssh-rsa` for any RSA key whatever `HostKeyAlgorithms` says, so ossh-group1
 signed with SHA-2 (the image now drops that line of `sshd.c`, and the node
 offers `ssh-rsa` alone, as servers before 7.2 do). What the app shows on
-these nodes (the checklist at the end of this section) was not looked at.
+these nodes (the checklist at the end of this section) was not looked at;
+its MD5 items are checked every night against another server, see there.
 
 | Node             | Software          | Limited to                                                                              | Address       |
 | ---------------- | ----------------- | --------------------------------------------------------------------------------------- | ------------- |
@@ -317,8 +318,11 @@ with its own SSH library and hands the client a loopback port tunnelled to
 the node. The suite checks only what the app would run (the host with its
 one jump, and the client's command line from `SystemSshTarget::command`);
 it opens no tunnel and starts no client. Logging in to the MD5-only node
-with the system ssh tab is the interface's and stays a checklist item, not
-looked at on 2026-12-20:
+with the system ssh tab is the interface's. `npm run test:linux-desktop`
+does it every night ([linux.md](linux.md)), against the computer's own
+OpenSSH limited to `hmac-md5`: without a jump host, and with a key in the
+agent instead of a password. These nodes themselves were not looked at in the
+app on 2026-12-20, and stay a checklist:
 
 1. In the app, add `ossh-md5` (172.20.30.26, user `enodix`) behind the
    containerlab server as its jump host, as the lab file's hosts are (or
