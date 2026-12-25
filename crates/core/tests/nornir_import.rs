@@ -2007,3 +2007,70 @@ fn importing_again_and_replacing_corrects_a_shortened_value() {
         [("asn".to_string(), "65000.10".to_string())]
     );
 }
+
+#[test]
+fn groups_that_are_one_number_written_two_ways_are_two_groups() {
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  groups: [65000.1]
+r2:
+  hostname: 10.0.0.2
+  groups: [65000.10]
+";
+    let groups = "65000.1:\n  platform: ios\n65000.10:\n  platform: eos\n";
+    let ansible = "\
+all:
+  children:
+    65000.1:
+      vars: {ansible_network_os: ios}
+      hosts:
+        r1: {ansible_host: 10.0.0.1}
+    65000.10:
+      vars: {ansible_network_os: eos}
+      hosts:
+        r2: {ansible_host: 10.0.0.2}
+";
+    for inventory in [
+        NornirInventory::parse(hosts, Some(groups), None).unwrap(),
+        NornirInventory::parse_ansible(ansible).unwrap(),
+    ] {
+        let (_temp, _root, mut ws) = workspace();
+        let import = NornirImport {
+            inventory,
+            target: "Empty".into(),
+            group_folders: None,
+        };
+        let report = import.run(&mut ws, &[]).unwrap();
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        for (host, tag, platform) in [("r1", "65000.1", "ios"), ("r2", "65000.10", "eos")] {
+            let path = format!("Empty/{host}.yaml");
+            assert_eq!(tags(&ws, &path), [tag]);
+            assert_eq!(
+                ws.host(&id(&path)).unwrap().settings.platform.as_deref(),
+                Some(platform)
+            );
+        }
+    }
+}
+
+#[test]
+fn names_that_differ_only_in_how_they_are_written_stay_apart_in_json() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  data:
+    list: [{True: a, true: b, 1.0: c, 1.00: d, up: True}]
+";
+    import(hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [(
+            "list".to_string(),
+            r#"[{"True":"a","true":"b","1.0":"c","1.00":"d","up":true}]"#.to_string()
+        )]
+    );
+}
