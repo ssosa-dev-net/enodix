@@ -492,12 +492,19 @@ impl Reconnection {
                     }
                     None => {
                         let note = match &host.settings.credential_profile {
-                            Some(named) => format!(
-                                "The credential profile {} is not set up on this computer: type \
-                                 the username and password asked for, or set the profile up in \
-                                 the Credentials view.",
-                                named.value
-                            ),
+                            Some(named) => match profiles.withheld(&named.value) {
+                                Some(why) => format!(
+                                    "The credential profile {} is not used, so type the username \
+                                     and password asked for: {why}.",
+                                    named.value
+                                ),
+                                None => format!(
+                                    "The credential profile {} is not set up on this computer: \
+                                     type the username and password asked for, or set the \
+                                     profile up in the Credentials view.",
+                                    named.value
+                                ),
+                            },
                             None => format!(
                                 "{name} has no credential profile now: type the username and \
                                  password asked for."
@@ -745,11 +752,14 @@ impl Profiles<'_> {
     }
 
     /// The name (as stored) of the profile `host` logs in with, if it names
-    /// one that is set up here.
+    /// one that is set up here and not withheld.
     fn usable_profile(&self, host: &ResolvedHost) -> Result<Option<String>, ProfileError> {
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
+        if self.withheld(&named.value).is_some() {
+            return Ok(None);
+        }
         Ok(self
             .profile_summary(&named.value)?
             .map(|profile| profile.name))

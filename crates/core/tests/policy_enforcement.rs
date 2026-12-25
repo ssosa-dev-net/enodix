@@ -20,10 +20,13 @@ use std::time::Duration;
 
 use enodix_core::activity::ActivityLog;
 use enodix_core::approvals::{Approvals, LogFolderKey};
-use enodix_core::credentials::Profiles;
+use enodix_core::credentials::{
+    vault_file, ActiveStore, CredentialStore, HostLogin, LoginPlaces, MemoryStore, Moment,
+    Profiles, SecretValue, StoreError, VaultLocker, VaultStatus,
+};
 use enodix_core::files::FileConnection;
 use enodix_core::job::results::{RunRecorder, RunStore};
-use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobPlan, StartError};
+use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobPlan, JobStep, StartError};
 use enodix_core::logging::{
     choose_root, read_copy_settings, wait_until_recorded, ActionRecord, LogCopies, LogFolder,
     LogRootSource, SessionLog,
@@ -31,9 +34,10 @@ use enodix_core::logging::{
 use enodix_core::policy::{self, Policy, Reading};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
-    system_ssh_target_asking, AlgorithmKind, CloseReason, HostWay, LocalTarget, NegotiationFailure,
-    OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshAuth, SshTarget, TerminalSize, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
+    system_ssh_target_asking, AlgorithmKind, CloseReason, HostSession, HostWay, LocalTarget,
+    NegotiationFailure, OpenError, OpenOptions, Reconnection, SessionEvent, SessionEvents,
+    SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
+    TypedLogin, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::update::{InstallKind, InstallRefused, UpdateChecker, UpdateSource, UpdateStatus};
@@ -82,6 +86,22 @@ impl InForce {
         };
         assert!(policy.is_fully_applied());
         policy::replace_for_tests(Some(policy));
+    }
+
+    /// There is a policy, which nobody could read so far.
+    fn cannot_be_read(&self) {
+        let watcher = policy::Watcher::reading_with(
+            PathBuf::from("the policy"),
+            policy::Timing {
+                first_tries: Duration::ZERO,
+                ..policy::Timing::default()
+            },
+            || Reading::KeptAway {
+                reason: "in use".into(),
+                exists: true,
+            },
+        );
+        policy::replace_for_tests(Some((*watcher.in_force()).clone()));
     }
 }
 
@@ -1378,23 +1398,479 @@ async fn log_syslog_set_to_a_server_that_is_away_refuses_nothing() {
     output_ending_with(&mut events, &[b"line 1\r\n", PROMPT].concat()).await;
 }
 
+// ---- The vault ----
+
+const MASTER: &str = "correct horse battery staple";
+const VAULT: &str = "vault: required\n";
+const VAULT_NEEDED: &str = "your organisation requires the vault, and it is off: turn it on";
+
+/// A workspace whose host `r1` logs in with the profile `lab`, and the app's
+/// store with that profile and a secret in the keychain.
+struct Logins {
+    lab: Lab,
+    device: TestSshServer,
+    store: Arc<ActiveStore>,
+}
+
+impl Logins {
+    async fn new() -> Self {
+        let device = TestSshServer::start().await;
+        let lab = Lab::new(&[
+            ("r1.yaml", host(&device, "")),
+            ("_snippets.yaml", "Size: size\n".into()),
+        ]);
+        let scope = lab.workspace.credential_scope();
+        let keychain = MemoryStore::new();
+        for saved in lab.store.contents().unwrap().profiles {
+            keychain.put(&saved.scope, &saved.profile).unwrap();
+        }
+        keychain
+            .put_secret(&scope, "snmp", &SecretValue::new("public"))
+            .unwrap();
+        let data = lab.folder("data");
+        let store = ActiveStore::new(Box::new(keychain), vault_file(&data))
+            .with_record(data.join("record"))
+            .offering_vault(data.join("offer"));
+        Self {
+            lab,
+            device,
+            store: Arc::new(store),
+        }
+    }
+
+    fn profiles(&self) -> Profiles<'_> {
+        Profiles::new(&*self.store, &self.lab.workspace)
+    }
+
+    /// Logs in to the host with its saved login, or why there is none.
+    async fn log_in(&self) -> Result<(), String> {
+        let target = self
+            .profiles()
+            .profile_target(&HostId::new("r1.yaml"))
+            .map_err(|error| error.to_string())?;
+        opens(&manager(), target)
+            .await
+            .map_err(|reason| reason.to_string())
+    }
+
+    /// What reading and saving logins is refused with.
+    fn refusals(&self) -> Vec<String> {
+        let scope = self.lab.workspace.credential_scope();
+        let said = |error: StoreError| error.to_string();
+        let other = support::jobs::profile("other", "admin");
+        [
+            self.store.get(&scope, "lab").map(drop),
+            self.store.get_secret(&scope, "snmp").map(drop),
+            self.store.contents().map(drop),
+            self.store.put(&scope, &other),
+            self.store
+                .put_secret(&scope, "other", &SecretValue::new("secret")),
+        ]
+        .into_iter()
+        .filter_map(|done| done.err().map(said))
+        .collect()
+    }
+}
+
+/// Logins in the keychain are neither used nor added to until the vault is
+/// on, which takes them in; and it stays on.
+#[tokio::test(flavor = "multi_thread")]
+async fn vault_required_leaves_saved_logins_unused_until_it_is_on() {
+    let in_force = policy("");
+    let logins = Logins::new().await;
+    logins.log_in().await.unwrap();
+    assert_eq!(logins.refusals(), Vec::<String>::new());
+    assert!(!logins.store.needs_vault());
+
+    in_force.becomes(VAULT);
+    let connections = logins.device.connections();
+    let why = VAULT_NEEDED;
+    let refused = logins.log_in().await.unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    assert_eq!(logins.device.connections(), connections);
+    let refusals = logins.refusals();
+    assert_eq!(refusals.len(), 5, "{refusals:?}");
+    assert!(refusals.iter().all(|said| said.starts_with(why)));
+    // No job logs in with it either.
+    let plan = job::plan(
+        &logins.lab.workspace,
+        &logins.profiles(),
+        &folder(""),
+        &snippet("Size"),
+    );
+    let said = format!("{plan:?}");
+    assert!(said.contains(why), "{said}");
+    // Nothing looks lost, and what is there can be deleted.
+    let names = logins.profiles().list().unwrap();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let scope = logins.lab.workspace.credential_scope();
+    assert!(logins.store.delete(&scope, "other").unwrap());
+    // Not asked whether the vault is wanted, but told that it is.
+    assert!(!logins.store.offers_vault() && logins.store.needs_vault());
+
+    logins.store.turn_on(MASTER, MASTER).unwrap();
+    assert!(!logins.store.needs_vault());
+    logins.log_in().await.unwrap();
+    assert_eq!(logins.refusals(), Vec::<String>::new());
+    let refused = logins.store.turn_off(MASTER).unwrap_err().to_string();
+    assert_eq!(
+        refused,
+        "your organisation requires the vault, so it stays on"
+    );
+    assert_eq!(logins.store.status(), VaultStatus::Unlocked);
+
+    in_force.becomes("");
+    logins.store.turn_off(MASTER).unwrap();
+    logins.log_in().await.unwrap();
+}
+
+/// Until the vault is on, a host whose login is saved is reached all the same
+/// by typing one, itself and behind a jump host: as the app opens it, with
+/// where each login went before kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn vault_required_leaves_a_login_to_be_typed() {
+    let in_force = policy("");
+    let device = TestSshServer::start().await;
+    let telnet = TestTelnetServer::start().await;
+    let other = |protocol: &str, extra: &str| {
+        format!(
+            "address: 127.0.0.1\nport: {}\nprotocol: {protocol}\ncredential_profile: lab\n{extra}",
+            telnet.port()
+        )
+    };
+    let lab = Lab::new(&[
+        ("r1.yaml", host(&device, "")),
+        (
+            "behind.yaml",
+            format!(
+                "address: 127.0.0.1\nport: {}\njump_host: r1.yaml\n",
+                device.port()
+            ),
+        ),
+        (
+            "new.yaml",
+            "address: 127.0.0.1\ncredential_profile: elsewhere\n".into(),
+        ),
+        ("scripts/show.py", "print()\n".into()),
+        ("_snippets.yaml", "Size: size\n".into()),
+        ("Consoles/_folder.yaml", "platform: ios\n".into()),
+        (
+            "Consoles/new.yaml",
+            other("telnet", "answer_login: true\n").replace("lab", "elsewhere"),
+        ),
+        (
+            "Consoles/saved.yaml",
+            other("telnet", "answer_login: true\n"),
+        ),
+        ("console.yaml", other("telnet", "answer_login: true\n")),
+        ("raw.yaml", other("raw", "")),
+    ]);
+    let keychain = MemoryStore::new();
+    for saved in lab.store.contents().unwrap().profiles {
+        keychain.put(&saved.scope, &saved.profile).unwrap();
+    }
+    let vault = vault_file(&lab.folder("data"));
+    let store = ActiveStore::new(Box::new(keychain), vault);
+    let places = LoginPlaces::in_memory();
+    let profiles = || Profiles::new(&store, &lab.workspace).with_places(places.clone());
+    let session = |host: &str, way: HostWay| {
+        let session = profiles().host_session(&HostId::new(host), way);
+        session.map_err(|error| error.to_string())
+    };
+    let typed = || HostWay::Ssh {
+        typed: Some(TypedLogin {
+            username: USERNAME.into(),
+            password: PASSWORD.into(),
+        }),
+    };
+    let jumps = |session: HostSession| match session.target {
+        SessionTarget::Ssh(target) => target.jump_hosts,
+        _ => unreachable!("an SSH session"),
+    };
+    let saved = session("r1.yaml", HostWay::Ssh { typed: None }).unwrap();
+    assert!(session("console.yaml", HostWay::Telnet)
+        .unwrap()
+        .origin
+        .login_answers()
+        .is_some());
+
+    in_force.becomes(VAULT);
+    let manager = manager();
+    let r1 = session("r1.yaml", typed()).unwrap();
+    let (_id, mut events) = manager.open_host(r1, SIZE, OpenOptions::default());
+    settled(&mut events).await.unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    let on_the_way = jumps(session("behind.yaml", typed()).unwrap());
+    assert_eq!(on_the_way.len(), 1);
+    assert!(matches!(on_the_way[0].auth, SshAuth::Prompt));
+    let console = session("console.yaml", HostWay::Telnet).unwrap();
+    assert!(console.origin.login_answers().is_none());
+    session("raw.yaml", HostWay::Raw).unwrap();
+    profiles().logins_waiting().unwrap();
+
+    // An open session asks for a login when it reconnects.
+    let again = Reconnection::work_out(&saved.origin, Some(&profiles())).unwrap();
+    let Reconnection::Again(again) = again else {
+        panic!("not worked out again");
+    };
+    let SessionTarget::Ssh(target) = &again.target else {
+        panic!("no SSH session");
+    };
+    assert!(matches!(target.auth, SshAuth::Prompt));
+    let note = again.note.unwrap();
+    assert!(note.contains("lab is not used, so type"), "{note}");
+    assert!(note.contains(VAULT_NEEDED), "{note}");
+
+    // A tab that logs in by itself is told to ask for a login; a profile that
+    // was never set up here is still that.
+    let login = |host: &str| profiles().login(&HostId::new(host)).unwrap();
+    let HostLogin::Withheld { profile, why } = login("r1.yaml") else {
+        panic!("{:?}", login("r1.yaml"));
+    };
+    assert_eq!(profile, "lab");
+    assert!(why.to_string().contains(VAULT_NEEDED), "{why}");
+    let elsewhere = HostLogin::NotSetUp {
+        profile: "elsewhere".into(),
+    };
+    assert_eq!(login("new.yaml"), elsewhere);
+
+    // Nowhere to type a username for the system's ssh.
+    let system = |host: &str| profiles().system_ssh_host(&HostId::new(host));
+    let refused = system("r1.yaml").unwrap_err().to_string();
+    assert!(refused.contains(VAULT_NEEDED), "{refused}");
+    system("new.yaml").unwrap();
+
+    // Nor for a jump host on the way of a script.
+    let behind = HostId::new("behind.yaml");
+    let plan = tunnel::plan(
+        &lab.workspace,
+        &profiles(),
+        &known_hosts(),
+        std::slice::from_ref(&behind),
+        &[],
+    );
+    let [tunnel::Planned::Refused { reason, .. }] = &plan.hosts[..] else {
+        panic!("{plan:?}");
+    };
+    assert!(reason.contains("its jump host r1.yaml: "), "{reason}");
+    assert!(reason.contains(VAULT_NEEDED), "{reason}");
+    let plan = job::plan(
+        &lab.workspace,
+        &profiles(),
+        &job::JobTarget::Hosts { ids: vec![behind] },
+        &JobStep::Script {
+            path: "scripts/show.py".into(),
+        },
+    )
+    .unwrap();
+    let reason = &plan.skipped[0].message;
+    assert!(reason.contains("its jump host r1.yaml: "), "{reason}");
+    assert!(reason.contains(VAULT_NEEDED), "{reason}");
+
+    // A job names what is wrong with the profile over telnet too.
+    let console = folder("Consoles");
+    let plan = job::plan(&lab.workspace, &profiles(), &console, &snippet("Size")).unwrap();
+    let [new, saved] = &plan.skipped[..] else {
+        panic!("{plan:?}");
+    };
+    assert!(new.message.contains("elsewhere is not set up"), "{new:?}");
+    assert!(saved.message.contains(VAULT_NEEDED), "{saved:?}");
+
+    store.turn_on(MASTER, MASTER).unwrap();
+    session("r1.yaml", HostWay::Ssh { typed: None }).unwrap();
+    assert!(matches!(
+        jumps(session("behind.yaml", typed()).unwrap())[0].auth,
+        SshAuth::Password(_)
+    ));
+}
+
+/// What was read from the keychain before the rule came goes with it, once:
+/// what a session keeps for its reconnects, and what else holds logins.
+#[tokio::test(flavor = "multi_thread")]
+async fn vault_required_drops_the_logins_read_before() {
+    let in_force = policy("");
+    let logins = Logins::new().await;
+    let manager = manager();
+    let locker = VaultLocker::new(logins.store.clone(), manager.clone());
+    let dropped = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = dropped.clone();
+    locker.on_lock(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let profile_of = HostWay::Ssh { typed: None };
+    let session = logins
+        .profiles()
+        .host_session(&HostId::new("r1.yaml"), profile_of)
+        .unwrap();
+    let (id, mut events) = manager.open_host(session, SIZE, OpenOptions::default());
+    settled(&mut events).await.unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+    let plan = job::plan(
+        &logins.lab.workspace,
+        &logins.profiles(),
+        &folder(""),
+        &snippet("Size"),
+    )
+    .unwrap();
+    let as_of = manager.logins_generation();
+
+    // Another rule is no reason.
+    in_force.becomes("vault_lock_minutes: 15\n");
+    locker.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    in_force.becomes(VAULT);
+    locker.follow_policy();
+    locker.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    let connections = logins.device.connections();
+    let options = JobOptions {
+        logins_as_of: Some(as_of),
+        ..JobOptions::default()
+    };
+    let report = run(&manager, plan, options, SOON).await.report;
+    let said = format!("{:?}", report.hosts[0].state);
+    assert!(said.contains("nothing was sent to it"), "{said}");
+    assert_eq!(logins.device.connections(), connections);
+    // The open session goes on, without a login to use again.
+    manager.write(id, b"lines 1\r".to_vec()).unwrap();
+    output_ending_with(&mut events, &[b"line 1\r\n", PROMPT].concat()).await;
+    assert_eq!(manager.forget_logins(), 0);
+}
+
+/// A login typed under the rule is kept, whatever else of the policy changes
+/// and however the vault came to be off; and nothing goes for a policy that
+/// only cannot be read.
+#[tokio::test]
+async fn vault_required_keeps_what_was_typed_since() {
+    let in_force = policy(VAULT);
+    let logins = Logins::new().await;
+    let locker = VaultLocker::new(logins.store.clone(), manager());
+    // As the app starts.
+    locker.follow_policy();
+    let dropped = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = dropped.clone();
+    locker.on_lock(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    in_force.becomes(&format!("{VAULT}vault_lock_minutes: 15\n"));
+    locker.follow_policy();
+    in_force.cannot_be_read();
+    locker.follow_policy();
+    in_force.becomes(VAULT);
+    locker.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    // Nor what was typed before the policy could be read at all.
+    in_force.cannot_be_read();
+    let late = VaultLocker::new(logins.store.clone(), manager());
+    late.follow_policy();
+    let counted = dropped.clone();
+    late.on_lock(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    in_force.becomes(VAULT);
+    late.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+    // Once the rule went, what is read from the keychain goes with the next.
+    in_force.becomes("");
+    locker.follow_policy();
+    in_force.cannot_be_read();
+    locker.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    in_force.becomes(VAULT);
+    locker.follow_policy();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+/// The same for what was typed once a vault was given up for its forgotten
+/// password: the window says so, as it does for every change of the vault.
+#[tokio::test]
+async fn vault_required_keeps_what_was_typed_after_starting_over() {
+    let in_force = policy(VAULT);
+    let logins = Logins::new().await;
+    logins.store.turn_on(MASTER, MASTER).unwrap();
+    let locker = VaultLocker::new(logins.store.clone(), manager());
+    locker.follow_policy();
+    locker.lock().unwrap();
+    logins.store.start_over().unwrap();
+    locker.follow_policy();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let noticed = dropped.clone();
+    locker.on_lock(move || noticed.store(true, Ordering::SeqCst));
+    in_force.becomes(&format!("{VAULT}vault_lock_minutes: 15\n"));
+    locker.follow_policy();
+    assert!(!dropped.load(Ordering::SeqCst));
+}
+
+/// Who forgot the master password can start over, and turns on another vault.
+#[tokio::test]
+async fn vault_required_lets_a_forgotten_password_be_started_over() {
+    let _in_force = policy(VAULT);
+    let logins = Logins::new().await;
+    logins.store.turn_on(MASTER, MASTER).unwrap();
+    logins.store.lock().unwrap();
+    logins.store.start_over().unwrap();
+    assert!(logins.store.needs_vault());
+    let other = "another master password";
+    logins.store.turn_on(other, other).unwrap();
+    assert_eq!(logins.store.status(), VaultStatus::Unlocked);
+}
+
+/// An unlocked vault, and what locks it.
+fn vault_to_lock() -> (tempfile::TempDir, Arc<ActiveStore>, VaultLocker) {
+    let data = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(data.path()),
+    ));
+    store.turn_on(MASTER, MASTER).unwrap();
+    let locker = VaultLocker::new(store.clone(), manager());
+    (data, store, locker)
+}
+
+/// However long the user wanted it to stay open, unless that is shorter; and
+/// with a policy that comes while it is open.
+#[tokio::test]
+async fn vault_lock_minutes_set_are_the_most_it_stays_open() {
+    let in_force = policy("");
+    let (_data, store, locker) = vault_to_lock();
+    let start = Moment::now();
+    let after = |minutes: u64| start.after(Duration::from_secs(minutes * 60));
+    locker.input_at(start);
+    assert!(!locker.lock_if_idle(after(100_000)));
+    in_force.becomes("vault_lock_minutes: 15\n");
+    assert!(!locker.lock_if_idle(after(14)));
+    assert!(locker.lock_if_idle(after(16)));
+    assert_eq!(store.status(), VaultStatus::Locked);
+    for (chosen, holds) in [(0, 15), (5, 5), (15, 15), (60, 15)] {
+        locker.set_idle_minutes(chosen);
+        assert_eq!(locker.idle_minutes(), holds);
+    }
+    in_force.becomes("");
+    assert_eq!(locker.idle_minutes(), 60);
+}
+
+#[tokio::test]
+async fn vault_lock_with_computer_required_locks_it_whatever_the_user_chose() {
+    let in_force = policy("");
+    let (_data, store, locker) = vault_to_lock();
+    locker.set_lock_with_computer(false);
+    assert!(!locker.computer_locked());
+    in_force.becomes("vault_lock_with_computer: required\n");
+    assert!(locker.computer_locked());
+    assert_eq!(store.status(), VaultStatus::Locked);
+    in_force.becomes("");
+    assert!(!locker.locks_with_computer());
+}
+
 /// While the policy is kept from being read, it is as if it forbade
 /// everything it might: checked at one sink, as the rules are the same.
 #[tokio::test]
 async fn a_policy_kept_from_being_read_is_enforced() {
-    let _in_force = policy("");
-    let watcher = policy::Watcher::reading_with(
-        PathBuf::from("the policy"),
-        policy::Timing {
-            first_tries: Duration::ZERO,
-            ..policy::Timing::default()
-        },
-        || Reading::KeptAway {
-            reason: "in use".into(),
-            exists: true,
-        },
-    );
-    policy::replace_for_tests(Some((*watcher.in_force()).clone()));
+    let in_force = policy("");
+    in_force.cannot_be_read();
     let server = TestSshServer::start().await;
     let target = asking_for_legacy(server.port());
     let refused = opens(&manager(), target.clone()).await.unwrap_err();

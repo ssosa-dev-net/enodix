@@ -10,7 +10,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use enodix_core::launch::Launch;
@@ -20,7 +19,7 @@ use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
-use super::app::{TestApp, COLS, ROWS};
+use super::app::{Heard, TestApp, COLS, ROWS};
 use super::job_records;
 use super::support::http::TestHttpServer;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
@@ -78,7 +77,7 @@ impl TestPolicy {
     }
 
     /// The file says `text`, and the app has told its windows.
-    fn becomes(&self, text: &str, told: &Receiver<()>) {
+    fn becomes(&self, text: &str, told: &Heard<()>) {
         fs::write(&self.file, text).unwrap();
         told.recv_timeout(SOON).expect("the windows are told");
     }
@@ -291,6 +290,118 @@ fn logs_go_where_the_policy_says_or_nothing_is_opened() {
             assert_eq!(kept["logFolder"], json!(mine));
             policy.becomes("", &told);
             assert_eq!(root()["source"], "preference");
+        },
+    );
+}
+
+/// The logins of before stay in the keychain, listed and unused, until the
+/// vault is turned on; every window is told of that, and nobody turns it off.
+#[test]
+fn a_vault_that_is_required_is_asked_for_until_it_is_on() {
+    alone(
+        "a_vault_that_is_required_is_asked_for_until_it_is_on",
+        |policy: &TestPolicy| {
+            let device = block_on(TestSshServer::start());
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("workspace");
+            fs::create_dir_all(&root).unwrap();
+            let host = format!(
+                "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+                device.port()
+            );
+            fs::write(root.join("r1.yaml"), host).unwrap();
+            fs::write(root.join("_snippets.yaml"), "Show: show\n").unwrap();
+            let (app, _saver) = TestApp::owning_saver();
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            app.open_workspace(&root);
+            let save = |name: &str| {
+                app.invoke(
+                    "profile_save",
+                    json!({
+                        "previous": null,
+                        "draft": {
+                            "name": name,
+                            "username": USERNAME,
+                            "auth": { "kind": "password", "password": PASSWORD },
+                        },
+                    }),
+                )
+            };
+            save("lab").unwrap();
+            let needs = || app.call("profiles_list", json!({}))["needs_vault"].clone();
+            let schedules = || app.call("schedules_list", json!({}))["vault"].clone();
+            assert_eq!((needs(), schedules()), (json!(false), json!(false)));
+            let plan = app.call(
+                "job_plan",
+                json!({
+                    "target": { "kind": "folder", "path": "" },
+                    "step": { "kind": "snippet", "name": "Show", "answers": {}, "carryOn": false },
+                }),
+            );
+
+            policy.becomes(
+                "vault: required\nvault_lock_minutes: 15\nvault_lock_with_computer: required\n",
+                &told,
+            );
+            let list = app.call("profiles_list", json!({}));
+            assert_eq!(list["profiles"][0]["name"], "lab");
+            assert_eq!((needs(), schedules()), (json!(true), json!(true)));
+            assert_eq!(app.call("vault_offered", json!({})), false);
+            let why = "your organisation requires the vault, and it is off";
+            for refused in [
+                save("other").unwrap_err(),
+                app.try_open_session_in(json!({ "kind": "host", "id": "r1.yaml" }), app.open_tab())
+                    .unwrap_err(),
+            ] {
+                assert!(refused.to_string().contains(why), "{refused}");
+            }
+            // Nor with what was read from the keychain before.
+            let start = json!({ "plan": plan["id"], "confirmedProduction": [], "label": "all" });
+            let refused = app.invoke("job_start", start).unwrap_err();
+            assert!(
+                refused.to_string().contains("plan the job again"),
+                "{refused}"
+            );
+            assert_eq!(device.connections(), 0);
+            // Who types the login gets in, and every tab is told to ask.
+            let login = app.call("host_login", json!({ "id": "r1.yaml", "protocol": "ssh" }));
+            assert_eq!(login["kind"], "withheld", "{login}");
+            assert_eq!(login["profile"], "lab");
+            assert!(login["why"].as_str().unwrap().contains(why), "{login}");
+            let typed = json!({ "username": USERNAME, "password": PASSWORD });
+            let session = app.open_session(json!({
+                "kind": "host",
+                "id": "r1.yaml",
+                "credentials": typed,
+            }));
+            session.host_key_question();
+            session.close();
+            let held = &app.call("policy_get", json!({}))["preferences"];
+            assert_eq!(
+                (&held[0]["field"], &held[0]["value"], &held[0]["atMost"]),
+                (&json!("vaultLockMinutes"), &json!(15), &json!(15))
+            );
+            assert_eq!(held[1]["field"], "vaultLockWithComputer");
+            assert!(held[1].get("atMost").is_none());
+
+            let changed = app.hears("vault-changed");
+            let password = "correct horse battery staple";
+            let master = json!({ "password": password, "repeated": password });
+            assert_eq!(app.call("vault_turn_on", master), "unlocked");
+            changed.recv_timeout(SOON).expect("the windows are told");
+            assert_eq!((needs(), schedules()), (json!(false), json!(true)));
+            save("other").unwrap();
+            let session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+            session.host_key_question();
+            session.close();
+            let off = json!({ "password": password });
+            let refused = app.invoke("vault_turn_off", off.clone()).unwrap_err();
+            assert!(refused.to_string().contains("so it stays on"), "{refused}");
+
+            policy.becomes("", &told);
+            assert_eq!(app.call("vault_turn_off", off), "off");
+            changed.recv_timeout(SOON).expect("the windows are told");
+            assert_eq!((needs(), schedules()), (json!(false), json!(false)));
         },
     );
 }

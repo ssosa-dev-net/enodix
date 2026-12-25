@@ -93,6 +93,7 @@ use super::{
     key, CredentialProfile, CredentialStore, MemoryStore, OneChange, ProfileAuth, ProfileSummary,
     ScopedProfile, ScopedSecret, SecretValue, StoreContents, StoreError,
 };
+use crate::policy::Forbidden;
 
 /// The vault's file name in the data folder.
 pub const VAULT_FILE: &str = "credentials.vault";
@@ -2438,6 +2439,89 @@ impl CredentialStore for NoKeychain {
     }
 }
 
+/// The keychain where the policy requires the vault (#176) and it is off: it
+/// says what is there and removes it, but gives out no login and takes none.
+struct KeychainNotUsed<'a> {
+    keychain: &'a dyn CredentialStore,
+    why: StoreError,
+}
+
+impl KeychainNotUsed<'_> {
+    fn refused<T>(&self) -> Result<T, StoreError> {
+        Err(self.why.clone())
+    }
+}
+
+impl CredentialStore for KeychainNotUsed<'_> {
+    fn list(&self, _scope: &str) -> Result<Vec<CredentialProfile>, StoreError> {
+        self.refused()
+    }
+
+    fn get(&self, _scope: &str, _name: &str) -> Result<Option<CredentialProfile>, StoreError> {
+        self.refused()
+    }
+
+    fn summaries(&self, scope: &str) -> Result<Vec<ProfileSummary>, StoreError> {
+        self.keychain.summaries(scope)
+    }
+
+    fn summary(&self, scope: &str, name: &str) -> Result<Option<ProfileSummary>, StoreError> {
+        self.keychain.summary(scope, name)
+    }
+
+    fn put(&self, _scope: &str, _profile: &CredentialProfile) -> Result<(), StoreError> {
+        self.refused()
+    }
+
+    fn delete(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.keychain.delete(scope, name)
+    }
+
+    fn secret_names(&self, scope: &str) -> Result<Vec<String>, StoreError> {
+        self.keychain.secret_names(scope)
+    }
+
+    fn get_secret(&self, _scope: &str, _name: &str) -> Result<Option<SecretValue>, StoreError> {
+        self.refused()
+    }
+
+    fn put_secret(
+        &self,
+        _scope: &str,
+        _name: &str,
+        _value: &SecretValue,
+    ) -> Result<(), StoreError> {
+        self.refused()
+    }
+
+    fn delete_secret(&self, scope: &str, name: &str) -> Result<bool, StoreError> {
+        self.keychain.delete_secret(scope, name)
+    }
+
+    fn contents(&self) -> Result<StoreContents, StoreError> {
+        self.refused()
+    }
+
+    fn as_one_change(&self, work: OneChange<'_>) -> Result<(), StoreError> {
+        work(self)
+    }
+}
+
+/// Calls `use_store` with what stands for `keychain` while the vault is off:
+/// itself, unless the policy requires the vault.
+fn while_off<T>(
+    keychain: &dyn CredentialStore,
+    use_store: impl FnOnce(&dyn CredentialStore) -> T,
+) -> T {
+    match crate::policy::in_force().logins_in_keychain() {
+        Ok(_permit) => use_store(keychain),
+        Err(why) => use_store(&KeychainNotUsed {
+            keychain,
+            why: why.into(),
+        }),
+    }
+}
+
 /// The credential store the app uses: the keychain it is given while there
 /// is no vault file, the vault once one exists. Owns the unlocked vault, so
 /// everything that serves credentials goes through it. On a system without
@@ -2532,17 +2616,17 @@ impl ActiveStore {
     /// password is stored (#509): there is a keychain and no vault, and
     /// neither was chosen yet. Somebody whose profiles were there before the
     /// question existed is not asked. Without a keychain there is nothing to
-    /// choose ([`needs_vault`](Self::needs_vault)); one that cannot be read
-    /// refuses the save itself, saying why.
-    ///
-    /// A policy that requires the vault (#176) is to answer here, once there
-    /// is one.
+    /// choose, nor is there where the policy requires the vault (#176; both:
+    /// [`needs_vault`](Self::needs_vault)); one that cannot be read refuses
+    /// the save itself, saying why.
     pub fn offers_vault(&self) -> bool {
         let Some(offer) = &self.offer else {
             return false;
         };
         let (keychain, real) = self.keychain();
-        real && self.status() == VaultStatus::Off && offer.is_open(keychain)
+        real && self.status() == VaultStatus::Off
+            && crate::policy::in_force().logins_in_keychain().is_ok()
+            && offer.is_open(keychain)
     }
 
     /// The user chose the keychain: they are not asked again.
@@ -2709,10 +2793,17 @@ impl ActiveStore {
         self.keychain().1
     }
 
-    /// Whether nothing can be stored until the vault is turned on: no
-    /// keychain and no vault.
+    /// Whether nothing can be stored until the vault is turned on: no vault,
+    /// and no keychain or a policy that requires the vault (#176).
     pub fn needs_vault(&self) -> bool {
-        !self.has_keychain() && self.status() == VaultStatus::Off
+        self.withholds_logins().is_some()
+            || (self.status() == VaultStatus::Off && !self.has_keychain())
+    }
+
+    /// Whether a scheduled run gets no login: the vault is on, and nobody is
+    /// there to unlock it, or the policy requires it (#176).
+    pub fn closed_to_schedules(&self) -> bool {
+        self.status() != VaultStatus::Off || crate::policy::in_force().logins_in_keychain().is_err()
     }
 
     /// Off, locked or unlocked. A vault file that appeared while this store
@@ -3519,9 +3610,10 @@ impl ActiveStore {
     /// is put back as it was (what it had of its own under the same names
     /// included); the error says if that could not be done in full. An
     /// entry the keychain cannot hold (a Windows credential holds 2,560
-    /// bytes) is named before anything is moved. Refused while the keychain
-    /// has another value under a name of the vault's: the move would write
-    /// over it, and the user has not chosen between the two (#520).
+    /// bytes) is named before anything is moved. Refused where the policy
+    /// requires the vault (#176), and while the keychain has another value
+    /// under a name of the vault's: the move would write over it, and the
+    /// user has not chosen between the two (#520).
     ///
     /// The order, and what a crash at each point leaves: the keychain is
     /// filled and read back, then the vault file removed. A crash before
@@ -3534,6 +3626,9 @@ impl ActiveStore {
         unlocked_vault(&state)?;
         if !real {
             return Err(VaultError::NoKeychain);
+        }
+        if let Err(why) = crate::policy::in_force().logins_in_keychain() {
+            return Err(VaultError::Invalid(why.vault_stays_on().into()));
         }
         let opened = Vault::unlock(&self.vault_file, password)?;
         let lock = WriteLock::take(&self.vault_file)?;
@@ -3698,6 +3793,7 @@ impl ActiveStore {
         // Before the state is held: deciding may take seconds (#356).
         let (keychain, real) = self.keychain();
         let unless_unlocked = |state: &State| match state {
+            State::Off if real => Some(while_off(keychain, &use_store)),
             State::Off => Some(use_store(keychain)),
             State::Locked => Some(Err(store_error(VaultError::Locked))),
             State::Missing => Some(Err(store_error(self.missing()))),
@@ -3767,7 +3863,7 @@ impl ActiveStore {
                 if let Some(offer) = &self.offer {
                     offer.decide(keychain);
                 }
-                return change(keychain);
+                return while_off(keychain, change);
             }
             State::Off => return change(keychain),
             State::Locked => return Err(StoreError(VaultError::Locked.to_string())),
@@ -3836,5 +3932,10 @@ impl CredentialStore for ActiveStore {
 
     fn vault_status(&self) -> VaultStatus {
         self.status()
+    }
+
+    fn withholds_logins(&self) -> Option<Forbidden> {
+        let why = crate::policy::in_force().logins_in_keychain().err()?;
+        (self.status() == VaultStatus::Off && self.has_keychain()).then_some(why)
     }
 }

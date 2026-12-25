@@ -37,7 +37,8 @@ export interface ProfilesView {
    * ever sent to the proxy a host names.
    */
   proxy_logins: string[];
-  /** Nothing can be stored until the vault is turned on (no keychain). */
+  /** Nothing can be stored until the vault is turned on: no keychain, or a
+   * policy that requires the vault. */
   needs_vault: boolean;
   /**
    * Why there is no keychain (on Linux, no Secret Service in this session),
@@ -82,6 +83,9 @@ export function listAgentKeys() {
 export type HostLogin =
   | { kind: "profile"; profile: string; username: string }
   | { kind: "notSetUp"; profile: string }
+  /** Its profile is stored here and not used now, for the reason `why`: a
+   * username and password can be typed. */
+  | { kind: "withheld"; profile: string; why: string }
   | { kind: "prompt" }
   /** Over telnet: connect at once; the device asks in the terminal. */
   | { kind: "telnet" }
@@ -96,6 +100,11 @@ export type HostLogin =
   /** Its jump host or proxy is set but cannot be read (#620): nothing
    * connects, and no login is asked for. */
   | { kind: "unreadable"; reason: string };
+
+/** Why the host's profile `login` is not used, for the form that asks for a
+ * username and password instead. */
+export const withheldText = (login: { profile: string; why: string }) =>
+  `The credential profile ${login.profile} is not used: ${login.why}. You can type a login meanwhile.`;
 
 /** An address and port a host is reached at. */
 export interface LoginPlace {

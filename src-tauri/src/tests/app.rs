@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
-use tauri::Manager;
+use tauri::{Emitter, Listener, Manager};
 use tempfile::TempDir;
 
 use crate::{with_app, Start, WebviewWindow, MAIN_WINDOW};
@@ -45,6 +45,33 @@ pub const ROWS: u32 = 30;
 /// that drives the saver holds it alone ([`TestApp::owning_saver`]), so no
 /// app starting meanwhile takes the saver over.
 static SAVER: RwLock<()> = RwLock::new(());
+
+/// An event that says nothing ([`Heard`]).
+const NUDGE: &str = "test-nudge";
+const NUDGE_EVERY: Duration = Duration::from_millis(200);
+
+/// What the app says from now on ([`TestApp::hears`]). An event emitted while
+/// another thread emits one is put off by Tauri, for listeners in Rust (never
+/// for a page), until the next one there is: waiting here sees to a next one.
+pub struct Heard<T> {
+    main: WebviewWindow,
+    heard: Receiver<T>,
+}
+
+impl<T> Heard<T> {
+    pub fn recv_timeout(&self, within: Duration) -> Result<T, RecvTimeoutError> {
+        let until = Instant::now() + within;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.heard.recv_timeout(left.min(NUDGE_EVERY)) {
+                Err(RecvTimeoutError::Timeout) if left > NUDGE_EVERY => {
+                    self.main.emit(NUDGE, ()).unwrap();
+                }
+                said => return said,
+            }
+        }
+    }
+}
 
 /// Where each channel's messages go: the channel id the "page" made, to
 /// the test reading it.
@@ -252,24 +279,26 @@ impl TestApp {
     }
 
     /// Where each time the app tells its windows `event` arrives.
-    pub fn hears(&self, event: &str) -> Receiver<()> {
-        use tauri::Listener;
-        let (heard, hearing) = mpsc::channel();
-        self.main.listen_any(event.to_string(), move |_| {
-            let _ = heard.send(());
-        });
-        hearing
+    pub fn hears(&self, event: &str) -> Heard<()> {
+        self.hears_as(event, |_| ())
     }
 
     /// [`Self::hears`], with what is said (JSON), whichever window it is
     /// said to.
-    pub fn hears_saying(&self, event: &str) -> Receiver<String> {
-        use tauri::Listener;
-        let (heard, hearing) = mpsc::channel();
+    pub fn hears_saying(&self, event: &str) -> Heard<String> {
+        self.hears_as(event, |payload| payload.to_owned())
+    }
+
+    fn hears_as<T: Send + 'static>(&self, event: &str, take: fn(&str) -> T) -> Heard<T> {
+        let (said, heard) = mpsc::channel();
         self.main.listen_any(event.to_string(), move |event| {
-            let _ = heard.send(event.payload().to_owned());
+            let _ = said.send(take(event.payload()));
         });
-        hearing
+        self.main.listen_any(NUDGE, |_| {});
+        Heard {
+            main: self.main.clone(),
+            heard,
+        }
     }
 
     /// A new session window showing only `host`'s Files tab, as the core

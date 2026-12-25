@@ -21300,8 +21300,9 @@ async function legacyCrypto({
  * algorithms and the update check are locked in the window, a host that
  * turns Legacy crypto on fails to negotiate and is offered no way round, and
  * a mistake in the file stays on screen. While it requires session logs, a
- * session whose log cannot be written does not start. The file is gone again,
- * and nothing locked, before the next step.
+ * session whose log cannot be written does not start; while it requires the
+ * vault, which is off, a card asks for it. The file is gone again, and nothing
+ * locked, before the next step.
  */
 async function organisationPolicy({
   evaluate,
@@ -21493,8 +21494,46 @@ async function organisationPolicy({
     }
     await screenshot("policy-log-folder");
     await closePreferences(evaluate);
-    await showHost();
     step("the preferences listed the policy's log folder and locked it");
+
+    // The vault required while it is off: a card leads to where it is turned
+    // on, and what the policy says of its locks is shown there.
+    writeFileSync(
+      policyFile,
+      "vault: required\nvault_lock_minutes: 15\nvault_lock_with_computer: required\n",
+    );
+    const vaultCard = "[data-vault-notice=required]";
+    await until("the card for the vault the policy requires", () =>
+      exists(vaultCard),
+    );
+    const asked = await text(vaultCard);
+    if (!asked.includes("Your organisation requires the vault")) {
+      fail(`the card for the required vault says: ${asked}`);
+    }
+    await screenshot("policy-vault-card");
+    await mouseClick(evaluate, `${vaultCard} button[data-vault-notice=open]`);
+    await until("the required vault in the preferences", () =>
+      exists(`${PREFERENCES} [data-vault-status=off] [data-held=vault]`),
+    );
+    // Its locks are shown among its settings once it is on; until then the
+    // policy's part lists them.
+    const minutes = `${PREFERENCES} [data-policy-setting=vault_lock_minutes] [data-policy-value]`;
+    if (
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=vault][data-policy-rule=required]`,
+      )) ||
+      !(await exists(
+        `${PREFERENCES} [data-policy-setting=vault_lock_with_computer][data-policy-rule=required]`,
+      )) ||
+      !(await exists(minutes)) ||
+      !(await text(minutes)).includes("15")
+    ) {
+      fail("the preferences do not list the policy's rules for the vault");
+    }
+    await screenshot("policy-vault-preferences");
+    await closePreferences(evaluate);
+    await showHost();
+    step("a policy that requires the vault asks for it, and leads to it");
 
     // A mistake: a notice that stays, and the other rules go on.
     writeFileSync(

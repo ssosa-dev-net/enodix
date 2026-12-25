@@ -18,10 +18,10 @@ use enodix_core::configs::{
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_offer_file, vault_record_file, ActiveStore, AddressChange,
     AddressChanges, AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer,
-    FolderAccess, FolderKeychain, HostLogin, KeychainStore, LoginChoice, LoginPlaces, ManagedDraft,
-    MemoryStore, Moment, OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary,
-    Profiles, SecretLookups, SecretPrograms, Secrets, UndecidedLogin, VaultError, VaultLocker,
-    VaultStatus,
+    CredentialStore, FolderAccess, FolderKeychain, HostLogin, KeychainStore, LoginChoice,
+    LoginPlaces, ManagedDraft, MemoryStore, Moment, OlderVaultFile, OtherLogins, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, SecretLookups, SecretPrograms, Secrets, UndecidedLogin,
+    VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -1735,7 +1735,8 @@ struct ProfilesView {
     /// Those the user marked as proxy logins on this computer (#344).
     proxy_logins: Vec<String>,
     /// Nothing can be stored until the vault is turned on: the system has
-    /// no keychain the app can use (Linux).
+    /// no keychain the app can use (Linux), or the policy requires the vault
+    /// (#176).
     needs_vault: bool,
     /// Why there is no keychain (on Linux, no Secret Service in this
     /// session, #97), said plainly in the Credentials view; `None` when
@@ -1792,7 +1793,8 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
-        needs_vault: !has_keychain && shell.credentials.status() == VaultStatus::Off,
+        needs_vault: shell.credentials.withholds_logins().is_some()
+            || (!has_keychain && shell.credentials.status() == VaultStatus::Off),
         no_keychain,
     })
 }
@@ -1978,9 +1980,25 @@ async fn vault_turn_on(
     repeated: String,
 ) -> Result<VaultStatus, VaultFailure> {
     off_app(app, move |app| {
-        vault_turn_on_now(app.state::<Shell>(), password, repeated)
+        let turned = vault_turn_on_now(app.state::<Shell>(), password, repeated);
+        // One that fails may have left it on (some entries stay in the
+        // keychain): the message says so, and the windows are told all the
+        // same.
+        let now = app.state::<Shell>().credentials.status();
+        if now != VaultStatus::Off {
+            tell_vault(app, now);
+        }
+        turned
     })
     .await?
+}
+
+/// Tells every window that the vault was turned on or off: what asks for that
+/// in another one (#176) is done.
+fn tell_vault(app: &AppHandle, now: VaultStatus) -> VaultStatus {
+    app.state::<VaultLock>().0.follow_policy();
+    let _ = app.emit(VAULT_CHANGED_EVENT, now);
+    now
 }
 
 fn vault_turn_on_now(
@@ -2029,7 +2047,8 @@ async fn vault_change_password(
 #[tauri::command]
 async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus, VaultFailure> {
     off_app(app, move |app| {
-        vault_turn_off_now(app.state::<Shell>(), password)
+        let now = vault_turn_off_now(app.state::<Shell>(), password)?;
+        Ok(tell_vault(app, now))
     })
     .await?
 }
@@ -2046,7 +2065,11 @@ fn vault_turn_off_now(
 /// "Start over", after its confirmation).
 #[tauri::command]
 async fn vault_start_over(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
-    off_app(app, move |app| vault_start_over_now(app.state::<Shell>())).await?
+    off_app(app, move |app| {
+        let now = vault_start_over_now(app.state::<Shell>())?;
+        Ok(tell_vault(app, now))
+    })
+    .await?
 }
 
 fn vault_start_over_now(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
@@ -2195,9 +2218,12 @@ fn vault_noticed(app: &AppHandle, now: VaultStatus) {
 /// Turns the vault off while its file is missing (#98): logins are saved
 /// in the keychain from now on.
 #[tauri::command]
-fn vault_forget_missing(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
+fn vault_forget_missing(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.forget_missing_vault()?;
-    Ok(shell.credentials.status())
+    Ok(tell_vault(&app, shell.credentials.status()))
 }
 
 /// Quits the app (the unlock screen's Quit).
@@ -2329,6 +2355,9 @@ enum LoginView {
     Profile { profile: String, username: String },
     /// The host names a profile that is not set up on this computer.
     NotSetUp { profile: String },
+    /// Its profile is stored and not used now, and `why`: ask for a username
+    /// and password.
+    Withheld { profile: String, why: String },
     /// Ask for a username and password.
     Prompt,
     /// Over telnet: connect at once; the device asks in the terminal.
@@ -2389,6 +2418,10 @@ fn host_login_now(
             username: target.username,
         },
         HostLogin::NotSetUp { profile } => LoginView::NotSetUp { profile },
+        HostLogin::Withheld { profile, why } => LoginView::Withheld {
+            profile,
+            why: why.to_string(),
+        },
         HostLogin::Prompt => LoginView::Prompt,
         HostLogin::Telnet => LoginView::Telnet,
         HostLogin::Raw => LoginView::Raw,
@@ -8324,7 +8357,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let shared_jumps = app.state::<SessionManager>().shared_jumps();
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
-            policy::tell_windows(app.handle().clone());
+            policy::tell_windows(app.handle().clone(), locker.clone());
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
@@ -8342,10 +8375,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             }
             // The idle lock (#96): the core says when it is time.
             let idle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(IDLE_LOCK_CHECK);
-                if locker.lock_if_idle(Moment::now()) {
-                    let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+            std::thread::spawn(move || {
+                // Here, as the policy's first reading may take a moment.
+                locker.follow_policy();
+                loop {
+                    std::thread::sleep(IDLE_LOCK_CHECK);
+                    if locker.lock_if_idle(Moment::now()) {
+                        let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+                    }
                 }
             });
             let program_folder = std::env::current_exe()?

@@ -128,7 +128,7 @@ pub use login::{
     NotAsking, SessionLogin, BACKUP_VAULT_LOCKED,
 };
 pub use routes::{JobRoute, LogInError};
-use routes::{PlanJumps, Routes};
+use routes::{PlanJumps, Routes, WouldAsk};
 pub use run::{
     check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
     HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded, JobReport,
@@ -2312,6 +2312,7 @@ fn runnable(
     {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Telnet | HostLogin::Serial if console_way.is_some() => {
             let named = host
@@ -2319,7 +2320,10 @@ fn runnable(
                 .credential_profile
                 .as_ref()
                 .ok_or(SkipReason::NoProfile)?;
-            match profiles.profile(&named.value).map_err(SkipReason::from)? {
+            if let Some(why) = profiles.withheld(&named.value) {
+                return Err(ProfileError::from(why).into());
+            }
+            match profiles.usable(&named.value).map_err(SkipReason::from)? {
                 Some(stored) => stored.name.clone(),
                 None => {
                     return Err(SkipReason::ProfileNotSetUp {
@@ -2523,6 +2527,7 @@ fn enrich_runnable(
     {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
@@ -2606,6 +2611,7 @@ fn file_login(
     {
         HostLogin::Profile { profile, .. } => profile,
         HostLogin::NotSetUp { profile } => return Err(SkipReason::ProfileNotSetUp { profile }),
+        HostLogin::Withheld { why, .. } => return Err(ProfileError::from(why).into()),
         HostLogin::Moved(changes) => return Err(SkipReason::address_changed(&changes)),
         HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
             return Err(SkipReason::NoProfile)
@@ -2817,7 +2823,18 @@ fn ways_through(
         [] => None,
         _ => profiles.proxy_of(host).ok().flatten(),
     };
-    Ok(routes.through(&host.host.id, jump_hosts, proxy.as_ref())?)
+    routes
+        .through(&host.host.id, jump_hosts, proxy.as_ref())
+        .map_err(|asks| match asks {
+            WouldAsk::Login(jump_host) => match profiles.jump_login_withheld(&jump_host) {
+                Some(why) => SkipReason::Credentials {
+                    error: format!("a job cannot log in to its jump host {jump_host}: {why}"),
+                    store: Some(why.to_string()),
+                },
+                None => SkipReason::JumpHostNeedsLogin { jump_host },
+            },
+            asks => asks.into(),
+        })
 }
 
 /// [`ways_through`], for a job that logs in to the host itself: one whose

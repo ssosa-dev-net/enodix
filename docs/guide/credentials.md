@@ -464,6 +464,12 @@ password you choose. The line at the top of the Credentials view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
 locked).
 
+An administrator can require the vault for everybody on a computer, and say
+when it locks at the latest ([A policy for everybody on a
+computer](policy.md#the-vault)). While the vault is off there, the logins in the
+keychain are listed, but not used, and none can be saved. **Turn on the vault…**
+moves them into it.
+
 On **Linux** without a Secret Service (a headless or SSH session, WSL, a
 desktop without a keyring), the Credentials view says "No keychain is
 available here" and why, and the vault is the only store: it must be on

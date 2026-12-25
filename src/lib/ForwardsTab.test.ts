@@ -345,6 +345,19 @@ test("what it asks for the host says the workspace it was opened in", async () =
   expect(shell.called("host_forwards_open")[0]!.args).toMatchObject(asked);
 });
 
+test("a login is typed where the policy keeps the saved one from being used", async () => {
+  const why = "your organisation requires the vault, and it is off";
+  shell.answer("host_login", () => ({ kind: "withheld", profile: "lab", why }));
+  await show();
+  expect(find("[data-forwards-login]")!.textContent).toContain(
+    `The credential profile lab is not used: ${why}.`,
+  );
+  await logIn();
+  expect(credentials()).toEqual([
+    { username: "admin", password: "typed secret" },
+  ]);
+});
+
 test("a lock offers Unlock and drops the login typed in the tab", async () => {
   shell.answer("host_login", () => ({ kind: "prompt" }));
   await show();

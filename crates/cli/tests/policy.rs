@@ -21,6 +21,12 @@ fn run_under(policy: &Path, args: &[&str]) -> Output {
 }
 
 fn run(policy: Option<&Path>, args: &[&str]) -> Output {
+    let no_data = std::env::temp_dir().join("enodix-test-policy-no-data");
+    run_in(&no_data, policy, args)
+}
+
+/// [`run`] with the data folder `data`.
+fn run_in(data: &Path, policy: Option<&Path>, args: &[&str]) -> Output {
     let own = Place::of_this_computer().unwrap();
     assert!(
         matches!(own.read(), Reading::Absent { .. }),
@@ -30,10 +36,7 @@ fn run(policy: Option<&Path>, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_enodix-cli"));
     command
         .args(args)
-        .env(
-            "ENODIX_DATA_DIR",
-            std::env::temp_dir().join("enodix-test-policy-no-data"),
-        )
+        .env("ENODIX_DATA_DIR", data)
         .env_remove("ENODIX_KEYCHAIN_PREFIX")
         .env_remove("ENODIX_POLICY_FILE");
     if let Some(file) = policy {
@@ -314,4 +317,47 @@ fn a_command_line_it_does_not_understand_is_refused() {
         assert_eq!(status(&output), 2, "{args:?}: {}", stderr(&output));
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+}
+
+/// With the vault off, a policy that requires it leaves nothing to log in
+/// with: neither the keychain nor anybody is asked, and a scheduled run is
+/// kept as one that did not run.
+#[test]
+fn a_vault_that_is_required_and_off_leaves_no_saved_login() {
+    let (folder, policy) = file("vault: required\n");
+    let workspace = folder.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(
+        workspace.join("r1.yaml"),
+        "address: 192.0.2.1\nplatform: frr\ncredential_profile: lab\n",
+    )
+    .unwrap();
+    fs::write(workspace.join("_workspace.yaml"), "id: ws-1\n").unwrap();
+    let data = folder.path().join("data");
+    let run = |args: &[&str]| {
+        let mut all = vec!["--test-run"];
+        all.extend_from_slice(args);
+        run_in(&data, Some(&policy), &all)
+    };
+    let why = "no saved login can be used: your organisation requires the vault, and it is off";
+    let ws = workspace.to_str().unwrap();
+    let refused = run(&["credentials", ws, "r1.yaml"]);
+    assert_eq!(status(&refused), 1, "{}", stderr(&refused));
+    assert!(stderr(&refused).contains(why), "{}", stderr(&refused));
+    assert!(refused.stdout.is_empty());
+
+    let nightly = [
+        "backup",
+        ws,
+        "--scheduled",
+        "Nightly",
+        "--expect-digest",
+        "00",
+    ];
+    let not_run = run(&nightly);
+    assert_eq!(status(&not_run), 5, "{}", stderr(&not_run));
+    assert!(stderr(&not_run).contains(why), "{}", stderr(&not_run));
+    // Which the policy says to an administrator, too.
+    let shown = stdout(&run(&["policy"]));
+    assert!(shown.contains("Vault"), "{shown}");
 }

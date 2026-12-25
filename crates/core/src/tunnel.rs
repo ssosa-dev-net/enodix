@@ -265,10 +265,16 @@ fn request(
         .iter()
         .filter(|jump| jump.auth == SshAuth::Prompt);
     if let Some(jump) = asking.find(|jump| jump.owner.is_none()) {
-        return Err(format!(
-            "its jump host {} has no stored credential profile, and a tunnel cannot ask for its login",
-            jump.name
-        ));
+        return Err(match profiles.jump_login_withheld(&jump.name) {
+            Some(why) => format!(
+                "a tunnel cannot log in to its jump host {}: {why}",
+                jump.name
+            ),
+            None => format!(
+                "its jump host {} has no stored credential profile, and a tunnel cannot ask for its login",
+                jump.name
+            ),
+        });
     }
     let target = host.ssh_target(String::new(), String::new());
     let keys = known_hosts

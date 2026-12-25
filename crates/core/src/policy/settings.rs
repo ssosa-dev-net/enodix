@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::{Serialize, Serializer};
 
 use super::Policy;
+use crate::credentials::MAX_IDLE_LOCK_MINUTES;
 use crate::logging::SyslogAddress;
 use crate::preferences::Preferences;
 use crate::workspace::Settings;
@@ -45,6 +46,12 @@ settings! {
     LogFolder,
     /// The syslog server the logs are sent to.
     LogSyslog,
+    /// Whether logins are kept in the vault only.
+    Vault,
+    /// After how many minutes without input the vault locks, at the latest.
+    VaultLockMinutes,
+    /// Whether the vault locks when the computer locks or sleeps.
+    VaultLockWithComputer,
 }
 
 /// What a policy says about a [`Setting`]. No rule at all leaves it to the
@@ -100,6 +107,7 @@ const A_FOLDER: &str = if cfg!(windows) {
     "/srv/session-logs"
 };
 const A_SERVER: &str = "tls://logs.example.com:6514";
+const SOME_MINUTES: &str = "15";
 
 impl Setting {
     /// Its key in the policy file.
@@ -110,6 +118,9 @@ impl Setting {
             Self::SessionLogs => "session_logs",
             Self::LogFolder => "log_folder",
             Self::LogSyslog => "log_syslog",
+            Self::Vault => "vault",
+            Self::VaultLockMinutes => "vault_lock_minutes",
+            Self::VaultLockWithComputer => "vault_lock_with_computer",
         }
     }
 
@@ -129,6 +140,9 @@ impl Setting {
             Self::SessionLogs => "Session logs",
             Self::LogFolder => "Log folder",
             Self::LogSyslog => "Syslog server",
+            Self::Vault => "Vault",
+            Self::VaultLockMinutes => "Minutes until the vault locks",
+            Self::VaultLockWithComputer => "Vault locks with the computer",
         }
     }
 
@@ -140,6 +154,8 @@ impl Setting {
             Self::SessionLogs => vec![Rule::Required],
             Self::LogFolder => vec![Rule::Set(A_FOLDER.into())],
             Self::LogSyslog => vec![Rule::Set(A_SERVER.into())],
+            Self::Vault | Self::VaultLockWithComputer => vec![Rule::Required],
+            Self::VaultLockMinutes => vec![Rule::Set(SOME_MINUTES.into())],
         }
     }
 
@@ -171,6 +187,18 @@ impl Setting {
                 "Session logs and their record are sent to this server too, as they are \
                  written. This cannot be turned off."
             }
+            (Self::Vault, _) => {
+                "Logins are kept in the vault, behind a master password. While it is off, \
+                 saved logins are not used and none is saved. It cannot be turned off."
+            }
+            (Self::VaultLockMinutes, _) => {
+                "The vault locks after so many minutes without input, or sooner if the user \
+                 chose fewer."
+            }
+            (Self::VaultLockWithComputer, _) => {
+                "The vault locks when the computer locks or goes to sleep. This cannot be \
+                 turned off."
+            }
         }
     }
 
@@ -181,8 +209,8 @@ impl Setting {
     pub(super) fn when_wrong(self) -> Option<Rule> {
         match self {
             Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
-            Self::SessionLogs => Some(Rule::Required),
-            Self::LogFolder | Self::LogSyslog => None,
+            Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
+            Self::LogFolder | Self::LogSyslog | Self::VaultLockMinutes => None,
         }
     }
 
@@ -192,8 +220,8 @@ impl Setting {
     pub(super) fn when_kept_from_being_read(self) -> Option<Rule> {
         match self {
             Self::LegacyCrypto | Self::UpdateCheck => Some(Rule::Forbidden),
-            Self::SessionLogs => Some(Rule::Required),
-            Self::LogFolder | Self::LogSyslog => None,
+            Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
+            Self::LogFolder | Self::LogSyslog | Self::VaultLockMinutes => None,
         }
     }
 
@@ -205,7 +233,11 @@ impl Setting {
             return Ok(None);
         }
         let value = match self {
-            Self::LegacyCrypto | Self::UpdateCheck | Self::SessionLogs => {
+            Self::LegacyCrypto
+            | Self::UpdateCheck
+            | Self::SessionLogs
+            | Self::Vault
+            | Self::VaultLockWithComputer => {
                 let rules = self.rules();
                 if let Some(rule) = rules.iter().find(|r| word.eq_ignore_ascii_case(r.word())) {
                     return Ok(Some(rule.clone()));
@@ -223,6 +255,14 @@ impl Setting {
                 .parse()
                 .map(|address: SyslogAddress| address.to_string())
                 .map_err(|_| format!("a server such as {A_SERVER}")),
+            Self::VaultLockMinutes => word
+                .parse()
+                .ok()
+                .filter(|minutes| (1..=MAX_IDLE_LOCK_MINUTES).contains(minutes))
+                .map(|minutes: u32| minutes.to_string())
+                .ok_or(format!(
+                    "a number of minutes from 1 to {MAX_IDLE_LOCK_MINUTES}, such as {SOME_MINUTES}"
+                )),
         };
         value
             .map(|value| Some(Rule::Set(value)))
@@ -246,6 +286,10 @@ pub struct Held {
     /// The user or the workspace chose something else.
     pub overrides: bool,
     pub note: String,
+    /// The setting is not locked: the user may choose from 1 up to this,
+    /// and `value` is what holds with what they chose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<u32>,
 }
 
 /// What a policy makes of one of the user's own settings.
@@ -255,6 +299,7 @@ pub enum HeldValue {
     /// On or off.
     Switch(bool),
     Text(String),
+    Number(u32),
 }
 
 /// The note beside a locked setting.
@@ -271,10 +316,8 @@ impl Policy {
             check_for_updates,
             log_folder,
             log_syslog,
-            // To be decided by one in a later step of #176: how long the
-            // vault stays open.
-            vault_lock_minutes: _,
-            vault_lock_with_computer: _,
+            vault_lock_minutes,
+            vault_lock_with_computer,
             // No policy: how the program looks and is used.
             theme: _,
             font_family: _,
@@ -321,6 +364,7 @@ impl Policy {
                 value: HeldValue::Switch(value),
                 overrides: *check_for_updates != value,
                 note: SET_BY_ORGANISATION.into(),
+                at_most: None,
             });
         }
         for (setting, field, chosen) in [
@@ -337,8 +381,33 @@ impl Policy {
                     overrides: !chosen.is_empty() && !same,
                     value: HeldValue::Text(value),
                     note: SET_BY_ORGANISATION.into(),
+                    at_most: None,
                 });
             }
+        }
+        if let Some(most) = self.vault_locks_within() {
+            let value = self.vault_lock_minutes(*vault_lock_minutes);
+            held.push(Held {
+                field: "vaultLockMinutes",
+                setting: Setting::VaultLockMinutes,
+                value: HeldValue::Number(value),
+                overrides: *vault_lock_minutes != value,
+                note: match most {
+                    1 => "Your organisation allows 1 minute at most".into(),
+                    most => format!("Your organisation allows {most} minutes at most"),
+                },
+                at_most: Some(most),
+            });
+        }
+        if self.rule(Setting::VaultLockWithComputer).is_some() {
+            held.push(Held {
+                field: "vaultLockWithComputer",
+                setting: Setting::VaultLockWithComputer,
+                value: HeldValue::Switch(true),
+                overrides: !vault_lock_with_computer,
+                note: SET_BY_ORGANISATION.into(),
+                at_most: None,
+            });
         }
         held
     }
@@ -421,6 +490,7 @@ impl Policy {
                 } else {
                     SET_BY_ORGANISATION.into()
                 },
+                at_most: None,
             });
         }
         if self.session_logs().are_required() {
@@ -435,6 +505,7 @@ impl Policy {
                 } else {
                     SET_BY_ORGANISATION.into()
                 },
+                at_most: None,
             });
         }
         held

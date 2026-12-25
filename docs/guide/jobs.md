@@ -545,7 +545,8 @@ How the app runs it:
 - A scheduled run never uses the vault or the open app's logins: with the
   vault on, each run is kept as **not run** (the Schedules list says so
   when you set one). Keep the logins a schedule needs in the system
-  keychain.
+  keychain. Where your organisation's [policy](policy.md#the-vault) requires the
+  vault, no scheduled run can log in, and each is kept as not run.
 - A schedule does not send a refused password again. When a device refused
   a credential profile's password in the last run, the next runs log in to no
   device with that profile: those devices show as **Not tried**, with which

@@ -166,7 +166,9 @@ it, and the terminals in tabs and split panes.
   you would set it, with a note beside it: **Legacy crypto** in the settings
   of a host or folder and in a quick connection, **Logging** in the settings of
   a host or folder, and in Preferences **Check for a new version at start** with
-  **Check now**, **Log folder** and **Syslog server**.
+  **Check now**, **Log folder**, **Syslog server** and **Lock when the computer
+  locks or sleeps**. The minutes until the vault locks can be fewer than the
+  policy's, not more, and a vault it requires has no **Turn off the vault…**.
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs
@@ -393,7 +395,8 @@ it, and the terminals in tabs and split panes.
   the system's keychain have different values for a login
   ([choose which to keep](credentials.md#when-a-login-is-in-two-places)), or
   the keychain cannot be read to compare them (**Look again**, **Use the
-  vault's**). It
+  vault's**), or your organisation's [policy](policy.md#the-vault) requires the
+  vault and it is off (**Turn on in Preferences…**, **Not now**). It
   blocks nothing; Preferences, Security says the same about a missing file,
   and has the same choice of logins.
 - **Policy notice** (bottom right, among the bottom notices): something is

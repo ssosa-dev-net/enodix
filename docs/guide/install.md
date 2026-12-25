@@ -261,8 +261,8 @@ the temp folder for a few seconds.
 ## A policy for everybody on a computer
 
 An administrator can forbid outdated SSH algorithms, forbid or require the
-update check, require session logs and say where they go, for everybody who
-uses the computer. It takes one small file:
+update check, require session logs and say where they go, and require the vault
+for saved logins, for everybody who uses the computer. It takes one small file:
 `C:\Program Files\enodix policy\policy.yaml` on Windows,
 `/etc/enodix/policy.yaml` on Linux. It counts for the installed app, the
 portable copy and `enodix-cli` alike. The installer neither writes nor removes

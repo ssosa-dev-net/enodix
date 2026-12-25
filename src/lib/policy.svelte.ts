@@ -13,7 +13,10 @@ export type PolicySetting =
   | "update_check"
   | "session_logs"
   | "log_folder"
-  | "log_syslog";
+  | "log_syslog"
+  | "vault"
+  | "vault_lock_minutes"
+  | "vault_lock_with_computer";
 /** `set`: a value counts, which stands beside it. */
 export type PolicyRule = "forbidden" | "required" | "set";
 
@@ -22,12 +25,14 @@ export interface Held {
   /** The field of `Preferences` or `Settings`. */
   field: string;
   setting: PolicySetting;
-  /** What holds: on or off, or a text. */
-  value: boolean | string;
+  /** What holds: on or off, a text or a number. */
+  value: boolean | string | number;
   /** The user or the workspace chose something else. */
   overrides: boolean;
-  /** Shown beside the locked control. */
+  /** Shown beside the control. */
   note: string;
+  /** The control is not locked: the user may choose a number from 1 to this. */
+  atMost?: number;
 }
 
 export interface PolicyReport {
@@ -108,6 +113,32 @@ export function heldOr(held: Held | null, chosen: boolean): boolean {
 export function heldText(field: string): string | null {
   const value = heldPreference(field)?.value;
   return typeof value === "string" ? value : null;
+}
+
+/** The number that holds for the preference `field` where the user chose
+ * `chosen` (0 for never): theirs, unless the policy allows fewer. */
+export function heldNumber(field: string, chosen: number): number {
+  const most = heldPreference(field)?.atMost;
+  return most !== undefined && (chosen < 1 || chosen > most) ? most : chosen;
+}
+
+/** Whether the policy requires the vault: while it is off, no saved login is
+ * used and none is saved. Not so while the policy could not be read yet: the
+ * core then goes by it all the same, but nobody is asked to turn it on for a
+ * rule that may not be there. */
+export function vaultRequired(): boolean {
+  return (
+    policyRule("vault") === "required" && policy.view?.report.readAtMs !== null
+  );
+}
+
+/** Why saved logins are used from the vault only, as a sentence begins;
+ * null where the policy does not say so. */
+export function onlyTheVault(): string | null {
+  if (vaultRequired()) return "Your organisation requires the vault";
+  return policyRule("vault") === "required"
+    ? "The policy of this computer could not be read yet, and it may require the vault"
+    : null;
 }
 
 /** What the policy decides of a host or folder to which `settings` apply

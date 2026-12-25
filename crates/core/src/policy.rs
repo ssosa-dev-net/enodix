@@ -187,9 +187,8 @@ impl Policy {
                 kept: false,
             } => notices.push(format!(
                 "Your organisation's policy cannot be read just now. Until it can, everything \
-                 it might forbid is off and every session is logged. Tell your administrator \
-                 if this stays. \
-                 ({file}: {reason})"
+                 it might forbid is off, every session is logged and saved logins are used from \
+                 the vault only. Tell your administrator if this stays. ({file}: {reason})"
             )),
             State::Unreadable { reason, kept: true } | State::KeptAway { reason, kept: true } => {
                 notices.push(format!(
@@ -328,6 +327,10 @@ pub(crate) struct UpdatePermit {
     pub(crate) required: bool,
 }
 
+/// Leave to read logins from the keychain and to save them there.
+#[derive(Debug)]
+pub struct LoginsInKeychain(());
+
 /// Whether sessions must have a log, and jobs a record of what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionLogs {
@@ -349,6 +352,31 @@ pub enum Forbidden {
     SystemSsh,
     #[error("Your organisation installs updates of this program.")]
     Updates,
+    /// A login read from or saved in the keychain (#176).
+    #[error(
+        "your organisation requires the vault, and it is off: turn it on in the app \
+         (Preferences, Security) to use saved logins and to save any"
+    )]
+    LoginsInKeychain,
+    /// The same, while the policy could not be read yet.
+    #[error(
+        "the policy of this computer could not be read yet, and it may require the vault: until \
+         it is read, saved logins are used from the vault only, and it is off"
+    )]
+    LoginsInKeychainForNow,
+}
+
+impl Forbidden {
+    /// Why the vault is not turned off, where this is why it is needed.
+    pub(crate) fn vault_stays_on(self) -> &'static str {
+        match self {
+            Self::LoginsInKeychainForNow => {
+                "the policy of this computer could not be read yet, and it may require the vault: \
+                 try again in a moment"
+            }
+            _ => "your organisation requires the vault, so it stays on",
+        }
+    }
 }
 
 impl Policy {
@@ -392,6 +420,39 @@ impl Policy {
             Some(Rule::Set(folder)) => Some(Path::new(&folder).join(user_folder())),
             _ => None,
         }
+    }
+
+    /// Asked by whatever reads a login from the keychain or saves one there
+    /// ([`crate::credentials::ActiveStore`], the headless binary). Moving them
+    /// between the keychain and the vault needs no permit.
+    pub fn logins_in_keychain(&self) -> Result<LoginsInKeychain, Forbidden> {
+        match (self.rule(Setting::Vault), &self.state) {
+            (None, _) => Ok(LoginsInKeychain(())),
+            (Some(_), State::KeptAway { kept: false, .. }) => {
+                Err(Forbidden::LoginsInKeychainForNow)
+            }
+            (Some(_), _) => Err(Forbidden::LoginsInKeychain),
+        }
+    }
+
+    /// After how many minutes without input the vault locks (0: never), where
+    /// the user chose `chosen`: the policy's, unless theirs are fewer.
+    pub(crate) fn vault_lock_minutes(&self, chosen: u32) -> u32 {
+        match self.vault_locks_within() {
+            Some(most) if chosen == 0 || chosen > most => most,
+            _ => chosen,
+        }
+    }
+
+    fn vault_locks_within(&self) -> Option<u32> {
+        let rule = self.rule(Setting::VaultLockMinutes)?;
+        rule.value()?.parse().ok()
+    }
+
+    /// Whether the vault locks with the computer, where the user chose
+    /// `chosen`.
+    pub(crate) fn vault_locks_with_computer(&self, chosen: bool) -> bool {
+        chosen || self.rule(Setting::VaultLockWithComputer).is_some()
     }
 
     /// The syslog server the policy names.

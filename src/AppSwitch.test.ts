@@ -223,8 +223,8 @@ test("Connect all names the workspace whose tabs it connects", async () => {
 });
 
 /** Opens the login form of the host, as a double click on it does. */
-async function askForLogin() {
-  shell.answer("host_login", () => ({ kind: "prompt" }));
+async function askForLogin(login: object = { kind: "prompt" }) {
+  shell.answer("host_login", () => login);
   find(`[data-item="host"][data-path="${HOST}"]`)!.dispatchEvent(
     new MouseEvent("dblclick", { bubbles: true }),
   );
@@ -244,6 +244,19 @@ test("the login form of a host closes with its workspace", async () => {
     "Closed with the workspace site-a: the login form of core-sw1.",
   );
   expect(shell.called("session_open")).toEqual([]);
+});
+
+test("the login form says why the host's saved login is not used", async () => {
+  await start();
+  const why = "your organisation requires the vault, and it is off";
+  await askForLogin({ kind: "withheld", profile: "lab", why });
+
+  expect(find("[data-login-withheld]")!.textContent).toContain(
+    `The credential profile lab is not used: ${why}.`,
+  );
+  // Not taken for one that could be kept in a profile.
+  expect(find("[data-credentials-hint]")).toBeNull();
+  expect(document.body.textContent).not.toContain("Cannot read");
 });
 
 test("a host asked about before the switch gets no login form after it", async () => {
@@ -486,4 +499,17 @@ test("a switch that closes nothing says nothing", async () => {
   await switchToB();
 
   expect(notice()).toBeUndefined();
+});
+
+test("a password login asked for in a session window says why the saved one is not used", async () => {
+  await start();
+  const why = "your organisation requires the vault, and it is off";
+  shell.answer("host_login", () => ({ kind: "withheld", profile: "lab", why }));
+  await shell.emit("main-window-request", asked(A, "passwordLogin"));
+  await settled();
+
+  expect(find("[data-login-withheld]")!.textContent).toContain(
+    `The credential profile lab is not used: ${why}.`,
+  );
+  expect(find("[data-credentials-hint]")).toBeNull();
 });

@@ -10,6 +10,9 @@ update_check: forbidden # or: required
 session_logs: required
 log_folder: /srv/session-logs # on Windows: D:\Session logs
 log_syslog: tls://logs.example.com:6514
+vault: required
+vault_lock_minutes: 15
+vault_lock_with_computer: required
 ```
 
 ## What a policy can and cannot hold
@@ -110,10 +113,14 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | `session_logs`  | `required`, `allowed`              | Every session to a device is logged, over SSH, telnet, raw TCP or a serial port, whatever a workspace says. A session whose log cannot be written does not start, and neither does a job that cannot be recorded ([Session logs](#session-logs)). | Local shells, the Files tab, tunnels, a script that connects by itself. The commands of a [back up on login](config-backups.md#back-up-on-login), which run beside the session and are in no log. What a user does with a log afterwards: the logs belong to the user who made them. |
 | `log_folder`    | A full path, such as `/srv/session-logs` or `D:\Session logs`; `allowed` | Session logs and [their record](sessions.md#checking-that-the-logs-were-not-changed) go to this folder, whatever the user or a workspace chose. Each user has a folder of their own in it. | Logs written before: they stay where they are. **Copy logs to**, which stays the user's choice. |
 | `log_syslog`    | A server, such as `tls://logs.example.com:6514`; `allowed` | The logs and their record are sent to this [syslog server](sessions.md#copies-of-the-logs-elsewhere) too, as they are written. Nobody can turn that off or choose another server. | A server that does not answer: sessions go on without it, and the window says so. |
+| `vault` | `required`, `allowed` | Logins are kept in the [vault](credentials.md#where-they-are-kept), behind a master password that enodix asks for at every start. While the vault is off, saved logins are not used and none can be saved. Once it is on, it cannot be turned off ([The vault](#the-vault)). | Logins that the user types when a device asks, and keys in an SSH agent. How hard the master password is to guess, beyond the 8 characters it needs. |
+| `vault_lock_minutes` | A number of minutes from 1 to 1440, such as `15`; `allowed` | The vault locks after so many minutes without input. A user can choose fewer, not more, and not never. | A user who has the vault off. What a [lock does not reach](credentials.md#locking-and-unlocking): open sessions stay connected. |
+| `vault_lock_with_computer` | `required`, `allowed` | The vault locks when the computer locks or goes to sleep, and nobody can turn that off. | A computer that enodix cannot hear lock: a Linux system without logind, and macOS. Set `vault_lock_minutes` as well. |
 
 `allowed` leaves the setting to the user, the same as leaving the line out. The
 three about logs work alone or together: a folder or a server alone does not
-turn on the logs of a host whose workspace turned them off.
+turn on the logs of a host whose workspace turned them off. So do the three about
+the vault: the two that say when it locks do not turn it on.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
 offer SHA-2, also while outdated algorithms are forbidden. Use Ed25519 or ECDSA
@@ -181,6 +188,39 @@ deleting it: it is the user's own file. Send the logs to a syslog server that
 users cannot write to if that matters, and compare them with
 `enodix-cli logs check`.
 
+### The vault
+
+**What `vault: required` does while the vault is off**, as it is for everybody
+who kept their logins in the system's keychain (Credential Manager on Windows)
+when the policy came:
+
+- The user is told in a corner of the window, and turns the vault on under
+  Preferences, Security, with a master password of their own. That moves the
+  saved logins from the keychain into the vault.
+- Until then the saved logins are listed and can be deleted, but enodix neither
+  uses them nor saves another. A host asks for its login instead, in a terminal
+  and in the Files and Port forwards tabs, and so does an open session that
+  reconnects. Where nobody can type one (jobs, `enodix-cli`,
+  scripts, the login of a proxy, a tab with the system's ssh), it is refused, and
+  says why.
+- What enodix has in memory when the rule comes goes too, as when the vault is
+  locked: a job that was planned has to be planned again, and the hosts of a
+  running job that still wait for their turn fail. Sessions that are open stay
+  connected.
+
+Nothing is deleted from the keychain before it is in the vault. enodix cannot
+turn the vault on by itself, as nobody but the user may know the master
+password.
+
+**Schedules do not run** under this rule. Nobody is there to type the master
+password, so a [scheduled run](jobs.md#schedules) never uses
+the vault. Each one is kept as not run, and says why. Leave the rule out on a
+computer that has to make config backups at night.
+
+**A forgotten master password** cannot be recovered, by an administrator either.
+The user can still choose **Start over**, which deletes the logins in the vault
+and leaves it off. It has to be turned on again before the next one is saved.
+
 ### Python scripts
 
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
@@ -233,8 +273,13 @@ there without a file, enodix looks twice each time it starts, and every
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
-  quick connection too, and in Preferences the update check, the log folder and
-  the syslog server.
+  quick connection too, and in Preferences the update check, the log folder, the
+  syslog server and whether the vault locks with the computer.
+- Where the vault is required and off, a card in a corner of the window asks for
+  it, and the Credentials view and the form of a login say why nothing is used or
+  saved. Where it is on, **Turn off the vault…** is gone.
+- The minutes until the vault locks stay the user's to choose, up to the
+  policy's, with a note that says how many.
 - A device that needs outdated algorithms is refused, and the session says that
   your organisation does not allow them.
 - A session that must be logged and cannot be is refused, and says which file or
@@ -254,12 +299,13 @@ not mention.
 | What is wrong                                                                      | What happens                                                                                                                                                                                         |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A setting this version does not know                                               | It is listed as not applied, with no notice: it may be meant for a later version. Check for typing errors with `enodix-cli policy check`.                                                              |
-| A word a setting cannot have                                                       | `legacy_crypto` and `update_check` count as `forbidden`, `session_logs` as `required`. The others apply as written.                                                                                  |
+| A word a setting cannot have                                                       | `legacy_crypto` and `update_check` count as `forbidden`; `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
 | A `log_folder` that is no full path on this computer, or a `log_syslog` that is no server | That setting is not applied: logs go where the user chose. The others apply as written.                                                                                                       |
+| A `vault_lock_minutes` that is no whole number from 1 to 1440                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
 | Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |
 | It is not text in UTF-8, it is larger than 256 KiB, or users may not read it        | An enodix that is running keeps the rules it read before. One that starts applies none.                                                                                                              |
-| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check, and requires session logs, until it can read the file. It tries again every five seconds. |
+| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check, and requires session logs, the vault and its lock with the computer, until it can read the file. It tries again every five seconds. |
 
 Every row but the first shows a notice that stays until the file is put right:
 in a corner of the window, and on standard error of every `enodix-cli` command.

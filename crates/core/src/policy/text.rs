@@ -150,6 +150,7 @@ fn rule_in(setting: Setting, value: &Value) -> Result<Option<Rule>, WrongValue> 
                 .into(),
         )),
         Value::String(word) => setting.rule_of(word).map_err(wrong),
+        Value::Number(number) => setting.rule_of(&number.to_string()).map_err(wrong),
         _ => Err(wrong(setting.rule_of("").err().unwrap_or_default())),
     }
 }

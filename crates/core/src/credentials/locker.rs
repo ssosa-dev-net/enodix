@@ -48,12 +48,16 @@
 //! notice (the shell watches the system for it): it calls
 //! [`VaultLocker::computer_locked`], which locks if the user wants that
 //! ([`VaultLocker::set_lock_with_computer`]).
+//!
+//! An administrator's policy (#176) can require both: it is asked each time,
+//! so that it counts from the moment it is in force, whatever was set here.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::{ActiveStore, SecretLookups, VaultError, VaultStatus};
+use super::{ActiveStore, CredentialStore, SecretLookups, VaultError, VaultStatus};
+use crate::policy::Forbidden;
 use crate::session::{
     forget_key_passphrases, hold_remembering, remembers_key_passphrases, SessionManager,
 };
@@ -99,6 +103,9 @@ pub struct VaultLocker {
     with_computer: AtomicBool,
     last_input: Mutex<Moment>,
     hooks: Mutex<Vec<Hook>>,
+    /// Whether the store withheld its logins when [`Self::follow_policy`] last
+    /// looked; `None` before it did.
+    withheld: Mutex<Option<bool>>,
     /// Who holds what was read from the secret managers (#177).
     lookups: Mutex<Option<SecretLookups>>,
 }
@@ -121,6 +128,7 @@ impl VaultLocker {
             with_computer: AtomicBool::new(false),
             last_input: Mutex::new(Moment::now()),
             hooks: Mutex::new(Vec::new()),
+            withheld: Mutex::new(None),
             lookups: Mutex::new(None),
         }
     }
@@ -172,7 +180,26 @@ impl VaultLocker {
         Ok(locked)
     }
 
-    /// What goes with the vault's key, whatever locked it.
+    /// To be called as the app starts, and each time the policy has changed
+    /// (#176) or the vault was turned on or off. A policy that begins to
+    /// require the vault while it is off keeps the keychain's logins from
+    /// being used, so those read before go too, as at a lock. One that cannot
+    /// be read takes nothing away; at the start nothing was read before it.
+    pub fn follow_policy(&self) {
+        let mut withheld = self.withheld.lock().unwrap_or_else(PoisonError::into_inner);
+        let why = self.store.withholds_logins();
+        let unread = why == Some(Forbidden::LoginsInKeychainForNow);
+        if why.is_some() && !unread && *withheld != Some(true) {
+            self.forget_remembered();
+            self.forget_unlocked();
+        }
+        if !unread || withheld.is_none() {
+            *withheld = Some(why.is_some());
+        }
+    }
+
+    /// What goes with the vault's key, whatever locked it: the logins kept
+    /// for connections to come, wherever they are.
     fn forget_unlocked(&self) {
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
@@ -199,9 +226,10 @@ impl VaultLocker {
         self.input_at(Moment::now());
     }
 
-    /// The minutes without input before the vault locks; 0: never.
+    /// The minutes without input before the vault locks; 0: never. Those
+    /// set, or the policy's (#176) if they are fewer.
     pub fn idle_minutes(&self) -> u32 {
-        self.idle_minutes.load(Ordering::Relaxed)
+        crate::policy::in_force().vault_lock_minutes(self.idle_minutes.load(Ordering::Relaxed))
     }
 
     /// Whether the vault locks when the computer locks or goes to sleep.
@@ -209,9 +237,11 @@ impl VaultLocker {
         self.with_computer.store(on, Ordering::Relaxed);
     }
 
-    /// Whether the vault locks when the computer locks or goes to sleep.
+    /// Whether the vault locks when the computer locks or goes to sleep: as
+    /// set, and always where the policy says so (#176).
     pub fn locks_with_computer(&self) -> bool {
-        self.with_computer.load(Ordering::Relaxed)
+        crate::policy::in_force()
+            .vault_locks_with_computer(self.with_computer.load(Ordering::Relaxed))
     }
 
     /// The computer's session locked or the computer is going to sleep:

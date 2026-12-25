@@ -8,6 +8,7 @@ import {
   acceptLoginAddress,
   addressChangeText,
   hostLogin,
+  withheldText,
   type AddressChanges,
 } from "./credentials";
 import type { LoginPrompt } from "./session";
@@ -31,6 +32,8 @@ export async function loginToType(
       return {
         why: `The profile ${login.profile} is not set up on this computer.`,
       };
+    case "withheld":
+      return { why: withheldText(login) };
     case "moved":
       return {
         why: `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`,

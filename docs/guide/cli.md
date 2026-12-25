@@ -808,6 +808,7 @@ Policy of this computer: C:\Program Files\enodix policy\policy.yaml
   Update check          forbidden
   Session logs          required
   Log folder            D:\Session logs
+  Vault                 required
 ```
 
 Without a policy it says so, and which file it would be. The exit status is 0,
@@ -816,7 +817,8 @@ why. A setting this version does not know is listed, but is no reason for a 1.
 
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
 is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
-and `rule`, and with `value` where the rule is `set`: the folder or the server),
+and `rule`, and with `value` where the rule is `set`: the folder, the server or
+the minutes, as text),
 `not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
 `also_changeable_by`, with `"format": 1`.
 
@@ -827,6 +829,10 @@ setting it does not know included. It does not check who can change the file.
 The policy holds for every command. When something is wrong with it, each command
 says so on standard error, as a warning, and goes on; its output and its exit
 status stay the same.
+
+Where the policy requires the vault and it is off, no saved login is given out,
+used or saved, and the command says so. The vault is turned on in the app
+([The vault](policy.md#the-vault)).
 
 ## The environment it reads
 

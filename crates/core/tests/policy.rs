@@ -112,7 +112,10 @@ const BOTH: &str = "legacy_crypto: forbidden\nupdate_check: required\n";
 
 #[test]
 fn each_word_a_setting_can_have() {
-    use Setting::{LegacyCrypto, LogFolder, LogSyslog, SessionLogs, UpdateCheck};
+    use Setting::{
+        LegacyCrypto, LogFolder, LogSyslog, SessionLogs, UpdateCheck, Vault, VaultLockMinutes,
+        VaultLockWithComputer,
+    };
     let set = |value: &str| Some(Rule::Set(value.into()));
     let folder = if cfg!(windows) {
         r"D:\Session logs"
@@ -138,6 +141,20 @@ fn each_word_a_setting_can_have() {
             set("udp://192.0.2.7:1514"),
         ),
         ("log_syslog: allowed", LogSyslog, None),
+        ("vault: required", Vault, Some(Rule::Required)),
+        ("vault: allowed", Vault, None),
+        (
+            "vault_lock_minutes: 5 # or fewer",
+            VaultLockMinutes,
+            set("5"),
+        ),
+        ("vault_lock_minutes: '1440'", VaultLockMinutes, set("1440")),
+        ("vault_lock_minutes: allowed", VaultLockMinutes, None),
+        (
+            "vault_lock_with_computer: required",
+            VaultLockWithComputer,
+            Some(Rule::Required),
+        ),
         (
             "legacy_crypto: forbidden",
             LegacyCrypto,
@@ -276,6 +293,7 @@ fn a_wrong_value_counts_for_its_own_key_only() {
 fn a_value_that_is_none_is_not_applied() {
     let a_path = "(it can be: allowed, or a full path such as ";
     let a_server = "(it can be: allowed, or a server such as tls://logs.example.com:6514)";
+    let minutes = "(it can be: allowed, or a number of minutes from 1 to 1440, such as 15)";
     let unseen = "has a character in it that cannot be seen; write it without double quotes";
     for (value, setting, said) in [
         ("log_folder: Session logs", Setting::LogFolder, a_path),
@@ -292,6 +310,28 @@ fn a_value_that_is_none_is_not_applied() {
             a_server,
         ),
         ("log_syslog: 514", Setting::LogSyslog, a_server),
+        ("vault_lock_minutes: 0", Setting::VaultLockMinutes, minutes),
+        (
+            "vault_lock_minutes: 1441",
+            Setting::VaultLockMinutes,
+            minutes,
+        ),
+        ("vault_lock_minutes: -5", Setting::VaultLockMinutes, minutes),
+        (
+            "vault_lock_minutes: 1.5",
+            Setting::VaultLockMinutes,
+            minutes,
+        ),
+        (
+            "vault_lock_minutes: 15m",
+            Setting::VaultLockMinutes,
+            minutes,
+        ),
+        (
+            "vault_lock_minutes: true",
+            Setting::VaultLockMinutes,
+            minutes,
+        ),
     ] {
         let policy = Site::with(format!("update_check: required\n{value}\n")).policy();
         assert_eq!(policy.rule(setting), None, "{value}");
@@ -465,9 +505,11 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
         for &setting in Setting::ALL {
             let rule = match setting {
                 Setting::LegacyCrypto | Setting::UpdateCheck => Some(Rule::Forbidden),
-                Setting::SessionLogs => Some(Rule::Required),
-                // Nothing is known of where.
-                Setting::LogFolder | Setting::LogSyslog => None,
+                Setting::SessionLogs | Setting::Vault | Setting::VaultLockWithComputer => {
+                    Some(Rule::Required)
+                }
+                // Nothing is known of where, or how many.
+                Setting::LogFolder | Setting::LogSyslog | Setting::VaultLockMinutes => None,
             };
             assert_eq!(policy.rule(setting), rule, "{setting:?}");
         }
@@ -476,7 +518,10 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
         };
         assert!(
             notice.contains("cannot be read just now")
-                && notice.contains("everything it might forbid is off and every session is logged")
+                && notice.contains(
+                    "everything it might forbid is off, every session is logged and saved \
+                     logins are used from the vault only"
+                )
                 && notice.contains("(the policy: in use)"),
             "{notice}"
         );
@@ -1597,6 +1642,7 @@ fn the_controls_for_logs_are_locked() {
             value: HeldValue::Switch(true),
             overrides,
             note: note.into(),
+            at_most: None,
         };
         assert_eq!(policy.held_settings(&logging(on)), [expected], "{on:?}");
     }
@@ -1647,6 +1693,44 @@ fn the_controls_for_logs_are_locked() {
         (&"set".into(), &folder.into())
     );
     assert_eq!(shown(2)["value"], server);
+}
+
+/// And for the vault's locks: fewer minutes than the policy's are the user's
+/// to choose, more are not, nor is never.
+#[test]
+fn the_controls_for_the_vaults_locks_are_held() {
+    let policy = Policy::for_tests("vault_lock_minutes: 15\nvault_lock_with_computer: required\n");
+    for (minutes, holds, with_computer) in
+        [(0, 15, true), (60, 15, false), (15, 15, true), (5, 5, true)]
+    {
+        let chosen = Preferences {
+            vault_lock_minutes: minutes,
+            vault_lock_with_computer: with_computer,
+            ..Preferences::default()
+        };
+        let expected = [
+            Held {
+                field: "vaultLockMinutes",
+                setting: Setting::VaultLockMinutes,
+                value: HeldValue::Number(holds),
+                overrides: minutes != holds,
+                note: "Your organisation allows 15 minutes at most".into(),
+                at_most: Some(15),
+            },
+            Held {
+                field: "vaultLockWithComputer",
+                setting: Setting::VaultLockWithComputer,
+                value: HeldValue::Switch(true),
+                overrides: !with_computer,
+                note: "Set by your organisation".into(),
+                at_most: None,
+            },
+        ];
+        assert_eq!(policy.held_preferences(&chosen), expected, "{minutes}");
+    }
+    let preferences = serde_json::to_value(Preferences::default()).unwrap();
+    assert!(preferences.get("vaultLockMinutes").is_some());
+    assert!(preferences.get("vaultLockWithComputer").is_some());
 }
 
 // ---- Nothing forgotten ----

@@ -16,6 +16,8 @@
      * computer; null when it has none.
      */
     missingProfile: string | null;
+    /** What to say of a profile that is stored and not used now. */
+    withheld?: string;
     /**
      * Why the host's profile could not log in (its SSH agent did not
      * work), and the profile's username to start from.
@@ -31,6 +33,7 @@
     workspace,
     host,
     missingProfile,
+    withheld,
     fallback,
     onconnect,
     onprofile,
@@ -96,6 +99,9 @@
           password instead.
         </p>
       {/if}
+      {#if withheld}
+        <p class="notice" role="status" data-login-withheld>{withheld}</p>
+      {/if}
       <form onsubmit={submit}>
         <label>
           Username
@@ -125,7 +131,7 @@
           <button type="button" onclick={oncancel}>Cancel</button>
         </div>
       </form>
-      {#if missingProfile === null && !fallback}
+      {#if missingProfile === null && !fallback && !withheld}
         <p class="hint" data-credentials-hint>
           Asked at each connection: to keep a login, name a credential profile
           in the Credential profile setting of this host's details.

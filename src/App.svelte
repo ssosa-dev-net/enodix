@@ -182,6 +182,7 @@
   import {
     acceptLoginAddress,
     hostLogin,
+    withheldText,
     type AddressChange,
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
@@ -310,6 +311,8 @@
         /** The protocol the user chose; null: the host's own. */
         protocol: Protocol | null;
         missingProfile: string | null;
+        /** What to say of a profile that is stored and not used now. */
+        withheld?: string;
         /** Why the host's profile could not log in, and its username. */
         fallback?: { reason: string; username: string };
       }
@@ -2630,7 +2633,14 @@
     // The form takes the keyboard only where the user left it.
     askForKeys(mark);
     void showConnectView(
-      { kind: "prompt", workspace, host, protocol, missingProfile },
+      {
+        kind: "prompt",
+        workspace,
+        host,
+        protocol,
+        missingProfile,
+        withheld: login.kind === "withheld" ? withheldText(login) : undefined,
+      },
       false,
     );
     return true;
@@ -2760,9 +2770,11 @@
       return;
     }
     let username: string | null = null;
+    let withheld: string | undefined;
     try {
       const login = await hostLogin(workspace, host.id, "ssh");
       if (login.kind === "profile") username = login.username;
+      if (login.kind === "withheld") withheld = withheldText(login);
     } catch {
       // The profiles cannot be read: log in by hand.
     }
@@ -2773,6 +2785,7 @@
       host,
       protocol: "ssh",
       missingProfile: null,
+      withheld,
       fallback:
         username === null ? undefined : { reason: request.reason, username },
     });
@@ -3573,6 +3586,7 @@
                   {workspace}
                   {host}
                   missingProfile={view.missingProfile}
+                  withheld={view.withheld}
                   fallback={view.fallback}
                   oncancel={() => (view = { kind: "quick" })}
                   onconnect={(credentials) =>

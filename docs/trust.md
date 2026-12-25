@@ -28,9 +28,10 @@ name](#the-move-from-the-former-name).
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
   session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server you set for copies of the session logs. `enodix-cli run` and
-  `enodix-cli backup`, one of which a schedule runs, connect to that server
-  too.
+  syslog server that you, or your organisation's
+  [policy](guide/policy.md), set for copies of the session logs.
+  `enodix-cli run` and `enodix-cli backup`, one of which a schedule runs,
+  connect to that server too.
   A local shell is a program the app starts as you, in a pseudo terminal:
   it can do whatever you type, and nothing it does is seen or limited by
   the app. The app gives it only the workspace folder and the headless
@@ -276,6 +277,9 @@ those. If the app stops between writing the file and deleting the entries
 (a crash, a power cut), the copies left in Credential Manager are deleted
 the next time you unlock the vault. If turning it on fails, everything is as
 it was, at the next start too.
+Where an [administrator's policy](guide/policy.md#the-vault) requires the vault,
+the logins in Credential Manager are not used while it is off, only listed. The
+policy never sees or sets a master password.
 While that file exists the vault is the only store; turning the vault off
 moves everything back (an entry too large for Credential Manager, which
 holds 2,560 bytes per entry, is named before anything is moved).
@@ -1102,7 +1106,7 @@ with other text, at most 1024 bytes at once).
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
-| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while you have a **Syslog server** set in Preferences, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | The syslog server you typed (TLS, TCP or UDP), or the folder, which can be on a file server |
+| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while a **Syslog server** is set in Preferences or by your organisation's policy, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | That syslog server (TLS, TCP or UDP), or the folder, which can be on a file server |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -1115,8 +1119,10 @@ every connection it carries.
 
 ### Copies of the session logs
 
-Off until you set a folder or a syslog server in Preferences → Session logs.
-Only you can, on this computer: neither a workspace nor a job can name one.
+Off until you set a folder or a syslog server in Preferences → Session logs, or
+an administrator of this computer names a server in its
+[policy](guide/policy.md#the-settings) (`log_syslog`), which Preferences then
+shows. Neither a workspace nor a job can name one.
 What goes there is what the logs hold, secrets a device shows included, and the
 lines of their record. Those tell of job runs, a snippet's steps, pastes you
 confirmed, what scripts sent and approvals, also for a host whose **Logging** is
@@ -2114,8 +2120,9 @@ taken as its first and use the logins without asking.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, a
   script of yours sends it, or you set a folder on a file server or a syslog
-  server for copies of the session logs. The names and addresses of the hosts
-  you work on go there with them, in the lines of their record.
+  server for copies of the session logs, or your organisation's policy names
+  such a server or folder. The names and addresses of the hosts you work on go
+  there with them, in the lines of their record.
 - It opens no port reachable from the network unless you start the TFTP,
   SFTP or FTP server, and then only that server: the TFTP server's port on the
   address you chose and, for each transfer, a port the system picks on the
