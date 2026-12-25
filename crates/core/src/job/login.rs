@@ -23,7 +23,8 @@
 //! asks first ([`LoginBackupOutcome::Asking`], answered with
 //! [`LoginBackupGate::decide`]), showing what it would send, and sends
 //! nothing before the answer. Once it runs, it says so
-//! ([`LoginBackupOutcome::Started`]) before sending anything.
+//! ([`LoginBackupOutcome::Started`]) before sending anything. How it ended is
+//! in the record of the log folder ([`LoginBackupGate::with_record`]).
 //!
 //! [`SessionEvent::Backup`]: crate::session::SessionEvent::Backup
 
@@ -39,6 +40,7 @@ use super::{given, BackupWork, EnableSecret, HostWork, PlannedHost, DEFAULT_COMM
 use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, SaveOutcome, Shrunk};
 use crate::credentials::{HostLogin, Profiles};
+use crate::logging::{ActionRecord, Device, Entry, JobResult};
 use crate::platform::PlatformInUse;
 use crate::session::{
     login_needing_person, ConnectedSession, Passphrases, SessionId, SshTarget, WhenConnected,
@@ -151,6 +153,8 @@ pub enum LoginBackupDecision {
 #[derive(Clone, Default)]
 pub struct LoginBackupGate {
     approvals: Approvals,
+    /// Where the backups are recorded (#616).
+    record: ActionRecord,
     waiting: Arc<Mutex<HashMap<SessionId, oneshot::Sender<LoginBackupDecision>>>>,
     /// The logins of every backup planned through it that is still
     /// around, for [`Self::forget_logins`].
@@ -185,9 +189,17 @@ impl LoginBackupGate {
     pub fn new(approvals: Approvals) -> Self {
         Self {
             approvals,
+            record: ActionRecord::default(),
             waiting: Arc::default(),
             held: Arc::default(),
         }
+    }
+
+    /// The same, each backup planned through it told to `record` (#616).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        self.record = record;
+        self
     }
 
     /// Drops what every backup planned through it holds (#96: the vault
@@ -481,8 +493,7 @@ impl LoginBackup {
 
     /// Remembers that the user always backs up this host with this
     /// definition. A write that fails still runs this backup, and the next
-    /// connection asks again.
-    /// Keeps the user's "always"; what went wrong if it could not be kept.
+    /// connection asks again: what went wrong then.
     fn approve(&self) -> Result<(), String> {
         let approvals = self.gate.approvals();
         let kept = if self.platform.source.from_workspace() {
@@ -523,6 +534,8 @@ impl WhenConnected for LoginBackup {
                 match decision {
                     Some(LoginBackupDecision::Always) => {
                         if let Err(reason) = backup.approve() {
+                            let approvals = backup.gate.approvals();
+                            approvals.login_backup_given_once(&backup.key);
                             session.report_backup(LoginBackupOutcome::NotKept { reason });
                             allowed = Allowed::ThisOnce;
                         }
@@ -553,7 +566,10 @@ impl WhenConnected for LoginBackup {
             let masking = super::masking_of(&backup.host.work);
             let (store, workspace) = (backup.store.clone(), backup.workspace.clone());
             let approvals = backup.gate.approvals().clone();
-            let result = super::run::back_up_on_login(
+            let (record, key) = (backup.gate.record.clone(), backup.key.clone());
+            let started = chrono::Local::now();
+            let sent_digest = backup.host.sent_digest(false);
+            let (result, opened) = super::run::back_up_on_login(
                 session.manager(),
                 backup.host,
                 session.id(),
@@ -563,6 +579,19 @@ impl WhenConnected for LoginBackup {
                 (approvals, allowed),
             )
             .await;
+            let ended = super::results::result_of(&result.state).unwrap_or(JobResult::Failed);
+            record.keep(|by| Entry::LoginBackup {
+                by,
+                device: Device {
+                    workspace: Some(key.workspace),
+                    host: key.host,
+                    address: key.address,
+                    port: key.port,
+                },
+                result: ended,
+                started: started.to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                sent_digest: sent_digest.filter(|_| opened && ended != JobResult::NotTried),
+            });
             let outcome = match (result.backup, result.state) {
                 (Some(outcome), _) => outcome.into(),
                 (None, super::HostState::Failed { reason }) => {

@@ -691,6 +691,11 @@ impl Approvals {
             document.add(LOGIN_BACKUPS, &key)
         })
     }
+
+    /// The same for this once, as it could not be kept: only recorded.
+    pub(crate) fn login_backup_given_once(&self, key: &LoginBackupKey) {
+        self.file.given_once(ApprovalKind::LoginBackup, key);
+    }
 }
 
 /// A definition of a workspace's that is used because the user approved it,

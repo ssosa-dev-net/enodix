@@ -57,7 +57,7 @@ fn run(app: &TestApp) -> String {
 }
 
 /// What the record of `logs` says, once it has a line that `is_there`.
-fn lines_with(logs: &Path, is_there: impl Fn(&Value) -> bool) -> Vec<Value> {
+pub(super) fn lines_with(logs: &Path, is_there: impl Fn(&Value) -> bool) -> Vec<Value> {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let days = fs::read_dir(logs.join(RECORD_FOLDER));

@@ -63,6 +63,7 @@ use tokio::sync::watch;
 
 use super::browser::edit::{FileVersion, NO_LONGER_THERE};
 use super::failed_uploads::{Device, Verdict};
+use super::recorded::DeviceRecord;
 use super::scp::{checked, DeviceTime};
 use super::sftp::file_error;
 use super::verify::{verify_upload, Algorithm, Checked, UploadCheck, Verification};
@@ -152,6 +153,9 @@ pub struct Transfer {
     /// What a download does when something has its local name (#524):
     /// `None` replaces it, whatever it is.
     landing: Option<Landing>,
+    /// An upload of what the user saved in the editor, which the record of
+    /// the log folder tells apart (#616).
+    pub(super) edited: bool,
 }
 
 /// Where a download that replaces nothing without a yes goes (#524).
@@ -227,6 +231,7 @@ impl Transfer {
             source: None,
             expect: None,
             landing: None,
+            edited: false,
         }
     }
 
@@ -284,6 +289,12 @@ impl Transfer {
         self
     }
 
+    /// It is what the user saved in the editor ([`Transfer::edited`]).
+    pub(super) fn edited(mut self) -> Self {
+        self.edited = true;
+        self
+    }
+
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
@@ -301,6 +312,7 @@ impl Transfer {
             source: None,
             expect: None,
             landing: None,
+            edited: false,
         }
     }
 
@@ -822,6 +834,8 @@ impl Connect for Scp {
 #[derive(Clone)]
 pub struct Link {
     pub(super) inner: LinkInner,
+    /// Where the uploads that go over it are recorded, if they are (#616).
+    record: Option<Arc<DeviceRecord>>,
 }
 
 #[derive(Clone)]
@@ -840,29 +854,38 @@ pub(super) enum LinkInner {
 }
 
 impl Link {
+    fn over(inner: LinkInner) -> Self {
+        Self {
+            inner,
+            record: None,
+        }
+    }
+
+    /// The same link, each upload that goes over it told to `record` (#616).
+    pub(super) fn with_record(mut self, record: Arc<DeviceRecord>) -> Self {
+        self.record = Some(record);
+        self
+    }
+
     /// SFTP on a connection the caller keeps open (the Files tab's
     /// browser shares it).
     pub fn sftp(sftp: Sftp) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                _connection: None,
-                commands: None,
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            _connection: None,
+            commands: None,
+        })
     }
 
     /// SFTP on `connection`, which the caller keeps open and shares: an
     /// upload's check (#166) runs its command over it, as long as the
     /// caller holds it.
     pub fn sftp_on(sftp: Sftp, connection: &Arc<FileConnection>) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                _connection: None,
-                commands: Some(Arc::downgrade(connection)),
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            _connection: None,
+            commands: Some(Arc::downgrade(connection)),
+        })
     }
 
     /// SFTP on `connection`, which the link holds open too (#348): a Files
@@ -870,20 +893,16 @@ impl Link {
     /// only once the browser, the host's engine entry and every transfer
     /// running over it have all let go.
     pub(crate) fn sftp_held(sftp: Sftp, connection: Arc<FileConnection>) -> Self {
-        Self {
-            inner: LinkInner::Sftp {
-                sftp,
-                commands: Some(Arc::downgrade(&connection)),
-                _connection: Some(connection),
-            },
-        }
+        Self::over(LinkInner::Sftp {
+            sftp,
+            commands: Some(Arc::downgrade(&connection)),
+            _connection: Some(connection),
+        })
     }
 
     /// SCP, connecting for each transfer with `connect`.
     pub fn scp(connect: impl Connect) -> Self {
-        Self {
-            inner: LinkInner::Scp(Arc::new(connect)),
-        }
+        Self::over(LinkInner::Scp(Arc::new(connect)))
     }
 
     pub fn protocol(&self) -> Protocol {
@@ -964,13 +983,7 @@ impl From<Files> for Link {
         match files {
             Files::Sftp { connection, sftp } => {
                 let connection = Arc::new(connection);
-                Self {
-                    inner: LinkInner::Sftp {
-                        sftp,
-                        commands: Some(Arc::downgrade(&connection)),
-                        _connection: Some(connection),
-                    },
-                }
+                Self::sftp_held(sftp, connection)
             }
             Files::Scp(scp) => Self::scp(scp),
         }
@@ -1975,6 +1988,15 @@ impl Transfers {
                 partial: Partial::Unknown,
             });
             claims.release(queued.id);
+            if let Some(record) = &link.record {
+                // The host's id now, as below. Not recorded under the lock.
+                let under = {
+                    let mut state = engine.state.lock().unwrap();
+                    state.runs_under(queued.id).map(|(host, _)| host.clone())
+                };
+                let host = under.as_ref().unwrap_or(&host);
+                record.transferred(host, &queued.transfer, &outcome);
+            }
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
             let refused =

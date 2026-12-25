@@ -181,7 +181,7 @@ impl HostOrigin {
 
     /// The workspace's identity, as an approval to forward the agent is
     /// kept under: its id, else `path:` and its root.
-    pub(super) fn workspace_identity(&self) -> String {
+    pub(crate) fn workspace_identity(&self) -> String {
         match &self.workspace_id {
             Some(id) => id.clone(),
             None => format!("path:{}", self.workspace.display()),

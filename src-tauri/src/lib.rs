@@ -8180,7 +8180,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 });
             }
             app.manage(files::FileTabs {
-                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch),
+                browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch)
+                    .with_record(actions.clone()),
                 known_hosts,
             });
             app.manage(tabs);
@@ -8221,7 +8222,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let approvals = Approvals::in_data_folder(&data_folder).with_record(actions.clone());
             app.manage(Configs(
                 ConfigStore::new(folders.configs.clone()),
-                LoginBackupGate::new(approvals.clone()),
+                LoginBackupGate::new(approvals.clone()).with_record(actions.clone()),
             ));
             // Holds the running copy's lock on the data folders for the
             // app's life.

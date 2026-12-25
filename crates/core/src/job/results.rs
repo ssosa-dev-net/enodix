@@ -1541,7 +1541,7 @@ fn tell_ended(
 }
 
 /// What a host in `state` came to; `None` while it has not ended.
-fn result_of(state: &HostState) -> Option<JobResult> {
+pub(super) fn result_of(state: &HostState) -> Option<JobResult> {
     Some(match state {
         HostState::Done => JobResult::Done,
         HostState::AlreadyThere => JobResult::AlreadyThere,

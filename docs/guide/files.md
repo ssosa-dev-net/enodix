@@ -947,6 +947,9 @@ Which device platforms and versions this was tried on is in the
 - A file job's kept run holds the file's name, size and hashes and each
   host's outcome, as plain files beside the other job results. It does not
   hold the file.
+- What the Files tab changes on a device is in the record beside the session
+  logs: which file on which host, and how it ended, never what is in it
+  ([what is in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 - Host keys are checked as for a terminal. A job never trusts a key: a
   host whose key is not trusted yet fails until you connect to it once.
 

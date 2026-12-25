@@ -521,7 +521,7 @@ fn told_of_runs(check: &LogCheck) -> String {
     }
     if runs.actions > 0 {
         text.push_str(&format!(
-            "{} of snippet steps, pastes, scripts in sessions and approvals\n",
+            "{} of what else was done: snippet steps, pastes, scripts in sessions, files changed on devices, backups on login and approvals\n",
             match runs.actions {
                 1 => "1 entry".to_owned(),
                 n => format!("{n} entries"),

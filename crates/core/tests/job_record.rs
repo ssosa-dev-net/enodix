@@ -801,6 +801,47 @@ fn a_record_that_was_away_is_told_later_that_a_run_was_deleted() {
     assert_eq!(left.count(), 0);
 }
 
+/// A year is how long a note waits, not how long the record can be told: what
+/// it says is tried once more, and only goes if that does not get in.
+#[test]
+fn after_a_year_a_record_is_told_once_more_that_a_run_was_deleted() {
+    let place = site();
+    let (one, two) = (place.run("version 1\n"), place.run("version 1\n"));
+    let other = place.log_elsewhere();
+    let away = place.temp.path().join("away");
+    let runs = place.runs.root().join(place.id());
+    let left = || fs::read_dir(&runs).unwrap().count();
+    let year_old = |run: &str| {
+        let note = runs.join(format!(".deleted-{run}/deleted.json"));
+        let mut text: Value = serde_json::from_slice(&fs::read(&note).unwrap()).unwrap();
+        text["at"] = json!((chrono::Local::now() - chrono::Duration::days(400)).to_rfc3339());
+        fs::write(&note, text.to_string()).unwrap();
+    };
+    let delete_away = |run: &str| {
+        fs::rename(&place.logs, &away).unwrap();
+        place.runs.delete(place.id(), run).unwrap();
+        assert!(wait_until_recorded(&place.logs, LONG));
+        assert!(wait_until_recorded(&other, LONG));
+        year_old(run);
+    };
+
+    // It is back when the app starts after that time.
+    delete_away(&one);
+    fs::rename(&away, &place.logs).unwrap();
+    place.runs.tell_deleted();
+    let check = place.check();
+    let deleted = |check: &LogCheck| check.runs.deleted.len();
+    assert_eq!((check.passed, deleted(&check)), (true, 1), "{check:?}");
+    assert_eq!(left(), 1);
+
+    // It is gone for good.
+    delete_away(&two);
+    place.runs.tell_deleted();
+    assert!(wait_until_recorded(&place.logs, LONG));
+    assert!(!place.logs.exists(), "a record was begun");
+    assert_eq!(left(), 0);
+}
+
 /// Two runs can have one name, the second they began in: the clock was set
 /// back, or the first was deleted right away.
 #[test]

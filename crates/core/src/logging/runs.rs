@@ -238,7 +238,10 @@ impl Runs {
                 };
                 run.deleted.get_or_insert(deleted);
             }
-            Entry::Action { .. } | Entry::Approval { .. } => self.actions += 1,
+            Entry::Action { .. }
+            | Entry::Approval { .. }
+            | Entry::LoginBackup { .. }
+            | Entry::FileChange { .. } => self.actions += 1,
             _ => {}
         }
         Ok(())

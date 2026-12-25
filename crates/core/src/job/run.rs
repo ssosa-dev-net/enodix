@@ -980,7 +980,8 @@ pub(super) enum Allowed {
 /// Backs `host` up over a second channel on the connected session `of`
 /// (or, if the device refuses one and the host has a target, a second
 /// connection); keeps the configuration in `configs`' store under its
-/// workspace id. Asks nothing, as a job; reports no events.
+/// workspace id. Asks nothing, as a job; reports no events. Also whether it came
+/// to where the first line is sent.
 pub(super) async fn back_up_on_login(
     manager: &SessionManager,
     host: PlannedHost,
@@ -989,7 +990,7 @@ pub(super) async fn back_up_on_login(
     command_timeout: Duration,
     logins_as_of: u64,
     (approvals, allowed): (Approvals, Allowed),
-) -> HostResult {
+) -> (HostResult, bool) {
     let options = JobOptions {
         command_timeout,
         approvals,
@@ -1004,13 +1005,15 @@ pub(super) async fn back_up_on_login(
     runner.allowed = allowed;
     let mut host = host;
     if let Err(failure) = host.work.read_secrets().await {
-        return runner.finish(host, None, failed(failure.to_string())).await;
+        let state = failed(failure.to_string());
+        return (runner.finish(host, None, state).await, false);
     }
     let mut session = None;
     let state = runner
         .drive(&host, &mut session, Open::Channel { of })
         .await;
-    runner.finish(host, session, state).await
+    let opened = runner.session.is_some();
+    (runner.finish(host, session, state).await, opened)
 }
 
 impl HostRunner {

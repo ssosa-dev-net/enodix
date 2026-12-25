@@ -46,6 +46,7 @@ pub use folder::{
 pub use permissions::Permissions;
 pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
 
+use super::recorded::{Change, DeviceRecord};
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
     Connect, ConnectFailure, Connecting, Direction, Hashes, Link, Outcome, Partial, Presence,
@@ -56,6 +57,7 @@ use super::verify::{ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
+use crate::logging::{ActionRecord, FileChangeKind};
 use crate::platform::PlatformDefinition;
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
 use crate::session::kept_login::KeptLogin;
@@ -179,6 +181,58 @@ enum Command {
 struct Browser {
     sftp: Sftp,
     connection: Arc<FileConnection>,
+    host: HostName,
+    record: Arc<DeviceRecord>,
+}
+
+/// What changes the device over SFTP, but for transfers: only through these, so
+/// that each is recorded (#616).
+impl Browser {
+    /// Makes the folder `path`.
+    async fn make_folder(&self, path: &str) -> Result<(), FileError> {
+        let change = Change::of(FileChangeKind::NewFolder, path);
+        self.recorded(&change, self.sftp.make_folder(path).await)
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
+        let change = Change::renamed(from, to);
+        self.recorded(&change, self.sftp.rename(from, to).await)
+    }
+
+    /// Deletes the empty folder `path`.
+    async fn delete_folder(&self, path: &str) -> Result<(), FileError> {
+        let change = Change::of(FileChangeKind::Delete, path);
+        self.recorded(&change, self.sftp.delete_folder(path).await)
+    }
+
+    /// Deletes the file or link at `path`, and the note that the file's upload
+    /// failed its check (#522), which `link` keeps. A note is of the file a link
+    /// leads to, which stays when the link goes, and so does its note.
+    async fn delete_file(&self, link: &Link, path: &str) -> Result<(), FileError> {
+        // Read first: a device may not say the path of a file that is gone.
+        let mut note = link.upload_note(path).await.ok().flatten();
+        if note.is_some()
+            && !matches!(self.sftp.lstat(path).await, Ok(entry) if entry.kind == EntryKind::File)
+        {
+            note = None;
+        }
+        let change = Change::of(FileChangeKind::Delete, path);
+        self.recorded(&change, self.sftp.delete_file(path).await)?;
+        if let Some(note) = note {
+            link.forget_upload(&note.path).await;
+        }
+        Ok(())
+    }
+
+    async fn set_mode(&self, path: &str, mode: u32) -> Result<(), FileError> {
+        let change = Change::permissions(path, mode);
+        self.recorded(&change, self.sftp.set_mode(path, mode).await)
+    }
+
+    fn recorded(&self, change: &Change, answer: Result<(), FileError>) -> Result<(), FileError> {
+        self.record.answered(&self.host.get(), change, &answer);
+        answer
+    }
 }
 
 /// What a browser has once logged in: SFTP (listing and transfers), or
@@ -510,6 +564,8 @@ pub struct FileBrowsers {
     /// Where the editor's scratch folders go (#359): the app's private
     /// data folder; the system's temporary folder when none was given.
     scratch: Option<PathBuf>,
+    /// Where what is changed on the devices is recorded (#616).
+    record: ActionRecord,
 }
 
 impl FileBrowsers {
@@ -527,6 +583,14 @@ impl FileBrowsers {
             scratch: Some(folder),
             ..Self::default()
         }
+    }
+
+    /// The same, what each browser opened from then on changes on its device
+    /// told to `record` (#616).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        self.record = record;
+        self
     }
 
     fn slots(&self) -> MutexGuard<'_, HashMap<BrowserId, Slot>> {
@@ -622,6 +686,7 @@ impl FileBrowsers {
             moves,
             typed: KeptLogin::default(),
             note: None,
+            workspace: None,
             as_of,
         };
         self.start(host, login, known_hosts, settings)
@@ -651,6 +716,7 @@ impl FileBrowsers {
         let host = session.origin.host().clone();
         let login = Login {
             target,
+            workspace: Some(session.origin.workspace_identity()),
             moves: session.origin.address_moves().to_vec(),
             typed: KeptLogin::of(session.origin),
             note: session.note,
@@ -761,8 +827,15 @@ impl FileBrowsers {
             moves,
             typed,
             note,
+            workspace,
             as_of,
         } = login;
+        let record = Arc::new(DeviceRecord {
+            record: self.record.clone(),
+            workspace,
+            address: target.host.clone(),
+            port: target.port,
+        });
         let id = BrowserId(self.next.fetch_add(1, Ordering::Relaxed) + 1);
         let host = HostName::new(host);
         let (events_tx, events) = mpsc::unbounded_channel();
@@ -791,6 +864,7 @@ impl FileBrowsers {
                 platform: settings.platform.cloned(),
                 asking: asking.clone(),
                 typed: typed.clone(),
+                record,
             },
             events_tx,
             commands,
@@ -1574,7 +1648,6 @@ impl FileBrowsers {
         let to = checked_name(to)?;
         let browser = self.browser(id)?;
         browser
-            .sftp
             .rename(&join_path(folder, from), &join_path(folder, to))
             .await?;
         Ok(listing(&browser.sftp, folder).await?)
@@ -1592,10 +1665,10 @@ impl FileBrowsers {
         let browser = self.browser(id)?;
         let path = join_path(folder, name);
         match kind {
-            EntryKind::Folder => browser.sftp.delete_folder(&path).await?,
+            EntryKind::Folder => browser.delete_folder(&path).await?,
             _ => {
                 let (_, link) = self.link(id)?;
-                delete_file(&link, &browser.sftp, &path).await?;
+                browser.delete_file(&link, &path).await?;
             }
         }
         Ok(listing(&browser.sftp, folder).await?)
@@ -1610,27 +1683,9 @@ impl FileBrowsers {
     ) -> Result<Listing, BrowseError> {
         let name = checked_name(name)?;
         let browser = self.browser(id)?;
-        browser.sftp.make_folder(&join_path(folder, name)).await?;
+        browser.make_folder(&join_path(folder, name)).await?;
         Ok(listing(&browser.sftp, folder).await?)
     }
-}
-
-/// Deletes the file or link at `path` on the device, and the note that the
-/// file's upload failed its check (#522). A note is of the file a link leads
-/// to, which stays when the link goes, and so does its note.
-async fn delete_file(link: &Link, sftp: &Sftp, path: &str) -> Result<(), FileError> {
-    // Read first: a device may not say the path of a file that is gone.
-    let mut note = link.upload_note(path).await.ok().flatten();
-    if note.is_some()
-        && !matches!(sftp.lstat(path).await, Ok(entry) if entry.kind == EntryKind::File)
-    {
-        note = None;
-    }
-    sftp.delete_file(path).await?;
-    if let Some(note) = note {
-        link.forget_upload(&note.path).await;
-    }
-    Ok(())
 }
 
 /// Takes the browser `id` off `slots`, to close it. The login kept to
@@ -1650,6 +1705,8 @@ struct Login {
     typed: KeptLogin,
     /// What the user is told about the login first.
     note: Option<String>,
+    /// The identity of its host's workspace, if it is a workspace's.
+    workspace: Option<String>,
     /// [`FileBrowsers::locks`] when it was worked out.
     as_of: u64,
 }
@@ -1672,6 +1729,7 @@ struct Run {
     /// Ends its login's waits for the user at a lock (#355).
     lock_gate: Option<LockGate>,
     typed: KeptLogin,
+    record: Arc<DeviceRecord>,
 }
 
 /// Why the transfers of a browser without SFTP connect no more once a
@@ -1710,6 +1768,7 @@ async fn run(
         as_of,
         lock_gate,
         typed,
+        record,
     } = run;
     let locked = || locks.load(Ordering::SeqCst) != as_of;
     let send = |event| {
@@ -1791,7 +1850,8 @@ async fn run(
                 sends_typed: AtomicBool::new(typed.is_kept()),
                 typed: typed.clone(),
                 refused: AtomicBool::new(false),
-            });
+            })
+            .with_record(record);
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
             transfers.connect(&host.lock(), link.clone());
             send(BrowserEvent::TransferOnly {
@@ -1836,8 +1896,13 @@ async fn run(
     let connection = Arc::new(connection);
     // The link holds the connection too (#348): transfers running over it,
     // whichever window added them, outlive this browser.
-    let link = Link::sftp_held(sftp.clone(), connection.clone());
-    let browser = Arc::new(Browser { sftp, connection });
+    let link = Link::sftp_held(sftp.clone(), connection.clone()).with_record(record.clone());
+    let browser = Arc::new(Browser {
+        sftp,
+        connection,
+        host: host.clone(),
+        record,
+    });
     *open.lock().unwrap_or_else(|e| e.into_inner()) = Reach {
         browser: Some(browser.clone()),
         link: Some(link.clone()),

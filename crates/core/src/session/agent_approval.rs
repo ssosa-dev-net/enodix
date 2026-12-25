@@ -126,6 +126,13 @@ impl AgentApprovals {
     pub(crate) fn file(&self) -> &ApprovalFile {
         self.kept.file()
     }
+
+    /// The user forwards the agent for `key` in this tab only: recorded, kept
+    /// nowhere.
+    fn given_once(&self, key: &AgentForwardingKey) {
+        let kind = ApprovalKind::AgentForwarding;
+        self.kept.file().given_once(kind, key);
+    }
 }
 
 /// The list the keys are in, in either file of forwarding approvals.
@@ -266,6 +273,9 @@ impl Gate {
                 true
             }
         };
+        if forward {
+            self.approvals.given_once(&self.key);
+        }
         *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(TabAnswer {
             key: self.key,
             forward,
