@@ -450,15 +450,27 @@ impl SshConfig {
         (names, unreached)
     }
 
-    /// The lines that apply to `name`, in the order `ssh` reads them.
-    fn lines_for(&self, name: &str) -> Vec<&Line> {
-        let mut lines = Vec::new();
-        for block in &self.blocks {
-            if block_applies(block, name) {
-                lines.extend(&block.lines);
+    /// Its blocks by the names they give outright, to look up what applies to
+    /// each of many names.
+    fn by_name(&self) -> BlocksByName<'_> {
+        let mut plain: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut others = Vec::new();
+        for (at, block) in self.blocks.iter().enumerate() {
+            match &block.applies {
+                Applies::Host(patterns) if patterns.wild.taken.is_empty() => {
+                    for name in &patterns.plain.taken {
+                        plain.entry(name).or_default().push(at);
+                    }
+                }
+                Applies::All | Applies::Host(_) => others.push(at),
+                Applies::Match => {}
             }
         }
-        lines
+        BlocksByName {
+            blocks: &self.blocks,
+            plain,
+            others,
+        }
     }
 
     /// `text` as the report shows an entry of `line`'s file: the name of
@@ -664,6 +676,32 @@ fn seconds(written: &str) -> Option<u32> {
         if rest.is_empty() {
             return Some(total);
         }
+    }
+}
+
+/// The blocks of an [`SshConfig`]. Looking at every block for every name
+/// would take the square of their number (#655).
+struct BlocksByName<'a> {
+    blocks: &'a [Block],
+    /// The places in `blocks` of those without a wildcard, by each name they
+    /// take, in lower case.
+    plain: HashMap<&'a str, Vec<usize>>,
+    /// The places of the others that may take a name.
+    others: Vec<usize>,
+}
+
+impl<'a> BlocksByName<'a> {
+    /// The lines that apply to `name`, in the order `ssh` reads them.
+    fn lines_for(&self, name: &str) -> Vec<&'a Line> {
+        let named = self.plain.get(name.to_lowercase().as_str());
+        let mut places: Vec<usize> = named.into_iter().flatten().copied().collect();
+        places.extend(&self.others);
+        places.sort_unstable();
+        let blocks = places.into_iter().map(|at| &self.blocks[at]);
+        blocks
+            .filter(|block| block_applies(block, name))
+            .flat_map(|block| &block.lines)
+            .collect()
     }
 }
 
@@ -929,6 +967,7 @@ impl SettleEntry for SshConfigPreviewHost {
 
 /// What `plan` collects while it resolves the hops.
 struct Hops<'a> {
+    blocks: &'a BlocksByName<'a>,
     /// The entries by lower-case name.
     ids: HashMap<String, usize>,
     /// The names of the file that failed.
@@ -1026,10 +1065,12 @@ impl SshConfigImport {
     fn plan(&self, workspace: &Workspace) -> SshConfigPreview {
         let target = self.target.as_str();
         let config = &self.config;
+        let blocks = config.by_name();
         let existing = existing_hosts(workspace, target);
         let mut skipped = self.skipped_keywords();
         let mut hosts: Vec<SshConfigPreviewHost> = Vec::new();
         let mut state = Hops {
+            blocks: &blocks,
             ids: HashMap::new(),
             failed: HashSet::new(),
             proxies: Vec::new(),
@@ -1041,7 +1082,7 @@ impl SshConfigImport {
         skipped.extend(unreached);
         for (name, line, file) in names {
             let file = (file != 0).then(|| config.files[file].clone());
-            let lines = config.lines_for(&name);
+            let lines = blocks.lines_for(&name);
             let preview = |outcome, host, username, login| SshConfigPreviewHost {
                 line: Some(line),
                 file: file.clone(),
@@ -1246,7 +1287,7 @@ impl SshConfigImport {
         if !state.bases.contains_key(&key) {
             // Not a Host of the file: ssh still applies the global lines and
             // the wildcard blocks that match the hop's name.
-            let lines = self.config.lines_for(&hop.host);
+            let lines = state.blocks.lines_for(&hop.host);
             let values = self
                 .host_values(&hop.host, &lines, skipped)
                 .map_err(|reason| format!("{} cannot be made a host: {reason}", hop.host))?;
