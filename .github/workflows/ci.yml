@@ -253,6 +253,8 @@ jobs:
       - name: Gather what the test runs
         shell: bash
         run: |
+          # The cache can bring back the folder of an earlier run.
+          rm -rf target/smoke-app
           mkdir -p target/smoke-app
           cp target/release/enodix.exe target/release/enodix-cli.exe target/smoke-app/
           cp -r target/release/python target/smoke-app/python
