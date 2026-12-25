@@ -75,8 +75,8 @@
   import PermissionsDialog from "./PermissionsDialog.svelte";
   import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
-  import { giveToView } from "./keys";
-  import { focusUncovered } from "./overWindow";
+  import { giveToView, keysNow } from "./keys";
+  import { anyOver, focusUncovered, overTab } from "./overWindow";
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
   import WaitsFor from "./WaitsFor.svelte";
@@ -686,7 +686,17 @@
       error = String(reason);
     } finally {
       busy = false;
+      void tick().then(keysAfter);
     }
+  }
+
+  /** The buttons were off while an action ran, so that the one its form was
+   * opened with could not have the keyboard back; its row may be gone. */
+  function keysAfter() {
+    const slot = pathInput?.closest<HTMLElement>(".slot");
+    if (anyOver() || (slot && !("viewActive" in slot.dataset))) return;
+    keysNow().giveBack();
+    giveToView(pathInput);
   }
 
   function go(to: string) {
@@ -2254,6 +2264,7 @@
     {@const current = naming}
     <div
       class="backdrop"
+      use:overTab
       role="dialog"
       tabindex="-1"
       aria-label={current.entry ? `Rename ${current.entry.name}` : "New folder"}
@@ -2298,6 +2309,7 @@
     {@const question = confirming}
     <div
       class="backdrop"
+      use:overTab
       role="dialog"
       tabindex="-1"
       aria-labelledby="files-confirm-title"
@@ -2350,6 +2362,7 @@
     {@const asksProduction = question.kind === "upload" && production}
     <div
       class="backdrop"
+      use:overTab
       role="dialog"
       tabindex="-1"
       aria-labelledby="files-transfer-title"

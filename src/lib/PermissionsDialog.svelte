@@ -10,7 +10,7 @@
     setFilePermissions,
     type Permissions,
   } from "./files";
-  import { focusUncovered } from "./overWindow";
+  import { focusUncovered, overTab } from "./overWindow";
 
   interface Props {
     id: number;
@@ -123,6 +123,7 @@
 
 <div
   class="backdrop"
+  use:overTab
   role="dialog"
   tabindex="-1"
   aria-labelledby="files-permissions-title"

@@ -70,6 +70,24 @@ export function focusUncovered(
   if (element && !covered(element)) element.focus(options);
 }
 
+/** For a form or question over one tab, which draws and closes it itself: as
+ * it closes, the keyboard goes back to what had it, or to the card that lay
+ * under it in the tab (a login a device asked for meanwhile). */
+export const overTab: Action<HTMLElement> = () => {
+  // Before it takes the focus itself, a moment after it appears.
+  const keys = keysNow();
+  return {
+    destroy() {
+      held = true;
+      // For the question that may open in its place.
+      keys.leave();
+      queueMicrotask(() => {
+        if (!anyOver()) keys.giveBack();
+      });
+    },
+  };
+};
+
 /** For a dialog or question over the window; `onescape` is what Escape does.
  * null: it is not over the window this time, and nothing is done. */
 export const overWindow: Action<HTMLElement, (() => void) | null> = (
