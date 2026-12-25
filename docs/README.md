@@ -43,3 +43,7 @@ who changes the code, the others are for maintainers:
 - [Linux checks](dev/linux.md): how the Linux packages are built and checked.
 - [Making a release](dev/releasing.md): what a release contains, the
   updater key and publishing with GitHub Actions.
+- [Signed Linux packages, and the apt and dnf repositories](dev/linux-repositories.md):
+  how to turn them on, and what to do when the key is lost.
+- [For an outside security reviewer](dev/security-review.md): who is trusted
+  with what, where to look first, and what is known already.

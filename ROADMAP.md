@@ -21,17 +21,18 @@ planned. What each release added is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Next
 
-- **Scripting a live session from Python**
-  ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)): a script
-  outside the app sends to, waits on and reads a tab you have already logged
-  in to, once you grant it that session.
 - **An update checked end to end with the real key:** the Sandbox check
   covers the update path with a test key
   ([#88](https://github.com/ssosa-dev-net/enodix/issues/88)); a signed
   release updating itself is still checked by hand at each release.
-- **An independent security review.** An internal review was done in
-  November 2026 and its findings fixed; nobody outside the project has
-  reviewed the code yet.
+- **An independent security review**
+  ([#77](https://github.com/ssosa-dev-net/enodix/issues/77)). The project has
+  reviewed itself, last in December 2026; nobody outside it has reviewed the
+  code yet. [What a reviewer needs](docs/dev/security-review.md) is written down.
+- **Signed Linux packages, and apt and dnf repositories**
+  ([#174](https://github.com/ssosa-dev-net/enodix/issues/174)): built and tried
+  with a throwaway key; they start with the first release after the project's
+  own key exists ([how](docs/dev/linux-repositories.md)).
 
 ## Not verified yet
 
@@ -59,8 +60,9 @@ These need hardware, devices or setups the project does not have.
 
 ## Later, undated
 
-- Dragging tabs out of a window and between windows; remembering session
-  windows across restarts.
+- Dragging tabs out of a window and between windows
+  ([#209](https://github.com/ssosa-dev-net/enodix/issues/209)); a tab's menu
+  moves it already.
 - Checking TLS certificates for ports a script reaches through a tunnel.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
 - A topology map from LLDP and CDP neighbours.
@@ -86,7 +88,8 @@ These need hardware, devices or setups the project does not have.
 - Hosted sync, accounts or any cloud service.
 - Embedded web consoles or stored web logins.
 - An embedded Python interpreter: the app does not run Python inside itself.
-  A script outside the app driving a live session is planned
+  Your own Python runs the scripts, and one that runs as a job can drive a
+  session you have open, once you let it
   ([#161](https://github.com/ssosa-dev-net/enodix/issues/161)).
 - Encrypting session logs, job results or config backups: left to the
   disk's own encryption
