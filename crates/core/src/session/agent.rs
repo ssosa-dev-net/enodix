@@ -20,6 +20,10 @@ const SSH_AUTH_SOCK: &str = "SSH_AUTH_SOCK";
 /// How long an agent may take to answer when asked for its keys.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The same while a device waits for the forwarded agent: the session's
+/// connection stands still meanwhile.
+const FORWARD_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(super) type Client = AgentClient<Box<dyn AgentStream + Send + Unpin>>;
 
 /// A key an agent holds, or an OpenSSH certificate of one.
@@ -88,6 +92,8 @@ impl Held {
 
 /// A running agent and the keys it holds.
 pub(super) struct Agent {
+    /// This agent alone, where [`SshAgent::System`] may name several.
+    pub which: SshAgent,
     pub client: Client,
     /// In the agent's order, certificates among them.
     pub keys: Vec<Held>,
@@ -297,6 +303,14 @@ impl fmt::Display for Endpoint {
 }
 
 impl Endpoint {
+    /// This agent and no other, as a target names it.
+    fn alone(&self) -> SshAgent {
+        match self {
+            Self::Socket(path) => SshAgent::At(path.clone()),
+            Self::Pageant => SshAgent::Pageant,
+        }
+    }
+
     /// Connects and lists the keys; the error says what went wrong.
     async fn open(&self) -> Result<Agent, String> {
         let mut client = match self {
@@ -328,18 +342,38 @@ impl Endpoint {
                 },
             })
             .collect();
-        Ok(Agent { client, keys })
+        Ok(Agent {
+            which: self.alone(),
+            client,
+            keys,
+        })
     }
 }
 
-/// A connection to the first agent of `which` that answers, as a byte
-/// stream: what a forwarded agent channel is joined to.
+/// A connection to the agent `which` names, as a byte stream: what a
+/// forwarded agent channel is joined to. Where it names several, the first
+/// that holds a key: the Windows OpenSSH agent may run with none while the
+/// keys are in Pageant (#543). When none holds one, the first that answers.
 pub(super) async fn connect_stream(
     which: &SshAgent,
     _allowed: AgentForwarding,
 ) -> Result<Box<dyn AgentStream + Send + Unpin>, AgentError> {
+    let mut endpoints = endpoints(which);
+    if endpoints.len() > 1 {
+        let mut with_a_key = None;
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let listed = tokio::time::timeout(FORWARD_LIST_TIMEOUT, endpoint.open()).await;
+            if matches!(listed, Ok(Ok(agent)) if !agent.keys.is_empty()) {
+                with_a_key = Some(index);
+                break;
+            }
+        }
+        if let Some(index) = with_a_key {
+            endpoints.swap(0, index);
+        }
+    }
     let mut problems = Vec::new();
-    for endpoint in endpoints(which) {
+    for endpoint in endpoints {
         let connected = match &endpoint {
             Endpoint::Socket(path) => connect_socket(path).await,
             Endpoint::Pageant => connect_pageant().await,

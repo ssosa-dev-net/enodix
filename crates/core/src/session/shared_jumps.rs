@@ -530,6 +530,9 @@ pub(super) struct Identity {
     pub valid_until: Option<u64>,
     /// It is an RSA key that signed the login with SHA-1 (#497).
     pub signed_with_sha1: bool,
+    /// The agent that holds the key, if one signed the login: this one
+    /// alone, where the target may name several (#543).
+    pub agent: Option<SshAgent>,
 }
 
 impl Identity {
@@ -538,6 +541,7 @@ impl Identity {
             key,
             valid_until: None,
             signed_with_sha1: false,
+            agent: None,
         }
     }
 
@@ -552,6 +556,7 @@ impl Identity {
             key: PublicKey::from(certificate.public_key().clone()),
             valid_until: Some(certificate.valid_before()),
             signed_with_sha1: false,
+            agent: None,
         }
     }
 }
