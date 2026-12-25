@@ -213,6 +213,7 @@ export const AREAS = [
     name: "highlighting",
     group: "terminals",
     start: "session",
+    needs: ["terminalComforts"],
     run: highlighting,
   },
   { name: "snippets", group: "terminals", start: "session", run: snippets },
@@ -295,7 +296,13 @@ export const AREAS = [
     start: "session",
     run: sshConfigImport,
   },
-  { name: "nornirImport", group: "jobs", start: "session", run: nornirImport },
+  {
+    name: "nornirImport",
+    group: "jobs",
+    start: "session",
+    needs: ["csvImport"],
+    run: nornirImport,
+  },
   {
     name: "ansibleImport",
     group: "jobs",
