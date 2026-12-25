@@ -20,7 +20,7 @@
 <LoginServerPanel
   marker="sftp"
   name="SFTP"
-  lead="Serves one folder to devices that copy files over SFTP (an image, a config), until you stop it or its time is up. Each start makes a new user name, password and host keys, shown here once it listens. Only file transfer is served: no shell, no command, no forwarding. It opens a port on the network: Windows may ask whether to let this app use it."
+  lead="Serves one folder to devices that copy files over SFTP (an image, a config), until you stop it or its time is up. Each start makes a new user name, password and host keys, shown here once it listens. Only file transfer is served: no shell, no command, no forwarding. It opens a port on the network. The firewall of this computer may ask whether to let the app use it, or must be told to."
   last={sftp.status}
   follow={followSftp}
   refresh={refreshSftp}

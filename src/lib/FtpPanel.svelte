@@ -20,7 +20,7 @@
 <LoginServerPanel
   marker="ftp"
   name="FTP"
-  lead="Serves one folder to old devices that copy files only over FTP (an image, a config), until you stop it or its time is up. Each start makes a new user name and password, shown here once it listens; there is no anonymous login. It opens a port on the network, and one more for each passive transfer: Windows may ask whether to let this app use it."
+  lead="Serves one folder to old devices that copy files only over FTP (an image, a config), until you stop it or its time is up. Each start makes a new user name and password, shown here once it listens; there is no anonymous login. It opens a port on the network, and one more for each passive transfer. The firewall of this computer may ask whether to let the app use it, or must be told to."
   warning="FTP is not encrypted: anyone on the network path can read the user name, the password and the files. If the device can copy over SFTP, use the SFTP server."
   last={ftp.status}
   follow={followFtp}
