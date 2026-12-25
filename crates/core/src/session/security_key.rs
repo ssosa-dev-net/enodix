@@ -607,7 +607,7 @@ mod tests {
             automatic: false,
             jumps: JumpAccess::for_plan(),
             attended: true,
-            warned: std::collections::BTreeSet::new(),
+            warned: Arc::default(),
         };
         let mut signer = KeySigner {
             authenticator: Arc::new(Untouched(Arc::clone(&given_up))),

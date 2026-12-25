@@ -24,7 +24,7 @@ use russh::keys::{load_secret_key, Algorithm, PrivateKey};
 use russh::{kex, Preferred};
 use support::agent::TestAgent;
 use support::jobs::{approved, folder, run, snippet, Lab};
-use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
+use support::telnet::{TestTelnetServer, ENABLE_SECRET, USERNAME_PROMPT};
 use support::{
     known_hosts, manager, rsa_client_key, rsa_stranger_key, TestSshServer, PROMPT, USERNAME, WAIT,
 };
@@ -308,6 +308,44 @@ async fn a_job_logs_in_too_and_its_result_says_it() {
     let kept = runs.run(&lab.id(), recorder.id()).unwrap();
     assert_eq!(kept.hosts[0].state, HostState::Done);
     assert_eq!(kept.hosts[0].login_warnings, result.login_warnings);
+}
+
+/// Its own login to the device is telnet's; that to the jump host is not.
+#[tokio::test]
+async fn so_does_that_of_a_job_on_a_telnet_host_behind_a_jump_host() {
+    let bastion = server_without_sha2().await;
+    let device = TestTelnetServer::start().await;
+    let lab = Lab::new(&[
+        (
+            "bastion.yaml",
+            support::jobs::host(&bastion, "ios", "credential_profile: rsa\n"),
+        ),
+        (
+            "Site/r1.yaml",
+            support::jobs::host_at(
+                device.port(),
+                "ios",
+                "protocol: telnet\nanswer_login: true\njump_host: bastion.yaml\n",
+            ),
+        ),
+        ("_snippets.yaml", "Size: size\n".into()),
+    ]);
+    lab.put(rsa_profile());
+    lab.put(support::jobs::profile("lab", USERNAME).with_enable_secret(ENABLE_SECRET));
+
+    let plan = lab.plan(&folder("Site"), &snippet("Size"));
+    let options = approved(&plan);
+    let ran = run(&manager(), plan, options, Duration::from_secs(30)).await;
+
+    let result = ran.result("Site/r1.yaml");
+    assert_eq!(result.state, HostState::Done, "{}", result.output);
+    let [warning] = result.login_warnings.as_slice() else {
+        panic!("{:?}", result.login_warnings);
+    };
+    assert!(
+        warning.starts_with(&format!("the jump host bastion.yaml {WARNING}")),
+        "{warning}"
+    );
 }
 
 #[tokio::test]

@@ -695,7 +695,9 @@ impl NegotiatedAlgorithms {
             }
         };
         let server = match &self.jump_host {
-            Some(name) => format!("the jump host {name}"),
+            // It is shown in terminals, which a shared workspace's file name
+            // must not drive.
+            Some(name) => format!("the jump host {}", name.replace(char::is_control, " ")),
             None => "this device".to_owned(),
         };
         Some(format!(

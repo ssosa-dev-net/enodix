@@ -59,8 +59,8 @@ ones they are:
 - A session says so in its terminal while it connects, naming the device or
   the jump host, and in its log. A telnet or raw TCP session does so for its
   jump hosts. The **Files** and **Port forwards** tabs say it too.
-- The **Legacy crypto** marker of an SSH session shows also with the switch
-  off, and lists `ssh-rsa (login key's signature)`.
+- The **Legacy crypto** marker shows also with the switch off, and lists
+  `ssh-rsa (login key's signature)`.
 - A **job** names the hosts above its results once it has ended, and so does
   its kept run, also one that a schedule started; `enodix-cli run` and
   `enodix-cli backup` print it below their summary. The hosts count as done as
@@ -68,6 +68,10 @@ ones they are:
 - The **tunnels of a script** name the jump host where the script's warnings
   go. Whether the script's own login to a device uses SHA-1, enodix cannot
   tell.
+
+A job or a tunnel names a jump host only once it has got past it: if the next
+jump host or the device cannot be reached, or refuses an SSH login, only that
+reason is given.
 
 Nothing is said when the switch is on, except in the marker's list. The back
 up on login says nothing of its own, because its session does.

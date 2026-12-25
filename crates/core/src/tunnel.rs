@@ -72,8 +72,8 @@ use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::session::{
     open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
-    JumpConnections, JumpHost, JumpUse, LockGate, Proxy, SessionManager, SshAuth, Unread,
-    UnreadLimits,
+    JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
+    SshAuth, Unread, UnreadLimits,
 };
 use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
@@ -557,7 +557,8 @@ impl Tunnels {
             attempts.spawn(async move {
                 let (failure, warnings) = match chain.connect(&known_hosts).await {
                     Ok(connections) => {
-                        let warnings = connections.login_warnings();
+                        let warnings =
+                            NegotiatedAlgorithms::login_warnings(&connections.algorithms());
                         *chain.connected.lock().await = Some(Arc::new(connections));
                         (None, warnings)
                     }

@@ -870,7 +870,8 @@ pub enum SessionEvent {
     /// [`SessionManager::decide_remote_forward`] (or closing) decides.
     RemoteForward(RemoteForwardQuestion),
     /// The algorithms each connection of the session agreed on, in connect
-    /// order (jump hosts first, the device last). Sent once, just before
+    /// order (jump hosts first, the device last; for a telnet, raw or system
+    /// ssh session the jump hosts alone). Sent once, just before
     /// [`SessionState::Connected`]; a session using any of the outdated
     /// [`LEGACY_ALGORITHMS`] says so in [`NegotiatedAlgorithms::legacy`],
     /// and one an RSA key logged in to with SHA-1 in
@@ -3218,6 +3219,7 @@ impl SessionManager {
                 jumps,
                 used_again: Vec::new(),
                 login_warnings: Vec::new(),
+                warned: Arc::default(),
                 login_waits: None,
                 carried_by: None,
                 attended,
@@ -4184,6 +4186,8 @@ struct Link {
     /// What the logins to its jump hosts told the user in the pane only,
     /// for the log once it is connected (#497).
     login_warnings: Vec<String>,
+    /// [`Prompter::warned`], over every try to connect.
+    warned: Arc<Mutex<BTreeSet<String>>>,
     /// A console's login question waits for another host's login (#488):
     /// what was said of it last, if anything was yet.
     login_waits: Option<Option<String>>,
@@ -4765,7 +4769,7 @@ impl Link {
             automatic: self.automatic,
             jumps: self.jumps.clone(),
             attended: self.attended && !self.jumps.unattended(),
-            warned: BTreeSet::new(),
+            warned: self.warned.clone(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -5045,12 +5049,15 @@ impl Link {
     }
 
     /// [`Self::goes_through`] for a session that is not SSH's own, behind
-    /// the jump hosts of `chain`. What their logins told the user went to
-    /// the pane past the log, so that is noted there too (#497).
+    /// the jump hosts of `chain`: its owner learns what those connections
+    /// agreed on. What their logins told the user went to the pane past the
+    /// log, so that is noted there too (#497).
     fn goes_through_chain(&mut self, chain: &ssh::JumpConnections) {
         let (shared, used_again) = chain.shared();
         self.goes_through(shared, used_again);
-        self.login_warnings = chain.login_warnings();
+        let algorithms = chain.algorithms();
+        self.login_warnings = NegotiatedAlgorithms::login_warnings(&algorithms);
+        self.algorithms(algorithms);
     }
 
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
@@ -5153,7 +5160,7 @@ pub(crate) async fn open_jump_chain_unattended(
         automatic: false,
         jumps: jumps.clone(),
         attended: false,
-        warned: BTreeSet::new(),
+        warned: Arc::default(),
     };
     let asker = HostKeyAsker {
         events,
@@ -5253,7 +5260,7 @@ struct Prompter {
     attended: bool,
     /// The logins the user was warned about ([`ssh::warn_of_sha1_logins`]):
     /// not again when the device is connected to once more.
-    warned: BTreeSet<String>,
+    warned: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// Whether the session being opened waits for the user (to answer login

@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -2630,13 +2630,14 @@ async fn connect_device_once(
 /// to, as an RSA key signed the login with SHA-1 (#497); each once.
 fn warn_of_sha1_logins<'a>(
     connections: impl IntoIterator<Item = &'a NegotiatedAlgorithms>,
-    prompter: &mut Prompter,
+    prompter: &Prompter,
 ) {
+    let mut warned = (prompter.warned.lock()).unwrap_or_else(PoisonError::into_inner);
     for warning in connections
         .into_iter()
         .filter_map(NegotiatedAlgorithms::sha1_login_warning)
     {
-        if prompter.warned.insert(warning.clone()) {
+        if warned.insert(warning.clone()) {
             prompter.notice(&warning);
         }
     }
@@ -2983,12 +2984,10 @@ impl JumpConnections {
         (self.jumps.shared(), self.jumps.used_again.clone())
     }
 
-    /// What the user has to know of the logins to the jump hosts, though they
-    /// worked (#497).
-    pub(crate) fn login_warnings(&self) -> Vec<String> {
-        (self.jumps.links.iter())
-            .filter_map(|link| link.algorithms().sha1_login_warning())
-            .collect()
+    /// What each connection agreed on, in connect order.
+    pub(crate) fn algorithms(&self) -> Vec<NegotiatedAlgorithms> {
+        let links = self.jumps.links.iter();
+        links.map(|link| link.algorithms().clone()).collect()
     }
 
     /// Why what went over them ended, if a jump host's connection did.
