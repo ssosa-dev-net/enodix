@@ -188,6 +188,32 @@ describe("the dialog", () => {
     );
   });
 
+  test("a filter of that name that changed on disk is replaced by a second Save only (#596)", async () => {
+    const conditions = (value: string) => [{ field: "site", value }];
+    const LISTED = { name: "Lab", conditions: conditions("Paris") };
+    const PULLED = { name: "Lab", conditions: conditions("Madrid") };
+    inventory.workspace!.filters = [LISTED];
+    shell.answer("filter_save", ({ shown }) => {
+      if (JSON.stringify(shown) === JSON.stringify(PULLED))
+        return { workspace: inventory.workspace, result: null };
+      const why = "the filter Lab was changed outside the app";
+      throw { changedOnDisk: { why, now: PULLED } };
+    });
+    open();
+    set("filter-name", "lab");
+    set("value", "cisco");
+    await submit();
+    expect(document.querySelector("[role=alert]")?.textContent).toBe(
+      "the filter Lab was changed outside the app. Save again to replace it.",
+    );
+    await submit();
+    expect(document.querySelector("[role=alert]")).toBeNull();
+    expect(shell.called("filter_save").map((call) => call.args.shown)).toEqual([
+      LISTED,
+      PULLED,
+    ]);
+  });
+
   test("a plain value or a missing one is checked before asking the core", async () => {
     open();
     set("filter-name", "Lab");

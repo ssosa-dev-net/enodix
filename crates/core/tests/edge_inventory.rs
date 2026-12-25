@@ -11,8 +11,11 @@
 //! could not read, nor drops keys it does not understand. Windows and Linux
 //! alike unless a test says otherwise.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -206,9 +209,7 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
         "Madrid/core-r1.yaml" => workspace
             .create_host("Madrid", "core-r1", "10.9.9.9")
             .map(drop),
-        "Madrid/_folder.yaml" => {
-            workspace.set_folder_description("Madrid", Some("Changed in the app"))
-        }
+        "Madrid/_folder.yaml" => workspace.describe_folder("Madrid", Some("Changed in the app")),
         "_platforms.yaml" => workspace.save_platform(
             None,
             &PlatformDefinition {
@@ -236,10 +237,13 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 config_min_lines: None,
             },
         ),
-        "_filters.yaml" => workspace.save_filter(&SavedFilter {
-            name: "Juniper".into(),
-            conditions: vec![Condition::new("vendor", "juniper")],
-        }),
+        "_filters.yaml" => workspace.save_filter(
+            None,
+            &SavedFilter {
+                name: "Juniper".into(),
+                conditions: vec![Condition::new("vendor", "juniper")],
+            },
+        ),
         "_jobs.yaml" => workspace.save_job(
             None,
             &SavedJob {
@@ -493,7 +497,7 @@ fn a_byte_order_mark_stays_when_the_app_writes_the_file() {
     .unwrap();
     let mut workspace = open(root);
     workspace
-        .set_folder_description("Madrid", Some("Changed"))
+        .describe_folder("Madrid", Some("Changed"))
         .unwrap();
     let text = fs::read_to_string(root.join("Madrid/_folder.yaml")).unwrap();
     // Dropped, it would change the first line of the file too (#533).

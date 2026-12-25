@@ -2,6 +2,7 @@
 //! (#515): the app uses the text that was written, so that `asn: 65000.10`
 //! never reaches a device as `65000.1`, and a save changes none of them.
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::template::Variables;
@@ -9,6 +10,8 @@ use enodix_core::workspace::{Condition, CustomField, HostId, SavedFilter, Settin
 use support::workspaces::read;
 use tempfile::TempDir;
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
 /// Values whose own text is not what is written: the table of #515, then
@@ -202,7 +205,7 @@ fn settings_still_read_numbers_and_booleans_however_they_are_written() {
     };
     workspace.write_folder_settings("Lab", &edit).unwrap();
     workspace
-        .set_folder_tags("Lab", &["2.10".into(), "lab".into()])
+        .tag_folder("Lab", &["2.10".into(), "lab".into()])
         .unwrap();
     let written = read(temp.path(), "Lab/_folder.yaml");
     for line in settings.lines().chain(["- 2.10", "- lab"]) {
@@ -278,10 +281,13 @@ fn the_other_workspace_files_read_text_as_it_is_written() {
 
     // Saving one entry leaves the others.
     workspace
-        .save_filter(&SavedFilter {
-            name: "New".into(),
-            conditions: vec![Condition::new("model", "3.10")],
-        })
+        .save_filter(
+            None,
+            &SavedFilter {
+                name: "New".into(),
+                conditions: vec![Condition::new("model", "3.10")],
+            },
+        )
         .unwrap();
     assert_eq!(
         read(temp.path(), "_filters.yaml"),
