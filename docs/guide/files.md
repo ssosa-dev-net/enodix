@@ -767,8 +767,8 @@ seconds).
 
 ## An SFTP server for devices that fetch files
 
-A device that can copy over SFTP (`copy sftp: flash:` on IOS-XE,
-`file copy sftp://...` on Junos, `copy sftp:` on NX-OS) can fetch a file
+A device that can copy over SFTP (`copy sftp: flash:` on IOS-XE, `sftp`
+from the shell on Junos, `copy sftp:` on NX-OS) can fetch a file
 from the app the same way, encrypted and with a login. **SFTP server** in
 the palette (Ctrl+K) opens its panel. Its **Folder**, **Address**,
 **Minutes**, **Answer any address** and **Also answer these addresses**
@@ -781,7 +781,9 @@ Once it listens, the panel shows:
 - **User name** and **Password**: made for this start, shown only here
   while it runs, never stored. Type them on the device, for example
   `copy sftp://user@192.0.2.10/c2900.bin flash:` (the device asks for the
-  password). The next start makes others.
+  password). On Junos, `file copy` takes no `sftp://` address: type
+  `start shell`, then `sftp -P 22 user@192.0.2.10:/junos.tgz` with the
+  server's port. The next start makes others.
 - The server's **host keys** (Ed25519, ECDSA and RSA), with their SHA-256
   fingerprints, also made for this start. Compare the one the device
   shows. As they change at each start, a device that remembers host keys
