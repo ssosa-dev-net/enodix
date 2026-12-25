@@ -1456,12 +1456,18 @@ impl LoginHeard {
 
 /// Whether `line`, not ended yet, looks like a prompt that the platform's
 /// pattern does not know ([`ENDS_A_PROMPT`]). It may name the `username`,
-/// whatever that is.
+/// whatever that is, but says of no refusal (`Access denied. Retry>`, #658).
 fn looks_like_a_prompt(line: &str, username: &str) -> bool {
     let line = line.trim_end().to_lowercase();
     let own = username.to_lowercase();
     let mut words = line.split(|c: char| !c.is_alphanumeric());
+    // Without the name it logged in with, which may hold any word.
+    let others = match own.trim() {
+        "" => line.clone(),
+        own => line.replace(own, ""),
+    };
     line.ends_with(ENDS_A_PROMPT)
+        && !says_no(&others)
         && !words.any(|word| word != own && NOT_IN_A_PROMPT.contains(&word))
 }
 
@@ -1507,10 +1513,13 @@ mod tests {
             ("Try again? [y/n]", false),
             ("Enter username> ", false),
             ("Login failed, your name >", false),
+            ("Access denied. Retry>", false),
+            ("% Bad secrets, authentication failed #", false),
         ] {
             assert_eq!(looks_like_a_prompt(line, "user"), prompt, "{line:?}");
         }
         assert!(!looks_like_a_prompt("Enter user> ", "admin"));
+        assert!(looks_like_a_prompt("[invalid@R1] >", "invalid"));
     }
 
     #[test]
@@ -1518,6 +1527,7 @@ mod tests {
         for (output, prompt) in [
             ("\r\nWelcome\r\n<HUAWEI>", true),
             ("\r\nAccess denied\r\n<HUAWEI>", false),
+            ("\r\nAccess denied. Retry>", false),
         ] {
             let mut watch = watch();
             watch.answered.password = true;
@@ -1544,6 +1554,7 @@ mod tests {
         for (before, after, line, whole, let_in) in [
             ("", "Welcome\n", "<HUAWEI>", false, true),
             ("", "Access denied\n", "<HUAWEI>", false, false),
+            ("", "", "Access denied. Retry>", false, false),
             ("", "Welcome\n", "Enter username>", false, false),
             // The banner before the password is not its answer.
             (

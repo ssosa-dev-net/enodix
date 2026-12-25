@@ -676,6 +676,26 @@ async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
     assert_eq!(held_next(&lab, &runs, None).len(), 1);
 }
 
+/// The refusal may stand on the line of the prompt itself (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_the_prompts_own_line_lets_no_other_console_try() {
+    let (devices, lab) = consoles(5, b"\r\n", b"Access denied. Retry>").await;
+    lab.put(with_password(USERNAME, WRONG));
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(5),
+        ..JobOptions::default()
+    };
+    let ran = run_check(&support::manager(), &lab, options).await;
+    assert_eq!(outcome(&ran).1.len(), 3, "{:?}", ran.report.hosts);
+    let sent = |device: &&RawDevice| {
+        let received = device.received();
+        received
+            .windows(WRONG.len())
+            .any(|bytes| bytes == WRONG.as_bytes())
+    };
+    assert_eq!(devices.iter().filter(sent).count(), 2);
+}
+
 /// The jump host in front of a device that refused the password accepts it in
 /// a later run, in which the device says nothing of it (#658).
 #[tokio::test(flavor = "multi_thread")]
