@@ -148,6 +148,8 @@ it, and the terminals in tabs and split panes.
   its own pre-flight lists, after its own production question. A
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
+  Closing the tab of a platform or a highlight rule asks first if what you
+  typed in its form is not saved; Cancel has the focus.
   When a snippet, platform or highlight rule changes on disk while it has
   unsaved edits, its tab shows both versions, with **Keep mine** and **Take
   theirs**. The host editor does so for each field or entry that both sides
@@ -300,8 +302,8 @@ it, and the terminals in tabs and split panes.
   Cancel, which has the focus); otherwise it closes at once. An edit still
   being written is waited for first, up to 15 seconds in all. A field of a
   folder's details that you were still in is saved first. If that fails, or
-  asks about comments it would remove, the window stays open. A script's
-  processes end with the app even when it crashes or is killed.
+  asks about comments it would remove, the window stays open and says why. A
+  script's processes end with the app even when it crashes or is killed.
 - **Session windows**: a session can move to a window of its
   own, live, with its scrollback and screen: "Open in new window" in its
   menu or its tab's context menu (or Ctrl+Shift+N), or "Open in the

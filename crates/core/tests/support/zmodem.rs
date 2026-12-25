@@ -118,6 +118,12 @@ pub struct ZFaults {
     /// not taken it: it asks the user), offers another file
     /// (`intruder.bin`) and sends data for it unasked, then its ZFILE again.
     pub intrude_while_held: bool,
+    /// Sending: offers the file of this name twice in a row, as when
+    /// a second ZRINIT crosses its ZFILE.
+    pub offer_twice: Option<String>,
+    /// Sending: takes the first ZSKIP for damaged, and offers the file again
+    /// at once.
+    pub lose_a_skip: bool,
 }
 
 /// What the device does.
@@ -580,13 +586,20 @@ impl ZmodemDevice {
             }
             info.push(0);
             self.files.push(info.clone());
+            if self.faults.offer_twice.as_ref() == Some(name) {
+                self.binary_header(ZFILE, [0, 0, 0, 1]);
+                let bytes = self.subpacket_bytes(&info, ZCRCW);
+                self.write(&bytes);
+            }
             // Offered until answered.
+            let mut lose_a_skip = std::mem::take(&mut self.faults.lose_a_skip);
             let answer = loop {
                 self.binary_header(ZFILE, [0, 0, 0, 1]);
                 let bytes = self.subpacket_bytes(&info, ZCRCW);
                 self.write(&bytes);
                 match self.header(PATIENCE) {
                     Ok((ZRPOS, at)) => break Some(u64::from(u32::from_le_bytes(at))),
+                    Ok((ZSKIP, _)) if lose_a_skip => lose_a_skip = false,
                     Ok((ZSKIP, _)) => break None,
                     Ok((ZRINIT, _)) if self.faults.intrude_while_held => {
                         let mut other = b"intruder.bin\0".to_vec();

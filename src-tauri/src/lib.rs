@@ -1079,6 +1079,8 @@ struct NegotiationMessage {
     kind: AlgorithmKind,
     /// What the device (or jump host) offered.
     offered: AlgorithmLists,
+    /// What it calls its SSH software; `None` if that could not be read.
+    version: Option<String>,
     /// Whether the session had the legacy-crypto switch on.
     legacy_crypto: bool,
     /// Turning the switch on would let the session agree with it.
@@ -1110,6 +1112,7 @@ impl From<SessionState> for StateMessage {
                         jump_host: jump_host.map(str::to_owned),
                         kind: failure.kind,
                         offered: failure.offered.clone(),
+                        version: failure.version.clone(),
                         legacy_crypto: failure.legacy_crypto,
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),

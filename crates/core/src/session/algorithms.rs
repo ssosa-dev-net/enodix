@@ -457,6 +457,10 @@ pub struct NegotiationFailure {
     /// What the device offered (its client-to-server lists for cipher and
     /// MAC).
     pub offered: AlgorithmLists,
+    /// What the device calls its SSH software, as it sent it
+    /// (`SSH-2.0-Cisco-1.25`): only its printable characters. `None` if it
+    /// could not be read.
+    pub version: Option<String>,
     /// Whether the session had the legacy-crypto switch on (and was let).
     pub legacy_crypto: bool,
     /// The organisation's policy does not allow outdated algorithms (#176):
@@ -472,11 +476,13 @@ impl NegotiationFailure {
     pub(super) fn new(
         kind: AlgorithmKind,
         offered: AlgorithmLists,
+        version: Option<String>,
         legacy_crypto: LegacyCrypto,
     ) -> Self {
         Self {
             kind,
             offered,
+            version,
             legacy_crypto: legacy_crypto.is_on(),
             not_allowed: legacy_crypto.is_forbidden(),
             refused_group_size: None,
@@ -759,6 +765,24 @@ fn after_version_line(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
+/// The longest identification line there is, its end included (RFC 4253, 4.2).
+const IDENTIFICATION_MAX: usize = 255;
+
+/// The device's identification line (`SSH-2.0-...`) in `bytes`, what it sent
+/// first; without what cannot be printed, as the device is anybody's.
+pub(super) fn identification(bytes: &[u8]) -> Option<String> {
+    let rest = after_version_line(bytes)?;
+    let line = bytes[..bytes.len() - rest.len() - 1]
+        .rsplit(|&byte| byte == b'\n')
+        .next()?;
+    let printable = line.iter().filter(|byte| matches!(byte, b' '..=b'~'));
+    let text: String = printable
+        .take(IDENTIFICATION_MAX)
+        .map(|&byte| char::from(byte))
+        .collect();
+    Some(text.trim_end().to_owned())
+}
+
 /// The payload of the unencrypted packet at the start of `bytes`, and what
 /// follows it; `None` if it is not all there.
 fn packet(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -815,7 +839,12 @@ pub(super) fn refused_group(
     }
     Some(NegotiationFailure {
         refused_group_size: Some(u32::try_from(size).unwrap_or(u32::MAX)),
-        ..NegotiationFailure::new(AlgorithmKind::KeyExchange, offered, legacy_crypto)
+        ..NegotiationFailure::new(
+            AlgorithmKind::KeyExchange,
+            offered,
+            identification(bytes),
+            legacy_crypto,
+        )
     })
 }
 

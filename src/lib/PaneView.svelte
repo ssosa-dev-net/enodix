@@ -87,6 +87,7 @@
   import { ENVIRONMENT_NAMES } from "./paste";
   import WindowControls from "./WindowControls.svelte";
   import SessionMenu, { type SessionAction } from "./SessionMenu.svelte";
+  import { wheelSideways } from "./sideways";
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
 
   interface Props {
@@ -327,16 +328,6 @@
     handlers.move(ended.tab, pane, index);
   }
 
-  /** The tab bar has no scrollbar: the wheel moves it sideways. */
-  function scrollTabs(event: WheelEvent) {
-    const bar = event.currentTarget as HTMLElement;
-    if (bar.scrollWidth <= bar.clientWidth) return;
-    const by = event.deltaX !== 0 ? event.deltaX : event.deltaY;
-    if (by === 0) return;
-    event.preventDefault();
-    bar.scrollLeft += by;
-  }
-
   /** The name typed in a tab being renamed. */
   let renameText = $state("");
   /** Set once a rename has ended, so that the input's blur adds nothing. */
@@ -418,7 +409,12 @@
       data-window-bar={top || undefined}
       data-tauri-drag-region={top ? "deep" : undefined}
     >
-      <div class="tabs" role="tablist" aria-label="Tabs" onwheel={scrollTabs}>
+      <div
+        class="tabs"
+        role="tablist"
+        aria-label="Tabs"
+        onwheel={wheelSideways}
+      >
         {#each pane.tabs as tab (tab)}
           {@const info = handlers.tab(tab)}
           {#if info}

@@ -8,6 +8,10 @@
 //! connection is told with that one's address. A link of a job has none, as the
 //! job's own lines tell of its files.
 //!
+//! The log folder is that of the workspace the tab was opened in
+//! ([`ActionRecord::of_workspace`]), whichever is open as the change ends: a
+//! long upload can end after another one was opened.
+//!
 //! What is not there: a download, which changes nothing, and what left the
 //! device as it was (it refused, or nothing was sent). A change that may have
 //! been made is there as failed. So is a file the device refused once its bytes
@@ -70,9 +74,14 @@ impl<'a> Change<'a> {
 impl DeviceRecord {
     /// Records that `change` on the host whose id is `host` came to `result`.
     fn keep(&self, host: &str, change: &Change, result: JobResult) {
-        self.record.keep(|by| Entry::FileChange {
+        let chain = match &self.workspace {
+            Some(workspace) => self.record.of_workspace(workspace),
+            None => self.record.now(),
+        };
+        let Some(chain) = chain else { return };
+        chain.keep([Entry::FileChange {
             change: change.kind,
-            by,
+            by: chain.by(),
             device: Device {
                 workspace: self.workspace.clone(),
                 host: host.to_owned(),
@@ -85,7 +94,7 @@ impl DeviceRecord {
             size: change.size,
             sha256: change.sha256.map(str::to_owned),
             result,
-        });
+        }]);
     }
 
     /// Records what a request over SFTP came to.

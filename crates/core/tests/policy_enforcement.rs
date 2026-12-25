@@ -96,7 +96,7 @@ fn asking_for_legacy(port: u16) -> SshTarget {
     }
 }
 
-async fn fails(target: SshTarget) -> NegotiationFailure {
+async fn fails(target: SshTarget) -> Box<NegotiationFailure> {
     match opens(&manager(), target).await {
         Err(CloseReason::Failed(OpenError::Negotiation(failure))) => failure,
         other => panic!("expected a failed negotiation, got {other:?}"),

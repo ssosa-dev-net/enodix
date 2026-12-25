@@ -153,6 +153,7 @@
   } from "./lib/jobs.svelte";
   import { forgetClosedDrafts, jobDrafts } from "./lib/jobTabs.svelte";
   import {
+    failedEditReason,
     failedEdits,
     hostRole,
     hostSafety,
@@ -193,7 +194,12 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
-  import { leftBehind, openForms, unsavedForms } from "./lib/leftBehind.svelte";
+  import {
+    leftBehind,
+    openForms,
+    unsavedFormIn,
+    unsavedForms,
+  } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
@@ -408,6 +414,18 @@
   /** A Files tab whose closing would cancel its transfers, waiting for
    * the user's confirmation (#106). */
   let closingFiles = $state<{ tab: TabId } | null>(null);
+
+  /** A tab with a form that is not saved, waiting for the user's answer;
+   * `form` names it, `root` is the workspace it is for. */
+  let closingForm = $state<{
+    tab: TabId;
+    view: string;
+    form: string;
+    root: string | null;
+  } | null>(null);
+  /** What had the keyboard last in each view that has such a form. The button
+   * or the menu that closes the tab takes it before anything is asked. */
+  const formKeys = new Map<string, HTMLElement>();
   /** Each tab's terminal, for sending snippets to it. */
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
@@ -1624,7 +1642,17 @@
         (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
         closingFiles = { tab };
-      else closeViewTab(tab);
+      else {
+        const form = unsavedFormIn(shows.view);
+        if (form === null) closeViewTab(tab);
+        else if (closingForm?.tab !== tab)
+          closingForm = {
+            tab,
+            view: shows.view,
+            form,
+            root: inventory.workspace?.root ?? null,
+          };
+      }
       return;
     }
     if (!sessions[tab]) return;
@@ -1639,6 +1667,19 @@
   // (#463).
   $effect(() => {
     if (closingFiles && !placement.has(closingFiles.tab)) closingFiles = null;
+  });
+
+  // So does that about a form, which goes with its workspace too, and once a
+  // save that was under way has ended.
+  $effect(() => {
+    const root = inventory.workspace?.root ?? null;
+    if (
+      closingForm &&
+      (closingForm.root !== root ||
+        !placement.has(closingForm.tab) ||
+        unsavedFormIn(closingForm.view) === null)
+    )
+      closingForm = null;
   });
 
   // A session that ends while its closing waits needs no confirmation.
@@ -2164,13 +2205,19 @@
     const askedBefore = commentQuestions();
     const notSaved = () =>
       lostComments.current !== null || failedEdits() !== failedBefore;
+    /** Why the window stays open: an edit that worked after the one that
+     * failed took its reason away. */
+    const sayWhy = () => {
+      if (failedEdits() !== failedBefore)
+        inventory.editError ??= failedEditReason(failedBefore);
+    };
     const keys = keysNow();
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
     keys.giveBack();
     // Waited for before anything is asked, so that "Close all" closes at
     // once and Cancel leaves everything open. One that could not be saved
-    // keeps the window open, and the panel says why; so does one that asks
+    // keeps the window open, and it is said why; so does one that asks
     // about comments, however it is answered and however soon (#650).
     savingFields = true;
     await Promise.all([
@@ -2178,7 +2225,10 @@
       preferencesSaved(SAVES_WAIT_MS),
     ]);
     savingFields = false;
-    if (notSaved() || commentQuestions() !== askedBefore) return;
+    if (notSaved() || commentQuestions() !== askedBefore) {
+      sayWhy();
+      return;
+    }
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -2187,7 +2237,10 @@
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
     // Asked to close twice while it waited: one question.
-    if (quitting || notSaved()) return;
+    if (quitting || notSaved()) {
+      sayWhy();
+      return;
+    }
     // One that changed on disk is the user's to choose: asked about, as the
     // choice may be out of sight.
     const descriptions = unsavedDescriptions();
@@ -3198,6 +3251,7 @@
       adopting ||
       quitting ||
       closingFiles !== null ||
+      closingForm !== null ||
       joining ||
       closing !== null;
     if (nextKey !== null) {
@@ -3438,7 +3492,9 @@
             style:top="{rect?.top ?? 0}px"
             style:width="{rect?.width ?? 0}px"
             style:height="{rect?.height ?? 0}px"
-            onfocusin={() => {
+            onfocusin={(event) => {
+              if (item.view === "platforms" || item.view === "highlights")
+                formKeys.set(item.view, event.target as HTMLElement);
               if (
                 place &&
                 (place.pane !== layout?.activePane ||
@@ -3618,6 +3674,37 @@
               oncancel={() => {
                 closingFiles = null;
                 requestKeys();
+              }}
+            />
+          </div>
+        {/if}
+        {#if closingForm}
+          {@const question = closingForm}
+          {@const pane = placement.get(question.tab)?.pane}
+          {@const rect = pane === undefined ? undefined : rects[pane]}
+          <div
+            class="pane-question"
+            data-pane-dialog={pane}
+            style:left={rect ? `${rect.left}px` : "0"}
+            style:top={rect ? `${rect.top}px` : "0"}
+            style:width={rect ? `${rect.width}px` : "100%"}
+            style:height={rect ? `${rect.height}px` : "100%"}
+          >
+            <ConfirmClose
+              name={question.form}
+              state="connected"
+              form
+              onclose={() => {
+                // Read before clearing: `question` follows `closingForm`.
+                const tab = question.tab;
+                closingForm = null;
+                closeViewTab(tab);
+              }}
+              oncancel={() => {
+                const field = formKeys.get(question.view);
+                closingForm = null;
+                // To the field that was being typed in.
+                void tick().then(() => field?.isConnected && field.focus());
               }}
             />
           </div>
@@ -3829,6 +3916,19 @@
     </JobNotice>
   {/if}
   <LeftBehindNotice />
+  {#if inventory.editError && !(leftShown && (sideView === "hosts" || sideView === "snippets"))}
+    <!-- Those two views show it themselves. -->
+    <JobNotice role="alert" data-edit-error>
+      <span>{inventory.editError}</span>
+      <button
+        type="button"
+        class="compact dismiss"
+        aria-label="Dismiss"
+        onclick={() => (inventory.editError = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>

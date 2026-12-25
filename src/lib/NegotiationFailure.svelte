@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import type { AlgorithmKind, NegotiationFailure } from "./session";
 
   interface Props {
@@ -66,6 +67,39 @@
           ? `${failure.legacyCrypto ? "Even with legacy crypto on, " : "Legacy crypto would not help: "}${unsupportedWhy}. ${reachAnyway}`
           : "",
   );
+
+  /** What the device sent goes on to wherever this is pasted: only what can
+   * be printed of it. */
+  const plain = (text: string) => text.replace(/[^\x20-\x7e]/g, "");
+  // For a report of a device that cannot be reached (#130): enodix adds
+  // neither the name nor the address, so that it can be public.
+  const report = $derived(
+    [
+      `SSH version: ${failure.version === null ? "unknown" : plain(failure.version)}`,
+      group === null
+        ? `Nothing in common for: ${nameOf(failure.kind)}`
+        : `Key-exchange group refused: ${group} bits`,
+      `Legacy crypto: ${failure.legacyCrypto ? "on" : "off"}`,
+      ...kinds.map(
+        ({ kind, label }) =>
+          `${label} offered: ${failure.offered[kind].map(plain).join(", ") || "unknown"}`,
+      ),
+    ].join("\n"),
+  );
+  let copying = $state<"copied" | "failed" | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  onDestroy(() => clearTimeout(timer));
+
+  async function copy() {
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(report);
+      copying = "copied";
+    } catch {
+      copying = "failed";
+    }
+    timer = setTimeout(() => (copying = null), 1500);
+  }
 </script>
 
 <div class="overlay">
@@ -85,6 +119,14 @@
       <p data-advice>{advice}</p>
     {/if}
     <dl>
+      <dt>SSH version</dt>
+      <dd data-ssh-version>
+        {#if failure.version !== null}
+          <code>{failure.version}</code>
+        {:else}
+          <span class="unknown">unknown</span>
+        {/if}
+      </dd>
       {#each kinds as { kind, label } (kind)}
         <dt class:failed={kind === failure.kind}>{label} offered</dt>
         <dd data-offered={kind}>
@@ -97,6 +139,18 @@
       {/each}
     </dl>
     <div class="actions">
+      <button
+        class="copy"
+        data-copy-offer
+        aria-live="polite"
+        title="Copies the SSH version and the algorithms offered, for a report. enodix adds no name and no address"
+        onclick={copy}
+        >{copying === "copied"
+          ? "Copied"
+          : copying === "failed"
+            ? "Could not copy"
+            : "Copy"}</button
+      >
       <!-- Not for a jump host: the system ssh goes through the app's own
            connections to the jump hosts (#129), which fail the same way.
            Nor where outdated algorithms are not allowed (#176): the core
@@ -183,5 +237,9 @@
     justify-content: flex-end;
     flex-wrap: wrap;
     gap: var(--space-2);
+  }
+
+  .actions .copy {
+    margin-right: auto;
   }
 </style>

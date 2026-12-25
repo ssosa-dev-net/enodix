@@ -43,6 +43,12 @@ body:
       description: Platform and software version, and how you connect (SSH, telnet, serial, through a jump host).
       placeholder: "Cisco IOS-XE 17.3 over SSH through a jump host"
   - type: textarea
+    id: offer
+    attributes:
+      label: What the device offers, if it has no algorithm in common
+      description: Paste what **Copy** on the card of the failed connection gives. It has the device's SSH version and its algorithms; enodix adds no name and no address. Look whether the version line itself names something of yours.
+      render: text
+  - type: textarea
     id: what
     attributes:
       label: What happened
