@@ -42,6 +42,8 @@
 
 mod control;
 mod data;
+#[cfg(any(test, fuzzing))]
+pub(super) use control::fuzzed;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

@@ -1,0 +1,17 @@
+nHost core1 r1 *.lab !x
+  HostName %h.example.net
+  User "net ops"
+  Port=2222
+  IdentityFile ~/.ssh/id_%h
+  ProxyJump bastion,admin@gw:2200
+  LocalForward 8080 10.0.0.1:80
+  ServerAliveInterval 1m30s
+  SetEnv A=B
+Host bastion
+	Hostname 192.0.2.1
+Match host r1 exec "x"
+  User y
+Include /etc/hostname
+Host *
+  KexAlgorithms +diffie-hellman-group1-sha1
+  SendEnv LANG

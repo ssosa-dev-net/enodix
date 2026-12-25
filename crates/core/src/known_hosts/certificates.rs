@@ -19,7 +19,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{pattern, read, write_atomically, KnownHosts, KnownHostsError, Reader, SaveLock};
+use super::{
+    lines_of, pattern, read, write_atomically, KnownHosts, KnownHostsError, Reader, SaveLock,
+};
 
 /// The trusted certificates file's name inside the data folder.
 pub const FILE_NAME: &str = "known_certificates";
@@ -91,13 +93,7 @@ impl Store {
                 let text =
                     read(file, reader, *lock_wait).map_err(|error| self.read_error(error))?;
                 Ok(text
-                    .map(|text| {
-                        text.strip_prefix('\u{feff}')
-                            .unwrap_or(&text)
-                            .lines()
-                            .map(str::to_owned)
-                            .collect()
-                    })
+                    .map(|text| lines_of(&text).map(str::to_owned).collect())
                     .unwrap_or_default())
             }
         }

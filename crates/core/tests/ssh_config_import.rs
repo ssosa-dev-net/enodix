@@ -7,6 +7,7 @@ mod support;
 
 use std::collections::HashMap;
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::credentials::{AuthDraft, AuthSummary, MemoryStore, ProfileDraft, Profiles};
 use enodix_core::import::ssh_config::{
@@ -284,6 +285,25 @@ fn a_byte_order_mark_at_the_start_of_the_file_is_ignored() {
     assert_eq!(created(&report), ["Empty/r1.yaml"]);
     assert!(read(&root, "Empty/r1.yaml").contains("address: 10.0.0.1"));
     assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+}
+
+/// A `Host` line may hold all of a network: the time grew with the square of
+/// the number of its names (#601).
+#[test]
+fn thousands_of_names_on_one_host_line_are_read_at_once() {
+    let (_temp, _root, ws) = workspace();
+    let mut line = String::from("Host lab* !lab-old? !r7");
+    for name in 0..10_000 {
+        line.push_str(&format!(" r{name} R{name}"));
+    }
+    let started = Instant::now();
+    let import = import(&format!("{line}\n    Port 2222\n"), "Empty");
+    let preview = import.preview(&ws).unwrap();
+    let took = started.elapsed();
+    assert_eq!(preview.hosts.len(), 9_999);
+    assert_eq!(preview.hosts[8].name, "r9");
+    assert_eq!(names(&preview.skipped), ["r7"]);
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
 #[test]

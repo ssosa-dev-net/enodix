@@ -257,6 +257,24 @@ async fn a_byte_order_mark_does_not_hide_a_first_line_revocation() {
     assert!(refused_as_revoked(&state), "{state:?}");
 }
 
+/// Two files that each begin with a mark, put together.
+#[tokio::test]
+async fn a_byte_order_mark_does_not_hide_a_later_revocation() {
+    let server = TestSshServer::start().await;
+    let key = server.host_key().clone();
+    let (_data, manager) = manager_with(&format!(
+        "\u{feff}[127.0.0.1]:{} {}\n\u{feff}{}",
+        server.target().port,
+        key.to_openssh().unwrap(),
+        revoked_line(&key),
+    ));
+
+    let mut events = open(&manager, &server).await;
+
+    let state = next_state(&mut events).await;
+    assert!(refused_as_revoked(&state), "{state:?}");
+}
+
 #[tokio::test]
 async fn a_revoked_key_under_a_hashed_pattern_is_refused() {
     use base64ct::{Base64, Encoding};

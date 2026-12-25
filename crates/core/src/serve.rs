@@ -20,6 +20,8 @@
 mod addresses;
 mod door;
 pub mod ftp;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 mod life;
 mod log;
 mod login;
