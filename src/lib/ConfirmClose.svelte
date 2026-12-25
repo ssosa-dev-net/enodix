@@ -16,6 +16,9 @@
     /** A Files tab's question: it stays when its transfers end meanwhile
      * (closing then clears their kept outcomes). */
     files?: boolean;
+    /** `name` is a form in the tab, with something typed that is not saved:
+     * the question is about it, and Cancel has the focus. */
+    form?: boolean;
     /** A Files tab's text edited and not saved (#167): closing drops it. */
     unsaved?: boolean;
     onclose: () => void;
@@ -28,6 +31,7 @@
     environment = null,
     transfers = 0,
     files = false,
+    form = false,
     unsaved = false,
     onclose,
     oncancel,
@@ -39,7 +43,9 @@
   // Taken from the terminal, which would otherwise keep the keys. On a
   // production host, or with transfers to lose, Enter by reflex keeps them.
   onMount(() =>
-    focusUncovered(environment === "production" || files ? cancel : confirm),
+    focusUncovered(
+      environment === "production" || files || form ? cancel : confirm,
+    ),
   );
 
   function onkeydown(event: KeyboardEvent) {
@@ -59,7 +65,7 @@
   aria-labelledby="confirm-close-title"
   data-confirm-close
   data-confirm-transfers={files ? transfers : undefined}
-  data-confirm-unsaved={unsaved || undefined}
+  data-confirm-unsaved={unsaved || form || undefined}
   data-environment={environment ?? undefined}
 >
   <form
@@ -68,7 +74,10 @@
       onclose();
     }}
   >
-    {#if files}
+    {#if form}
+      <h2 id="confirm-close-title">Close {name}?</h2>
+      <p>What you typed in it is not saved. Closing the tab drops it.</p>
+    {:else if files}
       <h2 id="confirm-close-title">Close the files of {name}?</h2>
       <p>
         {#if unsaved}
@@ -97,7 +106,7 @@
         onclick={oncancel}>Cancel</button
       >
       <button type="submit" data-confirm="close" bind:this={confirm}
-        >{files ? "Close tab" : "Close session"}</button
+        >{files || form ? "Close tab" : "Close session"}</button
       >
     </div>
   </form>

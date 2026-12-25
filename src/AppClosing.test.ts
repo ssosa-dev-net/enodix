@@ -4,7 +4,7 @@
 // about a form that is not saved, as the window or only its tab closes.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import App from "./App.svelte";
 import Platforms from "./lib/Platforms.svelte";
 import { inventory, saveHost, setWorkspace } from "./lib/inventory.svelte";
@@ -222,4 +222,88 @@ test("a failed edit is told where neither view that shows it is up", async () =>
   flushSync();
   expect(notice()).toBeNull();
   expect(inventory.editError).toBeNull();
+});
+
+describe.each([
+  {
+    view: "platforms",
+    add: "[data-platform-action=new]",
+    field: "[name=platform-name]",
+    form: "the form for a new platform",
+  },
+  {
+    view: "highlights",
+    add: "[data-rule=new]",
+    field: "[name=rule-name]",
+    form: "the form for a new highlight rule",
+  },
+])("closing only the tab of $view", ({ view, add, field, form }) => {
+  const find = <T extends HTMLElement>(selector: string) =>
+    document.querySelector<T>(selector);
+  const closed = (shell: Awaited<ReturnType<typeof opened>>["shell"]) =>
+    shell
+      .called("layout_edit")
+      .filter(({ args }) => (args.edit as { kind: string }).kind === "closeTab")
+      .length;
+
+  async function withForm() {
+    const { shell } = await opened(view);
+    shell.answer("layout_edit", () => pending<never>().promise);
+    await expect.poll(() => find(add), { timeout: 10_000 }).not.toBeNull();
+    find(add)!.click();
+    flushSync();
+    return shell;
+  }
+  async function closeTab() {
+    find("[data-tab-bar] [data-tab] button[aria-label^=Close]")!.click();
+    await settle();
+    flushSync();
+  }
+  function type(text: string) {
+    const input = find<HTMLInputElement>(field)!;
+    input.focus();
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+  }
+
+  test("asks about what was typed", async () => {
+    const shell = await withForm();
+    type("mine");
+    await closeTab();
+    expect(closed(shell)).toBe(0);
+    expect(find("[data-confirm-close]")!.textContent).toContain(
+      `Close ${form}?`,
+    );
+    const cancel = find("[data-confirm=cancel]")!;
+    expect(document.activeElement).toBe(cancel);
+    cancel.click();
+    await settle();
+    flushSync();
+    expect(find("[data-confirm-close]")).toBeNull();
+    expect(document.activeElement).toBe(find(field));
+    expect(find<HTMLInputElement>(field)!.value).toBe("mine");
+
+    await closeTab();
+    find("[data-confirm=close]")!.click();
+    await settle();
+    expect(closed(shell)).toBe(1);
+  });
+
+  test("closes at once with nothing typed", async () => {
+    const shell = await withForm();
+    await closeTab();
+    expect(find("[data-confirm-close]")).toBeNull();
+    expect(closed(shell)).toBe(1);
+  });
+
+  test("the question goes with the workspace the form is for", async () => {
+    await withForm();
+    type("mine");
+    await closeTab();
+    setWorkspace(workspaceView("/other", []));
+    await settle();
+    flushSync();
+    expect(find("[data-confirm-close]")).toBeNull();
+  });
 });

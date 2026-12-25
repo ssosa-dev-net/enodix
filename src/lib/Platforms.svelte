@@ -259,6 +259,7 @@
               : `the platform ${editing.opened.name}`
           }`,
     edited,
+    "platforms",
   );
   let error = $state<string | null>(null);
   let saving = $state(false);

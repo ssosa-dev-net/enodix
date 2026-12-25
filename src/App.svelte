@@ -194,7 +194,12 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
-  import { leftBehind, openForms, unsavedForms } from "./lib/leftBehind.svelte";
+  import {
+    leftBehind,
+    openForms,
+    unsavedFormIn,
+    unsavedForms,
+  } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
@@ -277,6 +282,7 @@
     keyMark,
     keysAsked,
     keysNow,
+    type KeysBefore,
   } from "./lib/keys";
   import {
     activeKeys,
@@ -409,6 +415,15 @@
   /** A Files tab whose closing would cancel its transfers, waiting for
    * the user's confirmation (#106). */
   let closingFiles = $state<{ tab: TabId } | null>(null);
+
+  /** A tab with a form that is not saved, waiting for the user's answer;
+   * `form` names it, `root` is the workspace it is for. */
+  let closingForm = $state<{
+    tab: TabId;
+    form: string;
+    root: string | null;
+    keys: KeysBefore;
+  } | null>(null);
   /** Each tab's terminal, for sending snippets to it. */
   const terminals: Record<TabId, TerminalSession | null> = {};
   /** Whether the workspace switcher is open. */
@@ -1625,7 +1640,17 @@
         (activeTransfers(shows.subject) > 0 || unsavedEdit(shows.subject))
       )
         closingFiles = { tab };
-      else closeViewTab(tab);
+      else {
+        const form = unsavedFormIn(shows.view);
+        if (form === null) closeViewTab(tab);
+        else if (closingForm?.tab !== tab)
+          closingForm = {
+            tab,
+            form,
+            root: inventory.workspace?.root ?? null,
+            keys: keysNow(),
+          };
+      }
       return;
     }
     if (!sessions[tab]) return;
@@ -1640,6 +1665,16 @@
   // (#463).
   $effect(() => {
     if (closingFiles && !placement.has(closingFiles.tab)) closingFiles = null;
+  });
+
+  // So does that about a form, which goes with its workspace too.
+  $effect(() => {
+    const root = inventory.workspace?.root ?? null;
+    if (
+      closingForm &&
+      (closingForm.root !== root || !placement.has(closingForm.tab))
+    )
+      closingForm = null;
   });
 
   // A session that ends while its closing waits needs no confirmation.
@@ -3205,6 +3240,7 @@
       adopting ||
       quitting ||
       closingFiles !== null ||
+      closingForm !== null ||
       joining ||
       closing !== null;
     if (nextKey !== null) {
@@ -3625,6 +3661,37 @@
               oncancel={() => {
                 closingFiles = null;
                 requestKeys();
+              }}
+            />
+          </div>
+        {/if}
+        {#if closingForm}
+          {@const question = closingForm}
+          {@const pane = placement.get(question.tab)?.pane}
+          {@const rect = pane === undefined ? undefined : rects[pane]}
+          <div
+            class="pane-question"
+            data-pane-dialog={pane}
+            style:left={rect ? `${rect.left}px` : "0"}
+            style:top={rect ? `${rect.top}px` : "0"}
+            style:width={rect ? `${rect.width}px` : "100%"}
+            style:height={rect ? `${rect.height}px` : "100%"}
+          >
+            <ConfirmClose
+              name={question.form}
+              state="connected"
+              form
+              onclose={() => {
+                // Read before clearing: `question` follows `closingForm`.
+                const tab = question.tab;
+                closingForm = null;
+                closeViewTab(tab);
+              }}
+              oncancel={() => {
+                const { keys } = question;
+                closingForm = null;
+                // To the field that was being typed in.
+                void tick().then(() => keys.giveBack());
               }}
             />
           </div>
