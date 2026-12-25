@@ -663,8 +663,14 @@ class ProxyTunnels(JumpHostsTest):
             self.workspace.write("unread/_folder.yaml", f"{bad}\n")
             exported = {host["id"]: host for host in enodix.inventory(self.workspace.root, hosts=hosts)["hosts"]}
             for tunnels in (True, False):
-                loader = EnodixInventory(str(self.workspace.root), hosts=hosts, tunnels=tunnels)
+                loader = EnodixInventory(
+                    str(self.workspace.root), hosts=[*hosts, "devices/r-pass.yaml"], tunnels=tunnels
+                )
                 inventory = loader.load()
+                # The others load, with their logins.
+                healthy = inventory.hosts["devices/r-pass.yaml"]
+                self.assertEqual(healthy.hostname, "127.0.0.1")
+                self.assertTrue(healthy["enodix"]["login"])
                 if loader.opened is not None:
                     self.addCleanup(loader.opened.close)
                 for name in hosts:

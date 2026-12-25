@@ -29,7 +29,7 @@ const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
 /// The first line of a `_folder.yaml` that sets a way that cannot be read,
 /// and what of the way that is.
-const UNREADABLE: [(&str, UnreadableWay); 5] = [
+const UNREADABLE: [(&str, UnreadableWay); 7] = [
     ("jump_host: [gw.yaml]", UnreadableWay::JumpHost),
     ("jump_host: ''", UnreadableWay::JumpHost),
     ("proxy: proxy.example.com", UnreadableWay::Proxy),
@@ -38,6 +38,12 @@ const UNREADABLE: [(&str, UnreadableWay); 5] = [
         "proxy: socks5://10.0.0.8:1080\nproxy_command: nc %h %p",
         UnreadableWay::Proxy,
     ),
+    // One of the two can be read.
+    (
+        "proxy: socks5://10.0.0.8:1080\nproxy_command: [nc, gw]",
+        UnreadableWay::Proxy,
+    ),
+    ("proxy: 7\nproxy_command: nc %h %p", UnreadableWay::Proxy),
 ];
 
 struct Lab {
@@ -504,7 +510,7 @@ fn no_address_waits_for_a_yes_while_the_way_there_is_not_known() {
 #[test]
 fn setting_the_way_in_the_app_puts_the_file_right() {
     for (bad, what) in UNREADABLE {
-        // Another edit leaves it as it is, and the hosts refused.
+        // Another edit leaves the values as written, and the hosts refused.
         let mut lab = Lab::site(bad);
         let mut settings = lab.workspace.folder("Site").unwrap().settings.clone();
         settings.port = Some(2222);
@@ -512,11 +518,19 @@ fn setting_the_way_in_the_app_puts_the_file_right() {
             .write_folder_settings("Site", &settings)
             .unwrap();
         assert!(lab.refused("Site/ssh.yaml").is_some(), "{bad}");
+        let file = lab.temp.path().join("ws/Site/_folder.yaml");
+        let read = |text: &str| -> serde_json::Value { serde_norway::from_str(text).unwrap() };
+        let mut expected = read(bad);
+        expected["port"] = 2222.into();
+        assert_eq!(read(&fs::read_to_string(file).unwrap()), expected, "{bad}");
 
         let mut settings = lab.workspace.folder("Site").unwrap().settings.clone();
         match what {
             UnreadableWay::JumpHost => settings.jump_host = Some("gw.yaml".into()),
-            UnreadableWay::Proxy => settings.proxy = Some("off".into()),
+            UnreadableWay::Proxy => {
+                settings.proxy = Some("off".into());
+                settings.proxy_command = None;
+            }
         }
         lab.workspace
             .write_folder_settings("Site", &settings)

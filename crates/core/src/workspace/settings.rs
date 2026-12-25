@@ -1889,11 +1889,12 @@ pub(super) fn apply_settings(
 ) -> Result<(), EditError> {
     let edit = checked(edit)?;
     // Setting one of the two puts right a file where neither could be read
-    // (#620): what is left of the other would keep it so.
+    // (#620): what is left of the other would keep it so. An edit of
+    // anything else leaves both as written.
     if current.unusable_proxy {
-        if edit.proxy.is_some() {
+        if edit.proxy.is_some() && edit.proxy != current.proxy {
             document.shift_remove(PROXY_COMMAND);
-        } else if edit.proxy_command.is_some() {
+        } else if edit.proxy_command.is_some() && edit.proxy_command != current.proxy_command {
             document.shift_remove(PROXY);
         }
     }

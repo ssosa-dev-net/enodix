@@ -476,7 +476,9 @@ test("a folder's jump host that cannot be read is said to keep hosts from connec
   for (const key of ["jump_host", "proxy", "proxy_command"]) {
     const chip = text(`[data-inherited=${key}]`);
     expect(chip).toContain("cannot be read");
-    expect(chip).toContain("Nothing below connects until this is put right");
+    expect(chip).toContain(
+      "Keeps the hosts below from connecting until it is put right",
+    );
   }
 
   document
@@ -496,4 +498,18 @@ test("a host below says where the jump host that cannot be read is (#620)", asyn
   expect(chip).toContain("cannot be read");
   expect(chip).toContain("Site");
   expect(chip).toContain("no connection until it is put right");
+});
+
+test("behind a jump host, a proxy that cannot be read keeps nothing from connecting (#620)", async () => {
+  const site = { kind: "folder", path: "Site" } as const;
+  await start(
+    own({}),
+    effective({
+      jump_host: { value: "gw.yaml", origin: site },
+      unusable_proxy: site,
+    }),
+  );
+  const chip = text("[data-inherited=proxy]");
+  expect(chip).toContain("cannot be read");
+  expect(chip).toContain("not used behind a jump host");
 });

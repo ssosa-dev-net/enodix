@@ -303,9 +303,15 @@ def _allowed(value: Any) -> Dict[str, frozenset]:
 def _logins(exported: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Each host's login (by host id), each from a check of that host
     (#395): never one host's answer for another of the same profile. A
-    refused host stops the load, naming every refused host and why."""
+    refused host stops the load, naming every refused host and why. One
+    that nothing may connect to (:func:`_way_error`) is not asked for: it
+    gets no login, and does not keep the others from loading."""
     root = exported["workspace"]["root"]
-    ids = [host["id"] for host in exported["hosts"] if host["settings"]["credential_profile"]]
+    ids = [
+        host["id"]
+        for host in exported["hosts"]
+        if host["settings"]["credential_profile"] and not _way_error(host)
+    ]
     if not ids:
         return {}
     try:

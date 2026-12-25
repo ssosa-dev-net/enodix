@@ -24,6 +24,7 @@
   import { tick } from "svelte";
   import { profileNames, profiles } from "./profiles.svelte";
   import { proxyCommandProblem, proxyProblem } from "./proxy";
+  import { jumpHostOf } from "./ways";
   import { openView } from "./views";
   import { serialPorts, type SerialPortInfo } from "./session";
   import {
@@ -1095,6 +1096,12 @@
   const refusing = (row: Row): Origin | null =>
     (effective && row.refuses?.(effective)) ?? null;
 
+  /** Whether `row` is a proxy the item's jump host is reached without. */
+  const beside = (row: Row): boolean =>
+    row.key !== "jump_host" &&
+    item.kind === "host" &&
+    jumpHostOf(item.id, effective) !== null;
+
   /** What an overridden setting starts from: what applies now, unless it is
    * only assumed (choosing that very value must count as a change). */
   function prefill(row: Row): string {
@@ -1250,8 +1257,10 @@
               >
               <span class="chip-origin"
                 >{isOwn(refused, item)
-                  ? "Nothing below connects until this is put right"
-                  : `${inheritedFrom(refused)}: no connection until it is put right`}</span
+                  ? "Keeps the hosts below from connecting until it is put right"
+                  : beside(row)
+                    ? `${inheritedFrom(refused)}: not used behind a jump host`
+                    : `${inheritedFrom(refused)}: no connection until it is put right`}</span
               >
             {:else if applied}
               <span class="chip-value">{show(applied.value)}</span>
