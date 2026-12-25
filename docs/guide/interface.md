@@ -211,7 +211,11 @@ it, and the terminals in tabs and split panes.
   names its schedule in the Jobs view's list and in its tab. One that ran
   nothing (its logins are in the vault, which nobody was there to unlock,
   or its plan is no longer the one reviewed) is listed as **not run**, and
-  its tab says why.
+  its tab says why. The list adds such a run while the view is open, within a few
+  seconds.
+- **Past runs** (the Jobs view): each with what it ran, on what, the saved job
+  or schedule it was started from, when, and how it ended, with **git store not
+  updated** for a config backup that could not be committed.
 - **Save as job** (job tab pre-flight, run tab) keeps the snippet's
   variable answers in `_jobs.yaml`, which the team shares, except for
   variables whose names look like secrets (password, secret, key, token,

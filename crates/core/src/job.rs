@@ -278,6 +278,10 @@ pub struct JobPlan {
     /// in, skipped hosts included (#514): a host may run without a setting
     /// its folder means to give it. Advice only.
     pub folder_problems: Vec<FolderProblem>,
+    /// The saved job it was planned from, by name (#602), kept with its run
+    /// ([`Self::of_saved_job`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_job: Option<String>,
     /// Keeps the open ones it counts on.
     #[serde(skip)]
     jumps: PlanJumps,
@@ -376,6 +380,17 @@ enum ScriptRun {
 }
 
 impl JobPlan {
+    /// The plan as one of the saved job called `name` (#602), whose run says
+    /// so ([`results::StoredRun::saved_job`]): if `workspace` has that job
+    /// and it does the plan's step, whatever the answers and the target.
+    pub fn of_saved_job(mut self, workspace: &Workspace, name: Option<&str>) -> Self {
+        self.saved_job = name
+            .and_then(|name| workspace.saved_job(name))
+            .filter(|job| gated::same_work(&job.step, &self.step))
+            .map(|job| job.name.clone());
+        self
+    }
+
     /// The plan with the job's own settings (#157): each host of a snippet
     /// or backup job gets the job's quiet time and longest command where
     /// the job sets them, else its platform definition's, else the app's
@@ -930,6 +945,7 @@ impl JobPlan {
             settings: _,
             routes: _,
             folder_problems: _,
+            saved_job: _,
             jumps: _,
         } = self;
         let missing = !missing_variables.is_empty();
@@ -1899,6 +1915,7 @@ fn plan_hosts(
         settings: JobSettings::default(),
         routes: Vec::new(),
         folder_problems: Vec::new(),
+        saved_job: None,
         jumps: PlanJumps::default(),
     };
     let mut targeted = Vec::new();
@@ -2138,13 +2155,15 @@ fn plan_steps(
 /// Plans the step of the kept run `run` again on its target, as the
 /// workspace is now: hosts added to its folder since run too, hosts gone or
 /// no longer runnable are skipped, and the answers it was given are
-/// reused (a variable a new host lacks is missing again).
+/// reused (a variable a new host lacks is missing again). It is still a run
+/// of the saved job it was one of, if that does the same.
 pub fn plan_again(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     run: &results::StoredRun,
 ) -> Result<JobPlan, PlanError> {
-    plan(workspace, profiles, &run.target, &run.step)
+    let plan = plan(workspace, profiles, &run.target, &run.step)?;
+    Ok(plan.of_saved_job(workspace, run.saved_job.as_deref()))
 }
 
 /// Why the saved job `job` cannot run as the workspace is now: its
@@ -2189,7 +2208,9 @@ pub fn plan_saved(
     if let Some(problem) = saved_job_problem(workspace, job) {
         return Err(problem);
     }
-    let plan = plan(workspace, profiles, &job.target, &job.step)?.with_settings(&job.settings)?;
+    let plan = plan(workspace, profiles, &job.target, &job.step)?
+        .with_settings(&job.settings)?
+        .of_saved_job(workspace, Some(&job.name));
     Ok((job.target.clone(), plan))
 }
 

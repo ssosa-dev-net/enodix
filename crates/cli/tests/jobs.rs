@@ -315,6 +315,7 @@ fn a_saved_job_runs_on_its_target_or_within_the_limit() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].hosts.len(), 1);
     assert_eq!(runs[0].hosts[0].id, HostId::new("Site/r2.yaml"));
+    assert_eq!(runs[0].saved_job.as_deref(), Some("Greet"));
 
     // Without a limit: the job's own target.
     let output = setup.run("run", &["Greet", "--json"]);
@@ -1219,6 +1220,7 @@ fn a_scheduled_run_whose_logins_are_in_the_vault_is_kept_as_not_run() {
         .iter()
         .find(|run| run.schedule.as_deref() == Some("Hourly"))
         .unwrap();
+    assert_eq!(run.saved_job.as_deref(), Some("Greet"));
     assert_eq!(
         serde_json::to_value(&run.step).unwrap()["kind"],
         "snippet",
@@ -1239,7 +1241,7 @@ fn a_run_deletes_the_runs_older_than_the_preference_keeps() {
     let store = RunStore::new(setup.data.join("jobs")).with_schedule("Nightly");
     let target = JobTarget::Folder { path: "".into() };
     let old = store
-        .keep_not_run(SCOPE, &target, &JobStep::ConfigBackup, "long ago")
+        .keep_not_run(SCOPE, &target, &JobStep::ConfigBackup, None, "long ago")
         .unwrap();
     let run = store.run(SCOPE, &old).unwrap();
     let file = store.root().join(SCOPE).join(&old).join("run.yaml");

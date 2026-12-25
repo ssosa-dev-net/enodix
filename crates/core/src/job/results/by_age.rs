@@ -4,7 +4,8 @@
 //! Whatever its age, a run stays that is
 //! - still going, or whose description or times cannot be read;
 //! - the newest of a saved job or of a schedule (and, if that one did not
-//!   run at all, the newest that did);
+//!   run at all, the newest that did). A run names its saved job (#602);
+//!   one kept before that is matched by what it ran;
 //! - what a schedule's hold on a refused password rests on
 //!   ([`RunStore::held_logins`], #488): deleting it would send that
 //!   password again.
@@ -165,7 +166,10 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         let mut seen: Vec<&StoredRun> = Vec::new();
         for run in runs {
             let same = |other: &&StoredRun| {
-                other.target == run.target && same_work(&other.step, &run.step)
+                other.target == run.target
+                    && same_work(&other.step, &run.step)
+                    && other.saved_job.as_deref().map(folded)
+                        == run.saved_job.as_deref().map(folded)
             };
             if !seen.iter().any(same) {
                 seen.push(run);
@@ -175,38 +179,61 @@ fn newest_of_each(runs: &[StoredRun], jobs: Option<&[SavedJob]>) -> BTreeSet<usi
         return kept;
     };
     for job in jobs {
-        // A run does not say which saved job it was. One that fits several
+        let name = folded(&job.name);
+        let named = |run: &StoredRun| {
+            run.saved_job
+                .as_deref()
+                .is_some_and(|of| folded(of) == name)
+        };
+        // A run that names no other job it fits as well as this one: kept
+        // before runs named theirs, or its job was renamed since. One that fits several
         // is the closest one's (`own`), so that a job that asks for its
         // answers does not take the run of another that holds them. Else the
         // next best counts: a job whose folder moved since has only runs on
         // the old one, and its answers may have been changed at pre-flight.
-        let work = |run: &StoredRun| same_work(&run.step, &job.step);
+        let work = |run: &StoredRun| {
+            same_work(&run.step, &job.step)
+                && !jobs.iter().any(|other| {
+                    let of_other = |of: &str| folded(of) == folded(&other.name);
+                    folded(&other.name) != name
+                        && run.saved_job.as_deref().is_some_and(of_other)
+                        && same_work(&run.step, &other.step)
+                        && fit(run, other) >= fit(run, job)
+                })
+        };
         let target = |run: &StoredRun| work(run) && run.target == job.target;
         let own = |run: &StoredRun| {
-            let fits = fit(run, job);
+            let fits = fit(run, job).filter(|_| work(run));
             fits.is_some() && jobs.iter().all(|other| fit(run, other) <= fits)
         };
-        let answers = |run: &StoredRun| fit(run, job).is_some();
-        let _ = keep_newest(runs, &mut kept, own)
-            || keep_newest(runs, &mut kept, answers)
-            || keep_newest(runs, &mut kept, target)
-            || keep_newest(runs, &mut kept, work);
+        let answers = |run: &StoredRun| work(run) && fit(run, job).is_some();
+        let best_first: [&dyn Fn(&StoredRun) -> bool; 5] = [&named, &own, &answers, &target, &work];
+        let newest = |ran: bool, whole: bool, from: usize| {
+            best_first[from..].iter().find_map(|is| {
+                runs.iter().position(|run| {
+                    is(run)
+                        && !(ran && run.not_run.is_some())
+                        && !(whole && run.target != job.target)
+                })
+            })
+        };
+        // A run on some of its hosts (a limit, "Go on anyway") does not stand
+        // in for the newest on all of them. Nor does one that names the job
+        // for the newest that did the same: the name may have been another
+        // job's then, and that run may have the name this one had.
+        for (whole, from) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            kept.extend(newest(false, whole, from));
+            kept.extend(newest(true, whole, from));
+        }
     }
     kept
 }
 
 /// Keeps the newest of `runs` that `is` holds for and, if that one did not
-/// run at all, the newest that did. Whether there is one.
-fn keep_newest(
-    runs: &[StoredRun],
-    kept: &mut BTreeSet<usize>,
-    is: impl Fn(&StoredRun) -> bool,
-) -> bool {
-    let newest = runs.iter().position(&is);
-    let that_ran = runs.iter().position(|run| run.not_run.is_none() && is(run));
-    kept.extend(newest);
-    kept.extend(that_ran);
-    newest.is_some()
+/// run at all, the newest that did.
+fn keep_newest(runs: &[StoredRun], kept: &mut BTreeSet<usize>, is: impl Fn(&StoredRun) -> bool) {
+    kept.extend(runs.iter().position(&is));
+    kept.extend(runs.iter().position(|run| run.not_run.is_none() && is(run)));
 }
 
 /// How closely `run` fits the saved job `job`: with its step, its target and

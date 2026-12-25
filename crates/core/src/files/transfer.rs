@@ -149,6 +149,8 @@ pub struct Transfer {
     /// synchronisation's copy, checked again just before it runs, since
     /// its plan may be hours old by then.
     expect: Option<Expected>,
+    /// The link the editor's save goes through (#594).
+    through: Option<Through>,
     /// What a download does when something has its local name (#524):
     /// `None` replaces it, whatever it is.
     landing: Option<Landing>,
@@ -198,6 +200,18 @@ impl Seen {
     }
 }
 
+/// The link an upload goes through, which stays (#594).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Through {
+    /// The target is the file this link led to. While it does not lead there
+    /// any more the upload fails with [`TransferError::ChangedSinceOpened`].
+    To(String),
+    /// The target is the link itself, as the device does not say where it
+    /// leads: a rename would replace it, so it is written in place or not at
+    /// all.
+    Itself,
+}
+
 /// What a transfer's target must be when it starts ([`Transfer::expect`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Expected {
@@ -226,6 +240,7 @@ impl Transfer {
             resume: None,
             source: None,
             expect: None,
+            through: None,
             landing: None,
         }
     }
@@ -284,6 +299,13 @@ impl Transfer {
         self
     }
 
+    /// Keeps the link the upload goes through ([`Through`]), looked at when
+    /// the target is ([`Self::expecting`]).
+    pub(crate) fn through(mut self, link: Option<Through>) -> Self {
+        self.through = link;
+        self
+    }
+
     /// Fetches `remote` into the local file `local`, replacing a file
     /// there.
     pub fn download(remote: impl Into<String>, local: impl Into<PathBuf>) -> Self {
@@ -300,6 +322,7 @@ impl Transfer {
             resume: None,
             source: None,
             expect: None,
+            through: None,
             landing: None,
         }
     }
@@ -624,6 +647,11 @@ pub enum TransferError {
         "the file changed on the device since it was opened: {reason}. It was not overwritten"
     )]
     ChangedSinceOpened { reason: String },
+    /// Over SCP, the device refused to give back the file the editor opened,
+    /// so whether it changed is not known (#594): the device's words.
+    /// Nothing was sent.
+    #[error("the file on the device could not be read again to see whether it changed: {reason}. It was not overwritten")]
+    NotReadAgain { reason: String },
     /// Connecting for an SCP transfer failed.
     #[error("could not connect for the transfer: {0}")]
     Connect(String),
@@ -911,6 +939,49 @@ impl Link {
         }
     }
 
+    /// Whether `path` is a link on the device, and where it leads (#594).
+    /// Over SCP always [`Behind::NoLink`]: it cannot say, and writes through
+    /// a link anyway.
+    pub(crate) async fn behind_link(&self, path: &str) -> Result<Behind, FileError> {
+        let LinkInner::Sftp { sftp, .. } = &self.inner else {
+            return Ok(Behind::NoLink);
+        };
+        // An answer of `None` is the device's no, not a fault on the way.
+        fn answered<T>(answer: Result<T, FileError>) -> Result<Option<T>, FileError> {
+            match answer {
+                Ok(answer) => Ok(Some(answer)),
+                Err(
+                    FileError::NotFound { .. }
+                    | FileError::PermissionDenied { .. }
+                    | FileError::Refused { .. },
+                ) => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+        let is_link = |entry: &RemoteEntry| entry.kind == super::EntryKind::Link;
+        if !answered(sftp.lstat(path).await)?.is_some_and(|entry| is_link(&entry)) {
+            return Ok(Behind::NoLink);
+        }
+        let there = answered(sftp.stat(path).await)?.is_some();
+        // Some devices only tidy the path up, and answer with the link's.
+        if let Some(target) = answered(sftp.canonical(path).await)? {
+            let led_to = match sftp.lstat(&target).await {
+                Ok(entry) => !is_link(&entry),
+                // The end of a link that leads nowhere yet, as OpenSSH says it.
+                Err(FileError::NotFound { .. }) => !there,
+                error => answered(error)?.is_some(),
+            };
+            if led_to {
+                return Ok(Behind::File(target));
+            }
+        }
+        Ok(if there {
+            Behind::Unsaid
+        } else {
+            Behind::Nothing
+        })
+    }
+
     /// The free and total space of the file system holding `folder`
     /// ([`Sftp::space`]); over SCP, and where the device does not say,
     /// `None`: unknown, never a guess (#167).
@@ -981,6 +1052,20 @@ impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Link").field(&self.protocol()).finish()
     }
+}
+
+/// What is behind a name on the device ([`Link::behind_link`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Behind {
+    /// It is no link.
+    NoLink,
+    /// It is a link to the file of this path (which may be gone).
+    File(String),
+    /// It is a link to something, and the device does not say to what.
+    Unsaid,
+    /// It is a link to something that is not there, and the device does not
+    /// say to what.
+    Nothing,
 }
 
 /// Follows one transfer: its latest [`Status`], ending with
@@ -2246,7 +2331,7 @@ async fn run(
     // plan saw (#359), and the editor's save while the file is the one it
     // opened (#525): a file edited since then is not overwritten.
     let as_expected = match (&transfer.expect, &link.inner) {
-        (Some(_), LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
+        (_, LinkInner::Sftp { sftp, .. }) => still_as_expected(link, sftp, transfer).await,
         (Some(Expected::Opened(opened)), LinkInner::Scp(connect)) => {
             let reading =
                 scp_as_opened(connect.as_ref(), remote, opened, &progress, cancel.clone());
@@ -2348,7 +2433,8 @@ async fn run(
 }
 
 /// Whether the target of `transfer` is still what it expects
-/// ([`Transfer::expect`]; `Ok` when it expects nothing), looked at just
+/// ([`Transfer::expect`]; `Ok` when it expects nothing), and the link it
+/// goes through still leads there ([`Transfer::through`]), looked at just
 /// before it starts and again just before the copy is put in place (#359):
 /// an edit made during a long copy is not overwritten.
 async fn still_as_expected(
@@ -2356,6 +2442,17 @@ async fn still_as_expected(
     sftp: &Sftp,
     transfer: &Transfer,
 ) -> Result<(), TransferError> {
+    if let Some(Through::To(name)) = &transfer.through {
+        let behind = device_step(sftp, link.behind_link(name)).await?;
+        if behind != Behind::File(transfer.remote.clone()) {
+            return Err(TransferError::ChangedSinceOpened {
+                reason: format!(
+                    "the link {name} does not lead to {} any more",
+                    transfer.remote
+                ),
+            });
+        }
+    }
     match &transfer.expect {
         Some(Expected::Opened(opened)) => {
             let reason = match device_step(sftp, sftp.stat(&transfer.remote)).await {
@@ -3236,6 +3333,13 @@ async fn sftp_upload(
             return Outcome::Failed { error, partial };
         }
     };
+    // Gone since it was looked at: put at the link's name, the copy would
+    // replace the link (#594).
+    if old_mode.is_none() && options.through == Some(Through::Itself) {
+        return failed(TransferError::ChangedSinceOpened {
+            reason: NO_LONGER_THERE.into(),
+        });
+    }
     // Free room, asked where the device can tell (#167): before anything is
     // written, so the user can cancel or send anyway. A device that does
     // not say is never blocked. A file that is there has its own check
@@ -4061,10 +4165,45 @@ async fn scp_as_opened(
         (Some(Ok(_)), _) => Some(Err(TransferError::ChangedSinceOpened {
             reason: "its contents on the device are not the ones you opened".into(),
         })),
-        (Some(Err(error)), _) => Some(Err(scp_error(&connection, error).await)),
+        (Some(Err(error)), _) => Some(Err(match scp_error(&connection, error).await {
+            // A file that is gone is a refusal in the device's own words, as
+            // SCP has no code for it (#594). One the app has a hint for is of
+            // SCP as a whole, and the upload would meet it too. A folder is
+            // no question: the device would put the upload inside it.
+            TransferError::Scp(ScpError::Refused {
+                message,
+                hint: None,
+            }) if !says_it_is_no_file(&message) => {
+                if says_it_is_gone(&message) {
+                    TransferError::ChangedSinceOpened {
+                        reason: NO_LONGER_THERE.into(),
+                    }
+                } else {
+                    TransferError::NotReadAgain { reason: message }
+                }
+            }
+            error => error,
+        })),
     };
     connection.close().await;
     read
+}
+
+/// Whether a device's refusal to send a file says that there is none, and
+/// not that its `scp` program, or a library of it, is missing.
+fn says_it_is_gone(message: &str) -> bool {
+    let message = message.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|words| message.contains(words));
+    says(&["no such file", "file not found"]) && !says(&["scp: no such file", "shared object"])
+}
+
+/// Whether a device's refusal to send a file (or the app's, on its folder
+/// header) says that something else has the name.
+fn says_it_is_no_file(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["not a regular file", "is a directory", "is a folder"]
+        .iter()
+        .any(|words| message.contains(words))
 }
 
 async fn scp_upload(
