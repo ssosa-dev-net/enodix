@@ -529,7 +529,7 @@ fn unattended(
                    reason: String| {
         wait_for_operator();
         let run = runs
-            .keep_not_run(&id, &target, &step, &reason)
+            .keep_not_run(&id, &target, &step, job.as_deref(), &reason)
             .map_err(|error| {
                 Failure::Error(format!("{reason}; and it could not be kept: {error}"))
             })?;

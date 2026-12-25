@@ -1647,7 +1647,7 @@ fn a_scheduled_run_that_did_not_run_is_kept_saying_why() {
     };
     let step = answering("show", &[("vlan", "42"), ("enable_password", "hunter2xyz")]);
     let id = runs
-        .keep_not_run("ws-1", &target, &step, "the vault is locked")
+        .keep_not_run("ws-1", &target, &step, None, "the vault is locked")
         .unwrap();
 
     let listed = runs.list("ws-1").unwrap();
@@ -1669,8 +1669,152 @@ fn a_scheduled_run_that_did_not_run_is_kept_saying_why() {
     // begun elsewhere names none, and has no reason not to have run.
     let other = RunStore::new(temp.path().join("jobs"));
     let id = other
-        .keep_not_run("ws-1", &target, &step, "plan changed")
+        .keep_not_run("ws-1", &target, &step, None, "plan changed")
         .unwrap();
     let run = other.run("ws-1", &id).unwrap();
     assert_eq!(run.schedule, None);
+}
+
+/// A run says which saved job it was started from (#602), also once it is run
+/// again, as long as that job still does the same; its name is as the
+/// workspace writes it now.
+#[test]
+fn a_run_names_the_saved_job_it_was_started_from() {
+    let temp = TempDir::new().unwrap();
+    let jobs = "Versions:\n  snippet: show\n  folder: Site\n";
+    let files = |jobs: &str| {
+        [
+            ("Site/_folder.yaml", "credential_profile: lab\n".to_string()),
+            ("Site/r1.yaml", host(22)),
+            (
+                "_snippets.yaml",
+                "show: show version\nother: show clock\n".into(),
+            ),
+            ("_jobs.yaml", jobs.into()),
+        ]
+    };
+    let before = workspace(&temp, &files(jobs));
+    let store = store(&before);
+    let runs = RunStore::new(temp.path().join("jobs"));
+    let ws = id(&before).to_string();
+    let saved_job_of = |target: &JobTarget, plan: &JobPlan| {
+        let mut recorder = runs.begin(&ws, target, plan).unwrap();
+        record_finished(&mut recorder, plan, &["version 1\n"]);
+        runs.run(&ws, recorder.id()).unwrap()
+    };
+
+    let profiles = Profiles::new(&store, &before);
+    let (target, planned) = job::plan_saved(&before, &profiles, "versions").unwrap();
+    let run = saved_job_of(&target, &planned);
+    assert_eq!(run.saved_job.as_deref(), Some("Versions"));
+    let again = job::plan_again(&before, &profiles, &run).unwrap();
+    assert_eq!(again.saved_job.as_deref(), Some("Versions"));
+
+    // The same step started from no saved job names none, and its
+    // description is as it was before there was a name.
+    let by_hand = plan(&before, &store, &target, &snippet("show"));
+    let by_hand = saved_job_of(&target, &by_hand);
+    assert_eq!(by_hand.saved_job, None);
+    let description = runs.root().join(&ws).join(&by_hand.id).join(RUN_FILE);
+    let text = fs::read_to_string(description).unwrap();
+    assert!(!text.contains("saved_job"), "{text}");
+
+    // Now the job does something else, or is gone.
+    for changed in ["Versions:\n  snippet: other\n  folder: Site\n", "{}\n"] {
+        fs::write(before.root().join("_jobs.yaml"), changed).unwrap();
+        let after = Workspace::open(before.root()).unwrap();
+        let profiles = Profiles::new(&store, &after);
+        let again = job::plan_again(&after, &profiles, &run).unwrap();
+        assert_eq!(again.saved_job, None, "{changed}");
+    }
+}
+
+/// What another process keeps changes the mark (#602): a run that comes, goes
+/// on, ends or goes. What the store's own process keeps does not while it
+/// runs, and listing the runs never does.
+#[test]
+fn the_mark_of_the_runs_changes_with_what_another_process_keeps() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _, planned) = site(&temp);
+    let ws = id(&workspace);
+    let app = RunStore::new(temp.path().join("jobs"));
+    // Another store counts as another process: it shares no list of runs.
+    let other = RunStore::new(temp.path().join("jobs"));
+    let mut last = app.mark(ws).unwrap();
+    let mut changed = |what: &str, expected: bool| {
+        let now = app.mark(ws).unwrap();
+        assert_eq!(now != last, expected, "{what}");
+        last = now;
+        app.list(ws).unwrap();
+        assert_eq!(app.mark(ws).unwrap(), last, "listed after: {what}");
+    };
+    changed("nothing kept yet", false);
+
+    let mut recorder = other.begin(ws, &folder("Site"), &planned).unwrap();
+    changed("a run began", true);
+    changed("nothing happened", false);
+    recorder
+        .record(&JobEvent::State {
+            host: planned.hosts[0].id.clone(),
+            state: HostState::Connecting,
+        })
+        .unwrap();
+    recorder.flush().unwrap();
+    changed("a host went on", true);
+    record_finished(&mut recorder, &planned, &["one\n", "two\n"]);
+    let run = recorder.id().to_string();
+    drop(recorder);
+    changed("it ended", true);
+    changed("nothing happened since", false);
+    // Looked at between the making of a run's folder and its description.
+    let description = other.root().join(ws).join(&run).join(RUN_FILE);
+    let aside = temp.path().join("aside.yaml");
+    fs::rename(&description, &aside).unwrap();
+    app.list(ws).unwrap();
+    changed("its description is not there", true);
+    fs::rename(&aside, &description).unwrap();
+    changed("its description came", true);
+    other.delete(ws, &run).unwrap();
+    changed("it was deleted", true);
+
+    let mut own = app.begin(ws, &folder("Site"), &planned).unwrap();
+    changed("a run of its own began", true);
+    record_finished(&mut own, &planned, &["one\n", "two\n"]);
+    changed("its own went on and ended", false);
+}
+
+/// A run begins though another process looks at that very moment whether it is
+/// going (#602), which takes the lock for an instant.
+#[test]
+fn looking_at_the_runs_never_keeps_one_from_beginning() {
+    let temp = TempDir::new().unwrap();
+    let (workspace, _, planned) = site(&temp);
+    let ws = id(&workspace);
+    let root = temp.path().join("jobs");
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let looking = RunStore::new(&root);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    looking.running(ws);
+                }
+            });
+        }
+        let runs = RunStore::new(&root);
+        let begun: Vec<_> = (0..300)
+            .map(|_| {
+                let begun = runs
+                    .begin(ws, &folder("Site"), &planned)
+                    .map(|recorder| recorder.id().to_string());
+                // The fewer there are, the more often each is looked at.
+                // (One looked at right now may stay, on Windows.)
+                begun.map(|run| drop(runs.delete(ws, &run)))
+            })
+            .collect();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for one in begun {
+            one.unwrap();
+        }
+    });
 }
