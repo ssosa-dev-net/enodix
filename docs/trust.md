@@ -670,7 +670,7 @@ readable by anyone who can read your files:
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
 | Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
-| The record of the session logs, and of what was sent outside them: job runs, steps, pastes, scripts, approvals (names of hosts, logs and operators, sizes, hashes, digests) | `integrity` in the log folder    | No, and not signed                      |
+| The record of the session logs, and of what was sent outside them: job runs, steps, confirmed pastes, scripts, approvals (names and addresses of hosts, names of logs, jobs, snippets, scripts and operators, what each approval covers, sizes, hashes, digests) | `integrity` in the log folder    | No, and not signed                      |
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
@@ -1118,10 +1118,11 @@ Only you can, on this computer: neither a workspace nor a job can name one.
 What goes there is what the logs hold, secrets a device shows included, and the
 lines of their record. Those tell of job runs, a snippet's steps, pastes you
 confirmed, what scripts sent and approvals, also for a host whose **Logging** is
-off: who did what on which hosts, with digests, and never output, a line that
-was sent or a secret. `enodix-cli run` and `enodix-cli backup` write such lines
-as well, to the same server and folder. A schedule runs one of them, so it does
-so with the app closed too.
+off: who did what on which hosts, by name and address, with digests, and never
+output, a line that was sent or a secret. `enodix-cli run` and
+`enodix-cli backup` write such lines as well, to the same server and folder, and
+copy into the folder every ended log that is not there yet. A schedule runs one
+of them, so it does both with the app closed too.
 
 - Over `tls://` the server must show a certificate for the name you typed,
   signed by an authority this computer trusts; there is no way to accept
@@ -2111,7 +2112,8 @@ taken as its first and use the logins without asking.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, a
   script of yours sends it, or you set a folder on a file server or a syslog
-  server for copies of the session logs.
+  server for copies of the session logs. The names and addresses of the hosts
+  you work on go there with them, in the lines of their record.
 - It opens no port reachable from the network unless you start the TFTP,
   SFTP or FTP server, and then only that server: the TFTP server's port on the
   address you chose and, for each transfer, a port the system picks on the

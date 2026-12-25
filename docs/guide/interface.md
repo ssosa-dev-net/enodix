@@ -430,11 +430,12 @@ it, and the terminals in tabs and split panes.
   making a folder of other things a workspace, the
   workspace switcher, the vault's forms, the unlock and start-over screen,
   whether to save changes to a host or a snippet before its tab closes,
-  opening a layout over Files tabs with transfers or text not saved,
-  closing the main window, and closing a session window with live
-  sessions (over that window). So does "Remove a comment from …?": a change
-  that cannot be saved without taking comments out of a workspace file names
-  them first, and **Cancel** saves nothing (see
+  saving a layout, opening one over Files tabs with transfers or text not
+  saved, closing jump host connections that sessions share, closing the main
+  window, and closing a session window with live sessions (over that window).
+  So does "Remove a comment from …?": it names the comments that a change
+  cannot be saved without taking out of a workspace file, and **Cancel** saves
+  nothing (see
   [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).
 - **First window**: with no workspace open, the active pane shows the
   welcome view (recent workspaces, open a folder, create a workspace,
