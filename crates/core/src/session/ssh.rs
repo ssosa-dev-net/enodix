@@ -33,6 +33,7 @@ use super::recording::{FirstBytes, Recording};
 use super::shared_jumps::{
     FullHop, Heard, Identity, JumpAccess, Lease, LoggedIn, SharedJumpUse, Turn, Way,
 };
+use super::unclaimed::Unclaimed;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
@@ -803,24 +804,36 @@ impl DeviceConnection {
     }
 
     /// A channel to `host:port` as the device reaches them, for a program
-    /// that connected from `from`.
+    /// that connected from `from`. It is opened by a task of its own: a
+    /// channel the device opens once nobody waits for it, after the connect
+    /// timeout or because this was dropped, is closed ([`Unclaimed`]).
     pub(super) async fn direct_tcpip(
         &self,
         host: &str,
         port: u16,
         from: std::net::SocketAddr,
-    ) -> Result<Channel<client::Msg>, forward::Refusal> {
-        let opening = self.connection.channel_open_direct_tcpip(
-            host,
-            u32::from(port),
-            from.ip().to_string(),
-            u32::from(from.port()),
-        );
+    ) -> Result<Unclaimed, forward::Refusal> {
+        let connection = self.connection.clone();
+        let destination = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opened = connection
+                .channel_open_direct_tcpip(
+                    destination,
+                    u32::from(port),
+                    from.ip().to_string(),
+                    u32::from(from.port()),
+                )
+                .await;
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        // Without an answer, the task has gone with the app's runtime.
+        let answered = async { answered.await.unwrap_or(Err(russh::Error::Disconnect)) };
         let refused = |reason: String, socks_reply| forward::Refusal {
             reason: format!("the device could not reach {host} port {port} ({reason})"),
             socks_reply,
         };
-        match tokio::time::timeout(self.timeout, opening).await {
+        match tokio::time::timeout(self.timeout, answered).await {
             Ok(Ok(channel)) => Ok(channel),
             Ok(Err(error)) => {
                 let reply = match &error {
@@ -2192,11 +2205,38 @@ enum JumpLink {
 }
 
 struct OwnLink {
-    handle: Handle<Client>,
+    handle: Arc<Handle<Client>>,
+    /// Dropped with it: ends what [`OwnLink::open`] still waits for.
+    held: watch::Sender<()>,
     algorithms: NegotiatedAlgorithms,
     _guard: CommandGuard,
     /// Closes the channel it goes over, on a shared jump host's.
     _cut: Option<HopCut>,
+}
+
+impl OwnLink {
+    /// A channel to `host:port` as the jump host reaches them. It is opened
+    /// by a task of its own, which ends with the link: a channel the jump
+    /// host confirms after its asker has gone is closed, as others may go
+    /// over the connection too (a script's tunnels).
+    async fn open(&self, host: &str, port: u16) -> Result<Channel<client::Msg>, russh::Error> {
+        let handle = self.handle.clone();
+        let mut held = self.held.subscribe();
+        let host = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opening = handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+            let opened = tokio::select! {
+                opened = opening => opened,
+                // Nothing is ever sent: the link has gone, and with this
+                // the connection.
+                _ = held.changed() => return,
+            };
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        let opened = answered.await.unwrap_or(Err(russh::Error::Disconnect));
+        opened.map(Unclaimed::take)
+    }
 }
 
 impl JumpLink {
@@ -2779,7 +2819,8 @@ async fn connect_jumps_once(
                 JumpLink::Shared(lease)
             }
             Err(own) => JumpLink::Own(Box::new(OwnLink {
-                handle: own.handle,
+                handle: Arc::new(own.handle),
+                held: watch::Sender::new(()),
                 algorithms: own.algorithms,
                 _guard: own.guard,
                 _cut: own.cut,
@@ -3144,11 +3185,7 @@ async fn channel_through(
     port: u16,
 ) -> Result<Channel<client::Msg>, OpenError> {
     let opened = match via.link {
-        JumpLink::Own(own) => {
-            own.handle
-                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-                .await
-        }
+        JumpLink::Own(own) => own.open(host, port).await,
         JumpLink::Shared(lease) => hop_channel::open(lease, host, port).await,
     };
     opened.map_err(|error| {

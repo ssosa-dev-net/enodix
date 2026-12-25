@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::shared_jumps::Lease;
+use super::unclaimed::Unclaimed;
 use super::unread::Unread;
 
 /// How long the last of what was written to a device has to go out once
@@ -48,11 +49,10 @@ pub(super) async fn open(
             hop.connection()
                 .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
         let opened = hop.opening(opening).await;
-        if let Err(Ok(unwanted)) = answer.send(opened) {
-            let _ = unwanted.close().await;
-        }
+        let _ = answer.send(opened.map(Unclaimed::new));
     });
-    answered.await.unwrap_or(Err(russh::Error::Disconnect))
+    let opened = answered.await.unwrap_or(Err(russh::Error::Disconnect));
+    opened.map(Unclaimed::take)
 }
 
 /// The bytes of a channel of a shared connection (see the module).

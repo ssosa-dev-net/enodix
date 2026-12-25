@@ -540,6 +540,139 @@ async fn a_forward_can_be_stopped_and_the_session_goes_on() {
     support::output_ending_with(&mut events, &server.prompt()).await;
 }
 
+/// Waits until `count` connections are open on the device.
+async fn open_on_the_device(server: &TestSshServer, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        while server.quirks().forwards_open() != count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} open", server.quirks().forwards_open()));
+}
+
+/// Stopping a forward ends its connections on the device too, though the
+/// session goes on: one that is open, and one the device opens only later
+/// (#626).
+#[tokio::test]
+async fn a_stopped_forward_leaves_no_connection_open_on_the_device() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::ticks().await;
+    let manager = support::manager();
+    let to = service.port();
+    let forwards = vec![
+        forward("open", &format!("L 0:127.0.0.1:{to}")),
+        forward("proxy", "D 0"),
+        forward("late", &format!("L 0:127.0.0.1:{to}")),
+    ];
+    let (id, mut events) = open(&manager, server.target(), forwards).await;
+    let reported = statuses(&manager, id);
+
+    let mut download = TcpStream::connect(("127.0.0.1", listening(&reported[0])))
+        .await
+        .unwrap();
+    assert_eq!(banner(&mut download).await, "tick");
+    let (_through_proxy, reply) = socks(listening(&reported[1]), "127.0.0.1", to).await;
+    assert_eq!(reply, 0);
+    open_on_the_device(&server, 2).await;
+    assert_eq!(manager.stop_forward(id, "open").await, Ok(true));
+    open_on_the_device(&server, 1).await;
+    assert_eq!(manager.stop_forward(id, "proxy").await, Ok(true));
+    open_on_the_device(&server, 0).await;
+
+    server
+        .quirks()
+        .confirm_forwards_after(Duration::from_millis(600));
+    let _asking = TcpStream::connect(("127.0.0.1", listening(&reported[2])))
+        .await
+        .unwrap();
+    open_on_the_device(&server, 1).await;
+    assert_eq!(manager.stop_forward(id, "late").await, Ok(true));
+    open_on_the_device(&server, 0).await;
+
+    // The session is still there.
+    manager.write(id, b"show clock\r".to_vec()).unwrap();
+    support::output_ending_with(&mut events, &server.prompt()).await;
+}
+
+/// Nor do those that the device opens just as the forward is stopped: some
+/// were given to nobody, and closed by nobody (#626). Chance decides which
+/// are, so there are many, a few times over.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_opened_as_their_forward_stops_are_closed_on_the_device() {
+    const MANY: usize = 40;
+    let server = TestSshServer::start().await;
+    let service = TcpService::ticks().await;
+    let manager = support::manager();
+    let spec = format!("L 0:127.0.0.1:{}", service.port());
+    let rounds: Vec<String> = (0..12).map(|round| format!("round {round}")).collect();
+    let forwards = rounds.iter().map(|name| forward(name, &spec)).collect();
+    let (id, _events) = open(&manager, server.target(), forwards).await;
+    server
+        .quirks()
+        .confirm_forwards_after(Duration::from_millis(100));
+
+    for status in statuses(&manager, id) {
+        let port = listening(&status);
+        let confirmed = server.forwarded();
+        let mut programs = Vec::new();
+        for _ in 0..MANY {
+            programs.push(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
+        }
+        tokio::time::timeout(WAIT, async {
+            while server.forwarded() == confirmed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the device opened none");
+        assert_eq!(manager.stop_forward(id, &status.name).await, Ok(true));
+        // All that were asked for have an answer by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open_on_the_device(&server, 0).await;
+    }
+}
+
+/// A connection the device opens once its program has gone, or once the
+/// forward no longer waits for it, is closed there as well (#626).
+#[tokio::test]
+async fn a_connection_opened_for_nobody_is_closed_on_the_device() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::ticks().await;
+    let manager = support::manager();
+    let mut target = server.target();
+    target.connect_timeout = Duration::from_secs(2);
+    let forwards = vec![
+        forward("proxy", "D 0"),
+        forward("late", &format!("L 0:127.0.0.1:{}", service.port())),
+    ];
+    let (id, _events) = open(&manager, target, forwards).await;
+    let reported = statuses(&manager, id);
+
+    let quirks = server.quirks();
+    quirks.confirm_forwards_after(Duration::from_millis(400));
+    let port = listening(&reported[0]);
+    let mut program = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    program.write_all(&[5, 1, 0]).await.unwrap();
+    program.read_exact(&mut [0; 2]).await.unwrap();
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&service.port().to_be_bytes());
+    program.write_all(&request).await.unwrap();
+    open_on_the_device(&server, 1).await;
+    // It breaks off: its connection is reset.
+    program.set_zero_linger().unwrap();
+    drop(program);
+    open_on_the_device(&server, 0).await;
+
+    // Past the connect timeout.
+    quirks.confirm_forwards_after(Duration::from_millis(2500));
+    let port = listening(&reported[1]);
+    let mut program = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    open_on_the_device(&server, 1).await;
+    assert!(until_closed(&mut program).await.is_empty());
+    open_on_the_device(&server, 0).await;
+}
+
 #[tokio::test]
 async fn forwards_end_with_the_session_and_open_again_on_reconnect() {
     let server = TestSshServer::start().await;
