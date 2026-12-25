@@ -1877,6 +1877,11 @@ pub(crate) struct Screen {
     pub(crate) fresh: bool,
     /// The line last sent: its echo is not looked in.
     echo: Option<String>,
+    /// The line shown when it was sent.
+    typed_on: String,
+    /// Whether the device completed the line the echo is on (#614): what is
+    /// shown now is not the echo.
+    echoed: bool,
     /// How much was dropped from the start of `done`: a place counted from
     /// the run's start ([`Self::mark`]) is that much more than in `done`.
     dropped: usize,
@@ -1890,6 +1895,11 @@ impl Screen {
         let lines = self.text.push(bytes);
         self.done.push_str(&lines);
         self.fresh = true;
+        if let Some(echo) = self.echo.as_deref().filter(|_| !self.echoed) {
+            self.echoed = lines
+                .lines()
+                .any(|line| line.trim_end().ends_with(echo.trim_end()) && !self.untouched(line));
+        }
         let over = self.done.len().saturating_sub(KEPT_TEXT);
         if over > 0 {
             let mut cut = over;
@@ -1973,6 +1983,8 @@ impl Screen {
     pub(crate) fn sent(&mut self, echo: Option<&str>) {
         self.from = self.all().len();
         self.fresh = false;
+        self.typed_on = self.text.current_line();
+        self.echoed = false;
         self.echo = echo
             .filter(|line| !line.trim().is_empty())
             .map(str::to_string);
@@ -1981,7 +1993,14 @@ impl Screen {
     /// The line just sent (after [`Self::sent`]) was `echo`: its echo is not
     /// looked in.
     pub(crate) fn echoes(&mut self, echo: &str) {
+        self.echoed = false;
         self.echo = Some(echo.to_string()).filter(|line| !line.trim().is_empty());
+    }
+
+    /// Whether `line` is the one the last line was typed on, with nothing
+    /// typed on it: the prompt it was typed at, not its echo.
+    fn untouched(&self, line: &str) -> bool {
+        !line.trim().is_empty() && line.trim_end() == self.typed_on.trim_end()
     }
 
     /// Whether the current line is a prompt as `prompt_end` finds it: not
@@ -1989,12 +2008,27 @@ impl Screen {
     /// `#`, `>` or `$` as a prompt does.
     pub(crate) fn at_prompt(&self, prompt_end: &Regex) -> bool {
         let line = self.text.current_line();
-        if let Some(echo) = &self.echo {
-            if line.trim_end().ends_with(echo.trim_end()) {
-                return false;
-            }
+        prompt_end.is_match(&line) && !self.is_echo(&line, prompt_end)
+    }
+
+    /// Whether `line`, the current line, is the echo of the line sent. A
+    /// prompt can end with that line too, if it is only `#` (#614): then
+    /// `line` is the prompt it was typed at, or what is before the `#` is no
+    /// prompt and the device completed the echo before. A device can draw
+    /// the echo a second time.
+    fn is_echo(&self, line: &str, prompt_end: &Regex) -> bool {
+        let Some(echo) = self.echo.as_deref().map(str::trim_end) else {
+            return false;
+        };
+        let Some(before) = line.trim_end().strip_suffix(echo) else {
+            return false;
+        };
+        if self.untouched(line) {
+            return false;
         }
-        prompt_end.is_match(&line)
+        !self.echoed
+            || prompt_end.is_match(before)
+            || (before.trim().is_empty() && echo.trim().chars().count() > 1)
     }
 
     /// The whole line of `all` holding the byte at `at`.
