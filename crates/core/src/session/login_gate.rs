@@ -1479,7 +1479,8 @@ mod tests {
         let earlier = HeldLogin {
             profile: "core".into(),
             host: "r1 and r2".into(),
-            at: "2026-12-24T03:00:00+01:00".into(),
+            // The same day by nearly every computer's clock.
+            at: "2026-12-24T11:00:00+00:00".into(),
             unanswered: true,
         };
         let (run, _cancel) = job(&gate(), false);
