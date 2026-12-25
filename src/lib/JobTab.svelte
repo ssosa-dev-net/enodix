@@ -321,7 +321,13 @@
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     return attempt(async () => {
-      const planned = await planJob(workspace, target, jobStep(), settings);
+      const planned = await planJob(
+        workspace,
+        target,
+        jobStep(),
+        settings,
+        initial?.savedJob,
+      );
       // The plan shown before is forgotten by the shell.
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.

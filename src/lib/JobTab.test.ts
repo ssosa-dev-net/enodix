@@ -273,6 +273,30 @@ test("pre-flight shows each host's times and where they come from, and sets the 
   expect(start().disabled).toBe(true);
 });
 
+test("a saved job planned again with other answers stays that job (#602)", async () => {
+  shell.answer("job_plan", () => planned(2, SNIPPET, true));
+  const asking = planned(1, SNIPPET, true);
+  asking.missingVariables = ["vlan"];
+  asking.savedJob = "Nightly check";
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "snippet",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: asking,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+  document.querySelector("form")!.requestSubmit();
+  await settle();
+  expect(shell.called("job_plan")[0]?.args).toMatchObject({
+    savedJob: "Nightly check",
+  });
+});
+
 test("hosts at once set on a new job survive a replan and are saved (#157)", async () => {
   // The core reports a job's own hosts at once as the plan's default.
   shell.answer("job_plan", (args) => {

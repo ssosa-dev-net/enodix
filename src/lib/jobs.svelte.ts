@@ -74,8 +74,8 @@ interface JobBroadcast {
 
 export const liveJobs = $state({
   jobs: [] as LiveJob[],
-  /** +1 whenever a job starts or finishes, or runs are deleted (the run
-   * lists refetch). */
+  /** +1 whenever a job starts or finishes, runs are deleted, or another
+   * program kept one while a list is open (the run lists refetch). */
   revision: 0,
   /** +1 whenever a backup keeps or checks a configuration (a job's, or a
    * backup on login): the config views refetch. */
@@ -175,6 +175,46 @@ function receive({ id, number, event }: JobBroadcast) {
 async function reload() {
   const records = await invoke<LiveJob[]>("jobs_live");
   for (const record of records) adopt(record);
+}
+
+/** How often an open list of runs asks whether another program (a schedule's
+ * `enodix-cli`) keeps new ones: nothing announces those. */
+export const RUNS_LOOK_MS = 5000;
+
+/** What the open lists of runs were last read with (their `mark`). */
+const runLists = new Set<() => string | undefined>();
+let runsTimer: ReturnType<typeof setInterval> | undefined;
+let lookingAtRuns = false;
+
+/** Has the lists read again if one is out of date. */
+async function lookAtRuns() {
+  if (lookingAtRuns) return;
+  lookingAtRuns = true;
+  try {
+    const now = await invoke<string>("job_runs_mark");
+    const old = [...runLists].some((listed) => (listed() ?? now) !== now);
+    if (old) liveJobs.revision += 1;
+  } catch {
+    // No workspace is open, or its runs can't be read: the list says so.
+  } finally {
+    lookingAtRuns = false;
+  }
+}
+
+/**
+ * Keeps a list of runs up to date while it is open (#602): once the kept
+ * runs are not as of `listed` (the mark they were read with, undefined
+ * before that), `liveJobs.revision` moves on. Returns what ends it.
+ */
+export function followKeptRuns(listed: () => string | undefined): () => void {
+  if (runLists.size === 0) {
+    runsTimer = setInterval(() => void lookAtRuns(), RUNS_LOOK_MS);
+  }
+  runLists.add(listed);
+  return () => {
+    runLists.delete(listed);
+    if (runLists.size === 0) clearInterval(runsTimer);
+  };
 }
 
 let started: Promise<void> | null = null;
