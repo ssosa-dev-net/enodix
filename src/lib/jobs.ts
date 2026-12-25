@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 /** Which hosts a job runs on. */
@@ -547,12 +548,13 @@ export interface ShownPlan extends JobPlan {
 }
 
 /** Works out the pre-flight list (connects to nothing). */
-export function planJob(
+export async function planJob(
   workspace: WorkspaceRoot,
   target: JobTarget,
   step: JobStep,
   settings: JobSettings = {},
 ) {
+  await hostSavesDone();
   return invoke<ShownPlan>("job_plan", { workspace, target, step, settings });
 }
 
@@ -732,11 +734,12 @@ export function countOldRuns(days: number) {
  * Plans a kept run again on its target, as the workspace is now;
  * `notTried`: only on the hosts it did not try (#488).
  */
-export function planAgain(
+export async function planAgain(
   workspace: WorkspaceRoot,
   run: string,
   notTried = false,
 ) {
+  await hostSavesDone();
   return invoke<{ target: JobTarget; plan: ShownPlan }>("job_run_again", {
     workspace,
     run,
@@ -931,7 +934,8 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */
-export function planSavedJob(workspace: WorkspaceRoot, name: string) {
+export async function planSavedJob(workspace: WorkspaceRoot, name: string) {
+  await hostSavesDone();
   return invoke<{ target: JobTarget; plan: ShownPlan }>("saved_job_plan", {
     workspace,
     name,

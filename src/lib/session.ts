@@ -6,6 +6,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome, Shrunk } from "./jobs";
+import { hostSavesDone } from "./hostSaves";
 import {
   adoptSessionJumps,
   sessionJumpsFollowed,
@@ -1074,6 +1075,7 @@ export async function openSession(
     };
     record = (await sessionRecord(id)) ?? NO_RECORD;
   } else {
+    await hostSavesDone();
     current = channels(handlers);
     const opened =
       source.kind === "target"
@@ -1165,6 +1167,7 @@ export async function openSession(
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
       await writing.get(id);
+      await hostSavesDone();
       const lost = droppedPasted.get(id) ?? 0;
       droppedPasted.delete(id);
       // New channels: the old ones ended with the old connection.

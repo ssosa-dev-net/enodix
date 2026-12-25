@@ -18,6 +18,7 @@ import {
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
+import { queueSave } from "./hostSaves";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import * as api from "./workspace";
@@ -1615,10 +1616,6 @@ export function removeHostsOf(ids: string[]) {
   };
 }
 
-// Host saves run one after another, each on the host as the last one left
-// it, so a quick second edit never sends a copy that undoes the first.
-let saving: Promise<void> = Promise.resolve();
-
 /** The tree of the workspace at `workspace`, to save `what` of it: throws
  * while another is open, whose host of that id is another device (#518). */
 function treeOf(workspace: WorkspaceRoot, what: string): Folder {
@@ -1637,7 +1634,7 @@ export function saveHost(
   id: string,
   changes: Partial<Host> | ((current: Host) => Partial<Host>),
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
@@ -1647,7 +1644,6 @@ export function saveHost(
       apply(await api.saveHost(workspace, current, { ...current, ...changed }));
     }),
   );
-  return saving;
 }
 
 /**
@@ -1661,8 +1657,7 @@ export function saveHostOrSay(
   id: string,
   changes: (current: Host) => Partial<Host> | null,
 ): Promise<string | null> {
-  let failure: string | null = null;
-  saving = saving.then(async () => {
+  return queueSave(async () => {
     try {
       const found = api.findHost(treeOf(workspace, id), id);
       if (!found) throw new Error(`${id} is no longer in the workspace`);
@@ -1672,11 +1667,11 @@ export function saveHostOrSay(
         apply(
           await api.saveHost(workspace, current, { ...current, ...changed }),
         );
+      return null;
     } catch (error) {
-      failure = String(error);
+      return String(error);
     }
   });
-  return saving.then(() => failure);
 }
 
 /** Renames the host `id`, answering why it failed (or null). */
@@ -1686,11 +1681,9 @@ export function renameHostOrSay(
   name: string,
 ) {
   // Queued with the saves, so that none writes the host's old path.
-  const run = saving.then(() =>
+  return queueSave(() =>
     inDialog(() => renameItem(workspace, { kind: "host", id }, name)),
   );
-  saving = run.then(() => undefined);
-  return run;
 }
 
 export function setFolderDescription(
@@ -1712,7 +1705,7 @@ export function saveFolderSettings(
   path: string,
   change: (current: Settings) => Settings,
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
@@ -1725,7 +1718,6 @@ export function saveFolderSettings(
       );
     }),
   );
-  return saving;
 }
 
 /** Saves the tags of the folder at `path`, as a function of its last tags. */
@@ -1734,7 +1726,7 @@ export function setFolderTags(
   path: string,
   change: (current: string[]) => string[],
 ) {
-  saving = saving.then(() =>
+  return queueSave(() =>
     attempt(async () => {
       const found = api.findFolder(treeOf(workspace, path), path);
       if (!found) throw new Error(`${path} is no longer in the workspace`);
@@ -1747,7 +1739,6 @@ export function setFolderTags(
       );
     }),
   );
-  return saving;
 }
 
 /**

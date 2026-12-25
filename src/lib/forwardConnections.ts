@@ -15,6 +15,7 @@ import type {
   RemoteForwardQuestion,
 } from "./session";
 import type { TypedLogin } from "./tabLogin";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 export type ForwardConnectionEvent =
@@ -47,7 +48,7 @@ export const plannedForwards = (workspace: WorkspaceRoot, host: string) =>
  * kept from `before`, else the host's stored profile. Returns its id.
  * Refused as a terminal's reconnect is (`reconnectFailure`): kept ones go
  * to a new address only once it is among `confirmed`. */
-export function openHostForwards(
+export async function openHostForwards(
   workspace: WorkspaceRoot,
   host: string,
   credentials: TypedLogin | null,
@@ -55,6 +56,7 @@ export function openHostForwards(
   confirmed: AddressChange[],
   onevent: (event: ForwardConnectionEvent) => void,
 ) {
+  await hostSavesDone();
   return invoke<number>("host_forwards_open", {
     workspace,
     host,

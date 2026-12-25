@@ -72,7 +72,7 @@ pub(super) async fn files_open(
         })
     })??;
     // Held until the browser is there, so that a rename finds it (#463).
-    let guard = shell.workspace();
+    let guard = shell.hold_workspace();
     let workspace = workspace.among(guard.as_ref()).map_err(String::from)?;
     if workspace.host(&host).is_none() {
         return Err(String::from("the host was renamed or removed: connect again").into());

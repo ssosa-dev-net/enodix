@@ -1,13 +1,16 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import type { DialogRequest } from "./inventory.svelte";
 
   interface Props {
     request: DialogRequest;
     onclose: () => void;
+    /** It was closed while its edit was under way (#494), which failed: the
+     * dialog can no longer say so. */
+    onfailedlater: (error: string) => void;
   }
 
-  let { request, onclose }: Props = $props();
+  let { request, onclose, onfailedlater }: Props = $props();
 
   // The form's own copy of the values, filled from the request once (a new
   // request mounts a new dialog).
@@ -21,10 +24,21 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
 
+  // On a slow file server an edit takes a while, and the dialog need not
+  // stay in front of the window until then. Another one may be open by the
+  // time it is done.
+  let closed = false;
+  onDestroy(() => (closed = true));
+
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
-    error = await request.onconfirm({ ...values });
+    const failed = await request.onconfirm({ ...values });
+    if (closed) {
+      if (failed !== null) onfailedlater(failed);
+      return;
+    }
+    error = failed;
     busy = false;
     if (error === null) onclose();
   }
@@ -103,7 +117,10 @@
     {/if}
 
     <div class="actions">
-      <button type="button" onclick={onclose}>Cancel</button>
+      <!-- An edit under way is not undone by closing. -->
+      <button type="button" onclick={onclose}
+        >{busy ? "Close" : "Cancel"}</button
+      >
       <!-- svelte-ignore a11y_autofocus -->
       <button
         type="submit"

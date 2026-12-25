@@ -7,7 +7,8 @@
 //! `app` is the harness, `sessions` opens each kind of session through
 //! `session_open`, `workspace_lock` checks that nothing that locks the
 //! workspace is called while it is held, `made_for` that a command which
-//! names something of a workspace says which. The test servers are the core's
+//! names something of a workspace says which, `in_order` that the main thread
+//! waits for no change of the workspace. The test servers are the core's
 //! (`crates/core/tests/support`).
 
 #[path = "../../../crates/core/tests/support/mod.rs"]
@@ -23,6 +24,7 @@ mod files;
 mod folder_delete;
 mod forwards;
 mod ftp;
+mod in_order;
 mod job_records;
 mod jumps;
 mod layouts;

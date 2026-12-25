@@ -114,6 +114,7 @@ mod files;
 mod forwards;
 mod ftp;
 mod group;
+mod in_order;
 mod jumps;
 mod page_watch;
 mod paste_wait;
@@ -130,6 +131,8 @@ mod steps;
 #[cfg(test)]
 mod tests;
 mod tftp;
+
+use in_order::InOrder;
 
 /// What the app takes from its environment and command line (#98): the
 /// core decides which variables a run honours (`enodix_core::launch`).
@@ -327,7 +330,7 @@ struct Shell {
     /// Which sessions reconnect by themselves, and their tries (#24).
     reconnects: AutoReconnects,
     /// What the interface shows of it is made with [`Shell::view`].
-    workspace: Mutex<Option<Workspace>>,
+    workspace: OpenWorkspace,
     /// What the user answered for the next edit ([`comments_let_go`]).
     comments_let_go: Mutex<Option<CommentsLetGo>>,
     /// Reports changes to the open workspace's files; replaced with it.
@@ -352,25 +355,47 @@ impl Shell {
             .with_secret_lookups(&self.secret_lookups)
     }
 
-    /// The open workspace, held until the guard is dropped. Never call
-    /// anything that takes it again while holding it: the second lock never
-    /// returns (0.8.0's system ssh tab). The shell's tests check every call
-    /// made under it (`src/tests/workspace_lock.rs`), and a debug build panics
-    /// on such a second lock rather than hang (#70).
-    fn workspace(&self) -> WorkspaceGuard<'_> {
+    /// The open workspace as the last finished change left it (#494). It
+    /// never waits for one under way, whose writes may take long on a file
+    /// server, so the window's own thread may ask; what is read stays as it
+    /// is, whatever changes meanwhile.
+    ///
+    /// Not while holding it ([`Shell::hold_workspace`]): that would read it
+    /// as it was before the change.
+    fn workspace(&self) -> WorkspaceNow {
+        debug_assert!(
+            !HOLDING_WORKSPACE.get(),
+            "the workspace was read on the thread that holds it: as it was before the change"
+        );
+        WorkspaceNow(self.workspace.shown().clone())
+    }
+
+    /// The open workspace, held until the guard is dropped: to change it, or
+    /// so that no change comes in between. What was changed is what
+    /// [`Shell::workspace`] reads once it is let go.
+    ///
+    /// This waits for a change under way, so never on the window's own
+    /// thread: a command that holds it runs in order (`in_order.rs`) or on
+    /// the blocking pool ([`off_main`]). Never call anything that takes or
+    /// reads it while holding it: a second hold never returns (0.8.0's system
+    /// ssh tab). The shell's tests check both (`src/tests/workspace_lock.rs`,
+    /// `src/tests/in_order.rs`), and a debug build panics on such a second
+    /// hold rather than hang (#70).
+    fn hold_workspace(&self) -> WorkspaceGuard<'_> {
         debug_assert!(
             !HOLDING_WORKSPACE.get(),
             "the workspace was locked again on the thread that holds it: the lock would never return"
         );
-        let guard = self
+        let held = self
             .workspace
+            .changing
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         HOLDING_WORKSPACE.set(true);
         WorkspaceGuard {
-            held: guard,
+            held,
             changed: false,
-            actions: &self.actions,
+            shell: self,
         }
     }
 
@@ -489,9 +514,13 @@ impl Shell {
             }
         }
         answer_for(app, &workspace, &self.places);
-        let before = self.workspace().replace(workspace);
+        let before = self.hold_workspace().replace(workspace);
         // Another's connections to jump hosts take nothing new (#125).
-        if let Some(before) = before.filter(|before| !same_folder(before.root(), &root)) {
+        if let Some(before) = before
+            .as_ref()
+            .as_ref()
+            .filter(|before| !same_folder(before.root(), &root))
+        {
             self.jumps.workspace_closed(before.root());
         }
         {
@@ -520,7 +549,7 @@ impl Shell {
         // The previous watcher stops here.
         *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = watcher;
 
-        let mut guard = self.workspace();
+        let mut guard = self.hold_workspace();
         let workspace = guard.as_mut().expect("the workspace was just opened");
         // Without a watcher, a save reads every change from outside itself.
         workspace.set_unwatched(unwatched);
@@ -598,7 +627,7 @@ impl Shell {
     /// be reached, or is another workspace now). The app's own edits are
     /// already loaded, so they send nothing; a batch of `changed` files that
     /// is only a host the app just saved, as it is loaded, is not even read
-    /// again in full (`Workspace::note_changes`, #146).
+    /// again in full (`Workspace::has_read`, #146).
     ///
     /// The folder is loaded without holding the workspace (20 000 hosts
     /// take seconds, during which every workspace command would wait);
@@ -606,17 +635,25 @@ impl Shell {
     /// meanwhile is dropped, and loaded again if that edit did not read the
     /// changes noted (`Workspace::awaits_reload`).
     fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
-        let Some(mut revision) = self
-            .workspace()
-            .as_mut()
-            .filter(|w| w.root() == root)
-            .and_then(|w| w.note_changes(changed).then(|| w.revision()))
-        else {
-            return;
+        let mut revision = {
+            let mut guard = self.hold_workspace();
+            // Asked before it is taken to be changed, which copies it: this
+            // runs after each of the app's own saves.
+            if guard
+                .as_ref()
+                .is_none_or(|w| w.root() != root || w.has_read(changed))
+            {
+                return;
+            }
+            let Some(workspace) = guard.as_mut() else {
+                return;
+            };
+            workspace.expect_reload();
+            workspace.revision()
         };
         let (mut guard, fresh) = loop {
             let fresh = Workspace::open(root);
-            let guard = self.workspace();
+            let guard = self.hold_workspace();
             let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
                 return;
             };
@@ -678,21 +715,78 @@ impl Shell {
     }
 }
 
+/// The open workspace (#494): as whoever changes it holds it, and as
+/// everything else reads it meanwhile. The two are one until a change
+/// begins, which is made on a copy.
+#[derive(Default)]
+struct OpenWorkspace {
+    /// Held during a change, however long its writes take.
+    changing: Mutex<Arc<Option<Workspace>>>,
+    /// As the last finished change left it; held only to copy the `Arc`.
+    shown: Mutex<Arc<Option<Workspace>>>,
+}
+
+impl OpenWorkspace {
+    fn shown(&self) -> MutexGuard<'_, Arc<Option<Workspace>>> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The open workspace as it was when it was read: what
+/// [`Shell::workspace`] gives.
+struct WorkspaceNow(Arc<Option<Workspace>>);
+
+impl std::ops::Deref for WorkspaceNow {
+    type Target = Option<Workspace>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 thread_local! {
-    /// Whether this thread holds the open workspace ([`Shell::workspace`]).
+    /// Whether this thread holds the open workspace
+    /// ([`Shell::hold_workspace`]).
     static HOLDING_WORKSPACE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// The open workspace, held: [`Shell::workspace`]'s guard, which notes on
-/// its thread that it is held. Not `Send`, as a `MutexGuard`: a command
+/// The open workspace, held: [`Shell::hold_workspace`]'s guard, which notes
+/// on its thread that it is held. Not `Send`, as a `MutexGuard`: a command
 /// cannot hold it across an `await`, so the thread that took it is the one
-/// that lets it go. What was done to it is then told to the record of what is
-/// sent to devices (#495): another workspace, or another log folder suggested.
+/// that lets it go.
 struct WorkspaceGuard<'a> {
-    held: MutexGuard<'a, Option<Workspace>>,
-    /// It was taken to change it.
+    held: MutexGuard<'a, Arc<Option<Workspace>>>,
+    /// It was changed, and not shown since.
     changed: bool,
-    actions: &'a ActionRecord,
+    shell: &'a Shell,
+}
+
+impl WorkspaceGuard<'_> {
+    /// Opens `workspace` in the place of the one held, which is returned.
+    fn replace(&mut self, workspace: Workspace) -> Arc<Option<Workspace>> {
+        self.changed = true;
+        std::mem::replace(&mut *self.held, Arc::new(Some(workspace)))
+    }
+
+    /// What was changed is what everything reads from now on, before the
+    /// workspace is let go. The sessions learn which hosts reconnect by
+    /// themselves now (#537), and the record of what is sent to devices what
+    /// it needs of it (#495): another workspace, or another log folder
+    /// suggested.
+    fn show(&mut self) {
+        if !std::mem::take(&mut self.changed) {
+            return;
+        }
+        if let Some(workspace) = self.held.as_ref().as_ref() {
+            self.shell.reconnects.follow(workspace);
+        }
+        let before = std::mem::replace(&mut *self.shell.workspace.shown(), Arc::clone(&self.held));
+        // Outside its lock: nobody waits while a large one is let go.
+        drop(before);
+        self.shell
+            .actions
+            .set_workspace(self.held.as_ref().as_ref());
+    }
 }
 
 impl std::ops::Deref for WorkspaceGuard<'_> {
@@ -706,15 +800,15 @@ impl std::ops::Deref for WorkspaceGuard<'_> {
 impl std::ops::DerefMut for WorkspaceGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.changed = true;
-        &mut self.held
+        // A copy, the first time: the one shown stays as it is. With 20 000
+        // hosts that takes some 60 ms, and showing it 40.
+        Arc::make_mut(&mut self.held)
     }
 }
 
 impl Drop for WorkspaceGuard<'_> {
     fn drop(&mut self) {
-        if self.changed {
-            self.actions.set_workspace(self.held.as_ref());
-        }
+        self.show();
         HOLDING_WORKSPACE.set(false);
     }
 }
@@ -875,12 +969,9 @@ struct ListedSavedJob {
 }
 
 impl Shell {
-    /// The open workspace `workspace` as the interface shows it. Every
-    /// command that opens or changes it answers with this, so this is also
-    /// where the sessions learn which hosts reconnect by themselves now
-    /// (#537): the only way to make a view.
+    /// The open workspace `workspace` as the interface shows it: what every
+    /// command that opens or changes it answers with.
     fn view(&self, workspace: &Workspace) -> WorkspaceView {
-        self.reconnects.follow(workspace);
         WorkspaceView {
             revision: workspace.revision(),
             root: workspace.root().display().to_string(),
@@ -1255,7 +1346,7 @@ fn relocate<T>(
     change: impl FnOnce(&mut Workspace) -> Result<Moved<T>, EditError>,
 ) -> Result<Relocated<T>, Refused> {
     let shell = app.state::<Shell>();
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(&shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let let_go = let_go_now(answer, workspace)?;
@@ -1282,9 +1373,12 @@ fn relocate<T>(
             records: &records,
         }),
     );
-    // At once: until then a dropped session of a moved host would not be
-    // found among those that reconnect (#537).
-    shell.reconnects.follow(workspace);
+    // At once, as the records name the new ids now: until then a dropped
+    // session of a moved host would not be found among those that reconnect
+    // (#537), and a paste into one would be asked about by what the host was
+    // as it opened.
+    guard.show();
+    let workspace = guard.as_ref().ok_or("no workspace is open")?;
     // The Port forwards and Files tabs go on under the new ids too, with
     // what the latter transfer (#126, #453, #463). An id taken over from a
     // host that is gone is closed first, on the runtime: its cancelled
@@ -1472,7 +1566,7 @@ fn edit<T>(
     made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, Refused> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let let_go = let_go_now(answer, workspace)?;
@@ -1500,7 +1594,7 @@ fn edit_choosing_profiles<T>(
     chosen: impl FnOnce(&Workspace) -> Option<String>,
     change: impl FnOnce(&mut Workspace) -> Result<T, EditError>,
 ) -> Result<Edited<T>, Refused> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let answer = take_answer(shell);
     let workspace = made_for.among_mut(guard.as_mut())?;
     let chosen = chosen(workspace);
@@ -1774,7 +1868,8 @@ fn with_profiles<E: std::fmt::Display>(
     // lock then find its answer kept (a keychain for the run, a failure for
     // half a minute), so none of them looks again.
     let (has_keychain, no_keychain) = keychain_reading(&shell.credentials);
-    let guard = shell.workspace();
+    // Held: one change of the profiles after another.
+    let guard = shell.hold_workspace();
     let workspace = match made_for {
         Some(made_for) => made_for.among(guard.as_ref())?,
         None => guard.as_ref().ok_or("no workspace is open")?,
@@ -2399,9 +2494,12 @@ fn login_address_accept_now(
     id: HostId,
     changes: Vec<AddressChange>,
 ) -> Result<(), String> {
-    with_profiles_of(&shell, workspace, |profiles| {
-        profiles.accept_address(&id, &changes)
-    })
+    // Held, so that no rename of the host comes in between.
+    let guard = shell.hold_workspace();
+    shell
+        .profiles(workspace.among(guard.as_ref())?)
+        .accept_address(&id, &changes)
+        .map_err(|error| error.to_string())
 }
 
 /// Every stored login of the open workspace that waits for the user's yes
@@ -2429,9 +2527,15 @@ async fn logins_accept(
     changes: Vec<AddressChange>,
 ) -> Result<Vec<AddressChange>, String> {
     off_app(app, move |app| {
-        let left = with_profiles_of(&app.state::<Shell>(), &workspace, |profiles| {
-            profiles.accept_logins(&changes)
-        })?;
+        let shell = app.state::<Shell>();
+        let left = {
+            // Held, so that no rename of a host comes in between.
+            let guard = shell.hold_workspace();
+            shell
+                .profiles(workspace.among(guard.as_ref())?)
+                .accept_logins(&changes)
+                .map_err(|error| error.to_string())?
+        };
         let _ = app.emit(PROFILES_CHANGED_EVENT, ());
         Ok(left)
     })
@@ -2456,7 +2560,9 @@ fn workspace_folder_approve(
     workspace: MadeFor,
 ) -> Result<(), String> {
     {
-        let guard = shell.workspace();
+        // Held: the agent answers for the workspace approved only while it is
+        // the open one.
+        let guard = shell.hold_workspace();
         let workspace = workspace.among(guard.as_ref())?;
         shell
             .places
@@ -2843,7 +2949,7 @@ fn edit_adding_host(
     made_for: &MadeFor,
     change: impl FnOnce(&mut Workspace) -> Result<HostId, EditError>,
 ) -> Result<Edited<HostId>, String> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = made_for.among_mut(guard.as_mut())?;
     let id = change(workspace).map_err(|error| error.to_string())?;
     if let Err(error) = shell.places.see_hosts(workspace, std::slice::from_ref(&id)) {
@@ -3182,7 +3288,7 @@ fn csv_import_run_now(
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = csv_import(&file, mapping, target, split_port, profiles)?;
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
@@ -3299,7 +3405,7 @@ fn ssh_config_import_run_now(
         .clone()
         .ok_or("no SSH config file has been previewed")?;
     import.profiles = profiles;
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let mut report = import
@@ -3448,7 +3554,7 @@ fn session_import_run_now(
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
     let mut import = session_import(&files, target, profiles)?;
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
     let report = import
@@ -3537,7 +3643,7 @@ fn nornir_import_run(
         .lock()
         .clone()
         .ok_or("no Nornir inventory has been previewed")?;
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     let report = import
         .run(workspace, &replace)
@@ -4214,7 +4320,7 @@ fn enrich_apply(
     run: String,
     replace: Vec<HostId>,
 ) -> Result<Edited<EnrichReport>, String> {
-    let mut guard = shell.workspace();
+    let mut guard = shell.hold_workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     // Only the preview of this run in this workspace: another workspace
     // may have hosts with the same ids.
@@ -7850,7 +7956,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         policy_file: _,
         warnings: _,
     } = launch;
+    let in_order = InOrder::default();
     builder
+        .manage(in_order.clone())
         .manage(TestRun {
             smoke,
             web_links_to,
@@ -8152,7 +8260,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                     return Err("the app is not ready".into());
                 };
                 {
-                    let guard = shell.workspace();
+                    // Held: one change of the profiles after another.
+                    let guard = shell.hold_workspace();
                     let Some(workspace) = guard.as_ref() else {
                         return Err("no workspace is open".into());
                     };
@@ -8351,7 +8460,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 secret_lookups,
                 jumps: shared_jumps,
                 reconnects: AutoReconnects::new(),
-                workspace: Mutex::new(None),
+                workspace: OpenWorkspace::default(),
                 comments_let_go: Mutex::new(None),
                 watcher: Mutex::new(None),
             });
@@ -8414,7 +8523,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 session_windows::destroyed(window.app_handle(), window.label());
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(in_order.handler(tauri::generate_handler![
             forwards::host_forwards_planned,
             forwards::host_forwards_open,
             forwards::host_forwards_answer,
@@ -8759,7 +8868,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             python::python_setup_cancel,
             python::python_use_interpreter,
             python::python_turn_off
-        ])
+        ]))
 }
 
 /// How long the app waits, as it quits, for the logs of open sessions to be
@@ -8774,7 +8883,8 @@ const LOG_COPIES_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// for them to end and their runs to be kept; a secret manager's client
 /// that a session waits for is ended (#177). (A crash or a kill runs
 /// nothing: a script's processes end with the app all the same, see
-/// `enodix_core::job`.) The logs of open sessions are finished (#154).
+/// `enodix_core::job`.) The edits sent are written (#494), and the logs of
+/// open sessions finished (#154).
 fn end_with_the_app(app: &AppHandle) {
     tftp::stop_on_exit(app);
     sftp::stop_on_exit(app);
@@ -8794,6 +8904,8 @@ fn end_with_the_app(app: &AppHandle) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
     }
+    // A rename moves logs, so before they are finished.
+    app.state::<InOrder>().finish_with_the_app();
     // Last: what the devices still said while the rest ended is logged.
     if !finish_with_the_app(LOGS_CLOSE_WAIT) {
         eprintln!("some session logs were not finished when the app closed");

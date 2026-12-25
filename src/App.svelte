@@ -47,6 +47,7 @@
     unsavedEdits,
   } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
+  import { hostSavesDone } from "./lib/hostSaves";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
   import AddressCheck from "./lib/AddressCheck.svelte";
@@ -2083,6 +2084,16 @@
     edits: number;
   } | null>(null);
 
+  /** How long closing waits for the edits not yet sent to the shell, which
+   * waits by itself for the ones it has: a save goes out once the one
+   * before is written (#494). */
+  const SAVES_WAIT_MS = 5000;
+
+  async function quit() {
+    await hostSavesDone(SAVES_WAIT_MS);
+    await closeMainWindow();
+  }
+
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
   // every window and every session, and cancels every job (#124): asked
   // once if a session is opening or connected in any window, a transfer or
@@ -2101,7 +2112,7 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs + edits === 0) await closeMainWindow();
+    if (live + transfers + jobs + edits === 0) await quit();
     else quitting = { live, elsewhere, transfers, jobs, edits };
   });
 
@@ -3820,7 +3831,7 @@
     {transfers}
     {jobs}
     {edits}
-    onquit={() => void closeMainWindow()}
+    onquit={() => void quit()}
     oncancel={() => {
       quitting = null;
       requestKeys();
@@ -3893,6 +3904,7 @@
     <Dialog
       request={inventory.dialog}
       onclose={() => (inventory.dialog = null)}
+      onfailedlater={(error) => (inventory.editError = error)}
     />
   {/key}
 {/if}

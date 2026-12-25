@@ -61,9 +61,22 @@ How to build, test and send a change is in
 
 ## The shell
 
-- **Never lock the workspace twice.** While a function holds
-  `shell.workspace()`, it calls nothing that takes that lock: the second call
-  never returns. `src-tauri/src/tests/workspace_lock.rs` looks for it.
+- **What changes the workspace holds it, and what reads it does not.**
+  `shell.hold_workspace()` is for a change, and for what no change may come in
+  between of. It waits for a change under way, whose files may be on a slow
+  file server. `shell.workspace()` reads the workspace as the last finished
+  change left it, and never waits.
+- **Never take the workspace twice.** While a function holds it, it calls
+  nothing that holds or reads it again: a second hold never returns, and a
+  read would miss the change being made.
+  `src-tauri/src/tests/workspace_lock.rs` looks for it.
+- **No command holds the workspace on the main thread**, which draws the
+  window. One that is not `async` and holds it is named in `RUN` in
+  `src-tauri/src/in_order.rs`: those run one after another on a thread of
+  their own, in the order the windows sent them. An `async` one that must
+  find the edits sent before it done is named in `START`.
+  `src-tauri/src/tests/in_order.rs` checks the first part. The second is for
+  the review.
 
 ## Tests
 

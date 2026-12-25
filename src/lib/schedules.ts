@@ -6,6 +6,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type { JobPlan, JobTarget, StoredRun } from "./jobs";
+import { hostSavesDone } from "./hostSaves";
 import type { WorkspaceRoot } from "./madeFor";
 
 export type Day = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
@@ -130,13 +131,14 @@ export function dismissScheduleCheck() {
 }
 
 /** Plans `work` as its scheduled run will, for the user to review. */
-export function planSchedule(
+export async function planSchedule(
   workspace: WorkspaceRoot,
   work: ScheduledWork,
   limit: ScheduleLimit,
   production: boolean,
   guarded: boolean,
 ) {
+  await hostSavesDone();
   return invoke<SchedulePlan>("schedule_plan", {
     workspace,
     work,
