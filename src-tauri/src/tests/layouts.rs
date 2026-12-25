@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use super::app::TestApp;
+use super::app::{TestApp, SESSION_WAIT};
 
 fn describe(app: &TestApp, tab: u64, host: &str) {
     app.call(
@@ -467,7 +467,7 @@ fn the_closed_tabs_of_a_window_that_stopped_answering_come_to_the_main_window() 
 
     app.call("session_window_take_back", json!({ "target": windows[0] }));
 
-    let told: Value = serde_json::from_str(&told.try_recv().unwrap()).unwrap();
+    let told: Value = serde_json::from_str(&told.recv_timeout(SESSION_WAIT).unwrap()).unwrap();
     let tabs = told["closed"]["tabs"].as_array().unwrap();
     // The main window's own closed tab is among them.
     assert_eq!(tabs.len(), 3, "{told}");
