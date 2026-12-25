@@ -18,7 +18,7 @@ export type TypedLogin = { username: string; password: string };
 
 /** Why a tab must ask for the login of the workspace's `host` over SSH
  * (`why`: null when the host simply has no profile), or null when its stored
- * profile logs in. */
+ * profile logs in. Throws why the host is not connected to at all. */
 export async function loginToType(
   workspace: WorkspaceRoot,
   host: string,
@@ -35,6 +35,9 @@ export async function loginToType(
       return {
         why: `${login.changes.map(addressChangeText).join("; ")}: its stored password is not sent to a new address from here. Type the login, or connect to it from the Hosts view to confirm the address.`,
       };
+    case "unreadable":
+      // Nothing to log in to: the tab says why instead (#620).
+      throw login.reason;
     default:
       return { why: null };
   }

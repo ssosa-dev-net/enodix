@@ -239,15 +239,17 @@ impl FileConnection {
         target: SshTarget,
         known_hosts: KnownHosts,
     ) -> Result<Self, ConnectError> {
-        Self::open_unattended_using(target, known_hosts, JumpUse::unattended()).await
+        Self::open_unattended_using(target, known_hosts, JumpUse::unattended(), |_| ()).await
     }
 
     /// [`Self::open_unattended`], using its jump hosts' connections as
-    /// `jumps` says (#125): for a job, those it holds.
+    /// `jumps` says (#125): for a job, those it holds. `waits` is told what
+    /// the login waits for ([`OpeningEvent::Waiting`]).
     pub(crate) async fn open_unattended_using(
         target: SshTarget,
         known_hosts: KnownHosts,
         jumps: JumpUse,
+        waits: impl Fn(Option<String>),
     ) -> Result<Self, ConnectError> {
         let mut opening = Self::open_carrying(target, known_hosts, Vec::new(), None, None, jumps);
         let mut refused = None;
@@ -261,7 +263,8 @@ impl FileConnection {
                     opening.refuse_questions();
                     refused.get_or_insert(ConnectError::QuestionRefused(Box::new(prompt)));
                 }
-                OpeningEvent::Notice(_) | OpeningEvent::Waiting(_) => {}
+                OpeningEvent::Waiting(what) => waits(what),
+                OpeningEvent::Notice(_) => {}
                 OpeningEvent::Opened(connection) => return Ok(connection),
                 OpeningEvent::Failed(error) => {
                     return Err(refused.unwrap_or(ConnectError::Failed(error)))

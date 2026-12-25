@@ -1,5 +1,6 @@
 // A running job's events as the Jobs tab keeps them: a backup's word on
-// its host's retention (#357) is kept per host, live only.
+// its host's retention (#357) and what a host's login waits for (#622) are
+// kept per host, live only.
 
 import { expect, test } from "vitest";
 import { apply, liveJobs, startLiveJobs, type LiveJob } from "./jobs.svelte";
@@ -15,6 +16,7 @@ function job(): LiveJob {
     target: { kind: "folder", path: "Site" },
     plan: {} as LiveJob["plan"],
     states: {},
+    waits: {},
     outputs: {},
     backups: {},
     gitStore: null,
@@ -68,6 +70,24 @@ test("a login that worked with a warning is kept for its host (#497)", () => {
   });
   expect(live.states["r1.yaml"]).toEqual({ kind: "done" });
   expect(live.loginWarnings).toEqual({ "r1.yaml": ["SHA-1"] });
+});
+
+test("what a host waits for goes once it is over, or the host goes on", () => {
+  const live = job();
+  const what = "r1 to accept the same password";
+  for (const host of ["Site/r2.yaml", "Site/r3.yaml", "Site/r4.yaml"]) {
+    apply(live, { kind: "waitsFor", host, what });
+  }
+  expect(live.waits["Site/r2.yaml"]).toBe(what);
+  apply(live, { kind: "waitsFor", host: "Site/r2.yaml", what: null });
+  apply(live, {
+    kind: "state",
+    host: "Site/r3.yaml",
+    state: { kind: "running" },
+  });
+  expect(live.waits).toEqual({ "Site/r4.yaml": what });
+  apply(live, { kind: "finished", hosts: [] });
+  expect(live.waits).toEqual({});
 });
 
 test("the lists of runs are read again once runs were deleted by age", async () => {

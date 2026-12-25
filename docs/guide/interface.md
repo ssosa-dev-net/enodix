@@ -13,7 +13,7 @@ it, and the terminals in tabs and split panes.
   left, the tab bars across the rest. Dragging an empty part of it moves
   the window (and snaps it to screen edges), a double click maximizes or
   restores it; a tab, button or field never drags. Minimize, Maximize or
-  Restore, and Close sit at the right end of the top-right pane's bar;
+  Restore, and Close sit at the right end of the top-right pane's bar.
   They stay inside the
   window at every size it can take: as the window narrows, the side
   view and the other panes give way, and the top-right pane keeps room for
@@ -164,8 +164,9 @@ it, and the terminals in tabs and split panes.
   On a computer with a [policy](policy.md), Preferences has a section **Set
   by your organisation** with what it decides. What it decides is locked where
   you would set it, with a note beside it: **Legacy crypto** in the settings
-  of a host or folder and in a quick connection, and **Check for a new version
-  at start** with **Check now**.
+  of a host or folder and in a quick connection, **Logging** in the settings of
+  a host or folder, and in Preferences **Check for a new version at start** with
+  **Check now**, **Log folder** and **Syslog server**.
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs
@@ -183,6 +184,10 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **waits for r1 to accept the same password** (beside a host in a job's
+  results, and in the tab of a run still going): what the host's login waits
+  for before it goes on. The login to a jump host that several hosts go
+  through is named the same way.
 - **Not tried** (a job's results, a past run): the hosts that were sent
   nothing because another one refused the password, each with which one.
   **Go on anyway…** above the list opens a pre-flight of only those hosts
@@ -433,8 +438,13 @@ it, and the terminals in tabs and split panes.
   folder, switching workspace (and keeping or closing its sessions),
   making a folder of other things a workspace, the
   workspace switcher, the vault's forms, the unlock and start-over screen,
-  closing the main window, and closing a session window with live
-  sessions (over that window).
+  whether to save changes to a host or a snippet before its tab closes,
+  saving a layout, opening one over Files tabs with transfers or text not
+  saved, closing jump host connections that sessions share, closing the main
+  window, and closing a session window with live sessions (over that window).
+  So does "Remove a comment from …?": it shows the comments that a change
+  would remove from a workspace file, and **Cancel** saves nothing (see
+  [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).
 - **First window**: with no workspace open, the active pane shows the
   welcome view (recent workspaces, open a folder, create a workspace,
   quick connect); side views that need a workspace say so. The

@@ -17,7 +17,7 @@ export interface LogFolderSuggestion {
 /** Where logs go now, and whose choice that is. */
 export interface LogRoot {
   folder: string;
-  source: "default" | "preference" | "workspace";
+  source: "policy" | "default" | "preference" | "workspace";
   /** Why the user's own folder was not used; null when it was. */
   problem: string | null;
   suggestion: LogFolderSuggestion | null;

@@ -16,7 +16,7 @@ use serde_norway::Mapping;
 use super::import::{overlay, settings_from_text};
 use super::moves::Moved;
 use super::settings::apply_settings;
-use super::{set_key, EditError, Entry, Folder, HostId, Settings, Workspace};
+use super::{set_key, EditError, Entry, Folder, Host, HostId, Settings, Workspace};
 use crate::import::csv::{path_of, ImportSetting};
 
 /// How many sessions a selection may open without asking first: more than
@@ -374,17 +374,32 @@ impl Workspace {
         Ok(result)
     }
 
-    /// Deletes the files of the hosts `ids`, as [`Self::delete_host`]
-    /// deletes one. Nothing is deleted when a host is not there; a file the
-    /// file system will not remove fails that host only.
-    pub fn delete_hosts(&mut self, ids: &[HostId]) -> Result<HostsDeleted, EditError> {
+    /// Deletes the files of the hosts `shown`, as [`Self::delete_host`]
+    /// deletes one. Nothing is deleted when a host is not there, or not as
+    /// shown any more ([`EditError::ChangedOutside`]); a file the file system
+    /// will not read or remove fails that host only.
+    pub fn delete_hosts(&mut self, shown: &[Host]) -> Result<HostsDeleted, EditError> {
         self.available()?;
-        let (hosts, missing) = self.selected_hosts(&HostSelection::Hosts { ids: ids.to_vec() })?;
+        let ids = shown.iter().map(|host| host.id.clone()).collect();
+        let (mut hosts, missing) = self.selected_hosts(&HostSelection::Hosts { ids })?;
         if let Some(id) = missing.first() {
             return Err(EditError::NotFound(id.to_string()));
         }
         let mut deleted = Vec::new();
-        let mut failed = Vec::new();
+        let mut failed: Vec<HostFailure> = Vec::new();
+        for host in shown {
+            match self.unchanged_since_shown(host) {
+                Ok(()) => {}
+                Err(error @ EditError::Io { .. }) => {
+                    hosts.retain(|id| *id != host.id);
+                    failed.push(HostFailure {
+                        host: host.id.clone(),
+                        reason: error.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let paths: Vec<&str> = hosts.iter().map(HostId::as_str).collect();
         let answers = self.discard(&paths);
         for (id, answer) in hosts.into_iter().zip(answers) {

@@ -10,12 +10,13 @@
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { followOnDisk, sameName } from "./onDisk.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
   import { visible } from "./visible";
-  import type {
-    ListedPlatform,
-    PlatformDefinition,
-    SavedPlatform,
+  import {
+    sameName,
+    type ListedPlatform,
+    type PlatformDefinition,
+    type SavedPlatform,
   } from "./workspace";
 
   interface Props {
@@ -152,7 +153,7 @@
       label: "Guarded commands",
       mono: true,
       placeholder: "optional, e.g. sys[tem] res[et], clear all",
-      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
+      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out, and <number> stands for a number.",
     },
     {
       key: "usernamePrompt",
@@ -598,7 +599,7 @@
               <button
                 data-platform-action="delete"
                 onclick={() =>
-                  void run(() => deletePlatform(workspace, definition.name))}
+                  void run(() => deletePlatform(workspace, definition))}
                 >Delete</button
               >
             {:else if listed.source === "changed"}
@@ -606,7 +607,7 @@
                 data-platform-action="reset"
                 title="Back to the built-in definition"
                 onclick={() =>
-                  void run(() => deletePlatform(workspace, definition.name))}
+                  void run(() => deletePlatform(workspace, definition))}
                 >Reset</button
               >
             {/if}

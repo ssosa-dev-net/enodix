@@ -222,7 +222,9 @@ test("your own forwards are listed as yours, changed one at a time, and the core
     id: "Site/r1.yaml",
   });
   expect(text("[data-own-forward=gui]")).toContain("yours");
-  expect(text("[data-own-forwards-now]")).toContain("10.0.0.1:22");
+  expect(text("[data-own-forwards]").replace(/\s+/g, " ")).toContain(
+    "as when it was added (now 10.0.0.1:22); otherwise it asks",
+  );
   // A workspace forward of the same name is replaced by yours.
   expect(
     document.querySelector("[data-forward=gui] [data-forward-replaced]"),

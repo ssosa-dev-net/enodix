@@ -1,7 +1,8 @@
 <script lang="ts">
   // The Preferences view's session log section (#151): the folder logs go
   // to and how each file is named, both per computer. A workspace may
-  // suggest a folder; logs go there only after this user's yes.
+  // suggest a folder; logs go there only after this user's yes. Where the
+  // organisation's policy says which folder (#176), it is shown locked.
   import { NO_WORKSPACE } from "./madeFor";
   import { approvalChanges, approvalsChanged } from "./approvals.svelte";
   import { inventory, workspaceHere } from "./inventory.svelte";
@@ -15,11 +16,13 @@
     type LogNamePreview,
     type LogSettings,
   } from "./logs";
+  import { heldPreference, heldText, policy } from "./policy.svelte";
   import { changePreferences, preferences } from "./preferences.svelte";
   import { pickWorkspaceFolder } from "./workspace";
   import { visible } from "./visible";
 
   const current = $derived(preferences.current);
+  const heldFolder = $derived(heldPreference("logFolder"));
 
   let settings = $state<LogSettings | null>(null);
   /** The workspace whose suggestion `settings` holds (#518). */
@@ -41,11 +44,13 @@
     }
   }
 
-  // Again when the open workspace changes (its suggestion is shown) and
-  // when an approval is taken back in the list below (#211).
+  // Again when the open workspace changes (its suggestion is shown), when
+  // an approval is taken back in the list below (#211) and when the policy
+  // does.
   $effect(() => {
     void inventory.workspace?.root;
     void approvalChanges.count;
+    void policy.view;
     void reload();
   });
 
@@ -137,11 +142,12 @@
 
   const suggestion = $derived(settings?.root.suggestion ?? null);
   const source = $derived(
-    settings?.root.source === "preference"
-      ? "the folder you chose"
-      : settings?.root.source === "workspace"
-        ? "the folder this workspace suggests, which you approved"
-        : "the app's own folder",
+    {
+      policy: "your own folder in the one your organisation set",
+      preference: "the folder you chose",
+      workspace: "the folder this workspace suggests, which you approved",
+      default: "the app's own folder",
+    }[settings?.root.source ?? "default"],
   );
 </script>
 
@@ -164,14 +170,25 @@
         type="text"
         name="preference-log-folder"
         placeholder={settings?.defaultFolder ?? "The app's own folder"}
-        value={current.logFolder}
+        value={heldText("logFolder") ?? current.logFolder}
+        disabled={heldFolder !== null}
+        aria-describedby={heldFolder ? "held-log-folder" : undefined}
         title="A full path on this computer. Empty: the app's own folder. Logs are kept below it, one folder per workspace."
         onchange={(event) => void chooseFolder(event.currentTarget.value)}
       />
-      <button type="button" data-log-folder-browse onclick={browse}
-        >Browse…</button
+      <button
+        type="button"
+        data-log-folder-browse
+        disabled={heldFolder !== null}
+        onclick={browse}>Browse…</button
       >
     </span>
+    {#if heldFolder}
+      <span></span>
+      <p class="hint" id="held-log-folder" data-held={heldFolder.setting}>
+        {heldFolder.note}
+      </p>
+    {/if}
 
     <label for="preference-log-file-name">File name</label>
     <input

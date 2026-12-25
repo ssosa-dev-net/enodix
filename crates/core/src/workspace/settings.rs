@@ -15,9 +15,10 @@
 //! port is already used when connecting.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
 use serde_norway::{Mapping, Value};
 
 use super::{detail_text, normalize, optional_text, plain, EditError};
@@ -82,6 +83,16 @@ const DATA_BITS: &str = "data_bits";
 const PARITY: &str = "parity";
 const STOP_BITS: &str = "stop_bits";
 const FLOW_CONTROL: &str = "flow_control";
+
+/// Every key read inside `serial`.
+pub(super) const SERIAL_KEYS: [&str; 6] = [
+    SERIAL_PORT,
+    BAUD_RATE,
+    DATA_BITS,
+    PARITY,
+    STOP_BITS,
+    FLOW_CONTROL,
+];
 
 /// Serial parameters when nothing sets them: 9600 8N1, no flow control.
 pub const DEFAULT_BAUD_RATE: u32 = 9600;
@@ -313,6 +324,16 @@ pub struct Settings {
     /// (#514). Only ever read from a file: never written, never sent.
     #[serde(skip)]
     pub unusable_telnet_tls: bool,
+    /// Whether the `jump_host` set here cannot be read: what is below is
+    /// then not connected to, unless something nearer sets its own, rather
+    /// than reached around it (#620). Only ever read
+    /// from a file: never written, never sent.
+    #[serde(skip)]
+    pub unusable_jump_host: bool,
+    /// Whether the `proxy` or `proxy_command` set here cannot be read, or
+    /// both are set: as `unusable_jump_host` (#620).
+    #[serde(skip)]
+    pub unusable_proxy: bool,
     /// The snippets pinned to the button bar here, by name, in order (#107).
     pub buttons: Vec<String>,
     pub serial: SerialSettings,
@@ -661,6 +682,10 @@ pub struct EffectiveSettings {
     pub port: Option<Effective<u16>>,
     pub credential_profile: Option<Effective<String>>,
     pub jump_host: Option<Effective<String>>,
+    /// Where the `jump_host` that would apply is set, when it cannot be
+    /// read (#620): `jump_host` is then `None`, and nothing connects
+    /// ([`super::JumpChainError::Unreadable`]).
+    pub unusable_jump_host: Option<Origin>,
     pub legacy_crypto: Effective<bool>,
     pub agent_forwarding: Effective<bool>,
     /// Off by default (#131).
@@ -733,6 +758,10 @@ pub struct EffectiveSettings {
     /// `None`: no proxy command; also when a nearer `proxy` is set (and
     /// then `proxy` is `None` when a nearer `proxy_command` is).
     pub proxy_command: Option<Effective<String>>,
+    /// Where the `proxy` or `proxy_command` that would apply is set, when
+    /// it cannot be read (#620): both are then `None`, and nothing
+    /// connects unless a jump host is reached first.
+    pub unusable_proxy: Option<Origin>,
     pub platform: Option<Effective<String>>,
     /// Merged by name: the order a name first appears, from the root down.
     pub web_links: Vec<Effective<WebLink>>,
@@ -779,12 +808,59 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
             })
         })
     }
+    /// The value found, or where the one is that cannot be read.
+    fn readable<T>(found: Option<Effective<Option<T>>>) -> (Option<Effective<T>>, Option<Origin>) {
+        match found {
+            None => (None, None),
+            Some(Effective {
+                value: None,
+                origin,
+            }) => (None, Some(origin)),
+            Some(Effective {
+                value: Some(value),
+                origin,
+            }) => (Some(Effective { value, origin }), None),
+        }
+    }
     fn or_default<T>(found: Option<Effective<T>>, value: T) -> Effective<T> {
         found.unwrap_or(Effective {
             value,
             origin: Origin::Default,
         })
     }
+
+    // The nearest that is set counts, readable or not (#620): one that
+    // cannot be read is never replaced by one further up, nor by none.
+    let (jump_host, unusable_jump_host) = readable(nearest(levels, |s| {
+        if s.unusable_jump_host {
+            Some(None)
+        } else {
+            s.jump_host.clone().map(Some)
+        }
+    }));
+    // The nearer of `proxy` and `proxy_command` counts too (#127).
+    let (proxy, unusable_proxy) = readable(nearest(levels, |s| {
+        if s.unusable_proxy {
+            Some(None)
+        } else if let Some(command) = &s.proxy_command {
+            Some(Some((None, Some(command.clone()))))
+        } else {
+            s.proxy.clone().map(|proxy| Some((Some(proxy), None)))
+        }
+    }));
+    let (proxy, proxy_command) = match proxy {
+        None => (None, None),
+        Some(Effective {
+            value: (proxy, command),
+            origin,
+        }) => {
+            let at = |value: String| Effective {
+                value,
+                origin: origin.clone(),
+            };
+            (proxy.map(at), command.map(at))
+        }
+    };
 
     let mut web_links: Vec<Effective<WebLink>> = Vec::new();
     let mut tags: Vec<Effective<String>> = Vec::new();
@@ -854,7 +930,8 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         protocol: or_default(nearest(levels, |s| s.protocol), Protocol::Ssh),
         port: nearest(levels, |s| s.port),
         credential_profile: nearest(levels, |s| s.credential_profile.clone()),
-        jump_host: nearest(levels, |s| s.jump_host.clone()),
+        jump_host,
+        unusable_jump_host,
         legacy_crypto: or_default(nearest(levels, |s| s.legacy_crypto), false),
         agent_forwarding: or_default(nearest(levels, |s| s.agent_forwarding), false),
         answer_login: or_default(nearest(levels, |s| s.answer_login), false),
@@ -912,32 +989,10 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
             false,
         ),
         tls_ca_file: nearest(levels, |s| s.tls_ca_file.clone()),
-        // The nearer of `proxy` and `proxy_command` counts (#127).
-        proxy: nearest(levels, |s| {
-            s.proxy
-                .clone()
-                .map(Some)
-                .or_else(|| s.proxy_command.as_ref().map(|_| None))
-        })
-        .and_then(|found| {
-            found.value.map(|value| Effective {
-                value,
-                origin: found.origin,
-            })
-        }),
+        proxy,
         proxy_login: nearest(levels, |s| s.proxy_login.clone()),
-        proxy_command: nearest(levels, |s| {
-            s.proxy_command
-                .clone()
-                .map(Some)
-                .or_else(|| s.proxy.as_ref().map(|_| None))
-        })
-        .and_then(|found| {
-            found.value.map(|value| Effective {
-                value,
-                origin: found.origin,
-            })
-        }),
+        proxy_command,
+        unusable_proxy,
         platform: nearest(levels, |s| s.platform.clone()),
         web_links,
         forwards,
@@ -1006,6 +1061,11 @@ pub(super) fn folder_settings_read(document: &Mapping) -> (Settings, Vec<String>
                 format!("{problem}; {COUNTS_AS_PRODUCTION}")
             } else if about(TELNET_TLS) {
                 format!("{problem}; until it is put right, it counts as true")
+            } else if [JUMP_HOST, PROXY, PROXY_COMMAND]
+                .iter()
+                .any(|key| problem.starts_with(&format!("`{key}`")))
+            {
+                format!("{problem}; {REFUSES_BELOW}")
             } else if about(FORWARDS) {
                 // The well-formed ones beside it are used.
                 format!("{problem}; what is not one is left out, the rest of the file counts")
@@ -1021,6 +1081,25 @@ pub(super) fn folder_settings_read(document: &Mapping) -> (Settings, Vec<String>
 /// What an environment that cannot be read means for the hosts below.
 pub(super) const COUNTS_AS_PRODUCTION: &str =
     "until it is put right, the hosts below count as production";
+
+/// What a jump host or a proxy that cannot be read means for the hosts
+/// below (#620).
+pub(super) const REFUSES_BELOW: &str =
+    "until it is put right, the hosts below are not connected to over the network, unless \
+     something nearer sets its own: they could be reached around it";
+
+/// [`REFUSES_BELOW`], of a file that names one somewhere and cannot be read.
+pub(super) const MAY_REFUSE_BELOW: &str =
+    "it names a jump host or a proxy, or may, so those hosts are not connected to over the \
+     network either, unless something nearer sets its own";
+
+/// Whether the text of a folder settings file that cannot be read as YAML
+/// may set a jump host, and whether it may set a proxy (#620): it names
+/// the key somewhere. Unknown (`None`) counts as both.
+pub(super) fn may_set_a_way(text: Option<&str>) -> (bool, bool) {
+    let names = |key: &str| text.is_none_or(|text| text.contains(key));
+    (names(JUMP_HOST), names(PROXY))
+}
 
 /// `problem`, of one key of a folder settings file, and what it costs.
 pub(super) fn left_out(problem: &str) -> String {
@@ -1049,12 +1128,17 @@ fn read_each(document: &Mapping) -> ReadSettings {
             SerialSettings::default()
         }
     };
-    let mut proxy = usable(read_proxy(document), unusable);
-    let mut proxy_command = usable(read_proxy_command(document), unusable);
+    let (proxy, proxy_command) = (read_proxy(document), read_proxy_command(document));
+    let mut unusable_proxy = proxy.is_err() || proxy_command.is_err();
+    let mut proxy = usable(proxy, unusable);
+    let mut proxy_command = usable(proxy_command, unusable);
     if proxy.is_some() && proxy_command.is_some() {
         unusable.push(both_proxies());
         (proxy, proxy_command) = (None, None);
+        unusable_proxy = true;
     }
+    let jump_host = optional_text(document, JUMP_HOST);
+    let unusable_jump_host = jump_host.is_err();
     let environment = read_choice(
         document,
         ENVIRONMENT,
@@ -1071,7 +1155,8 @@ fn read_each(document: &Mapping) -> ReadSettings {
         ),
         port: usable(read_port(document), unusable),
         credential_profile: usable(optional_text(document, CREDENTIAL_PROFILE), unusable),
-        jump_host: usable(optional_text(document, JUMP_HOST), unusable),
+        jump_host: usable(jump_host, unusable),
+        unusable_jump_host,
         legacy_crypto: usable(read_flag(document, LEGACY_CRYPTO), unusable),
         agent_forwarding: usable(read_flag(document, AGENT_FORWARDING), unusable),
         answer_login: usable(read_flag(document, ANSWER_LOGIN), unusable),
@@ -1173,6 +1258,7 @@ fn read_each(document: &Mapping) -> ReadSettings {
         proxy,
         proxy_login: usable(read_proxy_login(document), unusable),
         proxy_command,
+        unusable_proxy,
         // Read as host files always did: a number is its text, blank unset.
         platform: usable(detail_text(document, PLATFORM), unusable),
         web_links: usable(read_web_links(document), unusable),
@@ -1783,6 +1869,8 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         unusable_forwards: Vec::new(),
         unusable_environment: false,
         unusable_telnet_tls: false,
+        unusable_jump_host: false,
+        unusable_proxy: false,
         buttons: super::buttons::clean(&edit.buttons),
         serial: SerialSettings {
             port: normalize(edit.serial.port.as_deref()),
@@ -1790,6 +1878,37 @@ fn checked(edit: &Settings) -> Result<Settings, EditError> {
         },
         ..edit.clone()
     })
+}
+
+/// Whether `edit` changes a setting of `shown` that `now` has changed too, to
+/// another value: the one written would undo the other (#596). Fails if `edit`
+/// cannot be saved.
+pub(super) fn both_changed(
+    shown: &Settings,
+    edit: &Settings,
+    now: &Settings,
+) -> Result<bool, EditError> {
+    fn apart<T: PartialEq>(shown: &T, edit: &T, now: &T) -> bool {
+        edit != shown && now != shown && now != edit
+    }
+    /// Setting by setting; the serial line's parameters each by themselves.
+    fn any_apart(shown: &Json, edit: &Json, now: &Json) -> bool {
+        let (Json::Object(fields), Json::Object(edited)) = (shown, edit) else {
+            return apart(shown, edit, now);
+        };
+        let keys: BTreeSet<&String> = fields.keys().chain(edited.keys()).collect();
+        keys.into_iter()
+            .any(|key| any_apart(&shown[key], &edit[key], &now[key]))
+    }
+    let edit = checked(edit)?;
+    let told = |settings: &Settings| {
+        serde_json::to_value(settings).map_err(|error| EditError::Invalid(error.to_string()))
+    };
+    // One file sets a proxy or a proxy command, never both, so the two count
+    // as one setting.
+    let way = |settings: &Settings| (settings.proxy.clone(), settings.proxy_command.clone());
+    Ok(any_apart(&told(shown)?, &told(&edit)?, &told(now)?)
+        || apart(&way(shown), &way(&edit), &way(now)))
 }
 
 /// Applies `edit`'s settings to `document`, which holds `current`; only
@@ -1801,6 +1920,16 @@ pub(super) fn apply_settings(
     set: fn(&mut Mapping, &str, Value),
 ) -> Result<(), EditError> {
     let edit = checked(edit)?;
+    // Setting one of the two puts right a file where neither could be read
+    // (#620): what is left of the other would keep it so. An edit of
+    // anything else leaves both as written.
+    if current.unusable_proxy {
+        if edit.proxy.is_some() && edit.proxy != current.proxy {
+            document.shift_remove(PROXY_COMMAND);
+        } else if edit.proxy_command.is_some() && edit.proxy_command != current.proxy_command {
+            document.shift_remove(PROXY);
+        }
+    }
     let mut update = |key: &str, old: Option<Value>, new: Option<Value>| {
         if old == new {
             return;

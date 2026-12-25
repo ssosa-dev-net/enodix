@@ -23,13 +23,13 @@ use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
-use crate::logging::PlainText;
+use crate::logging::{HandedIn, PlainText};
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
-    JumpUse, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions, RemoteForwardDecision,
-    SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshTarget,
-    TerminalSize,
+    JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions,
+    RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
+    SessionTarget, SshTarget, TerminalSize,
 };
 use crate::steps::JobRun;
 use crate::workspace::HostId;
@@ -119,7 +119,16 @@ pub struct JobOptions {
     /// ([`super::results::RunStore::held_logins`], #488): their hosts are
     /// [`HostState::NotTried`].
     pub held_logins: Vec<HeldLogin>,
+    /// Where the job's run is recorded beside the logs
+    /// ([`super::results::RunRecorder::recorded`]). Where the policy requires
+    /// logs (#176), no job starts without it, and no host is connected to
+    /// before that record says that the job began.
+    pub recorded: Option<JobRecorded>,
 }
+
+/// That a job which is to start was handed in to the record beside the logs.
+#[derive(Debug, Clone)]
+pub struct JobRecorded(pub(super) HandedIn);
 
 impl Default for JobOptions {
     fn default() -> Self {
@@ -135,6 +144,7 @@ impl Default for JobOptions {
             logins_as_of: None,
             go_on_anyway: false,
             held_logins: Vec::new(),
+            recorded: None,
         }
     }
 }
@@ -158,11 +168,12 @@ pub enum HostState {
     /// A file job without overwrite, and the host already has a file of
     /// that name and size: nothing was sent.
     AlreadyThere,
-    /// It could not be reached, logged in to, or driven: `reason` says why.
+    /// It could not be reached, logged in to, or driven, or the job may do
+    /// nothing, as it is not recorded (#176): `reason` says why.
     Failed { reason: String },
     /// Its password was not sent, because another host with the same
-    /// credentials refused it (#488): `reason` says which. Nothing was sent
-    /// to the host.
+    /// credentials refused it (#488), or two did not answer for it: `reason`
+    /// says which. Nothing was sent to the host.
     NotTried { reason: String },
     /// The job was cancelled before the host finished.
     Cancelled,
@@ -188,6 +199,10 @@ impl HostState {
 pub enum JobEvent {
     /// A host's state changed. Every host starts [`HostState::Waiting`].
     State { host: HostId, state: HostState },
+    /// What a host's login waits for before it goes on, in plain words ("r1
+    /// to accept the same password", #622); `None` once that is over. A new
+    /// state ends it too. Live only, not kept with the run.
+    WaitsFor { host: HostId, what: Option<String> },
     /// More of a host's output, as plain text (control sequences dropped;
     /// complete lines, except the last piece of a host's output).
     Output { host: HostId, text: String },
@@ -327,6 +342,9 @@ pub enum StartError {
     /// takes nobody new (#125): its hosts might ask for a login.
     #[error("the connection to {jump_host} that pre-flight counted on has changed since, so nothing was sent; plan the job again")]
     JumpHostGone { jump_host: String },
+    /// The policy requires logs (#176), and nothing records this job.
+    #[error("your organisation requires a record of every job, and this one would have none")]
+    NotRecorded,
 }
 
 /// A running job: its events, and a way to cancel it. Dropping it does not
@@ -417,6 +435,132 @@ pub fn start(
     options: JobOptions,
 ) -> Result<Job, StartError> {
     check(&plan, &options)?;
+    if crate::policy::in_force().session_logs().are_required() {
+        let recorded = options.recorded.clone().ok_or(StartError::NotRecorded)?;
+        return Ok(start_once_recorded(manager, plan, options, recorded));
+    }
+    start_now(manager, plan, options)
+}
+
+/// [`start`] where the policy requires logs (#176): the job does nothing until
+/// the record says that it began, and if that cannot be written, all of its
+/// hosts fail with nothing sent to them.
+fn start_once_recorded(
+    manager: &SessionManager,
+    plan: JobPlan,
+    mut options: JobOptions,
+    JobRecorded(recorded): JobRecorded,
+) -> Job {
+    // A lock while it waits counts too.
+    options
+        .logins_as_of
+        .get_or_insert_with(|| manager.logins_generation());
+    let (events_tx, events) = mpsc::unbounded_channel();
+    let (cancel_tx, mut cancel) = watch::channel(false);
+    let hosts: Vec<(HostId, String)> = match script::output_of(&plan.step) {
+        Some(script) => vec![script],
+        None => (plan.hosts.iter())
+            .map(|host| (host.id.clone(), host.name.clone()))
+            .collect(),
+    };
+    for (host, _) in &hosts {
+        let _ = events_tx.send(JobEvent::State {
+            host: host.clone(),
+            state: HostState::Waiting,
+        });
+    }
+    let manager = manager.clone();
+    tokio::spawn(async move {
+        let refused = tokio::select! {
+            biased;
+            () = cancelled(&mut cancel) => Some(HostState::Cancelled),
+            written = recorded.recorded() => written.err().map(|why| HostState::Failed {
+                reason: format!(
+                    "nothing was sent: your organisation requires a record of every job, and the one in {} cannot be written ({why})",
+                    recorded.folder().display()
+                ),
+            }),
+        };
+        let started = match refused {
+            Some(state) => Err(state),
+            None => start_now(&manager, plan, options).map_err(|error| HostState::Failed {
+                reason: error.to_string(),
+            }),
+        };
+        match started {
+            Ok(mut job) => {
+                let mut told = false;
+                loop {
+                    tokio::select! {
+                        event = job.next() => match event {
+                            Some(event) => {
+                                let _ = events_tx.send(event);
+                            }
+                            None => break,
+                        },
+                        () = cancelled(&mut cancel), if !told => {
+                            told = true;
+                            job.cancel();
+                        }
+                    }
+                }
+            }
+            Err(state) => {
+                for event in ended_before_it_began(hosts, &state) {
+                    let _ = events_tx.send(event);
+                }
+            }
+        }
+    });
+    Job {
+        events,
+        cancel: JobCanceller(Arc::new(cancel_tx)),
+    }
+}
+
+/// Returns once the job is cancelled.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+    // An error means the job's handle is gone: it runs to the end.
+    if cancel.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// What a job reports that ends before it did anything, each of its `hosts` as
+/// `state`.
+fn ended_before_it_began(hosts: Vec<(HostId, String)>, state: &HostState) -> Vec<JobEvent> {
+    let mut events: Vec<JobEvent> = (hosts.iter())
+        .map(|(host, _)| JobEvent::State {
+            host: host.clone(),
+            state: state.clone(),
+        })
+        .collect();
+    let hosts = hosts.into_iter().map(|(id, name)| HostResult {
+        id,
+        name,
+        state: state.clone(),
+        output: String::new(),
+        backup: None,
+        exit_status: None,
+        facts: None,
+        bytes: None,
+        fetched: None,
+        login_warnings: Vec::new(),
+    });
+    events.push(JobEvent::Finished(JobReport {
+        hosts: hosts.collect(),
+        file: None,
+        logins: Vec::new(),
+    }));
+    events
+}
+
+/// [`start`], once it may.
+fn start_now(
+    manager: &SessionManager,
+    plan: JobPlan,
+    options: JobOptions,
+) -> Result<Job, StartError> {
     // Held until the job ends: by its hosts' tasks, or by its script's.
     let jumps = plan.take_jumps()?;
     let mut plan = plan;
@@ -449,7 +593,8 @@ pub fn start(
     let run = manager
         .login_gate()
         .job(options.go_on_anyway, manager.lock_gate(as_of))
-        .holding(options.held_logins.clone());
+        .holding(options.held_logins.clone())
+        .until(cancel.clone());
     jumps.log_in_through(run.clone());
     // The hosts' logins wait where a lock wipes them, until each connects.
     let logins = JobLogins::hold(manager, as_of, &mut plan.hosts, run);
@@ -647,6 +792,9 @@ struct HostRunner {
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
     answered_login: bool,
+    /// What the device shows after the password of such a login, until the
+    /// first prompt (#622).
+    login_heard: Option<LoginHeard>,
     /// The password the session answers the login with (telnet, #134),
     /// until the first prompt: what a device that echoes it shows is kept
     /// as [`HIDDEN_SECRET`].
@@ -1052,6 +1200,7 @@ impl HostRunner {
             pressed_enter: false,
             in_steps: false,
             answered_login: false,
+            login_heard: None,
             login_secret: None,
             logins_as_of: None,
             jumps: JumpUse::unattended(),
@@ -1350,6 +1499,9 @@ impl HostRunner {
         self.driven_by = Some(patterns.clone());
         self.answered_login = matches!(open, Open::Connect) && work.console.is_some();
         if self.answered_login {
+            let answers = work.console.as_ref();
+            let answers = answers.and_then(|console| console.origin.login_answers());
+            self.login_heard = answers.map(LoginHeard::of);
             self.login_secret = work
                 .console
                 .as_ref()
@@ -1372,8 +1524,14 @@ impl HostRunner {
         let first = self.wait_for(events, &patterns, false, Expect::First).await;
         // The login is over: what the device shows from now is its own.
         self.login_secret = None;
+        let heard = self.login_heard.take();
         match first {
-            Ok(Shown::Prompt) => {}
+            Ok(Shown::Prompt) => {
+                let prompt = self.at.as_deref().unwrap_or_default();
+                if heard.is_some_and(|heard| heard.let_in(prompt, self.whole_lines)) {
+                    self.jumps.let_in();
+                }
+            }
             // A password question before the first prompt is the login's
             // (a second login in-band), never the privilege command's.
             Ok(Shown::PrivilegePrompt) => {
@@ -1985,6 +2143,7 @@ impl HostRunner {
     fn open_options(&self) -> OpenOptions {
         OpenOptions {
             jumps: self.jumps.clone(),
+            of_a_job: true,
             ..OpenOptions::default()
         }
     }
@@ -2052,9 +2211,9 @@ impl HostRunner {
                     | SessionEvent::ZmodemOffer(_)
                     | SessionEvent::ZmodemOfferClosed
                     | SessionEvent::LoginAnswered(_)
-                    | SessionEvent::Waiting(_)
                     | SessionEvent::SharedJumps(_),
                 ) => {}
+                Some(SessionEvent::Waiting(what)) => self.waits_for(what),
                 None => {
                     return Err(failed(
                         refused.unwrap_or_else(|| "the session went away".into()),
@@ -2163,7 +2322,13 @@ impl HostRunner {
                     return Err(NoPrompt::Closed(reason))
                 }
                 Ok(Some(SessionEvent::Waiting(what))) => {
-                    held_back = what.is_some();
+                    let waits = what.is_some();
+                    self.waits_for(what);
+                    // It may wait for one host after the other.
+                    if waits == held_back {
+                        continue;
+                    }
+                    held_back = waits;
                     let (quiet, longest) = if held_back {
                         (LONGEST_HELD_BACK, LONGEST_HELD_BACK)
                     } else {
@@ -2172,6 +2337,11 @@ impl HostRunner {
                     let now = Instant::now();
                     quiet_until = now + quiet;
                     limit = now + longest;
+                }
+                Ok(Some(SessionEvent::LoginAnswered(answered))) => {
+                    if let Some(heard) = &mut self.login_heard {
+                        heard.answered(&answered);
+                    }
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(NoPrompt::Closed(CloseReason::ClosedLocally)),
@@ -2252,6 +2422,9 @@ impl HostRunner {
     fn take(&mut self, events: &SessionEvents, bytes: &[u8]) {
         events.acknowledge(bytes.len());
         let lines = self.text.push(bytes);
+        if let Some(heard) = &mut self.login_heard {
+            heard.completed(&lines);
+        }
         if let Some(watch) = &mut self.watch {
             let prompt = self.at.as_deref().unwrap_or("");
             watch.lines(&lines, prompt);
@@ -2349,6 +2522,13 @@ impl HostRunner {
         let _ = self.events.send(JobEvent::State {
             host: self.id.clone(),
             state,
+        });
+    }
+
+    fn waits_for(&self, what: Option<String>) {
+        let _ = self.events.send(JobEvent::WaitsFor {
+            host: self.id.clone(),
+            what,
         });
     }
 }

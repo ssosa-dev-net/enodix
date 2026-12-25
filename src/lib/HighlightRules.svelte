@@ -10,7 +10,7 @@
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { followOnDisk, sameName } from "./onDisk.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
   import {
     changePreferences,
     highlightColor,
@@ -19,6 +19,7 @@
   } from "./preferences.svelte";
   import {
     HIGHLIGHT_COLOR_NAMES,
+    sameName,
     type HighlightRule,
     type ListedRule,
   } from "./workspace";
@@ -322,18 +323,16 @@
                 <button
                   data-rule="delete"
                   onclick={() =>
-                    void run(() =>
-                      deleteHighlightRule(workspace, listed.rule.name),
-                    )}>Delete</button
+                    void run(() => deleteHighlightRule(workspace, listed.rule))}
+                  >Delete</button
                 >
               {:else if listed.source === "changed"}
                 <button
                   data-rule="reset"
                   title="Back to the built-in rule"
                   onclick={() =>
-                    void run(() =>
-                      deleteHighlightRule(workspace, listed.rule.name),
-                    )}>Reset</button
+                    void run(() => deleteHighlightRule(workspace, listed.rule))}
+                  >Reset</button
                 >
               {/if}
             {/if}

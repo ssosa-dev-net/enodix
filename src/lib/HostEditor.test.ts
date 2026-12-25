@@ -14,6 +14,7 @@ import {
   unsaved,
 } from "./hostDrafts.svelte";
 import { inventory } from "./inventory.svelte";
+import { lostComments } from "./lostComments.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 import { findHost, type Host, type Settings } from "./workspace";
@@ -214,4 +215,22 @@ test("closing the tab with such an entry says that a choice is needed", async ()
   unsavedQuestion.current!.answer("cancel");
   expect(await go).toBe(false);
   expect(sent()).toEqual([]);
+});
+
+test("a save that keeps the comments says once that nothing was saved", async () => {
+  const lost = [{ file: ID, comments: ["# the lab's own router"] }];
+  shell.answer("host_save", () => {
+    throw { losesComments: lost, askedAt: { root: "/ws", revision } };
+  });
+  await change(() => ({ site: "Madrid" }));
+
+  document.querySelector<HTMLElement>("[data-host-save]")!.click();
+  await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
+  lostComments.current!.answer(false);
+  await settle();
+
+  expect(document.querySelector("[data-host-save-error]")?.textContent).toBe(
+    "Nothing was saved: the change would remove a comment from r1.yaml.",
+  );
+  expect(unsaved(ID)).toBe(1);
 });

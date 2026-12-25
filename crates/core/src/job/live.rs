@@ -40,6 +40,8 @@ pub struct LiveJob {
     pub plan: JobPlan,
     /// Each host's latest state (hosts that reported none yet are absent).
     pub states: BTreeMap<HostId, HostState>,
+    /// What each host's login waits for now, if it does.
+    pub waits: BTreeMap<HostId, String>,
     /// Each host's output so far (its report's once finished).
     pub outputs: BTreeMap<HostId, String>,
     /// What a config backup kept, per host.
@@ -76,6 +78,7 @@ impl LiveJob {
             target: job.target,
             plan: job.plan,
             states: BTreeMap::new(),
+            waits: BTreeMap::new(),
             outputs: BTreeMap::new(),
             backups: BTreeMap::new(),
             git_store: None,
@@ -95,6 +98,13 @@ impl LiveJob {
         match event {
             JobEvent::State { host, state } => {
                 self.states.insert(host.clone(), state.clone());
+                self.waits.remove(host);
+            }
+            JobEvent::WaitsFor { host, what } => {
+                match what {
+                    Some(what) => self.waits.insert(host.clone(), what.clone()),
+                    None => self.waits.remove(host),
+                };
             }
             JobEvent::Output { host, text } => {
                 self.outputs.entry(host.clone()).or_default().push_str(text);
@@ -130,6 +140,7 @@ impl LiveJob {
                             .insert(result.id.clone(), result.login_warnings.clone());
                     }
                 }
+                self.waits.clear();
                 self.file.clone_from(&report.file);
                 self.finished = true;
             }

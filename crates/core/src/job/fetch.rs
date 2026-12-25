@@ -370,6 +370,7 @@ impl Fetcher {
                 &logins,
                 (&self.known_hosts, &self.jumps),
                 "fetching",
+                &self.events,
                 &mut self.login_warnings,
             ) => opened,
         };

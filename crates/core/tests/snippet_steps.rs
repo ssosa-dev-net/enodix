@@ -16,6 +16,7 @@ use enodix_core::job::{self, JobStep, JobTarget, LineKind};
 use enodix_core::keymap::{KeyAction, ResolvedKey};
 use enodix_core::layout::InputOrigin;
 use enodix_core::paste::{confirms_steps, plan_paste, PasteRules, PasteSafety};
+use enodix_core::platform::built_in_platforms;
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     OutputOptions, SerialParameters, SerialTarget, SessionEvent, SessionEvents, SessionId,
@@ -1606,6 +1607,33 @@ async fn a_kept_value_never_turns_a_line_into_a_command_that_takes_a_device_down
         panic!("expected a refusal at step 2, got {end:?}");
     };
     assert!(reason.contains("can take a device down"), "{reason}");
+}
+
+/// #541: a VLAN kept from the device is not known when the steps are
+/// confirmed. The question comes then all the same, and the line is sent.
+#[tokio::test]
+async fn a_kept_vlan_number_is_asked_about_before_the_steps_run() {
+    let (_server, manager, id, _shown) = device(false).await;
+    let runs = StepRuns::new();
+    let guard = CommandGuard::for_platform(Some("ios"), &built_in_platforms());
+    let checked = plan(Steps::new(vec![
+        Step::send("echo 10").capturing("vlan", r"/(?m)^(\d+)$/"),
+        Step::send("switchport trunk allowed vlan {{vlan}}"),
+        Step::send("switchport trunk allowed vlan add {{vlan}}"),
+    ]));
+    let hits = checked.guarded(&guard);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].line, "switchport trunk allowed vlan {{vlan}}");
+    let permission = Permission {
+        guard,
+        ..allowed(&checked)
+    };
+    let (report, mut events) = mpsc::unbounded_channel();
+    runs.start(&manager, id, checked, &permission, move |event| {
+        let _ = report.send(event);
+    })
+    .unwrap();
+    assert_eq!(ended(&mut events).await.1, RunEnd::Finished);
 }
 
 #[tokio::test]

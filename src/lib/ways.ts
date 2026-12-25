@@ -3,7 +3,7 @@
 // be used (the core refuses those anyway; this only says so beforehand).
 
 import type { ConnectTarget, Transport } from "./session";
-import type { EffectiveSettings, Protocol } from "./workspace";
+import type { EffectiveSettings, Origin, Protocol } from "./workspace";
 
 export const PROTOCOL_NAMES: Record<Protocol, string> = {
   ssh: "SSH",
@@ -56,10 +56,49 @@ export function jumpHostOf(
   return jump && jump.toLowerCase() !== id.toLowerCase() ? jump : null;
 }
 
-/** Why the host's own way in cannot be used (serial or raw without a port). */
-export function ownWayBlocked(
+/**
+ * What of the way to a host over the network is set but cannot be read
+ * (#620), as "jump host" or "proxy", with where it is set; null when
+ * nothing is. The core connects to no such host. `id` is the host's: one
+ * that inherits itself as its jump host is reached directly.
+ */
+export function unreadableWay(
+  id: string,
+  effective: EffectiveSettings | null,
+): { what: string; origin: Origin } | null {
+  if (effective?.unusable_jump_host)
+    return { what: "jump host", origin: effective.unusable_jump_host };
+  // Behind a jump host, the first one's own proxy counts.
+  if (effective?.unusable_proxy && jumpHostOf(id, effective) === null)
+    return { what: "proxy", origin: effective.unusable_proxy };
+  return null;
+}
+
+/** Why SSH, telnet and raw TCP cannot be used, or null. */
+function networkBlocked(
+  id: string,
   effective: EffectiveSettings | null,
 ): string | null {
+  const unreadable = unreadableWay(id, effective);
+  if (!unreadable) return null;
+  const { what, origin } = unreadable;
+  const file =
+    origin.kind === "folder" && origin.path !== ""
+      ? `${origin.path}/_folder.yaml`
+      : "_folder.yaml";
+  return `Its ${what} cannot be read from ${file}: put that file right first`;
+}
+
+/** Why the host's own way in cannot be used (serial or raw without a port,
+ * or a jump host or proxy that cannot be read). */
+export function ownWayBlocked(
+  id: string,
+  effective: EffectiveSettings | null,
+): string | null {
+  if (effective && effective.protocol.value !== "serial") {
+    const blocked = networkBlocked(id, effective);
+    if (blocked) return blocked;
+  }
   if (effective?.protocol.value === "raw" && !effective.port) {
     return NO_RAW_PORT;
   }
@@ -70,12 +109,16 @@ export function ownWayBlocked(
 }
 
 /** The other ways in (all three while `effective` is not known yet). */
-export function otherWays(effective: EffectiveSettings | null): WayIn[] {
+export function otherWays(
+  id: string,
+  effective: EffectiveSettings | null,
+): WayIn[] {
   const noSerialPort = effective !== null && effective.serial.port === null;
+  const network = networkBlocked(id, effective);
   return (["ssh", "telnet", "serial"] as const)
     .filter((protocol) => protocol !== effective?.protocol.value)
     .map((protocol) => ({
       protocol,
-      blocked: protocol === "serial" && noSerialPort ? NO_PORT : null,
+      blocked: protocol !== "serial" ? network : noSerialPort ? NO_PORT : null,
     }));
 }

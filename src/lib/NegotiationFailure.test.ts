@@ -61,6 +61,16 @@ describe("a refused key-exchange group", () => {
     expect(systemSsh()).toBeNull();
   });
 
+  test("of 1024 bits says legacy crypto would help where a fixed group is offered too (#130)", () => {
+    show({ refusedGroupSize: 1024, legacyCryptoWouldHelp: true });
+    expect(card()?.getAttribute("data-negotiation-failure")).toBe(
+      "legacy-would-help",
+    );
+    expect(advice()).toContain("a fixed group of 2048 bits");
+    expect(advice()).toContain("Turning on Legacy crypto would help");
+    expect(systemSsh()).toBeNull();
+  });
+
   test("of 1024 bits offers the system ssh client", () => {
     show({
       refusedGroupSize: 1024,

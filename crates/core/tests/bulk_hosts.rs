@@ -3,6 +3,10 @@
 //! host, moving the hosts and deleting them. Each is all or nothing for what
 //! can be checked beforehand, and says which host failed for what cannot.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
+
+use as_listed::AsListed;
 use std::fs;
 use std::path::Path;
 
@@ -301,8 +305,11 @@ fn a_host_the_workspace_lacks_stops_every_action() {
         workspace.move_hosts(&selected, "Lab"),
         Err(EditError::NotFound(_))
     ));
+    let listed = workspace.host(&selected[0]).unwrap().clone();
+    let mut gone = listed.clone();
+    gone.id = selected[1].clone();
     assert!(matches!(
-        workspace.delete_hosts(&selected),
+        workspace.delete_hosts(&[listed, gone]),
         Err(EditError::NotFound(_))
     ));
     assert!(root.join("Madrid/r1.yaml").is_file());
@@ -388,7 +395,7 @@ fn hosts_are_deleted_together() {
     let root = temp.path();
     let mut workspace = open(root);
     let deleted = workspace
-        .delete_hosts(&ids(&["Paris/p1.yaml", "Madrid/r3.yaml"]))
+        .delete_listed_hosts(&ids(&["Paris/p1.yaml", "Madrid/r3.yaml"]))
         .unwrap();
     assert_eq!(deleted.deleted, ids(&["Madrid/r3.yaml", "Paris/p1.yaml"]));
     assert!(deleted.failed.is_empty());

@@ -7,6 +7,9 @@ without the file, enodix works as it always has.
 ```yaml
 legacy_crypto: forbidden
 update_check: forbidden # or: required
+session_logs: required
+log_folder: /srv/session-logs # on Windows: D:\Session logs
+log_syslog: tls://logs.example.com:6514
 ```
 
 ## What a policy can and cannot hold
@@ -96,20 +99,89 @@ says who can change it.
 
 ## The settings
 
-Write one setting on each line, as `key: word`.
+Write one setting on each line, as `key: value`. Do not put double quotes
+around a Windows path: YAML reads a `\` in them as the start of a special
+character. A path with a `#` or a `:` in it can stand in single quotes.
 
 | Key             | It can be                          | What it does                                                                                                                                                                                                                                                    | What it does not cover                                                                                                                                                                                  |
 | --------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `legacy_crypto` | `forbidden`, `allowed`             | Every SSH connection of enodix, to a device or to a jump host, uses modern algorithms only, whatever a workspace says: sessions, files, jobs, tunnels and forwards. The tab with [the system's ssh](legacy-crypto.md#reaching-a-device-the-switch-cannot) is closed too. | RSA login keys (below). Telnet and raw TCP, which are not encrypted at all. A script that connects by itself.                                                                                            |
 | `update_check`  | `forbidden`, `required`, `allowed` | `forbidden`: enodix does not look for a newer version, not even with **Check now**, and installs none. `required`: it looks for one each time it starts, and nobody can turn that off. It installs nothing by itself.                                              | A version that a user, the system's package manager or your software distribution installs.                                                                                                             |
+| `session_logs`  | `required`, `allowed`              | Every session to a device is logged, over SSH, telnet, raw TCP or a serial port, whatever a workspace says. A session whose log cannot be written does not start, and neither does a job that cannot be recorded ([Session logs](#session-logs)). | Local shells, the Files tab, tunnels, a script that connects by itself. The commands of a [back up on login](config-backups.md#back-up-on-login), which run beside the session and are in no log. What a user does with a log afterwards: the logs belong to the user who made them. |
+| `log_folder`    | A full path, such as `/srv/session-logs` or `D:\Session logs`; `allowed` | Session logs and [their record](sessions.md#checking-that-the-logs-were-not-changed) go to this folder, whatever the user or a workspace chose. Each user has a folder of their own in it. | Logs written before: they stay where they are. **Copy logs to**, which stays the user's choice. |
+| `log_syslog`    | A server, such as `tls://logs.example.com:6514`; `allowed` | The logs and their record are sent to this [syslog server](sessions.md#copies-of-the-logs-elsewhere) too, as they are written. Nobody can turn that off or choose another server. | A server that does not answer: sessions go on without it, and the window says so. |
 
-`allowed` leaves the setting to the user, the same as leaving the line out.
+`allowed` leaves the setting to the user, the same as leaving the line out. The
+three about logs work alone or together: a folder or a server alone does not
+turn on the logs of a host whose workspace turned them off.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
 offer SHA-2, also while outdated algorithms are forbidden. A coming release will
 refuse those logins under this rule; until then a session warns about each
 ([RSA login keys](legacy-crypto.md#rsa-login-keys)). Use Ed25519 or ECDSA login
 keys to rule SHA-1 out now and to be ready for the change.
+
+### Session logs
+
+**The folder.** Make it before you roll the file out, on every computer, and let
+each user make a folder in it: enodix makes one named after the user's account
+(`alice`, or `EXAMPLE_alice` on Windows) and writes nothing beside it. If the
+folder is not there, the first user who opens a session makes it and owns it,
+and others may then not be able to write there.
+
+The logs hold what devices print, so users should not read each other's:
+
+- **Linux:** the folder enodix makes for a user is readable by that user and by
+  root only. Make the one above it so that everybody can add a folder and nobody
+  can remove another's:
+
+  ```sh
+  sudo install -d -m 1733 /srv/session-logs
+  ```
+
+  A folder with a user's name that another user made there first is not used:
+  that user's sessions are not logged, and are refused where logs are required.
+  The message says who it belongs to. Make the users' folders yourself to rule
+  that out.
+
+- **Windows:** a user's folder gets the rights that the one above it passes on.
+  Let users create folders there, and pass rights on to CREATOR OWNER and to
+  those who read the logs, not to Users. enodix does not check who made a user's
+  folder; make them yourself if one user might make another's.
+
+A folder on a file server works too. When it is away, `session_logs: required`
+keeps users from opening sessions, so choose one that is always there, or a
+folder on the computer together with `log_syslog`.
+
+The path must be a full one for the computer that reads it. `D:\Session logs` in
+a file for Linux is not applied, and a notice says so.
+
+**The syslog server** is written as in Preferences: `tls://`, `tcp://` or
+`udp://`, the server and, unless it is the usual one, the port. With `tls://`
+the computer must trust the server's certificate.
+
+**What `session_logs: required` refuses.**
+
+- A session, before anything is sent to the device, when its log folder cannot
+  be written. The tab says so. When the log's file cannot be made once the
+  session is connected, or not within 10 seconds, the session ends. What the
+  user types before the file is there waits for it, and so does a stored login
+  that enodix types on a telnet or serial session. An SSH login comes before the
+  log, as the log starts once the session is connected.
+- A job, a config backup among them, when
+  [the record](sessions.md#job-runs-pastes-and-approvals-in-the-record) beside
+  the logs cannot be written. Every host fails with that reason, and nothing is
+  sent. This goes for `enodix-cli run`, `enodix-cli backup` and schedules too. A
+  job's output is kept with the run, as always, and not in a session log.
+
+A session that is open stays open when its log stops later, on a full disk, say:
+the user may be in the middle of a change. It shows **Not logging**, and it
+cannot reconnect until logs can be written again. A job that runs goes on too.
+
+A log says what its session showed. It does not stop a user from changing or
+deleting it: it is the user's own file. Send the logs to a syslog server that
+users cannot write to if that matters, and compare them with
+`enodix-cli logs check`.
 
 ### Python scripts
 
@@ -147,7 +219,10 @@ five seconds: enodix looks twice, so that a file being replaced is not taken for
 no policy.
 
 A rule holds from the next connection. Sessions, transfers and jobs that are
-already connected go on.
+already connected go on, and a session that is open keeps the log it has. A new
+syslog server gets the logs from then on, those of open sessions too. When a
+rule about the log folder goes, a tab that logs in the policy's folder goes on
+there, also when it reconnects; one that is opened anew uses the user's folder.
 
 To end the policy, remove its folder and not only the file. While the folder is
 there without a file, enodix looks twice each time it starts, and every
@@ -159,10 +234,13 @@ there without a file, enodix looks twice each time it starts, and every
   decides, what is not applied and why, where the file is and when it was last
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
-  crypto in the settings of hosts and folders and in a quick connection, and the
-  update check.
+  crypto and Logging in the settings of hosts and folders, Legacy crypto in a
+  quick connection too, and in Preferences the update check, the log folder and
+  the syslog server.
 - A device that needs outdated algorithms is refused, and the session says that
   your organisation does not allow them.
+- A session that must be logged and cannot be is refused, and says which file or
+  folder cannot be written and why. A job fails with the same.
 
 Nothing of the user's own is changed. A workspace's files stay as they are,
 because colleagues may share them who have no policy, and so do the user's
@@ -178,11 +256,12 @@ not mention.
 | What is wrong                                                                      | What happens                                                                                                                                                                                         |
 | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A setting this version does not know                                               | It is listed as not applied, with no notice: it may be meant for a later version. Check for typing errors with `enodix-cli policy check`.                                                              |
-| A word a setting cannot have                                                       | The setting counts as `forbidden`. The others apply as written.                                                                                                                                      |
+| A word a setting cannot have                                                       | `legacy_crypto` and `update_check` count as `forbidden`, `session_logs` as `required`. The others apply as written.                                                                                  |
+| A `log_folder` that is no full path on this computer, or a `log_syslog` that is no server | That setting is not applied: logs go where the user chose. The others apply as written.                                                                                                       |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
 | Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |
 | It is not text in UTF-8, it is larger than 256 KiB, or users may not read it        | An enodix that is running keeps the rules it read before. One that starts applies none.                                                                                                              |
-| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check until it can read the file. It tries again every five seconds.         |
+| It cannot be read just now, and a user might be the cause                          | An enodix that is running keeps the rules it read before. One that starts forbids both outdated algorithms and the update check, and requires session logs, until it can read the file. It tries again every five seconds. |
 
 Every row but the first shows a notice that stays until the file is put right:
 in a corner of the window, and on standard error of every `enodix-cli` command.

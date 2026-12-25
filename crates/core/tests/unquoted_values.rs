@@ -2,6 +2,7 @@
 //! (#515): the app uses the text that was written, so that `asn: 65000.10`
 //! never reaches a device as `65000.1`, and a save changes none of them.
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::template::Variables;
@@ -9,6 +10,8 @@ use enodix_core::workspace::{Condition, CustomField, HostId, SavedFilter, Settin
 use support::workspaces::read;
 use tempfile::TempDir;
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
 /// Values whose own text is not what is written: the table of #515, then
@@ -202,7 +205,7 @@ fn settings_still_read_numbers_and_booleans_however_they_are_written() {
     };
     workspace.write_folder_settings("Lab", &edit).unwrap();
     workspace
-        .set_folder_tags("Lab", &["2.10".into(), "lab".into()])
+        .tag_folder("Lab", &["2.10".into(), "lab".into()])
         .unwrap();
     let written = read(temp.path(), "Lab/_folder.yaml");
     for line in settings.lines().chain(["- 2.10", "- lab"]) {
@@ -278,10 +281,13 @@ fn the_other_workspace_files_read_text_as_it_is_written() {
 
     // Saving one entry leaves the others.
     workspace
-        .save_filter(&SavedFilter {
-            name: "New".into(),
-            conditions: vec![Condition::new("model", "3.10")],
-        })
+        .save_filter(
+            None,
+            &SavedFilter {
+                name: "New".into(),
+                conditions: vec![Condition::new("model", "3.10")],
+            },
+        )
         .unwrap();
     assert_eq!(
         read(temp.path(), "_filters.yaml"),
@@ -347,4 +353,76 @@ fn a_value_that_needs_its_tag_does_not_cost_the_settings_beside_it() {
     );
     assert_eq!(workspace.host(&r1()).unwrap().settings.port, Some(22));
     assert_in_step(&temp, &mut workspace);
+}
+
+#[test]
+fn two_names_that_are_one_number_are_two_names() {
+    // #623: YAML compares the keys as numbers, and refused the file.
+    let file = |description: &str| {
+        format!(
+            "address: 10.0.0.1\n\
+             description: {description}\n\
+             custom:\n  65000.1: madrid\n  65000.10: lisbon\n  '7.0': text\n  True: a\n  true: b\n\
+             unknown_key:\n- 1.0: &x {{16: a, 0x10: b}}\n  1.00: *x\n  0: ~\n  -0: !own {{2.1: 0x1, 2.10: 1.50}}\n"
+        )
+    };
+    let (temp, mut workspace) = workspace_with(&[("r1.yaml", &file("before"))]);
+    assert_eq!(custom(&workspace, "65000.1"), "madrid");
+    assert_eq!(custom(&workspace, "65000.10"), "lisbon");
+    assert_eq!(custom(&workspace, "true"), "b");
+
+    let mut host = workspace.host(&r1()).unwrap().clone();
+    host.description = Some("after".into());
+    workspace.write_host(&host).unwrap();
+    assert_eq!(read(temp.path(), "r1.yaml"), file("after"));
+    assert_in_step(&temp, &mut workspace);
+
+    // An edit reaches the one it names.
+    let field = host
+        .custom
+        .iter_mut()
+        .find(|field| field.key == "65000.10")
+        .unwrap();
+    field.value = "porto".into();
+    workspace.write_host(&host).unwrap();
+    assert_eq!(
+        read(temp.path(), "r1.yaml"),
+        file("after").replace("lisbon", "porto")
+    );
+    assert_in_step(&temp, &mut workspace);
+}
+
+#[test]
+fn a_file_refused_beside_such_names_says_what_is_wrong_with_it() {
+    for (twice, reason) in [
+        (
+            "65000.1: a\n  65000.1: b",
+            "duplicate entry with key 65000.1",
+        ),
+        (
+            "65000.10: a\n  65000.10: b",
+            "duplicate entry with key 65000.10",
+        ),
+        (
+            "65000.1: a\n  65000.10: b\n  site: c\n  site: d",
+            "duplicate entry with key \"site\"",
+        ),
+        ("true: a\n  true: 1", "duplicate entry with key `true`"),
+        // The names are fine: what is wrong comes after them.
+        (
+            "65000.1: a\n  65000.10: b\nserial: [1, 2",
+            "did not find expected ',' or ']'",
+        ),
+        ("site: c\n  site: 1.50", "duplicate entry with key \"site\""),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let text = format!("address: 10.0.0.1\ncustom:\n  {twice}\n");
+        fs::write(temp.path().join("r1.yaml"), &text).unwrap();
+        let workspace = Workspace::open(temp.path()).unwrap();
+        let problems = format!("{:?}", workspace.problems());
+        assert!(
+            problems.replace('\\', "").contains(reason),
+            "{twice}: {problems}"
+        );
+    }
 }

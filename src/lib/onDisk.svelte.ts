@@ -1,12 +1,13 @@
 // A form open on an entry of a workspace-wide file (a snippet, a platform,
-// a highlight rule) while that entry changes on disk (#521). With nothing
+// a highlight rule), or on a folder's description, while that changes on disk
+// (#521, #596). With nothing
 // edited the form follows the file; with edits it keeps them and shows both
 // versions, for the user to choose (ChangedOnDisk.svelte). The core refuses a
 // save over another version than the form was shown, and says which it is.
 
 import { untrack } from "svelte";
 import { inventory } from "./inventory.svelte";
-import { ChangedOnDisk } from "./workspace";
+import { ChangedOnDisk, sameName } from "./workspace";
 
 interface Form<T extends { name: string }> {
   /** The entry as the form was last shown it, which it saves over;
@@ -24,13 +25,6 @@ interface Form<T extends { name: string }> {
   take: (now: T | null) => void;
   /** Keeps what is in the form, to be saved over `now` (null: as new). */
   keep: (now: T | null) => void;
-}
-
-/** Whether both name the same entry, as the core tells: ignoring blanks
- * around them, case and Unicode form. */
-export function sameName(a: string, b: string): boolean {
-  const plain = (name: string) => name.trim().normalize("NFC").toLowerCase();
-  return plain(a) === plain(b);
 }
 
 /** Whether both say the same, whatever the order of their keys; a value left

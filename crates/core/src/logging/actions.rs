@@ -7,7 +7,9 @@
 //! the same chain of hashes, the same copies, the same syslog server. So
 //! nothing here waits for the disk or for a server, and a job or a paste
 //! goes on when its line cannot be written; the line then waits as a log's
-//! does, and the day's activity says so.
+//! does, and the day's activity says so. Only where the policy requires logs
+//! (#176) does a job wait, before it does anything, until the record says that
+//! it began ([`HandedIn::recorded`]).
 //!
 //! **What a line never holds** is output, text sent or a secret: only names,
 //! counts and digests. Why a host failed can quote what the device said, so
@@ -18,17 +20,20 @@
 //! setting, which others who write the workspace can change; what is sent to
 //! a device is recorded whatever that says.
 //!
-//! **Which log folder** is that of the logs at the moment: the user's, else
-//! the one the open workspace suggests if that is approved, else the app's
-//! own. A job takes it once, as it begins, so all lines of a run are in one
+//! **Which log folder** is that of the logs at the moment: the policy's, else
+//! the user's, else the one the open workspace suggests if that is approved,
+//! else the app's own. A job takes it once, as it begins, so all lines of a run are in one
 //! chain; the run keeps which ([`crate::job::results::RunRecord`]), so that
 //! it was deleted is told there too, whichever is the one of now.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use chrono::{DateTime, Local};
+use tokio::sync::oneshot;
 
 use super::integrity::{self, By, Entry, Event, Outside};
 use super::root::{choose, Suggested};
@@ -141,6 +146,39 @@ impl ActionRecord {
     }
 }
 
+/// What was handed in to be recorded in a log folder.
+#[derive(Debug, Clone)]
+pub(crate) struct HandedIn {
+    root: PathBuf,
+}
+
+/// How long is waited for what was handed in, where it has to be in the record
+/// before anything is done.
+const RECORDED_WITHIN: Duration = Duration::from_secs(10);
+
+impl HandedIn {
+    /// Its log folder.
+    pub(crate) fn folder(&self) -> &Path {
+        &self.root
+    }
+
+    /// Waits until it is in the record; or why it is not. Not on a thread of
+    /// the runtime: the folder may be on a share that does not answer.
+    pub(crate) async fn recorded(&self) -> Result<(), String> {
+        let (done, waited) = oneshot::channel();
+        let root = self.root.clone();
+        thread::Builder::new()
+            .name("log record wait".into())
+            .spawn(move || {
+                let _ = done.send(integrity::record_now(&root, RECORDED_WITHIN));
+            })
+            .map_err(|error| error.to_string())?;
+        waited
+            .await
+            .unwrap_or_else(|_| Err("the wait for it ended".into()))
+    }
+}
+
 /// The record of one log folder.
 #[derive(Debug, Clone)]
 pub(crate) struct Chain {
@@ -173,6 +211,13 @@ impl Chain {
             root: folder.to_path_buf(),
             elsewhere: true,
             ..self
+        }
+    }
+
+    /// All that was handed in here so far.
+    pub(crate) fn handed_in(&self) -> HandedIn {
+        HandedIn {
+            root: self.root.clone(),
         }
     }
 

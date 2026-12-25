@@ -301,10 +301,13 @@ fn plain_conditions_match_as_before() {
 }
 
 fn refusal(workspace: &mut Workspace, condition: Condition) -> String {
-    match workspace.save_filter(&SavedFilter {
-        name: "Bad".into(),
-        conditions: vec![condition],
-    }) {
+    match workspace.save_filter(
+        None,
+        &SavedFilter {
+            name: "Bad".into(),
+            conditions: vec![condition],
+        },
+    ) {
         Err(EditError::Invalid(reason)) => reason,
         other => panic!("{other:?}"),
     }
@@ -381,10 +384,13 @@ fn new_conditions_are_saved_and_read_back() {
         Condition::new("text", "madrid").or("bilbao"),
     ];
     workspace
-        .save_filter(&SavedFilter {
-            name: "Mixed".into(),
-            conditions: conditions.clone(),
-        })
+        .save_filter(
+            None,
+            &SavedFilter {
+                name: "Mixed".into(),
+                conditions: conditions.clone(),
+            },
+        )
         .unwrap();
 
     let reopened = Workspace::open(temp.path()).unwrap();
@@ -400,14 +406,17 @@ fn new_conditions_are_saved_and_read_back() {
 fn old_filter_files_load_and_are_written_the_same() {
     let (temp, mut workspace) = workspace();
     workspace
-        .save_filter(&SavedFilter {
-            name: "Plain".into(),
-            conditions: vec![
-                Condition::new("vendor", "cisco"),
-                Condition::new("tag", "edge"),
-                Condition::new("custom.circuit", "CID-*"),
-            ],
-        })
+        .save_filter(
+            None,
+            &SavedFilter {
+                name: "Plain".into(),
+                conditions: vec![
+                    Condition::new("vendor", "cisco"),
+                    Condition::new("tag", "edge"),
+                    Condition::new("custom.circuit", "CID-*"),
+                ],
+            },
+        )
         .unwrap();
     assert_eq!(
         only_filter(temp.path()),

@@ -8,16 +8,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Settings } from "./workspace";
 
-export type PolicySetting = "legacy_crypto" | "update_check";
-export type PolicyRule = "forbidden" | "required";
+export type PolicySetting =
+  | "legacy_crypto"
+  | "update_check"
+  | "session_logs"
+  | "log_folder"
+  | "log_syslog";
+/** `set`: a value counts, which stands beside it. */
+export type PolicyRule = "forbidden" | "required" | "set";
 
 /** One of the user's or a workspace's settings that the policy decides. */
 export interface Held {
   /** The field of `Preferences` or `Settings`. */
   field: string;
   setting: PolicySetting;
-  /** What holds. */
-  value: boolean;
+  /** What holds: on or off, or a text. */
+  value: boolean | string;
   /** The user or the workspace chose something else. */
   overrides: boolean;
   /** Shown beside the locked control. */
@@ -32,6 +38,8 @@ export interface PolicyReport {
     setting: PolicySetting;
     title: string;
     rule: PolicyRule;
+    /** What it is set to; only with the rule `set`. */
+    value?: string;
     explanation: string;
   }[];
   /** What stands in the file and does not count as written. */
@@ -88,6 +96,18 @@ export function heldPreference(field: string): Held | null {
 /** The setting `field` of hosts and folders, if the policy decides it. */
 export function heldSetting(field: string): Held | null {
   return policy.view?.settings.find((held) => held.field === field) ?? null;
+}
+
+/** Whether what `held` decides is on; `chosen` where nothing is decided. */
+export function heldOr(held: Held | null, chosen: boolean): boolean {
+  return held ? held.value === true : chosen;
+}
+
+/** The text the policy puts in the preference `field`, whatever the user
+ * chose; null if it decides none. */
+export function heldText(field: string): string | null {
+  const value = heldPreference(field)?.value;
+  return typeof value === "string" ? value : null;
 }
 
 /** What the policy decides of a host or folder to which `settings` apply

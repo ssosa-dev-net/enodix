@@ -109,12 +109,27 @@ the device picks a group of a size the session asks for:
 | Off           | 3072 bits            | 8192 bits | 8192    |
 | On            | 2048 bits            | 3072 bits | 8192    |
 
-When the device sends a group outside that range, the session closes and
-its message names the size the device sent, such as "The device sent a
-2048-bit key-exchange group". For 2048 bits with the switch off, it says
-that turning on Legacy crypto would help. A group smaller than 2048 bits
-(a 1024-bit one on old equipment) is refused even with the switch on: the
-message then offers the system's ssh client, as for unsupported
+A smaller group is never taken. When the device sends one, enodix connects
+once more without the group exchange, if the device also offers a fixed
+group the session takes: `diffie-hellman-group14-sha256` or stronger, or,
+with the switch on, `diffie-hellman-group14-sha1`. The new connection offers
+nothing the first did not, and leaves out `diffie-hellman-group1-sha1`,
+whose group has 1024 bits. The first connection ends before the host key is
+checked and before the login, so it uses up no login attempt.
+
+A device's group arrives before anything proves who sent it. Somebody who can
+change the traffic can therefore send a small group themselves and so bring
+about the second connection, with a fixed group where the device would have
+sent a larger one. They gain no more than that: the second connection uses
+only what your settings allow, and its host key is checked as always. This
+concerns only devices that offer none of the ECDH, Curve25519 or ML-KEM
+exchanges in the first table, which a session prefers.
+
+Otherwise the session closes, and its message names the size the device
+sent, such as "The device sent a 2048-bit key-exchange group". It says that
+turning on Legacy crypto would help when the session would then take the
+group (2048 bits) or `diffie-hellman-group14-sha1` instead. When neither is
+so, the message offers the system's ssh client, as for unsupported
 algorithms below.
 
 ## Limits
@@ -130,10 +145,9 @@ of a kind cannot be reached:
 - Ciphers: `arcfour`, `arcfour128`, `arcfour256` (RC4), `blowfish-cbc`,
   `cast128-cbc`, `rijndael-cbc@lysator.liu.se`.
 - Key exchange: GSS-API (`gss-*`) and RSA key exchange (`rsa1024-sha1`).
-  A group exchange that sends a group smaller than 2048 bits. The session
-  asks for the group exchange before the fixed groups, so a device with
-  only 1024-bit groups for it is not reached even when it also offers
-  `diffie-hellman-group14-sha1`.
+  A group exchange that sends a group smaller than 2048 bits, unless the
+  device also offers a fixed group of 2048 bits or more
+  ([Group exchange sizes](#group-exchange-sizes)).
 - Host keys: X.509 certificates (`x509v3-sign-rsa`, `x509v3-sign-dss`).
   A device that offers one host-key algorithm and signs with another (SHA-1
   where it offered `rsa-sha2-256` or `rsa-sha2-512`, say) is refused with

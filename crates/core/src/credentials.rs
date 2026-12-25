@@ -917,7 +917,8 @@ pub(crate) struct Sighting {
 }
 
 /// The [`Sighting`] of each of the hosts `ids` of `workspace`: none for a
-/// host that is not there, a raw TCP one, or a serial one with no port.
+/// host that is not there, a raw TCP one, a serial one with no port, or one
+/// whose way cannot be read (#620).
 pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> {
     ids.iter()
         .filter_map(|id| {
@@ -930,6 +931,10 @@ pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> 
             };
             let mut place = place_of(&host, way)?;
             if way != LoginWay::Serial {
+                // Not where a login would go: seen once it can be read.
+                if workspace.unreadable_way(&host).is_some() {
+                    return None;
+                }
                 let first = workspace.first_hop(&host);
                 if first.host.id == host.host.id {
                     place = place.through(first.proxy_route().map(|proxy| proxy.to_string()));
@@ -1412,11 +1417,27 @@ impl<'a> Profiles<'a> {
         self.login_over(&host, protocol)
     }
 
+    /// Refuses `host` over `protocol` when its jump host or proxy is set but
+    /// cannot be read (#620). The serial console goes no way at all.
+    fn refuse_unreadable_way(
+        &self,
+        host: &ResolvedHost,
+        protocol: Protocol,
+    ) -> Result<(), ProfileError> {
+        match self.workspace.unreadable_way(host) {
+            Some(refused) if protocol != Protocol::Serial => Err(refused.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn login_over(
         &self,
         host: &ResolvedHost,
         protocol: Protocol,
     ) -> Result<HostLogin, ProfileError> {
+        // Nobody types a login, or says yes to an address, for a host that
+        // is then refused.
+        self.refuse_unreadable_way(host, protocol)?;
         // The host's own profile over SSH, and over telnet or serial when
         // it answers the device's login questions (#131); jump hosts
         // unless on the serial console.
@@ -1539,6 +1560,9 @@ impl<'a> Profiles<'a> {
     /// serves sessions.
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
+        // Nor to a script that would use it where the workspace says to go
+        // another way (#620).
+        self.refuse_unreadable_way(&host, host.settings.protocol.value)?;
         // Refused at a new address; else the place is kept, so that a host
         // only scripts reach is guarded too. A script logs in the way the
         // host's protocol goes (#343): a telnet host's password goes over
@@ -1612,7 +1636,10 @@ impl<'a> Profiles<'a> {
     /// it last went to waits for the user's yes
     /// ([`ProfileError::AddressChanged`], #93).
     pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
-        let first = self.workspace.first_hop(host);
+        // Never `None` for a way that cannot be worked out: that reads as
+        // connected directly.
+        let chain = self.workspace.jump_chain(host)?;
+        let first = chain.first().unwrap_or(host);
         let address = match first.proxy_route() {
             None => return Ok(None),
             // A proxy command (#127, part 2): run once approved on this
@@ -2077,7 +2104,9 @@ impl<'a> Profiles<'a> {
 
     /// The logins with a stored profile on the way to `host`: `host`'s own
     /// going `own` (if any), then its jump hosts' (if `jumps`). A jump
-    /// chain that cannot be worked out adds none (connecting says why).
+    /// chain that cannot be worked out adds none (connecting says why), and
+    /// a way that cannot be read leaves out the host's own too (#620):
+    /// where it goes is not known, so there is no place to say yes to.
     fn legs(
         &self,
         host: &ResolvedHost,
@@ -2086,6 +2115,9 @@ impl<'a> Profiles<'a> {
     ) -> Result<Vec<Leg>, ProfileError> {
         let mut legs = Vec::new();
         if self.places.is_none() {
+            return Ok(legs);
+        }
+        if own != Some(LoginWay::Serial) && self.workspace.unreadable_way(host).is_some() {
             return Ok(legs);
         }
         // The first hop's place is through its proxy (#127): a proxy put

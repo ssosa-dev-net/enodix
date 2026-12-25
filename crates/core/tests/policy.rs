@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use enodix_core::policy::{
-    self, check_file, Account, FileRead, MistakeKind, Place, Policy, Reading, Rule, Setting,
-    Timing, Watcher, Writers, FILE_NAME, MAX_FILE_BYTES,
+    self, check_file, Account, FileRead, Held, HeldValue, MistakeKind, Place, Policy, Reading,
+    Rule, Setting, Timing, Watcher, Writers, FILE_NAME, MAX_FILE_BYTES,
 };
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::Settings;
@@ -112,8 +112,32 @@ const BOTH: &str = "legacy_crypto: forbidden\nupdate_check: required\n";
 
 #[test]
 fn each_word_a_setting_can_have() {
-    use Setting::{LegacyCrypto, UpdateCheck};
+    use Setting::{LegacyCrypto, LogFolder, LogSyslog, SessionLogs, UpdateCheck};
+    let set = |value: &str| Some(Rule::Set(value.into()));
+    let folder = if cfg!(windows) {
+        r"D:\Session logs"
+    } else {
+        "/srv/session logs"
+    };
+    let in_quotes = format!("log_folder: '{folder}' # ours");
+    let plain = format!("log_folder:   {folder}  \r\n");
     for (text, setting, rule) in [
+        ("session_logs: Required", SessionLogs, Some(Rule::Required)),
+        ("session_logs: allowed", SessionLogs, None),
+        (&in_quotes, LogFolder, set(folder)),
+        (&plain, LogFolder, set(folder)),
+        ("log_folder: allowed", LogFolder, None),
+        (
+            "log_syslog: tls://logs.example.com",
+            LogSyslog,
+            set("tls://logs.example.com:6514"),
+        ),
+        (
+            "log_syslog: udp://192.0.2.7:1514",
+            LogSyslog,
+            set("udp://192.0.2.7:1514"),
+        ),
+        ("log_syslog: allowed", LogSyslog, None),
         (
             "legacy_crypto: forbidden",
             LegacyCrypto,
@@ -144,7 +168,7 @@ fn each_word_a_setting_can_have() {
         let policy = Site::with(text).policy();
         assert!(policy.is_set(), "{text:?}");
         for &other in Setting::ALL {
-            let expected = if other == setting { rule } else { None };
+            let expected = rule.clone().filter(|_| other == setting);
             assert_eq!(policy.rule(other), expected, "{text:?}: {other:?}");
         }
         assert!(policy.is_fully_applied(), "{text:?}");
@@ -242,6 +266,59 @@ fn a_wrong_value_counts_for_its_own_key_only() {
     let policy = Site::with("update_check: never\n").policy();
     assert_eq!(policy.rule(Setting::UpdateCheck), Some(Rule::Forbidden));
     assert_eq!(policy.rule(Setting::LegacyCrypto), None);
+    let policy = Site::with("session_logs: yes please\n").policy();
+    assert_eq!(policy.rule(Setting::SessionLogs), Some(Rule::Required));
+}
+
+/// A folder or a server that is none cannot be guessed: the user's own counts
+/// for as long, and everybody is told.
+#[test]
+fn a_value_that_is_none_is_not_applied() {
+    let a_path = "(it can be: allowed, or a full path such as ";
+    let a_server = "(it can be: allowed, or a server such as tls://logs.example.com:6514)";
+    let unseen = "has a character in it that cannot be seen; write it without double quotes";
+    for (value, setting, said) in [
+        ("log_folder: Session logs", Setting::LogFolder, a_path),
+        ("log_folder:", Setting::LogFolder, a_path),
+        ("log_folder: [/srv/logs]", Setting::LogFolder, a_path),
+        ("log_folder: required", Setting::LogFolder, a_path),
+        // What YAML makes of a path in double quotes.
+        (r#"log_folder: "/srv\tlogs""#, Setting::LogFolder, unseen),
+        (r#"log_folder: "/srv\Logs""#, Setting::LogFolder, unseen),
+        ("log_syslog: logs.example.com", Setting::LogSyslog, a_server),
+        (
+            "log_syslog: https://logs.example.com",
+            Setting::LogSyslog,
+            a_server,
+        ),
+        ("log_syslog: 514", Setting::LogSyslog, a_server),
+    ] {
+        let policy = Site::with(format!("update_check: required\n{value}\n")).policy();
+        assert_eq!(policy.rule(setting), None, "{value}");
+        assert_eq!(policy.rule(Setting::UpdateCheck), Some(Rule::Required));
+        let [notice] = &policy.notices()[..] else {
+            panic!("{value}: {:?}", policy.notices())
+        };
+        let key = setting.file_key();
+        assert!(
+            notice.contains(&format!("line 2: {key} "))
+                && notice.contains(said)
+                && notice.contains("; not applied"),
+            "{notice}"
+        );
+    }
+    // Another mistake makes the file no YAML: the path is still one.
+    let folder = if cfg!(windows) {
+        r"D:\Logs"
+    } else {
+        "/srv/Logs"
+    };
+    let text = format!("log_folder: \"{folder}\"\n\tupdate_check: required\n");
+    let policy = Site::with(text).policy();
+    assert_eq!(
+        policy.rule(Setting::LogFolder),
+        Some(Rule::Set(folder.into()))
+    );
 }
 
 /// A file that is no valid YAML: each line with a known key counts by
@@ -386,13 +463,21 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
         let watcher = reading(vec![kept_away(exists)]);
         let policy = watcher.in_force();
         for &setting in Setting::ALL {
-            assert_eq!(policy.rule(setting), Some(Rule::Forbidden), "{setting:?}");
+            let rule = match setting {
+                Setting::LegacyCrypto | Setting::UpdateCheck => Some(Rule::Forbidden),
+                Setting::SessionLogs => Some(Rule::Required),
+                // Nothing is known of where.
+                Setting::LogFolder | Setting::LogSyslog => None,
+            };
+            assert_eq!(policy.rule(setting), rule, "{setting:?}");
         }
         let [notice] = &policy.notices()[..] else {
             panic!("{:?}", policy.notices())
         };
         assert!(
-            notice.contains("cannot be read just now") && notice.contains("(the policy: in use)"),
+            notice.contains("cannot be read just now")
+                && notice.contains("everything it might forbid is off and every session is logged")
+                && notice.contains("(the policy: in use)"),
             "{notice}"
         );
         assert!(!policy.is_fully_applied());
@@ -1449,15 +1534,20 @@ fn the_controls_a_policy_decides_are_locked() {
         panic!("one preference")
     };
     assert_eq!(
-        (held.field, held.value, held.overrides, held.note.as_str()),
-        ("checkForUpdates", false, true, "Set by your organisation")
+        (held.field, &held.value, held.overrides, held.note.as_str()),
+        (
+            "checkForUpdates",
+            &HeldValue::Switch(false),
+            true,
+            "Set by your organisation"
+        )
     );
     let [held] = &policy.held_settings(&legacy(None))[..] else {
         panic!("one setting")
     };
     assert_eq!(
-        (held.field, held.value, held.overrides),
-        ("legacy_crypto", false, false)
+        (held.field, &held.value, held.overrides),
+        ("legacy_crypto", &HeldValue::Switch(false), false)
     );
     let [held] = &policy.held_settings(&legacy(Some(true)))[..] else {
         panic!("one setting")
@@ -1466,7 +1556,8 @@ fn the_controls_a_policy_decides_are_locked() {
 
     let required = Policy::for_tests("update_check: required\n");
     let held = required.held_preferences(&chosen);
-    assert!(held[0].value && !held[0].overrides);
+    assert_eq!(held[0].value, HeldValue::Switch(true));
+    assert!(!held[0].overrides);
     assert!(required.held_settings(&legacy(None)).is_empty());
 
     // The names are the ones the interface receives.
@@ -1474,6 +1565,88 @@ fn the_controls_a_policy_decides_are_locked() {
     assert!(preferences.get("checkForUpdates").is_some());
     let settings = serde_json::to_value(legacy(None)).unwrap();
     assert!(settings.get("legacy_crypto").is_some());
+}
+
+/// The same for logs: a host's switch, and the two fields in Preferences.
+#[test]
+fn the_controls_for_logs_are_locked() {
+    let folder = if cfg!(windows) {
+        r"D:\Logs"
+    } else {
+        "/srv/logs"
+    };
+    let policy = Policy::for_tests(&format!(
+        "session_logs: required\nlog_folder: {folder}\nlog_syslog: tcp://192.0.2.7\n"
+    ));
+    let logging = |on: Option<bool>| Settings {
+        logging: on,
+        ..Settings::default()
+    };
+    for (on, overrides, note) in [
+        (None, false, "Set by your organisation"),
+        (Some(true), false, "Set by your organisation"),
+        (
+            Some(false),
+            true,
+            "This workspace turns it off; your organisation requires it",
+        ),
+    ] {
+        let expected = Held {
+            field: "logging",
+            setting: Setting::SessionLogs,
+            value: HeldValue::Switch(true),
+            overrides,
+            note: note.into(),
+        };
+        assert_eq!(policy.held_settings(&logging(on)), [expected], "{on:?}");
+    }
+
+    let held = |chosen_folder: &str, chosen_server: &str| {
+        let chosen = Preferences {
+            log_folder: chosen_folder.into(),
+            log_syslog: chosen_server.into(),
+            ..Preferences::default()
+        };
+        let held = policy.held_preferences(&chosen);
+        let shown = held.into_iter().map(|held| {
+            assert_eq!(held.note, "Set by your organisation");
+            (
+                held.field,
+                serde_json::to_value(held.value).unwrap(),
+                held.overrides,
+            )
+        });
+        shown.collect::<Vec<_>>()
+    };
+    let server = "tcp://192.0.2.7:514";
+    for (mine, overrides) in [
+        (["", ""], false),
+        ([folder, "tcp://192.0.2.7"], false),
+        (["/mine", "tls://mine"], true),
+    ] {
+        assert_eq!(
+            held(mine[0], mine[1]),
+            [
+                ("logFolder", folder.into(), overrides),
+                ("logSyslog", server.into(), overrides),
+            ]
+        );
+    }
+    let preferences = serde_json::to_value(Preferences::default()).unwrap();
+    let settings = serde_json::to_value(logging(None)).unwrap();
+    assert!(preferences.get("logFolder").is_some() && preferences.get("logSyslog").is_some());
+    assert!(settings.get("logging").is_some());
+
+    // For whoever asks what holds.
+    let report = policy.report();
+    let shown = |index: usize| serde_json::to_value(&report.settings[index]).unwrap();
+    assert_eq!(shown(0)["rule"], "required");
+    assert!(shown(0).get("value").is_none());
+    assert_eq!(
+        (&shown(1)["rule"], &shown(1)["value"]),
+        (&"set".into(), &folder.into())
+    );
+    assert_eq!(shown(2)["value"], server);
 }
 
 // ---- Nothing forgotten ----
@@ -1498,11 +1671,11 @@ fn every_setting_is_documented_and_tested() {
             .unwrap_or_else(|| panic!("no row for {key} in docs/guide/policy.md"));
         for rule in setting.rules() {
             assert!(
-                row.contains(rule.word()),
+                row.contains(&format!("`{}`", rule.written())),
                 "{key} can be {}: {row}",
-                rule.word()
+                rule.written()
             );
-            assert!(!setting.explanation(*rule).is_empty());
+            assert!(!setting.explanation(&rule).is_empty());
             let test = format!("fn {key}_{}", rule.word());
             assert!(tests.contains(&test), "no test starts with {test}");
         }

@@ -3,7 +3,9 @@
 //! workspace, resolved with the same rules, so it may have a jump host of
 //! its own.
 
-use super::{Folder, HostId, Origin, Protocol, ResolvedHost, Workspace};
+use super::{
+    join, Folder, HostId, Origin, Protocol, ResolvedHost, Workspace, FOLDER_SETTINGS_FILE,
+};
 use crate::names;
 
 /// Why a host's jump hosts cannot be worked out.
@@ -25,6 +27,41 @@ pub enum JumpChainError {
     /// A jump host has to be reached over SSH to tunnel through it.
     #[error("the jump host {jump_host} is not reached over SSH")]
     NotSsh { jump_host: HostId },
+    /// The jump host of `host` (the host itself, or a jump host on the way),
+    /// or the proxy the way goes through, cannot be read from `file`
+    /// (#620): connecting could go around it.
+    #[error("{}", unreadable(.host, .what, .file))]
+    Unreadable {
+        host: HostId,
+        what: UnreadableWay,
+        file: String,
+    },
+}
+
+/// What of the way to a host cannot be read ([`JumpChainError::Unreadable`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnreadableWay {
+    JumpHost,
+    /// `proxy`, `proxy_command`, or which of the two counts.
+    Proxy,
+}
+
+impl JumpChainError {
+    /// Whether the way there is but cannot be read, so that nothing is known
+    /// of where a connection would have to go.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable { .. })
+    }
+}
+
+fn unreadable(host: &HostId, what: &UnreadableWay, file: &str) -> String {
+    let what = match what {
+        UnreadableWay::JumpHost => "jump host",
+        UnreadableWay::Proxy => "proxy",
+    };
+    format!(
+        "the {what} of {host} cannot be read from {file}, and connecting could go around it: put that file right first, as the workspace's problems say"
+    )
 }
 
 fn missing(from: &HostId, jump_host: &str, named: Option<&HostId>) -> String {
@@ -76,11 +113,37 @@ impl Workspace {
     /// A host whose inherited jump host is itself (the bastion in the
     /// folder that names it) is reached directly; naming itself in its own
     /// file is a loop. References match host ids ignoring case.
+    ///
+    /// Every connection over the network asks here first, so a way that
+    /// cannot be read is refused here ([`JumpChainError::Unreadable`]): a
+    /// jump host of any hop, or the proxy of the first one.
     pub fn jump_chain(&self, host: &ResolvedHost) -> Result<Vec<ResolvedHost>, JumpChainError> {
         let mut chain: Vec<ResolvedHost> = Vec::new();
         let mut seen = vec![host.host.id.clone()];
         let mut current = host.clone();
-        while let Some(jump) = current.settings.jump_host.clone() {
+        let unreadable = |hop: &ResolvedHost, what, origin: &Option<Origin>| {
+            let origin = origin.as_ref()?;
+            Some(JumpChainError::Unreadable {
+                host: hop.host.id.clone(),
+                what,
+                file: match origin {
+                    Origin::Folder { path } => join(path, FOLDER_SETTINGS_FILE),
+                    Origin::Host | Origin::Default => hop.host.id.to_string(),
+                },
+            })
+        };
+        loop {
+            let settings = &current.settings;
+            if let Some(refused) = unreadable(
+                &current,
+                UnreadableWay::JumpHost,
+                &settings.unusable_jump_host,
+            ) {
+                return Err(refused);
+            }
+            let Some(jump) = settings.jump_host.clone() else {
+                break;
+            };
             let reference = jump.value.trim();
             let missing = || JumpChainError::Missing {
                 from: current.host.id.clone(),
@@ -103,8 +166,21 @@ impl Workspace {
             chain.push(next.clone());
             current = next;
         }
+        // `current` is the first hop now: its proxy is the one gone through.
+        let proxy = &current.settings.unusable_proxy;
+        if let Some(refused) = unreadable(&current, UnreadableWay::Proxy, proxy) {
+            return Err(refused);
+        }
         chain.reverse();
         Ok(chain)
+    }
+
+    /// Why `host` is not connected to over the network at all, if the way to
+    /// it cannot be read (#620). A way broken otherwise is not this.
+    pub fn unreadable_way(&self, host: &ResolvedHost) -> Option<JumpChainError> {
+        self.jump_chain(host)
+            .err()
+            .filter(JumpChainError::is_unreadable)
     }
 
     /// The host this computer connects to first on the way to `host`
