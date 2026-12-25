@@ -285,7 +285,13 @@ impl ScheduleStore {
 
     /// Records `ids` as the tasks registered (only once [`Self::registered`]
     /// has read the file as it is: an unreadable one is never written over).
+    /// With none there is no file, and no empty folder either: an uninstall
+    /// that leaves one would keep an older version's data, installed after
+    /// it, from being taken over by the next (#185).
     pub fn record_registered(&self, ids: &[String]) -> Result<(), StoreError> {
+        if ids.is_empty() {
+            return self.record_none();
+        }
         let mut ids = ids.to_vec();
         ids.sort();
         ids.dedup();
@@ -296,6 +302,26 @@ impl ScheduleStore {
                 tasks: ids,
             },
         )
+    }
+
+    fn record_none(&self) -> Result<(), StoreError> {
+        let path = self.folder.join(REGISTERED_FILE);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(StoreError::Write {
+                    path: path.display().to_string(),
+                    reason: error.to_string(),
+                })
+            }
+        }
+        // Refused while it holds schedules. A link stays: Windows would
+        // remove one whatever is behind it.
+        if fs::symlink_metadata(&self.folder).is_ok_and(|folder| folder.is_dir()) {
+            let _ = fs::remove_dir(&self.folder);
+        }
+        Ok(())
     }
 }
 
