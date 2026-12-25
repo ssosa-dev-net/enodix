@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
-  import { focusUncovered } from "./overWindow";
+  import { giveToCard } from "./keys";
   import type {
     AgentForwardingDecision,
     AgentForwardingQuestion,
@@ -32,7 +32,7 @@
     if (!live || focused) return;
     focused = true;
     tick().then(() =>
-      focusUncovered(
+      giveToCard(
         card.querySelector<HTMLButtonElement>(
           "[data-decision=withoutForwarding]",
         ),

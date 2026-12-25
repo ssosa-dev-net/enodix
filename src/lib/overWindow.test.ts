@@ -11,18 +11,21 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { reactiveProps } from "../test/reactive.svelte";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
+import AddressCheck from "./AddressCheck.svelte";
 import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
 import { CARD_HOLD_MS } from "./cardHold.svelte";
+import ClosedTab from "./ClosedTab.svelte";
 import ConfirmQuit from "./ConfirmQuit.svelte";
 import Dialog from "./Dialog.svelte";
 import HostKeyCheck from "./HostKeyCheck.svelte";
 import type { DialogField, DialogRequest } from "./inventory.svelte";
-import { askForKeys, giveKeys, keyMark } from "./keys";
+import { askForKeys, giveKeys, keyMark, questionHasKeys } from "./keys";
 import LoginQuestions from "./LoginQuestions.svelte";
 import LogTicketQuestion from "./LogTicketQuestion.svelte";
 import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
 import ServerDialog from "./ServerDialog.svelte";
 import type { ServerMarker } from "./serve";
+import SnippetVariables from "./SnippetVariables.svelte";
 import TftpPanel from "./TftpPanel.svelte";
 import UnlockVault from "./UnlockVault.svelte";
 import VaultUnlockCard from "./VaultUnlockCard.svelte";
@@ -436,15 +439,56 @@ const CARDS: [string, Component<any>, Record<string, unknown>][] = [
     },
   ],
   ["a ticket for the log", LogTicketQuestion, {}],
+  [
+    "a login's new address",
+    AddressCheck,
+    { changes: [], ongo() {}, onstop() {} },
+  ],
 ];
+/** What else can come in a pane after an answer of the core. */
+const LATE: typeof CARDS = [
+  [
+    "a snippet's variables",
+    SnippetVariables,
+    {
+      snippet: "vlan",
+      target: "r1",
+      names: ["id"],
+      onsend() {},
+      oncancel() {},
+    },
+  ],
+  [
+    "a restored tab",
+    ClosedTab,
+    {
+      name: "r1",
+      address: null,
+      environment: null,
+      focused: true,
+      onconnect() {},
+    },
+  ],
+];
+/** Shows one of them in `target`. */
+function ask([, card, props]: (typeof CARDS)[number], target: HTMLElement) {
+  shown.push(mount(card, { target, props: { ready: true, ...props } }));
+  flushSync();
+  return target;
+}
+const place = (html = "") => {
+  const made = document.body.appendChild(document.createElement("div"));
+  made.innerHTML = html;
+  return made;
+};
+/** Some take the keyboard only once they can be answered (#350). */
+async function pastHolds() {
+  await new Promise((done) => setTimeout(done, CARD_HOLD_MS + 50));
+  flushSync();
+  await settle();
+}
 
 test("what a session asks by itself leaves the keyboard to a dialog", async () => {
-  const ask = ([, card, props]: (typeof CARDS)[number]) => {
-    const target = document.body.appendChild(document.createElement("div"));
-    shown.push(mount(card, { target, props: { ready: true, ...props } }));
-    flushSync();
-    return target;
-  };
   const over = mount(UnlockVault, {
     target: document.body,
     props: { name: "app", onunlocked() {}, onstartedover() {} },
@@ -453,17 +497,153 @@ test("what a session asks by itself leaves the keyboard to a dialog", async () =
   // Someone types the master password as a pane connects.
   const field = focused();
   expect(field.getAttribute("type")).toBe("password");
-  for (const card of CARDS) {
-    ask(card);
+  for (const card of [...CARDS, ...LATE]) {
+    ask(card, place());
     expect(focused(), card[0]).toBe(field);
   }
-  // Some take it only once they can be answered (#350).
-  await new Promise((done) => setTimeout(done, CARD_HOLD_MS + 50));
-  flushSync();
-  await settle();
+  await pastHolds();
   expect(focused()).toBe(field);
 
   await unmount(over);
   await settle();
-  expect(ask(CARDS[0]).contains(focused())).toBe(true);
+  const card = ask(CARDS[0], place());
+  expect(card.contains(focused())).toBe(true);
+});
+
+/** A tab in a pane of its own, with `html` in it. */
+function slot(html = "") {
+  const made = place(html);
+  made.className = "slot";
+  made.dataset.tab = String(document.querySelectorAll(".slot").length);
+  return made;
+}
+
+test("what a session asks by itself leaves the keyboard to another pane (#653)", async () => {
+  // Someone types a password for one device as others connect.
+  const field = slot("<input type=password>").querySelector("input")!;
+  field.focus();
+  for (const card of CARDS) {
+    ask(card, slot());
+    expect(focused(), card[0]).toBe(field);
+  }
+  await pastHolds();
+  expect(focused()).toBe(field);
+});
+
+test("each has the keyboard at once in the pane it is in (#653)", async () => {
+  for (const card of CARDS) {
+    const pane = slot("<textarea></textarea>");
+    pane.querySelector("textarea")!.focus();
+    ask(card, pane);
+    await pastHolds();
+    expect(focused().tagName, card[0]).not.toBe("TEXTAREA");
+    expect(pane.contains(focused()), card[0]).toBe(true);
+  }
+});
+
+test("a dialog that closes over a card leaves it the keyboard (#653)", async () => {
+  for (const [active, card] of [
+    ["active", CARDS[0]],
+    ["viewActive", CARDS[0]],
+    ["active", LATE[0]],
+  ] as const) {
+    const pane = slot("<button>");
+    pane.dataset[active] = "";
+    const button = pane.querySelector("button")!;
+    for (const gone of [false, true]) {
+      button.focus();
+      const oncancel = quitQuestion();
+      ask(card, pane);
+      const field = pane.querySelector("input")!;
+      expect(focused().dataset.quit).toBe("cancel");
+      // What had it before may have closed meanwhile.
+      if (gone) button.remove();
+      escape();
+      await settle();
+      expect(oncancel).toHaveBeenCalledOnce();
+      expect(focused(), `${card[0]}, ${active}, ${gone}`).toBe(field);
+      await unmount(shown.pop()!);
+    }
+    delete pane.dataset[active];
+  }
+});
+
+test("a card gets no keyboard while a form under the question is open (#653)", async () => {
+  const pane = slot();
+  pane.dataset.viewActive = "";
+  const answer = pending<string | null>();
+  dialog([], () => answer.promise);
+  focused().click();
+  flushSync();
+  // A browser takes the focus from a button that is turned off.
+  focused().blur();
+  quitQuestion();
+  ask(CARDS[0], pane);
+
+  escape();
+  await settle();
+  expect(focused()).toBe(document.body);
+
+  answer.resolve("the disk is full");
+  await settle();
+  flushSync();
+  expect(focused().textContent).toBe("OK");
+  // The form had it from a row that is gone.
+  row.remove();
+  escape();
+  await settle();
+  expect(pane.contains(focused())).toBe(true);
+});
+
+test("a dialog that closes gives the search over a card its keyboard back (#653)", async () => {
+  const pane = slot("<div role=search><input>");
+  const search = pane.querySelector("input")!;
+  ask(CARDS[0], pane);
+  search.focus();
+  quitQuestion();
+  escape();
+  await settle();
+  expect(focused()).toBe(search);
+});
+
+test("a question holds the keyboard for its own tab, and one of the window for all (#653)", () => {
+  const [here, there] = [slot("<div role=dialog><button>"), slot()];
+  here.querySelector("button")!.focus();
+  expect([here, there].map(questionHasKeys)).toEqual([true, false]);
+
+  place("<div role=dialog><button>").querySelector("button")!.focus();
+  expect([here, there].map(questionHasKeys)).toEqual([true, true]);
+  // What a script asks, say, left for a tab.
+  place("<div role=alertdialog><button>").querySelector("button")!.focus();
+  expect([here, there].map(questionHasKeys)).toEqual([false, false]);
+});
+
+test("nor from a question or a menu over another pane (#653)", () => {
+  for (const role of ["dialog", "alertdialog", "menu"]) {
+    // Close, which the user is about to press.
+    const button = place(`<div role=${role}><button>`).querySelector("button")!;
+    button.focus();
+    ask(CARDS[0], slot());
+    expect(focused(), role).toBe(button);
+  }
+});
+
+test("a login question takes no field of the window, unless its tab was asked for (#653)", () => {
+  // Enter on a host's row, which has the keyboard still.
+  const opened = ask(CARDS[0], slot());
+  expect(opened.contains(focused())).toBe(true);
+
+  // The search of the tree, in which a host was opened, or is looked for.
+  const search = place("<input type=text>").querySelector("input")!;
+  search.focus();
+  const pane = slot();
+  pane.dataset.active = "true";
+  ask(CARDS[0], pane);
+  expect(focused()).toBe(search);
+
+  askForKeys();
+  ask(CARDS[0], slot());
+  expect(focused(), "another tab was asked for").toBe(search);
+  ask(CARDS[0], pane);
+  expect(pane.contains(focused())).toBe(true);
 });

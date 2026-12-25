@@ -154,7 +154,8 @@ What happens at connect depends on the host:
   host's **Credential profile** setting.
 - **A login with questions** (a one-time code, a push approval) shows each
   question as a card at the bottom of the terminal. Answers that should not
-  show are hidden as you type.
+  show are hidden as you type. A card that comes while you type in another pane
+  leaves the keyboard there: go to its tab to answer it.
 - **A refused password.** If the device refuses the password but also
   offers keyboard-interactive login (a RADIUS or PAM server that sends a
   challenge, or a password that has expired), the app tries that once. The

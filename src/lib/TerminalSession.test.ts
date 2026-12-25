@@ -7,9 +7,12 @@
 import { flushSync, mount, unmount } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import ConfirmQuit from "./ConfirmQuit.svelte";
+import SnippetVariables from "./SnippetVariables.svelte";
 import TerminalSession from "./TerminalSession.svelte";
 import { groupView } from "./groupState.svelte";
 import { markRawKey } from "./keyBindings";
+import { askForKeys } from "./keys";
 import type { HandedOn } from "./groupPaste";
 import { preferences } from "./preferences.svelte";
 import type { PasteSafety } from "./workspace";
@@ -160,6 +163,8 @@ async function openTab(
     onpasswordlogin?: (reason: string) => void;
     /** It is one of several opened in one go, at that time (#488). */
     together?: number;
+    /** Where it is on the page. */
+    target?: HTMLElement;
   } = {},
 ) {
   const answer = () => {
@@ -180,8 +185,12 @@ async function openTab(
     channels = args as unknown as SessionChannels;
     return open.promise;
   });
-  const target = document.body.appendChild(document.createElement("div"));
-  const visibility = new SvelteMap([["shown", props.shown ?? true]]);
+  const target =
+    props.target ?? document.body.appendChild(document.createElement("div"));
+  const visibility = new SvelteMap([
+    ["shown", props.shown ?? true],
+    ["focused", props.focused ?? true],
+  ]);
   component = mount(TerminalSession, {
     target,
     props: {
@@ -211,7 +220,9 @@ async function openTab(
       get shown() {
         return visibility.get("shown")!;
       },
-      focused: props.focused ?? true,
+      get focused() {
+        return visibility.get("focused")!;
+      },
       onbell: props.onbell,
       onactivity: props.onactivity,
       get nextKeyArmed() {
@@ -230,6 +241,16 @@ async function openTab(
     events,
     show() {
       visibility.set("shown", true);
+      flushSync();
+    },
+    /** Another pane becomes the active one. */
+    deactivate() {
+      visibility.set("focused", false);
+      flushSync();
+    },
+    /** Its pane becomes the active one. */
+    activate() {
+      visibility.set("focused", true);
       flushSync();
     },
     terminal: component as unknown as Terminal,
@@ -1668,6 +1689,147 @@ describe("the login's questions are answered by their id (#98)", () => {
     expect(shell.called("session_answer").map((call) => call.args)).toEqual([
       { id: ID, question: 8, answers: ["123456"] },
     ]);
+  });
+
+  describe("which come by themselves leave the keyboard where it is used (#653)", () => {
+    const PASSWORD = {
+      id: 9,
+      name: "",
+      instructions: "",
+      questions: [{ text: "Password: ", echo: false }],
+    };
+    const field = () =>
+      document.querySelector<HTMLInputElement>("[data-login-prompt] input")!;
+    const pane = (tab: string) => {
+      const slot = document.body.appendChild(document.createElement("div"));
+      slot.className = "slot";
+      slot.dataset.tab = tab;
+      return slot;
+    };
+    afterEach(() => {
+      document.body.innerHTML = "";
+    });
+
+    test("in another pane; the question has it once its own is active", async () => {
+      const other = pane("2").appendChild(document.createElement("textarea"));
+      const tab = await openTab({ target: pane("1"), focused: false });
+      await tab.answerOpen();
+      other.focus();
+
+      tab.events.prompt(PASSWORD);
+      await settle();
+      expect(field()).not.toBeNull();
+      expect(document.activeElement).toBe(other);
+
+      askForKeys();
+      tab.activate();
+      await settle();
+      expect(document.activeElement).toBe(field());
+      field().form!.requestSubmit();
+      await settle();
+      expect(document.activeElement).toBe(tab.textarea);
+    });
+
+    test("in another tab's card, until its own pane is active", async () => {
+      const tab = await openTab({ target: pane("1"), focused: false });
+      await tab.answerOpen();
+      const card = pane("2");
+      card.innerHTML = "<div role=dialog><button>Trust and remember";
+      const trust = card.querySelector("button")!;
+      trust.focus();
+      tab.events.prompt({
+        ...PASSWORD,
+        questions: [{ text: "Username: ", echo: true }, ...PASSWORD.questions],
+      });
+      await settle();
+      expect(document.activeElement).toBe(trust);
+
+      askForKeys();
+      tab.activate();
+      await settle();
+      expect(document.activeElement).toBe(field());
+
+      // Left at the password: that has it as the user comes back.
+      const [, password] = field().form!.querySelectorAll("input");
+      password.focus();
+      trust.focus();
+      tab.deactivate();
+      askForKeys();
+      tab.activate();
+      await settle();
+      expect(document.activeElement).toBe(password);
+
+      // Answered, and back once more: the terminal's.
+      field().form!.requestSubmit();
+      trust.focus();
+      tab.deactivate();
+      askForKeys();
+      tab.activate();
+      await settle();
+      expect(document.activeElement).toBe(tab.textarea);
+    });
+
+    test("a snippet's variables, left for another pane, have it again", async () => {
+      const target = pane("1");
+      const other = pane("2").appendChild(document.createElement("textarea"));
+      const tab = await openTab({ target });
+      await tab.connect();
+      // The window draws them, over the terminal.
+      const asked = mount(SnippetVariables, {
+        target,
+        props: {
+          snippet: "vlan",
+          target: "r1",
+          names: ["id", "name"],
+          onsend() {},
+          oncancel() {},
+        },
+      });
+      flushSync();
+      const id = target.querySelector<HTMLInputElement>("form input")!;
+      expect(document.activeElement).toBe(id);
+
+      other.focus();
+      tab.deactivate();
+      askForKeys();
+      tab.activate();
+      expect(document.activeElement).toBe(id);
+
+      // Answered: the terminal's.
+      await unmount(asked);
+      other.focus();
+      tab.deactivate();
+      askForKeys();
+      tab.activate();
+      expect(document.activeElement).toBe(tab.textarea);
+    });
+
+    test("in a dialog; the question has it once that is closed", async () => {
+      const tab = await openTab({ target: pane("1") });
+      await tab.answerOpen();
+      tab.textarea.focus();
+      const over = mount(ConfirmQuit, {
+        target: document.body,
+        props: {
+          product: "app",
+          live: 1,
+          elsewhere: 0,
+          onquit() {},
+          oncancel() {},
+        },
+      });
+      flushSync();
+      const cancel = document.activeElement as HTMLElement;
+      expect(cancel.dataset.quit).toBe("cancel");
+
+      tab.events.prompt(PASSWORD);
+      await settle();
+      expect(document.activeElement).toBe(cancel);
+
+      await unmount(over);
+      await settle();
+      expect(document.activeElement).toBe(field());
+    });
   });
 
   test("a key's passphrase is asked hidden, with the tries and what to keep (#121)", async () => {

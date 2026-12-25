@@ -17,7 +17,7 @@
 // awaits something first takes a `keyMark()` then and asks with it after,
 // which asks nothing if the keyboard moved meanwhile.
 
-import { anyOver } from "./overWindow";
+import { anyOver, covered } from "./overWindow";
 
 /** How many times the keyboard moved (not counting `giveKeys`). */
 let moves = 0;
@@ -121,7 +121,8 @@ export function keysNow(): KeysBefore {
       const back = had.find(
         (each) => each?.isConnected && each !== document.body,
       );
-      if (back instanceof HTMLElement) focus(back);
+      const to = back ? (cardOver(back) ?? back) : waitingCard();
+      if (to instanceof HTMLElement) focus(to);
     },
     leave() {
       left = { by: [...had], moves };
@@ -130,6 +131,83 @@ export function keysNow(): KeysBefore {
       had.push(...lower.had);
     },
   };
+}
+
+/** A tab's place in the window; a card over its terminal is in it too. */
+const TAB = ".slot[data-tab]";
+/** Where a key pressed by someone typing goes. */
+const TYPED_IN =
+  "textarea, select, [contenteditable], input:not([type=button], [type=submit], [type=checkbox], [type=radio])";
+
+/** Whether the user is typing, or answering or choosing something, somewhere
+ * else than in the tab `tab`. */
+function busyElsewhere(tab: HTMLElement): boolean {
+  const at = document.activeElement;
+  if (at === null || at === document.body || tab.contains(at)) return false;
+  const active = "active" in tab.dataset || "viewActive" in tab.dataset;
+  if (active && keysAsked()) return false;
+  // A question of the window over another pane is in no tab.
+  return (
+    at.matches(TYPED_IN) || !!at.closest(`${TAB}, [role$=dialog], [role=menu]`)
+  );
+}
+
+/**
+ * Gives the keyboard to `element` of a card that comes by itself in a tab: a
+ * device asks for a login as it connects, or connects again. What the user
+ * types goes on to where they type it: a dialog over the window (#628),
+ * another tab or a field (#653), unless they asked for this tab and have not
+ * moved since. The card then has it when its tab would get it next.
+ */
+export function giveToCard(
+  element: HTMLElement | null | undefined,
+  options?: FocusOptions,
+) {
+  if (!element) return;
+  const tab = element.closest<HTMLElement>(TAB);
+  if (!covered(element) && !(tab && busyElsewhere(tab))) element.focus(options);
+  // Nor could it while its tab is out of sight.
+  element.dataset.cardKeys = "";
+}
+
+const cardIn = (tab: Element | null): HTMLElement | null =>
+  [...(tab?.querySelectorAll<HTMLElement>("[data-card-keys]") ?? [])].at(-1) ??
+  null;
+
+/** What takes the keyboard of the card that lies over `element` in its tab, a
+ * terminal say, if one does: the topmost, the last on the page. The search of
+ * a terminal lies over its cards. */
+export function cardOver(element: Element): HTMLElement | null {
+  return element.closest(".overlay, [role$=dialog], [role=search]")
+    ? null
+    : cardIn(element.closest(TAB));
+}
+
+/** That of the card in the tab the active pane shows, if one waits; none
+ * under a dialog that is still open, which takes the keyboard itself. */
+const waitingCard = () =>
+  anyOver()
+    ? null
+    : cardIn(
+        document.querySelector(`${TAB}[data-active], ${TAB}[data-view-active]`),
+      );
+
+/** Whether the keyboard is in a question over the tab that `element` is of:
+ * its own, or one the window drew (closing this tab). One in another tab does
+ * not count: the user left it there. */
+export function questionHasKeys(element: Element): boolean {
+  const question = document.activeElement?.closest("[role=dialog]");
+  const tab = question?.closest(TAB);
+  return !!question && (!tab || tab.contains(element));
+}
+
+/** Gives the keyboard to the card that waits in the view shown in the active
+ * pane (Files, Port forwards, a job), as a terminal's tab does for its own. */
+export function giveToWaitingCard() {
+  const tab = document.querySelector(`${TAB}[data-view-active]`);
+  if (!tab || tab.contains(document.activeElement) || questionHasKeys(tab))
+    return;
+  giveKeys(cardIn(tab));
 }
 
 /**

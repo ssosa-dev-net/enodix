@@ -20,6 +20,7 @@ import {
   settle,
   type FakeShell,
 } from "./test/shell";
+import { checkWaitingLogins, twoFilesTabs } from "./test/twoFilesTabs";
 import { workspaceView } from "./test/workspace";
 
 // jsdom lays nothing out: the shown tab scrolls into view as a no-op.
@@ -374,4 +375,14 @@ test("Files of a session says which workspace to open when none is", async () =>
   expect(said()).toBe(
     "core-sw1 belongs to the workspace site-a, but no workspace is open now. Open site-a in the main window first.",
   );
+});
+
+test("a login question that waits in a Files tab has the keyboard once you go there (#653)", async () => {
+  shell.answer("session_window_take", () => ({
+    sessions: [],
+    layout: twoFilesTabs(1, 2),
+  }));
+  setWorkspace(WORKSPACE as unknown as WorkspaceView);
+  await show();
+  await checkWaitingLogins(shell);
 });
