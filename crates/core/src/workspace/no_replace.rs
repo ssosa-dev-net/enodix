@@ -15,7 +15,8 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     // The folder's full name with its `\\?\` in front has no such limit,
-    // as in `std::fs::rename`. Where the system cannot say it, the path as it is.
+    // as in `std::fs::rename`. Where the system cannot say it, the path as it is,
+    // with the limit.
     let wide = |path: &Path| -> Vec<u16> {
         let named = path.parent().zip(path.file_name());
         let full = named.and_then(|(folder, name)| {
@@ -68,7 +69,8 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// [`rename_new`] for a file that may be open, such as a log being written
 /// (#618). Never by a hard link: a network file system can keep the name
-/// removed after that until the file is closed.
+/// removed after that until the file is closed. So where the file system has no
+/// rename that never replaces, there is the gap of [`rename_new`]'s last way.
 #[cfg(unix)]
 pub(crate) fn rename_open_new(from: &Path, to: &Path) -> io::Result<()> {
     match exclusive_rename(from, to) {
