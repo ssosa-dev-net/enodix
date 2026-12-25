@@ -1079,14 +1079,31 @@ export function workspaceChanged(workspace: WorkspaceView) {
   }
 }
 
+/** The edits outside a dialog that run now. */
+const attempts = new Set<Promise<void>>();
+let failed = 0;
+
 /** Runs an edit outside a dialog, showing a failure in the panel. */
 async function attempt(edit: () => Promise<void>) {
+  const run = edit();
+  attempts.add(run);
   try {
-    await edit();
+    await run;
   } catch (error) {
+    failed += 1;
     inventory.editError = String(error);
+  } finally {
+    attempts.delete(run);
   }
 }
+
+/** How many edits have failed so far, each shown in the panel. */
+export const failedEdits = () => failed;
+
+/** Ends with the edits outside a dialog made so far, those that wait for
+ * another one too. */
+export const editsEnded = (): Promise<unknown> =>
+  Promise.allSettled([saving, ...attempts]);
 
 /** Runs a dialog's edit: a failure is shown in the dialog. */
 async function inDialog(edit: () => Promise<void>): Promise<string | null> {

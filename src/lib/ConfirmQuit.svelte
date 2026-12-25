@@ -1,7 +1,8 @@
 <script lang="ts">
   // Closing the main window while sessions are live, in it or in session
   // windows (#88), Files tabs' transfers run or wait (#106), or jobs run
-  // (#124): asked once, then every window closes.
+  // (#124), or something typed is not saved: asked once, then every window
+  // closes.
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
   import { overWindow } from "./overWindow";
@@ -21,6 +22,8 @@
     /** How many Files tabs hold edited text not saved (#167): closing drops
      * it. */
     edits?: number;
+    /** The folders whose description, as typed, is not saved (#650). */
+    descriptions?: string[];
     onquit: () => void;
     oncancel: () => void;
   }
@@ -32,6 +35,7 @@
     transfers = 0,
     jobs = 0,
     edits = 0,
+    descriptions = [],
     onquit,
     oncancel,
   }: Props = $props();
@@ -54,6 +58,11 @@
       : `${transfersText(transfers)} ${transfers === 1 ? "is" : "are"} running or waiting in Files tabs`,
   );
   const unsaved = $derived(edits === 0 ? "" : unsavedEditsText(edits));
+  const typed = $derived(
+    descriptions.length === 0
+      ? ""
+      : `what you typed as the description of ${descriptions.join(" and ")} is not saved`,
+  );
   const running = $derived(
     jobs === 0
       ? ""
@@ -73,10 +82,13 @@
     [
       live === 0 ? "" : live === 1 ? "ends the session" : "ends the sessions",
       cancelled ? `cancels ${cancelled}` : "",
-      edits === 0 ? "" : "drops the unsaved text",
+      edits === 0 && !typed ? "" : "drops the unsaved text",
     ]
       .filter(Boolean)
       .join(", "),
+  );
+  const lost = $derived(
+    [open, moving, running, unsaved, typed].filter(Boolean).join("; "),
   );
 </script>
 
@@ -100,8 +112,8 @@
       data-quit-jobs={jobs || undefined}
       data-quit-edits={edits || undefined}
     >
-      {[open, moving, running, unsaved].filter(Boolean).join("; ")}. Closing
-      {ends} and closes every window.
+      {lost.slice(0, 1).toUpperCase() + lost.slice(1)}. Closing {ends} and closes
+      every window.
     </p>
     <div class="actions">
       <button type="submit" data-quit="cancel" bind:this={cancel}>Cancel</button

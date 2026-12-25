@@ -284,9 +284,12 @@ it, and the terminals in tabs and split panes.
   with it), and stops a Python setup under way; the run then says
   "Cancelled: the app was closed while the job ran." If a session is
   connecting or connected in any window, a Files transfer runs or waits,
-  or a job runs, you are asked once first ("1 job is still running.
+  a job runs, or the description you typed for a folder is not saved, you
+  are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
-  Cancel, which has the focus); otherwise it closes at once. A script's
+  Cancel, which has the focus); otherwise it closes at once. A field of a
+  folder's details that you were still in is saved first. If that fails, or
+  asks about comments it would remove, the window stays open. A script's
   processes end with the app even when it crashes or is killed.
 - **Session windows**: a session can move to a window of its
   own, live, with its scrollback and screen: "Open in new window" in its
