@@ -22,6 +22,7 @@ import {
   clickButton,
   closeHostEditor,
   closePreferences,
+  closeUnsavedForm,
   expandFolder,
   fail,
   foldedToolEntries,
@@ -157,14 +158,6 @@ export async function highlighting({
       })()`),
     );
   };
-  const closeRules = async () => {
-    await mouseClick(evaluate, `${RULES} [data-rule=close]`);
-    await until(
-      "the highlight rules tab closed",
-      async () =>
-        !(await exists(RULES)) && !(await exists("[data-tab-view=highlights]")),
-    );
-  };
   const focusTerminal = () =>
     evaluate(
       `document.querySelector('${sessionSlot} .xterm textarea').focus()`,
@@ -293,9 +286,25 @@ export async function highlighting({
     coloured("hlcheck", builtIn),
   );
   await screenshot("highlight-rules");
-  await closeRules();
-  rmSync(rulesFile);
   step("a broken pattern was reported and skipped; the other rules work");
+
+  // A rule typed and not saved (#666): closing the tab asks first.
+  const kept = readFileSync(rulesFile, "utf8");
+  await mouseClick(evaluate, `${RULES} [data-rule=new]`);
+  await until("the rule form", () => exists("[data-rule-form]"));
+  await closeUnsavedForm(
+    evaluate,
+    "highlights",
+    "the form for a new highlight rule",
+    "rule-name",
+    "not-saved",
+  );
+  if (readFileSync(rulesFile, "utf8") !== kept)
+    fail("closing the tab saved the rule that was not saved");
+  rmSync(rulesFile);
+  step(
+    "closing the highlight rules with a rule not saved asked first: Cancel kept what was typed, Close tab dropped it",
+  );
 }
 
 /**

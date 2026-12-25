@@ -36,11 +36,13 @@ import {
   paletteChoose,
   pressKey,
   reachable,
+  readClipboard,
   sessionAction,
   systemSshOnPath,
   systemSshRuns,
   until,
   workspace,
+  writeClipboard,
 } from "./helpers.mjs";
 
 const ALT = 1;
@@ -1376,6 +1378,37 @@ export async function screensOf080({
     fail(`the button reads ${await text(`${card} [data-system-ssh]`)}`);
   }
   await screenshot("system-ssh-offer");
+  // What the device offers, copied for a report (#130): its SSH version and
+  // its algorithms, and neither the host's name nor its address.
+  const version = (await text(`${card} [data-ssh-version]`)).trim();
+  if (version !== "SSH-2.0-OldDevice_1.0")
+    fail(`the failure card shows the SSH version "${version}"`);
+  const savedClipboard = readClipboard();
+  try {
+    await mouseClick(evaluate, `${card} [data-copy-offer]`);
+    await until(
+      "Copied on the button",
+      async () => (await text(`${card} [data-copy-offer]`)).trim() === "Copied",
+    );
+    const copied = readClipboard().replaceAll("\r\n", "\n");
+    const lines = copied.split("\n");
+    for (const line of [
+      `SSH version: ${version}`,
+      "Nothing in common for: key-exchange",
+      "Legacy crypto: off",
+      "MAC offered: hmac-md5, hmac-md5-96",
+    ]) {
+      if (!lines.includes(line))
+        fail(`the copied offer lacks "${line}": ${JSON.stringify(copied)}`);
+    }
+    if (/ancient-sw|127\.0\.0\.1/.test(copied))
+      fail(`the copied offer names the host: ${JSON.stringify(copied)}`);
+  } finally {
+    writeClipboard(savedClipboard);
+  }
+  step(
+    "the failure card showed the device's SSH version, and Copy copied what it offers without its name or address",
+  );
   if (systemSshOnPath()) {
     await mouseClick(evaluate, `${card} [data-system-ssh]`);
     // The tab opens at once: its session asks the client what it supports
