@@ -675,7 +675,8 @@ removing the BGP process, `no router bgp` with its AS number or without.
 Each built-in platform adds its own: on IOS `erase` with anything after
 it (`erase flash:`, `erase /all nvram:`), `format`, `configure replace`,
 `factory-reset`, `install activate` and clearing every BGP session; on NX-OS `init system`, `install all`, `format`, `no feature bgp`; on EOS `zerotouch
-cancel` and `zerotouch disable` (both reload the switch); on Junos `request vmhost reboot`, `load factory-default`, `restart
+cancel` and `zerotouch disable` (both reload the switch); on IOS, NX-OS and
+EOS `switchport trunk allowed vlan` with a number or `none` after it; on Junos `request vmhost reboot`, `load factory-default`, `restart
 routing`; on SR Linux `tools platform chassis reboot`. A host whose
 platform is not a built-in one (no platform, or one your workspace
 defines) also gets every built-in platform's `erase`, `format`, `reload`
@@ -683,6 +684,13 @@ and `write` commands, such as `erase /all nvram:` and `erase flash:`,
 since those take a device down whatever it is. A workspace adds
 more for a platform with `guarded_commands` in its platform definitions
 (see [Inventory](inventory.md#platforms)); it cannot remove the app's.
+
+`switchport trunk allowed vlan 10` does not add VLAN 10 to a trunk: it
+replaces the whole list with it, and every other VLAN stops at once. The
+card says so. With `add`, `remove`, `except` or `all` the line asks nothing.
+A saved configuration holds this line for every trunk, so pasting one back
+asks too. It is caught from `sw tr al vl 10`; a shorter form that a device
+may take is not.
 
 A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive

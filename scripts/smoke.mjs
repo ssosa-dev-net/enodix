@@ -7881,9 +7881,13 @@ async function snippets({
   // The command guard (#120): a snippet with a line that takes a device
   // down asks first, naming the line, with Cancel focused (the host is not
   // marked production: the preference asks, on by default). Cancelled,
-  // nothing is sent.
-  writeFileSync(file, "Guard check: |\n  guard-not-sent\n  reload\n");
-  writeFileSync(hostFile, `${hostText}buttons: [guard check]\n`);
+  // nothing is sent. The IOS line that replaces a trunk's VLAN list says
+  // what it does (#541).
+  writeFileSync(
+    file,
+    "Guard check: |\n  guard-not-sent\n  reload\n  sw tr al vl 10\n",
+  );
+  writeFileSync(hostFile, `${hostText}platform: ios\nbuttons: [guard check]\n`);
   await until("the guard check button", () =>
     exists(`${bar} [data-button="guard check"]`),
   );
@@ -7895,11 +7899,18 @@ async function snippets({
       return line && {
         count: card.querySelector("[data-guarded]").dataset.guarded,
         line: line.querySelector("code").textContent,
+        note:
+          card
+            .querySelector("[data-guarded-line='3'] [data-guarded-note]")
+            ?.textContent.includes("replaces the list of allowed VLANs") ?? false,
         focused: document.activeElement?.dataset.paste ?? null,
       };
     })()`),
   );
-  if (json(guarded) !== json({ count: "1", line: "reload", focused: "cancel" }))
+  if (
+    json(guarded) !==
+    json({ count: "2", line: "reload", note: true, focused: "cancel" })
+  )
     fail(`the guarded line was shown as ${json(guarded)}`);
   await screenshot("guarded-paste");
   await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
@@ -7911,7 +7922,7 @@ async function snippets({
   if ((await screen()).includes("guard-not-sent"))
     fail("a cancelled guarded paste sent a line");
   step(
-    "a snippet with reload asked first, naming the line, and Cancel sent nothing",
+    "a snippet with reload and a replaced VLAN list asked first, naming the lines, and Cancel sent nothing",
   );
 
   writeFileSync(hostFile, hostText);

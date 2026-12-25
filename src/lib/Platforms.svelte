@@ -153,7 +153,7 @@
       label: "Guarded commands",
       mono: true,
       placeholder: "optional, e.g. sys[tem] res[et], clear all",
-      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
+      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out, and <number> stands for a number.",
     },
     {
       key: "usernamePrompt",

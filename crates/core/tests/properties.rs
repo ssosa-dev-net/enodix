@@ -185,10 +185,12 @@ fn control() -> impl Strategy<Value = char> {
 }
 
 /// One word of a guarded command, as the guard writes it (`rel[oad]`,
-/// `<when>`), given in a form that a device takes: `letters` picks how much
+/// `<when>`, `<number>`), given in a form that a device takes: `letters` picks how much
 /// of it is typed, `capitals` which letters are capitals.
 fn typed(word: &str, letters: &Index, capitals: u32) -> String {
-    let form = if word.starts_with('<') {
+    let form = if word == "<number>" {
+        "10"
+    } else if word.starts_with('<') {
         "in"
     } else if let Some((least, rest)) = word.split_once('[') {
         let rest = rest.trim_end_matches(']');
