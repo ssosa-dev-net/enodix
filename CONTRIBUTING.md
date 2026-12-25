@@ -42,7 +42,8 @@ screenshots in the documentation come from.
    (`.github/workflows/ci.yml`); a pull request is merged once they pass.
    The end-to-end smoke test (`scripts/smoke.mjs`) runs there too, as the
    "Smoke test (Windows)" job, and must pass. A pull request that adds or
-   changes a screen adds its smoke steps in the same pull request: the
+   changes a screen adds its smoke steps in the same pull request, in the
+   area they belong to (`scripts/smoke/`, "The smoke test" below): the
    screen is not covered, and the pull request not ready, until the test
    drives it. The containerlab device suite and the installer checks need
    a lab or Windows Sandbox, so the maintainer runs them before a release. A new or updated dependency must
@@ -102,6 +103,33 @@ Linux and on Windows. The list is in the run's summary, over the nights of the
 last month, and the night fails when a test failed that had failed before.
 Something that fails there is a fault until it is explained: of the test, or of
 the app.
+
+## The smoke test
+
+`scripts/smoke.mjs` starts the built app beside servers of its own and drives
+its windows as a user would, on Windows. It is a row of areas, listed in order
+in `scripts/smoke/areas.mjs`: each is a function in one of the files beside it,
+and says there which state it starts from and which earlier areas it needs.
+
+```sh
+npm run app:build                      # after each change to the app
+npm run smoke                          # every area, in one row
+npm run smoke:alone -- jobs filesTab   # these, each with an app of its own
+npm run smoke:check                    # the table and the names, on any system
+```
+
+Set `SMOKE_ONLY=<area>` for one area with those it needs, or
+`SMOKE_GROUP=<group>` for what one of CI's jobs runs; `npm run smoke:hidden`
+does either out of sight. When an area fails, the last lines say how to repeat
+it.
+
+- A step for a screen goes in the area of that screen. A new area also gets a
+  line in the table, in the group whose job is the shortest.
+- An area must run alone. If it uses a host, a login or a session another area
+  made, name that area under `needs`.
+- A pull request runs the groups side by side. `main` runs everything in one
+  row, which finds what one area leaves behind for the next, and the Nightly
+  workflow runs every area alone.
 
 ## AI tools
 
