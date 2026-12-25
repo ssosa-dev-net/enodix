@@ -29,6 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -78,6 +79,10 @@ pub struct StoredRun {
     pub workspace: String,
     pub target: JobTarget,
     pub step: JobStep,
+    /// The saved job it was started from, by the name it had then (#602).
+    /// `None` for a run started any other way, or kept before that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_job: Option<String>,
     /// When it started, RFC 3339 in local time.
     pub started: String,
     /// When it ended; `None` while it runs, or if the app closed first.
@@ -549,13 +554,15 @@ impl RunStore {
     /// scheduled run whose logins nobody can unlock, or whose plan is no
     /// longer the one reviewed. It is listed like any other run, ended when
     /// it started, with no hosts, the step (without secret-looking
-    /// answers) and the target it would have run, and `reason` as its
-    /// [`StoredRun::not_run`]. Its id.
+    /// answers) and the target it would have run, the name of the saved job
+    /// it is of (`saved_job`), and `reason` as its [`StoredRun::not_run`]. Its
+    /// id.
     pub fn keep_not_run(
         &self,
         workspace: &str,
         target: &JobTarget,
         step: &JobStep,
+        saved_job: Option<&str>,
         reason: &str,
     ) -> Result<String, ResultsError> {
         let parent = self.workspace_folder(workspace)?;
@@ -569,6 +576,7 @@ impl RunStore {
             workspace: workspace.to_string(),
             target: target.clone(),
             step: crate::workspace::without_secret_answers(step),
+            saved_job: saved_job.map(str::to_string),
             started: at.clone(),
             ended: Some(at),
             hosts: Vec::new(),
@@ -619,6 +627,56 @@ impl RunStore {
             }
         }
         running
+    }
+
+    /// A mark that changes when a run of `workspace` comes or goes, and as
+    /// one that another process records goes on and ends (#602): for a view
+    /// left open, to know that its list is out of date without reading the
+    /// runs. What this process records does not count, as its events tell of
+    /// it. Take it before [`Self::list`], so that nothing falls between.
+    pub fn mark(&self, workspace: &str) -> Result<String, ResultsError> {
+        let parent = self.workspace_folder(workspace)?;
+        let mut folders: Vec<(String, PathBuf)> = match fs::read_dir(&parent) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| {
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    (id, entry.path())
+                })
+                .filter(|(id, _)| is_plain_name(id))
+                .collect(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(io_error(&parent)(error)),
+        };
+        folders.sort();
+        // A run listed with its end is not looked at again.
+        let ended: HashSet<PathBuf> = held_listed(&self.listed)
+            .iter()
+            .filter(|(_, (_, run))| run.ended())
+            .map(|(file, _)| file.clone())
+            .collect();
+        let active: BTreeSet<String> = held(&self.active)
+            .iter()
+            .filter(|(of, _)| of == workspace)
+            .map(|(_, run)| run.clone())
+            .collect();
+        let mut mark = DefaultHasher::new();
+        workspace.hash(&mut mark);
+        for (id, folder) in &folders {
+            id.hash(&mut mark);
+            let file = folder.join(RUN_FILE);
+            let known = ended.contains(&file) || active.contains(id);
+            // One just made has no description yet, and is listed as damaged.
+            (known || file.is_file()).hash(&mut mark);
+            if known || !recorded_elsewhere(folder) {
+                continue;
+            }
+            let state = fs::metadata(&file).ok();
+            state
+                .map(|state| (state.len(), state.modified().ok()))
+                .hash(&mut mark);
+        }
+        Ok(format!("{:016x}", mark.finish()))
     }
 
     pub fn root(&self) -> &Path {
@@ -709,6 +767,7 @@ impl RunStore {
             target: target.clone(),
             // The answers to secret-looking variables are never kept (#94).
             step: crate::workspace::without_secret_answers(&plan.step),
+            saved_job: plan.saved_job.clone(),
             started: now(),
             ended: None,
             hosts: with_files_of_their_own(hosts),
@@ -2005,12 +2064,26 @@ fn copy_folder(from: &Path, to: &Path) -> Result<(), ResultsError> {
     Ok(())
 }
 
+/// For how long a new run's [`RUNNING_FILE`] may be held by another process
+/// that looks at it: it does for an instant.
+const LOOKED_AT: Duration = Duration::from_secs(2);
+
 /// Creates [`RUNNING_FILE`] in the run `folder` and holds it locked.
 fn hold_running(folder: &Path) -> io::Result<(fs::File, PathBuf)> {
     let path = folder.join(RUNNING_FILE);
     let file = crate::private::new_file(OpenOptions::new().write(true).create(true)).open(&path)?;
-    file.try_lock().map_err(io::Error::from)?;
-    Ok((file, path))
+    // Another process that looks whether it is held ([`recorded_elsewhere`])
+    // holds it itself for that moment.
+    let end = Instant::now() + LOOKED_AT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok((file, path)),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Whether the run `folder` is being recorded by another recorder than

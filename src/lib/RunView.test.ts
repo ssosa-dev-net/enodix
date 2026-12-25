@@ -42,6 +42,7 @@ async function show(run: StoredRun) {
     runs: [run],
     damaged: [],
     running: [],
+    mark: "1",
   }));
   component = mount(RunView, {
     target: document.body,
@@ -71,6 +72,13 @@ test("a scheduled run that did not run says which schedule and why", async () =>
   );
 });
 
+test("a run names the saved job it was started from (#602)", async () => {
+  await show(kept({ saved_job: "Nightly check" }));
+  expect(document.querySelector("[data-run-saved-job]")?.textContent).toContain(
+    "A run of the saved job “Nightly check”.",
+  );
+});
+
 test("a run started otherwise names no schedule", async () => {
   await show(
     kept({
@@ -87,6 +95,7 @@ test("a run started otherwise names no schedule", async () => {
   );
   expect(document.querySelector("[data-run-details]")).not.toBeNull();
   expect(document.querySelector("[data-run-schedule]")).toBeNull();
+  expect(document.querySelector("[data-run-saved-job]")).toBeNull();
   expect(document.querySelector("[data-run-not-run]")).toBeNull();
   expect(document.querySelector("header .meta")?.textContent).toContain(
     "1 done",

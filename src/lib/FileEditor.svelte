@@ -5,7 +5,8 @@
   // engine: under a temporary name and a rename where the device can,
   // directly where it cannot (said, and asked first where there is a
   // choice). Save asks before overwriting a file that changed on the device
-  // since it was opened, and, on a production host, before every write.
+  // since it was opened, or that the device would not give back to compare,
+  // and, on a production host, before every write.
   // Close asks before dropping unsaved changes. Cancel has the focus in
   // each question.
   import { onMount, tick } from "svelte";
@@ -61,6 +62,7 @@
     // `agreed` is what this save was told already: each answer adds to it
     // (#525), so neither question comes back for want of the other.
     | { kind: "changed"; reason: string; agreed: SaveOptions }
+    | { kind: "unread"; reason: string; agreed: SaveOptions }
     | { kind: "direct"; reason: string; agreed: SaveOptions }
     | { kind: "discard" }
     | null
@@ -138,9 +140,9 @@
         version = outcome.version;
         note = outcome.note;
         wrote = true;
-      } else if (outcome.kind === "changed") {
+      } else if (outcome.kind === "changed" || outcome.kind === "unread") {
         await ask({
-          kind: "changed",
+          kind: outcome.kind,
           reason: outcome.reason,
           agreed: options,
         });
@@ -264,6 +266,18 @@
           Since you opened it, {question.reason}. Saving replaces what is there
           now with your text; nothing was written yet.
         </p>
+      {:else if question.kind === "unread"}
+        <h4 id="files-editor-question">
+          Overwrite {opened?.name} without checking it?
+        </h4>
+        <p>
+          The device refused to give the file back, so whether it changed or is
+          gone is not known: {question.reason}
+        </p>
+        <p>
+          Saving replaces whatever is there now with your text; nothing was
+          written yet.
+        </p>
       {:else if question.kind === "direct"}
         <h4 id="files-editor-question">Write {opened?.name} directly?</h4>
         <p>{question.reason}</p>
@@ -296,7 +310,7 @@
             onclick={() => void write({ overwrite: false, direct: false })}
             >Save</button
           >
-        {:else if question.kind === "changed"}
+        {:else if question.kind === "changed" || question.kind === "unread"}
           {@const agreed = question.agreed}
           <button
             type="button"

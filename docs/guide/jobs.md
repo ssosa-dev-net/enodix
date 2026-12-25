@@ -377,7 +377,11 @@ the line the device printed.
 
 Every run is kept on this computer, outside the workspace, until you delete
 it or it is older than [the days you chose](#deleting-old-runs). Open a running job's **Open run**, or choose a past run under **Past
-runs** in the **Jobs** view. Each device shows as done, failed (with the
+runs** in the **Jobs** view. A run started from a [saved job](#saved-jobs) or by a
+[schedule](#schedules) names it. Runs that a schedule or `enodix-cli` makes are
+added while the view is open, within a few seconds, and so is how they ended. For
+a config backup whose [git store](config-backups.md#keep-a-copy-in-a-git-repository) could not be updated, the
+list says so and the run's tab says why. Each device shows as done, failed (with the
 reason), not tried (after another one refused the password, see
 [A wrong password](#a-wrong-password)) or cancelled, and clicking it shows its
 output.
@@ -438,7 +442,9 @@ computer: a workspace cannot set it.
 These stay, whatever their age:
 
 - The newest run of each saved job, and of each schedule. If the newest did
-  not run at all, the newest that did stays as well.
+  not run at all, the newest that did stays as well. If the newest run of a
+  saved job was on some of its devices only (**Go on anyway**, or a limit given to
+  `enodix-cli`), the newest on its whole target stays too.
 - In a workspace that is not the open one, the newest run of each thing that
   was run on each target: the app does not know which jobs are saved there.
   The same goes while the open workspace's `_jobs.yaml` has an error.
@@ -446,9 +452,10 @@ These stay, whatever their age:
   credential profile: a [schedule](#schedules) is held by it.
 - A run that is still going, and one whose description cannot be read.
 
-A run is matched to a saved job by its snippet or script, its target and its
-answers, so a job you have since changed to do something else no longer keeps
-its old runs. To keep a run for good, use **Save to…**.
+A run keeps the name of the saved job it was started from. The newest run that
+did the same as a saved job (its snippet or script, its target and its answers)
+stays as well, whatever name it has: the job may have been renamed since, or the
+run was kept by an older version, which kept no names. To keep a run for good, use **Save to…**.
 
 ## Saved jobs
 

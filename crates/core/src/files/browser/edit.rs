@@ -18,6 +18,10 @@
 //! modified time over SFTP, by reading it again over SCP, which cannot
 //! stat. The upload may wait behind others, so it looks itself when its turn
 //! comes, and over SFTP once more just before it replaces the file (#525).
+//! A device that would not give the file back over SCP is asked about too
+//! ([`SaveOutcome::Unread`]), as it may be gone.
+//!
+//! A link stays a link (#594): Save replaces the file it leads to.
 
 use std::path::{Path, PathBuf};
 
@@ -26,7 +30,9 @@ use sha2::{Digest, Sha256};
 
 use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{EntryKind, FileError, RemoteEntry};
-use crate::files::transfer::{Expected, Outcome, Status, Transfer, TransferError, TransferWatch};
+use crate::files::transfer::{
+    Behind, Expected, Outcome, Status, Through, Transfer, TransferError, TransferWatch,
+};
 use crate::files::Protocol;
 
 /// The largest file the editor opens, in bytes.
@@ -172,9 +178,14 @@ pub enum SaveOutcome {
     /// The file on the device is not the one that was opened: nothing was
     /// written. Save again with `overwrite` to replace it.
     Changed { reason: String },
-    /// The device cannot rename, so the file can only be written directly,
-    /// which a failure part-way would leave partly written: nothing was
-    /// written. Save again with `direct` to write it.
+    /// Over SCP the device refused to give the file back, so whether it
+    /// changed is not known: the device's words. Nothing was written. Save
+    /// again with `overwrite` to write it all the same.
+    Unread { reason: String },
+    /// The device cannot rename, or does not say where the link leads that
+    /// has the file's name, so the file can only be written directly, which a
+    /// failure part-way would leave partly written: nothing was written. Save
+    /// again with `direct` to write it.
     DirectOnly { reason: String },
 }
 
@@ -479,14 +490,35 @@ impl FileBrowsers {
                 return Ok(SaveOutcome::Changed { reason });
             }
         }
+        // The copy is renamed over the name it is for: over a link's, that
+        // would leave a plain file there and the linked file as it was.
+        let behind = link.behind_link(remote).await?;
+        let (target, through) = match &behind {
+            Behind::File(target) => (target.as_str(), Some(Through::To(remote.to_owned()))),
+            Behind::Unsaid if !options.direct => {
+                return Ok(SaveOutcome::DirectOnly {
+                    reason: format!(
+                        "{remote} is a link, and the device does not say where it leads, so the file behind it could only be overwritten in place. Nothing was sent and the file is as it was"
+                    ),
+                })
+            }
+            Behind::Nothing => {
+                return Err(EditError::Transfer(format!(
+                    "{remote} is a link, and what it leads to is not there or the device does not let it be looked at. Nothing was sent"
+                )))
+            }
+            Behind::NoLink => (remote, None),
+            Behind::Unsaid => (remote, Some(Through::Itself)),
+        };
         let bytes = encode(text, format);
         let scratch = Scratch::new(&self.scratch_base())?;
         std::fs::write(scratch.file(), &bytes).map_err(|error| {
             EditError::Transfer(format!("could not write the scratch file: {error}"))
         })?;
-        let mut upload = Transfer::upload(scratch.file(), remote)
+        let mut upload = Transfer::upload(scratch.file(), target)
             .in_place(options.direct)
             .write_in_place(options.direct)
+            .through(through)
             .edited();
         if !options.overwrite {
             upload = upload.expecting(Expected::Opened(opened.clone()));
@@ -496,7 +528,7 @@ impl FileBrowsers {
             .remove(0);
         match watch.outcome().await {
             Outcome::Done(done) => {
-                let modified = match link.stat(remote).await {
+                let modified = match link.stat(target).await {
                     Ok(Some(entry)) => seconds(&entry),
                     _ => None,
                 };
@@ -506,7 +538,13 @@ impl FileBrowsers {
                         modified,
                         sha256: sha256(&bytes),
                     },
-                    note: done.placed.note(),
+                    note: match behind {
+                        Behind::Unsaid => Some(
+                            "the device does not say where the link leads, so the file behind it was written in place"
+                                .into(),
+                        ),
+                        _ => done.placed.note(),
+                    },
                 })
             }
             Outcome::Failed {
@@ -520,6 +558,10 @@ impl FileBrowsers {
                 error: TransferError::ChangedSinceOpened { reason },
                 ..
             } => Ok(SaveOutcome::Changed { reason }),
+            Outcome::Failed {
+                error: TransferError::NotReadAgain { reason },
+                ..
+            } => Ok(SaveOutcome::Unread { reason }),
             Outcome::Failed { error, .. } => Err(EditError::Transfer(error.to_string())),
             Outcome::Cancelled { .. } => Err(EditError::Transfer("the save was cancelled".into())),
         }
