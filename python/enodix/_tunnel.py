@@ -247,13 +247,29 @@ def no_chain_reason(host: Mapping[str, Any]) -> str:
     return reason.replace("telnet", "raw TCP") if settings.get("protocol") == "raw" else reason
 
 
+def way_error(host: Mapping[str, Any]) -> Optional[str]:
+    """Why nothing may connect to the exported host: its jump host or its
+    proxy is set in the workspace but cannot be read (#620), so its own
+    address would go around it. ``None`` for any other host, and from an
+    ``enodix-cli`` that does not say."""
+    return host.get("way_error") or None
+
+
+def cut_off(host: Mapping[str, Any]) -> bool:
+    """Whether the exported host's own address is never used, not even when
+    no tunnel carries it: it is reached through a proxy (#127), or
+    :func:`way_error` says why."""
+    return bool(host.get("proxy") or way_error(host))
+
+
 def behind(host: Mapping[str, Any]) -> bool:
     """Whether the exported host is reached through jump hosts (a broken
-    chain included), or is an SSH host reached through a proxy (#127): the
-    tunnels carry it, and it is never connected to directly."""
+    chain included, and one that cannot be read, whatever the protocol), or
+    is an SSH host reached through a proxy (#127): the tunnels carry it, and
+    it is never connected to directly."""
     settings = host.get("settings") or {}
     proxied = settings.get("protocol") == "ssh" and bool(host.get("proxy"))
-    return bool(host["jump_hosts"] or host["jump_chain_error"] or proxied)
+    return bool(host["jump_hosts"] or host["jump_chain_error"] or way_error(host) or proxied)
 
 
 def _behind_any(host: Mapping[str, Any]) -> bool:
@@ -276,6 +292,8 @@ def answer(
     an entry is not tunnelled."""
     name = host["id"]
     settings = host.get("settings") or {}
+    if way_error(host):
+        raise Unreachable(f"{name} is not connected to: {way_error(host)}")
     if tunnel is None and not _behind_any(host):
         if settings.get("protocol") == "serial":
             raise Unreachable(f"{name} is a serial host: it has no network address")

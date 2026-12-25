@@ -2340,6 +2340,9 @@ enum LoginView {
     /// The host or a jump host is at another address than its stored
     /// password last went to (#93): asked before anything is sent.
     Moved(AddressChanges),
+    /// Its jump host or proxy is set but cannot be read (#620): nothing
+    /// connects, so no login is asked for. `reason` says which file.
+    Unreadable { reason: String },
 }
 
 /// How the host `id` logs in over `protocol`, or over its own protocol
@@ -2363,7 +2366,24 @@ fn host_login_now(
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
-    Ok(match profile_login(&shell, workspace, &id, protocol)? {
+    let guard = shell.workspace();
+    let login = {
+        let profiles = shell.profiles(workspace.among(guard.as_ref())?);
+        match protocol {
+            Some(protocol) => profiles.login_with(&id, protocol),
+            None => profiles.login(&id),
+        }
+    };
+    let login = match login {
+        Ok(login) => login,
+        Err(ProfileError::JumpChain(error)) if error.is_unreadable() => {
+            return Ok(LoginView::Unreadable {
+                reason: error.to_string(),
+            })
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(match login {
         HostLogin::Profile { profile, target } => LoginView::Profile {
             profile,
             username: target.username,
@@ -2469,18 +2489,6 @@ fn workspace_folder_approve(
     }
     let _ = app.emit(PROFILES_CHANGED_EVENT, ());
     Ok(())
-}
-
-fn profile_login(
-    shell: &Shell,
-    made_for: &MadeFor,
-    id: &HostId,
-    protocol: Option<Protocol>,
-) -> Result<HostLogin, String> {
-    with_profiles_of(shell, made_for, |profiles| match protocol {
-        Some(protocol) => profiles.login_with(id, protocol),
-        None => profiles.login(id),
-    })
 }
 
 /// Asks the credential profiles of the workspace `made_for` something, if
@@ -4071,7 +4079,7 @@ async fn job_start(
         .map_err(|refused| refused.to_string())?
         .clone();
     let workspace = planned.workspace.clone().ok_or_else(no_workspace_id)?;
-    let options = JobOptions {
+    let mut options = JobOptions {
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
         script,
@@ -4089,6 +4097,7 @@ async fn job_start(
         .0
         .begin(&workspace, &planned.target, &planned.plan)
         .map_err(|error| format!("the run cannot be kept, so the job did not start: {error}"))?;
+    options.recorded = recorder.recorded();
     let mut started = planned.plan.clone();
     // The lines were shown before the start: `jobs_live` stays small.
     for host in &mut started.hosts {
@@ -5049,6 +5058,7 @@ fn host_options(
         jumps: JumpUse::default(),
         // The user sits at it, to touch a security key (#124).
         attended: true,
+        of_a_job: false,
     }
 }
 

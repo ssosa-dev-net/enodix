@@ -207,7 +207,8 @@ is reached with the [Legacy crypto](docs/guide/legacy-crypto.md) setting.
 
 enodix is developed with the help of AI tools, mainly Claude. Every change goes
 through a pull request, and the automated checks and tests run on Windows and
-Linux before it is merged.
+Linux before it is merged. [CONTRIBUTING.md](CONTRIBUTING.md#ai-tools) says how
+the tools are used, how their work is checked and what to do if you use one.
 
 ## Contributing
 

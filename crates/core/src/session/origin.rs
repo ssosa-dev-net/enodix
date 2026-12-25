@@ -463,6 +463,13 @@ impl Reconnection {
                 reason,
             },
         };
+        // Before an address is asked about: the one on the way that cannot be
+        // read is not known (#620).
+        if transport != Transport::Serial {
+            if let Some(refused) = profiles.workspace().unreadable_way(&host) {
+                return Err(unusable(refused.into()));
+            }
+        }
         let id = &origin.host;
         let session = match &origin.login {
             OriginLogin::Telnet => profiles

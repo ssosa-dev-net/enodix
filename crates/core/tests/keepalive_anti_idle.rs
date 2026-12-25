@@ -1226,6 +1226,28 @@ async fn a_guarded_command_hidden_by_control_characters_is_never_typed_even_appr
     }
 }
 
+// #541: a guarded command that ends in a number needs a digit in the text,
+// whatever a control key does to its letters.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_with_no_digit_cannot_make_a_command_that_needs_a_number() {
+    let server = TestSshServer::start().await;
+    for key in ['\u{8}', '\u{1}'] {
+        for (end, guarded) in [("", false), ("1", true)] {
+            let text = format!("sw tr al vl{key} {end}");
+            let target = host_target(
+                &server,
+                &format!(
+                    "platform: ios\nanti_idle_send: {}\n",
+                    serde_json::to_string(&text).unwrap()
+                ),
+                "",
+            );
+            let read = target.anti_idle.as_ref().unwrap().send.as_ref().unwrap();
+            assert_eq!(read.guarded().is_some(), guarded, "{text:?}");
+        }
+    }
+}
+
 // A character the host's encoding lacks goes out as `?`, IOS's help key
 // (#446): `rel€oad` on a Latin-1 host is `rel?oad` on the wire, and runs
 // `reload`. Such a text is refused, as a paste is.

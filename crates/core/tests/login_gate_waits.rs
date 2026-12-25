@@ -6,10 +6,11 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use enodix_core::credentials::{CredentialProfile, ProfileAuth, Profiles};
-use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep};
+use enodix_core::job::{self, HostState, Job, JobEvent, JobOptions, JobStep};
 use enodix_core::session::{
     CloseReason, HostWay, JumpUse, LoginMethods, OpenError, OpenOptions, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
@@ -21,7 +22,7 @@ use support::jobs::{folder, host, host_at, profile, run, snippet, Lab, Ran};
 use support::raw::RawDevice;
 use support::telnet::{EchoMode, TestTelnetServer, ENABLE_SECRET};
 use support::{
-    known_hosts, next_prompt, next_state, Stage, TestSshServer, ASKED_USERNAME,
+    known_hosts, next_prompt, next_state, Misbehaviour, Stage, TestSshServer, ASKED_USERNAME,
     INTERACTIVE_ONLY_USERNAME, ONE_TIME_CODE, OTP_USERNAME, PASSWORD, USERNAME,
 };
 
@@ -141,6 +142,21 @@ fn states(ran: &Ran) -> Vec<&HostState> {
     ran.report.hosts.iter().map(|host| &host.state).collect()
 }
 
+/// What each host said it waited for, in order; `None` once it no longer
+/// did.
+fn waited(ran: &Ran) -> BTreeMap<&str, Vec<Option<&str>>> {
+    let mut waited: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
+    for event in &ran.events {
+        if let JobEvent::WaitsFor { host, what } = event {
+            waited
+                .entry(host.as_str())
+                .or_default()
+                .push(what.as_deref());
+        }
+    }
+    waited
+}
+
 async fn check(manager: &SessionManager, lab: &Lab, options: JobOptions) -> Ran {
     let plan = lab.plan(&folder("Site"), &snippet("Check"));
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
@@ -247,6 +263,40 @@ async fn a_console_that_hangs_after_the_password_does_not_fail_the_others_of_a_j
     for state in &states[1..] {
         assert_eq!(**state, HostState::Done, "{states:?}");
     }
+    // They say so meanwhile (#622): for the one that hangs, and then perhaps
+    // for the next.
+    let waited = waited(&ran);
+    let for_r1 = Some("r1 to accept the same password");
+    assert!(waited.values().any(|said| said[0] == for_r1), "{waited:?}");
+    for said in waited.values() {
+        assert_eq!(said.last(), Some(&None), "{waited:?}");
+    }
+}
+
+/// Consoles with `login on-success log` and no `logging synchronous`: a log
+/// message right after the first prompt, and no prompt after it (#513). The
+/// device took the password all the same, so nobody is kept waiting or left
+/// out for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_log_message_after_the_prompt_does_not_keep_the_others_from_their_login() {
+    let mut devices = Vec::new();
+    for _ in 0..5 {
+        let device = TestTelnetServer::start().await;
+        device.log_with(
+            support::telnet::AFTER_LOGIN,
+            "%SEC_LOGIN-5-LOGIN_SUCCESS: Login Success [user: lab]",
+        );
+        devices.push(device);
+    }
+    let hosts: Vec<String> = devices.iter().map(|d| telnet(d.port())).collect();
+    let lab = site(&hosts, &[]);
+    lab.put(with_password("lab", PASSWORD));
+
+    let ran = check(&support::manager(), &lab, JobOptions::default()).await;
+
+    for state in states(&ran) {
+        assert_eq!(*state, HostState::Done, "{:?}", states(&ran));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -349,6 +399,19 @@ async fn a_shared_jump_host_that_waits_does_not_fail_the_hosts_behind_it() {
         "{states:?}"
     );
     assert_eq!(bastion.logins(), 1);
+    // One host logs in there, once the console was given up, and the others
+    // wait for that (#622).
+    let waited = waited(&ran);
+    let first_said = |what: &str| {
+        let said = waited.values().filter(|said| said[0] == Some(what));
+        said.count()
+    };
+    assert_eq!(first_said("hung to accept the same password"), 1);
+    assert_eq!(
+        first_said("the login to the jump host b.yaml"),
+        3,
+        "{waited:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -694,6 +757,83 @@ async fn cancelling_ends_the_waits_and_gives_the_turn_back() {
     device.quirks().pause_at(Stage::Login, Duration::ZERO);
     let ran = check(&manager, &lab, JobOptions::default()).await;
     assert!(states(&ran).iter().all(|state| **state == HostState::Done));
+}
+
+/// Reads `job`'s events until `count` of its hosts wait for another.
+async fn waiting(job: &mut Job, count: usize) {
+    let waits = async {
+        let mut left = count;
+        while left > 0 {
+            let event = job.next().await.expect("the job goes on");
+            if matches!(event, JobEvent::WaitsFor { what: Some(_), .. }) {
+                left -= 1;
+            }
+        }
+    };
+    let waits = tokio::time::timeout(WITHIN, waits).await;
+    assert!(waits.is_ok(), "{count} hosts never waited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_password_is_sent_once_a_job_is_cancelled() {
+    let device = TestSshServer::start_device("r1").await;
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Stall);
+    let lab = site(&vec![host(&device, "frr", ""); 6], &[]);
+    let manager = support::manager();
+    for step in steps(&lab) {
+        let sent = device.quirks().passwords_sent();
+        let plan = lab.plan(&folder("Site"), &step);
+        let mut job = job::start(&manager, plan, JobOptions::default()).unwrap();
+        // One tries it, and the others wait.
+        waiting(&mut job, 5).await;
+        until(|| device.quirks().passwords_sent() == sent + 1).await;
+        job.cancel();
+        while job.next().await.is_some() {}
+        // What was on its way arrives.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(device.quirks().passwords_sent(), sent + 1, "{step:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_password_is_typed_at_a_console_once_a_job_is_cancelled() {
+    let hung = RawDevice::answering(b"\r\nUsername: ", &[b"\r\nPassword: ", b"\r\n"]).await;
+    // It comes to its login after that one.
+    let slow: Vec<&[u8]> = vec![b"Welcome\r\n"; 10];
+    let good = TestTelnetServer::start_with_banner(EchoMode::Remote, &slow).await;
+    let lab = site(&[telnet(hung.port()), telnet(good.port())], &[]);
+    lab.put(with_password("lab", PASSWORD));
+    let plan = lab.plan(&folder("Site"), &snippet("Check"));
+    let mut job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
+    waiting(&mut job, 1).await;
+    job.cancel();
+    while job.next().await.is_some() {}
+    // What was on its way arrives.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(good.logins(), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_says_which_host_the_others_wait_for() {
+    let device = TestSshServer::start_device("r1").await;
+    let lab = slow_site(&device, Duration::from_secs(2)).await;
+    // None is known to take the login, so that any may be the first.
+    for step in steps(&lab) {
+        let manager = support::manager();
+        let plan = lab.plan(&folder("Site"), &step);
+        let ran = run(&manager, plan, JobOptions::default(), WITHIN).await;
+        // One tries it, and those that came meanwhile name that one.
+        let waited = waited(&ran);
+        assert!((1..=5).contains(&waited.len()), "{step:?}: {waited:?}");
+        let what = |name: &str| format!("{name} to accept the same password");
+        let first = ran.report.hosts.iter().find(|host| {
+            let named = |said: &Vec<_>| *said == [Some(&*what(&host.name)), None];
+            !waited.contains_key(host.id.as_str()) && waited.values().all(named)
+        });
+        assert!(first.is_some(), "{step:?}: {waited:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

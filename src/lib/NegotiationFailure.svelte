@@ -38,6 +38,15 @@
         ? "groups smaller than 2048 bits are refused"
         : "groups larger than 8192 bits are refused",
   );
+  // What Legacy crypto changes for a refused group: it takes 2048 bits too,
+  // or, for a smaller one, a fixed group the device also offers (#130).
+  const groupHelp = $derived(
+    group === null
+      ? ""
+      : group < 2048
+        ? "The session takes groups of 3072 bits or more; with Legacy crypto on, it connects with a fixed group of 2048 bits that the device offers too. "
+        : "The session takes groups of 3072 bits or more; with Legacy crypto on, 2048 too. ",
+  );
   // The core says the same in the reason under the terminal (#176).
   const notAllowed = $derived(
     failure.needsOutdated
@@ -50,7 +59,7 @@
     failure.notAllowed
       ? notAllowed
       : failure.legacyCryptoWouldHelp
-        ? `${group === null ? "" : "The session takes groups of 3072 bits or more; with Legacy crypto on, 2048 too. "}Turning on Legacy crypto would help: set it in the settings of ${
+        ? `${groupHelp}Turning on Legacy crypto would help: set it in the settings of ${
             failure.jumpHost ? `the jump host ${failure.jumpHost}` : "this host"
           } (or of its folder) and connect again.`
         : failure.unsupported

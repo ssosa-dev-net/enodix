@@ -67,6 +67,36 @@ screenshots in the documentation come from.
 6. Agree to the Contributor Licence Agreement below, by ticking its box in
    the pull request (once per pull request).
 
+## AI tools
+
+enodix is developed with the help of AI tools, mainly Claude. They write and
+change code, tests and documentation, look for faults, review pull requests
+and carry out other work the maintainer gives them. The maintainer decides
+what enodix does and when a version is released, sets the rules for what is
+merged, and is responsible for all of it.
+
+Work done with these tools goes through the same steps as any other. Each
+change is a pull request, and the automated checks on Windows and Linux must
+pass before it is merged. The project's rule is also a
+[review apart from the work that wrote it](docs/dev/releasing.md#review-of-every-pull-request-before-it-merges),
+with its result in a comment on the pull request. An AI tool usually does that
+review too, one that did not write the change. Older pull requests do not all
+have a review on record. A release also has to pass
+[the release gate](docs/dev/releasing.md#the-release-gate).
+
+You may use AI tools for a contribution. If you do:
+
+- Read and understand all of it before you send it. You answer for it as if
+  you had typed it yourself, and the Contributor Licence Agreement below
+  covers it in the same way.
+- Say in the pull request's description which parts a tool wrote and how you
+  checked them. Help with spelling or completing a line needs no mention.
+- Never give a tool passwords, keys, addresses or configurations of a real
+  network for this work.
+- Leave lines that credit a tool, such as `Co-Authored-By`, out of commit
+  messages. A commit names the people who answer for the change; the use of
+  tools is said here and in the pull request.
+
 ## Fuzzing
 
 What a device sends is read by parsers that must take any bytes: telnet

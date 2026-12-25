@@ -274,6 +274,7 @@ pub(super) async fn run(
             .as_ref()
             .filter(|_| !files.busy())
             .and_then(login_answer::LoginWatch::deadline);
+        let logged = link.once_logged();
         tokio::select! {
             // The writer stops early only when writing failed.
             _ = &mut writing => break CloseReason::ConnectionLost,
@@ -327,7 +328,13 @@ pub(super) async fn run(
                     secret.settle(approved);
                 }
             }
-            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() => {
+            answerable = async {
+                logged.await;
+                login_answer::answerable(login.as_ref()).await
+            }, if login_due.is_some() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Before the login goes on: its next question is hidden. One
                 // that goes on by the defaults, as nobody approved the
                 // definition, is answerable without any approval.
@@ -487,6 +494,10 @@ pub(super) async fn run(
             () = to_device.written(), if files.busy() => {}
         }
     };
+    // What became of the login is known now, and not only once the rest is
+    // cleared up: a job that closed the session does not wait for long
+    // (#622).
+    drop(login);
     // The device closed it, unless a jump host's connection ended.
     if matches!(
         reason,

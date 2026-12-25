@@ -870,6 +870,37 @@ describe("a password one host refuses is not sent to the others (#488)", () => {
     shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
   });
 
+  test("a host whose login waits for another's names it (#622)", async () => {
+    mountPlan(three());
+    await settle();
+    start().click();
+    await settle();
+    const live = liveJobs.jobs.find((job) => job.id === 1)!;
+    const waits = (name: string) =>
+      document.querySelector(
+        `[data-job-result="${name}.yaml"] [data-job-waits]`,
+      );
+    const what = "r1 to accept the same password";
+    for (const host of ["r1.yaml", "r2.yaml", "r3.yaml"])
+      apply(live, { kind: "state", host, state: { kind: "connecting" } });
+    for (const host of ["r2.yaml", "r3.yaml"])
+      apply(live, { kind: "waitsFor", host, what });
+    await settle();
+    expect(waits("r1")).toBeNull();
+    expect(waits("r2")?.textContent).toBe(`waits for ${what}`);
+    expect(waits("r3")?.textContent).toBe(`waits for ${what}`);
+
+    apply(live, { kind: "waitsFor", host: "r2.yaml", what: null });
+    apply(live, {
+      kind: "state",
+      host: "r3.yaml",
+      state: { kind: "cancelled" },
+    });
+    await settle();
+    expect(waits("r2")).toBeNull();
+    expect(waits("r3")).toBeNull();
+  });
+
   test("the hosts that were not tried say so, and Go on anyway plans them again", async () => {
     const again = {
       ...three(),

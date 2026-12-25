@@ -35,8 +35,8 @@ How to build, test and send a change is in
   its jump hosts and its proxy. A tab that runs the system's `ssh` client is
   the exception (`crates/core/src/session/system_ssh.rs`).
 - **What an administrator can forbid asks the policy first**
-  (`policy::in_force()`, `crates/core/src/policy.rs`): outdated algorithms and
-  the update check, today.
+  (`policy::in_force()`, `crates/core/src/policy.rs`): outdated algorithms, the
+  update check, and sessions and jobs that leave no log, today.
 - **Secrets stay out of logs and error messages**, and out of environment
   variables, command lines and temporary files. This holds for passwords, keys
   and the approval the app hands out (`crates/cli` and `python` pass that on

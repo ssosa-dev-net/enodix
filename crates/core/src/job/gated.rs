@@ -10,10 +10,10 @@
 //!   They get their places among those that run at once in that order
 //!   ([`Place`]).
 //! - **What each profile's logins came to** is kept with the run
-//!   ([`ProfileLogin`]), so that a schedule whose last run was refused does
-//!   not send the same wrong password every night: its hosts are held
-//!   ([`RunStore::held_logins`]) until the profile is changed, or the job
-//!   was started by hand and the password accepted.
+//!   ([`ProfileLogin`]), so that a schedule whose last run was refused, or
+//!   got no answer (#622), does not send the same wrong password every night:
+//!   its hosts are held ([`RunStore::held_logins`]) until the profile is
+//!   changed, or the job was started by hand and the password accepted.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -29,7 +29,7 @@ use super::results::{RunStore, StoredRun};
 use super::{ConsoleTarget, HostState, HostWork, JobPlan, JobStep, JobTarget};
 use crate::names;
 use crate::session::connection::ConnectError;
-use crate::session::{CloseReason, HeldLogin, JumpHost, LoginRun, ProfileOutcome, SshAuth};
+use crate::session::{listed, CloseReason, HeldLogin, JumpHost, LoginRun, ProfileOutcome, SshAuth};
 
 /// How many kept runs are looked at for what became of a profile's logins,
 /// at most: a workspace keeps thousands, and the job's last run is near.
@@ -41,19 +41,26 @@ const RUNS_LOOKED_AT: usize = 500;
 #[serde(rename_all = "camelCase")]
 pub struct ProfileLogin {
     pub profile: String,
-    /// Set when no host accepted the password and one refused it.
+    /// Set when no host accepted the password and one refused it, or none
+    /// of as many as a run sends it to said anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<RefusedLogin>,
 }
 
-/// A host that refused a credential profile's password.
+/// A host that refused a credential profile's password, or those that did not
+/// answer for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefusedLogin {
-    /// Its name, or "the jump host …".
+    /// Its name, or "the jump host …"; "r1 and r2" for several.
     pub host: String,
     /// When, RFC 3339 in local time: in an earlier run, if the profile was
     /// held in this one.
     pub at: String,
+    /// No host refused it: these hung up on it or did not answer (#622). A
+    /// version of the app that does not know this takes it for a refusal,
+    /// which holds a schedule too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
 }
 
 /// A host's place among the hosts of a job that run at once.
@@ -104,7 +111,16 @@ pub(super) fn profile_logins(run: &LoginRun) -> Vec<ProfileLogin> {
             profile,
             refused: match outcome {
                 ProfileOutcome::Accepted => None,
-                ProfileOutcome::Refused { host, at } => Some(RefusedLogin { host, at }),
+                ProfileOutcome::Refused { host, at } => Some(RefusedLogin {
+                    host,
+                    at,
+                    unanswered: false,
+                }),
+                ProfileOutcome::Unanswered { hosts, at } => Some(RefusedLogin {
+                    host: listed(&hosts),
+                    at,
+                    unanswered: true,
+                }),
             },
         })
         .collect()
@@ -203,9 +219,10 @@ pub(super) fn same_work(a: &JobStep, b: &JobStep) -> bool {
 impl RunStore {
     /// Which of `profiles` a schedule that does `step` on `target` must not
     /// log in with now (#488): a host refused its password in the last run
-    /// of the same work that got as far as logging in with it, and since
-    /// then no host accepted it in any run and the profile was not changed
-    /// (`changed` says when it last was, if that is known).
+    /// of the same work that got as far as logging in with it, or two did not
+    /// answer for it (#622), and since then no host accepted it in any run
+    /// and the profile was not changed (`changed` says when it last was, if
+    /// that is known).
     pub fn held_logins(
         &self,
         workspace: &str,
@@ -244,6 +261,7 @@ impl RunStore {
                         profile: (*profile).clone(),
                         host: refused.host.clone(),
                         at: refused.at.clone(),
+                        unanswered: refused.unanswered,
                     });
                 }
                 false

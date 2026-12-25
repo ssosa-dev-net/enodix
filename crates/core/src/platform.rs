@@ -15,6 +15,7 @@
 //!
 //! Patterns are regular expressions in the syntax of the `regex` crate.
 
+use crate::guard::{TRUNK_NO_VLANS, TRUNK_VLANS};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -480,7 +481,8 @@ pub struct BuiltInPlatform {
     /// documentation, noted beside each list; the shortest forms checked
     /// on the lab's devices for `eos`, `frr`, `junos` and `srlinux`, and
     /// judged from the documentation, leaning shorter, for `ios` and
-    /// `nxos` (#354).
+    /// `nxos` (#354). The two that replace a trunk's VLAN list are written
+    /// as #541 decided, not tried on a device.
     pub guarded_commands: &'static [&'static str],
     pub username_prompt: Option<&'static str>,
     pub password_prompt: Option<&'static str>,
@@ -633,6 +635,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             "cle[ar] ip bg[p] *",
             "cle[ar] bg[p] *",
             "no rou[ter] bg[p]",
+            TRUNK_VLANS,
+            TRUNK_NO_VLANS,
         ],
     },
     BuiltInPlatform {
@@ -731,6 +735,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             "in[stall] ac[tivate]",
             "cle[ar] ip bgp *",
             "cle[ar] bgp *",
+            TRUNK_VLANS,
+            TRUNK_NO_VLANS,
         ],
     },
     BuiltInPlatform {
@@ -776,6 +782,8 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
             "conf[igure] rep[lace]",
             "cle[ar] ip bgp *",
             "cle[ar] bgp *",
+            TRUNK_VLANS,
+            TRUNK_NO_VLANS,
         ],
     },
     BuiltInPlatform {

@@ -66,6 +66,8 @@ A host is skipped when:
 - a jump host on its way has no stored credential profile, and the app is not
   connected to it now (see
   [below](#hosts-behind-a-jump-host-that-asks));
+- its jump host or its proxy is set but
+  [cannot be read](inventory.md#problems-in-files);
 - its private key is encrypted and no passphrase is stored or was given in
   this run of the app (a job cannot ask for one: connect to the host in a
   terminal and tick **Remember until the app closes**, or save it in the
@@ -100,9 +102,10 @@ it.
 If the `_folder.yaml` of a folder has a [problem](inventory.md#problems-in-files),
 the list names the file, what is wrong with it and the job's hosts below that
 folder, the skipped ones too: a setting they should get from it, such as a
-jump host, may be missing. It does not stop the job. Where the file's
-`environment` cannot be read, those hosts count as production and are
-confirmed with the others.
+credential profile, may be missing. It does not stop the job. Where the
+file's `environment` cannot be read, those hosts count as production and are
+confirmed with the others. Where its jump host or proxy cannot be read, they
+are skipped: the job could reach them only around it.
 
 ### Hosts behind a jump host that asks
 
@@ -201,6 +204,8 @@ one: its credential profile, its jump hosts, its legacy-crypto setting. Your
 open terminals are not touched, and job sessions are not logged. That the job
 ran, on which devices and how each of them ended is in
 [the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
+Where your organisation [requires session logs](policy.md#session-logs) and that
+record cannot be written, every host fails with that reason and nothing is sent.
 
 On each device a job:
 
@@ -223,6 +228,8 @@ it does not:
   that let you in before go first. Once one accepts it, the rest run in
   parallel, as many at once as you set. A device that says nothing for 30
   seconds after the password is no longer waited for: the next one tries.
+  A device that waits says for which one: "waits for r1 to accept the same
+  password".
 - **The others are not tried.** When that device refuses the password, the
   others with the same username and password show as **Not tried**, with the
   reason: "r1 refused the password". Nothing was sent to them. The same goes
@@ -236,6 +243,8 @@ it does not:
   **Go on anyway if a host refuses the password** to do so from the start.
   A device that refuses a password after another one accepted it in the same
   run fails alone, without any of this.
+- **Nothing after Cancel.** Once you cancel a job, none of its devices is sent
+  a password any more, whether it waited for another one or not.
 
 What a wrong password costs the account: one failure, or two when the device
 offers both of SSH's ways to send a password (the password method and
@@ -544,8 +553,15 @@ How the app runs it:
   It goes on once you change the profile in the Credentials view, or once you
   run the same job yourself and a device accepts the password. Do that too
   when you changed a password in a secret manager and not in the app, which
-  cannot see that change. Devices that hang up on a wrong password, instead
-  of refusing it, do not hold a schedule: each run sends it to two of them.
+  cannot see that change.
+- The same goes when two devices took the password in the last run and hung
+  up or said nothing, and none accepted it: many devices do that with a wrong
+  password. An outage that breaks off the logins of two devices holds the
+  schedule too: run the job yourself once it is over. One device alone holds
+  nothing, as it may have trouble of its own, so a schedule for a single
+  device that hangs up on a wrong password sends it in each run. A jump host
+  that accepted the password in that run does not count here: it says nothing
+  of the devices behind it.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.

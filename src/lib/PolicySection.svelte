@@ -39,7 +39,11 @@
         {#each report.settings as each (each.setting)}
           <dt>{each.title}</dt>
           <dd data-policy-setting={each.setting} data-policy-rule={each.rule}>
-            <span class="rule">{each.rule}</span>
+            {#if each.value === undefined}
+              <span class="rule">{each.rule}</span>
+            {:else}
+              <code class="value" data-policy-value>{each.value}</code>
+            {/if}
             {each.explanation}
           </dd>
         {/each}
@@ -124,6 +128,11 @@
 
   .rule::after {
     content: ".";
+  }
+
+  .value {
+    display: block;
+    overflow-wrap: anywhere;
   }
 
   .hint {

@@ -17,6 +17,7 @@
 //!   log in.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -221,6 +222,19 @@ fn reply_packet(host_key: &russh::keys::PublicKey) -> Vec<u8> {
     plain_packet(&payload)
 }
 
+/// The group of a group exchange (message 31 too, RFC 4419): a made-up
+/// 1024-bit prime, and 2.
+fn small_group_packet() -> Vec<u8> {
+    let mut prime = vec![0u8];
+    prime.extend_from_slice(&[0xFF; 128]);
+    let mut payload = vec![31u8];
+    for number in [&prime[..], &[2u8][..]] {
+        payload.extend_from_slice(&(number.len() as u32).to_be_bytes());
+        payload.extend_from_slice(number);
+    }
+    plain_packet(&payload)
+}
+
 /// How many whole packets `received` holds after the client's version line.
 fn packets_after_version(received: &[u8]) -> usize {
     let Some(end) = received.windows(2).position(|pair| pair == b"\r\n") else {
@@ -242,6 +256,7 @@ fn packets_after_version(received: &[u8]) -> usize {
 /// A device that offers `offer` in its key-exchange init and nothing else.
 pub struct FakeDevice {
     port: u16,
+    connections: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -268,12 +283,21 @@ impl FakeDevice {
         Self::listen(port, offer, Some(reply_packet(host_key))).await
     }
 
+    /// [`Self::start`], answering whatever key exchange the client starts
+    /// with the 1024-bit group of a group exchange, on every connection.
+    pub async fn start_sending_small_groups(offer: Offer) -> Self {
+        Self::listen(0, offer, Some(small_group_packet())).await
+    }
+
     async fn listen(port: u16, offer: Offer, reply: Option<Vec<u8>>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let packet = kexinit_packet(&offer);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::clone(&connections);
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let packet = packet.clone();
                 let mut reply = reply.clone();
                 tokio::spawn(async move {
@@ -297,11 +321,20 @@ impl FakeDevice {
                 });
             }
         });
-        Self { port, task }
+        Self {
+            port,
+            connections,
+            task,
+        }
     }
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// How many connections it has accepted.
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
     }
 }
 

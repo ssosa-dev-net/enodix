@@ -5,10 +5,11 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { inventory } from "./inventory.svelte";
 import RunView from "./RunView.svelte";
+import { apply, liveJobs, type LiveJob } from "./jobs.svelte";
 import { jobDrafts } from "./jobTabs.svelte";
 import type { RunList, StoredRun } from "./jobs";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
-import { workspaceView } from "../test/workspace";
+import { rootAt, workspaceView } from "../test/workspace";
 
 let component: ReturnType<typeof mount> | null = null;
 let shell: FakeShell;
@@ -22,6 +23,7 @@ afterEach(() => {
   if (component) unmount(component);
   component = null;
   inventory.workspace = null;
+  liveJobs.jobs = [];
   document.body.innerHTML = "";
 });
 
@@ -149,6 +151,56 @@ test("a run that held hosts after a refused password says why, and goes on anywa
   expect(draft?.goOnAnyway).toBe(true);
   // The tab belongs to the run's workspace (#518).
   expect(draft?.workspace).toBe("/ws");
+});
+
+test("a run still going names the host that another's login waits for (#622)", async () => {
+  const host = (name: string) =>
+    ({
+      id: `Site/${name}.yaml`,
+      name,
+      address: "192.0.2.1",
+      state: { kind: "connecting" },
+      file: `output/Site/${name}.txt`,
+    }) as StoredRun["hosts"][number];
+  const run = kept({ ended: null, hosts: [host("r1"), host("r2")] });
+  const what = "r1 to accept the same password";
+  liveJobs.jobs = [
+    {
+      id: 1,
+      workspace: rootAt("/ws"),
+      run: run.id,
+      label: "Site",
+      target: run.target,
+      plan: {} as LiveJob["plan"],
+      states: {},
+      waits: { "Site/r2.yaml": what },
+      outputs: {},
+      backups: {},
+      gitStore: null,
+      exits: {},
+      progress: {},
+      bytes: {},
+      fetched: {},
+      file: null,
+      finished: false,
+      events: 0,
+    },
+  ];
+  await show(run);
+  const waits = (name: string) =>
+    document.querySelector(
+      `[data-run-host="Site/${name}.yaml"] [data-run-waits]`,
+    );
+  expect(waits("r1")).toBeNull();
+  expect(waits("r2")?.textContent).toBe(`waits for ${what}`);
+
+  apply(liveJobs.jobs[0], {
+    kind: "waitsFor",
+    host: "Site/r2.yaml",
+    what: null,
+  });
+  await settle();
+  expect(waits("r2")).toBeNull();
 });
 
 test("a backup run says what the git store did with it (#532)", async () => {

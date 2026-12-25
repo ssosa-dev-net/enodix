@@ -92,7 +92,10 @@ export type HostLogin =
   /** The host (or a jump host on the way) is at another address than its
    * stored password last went to on this computer (#93): ask before
    * anything is sent, then `acceptLoginAddress` and ask again. */
-  | ({ kind: "moved" } & AddressChanges);
+  | ({ kind: "moved" } & AddressChanges)
+  /** Its jump host or proxy is set but cannot be read (#620): nothing
+   * connects, and no login is asked for. */
+  | { kind: "unreadable"; reason: string };
 
 /** An address and port a host is reached at. */
 export interface LoginPlace {

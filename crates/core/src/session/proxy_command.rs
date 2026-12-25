@@ -1039,6 +1039,27 @@ impl Owner {
     }
 }
 
+impl Owner {
+    /// How the command ended, if it has by itself. What it left running is
+    /// ended then.
+    fn ended_by_itself(&self) -> Option<std::process::ExitStatus> {
+        let mut tree = self.tree.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = tree.as_mut()?.child.try_wait().ok()??;
+        // Waited for, so never to be stopped by its id: dropping the tree
+        // ends the rest.
+        *tree = None;
+        *self
+            .running
+            .exited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(describe(status));
+        self.running
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+        Some(status)
+    }
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         self.end();
@@ -1059,9 +1080,9 @@ impl Drop for CommandGuard {
 }
 
 /// The connection a proxy command carries: its standard output read, its
-/// standard input written. Dropping it, or shutting it down, ends the
-/// command and every process it started, and waits for them (on a
-/// blocking thread).
+/// standard input written. Dropping it, or shutting it down (but see
+/// [`Self::outlives_its_input`]), ends the command and every process it
+/// started, and waits for them (on a blocking thread).
 pub(crate) struct CommandStream {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
@@ -1070,9 +1091,24 @@ pub(crate) struct CommandStream {
     owner: Arc<Owner>,
     /// What was approved, for good or for the tab.
     key: Option<ProxyCommandKey>,
+    /// Shutting it down only ends the command's input.
+    outlives_its_input: bool,
 }
 
 impl CommandStream {
+    /// From now on, shutting it down ends the command's input alone, as a
+    /// socket's sending half ends: what the device still answers is read
+    /// (#613). Whoever holds it must see to it that a command that ignores
+    /// the end of its input is ended.
+    pub(crate) fn outlives_its_input(&mut self) {
+        self.outlives_its_input = true;
+    }
+
+    /// What says, once its output has ended, whether the command failed.
+    pub(crate) fn ending(&self) -> CommandEnding {
+        CommandEnding(self.owner.clone())
+    }
+
     /// A handle that says, after the connection failed, whether the
     /// command's own failure explains it.
     pub(crate) fn watch(&self) -> CommandWatch {
@@ -1155,11 +1191,13 @@ impl AsyncWrite for CommandStream {
             None => Poll::Ready(Ok(())),
         };
         if shut.is_ready() {
+            self.stdin = None;
             // The connection is over: as OpenSSH does when its session
             // ends, the command is ended, whether or not it would end
             // by itself at the end of its input.
-            self.stdin = None;
-            self.owner.end();
+            if !self.outlives_its_input {
+                self.owner.end();
+            }
         }
         shut
     }
@@ -1199,6 +1237,36 @@ impl CommandWatch {
         Some(ProxyFailure::CommandFailed {
             status: exited.unwrap_or_else(|| "ended".into()),
             stderr,
+        })
+    }
+}
+
+/// Says whether a command failed once its output has ended
+/// ([`CommandStream::ending`]).
+pub(crate) struct CommandEnding(Arc<Owner>);
+
+impl CommandEnding {
+    /// How the command failed, with what it wrote to its standard error, if
+    /// it did: its exit status is all that tells a connection it lost from
+    /// one that the device ended (`ssh -W` ends with 255 and with 0). One
+    /// that has not ended a moment later has not failed.
+    pub(crate) async fn failure(&self) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + END_GRACE;
+        let mut status = None;
+        while tokio::time::Instant::now() < deadline {
+            status = status.or_else(|| self.0.ended_by_itself());
+            match status {
+                Some(status) if status.success() => return None,
+                Some(_) if self.0.running.stderr_ended() => break,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let status = describe(status?);
+        let stderr = self.0.running.stderr_text();
+        Some(if stderr.is_empty() {
+            status
+        } else {
+            format!("{status}: {stderr}")
         })
     }
 }
@@ -1447,6 +1515,7 @@ async fn start(program: &Path, argv: &[String], folder: &Path) -> Result<Command
             running,
         }),
         key: None,
+        outlives_its_input: false,
     })
 }
 

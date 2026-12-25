@@ -95,6 +95,11 @@ impl Gate {
         changed.notify_all();
     }
 
+    /// The next listing stops here again.
+    pub fn close(&self) {
+        *self.state.0.lock().unwrap() = GateState::default();
+    }
+
     fn pass(&self) {
         let (state, changed) = &*self.state;
         let mut held = state.lock().unwrap();

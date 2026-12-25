@@ -393,6 +393,7 @@ async fn login(
         own_forwards: false,
         jumps: Default::default(),
         attended: false,
+        of_a_job: false,
     };
     let (id, mut events) = manager.open_with(SessionTarget::Ssh(target.clone()), SIZE, options);
     let timeout = run.timeout();

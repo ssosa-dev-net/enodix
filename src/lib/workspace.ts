@@ -330,6 +330,9 @@ export interface EffectiveSettings {
   port: Effective<number> | null;
   credential_profile: Effective<string> | null;
   jump_host: Effective<string> | null;
+  /** Where the jump host that would apply is set, when it cannot be read
+   * (#620): `jump_host` is then null, and nothing connects. */
+  unusable_jump_host: Origin | null;
   legacy_crypto: Effective<boolean>;
   /** Off by default. */
   agent_forwarding: Effective<boolean>;
@@ -400,6 +403,10 @@ export interface EffectiveSettings {
   proxy_login: Effective<string> | null;
   /** `null`: none, or a nearer `proxy` counts. */
   proxy_command: Effective<string> | null;
+  /** Where the proxy (or proxy command) that would apply is set, when it
+   * cannot be read (#620): both are then null, and nothing connects
+   * unless a jump host is reached first. */
+  unusable_proxy: Origin | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];

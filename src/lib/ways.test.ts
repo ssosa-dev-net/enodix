@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { otherWays, ownWayBlocked, throughJumpHost } from "./ways";
+import {
+  otherWays,
+  ownWayBlocked,
+  throughJumpHost,
+  unreadableWay,
+} from "./ways";
 import type { EffectiveSettings } from "./workspace";
 import { rootAt } from "../test/workspace";
 
@@ -17,23 +22,27 @@ function settings(
 
 describe("the host's own way in", () => {
   it("is blocked for a raw host with no port, up front", () => {
-    expect(ownWayBlocked(settings("raw", null))).toContain("no default port");
+    expect(ownWayBlocked("r1.yaml", settings("raw", null))).toContain(
+      "no default port",
+    );
   });
 
   it("is open for a raw host with a port, and for the others", () => {
-    expect(ownWayBlocked(settings("raw", 7001))).toBeNull();
-    expect(ownWayBlocked(settings("ssh", null))).toBeNull();
-    expect(ownWayBlocked(null)).toBeNull();
+    expect(ownWayBlocked("r1.yaml", settings("raw", 7001))).toBeNull();
+    expect(ownWayBlocked("r1.yaml", settings("ssh", null))).toBeNull();
+    expect(ownWayBlocked("r1.yaml", null)).toBeNull();
   });
 
   it("is still blocked for a serial host with no serial port", () => {
-    expect(ownWayBlocked(settings("serial", null))).toContain("serial port");
+    expect(ownWayBlocked("r1.yaml", settings("serial", null))).toContain(
+      "serial port",
+    );
   });
 
   it("offers no raw way in besides the host's own", () => {
-    expect(otherWays(settings("ssh", null)).map((way) => way.protocol)).toEqual(
-      ["telnet", "serial"],
-    );
+    expect(
+      otherWays("r1.yaml", settings("ssh", null)).map((way) => way.protocol),
+    ).toEqual(["telnet", "serial"]);
   });
 });
 
@@ -75,5 +84,49 @@ describe("which tabs name the host's jump host in their header", () => {
       }),
     ).toBe(false);
     expect(throughJumpHost({ kind: "local", shell: null })).toBe(false);
+  });
+});
+
+describe("a jump host or proxy that cannot be read (#620)", () => {
+  const reached = (protocol: string, fields: Partial<EffectiveSettings>) => ({
+    ...settings(protocol, 7001, "COM1"),
+    ...fields,
+  });
+  const site = { kind: "folder", path: "Site" } as const;
+  const blocked = (effective: EffectiveSettings) =>
+    otherWays("r1.yaml", effective)
+      .filter((way) => way.blocked)
+      .map((way) => way.protocol);
+
+  it("closes every way in over the network, and says which file", () => {
+    for (const protocol of ["ssh", "telnet", "raw"]) {
+      const effective = reached(protocol, { unusable_jump_host: site });
+      expect(ownWayBlocked("r1.yaml", effective)).toBe(
+        "Its jump host cannot be read from Site/_folder.yaml: put that file right first",
+      );
+      expect(blocked(effective)).not.toContain("serial");
+      expect(blocked(effective)).toHaveLength(protocol === "raw" ? 2 : 1);
+    }
+    const root = { kind: "folder", path: "" } as const;
+    expect(
+      ownWayBlocked("r1.yaml", reached("ssh", { unusable_proxy: root })),
+    ).toBe(
+      "Its proxy cannot be read from _folder.yaml: put that file right first",
+    );
+  });
+
+  it("leaves the serial console", () => {
+    const effective = reached("serial", { unusable_proxy: site });
+    expect(ownWayBlocked("r1.yaml", effective)).toBeNull();
+    expect(blocked(effective)).toEqual(["ssh", "telnet"]);
+  });
+
+  it("does not ask for the host's own proxy behind a jump host", () => {
+    const jump_host = { value: "gw.yaml", origin: site };
+    const effective = reached("ssh", { jump_host, unusable_proxy: site });
+    expect(unreadableWay("r1.yaml", effective)).toBeNull();
+    expect(ownWayBlocked("r1.yaml", effective)).toBeNull();
+    // The jump host itself inherits its own name: it is reached directly.
+    expect(ownWayBlocked("GW.yaml", effective)).toContain("Its proxy");
   });
 });

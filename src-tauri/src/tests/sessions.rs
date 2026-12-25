@@ -1146,6 +1146,35 @@ port: {}
     assert_eq!(login["kind"], "moved", "{login}");
 }
 
+/// A host whose jump host cannot be read (#620) has no login to ask for:
+/// the window is told why instead, and the shell opens no session to it.
+#[test]
+fn a_host_whose_jump_host_cannot_be_read_is_answered_with_the_reason() {
+    let (_temp, root) = workspace(&[]);
+    fs::create_dir_all(root.join("Lab")).unwrap();
+    fs::write(
+        root.join("Lab").join("_folder.yaml"),
+        "jump_host: [bastion.yaml]\n",
+    )
+    .unwrap();
+    fs::write(root.join("Lab").join("r1.yaml"), "address: 192.0.2.1\n").unwrap();
+    let app = TestApp::start();
+    app.open_workspace(&root);
+    let login = |protocol| {
+        app.call(
+            "host_login",
+            json!({ "id": "Lab/r1.yaml", "protocol": protocol }),
+        )
+    };
+    for protocol in [Value::Null, json!("ssh"), json!("telnet"), json!("raw")] {
+        let login = login(protocol);
+        assert_eq!(login["kind"], "unreadable", "{login}");
+        let reason = login["reason"].as_str().unwrap();
+        assert!(reason.contains("Lab/_folder.yaml"), "{reason}");
+    }
+    assert_eq!(login(json!("serial"))["kind"], "serial");
+}
+
 /// A host file added outside the app is not sent a stored password before
 /// the user's yes (#343): its login is `moved`, the bottom notice's list
 /// has it, and the yes there lets it log in with its profile. A host the

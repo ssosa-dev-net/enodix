@@ -1,7 +1,8 @@
 //! Nothing is remembered across or during a lock (#355): a key passphrase
 //! asked for before the vault locked and given after it opens the key for
 //! that login only, none is remembered while the vault stays locked, and a
-//! lock with the vault off still forgets what was remembered.
+//! lock with the vault off still forgets what was remembered. A locked vault
+//! that is started over is off: remembering goes on (#615).
 //!
 //! In a test binary of its own, one test: the passphrases remembered, and
 //! whether remembering is held, are the process's.
@@ -153,5 +154,19 @@ async fn nothing_is_remembered_across_or_during_a_lock() {
     assert!(
         asks(&manager, &target).await,
         "the computer locking forgets it"
+    );
+
+    // A locked vault that is started over is gone, and with it what held
+    // remembering back.
+    let gone = store_at(&temp.path().join("gone"));
+    gone.turn_on(MASTER, MASTER).unwrap();
+    gone.lock().unwrap();
+    answered_after(&manager, &target, || {}).await;
+    assert!(asks(&manager, &target).await, "held while locked");
+    gone.start_over().unwrap();
+    answered_after(&manager, &target, || {}).await;
+    assert!(
+        !asks(&manager, &target).await,
+        "remembered once the vault is started over"
     );
 }
