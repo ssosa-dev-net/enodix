@@ -584,13 +584,16 @@ async fn a_device_that_asks_for_the_same_data_forever_fails_the_transfer() {
 #[tokio::test]
 async fn closing_the_session_tells_the_device_and_types_nothing_held() {
     for kind in KINDS {
-        for program in ["rx", "rx-slow"] {
+        // The device listens as the session closes, before the transfer and
+        // in the middle of it: what it says to a closed connection may cost
+        // it what it has not read yet (Windows drops that).
+        for program in ["rx-pause", "rx-slow"] {
             let mut lab = Lab::open(kind).await;
             let file = lab.file(&awkward(2_000_000));
             lab.run(program).await;
             lab.start(TransferAction::Send(vec![file])).await.unwrap();
-            if program == "rx" {
-                lab.status(|status| status.blocks > 3).await;
+            if program == "rx-pause" {
+                lab.status(|status| status.blocks == 3).await;
             }
             lab.type_in("held line\r");
             lab.manager.close(lab.id).unwrap();

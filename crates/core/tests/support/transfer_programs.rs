@@ -12,6 +12,7 @@
 //! | `rx-cut`, `sx-cut <bytes>` | the same, and the device cuts the connection after two blocks |
 //! | `rx-cancel`         | the same, and the device cancels it after two blocks |
 //! | `rx-slow`           | listens for a second before it asks for the file  |
+//! | `rx-pause`          | as `rx`, but after three blocks it only listens for a second |
 //! | `sx-endless`, `sb-endless` | sends a file that never ends, of no stated size |
 //! | `rx-refuse`         | takes a block that came damaged for one to ask again for |
 //! | `sz [<name> [<bytes>]]`, `rz`, `rzflood <pairs>` | ZMODEM; the last a hostile `rz` |
@@ -68,7 +69,7 @@ impl Record {
 }
 
 enum Peer {
-    Modem(Role, Faults),
+    Modem(Box<(Role, Faults)>),
     Zmodem(ZRole),
 }
 
@@ -104,26 +105,34 @@ impl Program {
             no_size: true,
             ..Faults::default()
         };
+        let modem = |role, faults| Peer::Modem(Box::new((role, faults)));
         let peer = match name {
-            "rx" => Peer::Modem(Role::ReceiveXmodem, Faults::default()),
-            "rx-slow" => Peer::Modem(
+            "rx" => modem(Role::ReceiveXmodem, Faults::default()),
+            "rx-slow" => modem(
                 Role::ReceiveXmodem,
                 Faults {
                     listen_first: Some(Duration::from_secs(1)),
                     ..Faults::default()
                 },
             ),
-            "rx-cut" => Peer::Modem(Role::ReceiveXmodem, after_two),
-            "rx-cancel" => Peer::Modem(Role::ReceiveXmodem, cancelling),
-            "rx-refuse" => Peer::Modem(
+            "rx-pause" => modem(
+                Role::ReceiveXmodem,
+                Faults {
+                    listen_after: Some((3, Duration::from_secs(1))),
+                    ..Faults::default()
+                },
+            ),
+            "rx-cut" => modem(Role::ReceiveXmodem, after_two),
+            "rx-cancel" => modem(Role::ReceiveXmodem, cancelling),
+            "rx-refuse" => modem(
                 Role::ReceiveXmodem,
                 Faults {
                     refuse_damaged: true,
                     ..Faults::default()
                 },
             ),
-            "rb" => Peer::Modem(Role::ReceiveYmodem, Faults::default()),
-            "sx" | "sx-cut" => Peer::Modem(
+            "rb" => modem(Role::ReceiveYmodem, Faults::default()),
+            "sx" | "sx-cut" => modem(
                 Role::SendXmodem {
                     data: awkward(bytes(0, 3000)),
                     large: true,
@@ -134,14 +143,14 @@ impl Program {
                     after_two
                 },
             ),
-            "sx-endless" => Peer::Modem(
+            "sx-endless" => modem(
                 Role::SendXmodem {
                     data: awkward(4096),
                     large: true,
                 },
                 endless,
             ),
-            "sb-endless" => Peer::Modem(
+            "sb-endless" => modem(
                 Role::SendYmodem {
                     files: vec![
                         ("first.bin".into(), awkward(200)),
@@ -150,7 +159,7 @@ impl Program {
                 },
                 endless,
             ),
-            "sb" => Peer::Modem(
+            "sb" => modem(
                 Role::SendYmodem {
                     files: vec![
                         ("first.bin".into(), awkward(bytes(0, 3000))),
@@ -201,7 +210,8 @@ impl Program {
     /// Runs it on `line` until it ends: what it saw is then in `record`.
     pub fn play(self, line: TcpStream, record: &Record) {
         match self.peer {
-            Peer::Modem(role, faults) => {
+            Peer::Modem(modem) => {
+                let (role, faults) = *modem;
                 let seen = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     ModemDevice::play(line, role, faults)
                 }));
