@@ -7,7 +7,7 @@
 use tauri::webview::NewWindowResponse;
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
-use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME, WEBVIEW_ARGUMENTS};
+use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME};
 
 /// WebKitGTK's page about its own graphics, which the Linux desktop check
 /// (`scripts/linux-desktop-check.mjs`) reads in a run started with `--smoke`.
@@ -24,12 +24,18 @@ pub(crate) fn window(
 ) -> WebviewWindowBuilder<'_, Runtime, AppHandle> {
     let own = own_address(app);
     let smoke = app.state::<TestRun>().smoke;
-    WebviewWindowBuilder::new(app, label, WebviewUrl::default())
-        .additional_browser_args(WEBVIEW_ARGUMENTS)
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
         .use_https_scheme(HTTPS_SCHEME)
         .general_autofill_enabled(false)
         .on_navigation(move |to| may_go(&own, to, smoke))
-        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_new_window(|_, _| NewWindowResponse::Deny);
+    // What the engine is started with (#447). A window without it would be
+    // started otherwise than the others, which the engine refuses.
+    #[cfg(all(windows, not(test)))]
+    if let Some(environment) = crate::engine::environment(app) {
+        return window.with_environment(environment);
+    }
+    window
 }
 
 /// Where the app's pages are: the address Tauri gives them, or the
