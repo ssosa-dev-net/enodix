@@ -10,6 +10,6 @@ Fixed
 
 For contributors
 
-- Two tests that failed now and then on a busy computer wait for what they test:
-  the calls of the secret managers' stand-ins, and a tunnel's port that another
-  test was given [678].
+- Two tests no longer fail now and then on a busy computer: one read a line
+  before all of it was written, the other waited on a port that another test had
+  been given [678].

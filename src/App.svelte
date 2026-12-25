@@ -1217,6 +1217,11 @@
    * one, or the same again, while the first is read (#494). */
   let layoutsAsked = 0;
 
+  /** A layout waits for an import, or another change of the workspace, that
+   * takes long: said meanwhile. */
+  let layoutWaits = $state(false);
+  const LAYOUT_WAIT_SAID_MS = 700;
+
   /** Brings a kept layout back, its tabs closed. What the tabs it replaces
    * would lose is asked about first, as on a switch of workspace (#538). */
   async function restoreKept(source: LayoutSource) {
@@ -1225,12 +1230,18 @@
     // Ahead of the questions: the layout then replaces the tabs without
     // waiting for the disk it is kept on (#494).
     const mine = ++layoutsAsked;
+    const long = setTimeout(() => {
+      if (mine === layoutsAsked) layoutWaits = true;
+    }, LAYOUT_WAIT_SAID_MS);
     try {
       await readLayout(workspace, source);
     } catch (error) {
       if (mine !== layoutsAsked) return;
       inventory.editError = `The layout could not be opened: ${error}`;
       return requestKeys();
+    } finally {
+      clearTimeout(long);
+      if (mine === layoutsAsked) layoutWaits = false;
     }
     if (mine !== layoutsAsked) return;
     // Session windows keep what they have open: only this window's tabs are
@@ -3920,6 +3931,14 @@
     </JobNotice>
   {/if}
   <LeftBehindNotice />
+  {#if layoutWaits}
+    <JobNotice role="status" data-layout-waits>
+      <span
+        >The layout opens once it is read and the changes under way, such as an
+        import, are done.</span
+      >
+    </JobNotice>
+  {/if}
   {#if inventory.editError && !(leftShown && (sideView === "hosts" || sideView === "snippets"))}
     <!-- Those two views show it themselves. -->
     <JobNotice role="alert" data-edit-error>

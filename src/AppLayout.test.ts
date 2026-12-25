@@ -264,6 +264,23 @@ test.each([
   },
 );
 
+test("a layout that waits long says so until it opens", async () => {
+  await start();
+  const read = pending<null>();
+  shell.answer("layout_read", () => read.promise);
+
+  await openLayout();
+  await expect
+    .poll(() => text("[data-layout-waits]"), { timeout: 5_000 })
+    .toContain("the changes under way, such as an import, are done");
+  expect(restores()).toBe(0);
+
+  read.resolve(null);
+  await settled();
+  expect(find("[data-layout-waits]")).toBeNull();
+  expect(restores()).toBe(1);
+});
+
 test("running transfers are asked about", async () => {
   await start();
   setActiveTransfers(HOST, 2);

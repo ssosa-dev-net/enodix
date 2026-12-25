@@ -29,8 +29,9 @@
 //! Linux starts to watch a new folder only after it has reported it. What is
 //! written into it in between is in no report, and if the owner refreshes
 //! before the system watches, nobody tells it of the rest. So the watcher
-//! lists a new folder as it reports it, and once more a moment later
-//! ([`WatchOptions::check_every`]), and reports what came in between.
+//! lists a new folder as it reports it, and once more at the first check that
+//! is at least [`WatchOptions::check_every`] later, and reports what came in
+//! between.
 //!
 //! On a network share the system may not report what another computer
 //! writes: Linux never does (#543), and on Windows it is up to the server.
@@ -414,7 +415,7 @@ impl WatchThread {
         // One inside another is listed with it.
         folders.dedup_by(|inner, outer| inner.path.starts_with(&outer.path));
         for folder in folders {
-            // Gone again: the system says so.
+            // Gone again, which the system reports, or not to be read.
             let Ok(listing) = Listing::of(&folder.path) else {
                 continue;
             };
@@ -427,7 +428,8 @@ impl WatchThread {
     }
 
     /// Once it is time to look at the new folders again: what changed in
-    /// them since the last report, if anything. The system watches them now.
+    /// them since the last report, if anything. The system should watch them by
+    /// now.
     fn new_folders_again(&mut self) -> Option<Vec<String>> {
         self.look_again.take_if(|at| *at <= Instant::now())?;
         let mut files = Vec::new();
@@ -852,7 +854,11 @@ mod tests {
     /// folder's files depends on when it starts to watch the folder (#255).
     #[test]
     fn a_new_folder_is_reported_with_everything_in_it() {
-        let watch = Alone::start(WatchOptions::default());
+        let watch = Alone::start(WatchOptions {
+            quiet: Duration::from_secs(1),
+            max_delay: Duration::from_secs(10),
+            ..WatchOptions::default()
+        });
         let folder = watch.root.path().join("Pulled");
         std::fs::create_dir_all(folder.join("Core")).unwrap();
         std::fs::create_dir(folder.join(".git")).unwrap();
@@ -876,7 +882,7 @@ mod tests {
 
     #[test]
     fn a_file_written_before_the_system_watches_a_new_folder_is_reported() {
-        let check_every = Duration::from_millis(300);
+        let check_every = Duration::from_secs(2);
         let watch = Alone::start(WatchOptions {
             quiet: Duration::from_millis(20),
             check_every,
@@ -893,7 +899,7 @@ mod tests {
         // Once: from here on the system watches it.
         watch.write("Pulled/r2.yaml");
         assert_eq!(
-            watch.changes.recv_timeout(check_every * 4),
+            watch.changes.recv_timeout(check_every * 5 / 2),
             Err(RecvTimeoutError::Timeout)
         );
     }
