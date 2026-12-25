@@ -16,7 +16,7 @@
 //!   ([`LoginGate::job`]). Once a device has accepted it, one that refuses
 //!   it fails alone.
 //! - **Two at most.** A device that hangs up or says nothing after the
-//!   password leaves open whether it counted it, so the next host tries;
+//!   password (but for "too many authentication failures") leaves open whether it counted it, so the next host tries;
 //!   but a run sends a password that nobody has accepted
 //!   [`MOST_SENT`] times in all. A schedule whose last run got that far is
 //!   held like one whose password was refused (#622).
@@ -850,6 +850,12 @@ impl LoginPass {
     /// learn so once this login is over, unless it is accepted yet.
     pub(super) fn refused(&mut self) {
         self.refused = true;
+    }
+
+    /// The server ended the connection as it takes no more logins: it refused
+    /// the password, if that went to it (#658).
+    pub(super) fn refused_if_sent(&mut self) {
+        self.refused |= self.sent.is_some();
     }
 
     /// The login goes on by other answers, and whether the password was

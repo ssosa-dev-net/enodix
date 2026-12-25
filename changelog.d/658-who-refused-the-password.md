@@ -7,3 +7,6 @@ Fixed
 - A console that refuses the login and asks again on the same line, such as
   `Access denied. Retry>`, no longer counts as having let you in, so the wrong
   password goes to no further console for it [658].
+- A device that ends the SSH connection with "Too many authentication failures"
+  counts as one that refused the password. It counted as one that hung up, and
+  a second device was sent the same password [658].

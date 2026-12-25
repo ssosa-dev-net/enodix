@@ -559,7 +559,8 @@ How the app runs it:
   cannot see that change.
 - The same goes when two devices took the password in the last run and hung
   up or said nothing, and none accepted it: many devices do that with a wrong
-  password. An outage that breaks off the logins of two devices holds the
+  password. A device that ends the connection saying "too many authentication
+  failures" has refused it. An outage that breaks off the logins of two devices holds the
   schedule too: run the job yourself once it is over. One device alone holds
   nothing, as it may have trouble of its own, so a schedule for a single
   device that hangs up on a wrong password sends it in each run.

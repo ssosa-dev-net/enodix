@@ -696,6 +696,33 @@ async fn a_refusal_on_the_prompts_own_line_lets_no_other_console_try() {
     assert_eq!(devices.iter().filter(sent).count(), 2);
 }
 
+/// A device that ends the connection as there were too many failures has
+/// refused the password, and not only hung up on it (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_authentication_failures_are_a_refusal() {
+    // The request that asks which methods there are is the one allowed.
+    let device = TestSshServer::start_tuned(|config| config.max_auth_attempts = 1).await;
+    let lab = site(&device, 4);
+    lab.put(with_password(USERNAME, WRONG));
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let options = JobOptions::default();
+    let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+    one_refused_and_the_rest_not_tried(&ran);
+    let refused = ran.report.hosts.iter().find_map(|host| match &host.state {
+        HostState::Failed { reason } => Some(reason.as_str()),
+        _ => None,
+    });
+    let refused = refused.expect("one failed");
+    assert!(
+        refused.contains("Too many authentication attempts"),
+        "{refused}"
+    );
+    let held = held_next(&lab, &runs, None);
+    assert_eq!(held.len(), 1);
+    assert!(!held[0].unanswered);
+}
+
 /// The jump host in front of a device that refused the password accepts it in
 /// a later run, in which the device says nothing of it (#658).
 #[tokio::test(flavor = "multi_thread")]
