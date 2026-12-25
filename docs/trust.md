@@ -1121,8 +1121,8 @@ confirmed, what scripts sent and approvals, also for a host whose **Logging** is
 off: who did what on which hosts, by name and address, with digests, and never
 output, a line that was sent or a secret. `enodix-cli run` and
 `enodix-cli backup` write such lines as well, to the same server and folder, and
-copy into the folder every ended log that is not there yet. A schedule runs one
-of them, so it does both with the app closed too.
+copy into the folder every ended log of the record that is not there yet. A
+schedule runs one of them, so it does both with the app closed too.
 
 - Over `tls://` the server must show a certificate for the name you typed,
   signed by an authority this computer trusts; there is no way to accept

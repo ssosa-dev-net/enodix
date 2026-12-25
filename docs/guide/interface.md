@@ -433,9 +433,8 @@ it, and the terminals in tabs and split panes.
   saving a layout, opening one over Files tabs with transfers or text not
   saved, closing jump host connections that sessions share, closing the main
   window, and closing a session window with live sessions (over that window).
-  So does "Remove a comment from …?": it names the comments that a change
-  cannot be saved without taking out of a workspace file, and **Cancel** saves
-  nothing (see
+  So does "Remove a comment from …?": it shows the comments that a change
+  would remove from a workspace file, and **Cancel** saves nothing (see
   [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).
 - **First window**: with no workspace open, the active pane shows the
   welcome view (recent workspaces, open a folder, create a workspace,
