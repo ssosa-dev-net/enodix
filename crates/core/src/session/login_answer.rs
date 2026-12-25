@@ -917,9 +917,10 @@ impl LoginWatch {
     /// the password: its prompt and then a log message, as of the login
     /// itself (`login on-success log`), with the prompt not shown again
     /// (#513, #622). Any other line after the prompt says nothing: a banner
-    /// may hold one that looks like it.
+    /// may hold one that looks like it. Nor does any after a refusal, which
+    /// a device may log as well (`%SEC_LOGIN-4-LOGIN_FAILED`).
     fn wrote_past_its_prompt(&mut self, completed: &str) -> bool {
-        if self.stands_in {
+        if self.stands_in || self.said_no {
             return false;
         }
         let (prompt, limited) = (&self.prompt, self.limited);
@@ -1493,6 +1494,16 @@ mod tests {
             ("\r\nr1#\r\nAuthorized users only\r\n".into(), false),
             (
                 "\r\n% Login invalid\r\n%SEC_LOGIN-4-LOGIN_FAILED: Login failed\r\n".into(),
+                false,
+            ),
+            // A line of the banner that looks like the prompt, shown again
+            // after a refusal.
+            (
+                format!("\r\n% Login invalid\r\n|r1#\r\n{MESSAGE}\r\n"),
+                false,
+            ),
+            (
+                "\r\nr1#\r\n%SEC_LOGIN-4-LOGIN_FAILED: Login failed\r\n".into(),
                 false,
             ),
         ] {

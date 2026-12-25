@@ -289,6 +289,14 @@ impl JumpUse {
         self
     }
 
+    /// The console it was opened to shows its first prompt: it took the
+    /// password it was sent, if one was (#622).
+    pub(crate) fn let_in(&self) {
+        if let Some(run) = &self.logins {
+            run.let_in();
+        }
+    }
+
     /// It is opened now by a manager whose gate is `gate`, to a workspace
     /// host if `origin` says which (#488).
     pub(super) fn log_in_through(

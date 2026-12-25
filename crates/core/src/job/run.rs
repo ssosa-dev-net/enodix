@@ -1367,7 +1367,11 @@ impl HostRunner {
         // The login is over: what the device shows from now is its own.
         self.login_secret = None;
         match first {
-            Ok(Shown::Prompt) => {}
+            Ok(Shown::Prompt) => {
+                if self.answered_login {
+                    self.jumps.let_in();
+                }
+            }
             // A password question before the first prompt is the login's
             // (a second login in-band), never the privilege command's.
             Ok(Shown::PrivilegePrompt) => {

@@ -6,11 +6,11 @@
 
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use enodix_core::credentials::{CredentialProfile, ProfileAuth, Profiles};
-use enodix_core::job::{self, HostState, JobEvent, JobOptions, JobStep};
+use enodix_core::job::{self, HostState, Job, JobEvent, JobOptions, JobStep};
 use enodix_core::session::{
     CloseReason, HostWay, JumpUse, LoginMethods, OpenError, OpenOptions, SessionEvent,
     SessionEvents, SessionId, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget,
@@ -263,13 +263,13 @@ async fn a_console_that_hangs_after_the_password_does_not_fail_the_others_of_a_j
     for state in &states[1..] {
         assert_eq!(**state, HostState::Done, "{states:?}");
     }
-    // It says so meanwhile (#622): for the one that hangs first, and then
-    // perhaps for the next.
+    // They say so meanwhile (#622): for the one that hangs, and then perhaps
+    // for the next.
     let waited = waited(&ran);
-    assert_eq!(waited.len(), 3, "{waited:?}");
-    for (host, said) in &waited {
-        assert_eq!(said[0], Some("r1 to accept the same password"), "{host}");
-        assert_eq!(said.last(), Some(&None), "{host}: {said:?}");
+    let for_r1 = Some("r1 to accept the same password");
+    assert!(waited.values().any(|said| said[0] == for_r1), "{waited:?}");
+    for said in waited.values() {
+        assert_eq!(said.last(), Some(&None), "{waited:?}");
     }
 }
 
@@ -759,6 +759,21 @@ async fn cancelling_ends_the_waits_and_gives_the_turn_back() {
     assert!(states(&ran).iter().all(|state| **state == HostState::Done));
 }
 
+/// Reads `job`'s events until `count` of its hosts wait for another.
+async fn waiting(job: &mut Job, count: usize) {
+    let waits = async {
+        let mut left = count;
+        while left > 0 {
+            let event = job.next().await.expect("the job goes on");
+            if matches!(event, JobEvent::WaitsFor { what: Some(_), .. }) {
+                left -= 1;
+            }
+        }
+    };
+    let waits = tokio::time::timeout(WITHIN, waits).await;
+    assert!(waits.is_ok(), "{count} hosts never waited");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_password_is_sent_once_a_job_is_cancelled() {
     let device = TestSshServer::start_device("r1").await;
@@ -769,13 +784,11 @@ async fn no_password_is_sent_once_a_job_is_cancelled() {
     let manager = support::manager();
     for step in steps(&lab) {
         let sent = device.quirks().passwords_sent();
-        let connections = device.connections();
         let plan = lab.plan(&folder("Site"), &step);
         let mut job = job::start(&manager, plan, JobOptions::default()).unwrap();
         // One tries it, and the others wait.
+        waiting(&mut job, 5).await;
         until(|| device.quirks().passwords_sent() == sent + 1).await;
-        until(|| device.connections() == connections + 6).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
         job.cancel();
         while job.next().await.is_some() {}
         // What was on its way arrives.
@@ -794,17 +807,7 @@ async fn no_password_is_typed_at_a_console_once_a_job_is_cancelled() {
     lab.put(with_password("lab", PASSWORD));
     let plan = lab.plan(&folder("Site"), &snippet("Check"));
     let mut job = job::start(&support::manager(), plan, JobOptions::default()).unwrap();
-    let waits = async {
-        loop {
-            let event = job.next().await.expect("the job goes on");
-            if matches!(event, JobEvent::WaitsFor { what: Some(_), .. }) {
-                return;
-            }
-        }
-    };
-    tokio::time::timeout(WITHIN, waits)
-        .await
-        .expect("one waits");
+    waiting(&mut job, 1).await;
     job.cancel();
     while job.next().await.is_some() {}
     // What was on its way arrives.
@@ -821,19 +824,15 @@ async fn a_job_says_which_host_the_others_wait_for() {
         let manager = support::manager();
         let plan = lab.plan(&folder("Site"), &step);
         let ran = run(&manager, plan, JobOptions::default(), WITHIN).await;
+        // One tries it, and those that came meanwhile name that one.
         let waited = waited(&ran);
-        let waiting: BTreeSet<&str> = waited.keys().copied().collect();
-        let first = ran
-            .report
-            .hosts
-            .iter()
-            .find(|host| !waiting.contains(host.id.as_str()));
-        let first = first.unwrap_or_else(|| panic!("{step:?}: {waited:?}"));
-        let what = format!("{} to accept the same password", first.name);
-        assert_eq!(waited.len(), 5, "{step:?}: {waited:?}");
-        for said in waited.values() {
-            assert_eq!(*said, [Some(&*what), None], "{step:?}");
-        }
+        assert!((1..=5).contains(&waited.len()), "{step:?}: {waited:?}");
+        let what = |name: &str| format!("{name} to accept the same password");
+        let first = ran.report.hosts.iter().find(|host| {
+            let named = |said: &Vec<_>| *said == [Some(&*what(&host.name)), None];
+            !waited.contains_key(host.id.as_str()) && waited.values().all(named)
+        });
+        assert!(first.is_some(), "{step:?}: {waited:?}");
     }
 }
 

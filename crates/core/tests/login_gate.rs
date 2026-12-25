@@ -23,6 +23,7 @@ use enodix_core::session::{
 };
 use enodix_core::workspace::HostId;
 use support::jobs::{folder, host, host_at, run, snippet, Lab, Ran};
+use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, ENABLE_SECRET};
 use support::{
     known_hosts, output_ending_with, Misbehaviour, Stage, TestSshServer, ASKED_USERNAME, PASSWORD,
@@ -595,6 +596,40 @@ async fn one_device_that_hangs_up_holds_no_schedule() {
     assert_eq!(outcome(&ran).0, ["r01"]);
     assert_eq!(device.quirks().passwords_sent(), 1);
     assert_eq!(ran.report.logins, []);
+    assert_eq!(held_next(&lab, &runs, None), []);
+}
+
+/// Consoles that show so much after the password that the session no longer
+/// looks for their prompt, and the job still finds it (#622).
+#[tokio::test(flavor = "multi_thread")]
+async fn consoles_that_let_the_job_in_late_hold_no_schedule() {
+    let line = [&[b'='; 78][..], b"\r\n"].concat();
+    let long = [&line.repeat(500)[..], b"r1#"].concat();
+    let mut answers: Vec<&[u8]> = vec![b"\r\nPassword: ", &long];
+    answers.extend([&b"\r\nr1#"[..]; 6]);
+    let greeting = b"\r\nUsername: ";
+    let consoles = [
+        RawDevice::answering(greeting, &answers).await,
+        RawDevice::answering(greeting, &answers).await,
+    ];
+    let host = |of: &RawDevice| {
+        let more = "protocol: telnet\nanswer_login: true\n";
+        host_at(of.port(), "ios", more)
+    };
+    let lab = Lab::new(&[
+        ("_snippets.yaml", "Check: size\n".to_string()),
+        ("Site/r1.yaml", host(&consoles[0])),
+        ("Site/r2.yaml", host(&consoles[1])),
+    ]);
+    lab.put(with_password(USERNAME, PASSWORD));
+    let runs = RunStore::new(lab.folder("runs"));
+    let manager = support::manager();
+    let site = folder("Site");
+    let ran = kept(&manager, &lab, &runs, &site, JobOptions::default()).await;
+    assert_eq!(outcome(&ran).2.len(), 2, "{:?}", ran.report.hosts);
+    let logins = &ran.report.logins;
+    assert_eq!(logins.len(), 1, "{logins:?}");
+    assert_eq!(logins[0].refused, None);
     assert_eq!(held_next(&lab, &runs, None), []);
 }
 

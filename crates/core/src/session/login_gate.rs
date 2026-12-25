@@ -39,7 +39,7 @@
 //! tried. No password is kept here. A login by hand is never held, and
 //! neither is a password that is typed, a key or the SSH agent.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -157,15 +157,14 @@ pub(crate) enum ProfileOutcome {
     Unanswered { hosts: Vec<String>, at: String },
 }
 
-/// A password that devices of a run hung up on or did not answer for, while
-/// none has accepted it.
+/// A login of a run whose password the server hung up on or did not answer
+/// for, while none in its place has accepted it.
 struct Silence {
-    /// How many logins ended so.
-    logins: usize,
-    hosts: Vec<String>,
-    /// The credential profiles it was sent with.
-    profiles: BTreeSet<String>,
-    /// When it first went to one of them, RFC 3339.
+    place: Place,
+    host: String,
+    /// The credential profile it was sent with.
+    profile: Option<String>,
+    /// When it went there, RFC 3339.
     at: String,
 }
 
@@ -176,7 +175,7 @@ struct CredentialKey([u8; 32]);
 /// What a login goes to. A jump host may ask another directory than the
 /// devices behind it, so that one accepted a password says nothing of the
 /// other.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
     Device,
     JumpHost,
@@ -208,6 +207,13 @@ impl Trying {
     }
 }
 
+/// A password on its way to a server, that nobody there has accepted.
+struct Sent {
+    at: Instant,
+    host: String,
+    place: Place,
+}
+
 /// What is known of one password.
 #[derive(Default)]
 struct Credential {
@@ -215,8 +221,8 @@ struct Credential {
     accepted: [Option<Instant>; 2],
     /// The last refusal, and whose.
     refused: Option<(Instant, String)>,
-    /// When it was sent, and to whom, since it was last accepted.
-    sent: Vec<(Instant, String)>,
+    /// When it was sent, and to whom, since it was last accepted there.
+    sent: Vec<Sent>,
     trying: Option<Trying>,
     /// The hosts that took their login before and are connecting, each with
     /// its run.
@@ -300,6 +306,7 @@ impl LoginGate {
             profile: None,
             outcomes: Arc::default(),
             silences: Arc::default(),
+            sent: Arc::default(),
             held: Arc::default(),
             lock: None,
             cancelled: None,
@@ -370,10 +377,13 @@ pub(crate) struct LoginRun {
     host: Option<Arc<str>>,
     /// The credential profile the host logs in with.
     profile: Option<Arc<str>>,
-    /// What each profile's logins came to.
-    outcomes: Arc<Mutex<BTreeMap<String, ProfileOutcome>>>,
-    /// The passwords no device has said anything of.
-    silences: Arc<Mutex<HashMap<CredentialKey, Silence>>>,
+    /// What each profile's logins to devices, and those to jump hosts, came
+    /// to.
+    outcomes: Arc<Mutex<[BTreeMap<String, ProfileOutcome>; 2]>>,
+    /// The logins that nothing was said of, by password.
+    silences: Arc<Mutex<HashMap<CredentialKey, Vec<Silence>>>>,
+    /// The password that went to the device itself last ([`Self::let_in`]).
+    sent: Arc<Mutex<Option<CredentialKey>>>,
     /// The profiles that are not logged in with at all, by name.
     held: Arc<BTreeMap<String, HeldLogin>>,
     lock: Option<LockGate>,
@@ -399,6 +409,7 @@ impl LoginRun {
     pub(crate) fn for_host(mut self, name: &str, profile: Option<&str>) -> Self {
         self.host = Some(name.into());
         self.profile = profile.map(Into::into);
+        self.sent = Arc::default();
         self
     }
 
@@ -415,7 +426,8 @@ impl LoginRun {
             } else {
                 ProfileOutcome::Refused { host, at }
             };
-            locked(&self.outcomes).insert(login.profile.clone(), outcome);
+            let outcomes = &mut locked(&self.outcomes)[Place::Device as usize];
+            outcomes.insert(login.profile.clone(), outcome);
         }
         let held = held.into_iter().map(|login| (login.profile.clone(), login));
         self.held = Arc::new(held.collect());
@@ -431,6 +443,12 @@ impl LoginRun {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.as_ref().is_some_and(|is| *is.borrow())
+    }
+
+    /// Whether its logins are broken off from here, by a cancel or a lock of
+    /// the vault: then their end says nothing of the device.
+    fn is_broken_off(&self) -> bool {
+        self.is_cancelled() || self.lock.as_ref().is_some_and(LockGate::locked)
     }
 
     /// Whether the login of `username` at `host` was accepted before.
@@ -453,45 +471,69 @@ impl LoginRun {
         matches!(self.kind, Kind::ByHand)
     }
 
-    /// What the logins of the run came to so far, by profile.
+    /// What the logins of the run came to so far, by profile. What a device
+    /// said counts first: a jump host that accepts a password says nothing of
+    /// the devices that did not answer for it.
     pub(crate) fn outcomes(&self) -> BTreeMap<String, ProfileOutcome> {
-        let mut outcomes = locked(&self.outcomes).clone();
-        for silence in locked(&self.silences).values() {
-            if silence.logins < MOST_SENT {
-                // One device may have trouble of its own.
-                continue;
-            }
-            for profile in &silence.profiles {
-                outcomes
-                    .entry(profile.clone())
-                    .or_insert_with(|| ProfileOutcome::Unanswered {
-                        hosts: silence.hosts.clone(),
-                        at: silence.at.clone(),
-                    });
-            }
+        let [mut outcomes, of_jump_hosts] = locked(&self.outcomes).clone();
+        let (accepted, refused): (Vec<_>, Vec<_>) = of_jump_hosts
+            .into_iter()
+            .partition(|(_, outcome)| *outcome == ProfileOutcome::Accepted);
+        let others = refused.into_iter().chain(self.unanswered());
+        for (profile, outcome) in others.chain(accepted) {
+            outcomes.entry(profile).or_insert(outcome);
         }
         outcomes
     }
 
-    /// The device `host` hung up on the password of `profile`, sent to it at
-    /// `at`, or did not answer; none has accepted it.
-    fn unanswered(&self, key: CredentialKey, host: &str, profile: Option<&String>, at: &str) {
-        // A login that a cancel broke off says nothing of the device.
-        if self.is_cancelled() {
-            return;
+    /// The profiles whose password went to as many servers as a run sends it
+    /// to, with no word from any.
+    fn unanswered(&self) -> Vec<(String, ProfileOutcome)> {
+        let silences = locked(&self.silences);
+        // One device may have trouble of its own.
+        let enough = silences.values().filter(|of| of.len() >= MOST_SENT);
+        let mut unanswered = Vec::new();
+        for logins in enough {
+            // Enough to name, where every host is tried anyway.
+            let mut hosts: Vec<String> = Vec::new();
+            for login in logins {
+                if hosts.len() < MOST_SENT && !hosts.contains(&login.host) {
+                    hosts.push(login.host.clone());
+                }
+            }
+            for profile in logins.iter().filter_map(|login| login.profile.clone()) {
+                let (hosts, at) = (hosts.clone(), logins[0].at.clone());
+                unanswered.push((profile, ProfileOutcome::Unanswered { hosts, at }));
+            }
         }
-        let mut silences = locked(&self.silences);
-        let silence = silences.entry(key).or_insert_with(|| Silence {
-            logins: 0,
-            hosts: Vec::new(),
-            profiles: BTreeSet::new(),
-            at: at.to_owned(),
-        });
-        silence.logins += 1;
-        silence.profiles.extend(profile.cloned());
-        // Enough to name, where every host is tried anyway.
-        if silence.hosts.len() < MOST_SENT && !silence.hosts.iter().any(|known| known == host) {
-            silence.hosts.push(host.to_owned());
+        unanswered
+    }
+
+    /// The password `key` is right at `place`, where a login of `profile`
+    /// sent it: what is known of it there so far no longer counts.
+    fn right(&self, key: CredentialKey, place: Place, profile: Option<&str>) {
+        let mut state = locked(&self.gate.0.state);
+        let credential = state.credentials.entry(key).or_default();
+        credential.accepted[place as usize] = Some(Instant::now());
+        credential.sent.retain(|sent| sent.place != place);
+        if let Some(silences) = locked(&self.silences).get_mut(&key) {
+            silences.retain(|silence| silence.place != place);
+        }
+        if let Some(profile) = profile {
+            let outcomes = &mut locked(&self.outcomes)[place as usize];
+            outcomes.insert(profile.to_owned(), ProfileOutcome::Accepted);
+        }
+    }
+
+    /// The console of this run's host shows its first prompt to whoever
+    /// drives it. If a password went there, the device took it, also when
+    /// the login was no longer watched by then: a prompt may come late, or
+    /// after a lot of output.
+    pub(crate) fn let_in(&self) {
+        let sent = locked(&self.sent).take();
+        if let Some(key) = sent {
+            self.right(key, Place::Device, self.profile.as_deref());
+            self.gate.tell();
         }
     }
 
@@ -627,16 +669,14 @@ impl Credential {
             }
         }
         let mut hosts: Vec<String> = Vec::new();
-        let mut sent = 0;
-        for (at, host) in &self.sent {
-            if within(*at) {
-                sent += 1;
-                if !hosts.contains(host) {
-                    hosts.push(host.clone());
-                }
+        let mut times = 0;
+        for sent in self.sent.iter().filter(|sent| within(sent.at)) {
+            times += 1;
+            if !hosts.contains(&sent.host) {
+                hosts.push(sent.host.clone());
             }
         }
-        (sent >= MOST_SENT).then_some(NotTried {
+        (times >= MOST_SENT).then_some(NotTried {
             hosts,
             refused: false,
             earlier: None,
@@ -747,6 +787,9 @@ impl LoginPass {
     /// The password goes to the server now.
     pub(super) fn sending(&mut self) {
         self.sent.get_or_insert_with(now);
+        if self.place == Place::Device {
+            *locked(&self.run.sent) = Some(self.key);
+        }
         if matches!(self.run.kind, Kind::ByHand) {
             return;
         }
@@ -765,10 +808,14 @@ impl LoginPass {
             let last = (credential.sent.len() + 1).saturating_sub(MOST_SENT);
             let over = credential.sent[..last]
                 .iter()
-                .take_while(|(at, _)| now.duration_since(*at) >= REFUSED_FOR)
+                .take_while(|sent| now.duration_since(sent.at) >= REFUSED_FOR)
                 .count();
             credential.sent.drain(..over);
-            credential.sent.push((now, self.host.clone()));
+            credential.sent.push(Sent {
+                at: now,
+                host: self.host.clone(),
+                place: self.place,
+            });
         }
     }
 
@@ -787,18 +834,14 @@ impl LoginPass {
     /// The server accepted it, sent by `method`.
     pub(super) fn accepted(&mut self, method: LoginMethod) {
         self.accepted = true;
+        self.run
+            .right(self.key, self.place, self.profile.as_deref());
         {
             let mut state = locked(&self.run.gate.0.state);
             let credential = state.credentials.entry(self.key).or_default();
-            credential.accepted[self.place as usize] = Some(Instant::now());
-            credential.sent.clear();
             // Those behind it need not wait until this login is over.
             let known = std::mem::take(&mut self.known).then_some((self.run.id, &*self.host));
             credential.let_go(self.turn.take(), known);
-        }
-        locked(&self.run.silences).remove(&self.key);
-        if let Some(profile) = &self.profile {
-            locked(&self.run.outcomes).insert(profile.clone(), ProfileOutcome::Accepted);
         }
         self.run.gate.0.methods.remember(&self.login, method);
         self.run.gate.tell();
@@ -834,32 +877,44 @@ impl Drop for LoginPass {
     /// next one try.
     fn drop(&mut self) {
         let refused = self.refused && !self.accepted;
+        // Sent, and no word.
+        let unanswered = (!refused && !self.accepted && !self.run.is_broken_off())
+            .then(|| self.sent.take())
+            .flatten();
         if refused {
             self.run.gate.0.methods.forget(&self.login);
+            // A prompt it shows after that is of something else.
+            if self.place == Place::Device {
+                locked(&self.run.sent).take();
+            }
         }
         if matches!(self.run.kind, Kind::ByHand) {
             return;
         }
-        let unanswered = {
+        if unanswered.is_some() {
+            // It goes last next time.
+            self.run.gate.0.methods.forget(&self.login);
+        }
+        {
             let mut state = locked(&self.run.gate.0.state);
             let credential = state.credentials.entry(self.key).or_default();
             credential.let_go(self.turn, self.known.then_some((self.run.id, &*self.host)));
             if refused {
                 credential.refused = Some((Instant::now(), self.host.clone()));
             }
-            let unanswered = self.sent.as_ref().filter(|_| !refused && !self.accepted);
-            if unanswered.is_some() {
-                // Sent, and no word: it goes last next time.
-                self.run.gate.0.methods.forget(&self.login);
+            let stands = credential.stands(self.run.kind, self.place);
+            if let Some(at) = unanswered.filter(|_| !stands) {
+                let mut silences = locked(&self.run.silences);
+                silences.entry(self.key).or_default().push(Silence {
+                    place: self.place,
+                    host: self.host.clone(),
+                    profile: self.profile.clone(),
+                    at,
+                });
             }
-            unanswered.filter(|_| !credential.stands(self.run.kind, self.place))
-        };
-        if let Some(at) = unanswered {
-            let profile = self.profile.as_ref();
-            self.run.unanswered(self.key, &self.host, profile, at);
         }
         if let Some(profile) = self.profile.as_ref().filter(|_| refused) {
-            locked(&self.run.outcomes)
+            locked(&self.run.outcomes)[self.place as usize]
                 .entry(profile.clone())
                 .or_insert_with(|| ProfileOutcome::Refused {
                     host: self.host.clone(),
@@ -1141,8 +1196,9 @@ mod tests {
         }
         // The devices take longer than one login may.
         for credential in locked(&gate.0.state).credentials.values_mut() {
-            for (at, _) in &mut credential.sent {
-                *at = at.checked_sub(Duration::from_secs(90)).unwrap_or(*at);
+            for sent in &mut credential.sent {
+                let ago = Duration::from_secs(90);
+                sent.at = sent.at.checked_sub(ago).unwrap_or(sent.at);
             }
         }
         let look = gate.by_itself().pass(&login("r3", "wrong")).look(true);
@@ -1168,8 +1224,8 @@ mod tests {
             pass.sending();
             // The next one comes to its login long after.
             for credential in locked(&gate.0.state).credentials.values_mut() {
-                for (at, _) in &mut credential.sent {
-                    *at = at.checked_sub(REFUSED_FOR).unwrap_or(*at);
+                for sent in &mut credential.sent {
+                    sent.at = sent.at.checked_sub(REFUSED_FOR).unwrap_or(sent.at);
                 }
             }
         }
@@ -1259,16 +1315,164 @@ mod tests {
     }
 
     #[test]
-    fn a_login_that_a_cancel_broke_off_says_nothing_of_the_password() {
-        let (run, cancel) = job(&gate(), true);
-        hangs_up(&run, "r1");
-        let own = run.clone().for_host("r2", Some("core"));
-        let mut r2 = own.pass(&login("r2", "wrong"));
-        assert_eq!(r2.look(true), Look::Go);
-        r2.sending();
-        cancel.send_replace(true);
-        drop(r2);
-        assert_eq!(core_of(&run), None);
+    fn a_console_whose_prompt_comes_late_took_the_password() {
+        let (run, _cancel) = job(&gate(), false);
+        let consoles = ["r1", "r2"].map(|host| run.clone().for_host(host, Some("core")));
+        // Nobody watches their logins any more, and then the job is at the
+        // prompt of one.
+        for (host, own) in ["r1", "r2"].iter().zip(&consoles) {
+            let mut pass = own.pass(&login(host, RIGHT));
+            assert_eq!(pass.look(true), Look::Go);
+            pass.sending();
+        }
+        let r3 = run.clone().for_host("r3", Some("core"));
+        let mut third = r3.pass(&login("r3", RIGHT));
+        assert!(matches!(third.look(true), Look::Held(_)));
+        // One that was sent nothing says nothing.
+        r3.let_in();
+        assert!(matches!(third.look(true), Look::Held(_)));
+        consoles[1].let_in();
+        assert_eq!(core_of(&run), Some(ProfileOutcome::Accepted));
+        assert_eq!(third.look(true), Look::Go);
+
+        // The job may see it before the watch of the login gives up.
+        let (run, _cancel) = job(&gate(), true);
+        for host in ["r1", "r2"] {
+            let own = run.clone().for_host(host, Some("core"));
+            let mut pass = own.pass(&login(host, RIGHT));
+            pass.sending();
+            own.let_in();
+            drop(pass);
+        }
+        assert_eq!(core_of(&run), Some(ProfileOutcome::Accepted));
+
+        // After a refusal the prompt is of something else.
+        let (run, _cancel) = job(&gate(), false);
+        let own = run.clone().for_host("r1", Some("core"));
+        let mut pass = own.pass(&login("r1", "wrong"));
+        assert_eq!(pass.look(true), Look::Go);
+        pass.sending();
+        pass.refused();
+        drop(pass);
+        own.let_in();
+        let outcome = core_of(&run);
+        assert!(
+            matches!(outcome, Some(ProfileOutcome::Refused { .. })),
+            "{outcome:?}"
+        );
+    }
+
+    /// The jump host `bastion`, which logs in with the profile `core` too.
+    fn bastion(password: &str) -> StoredLogin<'_> {
+        StoredLogin {
+            jump_host: Some(("bastion", Some("core"))),
+            ..login("bastion", password)
+        }
+    }
+
+    #[test]
+    fn a_jump_host_that_accepts_a_password_does_not_hide_what_the_devices_did() {
+        for refused in [true, false] {
+            for jump_host_first in [true, false] {
+                let (run, _cancel) = job(&gate(), true);
+                let accepts = || {
+                    let mut jump = run.pass(&bastion("wrong"));
+                    jump.sending();
+                    jump.accepted(LoginMethod::Password);
+                };
+                if jump_host_first {
+                    accepts();
+                }
+                for host in ["r1", "r2"] {
+                    let own = run.clone().for_host(host, Some("core"));
+                    let mut pass = own.pass(&login(host, "wrong"));
+                    pass.sending();
+                    if refused {
+                        pass.refused();
+                    }
+                }
+                if !jump_host_first {
+                    accepts();
+                }
+                let outcome = core_of(&run);
+                let as_the_devices = match &outcome {
+                    Some(ProfileOutcome::Refused { host, .. }) => refused && host == "r1",
+                    Some(ProfileOutcome::Unanswered { hosts, .. }) => {
+                        !refused && *hosts == ["r1", "r2"]
+                    }
+                    _ => false,
+                };
+                assert!(as_the_devices, "{outcome:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_host_that_accepts_a_password_gives_the_devices_no_more_tries() {
+        let (run, _cancel) = job(&gate(), false);
+        let mut jump = run.pass(&bastion("wrong"));
+        assert_eq!(jump.look(true), Look::Go);
+        // Two devices time out before it answers.
+        jump.sending();
+        for host in ["r1", "r2"] {
+            run.pass(&login(host, "wrong")).sending();
+        }
+        jump.accepted(LoginMethod::Password);
+        let look = run.pass(&login("r3", "wrong")).look(true);
+        assert!(
+            matches!(&look, Look::Held(why) if why.hosts == ["r1", "r2"]),
+            "{look:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_that_accepts_a_password_counts_more_than_its_jump_hosts() {
+        for refused in [true, false] {
+            let (run, _cancel) = job(&gate(), true);
+            for _ in 0..2 {
+                let mut jump = run.pass(&bastion(RIGHT));
+                jump.sending();
+                if refused {
+                    jump.refused();
+                }
+            }
+            assert_ne!(core_of(&run), None);
+            let own = run.clone().for_host("r1", Some("core"));
+            let mut r1 = own.pass(&login("r1", RIGHT));
+            r1.sending();
+            r1.accepted(LoginMethod::Password);
+            assert_eq!(core_of(&run), Some(ProfileOutcome::Accepted));
+        }
+    }
+
+    #[test]
+    fn a_login_that_a_cancel_or_a_lock_broke_off_says_nothing_of_the_password() {
+        for cancelled in [true, false] {
+            let gate = gate();
+            let (cancel, cancels) = watch::channel(false);
+            let (locks, as_of) = watch::channel(0);
+            let run = gate.job(true, LockGate::new(as_of, 0)).until(cancels);
+            let r2 = run.clone().for_host("r2", Some("core"));
+            let mut before = r2.pass(&login("r2", "last month's"));
+            before.sending();
+            before.accepted(LoginMethod::KeyboardInteractive);
+            drop(before);
+
+            hangs_up(&run, "r1");
+            let mut pass = r2.pass(&login("r2", "wrong"));
+            assert_eq!(pass.look(true), Look::Go);
+            pass.sending();
+            if cancelled {
+                cancel.send_replace(true);
+            } else {
+                locks.send_replace(1);
+            }
+            drop(pass);
+            assert_eq!(core_of(&run), Some(ProfileOutcome::Accepted));
+            assert!(run.unanswered().is_empty());
+            // Nor of how the device takes one.
+            assert!(run.knows(false, "r2", 22, "admin"));
+        }
     }
 
     #[test]
