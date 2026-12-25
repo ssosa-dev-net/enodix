@@ -376,7 +376,10 @@ impl From<&Status> for TransferState {
                 reason: error.to_string(),
                 in_place_only: matches!(
                     error,
-                    TransferError::OnlyInPlace { .. } | TransferError::NoRoomForCopy { .. }
+                    TransferError::OnlyInPlace { .. }
+                        | TransferError::LinkInPlace { .. }
+                        | TransferError::NoCopyBehindLink { .. }
+                        | TransferError::NoRoomForCopy { .. }
                 ),
                 not_enough_space: match error {
                     TransferError::NotEnoughSpace { free, needed, .. } => Some(NotEnoughSpace {
@@ -1384,9 +1387,9 @@ impl FileBrowsers {
         self.send_allowing(id, local, remote, false)
     }
 
-    /// As [`Self::send`], overwriting in place a file on a device that
-    /// cannot rename (the answer to a transfer that failed with
-    /// `TransferError::OnlyInPlace`).
+    /// As [`Self::send`], overwriting a file in place (the answer to a
+    /// transfer that failed with [`TransferState::Failed`]'s
+    /// `in_place_only`).
     pub fn send_in_place(
         &self,
         id: BrowserId,

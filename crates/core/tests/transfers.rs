@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 
 use enodix_core::files::{
     Done, FileConnection, Files, Hashes, Link, Lost, Outcome, Partial, Placed, Presence,
-    ResumeError, ResumeKind, SizeCheck, Status, Transfer, TransferError, TransferWatch, Transfers,
+    ResumeError, ResumeKind, SizeCheck, Status, Transfer, TransferError, TransferId, TransferWatch,
+    Transfers,
 };
 use enodix_core::session::{Keepalive, SshTarget};
 use sha2::Digest;
+use support::links::{is_link, link_chain, linked};
 use support::scp::ScpQuirk;
 use support::sftp::SftpQuirks;
 use support::{known_hosts, TestSshServer, WAIT};
@@ -1044,7 +1046,17 @@ async fn a_file_is_still_replaced_on_a_device_that_does_not_say_what_is_a_folder
 #[cfg(unix)]
 #[tokio::test]
 async fn an_upload_to_the_name_of_a_link_to_a_folder_leaves_the_link() {
+    for follows in [true, false] {
+        folder_behind_a_link_stays(follows).await;
+    }
+}
+
+#[cfg(unix)]
+async fn folder_behind_a_link_stays(follows: bool) {
     let (server, remote) = sftp_server().await;
+    if !follows {
+        server.sftp_quirks().realpath_keeps_links();
+    }
     fs::create_dir(remote.path().join("disk")).unwrap();
     std::os::unix::fs::symlink("disk", remote.path().join("logs")).unwrap();
     let local = TempDir::new().unwrap();
@@ -1056,9 +1068,9 @@ async fn an_upload_to_the_name_of_a_link_to_a_folder_leaves_the_link() {
         matches!(
             &result,
             Outcome::Failed {
-                error: TransferError::FolderThere { .. },
+                error: TransferError::FolderThere { path },
                 partial: Partial::Nothing
-            }
+            } if path == "/logs"
         ),
         "{result:?}"
     );
@@ -1066,6 +1078,433 @@ async fn an_upload_to_the_name_of_a_link_to_a_folder_leaves_the_link() {
         fs::read_link(remote.path().join("logs")).unwrap(),
         Path::new("disk")
     );
+}
+
+/// Every name in `folder`, sorted.
+fn names_in(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// That `remote`, a [`link_chain`], still has both links, and beside them
+/// only the file they lead to, holding `bytes`.
+fn both_links_stay(remote: &TempDir, bytes: &[u8]) {
+    let etc = remote.path().join("etc");
+    assert!(is_link(&remote.path().join("link.cfg")));
+    assert!(is_link(&etc.join("current.cfg")));
+    assert_eq!(names_in(remote.path()), ["etc", "link.cfg"]);
+    assert_eq!(names_in(&etc), ["current.cfg", "run.cfg"]);
+    assert_eq!(fs::read(etc.join("run.cfg")).unwrap(), bytes);
+}
+
+/// #639: an upload used to rename its copy over the link, which left a plain
+/// file there and the linked file as it was.
+#[tokio::test]
+async fn an_upload_to_the_name_of_a_link_replaces_the_file_it_leads_to() {
+    for replaces in [false, true] {
+        let (server, remote) = sftp_server().await;
+        if !link_chain(&remote) {
+            return;
+        }
+        if replaces {
+            server.sftp_quirks().rename_replaces();
+        }
+        let local = TempDir::new().unwrap();
+        let path = local_file(&local, "link.cfg", &content(300_000));
+        let transfers = engine(&server).await;
+        let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/link.cfg"));
+        let finished = done(outcome(watch).await);
+        assert_eq!(finished.placed, Placed::Renamed);
+        assert_eq!(finished.size, SizeCheck::Checked);
+        both_links_stay(&remote, &content(300_000));
+
+        // A link whose file is gone gets it back.
+        fs::remove_file(remote.path().join("etc/run.cfg")).unwrap();
+        let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/link.cfg"));
+        assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
+        both_links_stay(&remote, &content(300_000));
+    }
+}
+
+/// #639: where the device does not say what a link leads to, the file behind
+/// it can only be written in place, which the transfer must allow.
+#[tokio::test]
+async fn a_link_the_device_does_not_follow_is_written_through_only_when_allowed() {
+    let (server, remote) = sftp_server().await;
+    if !link_chain(&remote) {
+        return;
+    }
+    server.sftp_quirks().realpath_keeps_links();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "link.cfg", &content(300_000));
+    let transfers = engine(&server).await;
+    let upload = |in_place| {
+        let upload = Transfer::upload(&path, "/link.cfg").in_place(in_place);
+        outcome(transfers.add(HOST, upload).1)
+    };
+    let link = || "/link.cfg".to_owned();
+
+    let error = TransferError::LinkInPlace { path: link() };
+    let partial = Partial::Nothing;
+    assert_eq!(upload(false).await, Outcome::Failed { error, partial });
+    both_links_stay(&remote, b"a\n");
+
+    let finished = done(upload(true).await);
+    assert_eq!(finished.placed, Placed::InPlaceThroughLink);
+    let note = finished.placed.note().unwrap();
+    assert!(note.contains("the link at that name"), "{note}");
+    both_links_stay(&remote, &content(300_000));
+
+    // With nothing behind it there is nothing to write in place.
+    fs::remove_file(remote.path().join("etc/run.cfg")).unwrap();
+    let error = TransferError::LinkToNothing { path: link() };
+    let partial = Partial::Nothing;
+    assert_eq!(upload(true).await, Outcome::Failed { error, partial });
+    assert_eq!(names_in(remote.path()), ["etc", "link.cfg"]);
+    assert!(is_link(&remote.path().join("link.cfg")));
+}
+
+/// #639: a partial file at its own name is removed, but behind a link that
+/// would remove the link.
+#[tokio::test]
+async fn a_cancelled_write_through_a_link_leaves_the_link() {
+    let (server, remote) = sftp_server().await;
+    if !link_chain(&remote) {
+        return;
+    }
+    server.sftp_quirks().realpath_keeps_links();
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "link.cfg", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    let upload = Transfer::upload(&path, "/link.cfg").in_place(true);
+    let (id, mut watch) = transfers.add(HOST, upload.keep_part(true));
+    moving(&mut watch).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    let partial = Partial::RemainsBehindLink;
+    assert_eq!(outcome(watch).await, Outcome::Cancelled { partial });
+    assert!(is_link(&remote.path().join("link.cfg")));
+    assert!(remote.path().join("etc/run.cfg").exists());
+    assert_eq!(names_in(remote.path()), ["etc", "link.cfg"]);
+}
+
+/// #639: the link is looked at again just before the copy is put in place.
+#[tokio::test]
+async fn a_link_turned_to_another_file_during_the_upload_fails_it() {
+    let (server, remote) = sftp_server().await;
+    if !link_chain(&remote) {
+        return;
+    }
+    let other = remote.path().join("etc/other.cfg");
+    fs::write(&other, "another file\n").unwrap();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "link.cfg", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let (_, mut watch) = transfers.add(HOST, Transfer::upload(&path, "/link.cfg"));
+    moving(&mut watch).await;
+    let current = remote.path().join("etc/current.cfg");
+    fs::remove_file(&current).unwrap();
+    assert!(linked("other.cfg", &current));
+    server.sftp_quirks().release();
+
+    let error = TransferError::LinkMoved {
+        path: "/link.cfg".into(),
+    };
+    let partial = Partial::RemovedFromDevice;
+    assert_eq!(outcome(watch).await, Outcome::Failed { error, partial });
+    assert_eq!(fs::read(&other).unwrap(), b"another file\n");
+    fs::remove_file(&other).unwrap();
+    both_links_stay(&remote, b"a\n");
+}
+
+/// An upload to `/link.cfg` cancelled with its part kept; the engine's id of
+/// it, and the part.
+async fn cancelled_with_a_part(
+    server: &TestSshServer,
+    transfers: &Transfers,
+    path: &Path,
+) -> (TransferId, String) {
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let upload = Transfer::upload(path, "/link.cfg").keep_part(true);
+    let (id, mut watch) = transfers.add(HOST, upload);
+    moving(&mut watch).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    transfers.cancel(id);
+    server.sftp_quirks().release();
+    match outcome(watch).await {
+        Outcome::Cancelled { partial } => (id, kept(&partial)),
+        other => panic!("not cancelled: {other:?}"),
+    }
+}
+
+/// #639: the part lies beside the file the link leads to, and goes on there.
+#[tokio::test]
+async fn a_cancelled_upload_through_a_link_goes_on_from_its_part() {
+    for turned in [None, Some(true), Some(false)] {
+        let (server, remote) = sftp_server().await;
+        if !link_chain(&remote) {
+            return;
+        }
+        let local = TempDir::new().unwrap();
+        let bytes = content(8 * MIB);
+        let path = local_file(&local, "link.cfg", &bytes);
+        let transfers = engine(&server).await;
+        let (id, part) = cancelled_with_a_part(&server, &transfers, &path).await;
+        assert!(part.starts_with("/etc/.run.cfg.part-"), "{part}");
+        assert!(transfers.check_resume(id).await.unwrap().bytes > 0);
+
+        let link = remote.path().join("link.cfg");
+        if let Some(to_another) = turned {
+            // Another file has the name since: behind the link, or itself.
+            fs::remove_file(&link).unwrap();
+            let other = if to_another { "other.cfg" } else { "link.cfg" };
+            fs::write(remote.path().join(other), "another file\n").unwrap();
+            assert!(!to_another || linked(other, &link));
+        }
+        let (_, watch) = transfers.resume(id).unwrap();
+        if turned.is_none() {
+            assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
+            both_links_stay(&remote, &bytes);
+            continue;
+        }
+        let error = TransferError::LinkMoved {
+            path: "/link.cfg".into(),
+        };
+        let partial = Partial::Kept { part };
+        assert_eq!(outcome(watch).await, Outcome::Failed { error, partial });
+        assert_eq!(is_link(&link), turned == Some(true));
+        assert_eq!(fs::read(&link).unwrap(), b"another file\n");
+    }
+}
+
+/// #639: a part made while nothing had the name does not replace a link that
+/// has it since.
+#[tokio::test]
+async fn a_part_does_not_replace_a_link_that_came_to_its_name() {
+    let (server, remote) = sftp_server().await;
+    server.sftp_quirks().realpath_keeps_links();
+    let local = TempDir::new().unwrap();
+    let path = local_file(&local, "link.cfg", &content(8 * MIB));
+    let transfers = engine(&server).await;
+    let (id, part) = cancelled_with_a_part(&server, &transfers, &path).await;
+    if !link_chain(&remote) {
+        return;
+    }
+    assert!(transfers.check_resume(id).await.unwrap().bytes > 0);
+    let (_, watch) = transfers.resume(id).unwrap();
+    let error = TransferError::LinkInPlace {
+        path: "/link.cfg".into(),
+    };
+    let partial = Partial::Kept { part };
+    assert_eq!(outcome(watch).await, Outcome::Failed { error, partial });
+    assert!(is_link(&remote.path().join("link.cfg")));
+    assert_eq!(fs::read(remote.path().join("link.cfg")).unwrap(), b"a\n");
+}
+
+/// #639: the file behind a link may be writable in a folder that is not.
+#[tokio::test]
+async fn a_file_behind_a_link_in_a_closed_folder_is_written_in_place_when_allowed() {
+    // Also once the engine knows that the device renames.
+    for renamed_before in [false, true] {
+        let (server, remote) = sftp_server().await;
+        if !link_chain(&remote) {
+            return;
+        }
+        server.sftp_quirks().close_folder("etc");
+        let local = TempDir::new().unwrap();
+        let path = local_file(&local, "link.cfg", &content(300_000));
+        let transfers = engine(&server).await;
+        if renamed_before {
+            let (_, watch) = transfers.add(HOST, Transfer::upload(&path, "/new.cfg"));
+            done(outcome(watch).await);
+            fs::remove_file(remote.path().join("new.cfg")).unwrap();
+        }
+        let upload = |in_place| {
+            let upload = Transfer::upload(&path, "/link.cfg").in_place(in_place);
+            outcome(transfers.add(HOST, upload).1)
+        };
+        let result = upload(false).await;
+        assert!(
+            matches!(
+                &result,
+                Outcome::Failed {
+                    error: TransferError::NoCopyBehindLink { path, target, .. },
+                    partial: Partial::Nothing,
+                } if path == "/link.cfg" && target == "/etc/run.cfg"
+            ),
+            "{result:?}"
+        );
+        both_links_stay(&remote, b"a\n");
+        let finished = done(upload(true).await);
+        assert_eq!(finished.placed, Placed::InPlaceThroughLink);
+        both_links_stay(&remote, &content(300_000));
+    }
+}
+
+/// #639: `foo.service -> /dev/null` is how systemd turns a unit off.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upload_does_not_replace_a_pipe_behind_a_link() {
+    use std::os::unix::fs::FileTypeExt;
+    for follows in [true, false] {
+        let (server, remote) = sftp_server().await;
+        let pipe = remote.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        assert!(linked("pipe", &remote.path().join("link.cfg")));
+        if !follows {
+            server.sftp_quirks().realpath_keeps_links();
+        }
+        let local = TempDir::new().unwrap();
+        let path = local_file(&local, "link.cfg", &content(300_000));
+        let transfers = engine(&server).await;
+        let upload = Transfer::upload(&path, "/link.cfg").in_place(true);
+        let (_, watch) = transfers.add(HOST, upload);
+        let error = TransferError::LinkToNoFile {
+            path: "/link.cfg".into(),
+        };
+        let partial = Partial::Nothing;
+        assert_eq!(outcome(watch).await, Outcome::Failed { error, partial });
+        assert_eq!(names_in(remote.path()), ["link.cfg", "pipe"]);
+        assert!(fs::metadata(&pipe).unwrap().file_type().is_fifo());
+    }
+}
+
+/// #639: a link and the file it leads to are two names of one file, and
+/// uploads to both at once must not take each other's file away.
+#[tokio::test]
+async fn uploads_to_a_link_and_to_its_file_at_once_both_succeed() {
+    for follows in [true, false] {
+        let (server, remote) = sftp_server().await;
+        if !link_chain(&remote) {
+            return;
+        }
+        if !follows {
+            server.sftp_quirks().realpath_keeps_links();
+        }
+        let run = remote.path().join("etc/run.cfg");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Where the link is written in place, its size may be looked at
+        // once the other file is there: only the same size goes then.
+        let local = TempDir::new().unwrap();
+        let sizes = [2_000, if follows { 3_000 } else { 2_000 }];
+        let to_link = local_file(&local, "a", &content(sizes[0]));
+        let to_file = local_file(&local, "b", &content(sizes[1]));
+        let transfers = engine(&server).await;
+        let watches: Vec<_> = (0..60)
+            .map(|n| {
+                let upload = match n % 2 {
+                    0 => Transfer::upload(&to_link, "/link.cfg").in_place(!follows),
+                    _ => Transfer::upload(&to_file, "/etc/run.cfg"),
+                };
+                transfers.add(HOST, upload).1
+            })
+            .collect();
+        for watch in watches {
+            done(outcome(watch).await);
+        }
+        let size = fs::metadata(&run).unwrap().len() as usize;
+        assert!(sizes.contains(&size), "{size}");
+        both_links_stay(&remote, &content(size));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&run).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a private file stays private");
+        }
+    }
+}
+
+/// #639: only uploads through a link are put in place alone. A request the
+/// device never answers holds up no upload that goes through none.
+#[tokio::test]
+async fn an_upload_that_is_stuck_at_its_end_holds_up_no_other() {
+    let (server, remote) = sftp_server().await;
+    fs::write(remote.path().join("a.cfg"), "old").unwrap();
+    let local = TempDir::new().unwrap();
+    let stuck = local_file(&local, "a.cfg", &content(8 * MIB));
+    let other = local_file(&local, "b.cfg", &content(300_000));
+    let transfers = engine(&server).await;
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let (_, mut first) = transfers.add(HOST, Transfer::upload(&stuck, "/a.cfg"));
+    moving(&mut first).await;
+    // The rename over the old file fails, and what is there is asked then.
+    server.sftp_quirks().never_answer("a.cfg");
+    server.sftp_quirks().release();
+    let part_is_whole = || part_size(remote.path(), ".a.cfg.part-") == Some(8 * MIB as u64);
+    until("the first is not whole", part_is_whole).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let (_, watch) = transfers.add(HOST, Transfer::upload(&other, "/b.cfg"));
+    assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
+    assert!(matches!(first.status(), Status::Running { .. }));
+}
+
+/// #639: a copy that waits while an upload through a link is put in place is
+/// whole, and is kept when the connection is lost meanwhile.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_that_waits_for_its_place_is_kept_when_the_connection_is_lost() {
+    use std::io::Write;
+    let (server, remote) = sftp_server().await;
+    assert!(link_chain(&remote));
+    let local = TempDir::new().unwrap();
+    let to_link = local_file(&local, "link.cfg", &content(8 * MIB));
+    // Read from a pipe, the copy ends when the test says so.
+    let pipe = local.path().join("b.cfg");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let transfers = engine(&server).await;
+    let upload = Transfer::upload(&pipe, "/b.cfg").keep_part(true);
+    let (_, mut waits) = transfers.add(HOST, upload);
+    let opening = tokio::task::spawn_blocking(move || fs::File::options().write(true).open(pipe));
+    let mut source = opening.await.unwrap().unwrap();
+    source.write_all(&content(1_000)).unwrap();
+    moving(&mut waits).await;
+
+    server.sftp_quirks().hold_from(2 * MIB as u64);
+    let (_, mut first) = transfers.add(HOST, Transfer::upload(&to_link, "/link.cfg"));
+    moving(&mut first).await;
+    // Where the link leads is asked again just before the file is put in
+    // place, and never answered.
+    server.sftp_quirks().never_answer("run.cfg");
+    server.sftp_quirks().release();
+    let etc = remote.path().join("etc");
+    let part_is_whole = || part_size(&etc, ".run.cfg.part-") == Some(8 * MIB as u64);
+    until("the first is not whole", part_is_whole).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    drop(source);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let status = waits.status();
+    assert!(matches!(status, Status::Running { .. }), "{status:?}");
+    server.cut_connections().await;
+    match outcome(waits).await {
+        Outcome::Failed {
+            error: TransferError::Lost(_),
+            partial,
+        } => assert!(kept(&partial).starts_with("/.b.cfg.part-")),
+        other => panic!("not lost: {other:?}"),
+    }
+    assert_eq!(part_size(remote.path(), ".b.cfg.part-"), Some(1_000));
+}
+
+/// The size of the file in `folder` whose name starts with `prefix`.
+fn part_size(folder: &Path, prefix: &str) -> Option<u64> {
+    let name = names_in(folder)
+        .into_iter()
+        .find(|name| name.starts_with(prefix))?;
+    fs::metadata(folder.join(name)).ok().map(|part| part.len())
 }
 
 /// What is on the device after an upload over "the old image", with the

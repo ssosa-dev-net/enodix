@@ -480,8 +480,9 @@ export type TransferState =
       reason: string;
       hint: string | null;
       partial: string;
-      /** The device cannot rename, so the file could only be overwritten
-       * in place, which was not allowed: `sendFileInPlace` allows it (#168). */
+      /** The file could only be overwritten in place (the device cannot
+       * rename, or it is behind a link, #639), which was not allowed:
+       * `sendFileInPlace` allows it (#168). */
       inPlaceOnly: boolean;
       /** An upload the device said it has no room for, before a byte was
        * sent: `sendFileAnyway` sends it (#167). */
