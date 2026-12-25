@@ -60,6 +60,16 @@ export function covered(element: Element): boolean {
   return newest !== undefined && !newest.node.contains(element);
 }
 
+/** Focuses `element` of a card, a question or a view in a pane, unless a dialog
+ * lies over it: it may come by itself (a device asks for a login) or late,
+ * while the user types in that dialog, a master password say. */
+export function focusUncovered(
+  element: HTMLElement | null | undefined,
+  options?: FocusOptions,
+) {
+  if (element && !covered(element)) element.focus(options);
+}
+
 /** For a dialog or question over the window; `onescape` is what Escape does.
  * null: it is not over the window this time, and nothing is done. */
 export const overWindow: Action<HTMLElement, (() => void) | null> = (

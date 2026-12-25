@@ -98,6 +98,7 @@
   } from "./terminalInput";
   import { unserializedModes } from "./handover";
   import { giveKeys } from "./keys";
+  import { anyOver } from "./overWindow";
   import { typedLetter } from "./keyBindings";
   import { applicationKeypadKey } from "./keypad";
   import { scrollbackText } from "./scrollbackText";
@@ -676,7 +677,8 @@
       stepsRun = null;
       return String(reason);
     }
-    xterm?.focus();
+    // A dialog opened meanwhile keeps the keyboard.
+    if (!anyOver()) xterm?.focus();
     return null;
   }
 
@@ -771,7 +773,7 @@
       return String(reason);
     }
     transferAsk = null;
-    xterm?.focus();
+    if (!anyOver()) xterm?.focus();
     return null;
   }
 

@@ -11,6 +11,9 @@ Fixed
 - A login form that appears late, when the keyboard is already in a dialog or
   a field, leaves it there. The rest of a master password could be typed
   into it [628].
+- A question in a terminal that comes while a dialog is open, such as a
+  device's login or a host key, leaves the keyboard to the dialog. The rest of
+  a master password could go to the device [628].
 - A session that opens while a question is on screen leaves the keyboard to
   the question. **Delete folder**, and the question before many hosts are opened
   at once, start on Cancel if you clicked or typed elsewhere before they

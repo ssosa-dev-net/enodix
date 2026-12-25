@@ -6,6 +6,7 @@
     type ShownControlLine,
     type GuardedLine,
   } from "./paste";
+  import { focusUncovered } from "./overWindow";
   import type { Environment } from "./workspace";
 
   /** A session of the multi-send group the paste goes to. */
@@ -82,10 +83,9 @@
   // production host, or with a line that takes a device down, Enter by
   // reflex cancels.
   onMount(() =>
-    (environment === "production" || guarded.length > 0
-      ? cancel
-      : send
-    ).focus(),
+    focusUncovered(
+      environment === "production" || guarded.length > 0 ? cancel : send,
+    ),
   );
 
   function onkeydown(event: KeyboardEvent) {

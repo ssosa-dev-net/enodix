@@ -5,7 +5,7 @@
   // password goes to the core for one call and is not kept here.
   import { onMount, tick } from "svelte";
   import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
-  import { covered, overWindow } from "./overWindow";
+  import { focusUncovered, overWindow } from "./overWindow";
   import { unlockVault, vaultFailure } from "./vault";
 
   interface Props {
@@ -26,7 +26,7 @@
   let busy = $state(false);
   let input: HTMLInputElement | undefined;
 
-  onMount(() => input?.focus());
+  onMount(() => focusUncovered(input));
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -44,7 +44,7 @@
     }
     // The field, off meanwhile, has lost the keyboard.
     await tick();
-    if (input && !covered(input)) input.focus();
+    focusUncovered(input);
   }
 
   function onkeydown(event: KeyboardEvent) {

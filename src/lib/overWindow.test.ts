@@ -1,14 +1,26 @@
 // Dialogs and questions over the window (#628): they take the keyboard as
 // they open, whatever has it, and give it back as they close.
 
-import { createRawSnippet, flushSync, mount, unmount } from "svelte";
+import {
+  createRawSnippet,
+  flushSync,
+  mount,
+  unmount,
+  type Component,
+} from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { reactiveProps } from "../test/reactive.svelte";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
+import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+import { CARD_HOLD_MS } from "./cardHold.svelte";
 import ConfirmQuit from "./ConfirmQuit.svelte";
 import Dialog from "./Dialog.svelte";
+import HostKeyCheck from "./HostKeyCheck.svelte";
 import type { DialogField, DialogRequest } from "./inventory.svelte";
 import { askForKeys, giveKeys, keyMark } from "./keys";
+import LoginQuestions from "./LoginQuestions.svelte";
+import LogTicketQuestion from "./LogTicketQuestion.svelte";
+import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
 import ServerDialog from "./ServerDialog.svelte";
 import type { ServerMarker } from "./serve";
 import TftpPanel from "./TftpPanel.svelte";
@@ -371,4 +383,87 @@ test("the panel keeps the keyboard once the server was stopped", () => {
   flushSync();
 
   expect(focused().dataset.dialog).toBe("tftp");
+});
+
+const DEVICE = { id: 1, name: "r1", host: "192.0.2.7", port: 22 };
+/** What a session in a pane asks by itself, or late. */
+const CARDS: [string, Component<any>, Record<string, unknown>][] = [
+  [
+    "a device's login question",
+    LoginQuestions,
+    {
+      prompt: {
+        id: 1,
+        name: "",
+        instructions: "",
+        questions: [{ text: "Password: ", echo: false }],
+        device: { host: "192.0.2.7", jumpHost: null },
+      },
+    },
+  ],
+  ["the locked vault", VaultUnlockCard, { reason: "r1 needs its login" }],
+  [
+    "a host key",
+    HostKeyCheck,
+    {
+      question: {
+        ...DEVICE,
+        key: { algorithm: "ssh-rsa", fingerprint: "SHA256:abc" },
+        stored: [],
+        certificate: null,
+        moved: null,
+      },
+    },
+  ],
+  ["agent forwarding", AgentForwardingCheck, { question: DEVICE }],
+  [
+    "a remote forward",
+    RemoteForwardCheck,
+    {
+      question: {
+        ...DEVICE,
+        forward: "web",
+        spec: "R 8080:127.0.0.1:3000",
+        kind: "remote",
+        listenAddress: "127.0.0.1",
+        listenPort: 8080,
+        listenLoopback: true,
+        toHost: "127.0.0.1",
+        toAddresses: ["127.0.0.1"],
+        toPort: 3000,
+        toLoopback: true,
+      },
+    },
+  ],
+  ["a ticket for the log", LogTicketQuestion, {}],
+];
+
+test("what a session asks by itself leaves the keyboard to a dialog", async () => {
+  const ask = ([, card, props]: (typeof CARDS)[number]) => {
+    const target = document.body.appendChild(document.createElement("div"));
+    shown.push(mount(card, { target, props: { ready: true, ...props } }));
+    flushSync();
+    return target;
+  };
+  const over = mount(UnlockVault, {
+    target: document.body,
+    props: { name: "app", onunlocked() {}, onstartedover() {} },
+  });
+  flushSync();
+  // Someone types the master password as a pane connects.
+  const field = focused();
+  expect(field.getAttribute("type")).toBe("password");
+  for (const card of CARDS) {
+    ask(card);
+    expect(focused(), card[0]).toBe(field);
+  }
+  // Some take it only once they can be answered (#350).
+  await new Promise((done) => setTimeout(done, CARD_HOLD_MS + 50));
+  flushSync();
+  await settle();
+  expect(focused()).toBe(field);
+
+  await unmount(over);
+  await settle();
+  expect(ask(CARDS[0]).contains(focused())).toBe(true);
 });
