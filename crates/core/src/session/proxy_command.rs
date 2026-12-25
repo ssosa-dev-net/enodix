@@ -36,7 +36,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
@@ -47,6 +47,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 
 use crate::approvals::Approvals;
 pub use crate::approvals::{ArgumentFile, ProxyCommandKey};
+use crate::policy::{self, ProxyCommands};
 
 use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, OpenError, ProxyFailure, QuestionId};
 
@@ -466,25 +467,31 @@ pub(crate) fn leads_inside(value: &OsStr, refused: &[PathBuf]) -> bool {
 /// followed and `..` resolved: its real path when it exists, else its
 /// deepest existing folder's real path with the rest put back (so a file
 /// not made yet is placed where it would be).
-fn real_path(path: &Path, base: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path, base: &Path) -> PathBuf {
     let absolute = base.join(path);
     if let Ok(real) = std::fs::canonicalize(&absolute) {
         return real;
     }
-    let mut rest = Vec::new();
-    let mut at = absolute.as_path();
-    while let Some(parent) = at.parent() {
-        if let Some(name) = at.file_name() {
-            rest.push(name.to_owned());
-        }
-        if let Ok(real) = std::fs::canonicalize(parent) {
-            let mut real = real;
-            for name in rest.iter().rev() {
-                real.push(name);
+    for known in absolute.ancestors().skip(1) {
+        let Ok(mut real) = std::fs::canonicalize(known) else {
+            continue;
+        };
+        let mut back = false;
+        for part in absolute.components().skip(known.components().count()) {
+            match part {
+                Component::ParentDir => {
+                    real.pop();
+                    back = true;
+                }
+                Component::CurDir => {}
+                part => real.push(part),
             }
-            return real;
+            // Behind a `..` there may be folders again, and links.
+            if let (true, Ok(followed)) = (back, std::fs::canonicalize(&real)) {
+                real = followed;
+            }
         }
-        at = parent;
+        return real;
     }
     absolute
 }
@@ -1296,6 +1303,13 @@ pub(crate) async fn open(
         proxy: super::Proxy::Command(command.clone()).to_string(),
         failure,
     };
+    let allowed = || {
+        policy::in_force()
+            .proxy_commands()
+            .map_err(|why| failed(ProxyFailure::NotAllowed(why)))
+    };
+    // Nobody is asked about a command that will not run.
+    allowed()?;
     let spec = &command.spec;
     // From the text alone first: nothing is opened for a command refused
     // so (a network path would send this user's login to its server).
@@ -1410,7 +1424,7 @@ pub(crate) async fn open(
             key.program
         ))));
     }
-    let mut stream = start(&program, &argv, &folder)
+    let mut stream = start(&program, &argv, &folder, allowed()?)
         .await
         .map_err(|reason| failed(ProxyFailure::CommandNotStarted(reason)))?;
     stream.key = Some(key);
@@ -1447,7 +1461,12 @@ pub(crate) async fn open(
 
 /// Starts `program` with `argv` in `folder` ([`working_folder`]), its
 /// three streams piped (see the module).
-async fn start(program: &Path, argv: &[String], folder: &Path) -> Result<CommandStream, String> {
+async fn start(
+    program: &Path,
+    argv: &[String],
+    folder: &Path,
+    _allowed: ProxyCommands,
+) -> Result<CommandStream, String> {
     let program = program.to_path_buf();
     let argv = argv.to_vec();
     let folder = folder.to_path_buf();

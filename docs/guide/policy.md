@@ -18,6 +18,10 @@ port_forwards: forbidden
 script_tunnels: forbidden
 temporary_servers: forbidden
 shared_jump_login_minutes: 60 # or: shared_jump_logins: forbidden
+script_jobs: forbidden
+proxy_commands: forbidden
+workspace_folders:
+  - /srv/network # on Windows: C:\Network
 ```
 
 ## What a policy can and cannot hold
@@ -34,7 +38,7 @@ boundary:
 
 | Way round                                                                                                      | Why the policy cannot stop it                                                                                                                                                                 |
 | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself (see [Python scripts](#python-scripts)).                                                                                               |
+| Another program: `ssh`, PuTTY, a local shell tab, a Python script                                              | enodix has no say over other programs. A script job runs as the user and can connect by itself (see [Python scripts](#python-scripts)); `script_jobs: forbidden` ends those jobs.                                                                                               |
 | An older enodix                                                                                                | Versions before this one do not know about policies.                                                                                                                                          |
 | A changed enodix                                                                                               | The source is public. The Windows installer installs for one user and needs no administrator, and there is a portable zip and an AppImage, so users can replace the program they run.         |
 | A debugger, or a program that starts enodix with fewer rights than the user has, so that it cannot read the file | The program runs as the user, who can change it while it runs.                                                                                                                                 |
@@ -127,6 +131,9 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | `temporary_servers` | `forbidden`, `allowed` | The temporary [TFTP](files.md#a-tftp-server-for-devices-that-fetch-files), [SFTP](files.md#an-sftp-server-for-devices-that-fetch-files) and [FTP](files.md#an-ftp-server-for-old-devices) servers do not start. | Files copied over a session or in the Files tab, which open no port on the computer. |
 | `shared_jump_logins` | `forbidden`, `allowed` | Every session, Files tab, job host and tunnel logs in to its jump hosts itself ([Shared connections to jump hosts](sessions.md#shared-connections-to-jump-hosts)). | A login that needs nobody to answer, such as one with a stored password: it is only made more often. |
 | `shared_jump_login_minutes` | A number of minutes from 1 to 720, such as `60`; `allowed` | A login to a jump host serves new sessions for so many minutes, counted from the login, instead of 12 hours. The next session after that logs in again. | Sessions that are open, and the hosts of a job that runs: they go on over the connection they have. |
+| `script_jobs` | `forbidden`, `allowed` | No [job runs a Python script](jobs.md#python-scripts-as-jobs) of a workspace. | **Fill in from devices**, which runs a part of enodix's own package and no file of the workspace. A script that a user starts in a shell. |
+| `proxy_commands` | `forbidden`, `allowed` | enodix starts no [proxy command](sessions.md#proxy-commands), for sessions, files, jobs, forwards and tunnels, not even one the user approved before. A host behind one is not reached, and never connected to directly instead. | SOCKS5 and HTTP proxies and jump hosts, which start no program. The clients of [secret managers](credentials.md) and the local shells, which the user chooses and not a workspace. |
+| `workspace_folders` | A full path, such as `/srv/network` or `C:\Network`, or a list of them; `allowed` | A workspace is opened or made only in one of these folders or in a folder below one: in the window, in `enodix-cli`, by a schedule and in the Python bridge ([What a workspace may do](#what-a-workspace-may-do)). | Who can write in those folders. A workspace that is open when the rule comes: it stays open until it is closed. |
 
 `allowed` leaves the setting to the user, the same as leaving the line out. The
 three about logs work alone or together: a folder or a server alone does not
@@ -255,6 +262,41 @@ user's keys, a port that leads past a firewall, a server that nobody runs.
   `script_tunnels` is `forbidden`: the host is listed as refused, with the reason,
   and the Python bridge never goes round the jump host or the proxy by itself.
 
+### What a workspace may do
+
+A workspace is often written by somebody else, in a shared repository. It can
+name a script for a job and a program that carries a connection. enodix asks the
+user before it starts such a program, and these rules take the question away.
+
+**The folders workspaces are opened from** are a list, or one path:
+
+```yaml
+workspace_folders:
+  - C:\Network
+  - \\files\network\workspaces
+```
+
+- Everything below a folder counts too. Links and mapped drives are followed
+  first, so a link inside `C:\Network` that leads to another folder does not open
+  that one, and `N:\workspaces` opens where `N:` is that share. On Windows, upper
+  and lower case are the same.
+- Write a share as the users open it. `\\files` and `\\files.example.com` are two
+  names, even if they are one server: list both if both are in use.
+- The rule is as good as the rights on the folders. Where every user can write,
+  any workspace can be put there.
+- `~` and variables such as `%USERPROFILE%` are not known: a user could give them
+  another meaning. `C:\Users` allows workspaces in the users' own folders.
+- A path in the list that is no full one is left out, and a notice says so; the
+  others count. When none is left, the setting is not applied.
+
+A user who opens another folder is told which ones are allowed, and so is one
+whose last workspace is not in one of them when enodix starts. The list of known
+workspaces stays as it is.
+
+A schedule for a workspace elsewhere runs nothing. As the workspace is not
+opened, no run is kept either: the computer's own scheduler shows that the task
+ended with an error.
+
 ### Python scripts
 
 Where `legacy_crypto` is `forbidden`, the enodix package for Python tells
@@ -294,8 +336,10 @@ A rule holds from the next connection. Sessions, transfers and jobs that are
 already connected go on, and a session that is open keeps the log it has. A new
 syslog server gets the logs from then on, those of open sessions too. An open
 session hands out the agent no more, and open port forwards and tunnels take no
-more connections, once a rule forbids them; a temporary server stops. When a
-rule about the log folder goes, a tab that logs in the policy's folder goes on
+more connections, once a rule forbids them; a temporary server stops. An open
+workspace stays open and can be worked in.
+
+When a rule about the log folder goes, a tab that logs in the policy's folder goes on
 there, also when it reconnects; one that is opened anew uses the user's folder.
 
 To end the policy, remove its folder and not only the file. While the folder is
@@ -315,6 +359,10 @@ there without a file, enodix looks twice each time it starts, and every
 - The port forwards of a host or a folder can still be changed, as the workspace's
   files are shared, with a note that none of them opens on this computer. The
   panels of the temporary servers say that they are not allowed.
+- A proxy command can still be changed in the same way, with a note that it does
+  not run on this computer. A job that runs a script says that it is not allowed,
+  and does not start.
+- Where workspaces are chosen, the window says which folders are allowed.
 - Where the vault is required and off, a card in a corner of the window asks for
   it, and the Credentials view and the form of a login say why nothing is used or
   saved. Where it is on, **Turn off the vault…** is gone.
@@ -342,6 +390,7 @@ not mention.
 | A setting this version does not know                                               | It is listed as not applied, with no notice: it may be meant for a later version. Check for typing errors with `enodix-cli policy check`.                                                              |
 | A word a setting cannot have                                                       | It counts as `forbidden`, for `session_logs`, `vault` and `vault_lock_with_computer` as `required`. The others apply as written.                                           |
 | A `log_folder` that is no full path on this computer, or a `log_syslog` that is no server | That setting is not applied: logs go where the user chose. The others apply as written.                                                                                                       |
+| A path in `workspace_folders` that is no full one | It is left out, and the rest of the list applies. When none is left, that setting is not applied: workspaces open from anywhere. |
 | A number of minutes that is none, or too large                       | That setting is not applied: the user's own holds. The others apply as written.                                                                                                                      |
 | A tab, a missing quote, or another mistake that makes the file invalid YAML         | Each line that begins with a known setting is read by itself, and what can be read applies.                                                                                                          |
 | Others can change the file                                                         | Its rules apply.                                                                                                                                                                                     |

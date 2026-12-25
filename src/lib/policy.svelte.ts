@@ -22,7 +22,10 @@ export type PolicySetting =
   | "script_tunnels"
   | "temporary_servers"
   | "shared_jump_logins"
-  | "shared_jump_login_minutes";
+  | "shared_jump_login_minutes"
+  | "script_jobs"
+  | "proxy_commands"
+  | "workspace_folders";
 /** `set`: a value counts, which stands beside it. */
 export type PolicyRule = "forbidden" | "required" | "set";
 
@@ -51,6 +54,8 @@ export interface PolicyReport {
     rule: PolicyRule;
     /** What it is set to; only with the rule `set`. */
     value?: string;
+    /** The same for a setting that takes a list. */
+    values?: string[];
     explanation: string;
   }[];
   /** What stands in the file and does not count as written. */
@@ -160,5 +165,15 @@ export function policyRule(setting: PolicySetting): PolicyRule | null {
   return (
     policy.view?.report.settings.find((each) => each.setting === setting)
       ?.rule ?? null
+  );
+}
+
+/** The only folders workspaces may be opened from (and those below them);
+ * null where the policy names none. */
+export function workspaceFolders(): string[] | null {
+  return (
+    policy.view?.report.settings.find(
+      (each) => each.setting === "workspace_folders",
+    )?.values ?? null
   );
 }

@@ -836,7 +836,7 @@ why. A setting this version does not know is listed, but is no reason for a 1.
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
 is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
 and `rule`, and with `value` where the rule is `set`: the folder, the server or
-the minutes, as text),
+the minutes, as text; `workspace_folders` has `values` instead, a list),
 `not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
 `also_changeable_by`, with `"format": 1`.
 
@@ -851,6 +851,11 @@ status stay the same.
 Where the policy requires the vault and it is off, no saved login is given out,
 used or saved, and the command says so. The vault is turned on in the app
 ([The vault](policy.md#the-vault)).
+
+Where the policy says which folders workspaces are opened from, a command given
+another one ends with an error that names them. No proxy command is started
+where the policy forbids them: a host behind one is refused
+([What a workspace may do](policy.md#what-a-workspace-may-do)).
 
 ## The environment it reads
 

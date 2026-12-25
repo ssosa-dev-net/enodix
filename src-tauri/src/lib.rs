@@ -635,7 +635,7 @@ impl Shell {
     /// meanwhile is dropped, and loaded again if that edit did not read the
     /// changes noted (`Workspace::awaits_reload`).
     fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
-        let mut revision = {
+        let (mut revision, opened) = {
             let mut guard = self.hold_workspace();
             // Asked before it is taken to be changed, which copies it: this
             // runs after each of the app's own saves.
@@ -649,10 +649,10 @@ impl Shell {
                 return;
             };
             workspace.expect_reload();
-            workspace.revision()
+            (workspace.revision(), workspace.opened_root())
         };
         let (mut guard, fresh) = loop {
-            let fresh = Workspace::open(root);
+            let fresh = Workspace::load_again(opened.clone());
             let guard = self.hold_workspace();
             let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
                 return;

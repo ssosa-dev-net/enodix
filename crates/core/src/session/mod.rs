@@ -142,8 +142,8 @@ pub use proxy::{
     Proxy, ProxyAddress, ProxyFailure, ProxyKind, ProxyLogin, ProxyRoute, ProxySetting, PROXY_RULE,
 };
 pub(crate) use proxy_command::{
-    app_folder, inside, is_program, leads_inside, refuse_program, refuse_program_text, search_path,
-    working_folder,
+    app_folder, inside, is_program, leads_inside, real_path, refuse_program, refuse_program_text,
+    search_path, working_folder,
 };
 pub use proxy_command::{
     resolve_program, ProxyCommand, ProxyCommandKey, ProxyCommandQuestion, ProxyCommandSpec,

@@ -149,6 +149,10 @@
   );
   /** Why a script cannot run now (no usable Python), with how to fix it. */
   const scriptOff = $derived(usesPython ? pythonOff() : null);
+  /** The policy lets no script of the workspace run (#176). */
+  const notAllowed = $derived(
+    scripting && policyRule("script_jobs") === "forbidden",
+  );
   // The interpreter may have changed since the app started.
   if (usesPython) void refreshPython();
   if (scripting) {
@@ -474,6 +478,7 @@
       parallelValid &&
       timesValid &&
       scriptOff === null &&
+      !notAllowed &&
       (plan.production.length === 0 || productionConfirmed) &&
       (!guarding || guardedConfirmed),
   );
@@ -545,7 +550,14 @@
               : `Run a snippet on ${label}`}
   </h2>
 
-  {#if scriptOff !== null && step !== "running"}
+  {#if notAllowed && step !== "running"}
+    <div class="python-off" role="status" data-held="script_jobs">
+      <p>
+        Your organisation does not allow jobs that run a script of the
+        workspace.
+      </p>
+    </div>
+  {:else if scriptOff !== null && step !== "running"}
     <div class="python-off" role="status" data-job-python-off>
       <p>{python.busy ? "Checking the Python interpreter…" : scriptOff}</p>
       <button

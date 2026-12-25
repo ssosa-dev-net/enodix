@@ -1,4 +1,4 @@
-//! The policy file's text: one `key: word` per line.
+//! The policy file's text: one `key: word` per line, or a key and a list.
 //!
 //! A mistake costs as little as possible. An unknown key is named and
 //! nothing else happens; a wrong value counts for its own key only; and in
@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_norway::Value;
 
-use super::settings::{Rule, Setting};
+use super::settings::{Rule, Setting, Takes};
 use crate::workspace::depth;
 
 /// A policy file larger than this is refused.
@@ -111,12 +111,13 @@ impl Contents {
         line: Option<usize>,
         rule: Result<Option<Rule>, WrongValue>,
     ) {
-        let rule = rule.unwrap_or_else(|WrongValue(what)| {
-            let instead = setting.when_wrong();
-            let counts = match &instead {
-                Some(rule) => format!("counts as \"{}\"", rule.written()),
-                None => "not applied".into(),
+        let rule = rule.unwrap_or_else(|WrongValue { what, rest }| {
+            let counts = match (&rest, setting.when_wrong()) {
+                (Some(_), _) => "the rest of the list counts".into(),
+                (None, Some(rule)) => format!("counts as \"{}\"", rule.written()),
+                (None, None) => "not applied".into(),
             };
+            let instead = rest.or_else(|| setting.when_wrong());
             self.mistakes.push(Mistake {
                 kind: MistakeKind::WrongValue,
                 key: Some(setting.file_key().into()),
@@ -131,27 +132,64 @@ impl Contents {
     }
 }
 
-/// What is wrong with a value.
-struct WrongValue(String);
+/// What is wrong with a value, and what is left of a list without it.
+struct WrongValue {
+    what: String,
+    rest: Option<Rule>,
+}
+
+impl From<String> for WrongValue {
+    fn from(what: String) -> Self {
+        Self { what, rest: None }
+    }
+}
 
 fn rule_in(setting: Setting, value: &Value) -> Result<Option<Rule>, WrongValue> {
     let wrong = |words: String| {
-        WrongValue(match value {
+        WrongValue::from(match value {
             Value::Null => format!("has no value (it can be: {words})"),
             _ => format!("cannot be \"{}\" (it can be: {words})", cut(&shown(value))),
         })
     };
     match value {
+        Value::Sequence(items) if setting.takes() == Takes::Folders && !items.is_empty() => {
+            rule_of_list(setting, items)
+        }
         // A path in double quotes: YAML makes a tab of the `\t` in "D:\temp",
         // and another line of the `\L` in "D:\Logs".
-        Value::String(word) if word.trim().contains(is_unseen) => Err(WrongValue(
+        Value::String(word) if word.trim().contains(is_unseen) => Err(WrongValue::from(
             "has a character in it that cannot be seen; write it without double quotes, in \
              which \\ has a meaning of its own"
-                .into(),
+                .to_owned(),
         )),
         Value::String(word) => setting.rule_of(word).map_err(wrong),
         Value::Number(number) => setting.rule_of(&number.to_string()).map_err(wrong),
         _ => Err(wrong(setting.rule_of("").err().unwrap_or_default())),
+    }
+}
+
+/// The rule of a list: all of its values that mean something, and what is
+/// wrong with the first one that means nothing.
+fn rule_of_list(setting: Setting, items: &[Value]) -> Result<Option<Rule>, WrongValue> {
+    let mut values: Vec<String> = Vec::new();
+    let mut wrong = None;
+    for item in items {
+        match rule_in(setting, item) {
+            Ok(Some(Rule::SetTo(more))) => values.extend(more),
+            // "allowed" beside values says nothing.
+            Ok(_) => {
+                wrong = wrong.or(Some(format!(
+                    "cannot have \"{}\" in its list",
+                    cut(&shown(item))
+                )))
+            }
+            Err(WrongValue { what, .. }) => wrong = wrong.or(Some(what)),
+        }
+    }
+    let rest = (!values.is_empty()).then_some(Rule::SetTo(values));
+    match wrong {
+        Some(what) => Err(WrongValue { what, rest }),
+        None => Ok(rest),
     }
 }
 
@@ -175,22 +213,22 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
     for &setting in Setting::ALL {
         let mut found = text.lines().enumerate().filter_map(|(index, line)| {
             let (key, value) = key_and_rest(line)?;
-            (key == setting.file_key()).then_some((index + 1, value))
+            let value = || rule_of_line(setting, value, text.lines().skip(index + 1));
+            (key == setting.file_key()).then(|| (index + 1, value()))
         });
-        let Some((line, value)) = found.next() else {
+        let Some((line, rule)) = found.next() else {
             continue;
         };
-        let rule = rule_of_line(setting, value);
         // Given twice: which one was meant is not to be guessed.
-        let contradicted = found.find(|(_, other)| match (&rule, rule_of_line(setting, other)) {
-            (Ok(one), Ok(other)) => *one != other,
+        let contradicted = found.find(|(_, other)| match (&rule, other) {
+            (Ok(one), Ok(other)) => one != other,
             _ => false,
         });
         match contradicted {
             Some((again, _)) => contents.take(
                 setting,
                 Some(again),
-                Err(WrongValue(format!("is on line {line} already"))),
+                Err(format!("is on line {line} already").into()),
             ),
             None => contents.take(setting, Some(line), rule),
         }
@@ -198,7 +236,31 @@ fn line_by_line(text: &str, line: Option<usize>, what: String) -> Contents {
     contents
 }
 
-fn rule_of_line(setting: Setting, value: &str) -> Result<Option<Rule>, WrongValue> {
+/// `value` is what follows the key; `below` the lines after it, which hold
+/// its list if it has one.
+fn rule_of_line<'a>(
+    setting: Setting,
+    value: &str,
+    below: impl Iterator<Item = &'a str>,
+) -> Result<Option<Rule>, WrongValue> {
+    match value_of_line(value) {
+        Value::Null if setting.takes() == Takes::Folders => {
+            let items = below
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map_while(|line| line.strip_prefix('-'))
+                .map(value_of_line)
+                .collect::<Vec<_>>();
+            match items.is_empty() {
+                true => rule_in(setting, &Value::Null),
+                false => rule_in(setting, &Value::Sequence(items)),
+            }
+        }
+        value => rule_in(setting, &value),
+    }
+}
+
+fn value_of_line(value: &str) -> Value {
     // A comment needs a space before it.
     let value = match value.find(" #").or_else(|| value.find("\t#")) {
         Some(comment) => &value[..comment],
@@ -209,11 +271,10 @@ fn rule_of_line(setting: Setting, value: &str) -> Result<Option<Rule>, WrongValu
         .into_iter()
         .find_map(|quote| value.strip_prefix(quote)?.strip_suffix(quote))
         .unwrap_or(value);
-    let value = match word {
+    match word {
         "" => Value::Null,
         word => Value::String(word.into()),
-    };
-    rule_in(setting, &value)
+    }
 }
 
 /// The key a line starts with (quotes taken off) and what follows its

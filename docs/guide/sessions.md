@@ -1587,6 +1587,10 @@ for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 must not start an argument with `-`; any other is refused rather than
 passed on.
 
+Your organisation can forbid proxy commands with a
+[policy](policy.md#what-a-workspace-may-do): a host behind one is then not
+reached, and never connected to directly instead.
+
 The app reads a path from an argument's text alone, so a few arguments that
 are not meant as paths are refused as relative ones:
 

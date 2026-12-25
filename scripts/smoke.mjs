@@ -6023,16 +6023,17 @@ for host in export["hosts"]:
 print("finished on stderr", file=sys.stderr)
 `;
 
-/** Opens the run-script dialog on the Jobs folder. */
-async function openScriptJob(evaluate) {
+/** Opens the run-script dialog on the folder `folder`, which folds or unfolds
+ * its row. */
+async function openScriptJob(evaluate, folder = "Jobs") {
   const json = (value) => JSON.stringify(value);
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
-  const folderRow = 'nav button[data-item=folder][data-path="Jobs"]';
-  await until("the Jobs folder in the tree", () => exists(folderRow));
+  const folderRow = `nav button[data-item=folder][data-path="${folder}"]`;
+  await until(`the ${folder} folder in the tree`, () => exists(folderRow));
   await mouseClick(evaluate, folderRow);
   await showDetails(evaluate);
-  await until("the Jobs folder's run-script button", () =>
+  await until(`the ${folder} folder's run-script button`, () =>
     exists(".side [data-folder-run-script]"),
   );
   await mouseClick(evaluate, `.side [data-folder-run-script]`);
@@ -21495,8 +21496,9 @@ async function legacyCrypto({
  * a mistake in the file stays on screen. While it requires session logs, a
  * session whose log cannot be written does not start; while it requires the
  * vault, which is off, a card asks for it; while it forbids forwards and the
- * temporary servers, their screens say so. The file is gone again, and nothing
- * locked, before the next step.
+ * temporary servers, script jobs and workspaces from other folders, their
+ * screens say so. The file is gone again, and nothing locked, before the next
+ * step.
  */
 async function organisationPolicy({
   evaluate,
@@ -21775,6 +21777,74 @@ async function organisationPolicy({
     );
     await showHost();
     step("a policy closed forwards, temporary servers and shared jump logins");
+
+    // What a workspace may start, and where one is opened from.
+    const allowed = join(userData, "policy-workspaces");
+    writeFileSync(
+      policyFile,
+      `script_jobs: forbidden\nproxy_commands: forbidden\nworkspace_folders:\n  - '${allowed}'\n`,
+    );
+    const commands = `${HOST_EDITOR} [data-setting=proxy_command] [data-held=proxy_commands]`;
+    await until("the note on proxy commands in the host's settings", () =>
+      exists(commands),
+    );
+    if (!(await text(commands)).includes("does not allow proxy commands")) {
+      fail(`the proxy command under the policy says: ${await text(commands)}`);
+    }
+    await closeHostEditor(evaluate);
+    await openScriptJob(evaluate, "Lab");
+    await until("the script job under the policy", () =>
+      exists(`${JOB_TAB} [data-held=script_jobs]`),
+    );
+    await screenshot("policy-script-job");
+    await mouseClick(evaluate, `${JOB_TAB} [data-job=dismiss]`);
+    await until(
+      "the script job's tab closed",
+      async () => !(await exists(JOB_TAB)),
+    );
+    // The hosts in it are needed again.
+    await expandFolder(
+      evaluate,
+      'nav button[data-item=folder][data-path="Lab"]',
+    );
+    await mouseClick(evaluate, "[data-open-workspaces]");
+    const folders = "[data-dialog=workspaces] [data-held=workspace_folders]";
+    await until("the allowed folders in the switcher", () => exists(folders));
+    if (!(await text(folders)).includes(allowed)) {
+      fail(`the switcher under the policy says: ${await text(folders)}`);
+    }
+    await screenshot("policy-workspace-folders");
+    await pressKey(evaluate, "Escape", "Escape");
+    await until(
+      "the switcher closed",
+      async () => !(await exists("[data-dialog=workspaces]")),
+    );
+    const elsewhere = join(userData, "policy-elsewhere");
+    // Refused is what is wanted here, so not through `invokeShell`.
+    const creation = await evaluate.devtools.send("Runtime.evaluate", {
+      expression: `window.__TAURI_INTERNALS__.invoke("workspace_create", ${JSON.stringify({ path: elsewhere })}).then(() => "it was made", String)`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    const notOpened = creation.result.value ?? "";
+    if (
+      !notOpened.includes("allows workspaces in these folders only") ||
+      existsSync(elsewhere)
+    ) {
+      fail(`a workspace elsewhere under the policy: ${notOpened}`);
+    }
+    // The open one is read again as before.
+    const lateRow = 'nav [data-host="Lab/policy-late.yaml"]';
+    const lateFile = join(workspace, "Lab", "policy-late.yaml");
+    writeFileSync(lateFile, "address: 127.0.0.1\n");
+    await until("a new host in the open workspace", () => exists(lateRow));
+    rmSync(lateFile);
+    await until(
+      "the new host gone again",
+      async () => !(await exists(lateRow)),
+    );
+    await showHost();
+    step("a policy closed script jobs, proxy commands and other folders");
 
     // A mistake: a notice that stays, and the other rules go on.
     writeFileSync(

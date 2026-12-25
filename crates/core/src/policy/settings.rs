@@ -67,6 +67,12 @@ settings! {
     SharedJumpLogins,
     /// For how many minutes such a login serves new sessions, at the most.
     SharedJumpLoginMinutes,
+    /// Whether a job may run a Python script of the workspace.
+    ScriptJobs,
+    /// Whether a program a workspace names may carry a connection.
+    ProxyCommands,
+    /// The folders workspaces are opened from, and from nowhere else.
+    WorkspaceFolders,
 }
 
 /// What a policy says about a [`Setting`]. No rule at all leaves it to the
@@ -77,30 +83,44 @@ pub enum Rule {
     Required,
     /// This value counts, whatever the user chose.
     Set(String),
+    /// These values, at least one.
+    SetTo(Vec<String>),
 }
 
 impl Rule {
-    /// The word for it: in the file, but for [`Self::Set`], and in
-    /// what programs read.
+    /// The word for it: in the file, but for [`Self::Set`] and
+    /// [`Self::SetTo`], and in what programs read.
     pub fn word(&self) -> &'static str {
         match self {
             Self::Forbidden => "forbidden",
             Self::Required => "required",
-            Self::Set(_) => "set",
+            Self::Set(_) | Self::SetTo(_) => "set",
         }
     }
 
     /// The value the policy sets, if it is one.
     pub fn value(&self) -> Option<&str> {
         match self {
-            Self::Forbidden | Self::Required => None,
+            Self::Forbidden | Self::Required | Self::SetTo(_) => None,
             Self::Set(value) => Some(value),
         }
     }
 
+    /// The values the policy sets, if it is more than one word can say.
+    pub fn values(&self) -> Option<&[String]> {
+        match self {
+            Self::SetTo(values) => Some(values),
+            _ => None,
+        }
+    }
+
     /// What stands for it in the file, and what the user reads.
-    pub fn written(&self) -> &str {
-        self.value().unwrap_or_else(|| self.word())
+    pub fn written(&self) -> String {
+        match self {
+            Self::Set(value) => value.clone(),
+            Self::SetTo(values) => values.join(", "),
+            _ => self.word().into(),
+        }
     }
 }
 
@@ -114,12 +134,32 @@ impl Serialize for Rule {
 /// The word that means "no rule": people will write it.
 const ALLOWED: &str = "allowed";
 
+/// What a setting is given in the policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Takes {
+    /// One of a few words, those of its [rules](Setting::rules).
+    Word,
+    /// The full path of a folder.
+    Folder,
+    /// Several of them, or one.
+    Folders,
+    /// A syslog server.
+    Server,
+    /// A number of minutes from 1 to this.
+    Minutes { most: u32 },
+}
+
 /// A folder and a server as an administrator may write them, for what is
 /// said about a value that is none.
 const A_FOLDER: &str = if cfg!(windows) {
     r"D:\Session logs"
 } else {
     "/srv/session-logs"
+};
+const A_WORKSPACE_FOLDER: &str = if cfg!(windows) {
+    r"C:\Network"
+} else {
+    "/srv/network"
 };
 const A_SERVER: &str = "tls://logs.example.com:6514";
 const SOME_MINUTES: &str = "15";
@@ -147,6 +187,9 @@ impl Setting {
             Self::TemporaryServers => "temporary_servers",
             Self::SharedJumpLogins => "shared_jump_logins",
             Self::SharedJumpLoginMinutes => "shared_jump_login_minutes",
+            Self::ScriptJobs => "script_jobs",
+            Self::ProxyCommands => "proxy_commands",
+            Self::WorkspaceFolders => "workspace_folders",
         }
     }
 
@@ -175,6 +218,9 @@ impl Setting {
             Self::TemporaryServers => "Temporary servers",
             Self::SharedJumpLogins => "Shared jump host logins",
             Self::SharedJumpLoginMinutes => "Minutes a jump host login is shared",
+            Self::ScriptJobs => "Script jobs",
+            Self::ProxyCommands => "Proxy commands",
+            Self::WorkspaceFolders => "Workspace folders",
         }
     }
 
@@ -192,8 +238,11 @@ impl Setting {
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
-            | Self::SharedJumpLogins => vec![Rule::Forbidden],
+            | Self::SharedJumpLogins
+            | Self::ScriptJobs
+            | Self::ProxyCommands => vec![Rule::Forbidden],
             Self::SharedJumpLoginMinutes => vec![Rule::Set(MORE_MINUTES.into())],
+            Self::WorkspaceFolders => vec![Rule::SetTo(vec![A_WORKSPACE_FOLDER.into()])],
         }
     }
 
@@ -257,6 +306,18 @@ impl Setting {
                 "A login to a jump host serves new sessions, jobs and tunnels for so many \
                  minutes at most. After that, the next one logs in again."
             }
+            (Self::ScriptJobs, _) => {
+                "No job runs a Python script of a workspace. Fill in from devices runs none and \
+                 goes on."
+            }
+            (Self::ProxyCommands, _) => {
+                "No program that a workspace names is started to reach a device, not even one \
+                 approved before."
+            }
+            (Self::WorkspaceFolders, _) => {
+                "A workspace opens only in one of these folders, or in a folder below one. \
+                 Links are followed first."
+            }
         }
     }
 
@@ -272,12 +333,15 @@ impl Setting {
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
-            | Self::SharedJumpLogins => Some(Rule::Forbidden),
+            | Self::SharedJumpLogins
+            | Self::ScriptJobs
+            | Self::ProxyCommands => Some(Rule::Forbidden),
             Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
             Self::LogFolder
             | Self::LogSyslog
             | Self::VaultLockMinutes
-            | Self::SharedJumpLoginMinutes => None,
+            | Self::SharedJumpLoginMinutes
+            | Self::WorkspaceFolders => None,
         }
     }
 
@@ -292,23 +356,21 @@ impl Setting {
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
-            | Self::SharedJumpLogins => Some(Rule::Forbidden),
+            | Self::SharedJumpLogins
+            | Self::ScriptJobs
+            | Self::ProxyCommands => Some(Rule::Forbidden),
             Self::SessionLogs | Self::Vault | Self::VaultLockWithComputer => Some(Rule::Required),
             Self::LogFolder
             | Self::LogSyslog
             | Self::VaultLockMinutes
-            | Self::SharedJumpLoginMinutes => None,
+            | Self::SharedJumpLoginMinutes
+            | Self::WorkspaceFolders => None,
         }
     }
 
-    /// The rule `word` stands for; `Ok(None)` is no rule. The error says
-    /// what there is.
-    pub(super) fn rule_of(self, word: &str) -> Result<Option<Rule>, String> {
-        let word = word.trim();
-        if word.eq_ignore_ascii_case(ALLOWED) {
-            return Ok(None);
-        }
-        let value = match self {
+    /// What stands beside its key.
+    pub(super) fn takes(self) -> Takes {
+        match self {
             Self::LegacyCrypto
             | Self::UpdateCheck
             | Self::SessionLogs
@@ -318,8 +380,33 @@ impl Setting {
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
-            | Self::SharedJumpLogins => {
-                let rules = self.rules();
+            | Self::SharedJumpLogins
+            | Self::ScriptJobs
+            | Self::ProxyCommands => Takes::Word,
+            Self::LogFolder => Takes::Folder,
+            Self::WorkspaceFolders => Takes::Folders,
+            Self::LogSyslog => Takes::Server,
+            Self::VaultLockMinutes => Takes::Minutes {
+                most: MAX_IDLE_LOCK_MINUTES,
+            },
+            Self::SharedJumpLoginMinutes => Takes::Minutes {
+                most: MOST_SHARED_MINUTES,
+            },
+        }
+    }
+
+    /// The rule `word` stands for; `Ok(None)` is no rule. The error says
+    /// what there is. One that takes [several values](Takes::Folders) is
+    /// asked for each of them.
+    pub(super) fn rule_of(self, word: &str) -> Result<Option<Rule>, String> {
+        let word = word.trim();
+        if word.eq_ignore_ascii_case(ALLOWED) {
+            return Ok(None);
+        }
+        let rules = self.rules();
+        let such_as = rules.first().map(Rule::written).unwrap_or_default();
+        let value = match self.takes() {
+            Takes::Word => {
                 if let Some(rule) = rules.iter().find(|r| word.eq_ignore_ascii_case(r.word())) {
                     return Ok(Some(rule.clone()));
                 }
@@ -328,32 +415,53 @@ impl Setting {
                     .collect();
                 return Err(words.join(", "));
             }
-            Self::LogFolder => Path::new(word)
-                .is_absolute()
-                .then(|| word.to_owned())
-                .ok_or(format!("a full path such as {A_FOLDER}")),
-            Self::LogSyslog => word
+            Takes::Folder => full_path(word),
+            Takes::Folders => {
+                return match full_path(word) {
+                    Some(folder) => Ok(Some(Rule::SetTo(vec![folder]))),
+                    None => Err(format!(
+                        "{ALLOWED}, or {}, or a list of them",
+                        self.takes().described(&such_as)
+                    )),
+                };
+            }
+            Takes::Server => word
                 .parse()
-                .map(|address: SyslogAddress| address.to_string())
-                .map_err(|_| format!("a server such as {A_SERVER}")),
-            Self::VaultLockMinutes => minutes(word, MAX_IDLE_LOCK_MINUTES, SOME_MINUTES),
-            Self::SharedJumpLoginMinutes => minutes(word, MOST_SHARED_MINUTES, MORE_MINUTES),
+                .ok()
+                .map(|address: SyslogAddress| address.to_string()),
+            Takes::Minutes { most } => word
+                .parse()
+                .ok()
+                .filter(|minutes| (1..=most).contains(minutes))
+                .map(|minutes: u32| minutes.to_string()),
         };
-        value
-            .map(|value| Some(Rule::Set(value)))
-            .map_err(|what| format!("{ALLOWED}, or {what}"))
+        match value {
+            Some(value) => Ok(Some(Rule::Set(value))),
+            None => Err(format!(
+                "{ALLOWED}, or {}",
+                self.takes().described(&such_as)
+            )),
+        }
     }
 }
 
-/// `word` as a number of minutes from 1 to `most`, or what there is.
-fn minutes(word: &str, most: u32, such_as: &str) -> Result<String, String> {
-    word.parse()
-        .ok()
-        .filter(|minutes| (1..=most).contains(minutes))
-        .map(|minutes: u32| minutes.to_string())
-        .ok_or(format!(
-            "a number of minutes from 1 to {most}, such as {such_as}"
-        ))
+impl Takes {
+    /// What there is to write, `such_as` being an example.
+    fn described(self, such_as: &str) -> String {
+        match self {
+            Self::Word => such_as.into(),
+            Self::Folder | Self::Folders => format!("a full path such as {such_as}"),
+            Self::Server => format!("a server such as {such_as}"),
+            Self::Minutes { most } => {
+                format!("a number of minutes from 1 to {most}, such as {such_as}")
+            }
+        }
+    }
+}
+
+/// `word` as a full path, if it is one.
+fn full_path(word: &str) -> Option<String> {
+    Path::new(word).is_absolute().then(|| word.to_owned())
 }
 
 /// One of the user's own settings that the policy decides: the interface
@@ -538,6 +646,7 @@ impl Policy {
             logging,
             agent_forwarding,
             forwards,
+            proxy_command,
             unusable_forwards: _,
             unusable_environment: _,
             unusable_telnet_tls: _,
@@ -571,7 +680,6 @@ impl Policy {
             tls_ca_file: _,
             proxy: _,
             proxy_login: _,
-            proxy_command: _,
             platform: _,
             web_links: _,
             buttons: _,
@@ -644,6 +752,18 @@ impl Policy {
                 overrides: forwards.iter().any(|forward| !forward.is_off()),
                 note: "Your organisation does not allow port forwards: none of them opens on \
                        this computer"
+                    .into(),
+                at_most: None,
+            });
+        }
+        if self.rule(Setting::ProxyCommands).is_some() {
+            held.push(Held {
+                field: "proxy_command",
+                setting: Setting::ProxyCommands,
+                value: HeldValue::Switch(false),
+                overrides: proxy_command.is_some(),
+                note: "Your organisation does not allow proxy commands: a host behind one is \
+                       not reached from this computer"
                     .into(),
                 at_most: None,
             });

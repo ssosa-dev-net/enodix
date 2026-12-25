@@ -361,3 +361,39 @@ fn a_vault_that_is_required_and_off_leaves_no_saved_login() {
     let shown = stdout(&run(&["policy"]));
     assert!(shown.contains("Vault"), "{shown}");
 }
+
+/// The folders a workspace may be opened from hold for every command, and
+/// are listed for a program as a list.
+#[test]
+fn a_workspace_from_another_folder_is_refused() {
+    let ours = workspace();
+    let theirs = workspace();
+    let below = ours.path().join("region");
+    fs::create_dir(&below).unwrap();
+    let ours = ours.path().display();
+    let (_folder, policy) = file(&format!("workspace_folders: ['{ours}']\n"));
+
+    let listed = run_under(&policy, &["inventory", below.to_str().unwrap()]);
+    assert_eq!(status(&listed), 0, "{}", stderr(&listed));
+    for command in ["inventory", "tunnel", "backup"] {
+        let refused = run_under(&policy, &[command, theirs.path().to_str().unwrap()]);
+        let said = stderr(&refused);
+        assert_eq!(status(&refused), 1, "{command}: {said}");
+        assert!(
+            said.contains(&format!(
+                "your organisation allows workspaces in these folders only: {ours}"
+            )),
+            "{command}: {said}"
+        );
+    }
+
+    let shown = run_under(&policy, &["policy", "--json"]);
+    let answer: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        answer["settings"],
+        json!([{
+            "setting": "workspace_folders", "title": "Workspace folders", "rule": "set",
+            "values": [ours.to_string()],
+        }])
+    );
+}

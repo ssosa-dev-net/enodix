@@ -113,9 +113,10 @@ const BOTH: &str = "legacy_crypto: forbidden\nupdate_check: required\n";
 #[test]
 fn each_word_a_setting_can_have() {
     use Setting::{
-        AgentForwarding, LegacyCrypto, LogFolder, LogSyslog, PortForwards, ScriptTunnels,
-        SessionLogs, SharedJumpLoginMinutes, SharedJumpLogins, TemporaryServers, UpdateCheck,
-        Vault, VaultLockMinutes, VaultLockWithComputer,
+        AgentForwarding, LegacyCrypto, LogFolder, LogSyslog, PortForwards, ProxyCommands,
+        ScriptJobs, ScriptTunnels, SessionLogs, SharedJumpLoginMinutes, SharedJumpLogins,
+        TemporaryServers, UpdateCheck, Vault, VaultLockMinutes, VaultLockWithComputer,
+        WorkspaceFolders,
     };
     let forbidden = Some(Rule::Forbidden);
     let set = |value: &str| Some(Rule::Set(value.into()));
@@ -126,6 +127,19 @@ fn each_word_a_setting_can_have() {
     };
     let in_quotes = format!("log_folder: '{folder}' # ours");
     let plain = format!("log_folder:   {folder}  \r\n");
+    let folders = |folders: &[&str]| {
+        let folders = folders.iter().map(|&folder| folder.to_owned());
+        Some(Rule::SetTo(folders.collect()))
+    };
+    let other = if cfg!(windows) {
+        r"\\files\network"
+    } else {
+        "/mnt/network"
+    };
+    let one_folder = format!("workspace_folders: {folder}\n");
+    let one_in_a_list = format!("workspace_folders:\n- {folder}\n");
+    let two_folders = format!("workspace_folders:\n  # ours\n  - '{folder}'\n  - {other}  # new\n");
+    let in_brackets = format!("workspace_folders: ['{other}', '{folder}']\n");
     for (text, setting, rule) in [
         ("session_logs: Required", SessionLogs, Some(Rule::Required)),
         ("session_logs: allowed", SessionLogs, None),
@@ -174,13 +188,24 @@ fn each_word_a_setting_can_have() {
             TemporaryServers,
             forbidden.clone(),
         ),
-        ("shared_jump_logins: forbidden", SharedJumpLogins, forbidden),
+        (
+            "shared_jump_logins: forbidden",
+            SharedJumpLogins,
+            forbidden.clone(),
+        ),
         ("shared_jump_logins: allowed", SharedJumpLogins, None),
         (
             "shared_jump_login_minutes: 720",
             SharedJumpLoginMinutes,
             set("720"),
         ),
+        ("script_jobs: forbidden", ScriptJobs, forbidden.clone()),
+        ("proxy_commands: forbidden", ProxyCommands, forbidden),
+        (&one_folder, WorkspaceFolders, folders(&[folder])),
+        (&one_in_a_list, WorkspaceFolders, folders(&[folder])),
+        (&two_folders, WorkspaceFolders, folders(&[folder, other])),
+        (&in_brackets, WorkspaceFolders, folders(&[other, folder])),
+        ("workspace_folders: allowed", WorkspaceFolders, None),
         (
             "legacy_crypto: forbidden",
             LegacyCrypto,
@@ -396,6 +421,84 @@ fn a_value_that_is_none_is_not_applied() {
     );
 }
 
+/// What is wrong in a list costs its own line only, and nothing is opened
+/// by the mistake: with no folder left the key is not applied.
+#[test]
+fn a_list_counts_without_what_is_wrong_in_it() {
+    let (one, two) = if cfg!(windows) {
+        (r"C:\Network", r"D:\Network")
+    } else {
+        ("/srv/network", "/mnt/network")
+    };
+    let a_folder = "(it can be: allowed, or a full path such as ";
+    let both: &[&str] = &[one, two];
+    for (list, counts, said) in [
+        (
+            format!("\n  - {one}\n  - network\n  - {two}"),
+            both,
+            "\"network\"",
+        ),
+        (
+            format!("\n  - {one}\n  - 12\n  - {{a: b}}"),
+            &[one],
+            "\"12\"",
+        ),
+        (
+            format!("[{one}, allowed]"),
+            &[one],
+            "cannot have \"allowed\" in its list",
+        ),
+        (format!("\n  - '{one}'\n  -\n"), &[one], "has no value"),
+        ("[network, ~/network]".into(), &[], "\"network\""),
+        ("[]".into(), &[], "\"[]\""),
+        ("".into(), &[], "has no value"),
+        ("~/network".into(), &[], "\"~/network\""),
+        ("forbidden".into(), &[], "\"forbidden\""),
+        (format!("{{a: {one}}}"), &[], a_folder),
+    ] {
+        let policy = Site::with(format!("workspace_folders: {list}\n")).policy();
+        let folders = |folders: &[&str]| folders.iter().map(|&f| f.to_owned()).collect();
+        let expected = (!counts.is_empty()).then(|| Rule::SetTo(folders(counts)));
+        assert_eq!(policy.rule(Setting::WorkspaceFolders), expected, "{list}");
+        let [notice] = &policy.notices()[..] else {
+            panic!("{list}: {:?}", policy.notices())
+        };
+        let end = match counts {
+            [] => "; not applied)",
+            _ => "; the rest of the list counts)",
+        };
+        assert!(
+            notice.contains("line 1: workspace_folders ")
+                && notice.contains(said)
+                && notice.ends_with(end),
+            "{notice}"
+        );
+    }
+    // Only a list where one is meant.
+    let policy = Site::with(format!("log_folder: [{one}]\n")).policy();
+    assert_eq!(policy.rule(Setting::LogFolder), None);
+
+    // Each line by itself, in a file that is not valid YAML.
+    let text = format!(
+        "\tnote: x\nworkspace_folders: # ours\n\n  - '{one}' # new\n  # old\n- {two}\n\
+         update_check: required\n- {one}\n"
+    );
+    let policy = Site::with(text).policy();
+    assert_eq!(
+        policy.rule(Setting::WorkspaceFolders),
+        Some(Rule::SetTo(both.iter().map(|&f| f.to_owned()).collect()))
+    );
+    assert_eq!(policy.rule(Setting::UpdateCheck), Some(Rule::Required));
+
+    // For whoever asks what holds.
+    let shown = serde_json::to_value(&policy.report().settings[1]).unwrap();
+    assert_eq!(
+        (&shown["rule"], &shown["values"]),
+        (&"set".into(), &serde_json::json!(both))
+    );
+    assert!(shown.get("value").is_none());
+}
+
 /// A file that is no valid YAML: each line with a known key counts by
 /// itself, and the notice says where the mistake is.
 #[test]
@@ -545,7 +648,9 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
                 | Setting::PortForwards
                 | Setting::ScriptTunnels
                 | Setting::TemporaryServers
-                | Setting::SharedJumpLogins => Some(Rule::Forbidden),
+                | Setting::SharedJumpLogins
+                | Setting::ScriptJobs
+                | Setting::ProxyCommands => Some(Rule::Forbidden),
                 Setting::SessionLogs | Setting::Vault | Setting::VaultLockWithComputer => {
                     Some(Rule::Required)
                 }
@@ -553,7 +658,8 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
                 Setting::LogFolder
                 | Setting::LogSyslog
                 | Setting::VaultLockMinutes
-                | Setting::SharedJumpLoginMinutes => None,
+                | Setting::SharedJumpLoginMinutes
+                | Setting::WorkspaceFolders => None,
             };
             assert_eq!(policy.rule(setting), rule, "{setting:?}");
         }
@@ -1847,6 +1953,24 @@ fn the_controls_for_the_ways_around_are_held() {
     assert!(preferences.get("jumpHostGraceMinutes").is_some());
 }
 
+/// A proxy command is said not to run here; the setting itself, in files
+/// others use too, is not locked by the interface.
+#[test]
+fn the_control_for_proxy_commands_is_held() {
+    let policy = Policy::for_tests("proxy_commands: forbidden\n");
+    for (command, overrides) in [(None, false), (Some("relay %h"), true)] {
+        let settings = Settings {
+            proxy_command: command.map(str::to_owned),
+            ..Settings::default()
+        };
+        let held = policy.held_settings(&settings);
+        let shown = held.iter().map(|held| (held.field, held.overrides));
+        assert_eq!(shown.collect::<Vec<_>>(), [("proxy_command", overrides)]);
+    }
+    let settings = serde_json::to_value(Settings::default()).unwrap();
+    assert!(settings.get("proxy_command").is_some());
+}
+
 // ---- Nothing forgotten ----
 
 fn repository() -> PathBuf {
@@ -1858,9 +1982,13 @@ fn repository() -> PathBuf {
 fn every_setting_is_documented_and_tested() {
     let guide = fs::read_to_string(repository().join("docs/guide/policy.md")).unwrap();
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let tests = ["policy_enforcement.rs", "policy_ways_around.rs"]
-        .map(|file| fs::read_to_string(folder.join(file)).unwrap())
-        .concat();
+    let tests = [
+        "policy_enforcement.rs",
+        "policy_ways_around.rs",
+        "policy_workspaces.rs",
+    ]
+    .map(|file| fs::read_to_string(folder.join(file)).unwrap())
+    .concat();
     for &setting in Setting::ALL {
         let key = setting.file_key();
         let row = guide

@@ -2,7 +2,7 @@
   // The Preferences view's "Set by your organisation" (#176): only while
   // this computer has a policy. What it decides, what of its file is not
   // applied and why, who else can change the file, and when it was read.
-  import { policy, refreshPolicy } from "./policy.svelte";
+  import { policy, refreshPolicy, type PolicyReport } from "./policy.svelte";
 
   /** `shown`: the view is on screen (a hidden tab stays mounted);
    * `active`: its pane is the one in use. */
@@ -16,6 +16,10 @@
   });
 
   const report = $derived(policy.view?.report.set ? policy.view.report : null);
+
+  type Decided = PolicyReport["settings"][number];
+  const valuesOf = ({ value, values }: Decided) =>
+    values ?? (value === undefined ? [] : [value]);
 
   const clock = new Intl.DateTimeFormat(undefined, {
     hour: "2-digit",
@@ -39,11 +43,11 @@
         {#each report.settings as each (each.setting)}
           <dt>{each.title}</dt>
           <dd data-policy-setting={each.setting} data-policy-rule={each.rule}>
-            {#if each.value === undefined}
-              <span class="rule">{each.rule}</span>
+            {#each valuesOf(each) as value, index (index)}
+              <code class="value" data-policy-value>{value}</code>
             {:else}
-              <code class="value" data-policy-value>{each.value}</code>
-            {/if}
+              <span class="rule">{each.rule}</span>
+            {/each}
             {each.explanation}
           </dd>
         {/each}

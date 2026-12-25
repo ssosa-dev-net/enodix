@@ -454,3 +454,51 @@ fn the_ways_around_are_closed_while_the_app_runs() {
         },
     );
 }
+
+/// Workspaces are opened from the policy's folders only, in every way the
+/// window has; the one that is open stays, and is read again as before.
+#[test]
+fn workspaces_are_opened_from_the_policys_folders_only() {
+    alone(
+        "workspaces_are_opened_from_the_policys_folders_only",
+        |policy: &TestPolicy| {
+            let temp = TempDir::new().unwrap();
+            let folder = |name: &str| {
+                let folder = temp.path().join(name);
+                std::fs::create_dir(&folder).unwrap();
+                std::fs::write(folder.join("r1.yaml"), "address: 192.0.2.1\n").unwrap();
+                folder
+            };
+            let (ours, mine) = (folder("ours"), folder("mine"));
+            let app = TestApp::start();
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            app.open_workspace(&mine);
+            policy.becomes(
+                &format!("workspace_folders: ['{}']\n", ours.display()),
+                &told,
+            );
+
+            std::fs::write(mine.join("r2.yaml"), "address: 192.0.2.2\n").unwrap();
+            app.reload_workspace();
+            let open = app.call("workspace_current", json!({}));
+            assert_eq!(open["tree"]["hosts"].as_array().unwrap().len(), 2);
+            assert_eq!(open["unavailable"], Value::Null);
+
+            let new = temp.path().join("new");
+            for (command, args) in [
+                ("workspace_open", json!({ "path": mine, "confirmed": true })),
+                ("workspace_create", json!({ "path": new })),
+                ("workspace_restore", json!({})),
+            ] {
+                let error = app.invoke(command, args).unwrap_err();
+                let said = error.as_str().unwrap();
+                assert!(
+                    said.contains("your organisation allows workspaces in these folders only: "),
+                    "{command}: {said}"
+                );
+            }
+            assert!(!new.exists());
+            app.open_workspace(&ours);
+        },
+    );
+}

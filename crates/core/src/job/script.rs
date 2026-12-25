@@ -38,6 +38,7 @@ use super::{JobPlan, JobStep, PlannedScript, ScriptRun};
 use crate::credentials::{AgentAccess, AGENT_TOKEN_VARIABLE};
 use crate::enrich::{CollectedFacts, ENRICH_TITLE, FACTS_VARIABLE};
 use crate::logging::PlainText;
+use crate::policy::{self, Forbidden, ScriptJobs};
 use crate::process;
 use crate::python::{quiet_command, RunFolder};
 use crate::session::{JobJumps, SessionManager};
@@ -145,9 +146,27 @@ enum Ended {
     Cancelled,
 }
 
+/// What lets the Python of a job start: the policy, for a script of the
+/// workspace.
+pub(super) enum Leave {
+    Script(#[allow(dead_code)] ScriptJobs),
+    /// A module of the app's own package, which no workspace can replace.
+    OwnModule,
+}
+
+impl Leave {
+    pub(super) fn for_script(script: &PlannedScript) -> Result<Self, Forbidden> {
+        match script.run {
+            ScriptRun::File(_) => policy::in_force().script_jobs().map(Self::Script),
+            ScriptRun::Module(_) => Ok(Self::OwnModule),
+        }
+    }
+}
+
 /// Runs the planned script on its own thread, reporting on `events`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn(
+    _leave: Leave,
     plan: &JobPlan,
     script: &PlannedScript,
     options: &ScriptOptions,

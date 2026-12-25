@@ -133,6 +133,9 @@ fn as_json(report: &PolicyReport) -> Value {
             if let Some(value) = &each.value {
                 setting["value"] = json!(value);
             }
+            if let Some(values) = &each.values {
+                setting["values"] = json!(values);
+            }
             setting
         })
         .collect();

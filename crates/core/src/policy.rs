@@ -39,7 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::logging::{user_folder, SyslogAddress};
-use crate::session::JumpSharing;
+use crate::session::{inside, real_path, JumpSharing};
 
 mod places;
 mod settings;
@@ -279,6 +279,9 @@ pub struct AppliedSetting {
     /// What it is set to ([`Rule::Set`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The same for one that takes a list ([`Rule::SetTo`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
     /// [`Setting::explanation`].
     pub explanation: &'static str,
 }
@@ -291,10 +294,14 @@ fn applied(rules: &BTreeMap<Setting, Rule>) -> Vec<AppliedSetting> {
             title: setting.title(),
             rule: rule.clone(),
             value: rule.value().map(str::to_owned),
+            values: rule.values().map(<[String]>::to_vec),
             explanation: setting.explanation(rule),
         })
         .collect()
 }
+
+/// How many folders a refusal names.
+const FOLDERS_NAMED: usize = 3;
 
 // --- The permits ------------------------------------------------------------
 
@@ -362,6 +369,19 @@ pub(crate) struct ScriptTunnels(());
 #[derive(Debug)]
 pub(crate) struct TemporaryServers(());
 
+/// Leave to run a Python script of a workspace for a job, once.
+#[derive(Debug)]
+pub(crate) struct ScriptJobs(());
+
+/// Leave to start one program that a workspace names, to carry a
+/// connection.
+#[derive(Debug)]
+pub(crate) struct ProxyCommands(());
+
+/// Leave to open the workspace in one folder.
+#[derive(Debug)]
+pub(crate) struct OpenWorkspace(());
+
 /// Something the policy does not allow, as the user reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Forbidden {
@@ -382,6 +402,10 @@ pub enum Forbidden {
     ScriptTunnels,
     #[error("Your organisation does not allow the temporary servers.")]
     TemporaryServers,
+    #[error("your organisation does not allow jobs that run a script of the workspace")]
+    ScriptJobs,
+    #[error("your organisation does not allow proxy commands")]
+    ProxyCommands,
     /// A login read from or saved in the keychain (#176).
     #[error(
         "your organisation requires the vault, and it is off: turn it on in the app \
@@ -455,6 +479,40 @@ impl Policy {
     pub(crate) fn temporary_servers(&self) -> Result<TemporaryServers, Forbidden> {
         self.unless_forbidden(Setting::TemporaryServers, Forbidden::TemporaryServers)?;
         Ok(TemporaryServers(()))
+    }
+
+    pub(crate) fn script_jobs(&self) -> Result<ScriptJobs, Forbidden> {
+        self.unless_forbidden(Setting::ScriptJobs, Forbidden::ScriptJobs)?;
+        Ok(ScriptJobs(()))
+    }
+
+    /// Asked before the user is, and again as the program starts.
+    pub(crate) fn proxy_commands(&self) -> Result<ProxyCommands, Forbidden> {
+        self.unless_forbidden(Setting::ProxyCommands, Forbidden::ProxyCommands)?;
+        Ok(ProxyCommands(()))
+    }
+
+    /// The error says where workspaces may be opened from. A folder that is
+    /// not there yet is judged as the one it would be.
+    pub(crate) fn open_workspace(&self, root: &Path) -> Result<OpenWorkspace, String> {
+        let Some(Rule::SetTo(folders)) = self.rule(Setting::WorkspaceFolders) else {
+            return Ok(OpenWorkspace(()));
+        };
+        let allowed: Vec<PathBuf> = folders.iter().map(PathBuf::from).collect();
+        // Followed to where it is, also on a share: it is about to be opened.
+        let here = real_path(root, &std::env::current_dir().unwrap_or_default());
+        if inside(&here, &allowed).is_some() {
+            return Ok(OpenWorkspace(()));
+        }
+        let (named, more) = folders.split_at(folders.len().min(FOLDERS_NAMED));
+        let more = match more.len() {
+            0 => String::new(),
+            more => format!(" and {more} more"),
+        };
+        Err(format!(
+            "your organisation allows workspaces in these folders only: {}{more}",
+            named.join(", ")
+        ))
     }
 
     fn unless_forbidden(&self, setting: Setting, why: Forbidden) -> Result<(), Forbidden> {
