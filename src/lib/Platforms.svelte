@@ -10,6 +10,7 @@
     workspaceHere,
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
+  import { giveToView } from "./keys";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { followOnDisk } from "./onDisk.svelte";
   import { visible } from "./visible";
@@ -454,10 +455,6 @@
   function onkeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && editing) cancel();
   }
-
-  function focusFirst(element: HTMLInputElement) {
-    element.focus();
-  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -520,7 +517,7 @@
           bind:value={form.name}
           disabled={editing.builtIn}
           {@attach (element) => {
-            if (!editing?.builtIn) focusFirst(element);
+            if (!element.disabled) giveToView(element);
           }}
         />
         <label for="platform-other-names">Other names</label>
@@ -530,6 +527,7 @@
           spellcheck="false"
           placeholder="arista_eos, ceos"
           bind:value={form.otherNames}
+          {@attach giveToView}
         />
         <label for="platform-prompt">Prompt</label>
         <input

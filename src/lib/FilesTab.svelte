@@ -75,6 +75,7 @@
   import PermissionsDialog from "./PermissionsDialog.svelte";
   import LocalPane from "./LocalPane.svelte";
   import NotEnoughSpace from "./NotEnoughSpace.svelte";
+  import { giveToView } from "./keys";
   import { focusUncovered } from "./overWindow";
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
@@ -289,6 +290,10 @@
   const FOLDER_SHOWN = 10;
   /** Synchronise… is open (#165, part 2). */
   let syncing = $state(false);
+  /** Where the keyboard starts once connected: the path of the folder shown,
+   * or over SCP the file to send. */
+  let pathInput = $state<HTMLInputElement>();
+  let sendInput = $state<HTMLInputElement>();
   let nameInput = $state<HTMLInputElement>();
   let cancelButton = $state<HTMLButtonElement>();
   let transferCancel = $state<HTMLButtonElement>();
@@ -539,6 +544,7 @@
         notice =
           [notice, event.notice].filter((said) => said).join("; ") || null;
         phase = { kind: "connected" };
+        void tick().then(() => giveToView(pathInput));
         break;
       case "transferOnly":
         kept = event.kept;
@@ -558,6 +564,7 @@
           hint: event.hint,
           folder: event.folder,
         };
+        void tick().then(() => giveToView(sendInput));
         break;
       case "failed":
         kept = event.kept;
@@ -1427,6 +1434,7 @@
         name="files-path"
         aria-label="Path"
         data-files-path
+        bind:this={pathInput}
         bind:value={path}
         autocomplete="off"
         spellcheck="false"
@@ -1714,6 +1722,7 @@
           <span class="row">
             <input
               name="files-send-local"
+              bind:this={sendInput}
               bind:value={sendLocal}
               autocomplete="off"
               spellcheck="false"

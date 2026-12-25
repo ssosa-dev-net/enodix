@@ -9,6 +9,7 @@
     workspaceHere,
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
+  import { giveToView } from "./keys";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { followOnDisk } from "./onDisk.svelte";
   import {
@@ -228,6 +229,9 @@
           name="rule-name"
           bind:value={rule.name}
           disabled={editing.builtIn}
+          {@attach (field) => {
+            if (!field.disabled) giveToView(field);
+          }}
         />
         <label for="rule-pattern">Pattern</label>
         <input
@@ -237,6 +241,7 @@
           spellcheck="false"
           placeholder={"(?i)\\bdown\\b"}
           bind:value={rule.pattern}
+          {@attach giveToView}
         />
         <label for="rule-color">Colour</label>
         <span class="color">

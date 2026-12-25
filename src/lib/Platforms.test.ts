@@ -231,3 +231,18 @@ test("a definition removed on disk is saved as a new one, or dropped", async () 
   await keep("theirs");
   expect(document.querySelector("[data-platform-form]")).toBeNull();
 });
+
+test("the form has the keyboard as it opens", async () => {
+  await press("new");
+  expect(document.activeElement).toBe(field("name"));
+  await press("cancel");
+
+  // The name of a built-in platform stays.
+  inventory.workspace = {
+    root: "/w",
+    platforms: [{ ...MINE, source: "builtIn" }],
+  } as unknown as WorkspaceView;
+  await settle();
+  await press("edit");
+  expect(document.activeElement).toBe(field("other-names"));
+});

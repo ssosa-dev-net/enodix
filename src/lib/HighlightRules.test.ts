@@ -161,3 +161,18 @@ test("a switch refused because the rule changed goes back and says why", async (
   await click("[data-rule=edit]");
   expect(question()).toBeNull();
 });
+
+test("the form has the keyboard as it opens", async () => {
+  await click("[data-rule=new]");
+  expect(document.activeElement).toBe(input("rule-name"));
+  await click("[data-rule-form] button[type=button]");
+
+  // The name of a built-in rule stays.
+  inventory.workspace = {
+    ...holding(IDLE),
+    highlight_rules: [{ rule: IDLE, source: "builtIn", error: null }],
+  };
+  await settle();
+  await click("[data-rule=edit]");
+  expect(document.activeElement).toBe(input("rule-pattern"));
+});
