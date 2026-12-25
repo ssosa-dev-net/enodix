@@ -564,6 +564,9 @@
   /** Set from a close by the user until the session opens again: a paste
    * sends no more lines (#353). */
   let closing = false;
+  /** The user closed it since its last reconnect was asked for. Unlike
+   * `closing`, which the new connection's first state clears. */
+  let closeAsked = false;
 
   /** The Stop button of a paste in flight. */
   function stopPaste() {
@@ -943,6 +946,7 @@
    * says how far it got. */
   async function closeSession() {
     closing = true;
+    closeAsked = true;
     stopOwnPaste();
     await session?.close();
   }
@@ -1034,6 +1038,7 @@
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
     closing = false;
+    closeAsked = false;
     status = { state: "connecting" };
     prompt = null;
     hostKey = null;
@@ -1067,7 +1072,7 @@
         if (note) noteReconnect(note);
         // Closed while it still waited for an edit (#494): that close found
         // no connection.
-        if (closing) {
+        if (closeAsked) {
           void reconnecting.close();
           return;
         }

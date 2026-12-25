@@ -2569,6 +2569,13 @@
     // Another workspace opened meanwhile: nothing is asked for a host it
     // does not have, or has as another device (#518).
     if (leftMeanwhile(workspace, host.name)) return false;
+    // Asked for while an edit was still being written that renamed, moved or
+    // deleted it (#494).
+    const tree = inventory.workspace?.tree;
+    if (tree && !findHost(tree, host.id)) {
+      inventory.editError = `${host.name} is no longer in the workspace under that name. Open it from the list again.`;
+      return false;
+    }
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;

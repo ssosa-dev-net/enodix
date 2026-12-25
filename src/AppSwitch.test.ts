@@ -266,6 +266,26 @@ test("a host asked about before the switch gets no login form after it", async (
   );
 });
 
+// #494: the list still shows the old name while the rename is written.
+test("a host renamed while its login was asked for gets no login form", async () => {
+  await start();
+  let refuse!: (error: string) => void;
+  shell.answer("host_login", () => new Promise((_, no) => (refuse = no)));
+  find(`[data-item="host"][data-path="${HOST}"]`)!.dispatchEvent(
+    new MouseEvent("dblclick", { bubbles: true }),
+  );
+  await settled();
+  setWorkspace(workspaceView(A, [{ id: "edge-sw1.yaml", name: "edge-sw1" }]));
+  refuse(`${HOST} not found`);
+  await settled();
+
+  expect(document.body.textContent).not.toContain("SSH to ");
+  expect(document.body.textContent).toContain(
+    "core-sw1 is no longer in the workspace under that name.",
+  );
+  inventory.editError = null;
+});
+
 test("a login form that opens during the switch closes with it", async () => {
   await startRestored();
   let login!: (login: unknown) => void;

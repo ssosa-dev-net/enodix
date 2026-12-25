@@ -2188,7 +2188,11 @@ describe("a paste the device does not take does not hold a close back", () => {
 // one, and the session connected all the same.
 test("a session closed while its reconnect waits does not stay connected", async () => {
   const answered = pending<{ consumer: number; note: null }>();
-  shell.answer("session_reconnect", () => answered.promise);
+  let channels: SessionChannels | null = null;
+  shell.answer("session_reconnect", (args) => {
+    channels = args as unknown as SessionChannels;
+    return answered.promise;
+  });
   const tab = await openTab();
   await tab.connect();
   tab.events.closed("the connection was lost");
@@ -2203,6 +2207,9 @@ test("a session closed while its reconnect waits does not stay connected", async
   await settle();
   const before = shell.called("session_close").length;
 
+  // The new connection's first state can arrive before the answer does.
+  sessionEvents(channels!).connecting();
+  await settle();
   answered.resolve({ consumer: 2, note: null });
   await settle();
   expect(shell.called("session_close")).toHaveLength(before + 1);

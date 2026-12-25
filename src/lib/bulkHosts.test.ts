@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import HostsView from "./HostsView.svelte";
 import Dialog from "./Dialog.svelte";
 import { inventory, setWorkspace } from "./inventory.svelte";
-import { fakeShell, type FakeShell } from "../test/shell";
+import { fakeShell, pending, type FakeShell } from "../test/shell";
 import type { Folder, Host, WorkspaceView } from "./workspace";
 import { rootAt } from "../test/workspace";
 
@@ -254,6 +254,25 @@ describe("connecting to a selection", () => {
     await settle();
     expect(opened).toEqual(PLAN.hosts);
     expect(inventory.dialog).toBeNull();
+  });
+
+  // #494: the plan waits for the edits made before it. What the user opened
+  // meanwhile stays, and its next key says yes to nothing.
+  test("a question that comes late replaces no dialog opened meanwhile", async () => {
+    const plan = pending<unknown>();
+    shell.answer("hosts_connect_plan", () => plan.promise);
+    show();
+    rightClick('[data-item="folder"][data-path="Madrid"]');
+    choose("connect-all");
+    await settle();
+    const newHost = { title: "New host", fields: [], confirm: "Add" };
+    inventory.dialog = { ...newHost, onconfirm: async () => null };
+
+    plan.resolve({ ...PLAN, production: ["Madrid/r1.yaml"] });
+    await settle();
+    expect(inventory.dialog?.title).toBe("New host");
+    expect(opened).toEqual([]);
+    expect(inventory.editError).toContain("Nothing was connected");
   });
 
   test("asks again when production hosts are among them, naming them", async () => {

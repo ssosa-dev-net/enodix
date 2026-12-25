@@ -1387,6 +1387,7 @@ export async function connectHosts(
   open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
   const workspace = workspaceHere();
+  const dialog = inventory.dialog;
   let plan: api.ConnectPlan;
   try {
     plan = await api.connectPlan(workspace, selection);
@@ -1399,6 +1400,13 @@ export async function connectHosts(
       selection.kind === "folder"
         ? "There are no hosts in this folder to connect to."
         : "None of the selected hosts is in the workspace any more.";
+    return;
+  }
+  // An edit made before it can take a while on a slow file server: a dialog
+  // opened meanwhile stays, and its next key answers no question here.
+  const asks = plan.asksForCount || plan.production.length > 0;
+  if (asks && inventory.dialog !== dialog && inventory.dialog) {
+    inventory.editError = `Nothing was connected: another question was open when it was time to ask about ${countOf(plan.hosts.length)}. Connect again.`;
     return;
   }
   const go = async () => {

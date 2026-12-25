@@ -1094,11 +1094,12 @@ export function hostWebLinks(
  * Opens the host `id`'s web link `name` in the default browser and returns
  * the URL; rejected with the reason unless it is an http or https URL.
  */
-export function openWebLink(
+export async function openWebLink(
   workspace: WorkspaceRoot,
   id: string,
   name: string,
 ): Promise<string> {
+  await hostSavesDone();
   return invoke("web_link_open", { workspace, id, name });
 }
 
@@ -1915,11 +1916,12 @@ export interface HostsSaved {
  * Writes the hosts `filter` shows to `path` (JSON for a `.json` name, else
  * CSV in the import's columns).
  */
-export function exportHostsTo(
+export async function exportHostsTo(
   workspace: WorkspaceRoot,
   filter: SavedFilter,
   path: string,
 ) {
+  await hostSavesDone();
   return invoke<HostsSaved>("hosts_export", { workspace, filter, path });
 }
 

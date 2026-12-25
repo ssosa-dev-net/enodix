@@ -40,8 +40,10 @@ export type ForwardConnectionEvent =
 
 /** The forwards a connection to `host` would open, none open yet: the
  * workspace's and the user's own. Empty when it has none. */
-export const plannedForwards = (workspace: WorkspaceRoot, host: string) =>
-  invoke<ForwardStatus[]>("host_forwards_planned", { workspace, host });
+export async function plannedForwards(workspace: WorkspaceRoot, host: string) {
+  await hostSavesDone();
+  return invoke<ForwardStatus[]>("host_forwards_planned", { workspace, host });
+}
 
 /** Connects to `host` and opens its forwards, in place of the tab's
  * connection `before`: with the typed `credentials`, else the ones the core
