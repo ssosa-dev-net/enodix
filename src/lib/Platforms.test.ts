@@ -2,7 +2,7 @@
 // this computer, which the core decides.
 
 import { flushSync, mount, unmount } from "svelte";
-import { afterEach, beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { approvalChanges } from "./approvals.svelte";
 import { inventory } from "./inventory.svelte";
 import Platforms from "./Platforms.svelte";
@@ -32,12 +32,17 @@ const MINE = {
   error: null,
 };
 
+// jsdom lays nothing out: what is scrolled to is told by the calls.
+const scrolled = vi.fn<(this: Element) => void>();
+Element.prototype.scrollIntoView = scrolled;
+
 let shell: FakeShell;
 let component: ReturnType<typeof mount> | null = null;
 let answer: () => SavedPlatform;
 
 beforeEach(async () => {
   document.body.innerHTML = "";
+  scrolled.mockClear();
   const workspace = {
     root: "/w",
     platforms: [MINE],
@@ -126,6 +131,10 @@ test("a refused save says why and nothing about an approval", async () => {
     document.querySelector("[data-platform-error-message]")?.textContent,
   ).toContain("cannot be saved");
   expect(document.querySelector("[data-platform-form]")).not.toBeNull();
+  // Save is at the foot of a form longer than the window.
+  expect(scrolled.mock.contexts).toEqual([
+    document.querySelector("[data-platform-error-message]"),
+  ]);
 });
 
 /** A live reload lists `definition` under the open form. */
@@ -194,6 +203,7 @@ test("a save refused because the definition changed shows theirs, to take", asyn
   };
   await editAndSave();
   expect(document.querySelector("[data-platform-error-message]")).toBeNull();
+  expect(scrolled.mock.contexts).toEqual([question()]);
   await keep("theirs");
   expect(field("show-config").value).toBe("show version");
   expect(field("disable-paging").value).toBe("terminal length 0");
