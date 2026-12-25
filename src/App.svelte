@@ -199,6 +199,7 @@
     openForms,
     unsavedFormIn,
     unsavedForms,
+    unsavedFormsInTabs,
   } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
@@ -1202,12 +1203,13 @@
   }
 
   /** A layout about to replace Files tabs with transfers or unsaved text
-   * (#538), waiting for the user's answer. */
+   * (#538), or a tab with a form not saved, waiting for the user's answer. */
   let replacing = $state<{
     /** The layout's name; null: the one of the last run. */
     layout: string | null;
     transfers: number;
     edits: number;
+    forms: string[];
     decide: (open: boolean) => void;
   } | null>(null);
 
@@ -1236,12 +1238,14 @@
     const losing = await beforeTabsClose("opening the layout", false);
     if (!losing) return requestKeys();
     const { transfers, edits } = losing;
-    if (transfers + edits > 0) {
+    const forms = unsavedFormsInTabs();
+    if (transfers + edits + forms.length > 0) {
       const go = await new Promise<boolean>((decide) => {
         replacing = {
           layout: source.kind === "named" ? source.name : null,
           transfers,
           edits,
+          forms,
           decide,
         };
       });
@@ -4095,11 +4099,12 @@
 {/if}
 
 {#if replacing}
-  {@const { layout, transfers, edits, decide } = replacing}
+  {@const { layout, transfers, edits, forms, decide } = replacing}
   <ConfirmOpenLayout
     {layout}
     {transfers}
     {edits}
+    {forms}
     onopen={() => decide(true)}
     oncancel={() => decide(false)}
   />

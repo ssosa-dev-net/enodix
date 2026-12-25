@@ -18,7 +18,8 @@ interface Form {
 
 /** The view tabs that ask before they close over a form not saved. There is
  * one tab of each. */
-export type FormView = "platforms" | "highlights";
+const FORM_VIEWS = ["platforms", "highlights"] as const;
+export type FormView = (typeof FORM_VIEWS)[number];
 
 const open = new Set<Form>();
 
@@ -56,6 +57,11 @@ export function unsavedFormIn(view: string): string | null {
   for (const form of open)
     if (form.view === view && form.unsaved()) return form.words();
   return null;
+}
+
+/** Those forms, of all such tabs. */
+export function unsavedFormsInTabs(): string[] {
+  return FORM_VIEWS.flatMap((view) => unsavedFormIn(view) ?? []);
 }
 
 export const leftBehind = $state<{

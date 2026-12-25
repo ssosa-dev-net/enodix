@@ -1,6 +1,7 @@
 <script lang="ts">
   // Opening a kept layout replaces this window's tabs (#104). Files tabs with
-  // transfers running or text not saved are asked about first (#538).
+  // transfers running or text not saved are asked about first (#538), and so
+  // is a tab whose form is not saved.
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
   import { overWindow } from "./overWindow";
@@ -12,13 +13,17 @@
     transfers: number;
     /** How many Files tabs hold edited text not saved (#167). */
     edits: number;
+    /** The forms in other tabs with something typed that is not saved. */
+    forms: string[];
     onopen: () => void;
     oncancel: () => void;
   }
 
-  let { layout, transfers, edits, onopen, oncancel }: Props = $props();
+  let { layout, transfers, edits, forms, onopen, oncancel }: Props = $props();
 
   let cancel: HTMLButtonElement;
+
+  const typed = $derived(forms.join(" and "));
 
   // Enter by reflex keeps the tabs.
   onMount(() => cancel.focus());
@@ -53,6 +58,15 @@
       <p data-layout-edits={edits}>
         {unsavedEditsText(edits)}; opening the layout closes those tabs and
         drops the text.
+      </p>
+    {/if}
+    {#if forms.length > 0}
+      <p data-layout-forms={forms.length}>
+        {typed.slice(0, 1).toUpperCase() + typed.slice(1)}
+        {forms.length === 1 ? "is" : "are"} not saved; opening the layout closes {forms.length ===
+        1
+          ? "its tab"
+          : "their tabs"} and drops what you typed.
       </p>
     {/if}
     <div class="actions">
