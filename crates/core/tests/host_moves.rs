@@ -9,6 +9,8 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
 
 use enodix_core::configs::{ConfigStore, SaveOutcome};
 use enodix_core::credentials::{
@@ -16,14 +18,16 @@ use enodix_core::credentials::{
 };
 use enodix_core::history::{self, HistoryKind, LeftHistory, Sessions};
 use enodix_core::job::{self, JobPlan};
-use enodix_core::logging::LogFolder;
+use enodix_core::logging::{
+    check_logs, wait_until_recorded, LogCheck, LogFolder, LogNameTemplate, SessionLog,
+};
 use enodix_core::session::{
-    SessionEvents, SessionRecord, SessionRecords, SessionState, SessionTarget, TerminalSize,
-    Transport,
+    SessionEvent, SessionEvents, SessionId, SessionManager, SessionRecord, SessionRecords,
+    SessionState, SessionTarget, TerminalSize, Transport,
 };
 use enodix_core::workspace::{HostId, HostMove, Workspace};
 use support::{
-    log_begun, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME,
+    log_begun, next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME, WAIT,
 };
 use tempfile::TempDir;
 
@@ -697,4 +701,274 @@ async fn a_session_open_during_the_rename_carries_on_logging_in_the_new_place() 
     closed(&mut events).await;
     assert_eq!(kept.log_texts(&workspace, new).len(), 2);
     assert!(!old_folder.exists());
+}
+
+// --- A session whose log's file is still being created (#618) ---
+
+/// What a disk does with the files of a log until it is let go on.
+#[derive(Debug, Clone, Copy)]
+enum Slow {
+    /// It does not create them.
+    Creating,
+    /// It creates them, and does not say so.
+    Answering,
+}
+
+/// Every step of creating a log and its raw log: how the disk is slow, and
+/// after how many files.
+const STEPS: [(Slow, usize); 4] = [
+    (Slow::Creating, 0),
+    (Slow::Answering, 0),
+    (Slow::Creating, 1),
+    (Slow::Answering, 1),
+];
+
+/// A disk that is slow with one file.
+struct SlowDisk {
+    asked: mpsc::Receiver<()>,
+    go_on: mpsc::Sender<()>,
+}
+
+impl SlowDisk {
+    /// `log` on a disk that is quick with `quick` files, then slow.
+    fn under(log: SessionLog, slow: Slow, quick: usize) -> (Self, SessionLog) {
+        let files = AtomicUsize::new(0);
+        let (go_on, wait) = mpsc::channel::<()>();
+        let (ask, asked) = mpsc::channel();
+        let held = Mutex::new((ask, wait));
+        let hold = move || {
+            if files.fetch_add(1, Ordering::SeqCst) < quick {
+                return;
+            }
+            let held = held.lock().unwrap();
+            let _ = held.0.send(());
+            // Goes on at once when the other end is gone.
+            let _ = held.1.recv();
+        };
+        let log = match slow {
+            Slow::Creating => log.with_creating(move |_| hold()),
+            Slow::Answering => log.with_sink(move |file| {
+                hold();
+                Box::new(file)
+            }),
+        };
+        (Self { asked, go_on }, log)
+    }
+
+    /// Waits until a file is asked of it.
+    fn is_asked(&self) {
+        self.asked.recv_timeout(WAIT).unwrap();
+    }
+
+    fn goes_on(self) {
+        drop(self.go_on);
+    }
+}
+
+/// The host `Sites/r1.yaml`, whose logs are named after it, and sessions.
+struct Renaming {
+    server: TestSshServer,
+    _temp: TempDir,
+    workspace: Workspace,
+    kept: Kept,
+    manager: SessionManager,
+}
+
+impl Renaming {
+    async fn new() -> Self {
+        let server = TestSshServer::start().await;
+        let host = format!("address: 127.0.0.1\nport: {}\n", server.port());
+        let (temp, _, workspace) = workspace(&[("Sites/r1.yaml", host)]);
+        let mut kept = kept();
+        kept.logs = kept
+            .logs
+            .with_name_template(LogNameTemplate::parse("{host}").unwrap());
+        Self {
+            server,
+            _temp: temp,
+            workspace,
+            kept,
+            manager: support::manager(),
+        }
+    }
+
+    fn log(&self) -> SessionLog {
+        let host = id("Sites/r1.yaml");
+        self.kept.logs.host_log(&self.workspace, &host).unwrap()
+    }
+
+    fn folder(&self, host: &str) -> PathBuf {
+        let folder = self.kept.logs.workspace_folder(&self.workspace);
+        folder.join("Sites").join(host)
+    }
+
+    /// Opens a session logging to `log`, which shows a line.
+    async fn open(&self, log: SessionLog) -> (SessionId, SessionEvents) {
+        let target = SessionTarget::Ssh(self.server.target());
+        let (session, mut events) = self.manager.open_logged(target, SIZE, Some(log));
+        self.shows_a_line(session, &mut events).await;
+        (session, events)
+    }
+
+    async fn shows_a_line(&self, session: SessionId, events: &mut SessionEvents) {
+        connected(events).await;
+        self.manager.write(session, b"lines 1\r".to_vec()).unwrap();
+        output_ending_with(events, PROMPT).await;
+    }
+
+    async fn close(&self, session: SessionId, events: &mut SessionEvents) {
+        self.manager.close(session).unwrap();
+        closed(events).await;
+    }
+
+    /// Renames the host `from` to `name`, its history with it.
+    fn rename(&mut self, from: &str, name: &str) -> Vec<LeftHistory> {
+        let host = id(&format!("Sites/{from}.yaml"));
+        let moved = self.workspace.rename_host(&host, name);
+        let sessions = Sessions {
+            manager: &self.manager,
+            records: &SessionRecords::new(),
+        };
+        let (logs, configs) = (&self.kept.logs, &self.kept.configs);
+        let hosts = moved.unwrap().hosts;
+        history::carry(&self.workspace, &hosts, logs, configs, Some(sessions)).left
+    }
+
+    /// Checks that all logs are `files`, in the folder of the host `name`,
+    /// each with the line its session showed, and as the record says.
+    fn holds(&self, name: &str, files: &[&str]) {
+        assert!(!self.folder("r1").exists());
+        let entries = fs::read_dir(self.folder(name)).unwrap();
+        let mut there: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+        there.sort();
+        let names = there.iter().map(|path| path.file_name().unwrap());
+        assert_eq!(names.collect::<Vec<_>>(), files);
+        for file in &there {
+            let text = fs::read_to_string(file).unwrap();
+            assert!(
+                text.contains("lines 1") && text.contains("line 1"),
+                "{text}"
+            );
+        }
+        let check = self.check();
+        assert_eq!(check.unchanged, files.len(), "{check:?}");
+    }
+
+    /// The logs checked against the record, which finds nothing.
+    fn check(&self) -> LogCheck {
+        let root = self.kept.logs.root();
+        assert!(wait_until_recorded(root, WAIT));
+        let check = check_logs(root, None).unwrap();
+        assert!(check.passed, "{check:?}");
+        check
+    }
+}
+
+/// It is the host's first log: there is nothing in the old folder yet, or
+/// its files are there, empty. The later connections log in the new place
+/// too.
+#[tokio::test]
+async fn a_first_log_still_being_created_follows_the_renamed_host() {
+    for (slow, quick) in STEPS {
+        println!("{slow:?} after {quick}");
+        let mut renaming = Renaming::new().await;
+        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, quick);
+        let (session, mut events) = renaming.open(log.clone()).await;
+        disk.is_asked();
+
+        assert_eq!(renaming.rename("r1", "edge-1"), []);
+        assert_eq!(log.folder(), renaming.folder("edge-1"));
+        disk.goes_on();
+        renaming.close(session, &mut events).await;
+        renaming.holds("edge-1", &["r1.log", "r1.raw"]);
+
+        let mut events = renaming.manager.reconnect(session, SIZE).unwrap();
+        renaming.shows_a_line(session, &mut events).await;
+        renaming.close(session, &mut events).await;
+        renaming.holds("edge-1", &["r1.log", "r1.raw", "r1_2.log", "r1_2.raw"]);
+    }
+}
+
+/// The host has logs, which move at once. The one still being created goes
+/// after them, and takes no other's name.
+#[tokio::test]
+async fn a_log_still_being_created_goes_after_the_earlier_ones() {
+    for (slow, quick) in STEPS {
+        println!("{slow:?} after {quick}");
+        let mut renaming = Renaming::new().await;
+        let (session, mut events) = renaming.open(renaming.log().with_raw(true)).await;
+        renaming.close(session, &mut events).await;
+        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, quick);
+        let (session, mut events) = renaming.open(log).await;
+        disk.is_asked();
+
+        assert_eq!(renaming.rename("r1", "edge-1"), []);
+        disk.goes_on();
+        renaming.close(session, &mut events).await;
+        renaming.holds("edge-1", &["r1.log", "r1.raw", "r1_2.log", "r1_2.raw"]);
+    }
+}
+
+/// The host is renamed twice before the disk answers, and its tab is closed
+/// and forgotten by then.
+#[tokio::test]
+async fn a_log_nobody_waits_for_any_more_follows_the_renamed_host_too() {
+    let mut renaming = Renaming::new().await;
+    let (disk, log) = SlowDisk::under(renaming.log(), Slow::Creating, 0);
+    let (session, mut events) = renaming.open(log).await;
+    disk.is_asked();
+    renaming.manager.close(session).unwrap();
+    while !matches!(
+        events.next().await.expect("no state said closed"),
+        SessionEvent::State(SessionState::Closed(_))
+    ) {}
+    renaming.manager.discard(session);
+
+    assert_eq!(renaming.rename("r1", "edge-1"), []);
+    assert_eq!(renaming.rename("edge-1", "edge-2"), []);
+    disk.goes_on();
+    log_begun(&renaming.folder("edge-2")).await;
+    assert!(!renaming.folder("r1").exists() && !renaming.folder("edge-1").exists());
+}
+
+/// The next file of a log is due, here by its size, as the host is renamed:
+/// it is created in the new place, where the one before is by then.
+#[tokio::test]
+async fn the_next_file_of_a_log_follows_the_renamed_host() {
+    let mut renaming = Renaming::new().await;
+    let log = renaming.log().with_header(false).with_max_size(Some(1));
+    let (disk, log) = SlowDisk::under(log, Slow::Creating, 1);
+    let (session, mut events) = renaming.open(log).await;
+    disk.is_asked();
+
+    assert_eq!(renaming.rename("r1", "edge-1"), []);
+    disk.goes_on();
+    renaming.close(session, &mut events).await;
+    assert!(!renaming.folder("r1").exists());
+    let files = fs::read_dir(renaming.folder("edge-1")).unwrap().count();
+    assert!(files > 1);
+    let check = renaming.check();
+    assert_eq!((check.unchanged, check.unfinished.len()), (files, 0));
+}
+
+/// An earlier host's logs are where the renamed host's are to go. It has none
+/// that could be mixed with them, so nothing is left behind, and its session
+/// logs where a new one to it would.
+#[tokio::test]
+async fn a_first_log_goes_where_the_renamed_hosts_next_ones_go() {
+    let mut renaming = Renaming::new().await;
+    let earlier = renaming.folder("edge-1");
+    fs::create_dir_all(&earlier).unwrap();
+    fs::write(earlier.join("r1.log"), "an earlier host's\n").unwrap();
+    let (disk, log) = SlowDisk::under(renaming.log(), Slow::Creating, 0);
+    let (session, mut events) = renaming.open(log).await;
+    disk.is_asked();
+
+    assert_eq!(renaming.rename("r1", "edge-1"), []);
+    disk.goes_on();
+    renaming.close(session, &mut events).await;
+    assert!(!renaming.folder("r1").exists());
+    let text = |name: &str| fs::read_to_string(earlier.join(name)).unwrap();
+    assert_eq!(text("r1.log"), "an earlier host's\n");
+    assert!(text("r1_2.log").contains("line 1"));
 }

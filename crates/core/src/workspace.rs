@@ -95,6 +95,8 @@ pub use jumps::{JumpChainError, UnreadableWay};
 pub use kind::{folder_kind, FolderKind};
 pub use made_for::{MadeFor, NotItsWorkspace};
 pub use moves::{HostMove, Moved};
+use no_replace::rename_new;
+pub(crate) use no_replace::rename_open_new;
 pub use platforms::PLATFORMS_FILE;
 pub use reach::Unavailable;
 pub use roles::{Role, RoleIcon, RoleSource, NEUTRAL_ROLE_COLOR, ROLES_FILE};
@@ -3066,7 +3068,7 @@ fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditErr
     fs::write(&temporary, text)
         .and_then(|()| match put {
             Put::Replace => fs::rename(&temporary, &path),
-            Put::New => no_replace::rename_new(&temporary, &path),
+            Put::New => rename_new(&temporary, &path),
         })
         .map_err(|error| {
             let _ = fs::remove_file(&temporary);
