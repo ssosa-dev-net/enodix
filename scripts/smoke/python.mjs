@@ -946,10 +946,16 @@ export async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
     { "python-interpreter": found.executable },
     "[data-python-form]",
   );
-  const mine = await until("the own interpreter checked", async () => {
-    const status = await shownStatus();
-    return status && status.kind !== "notSet" ? status : null;
-  });
+  // The app gives a Python 30 s to answer: its first start in a run can take
+  // about that long on a busy Windows.
+  const mine = await until(
+    "the own interpreter checked",
+    async () => {
+      const status = await shownStatus();
+      return status && status.kind !== "notSet" ? status : null;
+    },
+    40_000,
+  );
   if (
     mine.kind === "problem" &&
     !/cannot import the app's package/.test(mine.text)
@@ -976,7 +982,12 @@ export async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
     window.smokeLooking.observe(document.body, { childList: true, subtree: true });
   })()`);
   await clickOn("[data-python=set-up]");
-  await until("the setup offer", async () => (await dialogStep()) === "offer");
+  // It tries one Python after the other, each with its 30 s.
+  await until(
+    "the setup offer",
+    async () => (await dialogStep()) === "offer",
+    75_000,
+  );
   const lookedFor = await evaluate(`(() => {
     window.smokeLooking.disconnect();
     return window.smokeLookingFor;
