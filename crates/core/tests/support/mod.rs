@@ -876,6 +876,15 @@ impl TestSshServer {
         algorithms::parse_offer(&last)
     }
 
+    /// What each client to connect so far offered, oldest first.
+    pub fn client_offers(&self) -> Vec<algorithms::Offer> {
+        let received = self.received.lock().unwrap();
+        received
+            .iter()
+            .filter_map(|bytes| algorithms::parse_offer(&bytes.lock().unwrap()))
+            .collect()
+    }
+
     /// The Ed25519 client key the server accepts for [`USERNAME`].
     pub fn client_key(&self) -> &PrivateKey {
         &self.client_key
