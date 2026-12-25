@@ -477,10 +477,11 @@ try {
 # --- 3. The update path (#88) -------------------------------------------------
 #
 # Only with -UpdateFolder. An OLD copy (version 0.0.1) is installed; it was
-# built, like the NEW one, with a throwaway test key's public half and the
+# built, like the NEW one, with the public halves of two throwaway test keys
+# (a release key and a spare key, #175) and the
 # address https://localhost:<port>/latest.json (the release script's
-# build-time settings, scripts/update-path-build.mjs), so the real release
-# key is never involved. This Windows trusts a certificate made here for
+# build-time settings, scripts/update-path-build.mjs), so the real
+# keys are never involved. This Windows trusts a certificate made here for
 # localhost, and the mapped Node serves the files over https
 # (scripts/update-path-server.mjs).
 #   a. The server offers an OLDER signed installer under version 99.0.0: the
@@ -489,6 +490,9 @@ try {
 #   b. The server offers the NEW installer, signed for its version: the same
 #      click downloads it, checks the signature, runs the installer
 #      passively, and the new version starts on its own.
+#   c. The old copy again, offered the same NEW installer signed by the SPARE
+#      key, as after the release key was lost (#175): it updates itself just
+#      as in b.
 
 if ($UpdateFolder) {
   $debugPort = 9334
@@ -557,6 +561,33 @@ if ($UpdateFolder) {
     return ((Get-Content $outFile) | Select-Object -Last 1 | ConvertFrom-Json)
   }
 
+  # The installed old copy is offered the new release by $manifest and
+  # installs it by itself.
+  function UpdatesItself([string]$manifest) {
+    Copy-Item (Join-Path $UpdateFolder $manifest) (Join-Path $served "latest.json") -Force
+    $started = Get-Date
+    $null = StartInstalledApp "the old copy"
+    $notice = Drive "notice"
+    Write-Output "the update notice: $($notice | ConvertTo-Json -Compress)"
+    if ($notice.version -ne $info.newVersion -or -not $notice.install) { Problem "the notice was not an offer of $($info.newVersion): $($notice | ConvertTo-Json -Compress)" }
+    $clicked = Drive "install"
+    if ($clicked.error) { Problem "installing the update showed an error: $($clicked.error)" }
+    $deadline = (Get-Date).AddSeconds(300)
+    while ((InstalledVersion) -ne $info.newVersion -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+    $deadline = (Get-Date).AddSeconds(120)
+    while ((Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) { Problem "the installer was still running 120 s after the version changed" }
+    Write-Output "installed version: $(InstalledVersion), $(Elapsed $started) s after the start"
+    if ((InstalledVersion) -ne $info.newVersion) { Problem "the old copy did not update itself to $($info.newVersion) (installed: '$(InstalledVersion)')" }
+    # The installer starts the new version again, as the updater's restart does.
+    $window = WaitWindow "$product*" 90
+    $running = @(Get-Process -Name $product -ErrorAction SilentlyContinue)
+    if (-not $window -or $running.Count -eq 0) { Problem "the new version did not start again after the update" } else { Write-Output "the new version started again by itself" }
+    $fileVersion = (Get-Item (Join-Path $install "$product.exe")).VersionInfo.ProductVersion
+    Write-Output "$product.exe is version $fileVersion"
+    if ($fileVersion -notlike "$($info.newVersion)*") { Problem "$product.exe is version $fileVersion, not $($info.newVersion)" }
+  }
+
   try {
     $info = Get-Content (Join-Path $UpdateFolder "update-test.json") -Raw | ConvertFrom-Json
     $oldInstaller = Join-Path $UpdateFolder $info.oldInstaller.Replace("/", "\")
@@ -605,31 +636,17 @@ if ($UpdateFolder) {
     StopInstalledApp
 
     Step "update path (b): the old copy updates itself to $($info.newVersion)"
-    Copy-Item (Join-Path $UpdateFolder "latest-good.json") (Join-Path $served "latest.json") -Force
-    $started = Get-Date
-    $null = StartInstalledApp "the old copy"
-    $notice = Drive "notice"
-    Write-Output "the update notice: $($notice | ConvertTo-Json -Compress)"
-    if ($notice.version -ne $info.newVersion -or -not $notice.install) { Problem "the notice was not an offer of $($info.newVersion): $($notice | ConvertTo-Json -Compress)" }
-    $clicked = Drive "install"
-    if ($clicked.error) { Problem "installing the update showed an error: $($clicked.error)" }
-    $deadline = (Get-Date).AddSeconds(300)
-    while ((InstalledVersion) -ne $info.newVersion -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
-    $deadline = (Get-Date).AddSeconds(120)
-    while ((Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    if (Get-Process | Where-Object { $_.ProcessName -match '^(Un|Un_.*|Au_)$' -or $_.ProcessName -like '*-setup' }) { Problem "the installer was still running 120 s after the version changed" }
-    Write-Output "installed version: $(InstalledVersion), $(Elapsed $started) s after the start"
-    if ((InstalledVersion) -ne $info.newVersion) { Problem "the old copy did not update itself to $($info.newVersion) (installed: '$(InstalledVersion)')" }
-    # The installer starts the new version again, as the updater's restart does.
-    $window = WaitWindow "$product*" 90
-    $running = @(Get-Process -Name $product -ErrorAction SilentlyContinue)
-    if (-not $window -or $running.Count -eq 0) { Problem "the new version did not start again after the update" } else { Write-Output "the new version started again by itself" }
-    $fileVersion = (Get-Item (Join-Path $install "$product.exe")).VersionInfo.ProductVersion
-    Write-Output "$product.exe is version $fileVersion"
-    if ($fileVersion -notlike "$($info.newVersion)*") { Problem "$product.exe is version $fileVersion, not $($info.newVersion)" }
+    UpdatesItself "latest-good.json"
     $log = Get-Content $serverLog -Raw
     if ($log -notmatch "GET /new/") { Problem "the server never saw the new installer asked for" }
-    Write-Output "the server's log:`n$log"
+
+    Step "update path (c): the old copy updates itself to $($info.newVersion), signed by the spare key"
+    StopInstalledApp
+    Run (Join-Path $install "uninstall.exe") "/S" "uninstall the updated copy"
+    Run $oldInstaller "/S" "install the old copy again"
+    if ((InstalledVersion) -ne $info.oldVersion) { Problem "the old copy, installed again, is version '$(InstalledVersion)', not $($info.oldVersion)" }
+    UpdatesItself "latest-spare.json"
+    Write-Output "the server's log:`n$(Get-Content $serverLog -Raw)"
   } catch {
     Problem "the update path check stopped: $($_.Exception.Message)"
     try { ShowAppLogs } catch { Write-Host "the app's logs could not be shown: $($_.Exception.Message)" }

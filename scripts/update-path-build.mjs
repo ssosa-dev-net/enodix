@@ -1,18 +1,23 @@
 // Builds what the update-path check needs (#88): an "old" and a "new"
 // installer signed with a THROWAWAY test key made for this run, and the
 // manifests the check's local server offers. Nothing here touches the real
-// release key: the test key pair is generated below, the build gets only
-// it, and the real key's variables are replaced, never read.
+// keys: a test release key and a test spare key (#175) are generated below,
+// the builds get only those, and the real key's variables are replaced, never
+// read.
 //
 //   npm run test:update:build
 //   npm run test:installer:sandbox -- --old <older setup.exe> --update target/update-path
 //
 // What it makes in target/update-path/:
 //
-//   old/enodix_<old>_x64-setup.exe(.sig)   version 0.0.1, the test public key
-//                                          and the test server's address built in
-//   new/enodix_<new>_x64-setup.exe(.sig)   the current version, same key and address
+//   old/enodix_<old>_x64-setup.exe(.sig)   version 0.0.1, the two test public
+//                                          keys and the test server's address
+//                                          built in
+//   new/enodix_<new>_x64-setup.exe(.sig)   the current version, same keys and address
 //   latest-good.json     offers the new installer (what a real release serves)
+//   latest-spare.json    offers the same new installer, signed by the spare
+//                        key instead (a release made after the release key
+//                        was lost)
 //   latest-forged.json   offers the OLD installer and its genuine signature
 //                        under version 99.0.0 (a downgrade passed off as new)
 //   update-test.json     the versions, file names and port, read by the sandbox
@@ -30,6 +35,7 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -39,7 +45,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -57,7 +63,7 @@ const OLD_VERSION = "0.0.1";
 const FORGED_VERSION = "99.0.0";
 const PORT = 8443;
 const ADDRESS = `https://localhost:${PORT}`;
-/** The password of the throwaway key (it protects nothing). */
+/** The password of the throwaway keys (it protects nothing). */
 const TEST_PASSWORD = "enodix-update-path-test";
 
 /** Throws, so that the cleanup below always runs: only the top level exits. */
@@ -120,7 +126,47 @@ function setVersion(from, to) {
   );
 }
 
-function build(folder, key, version) {
+/** A throwaway key pair in `keyFolder`. */
+function makeKey(name) {
+  const key = {
+    privateFile: join(keyFolder, `${name}.key`),
+    publicFile: join(keyFolder, `${name}.key.pub`),
+  };
+  run(process.execPath, [
+    TAURI,
+    "signer",
+    "generate",
+    "--ci",
+    "-w",
+    key.privateFile,
+    "-p",
+    TEST_PASSWORD,
+  ]);
+  if (!existsSync(key.publicFile)) fail(`the ${name} key pair was not written`);
+  return key;
+}
+
+/** `file`'s signature by `key` for `version`, made on a copy so that the
+ * one beside the file stays. */
+function signatureBy(key, file, version) {
+  const copy = join(keyFolder, basename(file));
+  copyFileSync(file, copy);
+  run(process.execPath, [
+    TAURI,
+    "signer",
+    "sign",
+    "-f",
+    key.privateFile,
+    "-p",
+    TEST_PASSWORD,
+    "--app-version",
+    version,
+    copy,
+  ]);
+  return readFileSync(`${copy}.sig`, "utf8").trim();
+}
+
+function build(folder, key, spare, version) {
   rmSync(folder, { recursive: true, force: true });
   mkdirSync(folder, { recursive: true });
   run(process.execPath, [join(ROOT, "scripts", "release.mjs")], {
@@ -129,6 +175,7 @@ function build(folder, key, version) {
     TAURI_SIGNING_PRIVATE_KEY: key.privateFile,
     TAURI_SIGNING_PRIVATE_KEY_PASSWORD: TEST_PASSWORD,
     ENODIX_UPDATER_PUBKEY: key.publicFile,
+    ENODIX_UPDATER_SPARE_PUBKEY: spare.publicFile,
     ENODIX_UPDATE_ENDPOINT: `${ADDRESS}/latest.json`,
     ENODIX_RELEASE_URL: `${ADDRESS}/${folder.endsWith("old") ? "old" : "new"}/`,
     ENODIX_RELEASE_OUT: folder,
@@ -145,24 +192,11 @@ function main() {
   const newVersion = currentVersion();
   if (newVersion === OLD_VERSION) fail(`the current version is ${OLD_VERSION}`);
 
-  // The throwaway key pair, outside the repository (the release script
+  // The throwaway key pairs, outside the repository (the release script
   // refuses a key inside it), deleted at the end.
   keyFolder = mkdtempSync(join(tmpdir(), "enodix-update-test-key-"));
-  const key = {
-    privateFile: join(keyFolder, "test-updater.key"),
-    publicFile: join(keyFolder, "test-updater.key.pub"),
-  };
-  run(process.execPath, [
-    TAURI,
-    "signer",
-    "generate",
-    "--ci",
-    "-w",
-    key.privateFile,
-    "-p",
-    TEST_PASSWORD,
-  ]);
-  if (!existsSync(key.publicFile)) fail("the test key pair was not written");
+  const key = makeKey("test-updater");
+  const spare = makeKey("test-spare");
 
   rmSync(OUT, { recursive: true, force: true });
   mkdirSync(OUT, { recursive: true });
@@ -172,12 +206,10 @@ function main() {
   // script runs `cargo metadata --locked`: bring the lock in line (only the
   // members' entries change; cleanup() restores it).
   run("cargo", ["update", "--workspace", "--offline"]);
-  build(join(OUT, "old"), key, OLD_VERSION);
+  build(join(OUT, "old"), key, spare, OLD_VERSION);
   git("checkout", "--", ...VERSION_FILES);
   versionChanged = false;
-  build(join(OUT, "new"), key, newVersion);
-  cleanup(); // the key deleted
-
+  build(join(OUT, "new"), key, spare, newVersion);
   const installer = (folder, version) => {
     const name = `enodix_${version}_x64-setup.exe`;
     if (!existsSync(join(OUT, folder, name))) fail(`no ${folder}/${name}`);
@@ -185,9 +217,26 @@ function main() {
   };
   const oldName = installer("old", OLD_VERSION);
   const newName = installer("new", newVersion);
+  const spareSignature = signatureBy(
+    spare,
+    join(OUT, "new", newName),
+    newVersion,
+  );
+  cleanup(); // the keys deleted
+
   const good = JSON.parse(
     readFileSync(join(OUT, "new", "latest.json"), "utf8"),
   );
+  const bySpare = {
+    ...good,
+    notes: "the new release, signed by the spare key",
+    platforms: {
+      "windows-x86_64": {
+        ...good.platforms["windows-x86_64"],
+        signature: spareSignature,
+      },
+    },
+  };
   const oldSignature = readFileSync(join(OUT, "old", `${oldName}.sig`), "utf8");
   const forged = {
     ...good,
@@ -201,6 +250,10 @@ function main() {
     },
   };
   writeFileSync(join(OUT, "latest-good.json"), JSON.stringify(good, null, 2));
+  writeFileSync(
+    join(OUT, "latest-spare.json"),
+    JSON.stringify(bySpare, null, 2),
+  );
   writeFileSync(
     join(OUT, "latest-forged.json"),
     JSON.stringify(forged, null, 2),
@@ -231,7 +284,7 @@ function main() {
     ),
   );
   console.log(
-    `\nupdate-path-build: ${oldName} (old, ${OLD_VERSION}) and ${newName} (new) are in ${OUT}, signed with a throwaway key that is now deleted.\n` +
+    `\nupdate-path-build: ${oldName} (old, ${OLD_VERSION}) and ${newName} (new) are in ${OUT}, signed with throwaway keys that are now deleted.\n` +
       `Run: npm run test:installer:sandbox -- --old <previous release's setup.exe> --update ${OUT}`,
   );
 }

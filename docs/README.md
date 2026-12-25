@@ -43,3 +43,5 @@ who changes the code, the others are for maintainers:
 - [Linux checks](dev/linux.md): how the Linux packages are built and checked.
 - [Making a release](dev/releasing.md): what a release contains, the
   updater key and publishing with GitHub Actions.
+- [The spare update key](dev/spare-update-key.md): the second key installed
+  copies can trust, how to make it and when to use it.

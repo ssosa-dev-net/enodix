@@ -6,18 +6,23 @@
 //! `old.bin` as 0.6.0, `old-unversioned.bin` with no version, as a release
 //! made before the Tauri CLI named it.
 //!
+//! The spare key (#175) has the same: `new.bin.spare.sig` and
+//! `old.bin.spare.sig` are the same files signed by a second throwaway key,
+//! `spare.key.pub`; `other.key.pub` is a third that signed nothing.
+//!
 //! What refuses a downgrade is the plugin, with the release build's
 //! configuration (`requireSignedVersion`): an older signed installer
 //! offered under a higher number, or one whose signature names no version,
 //! is never installed. A configuration without that setting gets no
 //! plugin from the shell at all.
 
+use enodix_core::update::SpareKey;
 use serde_json::{json, Value};
 use tauri::test::{mock_builder, mock_context, noop_assets};
 use tauri_plugin_updater::UpdaterExt;
 
 use super::support::http::{Reply, TestHttpServer};
-use crate::updater_plugin;
+use crate::{find_update, updater_plugin};
 
 /// The release's platform as these tests name it, on every system (the
 /// plugin would look for its own, `windows-x86_64` and the like).
@@ -44,6 +49,13 @@ fn release_config() -> Value {
     })
 }
 
+/// The same for a build that also trusts the spare key.
+fn config_with_spare() -> Value {
+    let mut config = release_config();
+    config["sparePubkey"] = fixture_text("spare.key.pub").into();
+    config
+}
+
 /// What a check and a download (which verifies the signature) came to.
 #[derive(Debug, PartialEq)]
 enum Outcome {
@@ -57,6 +69,7 @@ enum Outcome {
 /// the signature of `signed`.
 async fn offered(config: Value, announced: &str, served: &str, signed: &str) -> Outcome {
     let plugin = updater_plugin(Some(&config)).expect("the release configuration installs");
+    let spare = SpareKey::of_config(&config);
     let mut context = mock_context(noop_assets());
     context.package_info_mut().version = "0.8.1".parse().unwrap();
     let mut config = config;
@@ -82,14 +95,12 @@ async fn offered(config: Value, announced: &str, served: &str, signed: &str) -> 
         }
     });
     let server = TestHttpServer::serving(&release.to_string()).await;
-    let update = app
-        .updater_builder()
-        .target(TARGET)
-        .endpoints(vec![server.url("/latest.json").parse().unwrap()])
-        .unwrap()
-        .build()
-        .unwrap()
-        .check()
+    let builder = || {
+        app.updater_builder()
+            .target(TARGET)
+            .endpoints(vec![server.url("/latest.json").parse().unwrap()])
+    };
+    let update = find_update(builder, spare.as_ref())
         .await
         .expect("the check works")
         .expect("a newer version is offered");
@@ -138,6 +149,49 @@ async fn a_signature_that_names_no_version_is_refused() {
 #[tokio::test]
 async fn another_file_under_a_genuine_signature_is_refused() {
     let outcome = offered(release_config(), "0.9.0", "old.bin", "new.bin").await;
+    assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+}
+
+/// The day the release key is gone (#175): a release that the spare key
+/// signed is accepted by a copy that knows both keys, and the release key's
+/// own still is.
+#[tokio::test]
+async fn a_release_signed_by_the_spare_key_is_accepted_by_a_copy_that_knows_it() {
+    for signed in ["new.bin.spare", "new.bin"] {
+        assert_eq!(
+            offered(config_with_spare(), "0.9.0", "new.bin", signed).await,
+            Outcome::Verified("0.9.0".into()),
+            "{signed}"
+        );
+    }
+}
+
+/// A copy that knows only the release key, or another spare key, refuses
+/// it.
+#[tokio::test]
+async fn a_release_signed_by_a_key_the_copy_does_not_know_is_refused() {
+    let mut other = config_with_spare();
+    other["sparePubkey"] = fixture_text("other.key.pub").into();
+    for config in [release_config(), other] {
+        let outcome = offered(config, "0.9.0", "new.bin", "new.bin.spare").await;
+        assert!(
+            matches!(&outcome, Outcome::Refused(why) if why.contains("different key")),
+            "{outcome:?}"
+        );
+    }
+}
+
+/// The spare key is held to the release key's rules: an older release
+/// offered as a newer one, and another file under a genuine signature, are
+/// refused.
+#[tokio::test]
+async fn the_spare_key_signs_for_one_version_and_one_file() {
+    let outcome = offered(config_with_spare(), "0.9.0", "old.bin", "old.bin.spare").await;
+    assert!(
+        matches!(&outcome, Outcome::Refused(why) if why.contains("0.6.0")),
+        "{outcome:?}"
+    );
+    let outcome = offered(config_with_spare(), "0.9.0", "old.bin", "new.bin.spare").await;
     assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
 }
 

@@ -72,7 +72,7 @@ use enodix_core::session::{
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
-use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
+use enodix_core::update::{InstallKind, SpareKey, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
     checked_forwards, folder_kind, workspace_id_at, ConnectPlan, EditError, EffectiveSettings,
     EntryNow, ExpandError, FilterView, Folder, FolderContents, FolderDeletion, FolderKind,
@@ -6347,6 +6347,8 @@ struct Updates {
     /// The updater plugin is registered (only in builds made by the release
     /// script, which gives it the release key and the server's address).
     updater_plugin: bool,
+    /// The second key this build trusts, if it was given one (#175).
+    spare_key: Option<SpareKey>,
 }
 
 /// How this copy was deployed and whether it can check at all.
@@ -6390,8 +6392,8 @@ async fn update_check_now(updates: State<'_, Updates>) -> Result<UpdateStatus, S
 /// allows it (an installed copy with the updater, and no policy against it:
 /// asked before the updater's own request), and only the version
 /// offered. The updater asks the same release server, checks the
-/// download's signature against the release key, starts the installer and
-/// ends the app.
+/// download's signature against the release key (or the spare key, if that
+/// signed it: `find_update`), starts the installer and ends the app.
 #[tauri::command]
 async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -6403,21 +6405,20 @@ async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(
         .checker
         .source()
         .ok_or("this build has no release server")?;
-    let endpoint = source.url().parse().map_err(|error| format!("{error}"))?;
-    let ending = app.clone();
-    let update = app
-        .updater_builder()
-        // On Windows it ends the app itself, which then does nothing of what
-        // it does as it quits: what is being written is waited for here
-        // (#494).
-        .on_before_exit(move || {
-            ending.state::<InOrder>().finish_with_the_app();
-            ending.cleanup_before_exit();
-        })
-        .endpoints(vec![endpoint])
-        .and_then(|builder| builder.build())
-        .map_err(|error| error.to_string())?
-        .check()
+    let endpoint: tauri::Url = source.url().parse().map_err(|error| format!("{error}"))?;
+    let builder = || {
+        let ending = app.clone();
+        app.updater_builder()
+            // On Windows it ends the app itself, which then does nothing of
+            // what it does as it quits: what is being written is waited for
+            // here (#494).
+            .on_before_exit(move || {
+                ending.state::<InOrder>().finish_with_the_app();
+                ending.cleanup_before_exit();
+            })
+            .endpoints(vec![endpoint.clone()])
+    };
+    let update = find_update(builder, updates.spare_key.as_ref())
         .await
         .map_err(|error| format!("the update could not be fetched: {error}"))?
         .ok_or("the release server no longer offers a newer version")?;
@@ -6433,6 +6434,28 @@ async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(
         .map_err(|error| format!("the update could not be installed: {error}"))?;
     // On Windows the installer has taken over and the app has ended.
     app.restart();
+}
+
+/// Asks the release server for a newer release with the updater `builder`
+/// makes, which checks what it downloads with the release key. A release
+/// whose signature names the spare key (#175) is given to an updater that
+/// checks with that key instead: the same answer of the server, not asked
+/// again. Either way nothing is installed that its key did not sign for the
+/// version announced.
+async fn find_update(
+    builder: impl Fn() -> tauri_plugin_updater::Result<tauri_plugin_updater::UpdaterBuilder>,
+    spare: Option<&SpareKey>,
+) -> tauri_plugin_updater::Result<Option<tauri_plugin_updater::Update>> {
+    let Some(update) = builder()?.build()?.check().await? else {
+        return Ok(None);
+    };
+    match spare.filter(|spare| spare.signed(&update.signature)) {
+        Some(spare) => builder()?
+            .pubkey(spare.pubkey())
+            .build()?
+            .restore_update(update.raw_json),
+        None => Ok(Some(update)),
+    }
 }
 
 /// Opens the offered release's web page in the default browser.
@@ -7254,6 +7277,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(Updates {
                 checker,
                 updater_plugin,
+                spare_key: updater_config.as_ref().and_then(SpareKey::of_config),
             });
             let log_copies = LogCopies::default();
             log_copies.tell(activity.clone());

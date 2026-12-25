@@ -8,7 +8,8 @@
 //!
 //! - an installed copy offers to install ([`UpdateAction::Install`]); the
 //!   shell installs only when the user says so, through the Tauri updater,
-//!   which checks the download's signature against the release key;
+//!   which checks the download's signature against the release key, or
+//!   against the spare key when that is what signed it ([`SpareKey`]);
 //! - every other copy (the portable zip, marked by [`PORTABLE_MARKER`]; a
 //!   program copied out of an installation; a development build) only
 //!   notifies ([`UpdateAction::Notify`]) and never replaces itself.
@@ -27,6 +28,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use base64ct::{Base64, Encoding};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
@@ -287,6 +289,64 @@ pub fn updater_config_installs(config: &serde_json::Value) -> Result<(), Updater
         }
     }
     Ok(())
+}
+
+/// The spare update key (#175): a second key that a build trusts, for the
+/// day the release key is lost or leaks. The Tauri updater knows one key
+/// and tries only that; the shell gives it this one instead for a release
+/// that the spare key signed ([`SpareKey::signed`]). The updater then checks
+/// the signature with it exactly as with the release key, version included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpareKey {
+    /// The public key as the updater takes it (the `.pub` file's contents).
+    pubkey: String,
+    id: KeyId,
+}
+
+/// What a minisign key and its signatures name the key by. It is not a
+/// proof of anything: it only says which key to check a signature with.
+type KeyId = [u8; 8];
+
+impl SpareKey {
+    /// The spare key of a build whose updater configuration is `config`
+    /// (`sparePubkey`, as `scripts/release.mjs` writes it). None if it has
+    /// none, or one that is no key or is the release key again: the build
+    /// then trusts the release key alone.
+    pub fn of_config(config: &serde_json::Value) -> Option<Self> {
+        let key = |name| config.get(name).and_then(serde_json::Value::as_str);
+        let pubkey = key("sparePubkey")?.trim();
+        // A key: the algorithm (2 bytes), its id (8) and the key (32).
+        let id = minisign_key_id(pubkey, 42)?;
+        let release = key("pubkey").and_then(|key| minisign_key_id(key.trim(), 42));
+        (release != Some(id)).then(|| Self {
+            pubkey: pubkey.to_owned(),
+            id,
+        })
+    }
+
+    /// The key, as the updater takes it.
+    pub fn pubkey(&self) -> &str {
+        &self.pubkey
+    }
+
+    /// Whether `signature` (a platform's in the release manifest) says that
+    /// this key made it, so that it is the one to check it with. Anyone can
+    /// write that: only the updater's check with this key proves it.
+    pub fn signed(&self, signature: &str) -> bool {
+        // A signature: the algorithm (2 bytes), the key's id (8), then 64.
+        minisign_key_id(signature.trim(), 74) == Some(self.id)
+    }
+}
+
+/// The key's id in a minisign file as Tauri wraps it (its lines in base64):
+/// on the second line, in base64 again, `length` bytes long.
+fn minisign_key_id(wrapped: &str, length: usize) -> Option<KeyId> {
+    let text = String::from_utf8(Base64::decode_vec(wrapped).ok()?).ok()?;
+    let line = Base64::decode_vec(text.lines().nth(1)?.trim()).ok()?;
+    if line.len() != length {
+        return None;
+    }
+    line.get(2..10)?.try_into().ok()
 }
 
 /// The outcome of a check.
