@@ -1425,8 +1425,19 @@ pub(super) struct Claims {
     gate: tokio::sync::Mutex<()>,
     /// Held while an upload is put in place: a link and the file it leads to
     /// are two names of one file (#639), which for a moment is at neither.
-    placing: tokio::sync::Mutex<()>,
+    /// Uploads through no link share it, as they have a file each.
+    placing: tokio::sync::RwLock<()>,
     list: Mutex<Vec<Claim>>,
+}
+
+/// [`Claims::placing`], held.
+enum Placing<'a> {
+    Shared {
+        _held: tokio::sync::RwLockReadGuard<'a, ()>,
+    },
+    Alone {
+        _held: tokio::sync::RwLockWriteGuard<'a, ()>,
+    },
 }
 
 struct Claim {
@@ -1439,6 +1450,19 @@ struct Claim {
 }
 
 impl Claims {
+    /// Waits until no other upload is putting in place what may be the same
+    /// file: `linked` for an upload through a link.
+    async fn placing(&self, linked: bool) -> Placing<'_> {
+        match linked {
+            true => Placing::Alone {
+                _held: self.placing.write().await,
+            },
+            false => Placing::Shared {
+                _held: self.placing.read().await,
+            },
+        }
+    }
+
     fn others(&self, id: TransferId, folder: &str) -> u64 {
         let list = self.list.lock().unwrap();
         list.iter()
@@ -2526,20 +2550,24 @@ async fn through_link(
     let mut behind = device_step(sftp, link.behind_link(&path)).await?;
     if matches!(behind, Behind::Unsaid | Behind::Nothing) {
         // Another upload may have been putting that file in place.
-        let _alone = progress.claims.0.placing.lock().await;
+        let _alone = progress.claims.0.placing(true).await;
         behind = device_step(sftp, link.behind_link(&path)).await?;
+    }
+    // The part of the file the link led to is no other file's.
+    let beside = |part: &str| part.rfind(".part-").map(|at| part[..at].to_owned());
+    if let (Some(part), Behind::File(_) | Behind::NoLink) = (&transfer.resume, &behind) {
+        let goes_to = match &behind {
+            Behind::File(target) => target,
+            _ => &path,
+        };
+        if beside(part) != beside(&remote_temp(goes_to, 0)) {
+            return Err(TransferError::LinkMoved { path });
+        }
     }
     let mut through = transfer.clone();
     match behind {
         Behind::NoLink => return Ok(None),
         Behind::File(target) => {
-            // The part of the file the link led to is no other file's.
-            if let Some(part) = &transfer.resume {
-                let beside = |part: &str| part.rfind(".part-").map(|at| part[..at].to_owned());
-                if beside(part) != beside(&remote_temp(&target, 0)) {
-                    return Err(TransferError::LinkMoved { path });
-                }
-            }
             through.remote = target;
             through.through = Some(Through::To(path));
         }
@@ -3353,6 +3381,7 @@ async fn sftp_upload(
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
     let (allow_in_place, always_in_place) = (options.in_place, options.write_in_place);
+    let linked = options.through.is_some();
     // The upload's own name, where it goes through a link.
     let named = match &options.through {
         Some(Through::To(name)) => name,
@@ -3437,11 +3466,8 @@ async fn sftp_upload(
         None => free_remote_temp(sftp, remote).await,
     };
     let there = {
-        // Behind a link another upload may be putting that file in place.
-        let _alone = match options.through {
-            Some(_) => Some(progress.claims.0.placing.lock().await),
-            None => None,
-        };
+        // Another upload may be putting that file in place, through a link.
+        let _placing = progress.claims.0.placing(linked).await;
         device_step(sftp, sftp.attributes(remote)).await
     };
     let old_mode = match there {
@@ -3459,7 +3485,7 @@ async fn sftp_upload(
         }
         // Nor does anything take the place of `/dev/null` (#639). A device
         // that does not say what is there is believed to hold a file.
-        Ok(there) if options.through.is_some() && is_special(there.permissions) => {
+        Ok(there) if linked && is_special(there.permissions) => {
             return Outcome::Failed {
                 error: TransferError::LinkToNoFile {
                     path: named.to_owned(),
@@ -3551,7 +3577,7 @@ async fn sftp_upload(
         }
         let first = free_remote_temp(sftp, remote).await;
         // Asked again behind a link: its folder may take no new files.
-        let known = sftp.renames_known() && options.through.is_none();
+        let known = sftp.renames_known() && !linked;
         let renames = match known {
             true => Ok((true, None)),
             false => device_renames(sftp, &first, &temp).await,
@@ -3559,7 +3585,7 @@ async fn sftp_upload(
         match renames {
             Ok((true, _)) => {}
             Err(failure)
-                if options.through.is_some()
+                if linked
                     && old_mode.is_some()
                     && matches!(
                         failure.0,
@@ -3597,8 +3623,8 @@ async fn sftp_upload(
     }
     // Written over the file itself, there is no later moment to look: the
     // checks above took time, and opening it empties it (#525).
-    let alone = match in_place {
-        true => Some(progress.claims.0.placing.lock().await),
+    let placing = match in_place {
+        true => Some(progress.claims.0.placing(linked).await),
         false => None,
     };
     if in_place {
@@ -3641,7 +3667,7 @@ async fn sftp_upload(
             }
         },
     };
-    drop(alone);
+    drop(placing);
     let mut hasher = Hasher::new();
     let written = std::sync::atomic::AtomicU64::new(0);
     let copying = async {
@@ -3728,7 +3754,7 @@ async fn sftp_upload(
     let stat = async {
         // Behind a link another upload may be putting that file in place.
         let _alone = match link_itself {
-            true => Some(progress.claims.0.placing.lock().await),
+            true => Some(progress.claims.0.placing(true).await),
             false => None,
         };
         sftp.stat(&temp)
@@ -3818,11 +3844,19 @@ async fn sftp_upload(
             let placed = if in_place {
                 Ok(match probe_left {
                     Some(name) => Placed::InPlaceLeaving { name },
-                    None if options.through.is_some() => Placed::InPlaceThroughLink,
+                    None if linked => Placed::InPlaceThroughLink,
                     None => Placed::InPlace,
                 })
             } else {
-                let _alone = progress.claims.0.placing.lock().await;
+                let _placing = progress.claims.0.placing(linked).await;
+                // Lost while it waited: whole, but not at its name.
+                if let Some(lost) = sftp.lost_reason() {
+                    let keep = progress.keeping();
+                    return Outcome::Failed {
+                        error: TransferError::Lost(lost),
+                        partial: leave_upload(sftp, keep, &temp, worth_keeping).await,
+                    };
+                }
                 if let Err(error) = still_as_expected(link, sftp, options).await {
                     return Outcome::Failed {
                         error,

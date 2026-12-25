@@ -181,10 +181,10 @@ pub enum SaveOutcome {
     /// changed is not known: the device's words. Nothing was written. Save
     /// again with `overwrite` to write it all the same.
     Unread { reason: String },
-    /// The device cannot rename, or does not say where the link leads that
-    /// has the file's name, so the file can only be written directly, which a
-    /// failure part-way would leave partly written: nothing was written. Save
-    /// again with `direct` to write it.
+    /// The file can only be written directly: the device cannot rename, does
+    /// not say where the link at that name leads, or lets no new file be made
+    /// there. A failure part-way would leave it partly written: nothing was
+    /// written. Save again with `direct` to write it.
     DirectOnly { reason: String },
 }
 

@@ -1246,7 +1246,7 @@ async fn cancelled_with_a_part(
 /// #639: the part lies beside the file the link leads to, and goes on there.
 #[tokio::test]
 async fn a_cancelled_upload_through_a_link_goes_on_from_its_part() {
-    for turned in [false, true] {
+    for turned in [None, Some(true), Some(false)] {
         let (server, remote) = sftp_server().await;
         if !link_chain(&remote) {
             return;
@@ -1260,13 +1260,15 @@ async fn a_cancelled_upload_through_a_link_goes_on_from_its_part() {
         assert!(transfers.check_resume(id).await.unwrap().bytes > 0);
 
         let link = remote.path().join("link.cfg");
-        if turned {
+        if let Some(to_another) = turned {
+            // Another file has the name since: behind the link, or itself.
             fs::remove_file(&link).unwrap();
-            fs::write(remote.path().join("other.cfg"), "another file\n").unwrap();
-            assert!(linked("other.cfg", &link));
+            let other = if to_another { "other.cfg" } else { "link.cfg" };
+            fs::write(remote.path().join(other), "another file\n").unwrap();
+            assert!(!to_another || linked(other, &link));
         }
         let (_, watch) = transfers.resume(id).unwrap();
-        if !turned {
+        if turned.is_none() {
             assert_eq!(done(outcome(watch).await).placed, Placed::Renamed);
             both_links_stay(&remote, &bytes);
             continue;
@@ -1276,7 +1278,7 @@ async fn a_cancelled_upload_through_a_link_goes_on_from_its_part() {
         };
         let partial = Partial::Kept { part };
         assert_eq!(outcome(watch).await, Outcome::Failed { error, partial });
-        assert!(is_link(&link));
+        assert_eq!(is_link(&link), turned == Some(true));
         assert_eq!(fs::read(&link).unwrap(), b"another file\n");
     }
 }
@@ -1386,20 +1388,40 @@ async fn uploads_to_a_link_and_to_its_file_at_once_both_succeed() {
         if !follows {
             server.sftp_quirks().realpath_keeps_links();
         }
+        let run = remote.path().join("etc/run.cfg");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // Where the link is written in place, its size may be looked at
+        // once the other file is there: only the same size goes then.
         let local = TempDir::new().unwrap();
-        let path = local_file(&local, "run.cfg", &content(2_000));
+        let sizes = [2_000, if follows { 3_000 } else { 2_000 }];
+        let to_link = local_file(&local, "a", &content(sizes[0]));
+        let to_file = local_file(&local, "b", &content(sizes[1]));
         let transfers = engine(&server).await;
         let watches: Vec<_> = (0..60)
             .map(|n| {
-                let to = ["/link.cfg", "/etc/run.cfg"][n % 2];
-                let upload = Transfer::upload(&path, to).in_place(!follows);
+                let upload = match n % 2 {
+                    0 => Transfer::upload(&to_link, "/link.cfg").in_place(!follows),
+                    _ => Transfer::upload(&to_file, "/etc/run.cfg"),
+                };
                 transfers.add(HOST, upload).1
             })
             .collect();
         for watch in watches {
             done(outcome(watch).await);
         }
-        both_links_stay(&remote, &content(2_000));
+        let size = fs::metadata(&run).unwrap().len() as usize;
+        assert!(sizes.contains(&size), "{size}");
+        both_links_stay(&remote, &content(size));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&run).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "a private file stays private");
+        }
     }
 }
 
