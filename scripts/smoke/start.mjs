@@ -17,10 +17,12 @@ import {
   createWorkspace,
   expandFolder,
   filesBelow,
+  forgetGoneWorkspace,
   headlessInventory,
   listenOnThePagePorts,
   mouseClick,
   pageTools,
+  paneTool,
   startApp,
   startReleaseServer,
   startServer,
@@ -100,12 +102,31 @@ export async function reach(context, from, to) {
   return Math.max(from, wanted);
 }
 
+/**
+ * For an area that starts from a session and does not run right after the one
+ * before it in the table (those between were left out): a connected quick
+ * connection shown, whatever the last area left there.
+ */
+export async function shownSession(context) {
+  const { evaluate, screen, status } = context;
+  if (
+    (await status()) === "Connected" &&
+    (await screen()).trimEnd().endsWith("test-ssh$")
+  )
+    return;
+  if (!(await evaluate(`!!document.querySelector(".slot.connect")`)))
+    await newTab(context);
+  await quickSession(context);
+  console.log("start - a session of its own");
+}
+
 /** The smoke workspace opened from the welcome view. */
 async function openWorkspace({ evaluate }) {
   const row = `[data-welcome-workspace=${JSON.stringify(workspace)}]`;
   await until("the welcome view", () =>
     evaluate(`!!document.querySelector(${JSON.stringify(row)})`),
   );
+  await forgetGoneWorkspace(evaluate);
   await mouseClick(evaluate, row);
   await until("the opened workspace's tree", () =>
     evaluate(
@@ -138,10 +159,19 @@ async function openSession(context) {
 /** Quick connections beside those open, until three are connected. */
 async function openThreeSessions(context) {
   for (let count = await connectedTabs(context); count < 3; count++) {
-    await mouseClick(context.evaluate, "[data-tab-bar] [data-new-tab]");
+    await newTab(context);
     await quickSession(context);
   }
 }
+
+/** A new tab in the active pane, with the connect view. */
+const newTab = ({ evaluate }) =>
+  paneTool(
+    evaluate,
+    `document.querySelector(".pane.active [data-tab-bar]")`,
+    "new-tab",
+    "the active pane",
+  );
 
 const connectedTabs = ({ evaluate }) =>
   evaluate(

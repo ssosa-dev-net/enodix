@@ -1063,6 +1063,19 @@ export async function expandFolder(evaluate, selector) {
   if (!open) await mouseClick(evaluate, selector);
 }
 
+/** Takes the workspace whose folder is gone off the welcome view's list. */
+export async function forgetGoneWorkspace(evaluate) {
+  const row = `[data-welcome-workspace=${JSON.stringify(goneWorkspace)}]`;
+  await mouseClickElement(
+    evaluate,
+    `document.querySelector(${JSON.stringify(row)}).closest("li").querySelector("[data-welcome-forget]")`,
+    "the gone workspace's Forget",
+  );
+  await until("the gone workspace off the list", () =>
+    evaluate(`!document.querySelector(${JSON.stringify(row)})`),
+  );
+}
+
 /** Each pane tool's button in a tab bar (and the new-tab button), by its
  * `data-session-action` in the "…" menu that holds them when they are
  * folded (#100). */

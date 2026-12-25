@@ -55,7 +55,7 @@ import {
   userData,
 } from "./smoke/helpers.mjs";
 import { planned } from "./smoke/plan.mjs";
-import { reach, startRun, stateIndex } from "./smoke/start.mjs";
+import { reach, shownSession, startRun, stateIndex } from "./smoke/start.mjs";
 
 const only = process.env.SMOKE_ONLY || null;
 const group = process.env.SMOKE_GROUP || null;
@@ -84,7 +84,11 @@ try {
   for (const area of areas) {
     current = area.name;
     console.log(`area - ${area.name}`);
+    const from = state;
     state = await reach(context, state, area.start);
+    const before = AREAS[AREAS.indexOf(area) - 1]?.name;
+    if (area.start === "session" && from === state && !ran.has(before))
+      await shownSession(context);
     await area.run(context);
     if (area.leaves) state = Math.max(state, stateIndex(area.leaves));
     ran.add(area.name);

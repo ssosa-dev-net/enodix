@@ -14,9 +14,9 @@ import {
   entriesBelow,
   fail,
   filesBelow,
+  forgetGoneWorkspace,
   goneWorkspace,
   mouseClick,
-  mouseClickElement,
   openPreferences,
   otherThingsFolder,
   releaseServer,
@@ -250,11 +250,7 @@ export async function welcome({ evaluate, text, screenshot, step }) {
   })()`);
 
   // The gone folder is taken off the list.
-  await mouseClickElement(
-    evaluate,
-    `document.querySelector(${json(`[data-welcome-workspace=${json(goneWorkspace)}]`)}).closest("li").querySelector("[data-welcome-forget]")`,
-    "the gone workspace's Forget",
-  );
+  await forgetGoneWorkspace(evaluate);
   await until(
     "the gone workspace off the list",
     async () => json(await rows()) === json([workspace]),

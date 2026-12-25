@@ -397,6 +397,7 @@ export async function screensOf080({
   };
 
   // ---- Local shell (#22), from quick connect's third mode.
+  if (!(await exists(".slot.connect"))) await closeShown();
   await until("the connect view", () => exists(".slot.connect"));
   await mouseClick(evaluate, ".slot.connect [data-quick-mode=local]");
   await until("the local shell form", () =>
