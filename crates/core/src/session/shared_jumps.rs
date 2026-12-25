@@ -1992,7 +1992,9 @@ impl<'a> Way<'a> {
         prompter: &Prompter,
     ) -> Result<(), OpenError> {
         let unattended = self.access.how.unattended;
-        if !unattended {
+        if self.access.of_job() {
+            prompter.job_waits_for(Some(&jump.name));
+        } else if !unattended {
             prompter.waits_for(Some(&jump.name));
         }
         // Nobody is there to hurry whoever is asked: a job waits for a
@@ -2029,7 +2031,9 @@ impl<'a> Way<'a> {
         };
         // Ends at a lock too, as any wait of a stored login does.
         let waited = prompter.user.during_anothers(asked, waiting).await;
-        if !unattended {
+        if self.access.of_job() {
+            prompter.job_waits_for(None);
+        } else if !unattended {
             prompter.waits_for(None);
         }
         let failed = match waited.ok_or(OpenError::VaultLocked)?? {
@@ -2371,6 +2375,13 @@ impl Prompter {
                 let _ = self.events.send(SessionEvent::Waiting(text));
             }
         }
+    }
+
+    /// [`Self::waits_for`] for a host of a job, whose window says it (#622):
+    /// another host of it or a tab logs in there.
+    fn job_waits_for(&self, name: Option<&str>) {
+        let text = name.map(|name| format!("the login to the jump host {name}"));
+        let _ = self.events.send(SessionEvent::Waiting(text));
     }
 }
 

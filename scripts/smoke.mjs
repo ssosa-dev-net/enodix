@@ -13008,6 +13008,104 @@ async function jobs({
       "the RefusedJobs folder gone",
       async () => !(await exists(refusedRow)),
     );
+
+    // Two consoles that take the password and say nothing: the second host
+    // waits for the first and names it, and is not sent the password once
+    // the job is cancelled (#622).
+    let passwords = 0;
+    const quietConsole = createTcpServer((socket) => {
+      let lines = 0;
+      socket.on("error", () => {});
+      socket.on("data", (data) => {
+        // Telnet's own bytes hold no carriage return.
+        for (const byte of data) {
+          if (byte !== 13) continue;
+          lines += 1;
+          if (lines === 1) socket.write("\r\nPassword: ");
+          if (lines === 2) passwords += 1;
+        }
+      });
+      socket.write("\r\nUsername: ");
+    });
+    await new Promise((resolve) =>
+      quietConsole.listen(0, "127.0.0.1", resolve),
+    );
+    const quietPort = quietConsole.address().port;
+    connections.allow(quietPort);
+    const quietFolder = join(workspace, "QuietJobs");
+    mkdirSync(quietFolder, { recursive: true });
+    writeFileSync(
+      join(quietFolder, "_folder.yaml"),
+      `platform: frr\ncredential_profile: jobs-refused\nport: ${quietPort}\n`,
+    );
+    for (const name of ["quiet-1", "quiet-2"])
+      writeFileSync(
+        join(quietFolder, `${name}.yaml`),
+        "address: 127.0.0.1\nprotocol: telnet\nanswer_login: true\n",
+      );
+    const quietRow = 'nav button[data-item=folder][data-path="QuietJobs"]';
+    await until("the QuietJobs folder in the tree", () => exists(quietRow));
+    await sendWaitingLogins(evaluate, "the QuietJobs hosts");
+    await clickOn(quietRow);
+    await showDetails(evaluate);
+    await until("the QuietJobs folder's side panel", () =>
+      exists(".side [data-folder-run-snippet]"),
+    );
+    await clickOn(".side [data-folder-run-snippet]");
+    await until("the QuietJobs folder's run-snippet tab", () =>
+      atStep("snippet"),
+    );
+    await pickSnippet("Job hang");
+    await clickOn(`${dialog} [data-job=plan]`);
+    await until("the quiet job's pre-flight", () => atStep("preflight"));
+    await clickOn(`${dialog} [data-job=start]`);
+    const quietRows = () =>
+      evaluate(
+        `[...document.querySelectorAll("${dialog} [data-job-result]")].map((r) => ({ id: r.dataset.jobResult, state: r.dataset.hostState, waits: r.querySelector("[data-job-waits]")?.textContent ?? null }))`,
+      );
+    const waiting = await until(
+      "a host that names the one it waits for",
+      async () => {
+        const rows = await quietRows();
+        return passwords > 0 && rows.some(({ waits }) => waits) ? rows : null;
+      },
+    );
+    const waits = waiting.filter((row) => row.waits);
+    const trying = waiting.find((row) => !row.waits);
+    const tryingName = trying?.id.replace(/^QuietJobs\/|\.yaml$/g, "");
+    if (
+      waiting.length !== 2 ||
+      waits.length !== 1 ||
+      waits[0].waits !== `waits for ${tryingName} to accept the same password`
+    )
+      fail(`the hosts of a job that wait for a login: ${json(waiting)}`);
+    await screenshot("job-waits");
+    await clickOn(`${dialog} [data-job=cancel]`);
+    await until("the quiet job cancelled", () =>
+      exists(`${dialog} [data-job-progress][data-finished]`),
+    );
+    // What was on its way arrives.
+    await sleep(1000);
+    const quieted = await quietRows();
+    if (
+      passwords !== 1 ||
+      quieted.some(({ state, waits }) => state !== "cancelled" || waits)
+    )
+      fail(`${passwords} passwords, and after Cancel ${json(quieted)}`);
+    step(
+      "a host of a job named the one whose login it waited for, and was not sent the password after Cancel (#622)",
+    );
+    await clickOn(`${dialog} [data-job=close]`);
+    await until(
+      "the quiet job's tab closed",
+      async () => !(await exists(dialog)),
+    );
+    quietConsole.close();
+    rmSync(quietFolder, { recursive: true, force: true });
+    await until(
+      "the QuietJobs folder gone",
+      async () => !(await exists(quietRow)),
+    );
   } finally {
     rmSync(backupHostFile, { force: true });
     rmSync(renamedHostFile, { force: true });

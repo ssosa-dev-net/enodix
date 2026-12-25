@@ -116,6 +116,7 @@ async fn run(
                 JobEvent::Backup { host, .. } => panic!("a snippet job backed up {host}"),
                 JobEvent::Progress { host, .. } => panic!("a snippet job sent a file to {host}"),
                 JobEvent::GitStore { .. } => panic!("a snippet job wrote to the git store"),
+                JobEvent::WaitsFor { .. } => {}
                 JobEvent::Finished(report) => return report,
             }
         }

@@ -566,6 +566,11 @@
                 data-run-reason>{stateReason(state)}</span
               >
             {/if}
+            {#if live?.waits[entry.id]}
+              <span class="reason quiet" data-run-waits
+                >waits for {live.waits[entry.id]}</span
+              >
+            {/if}
             {#if entry.destination}
               <span class="backup" data-run-destination={entry.destination}
                 >{entry.destination}</span

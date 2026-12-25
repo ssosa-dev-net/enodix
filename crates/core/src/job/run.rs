@@ -160,8 +160,8 @@ pub enum HostState {
     /// It could not be reached, logged in to, or driven: `reason` says why.
     Failed { reason: String },
     /// Its password was not sent, because another host with the same
-    /// credentials refused it (#488): `reason` says which. Nothing was sent
-    /// to the host.
+    /// credentials refused it (#488), or two did not answer for it: `reason`
+    /// says which. Nothing was sent to the host.
     NotTried { reason: String },
     /// The job was cancelled before the host finished.
     Cancelled,
@@ -187,6 +187,10 @@ impl HostState {
 pub enum JobEvent {
     /// A host's state changed. Every host starts [`HostState::Waiting`].
     State { host: HostId, state: HostState },
+    /// What a host's login waits for before it goes on, in plain words ("r1
+    /// to accept the same password", #622); `None` once that is over. A new
+    /// state ends it too. Live only, not kept with the run.
+    WaitsFor { host: HostId, what: Option<String> },
     /// More of a host's output, as plain text (control sequences dropped;
     /// complete lines, except the last piece of a host's output).
     Output { host: HostId, text: String },
@@ -443,7 +447,8 @@ pub fn start(
     let run = manager
         .login_gate()
         .job(options.go_on_anyway, manager.lock_gate(as_of))
-        .holding(options.held_logins.clone());
+        .holding(options.held_logins.clone())
+        .until(cancel.clone());
     jumps.log_in_through(run.clone());
     // The hosts' logins wait where a lock wipes them, until each connects.
     let logins = JobLogins::hold(manager, as_of, &mut plan.hosts, run);
@@ -2039,9 +2044,9 @@ impl HostRunner {
                     | SessionEvent::ZmodemOffer(_)
                     | SessionEvent::ZmodemOfferClosed
                     | SessionEvent::LoginAnswered(_)
-                    | SessionEvent::Waiting(_)
                     | SessionEvent::SharedJumps(_),
                 ) => {}
+                Some(SessionEvent::Waiting(what)) => self.waits_for(what),
                 None => {
                     return Err(failed(
                         refused.unwrap_or_else(|| "the session went away".into()),
@@ -2150,7 +2155,13 @@ impl HostRunner {
                     return Err(NoPrompt::Closed(reason))
                 }
                 Ok(Some(SessionEvent::Waiting(what))) => {
-                    held_back = what.is_some();
+                    let waits = what.is_some();
+                    self.waits_for(what);
+                    // It may wait for one host after the other.
+                    if waits == held_back {
+                        continue;
+                    }
+                    held_back = waits;
                     let (quiet, longest) = if held_back {
                         (LONGEST_HELD_BACK, LONGEST_HELD_BACK)
                     } else {
@@ -2336,6 +2347,13 @@ impl HostRunner {
         let _ = self.events.send(JobEvent::State {
             host: self.id.clone(),
             state,
+        });
+    }
+
+    fn waits_for(&self, what: Option<String>) {
+        let _ = self.events.send(JobEvent::WaitsFor {
+            host: self.id.clone(),
+            what,
         });
     }
 }

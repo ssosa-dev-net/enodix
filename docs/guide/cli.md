@@ -420,10 +420,10 @@ skipped night shows where you look for the backups. That is when:
   why), a variable has no value, or the saved job now runs a Python script.
 
 A run with `--scheduled` does not send a password again that a host refused
-in the last run of the same job: the hosts with that credential profile are
-not tried, and it exits with 1. It goes on once the profile is changed in the
-app, or once you run the job without `--scheduled` (or from the app) and a
-host accepts the password.
+in the last run of the same job, or that two hosts hung up on or did not
+answer for: the hosts with that credential profile are not tried, and it exits
+with 1. It goes on once the profile is changed in the app, or once you run the
+job without `--scheduled` (or from the app) and a host accepts the password.
 
 Like a job in the app, `run` and `backup` write a line to the record of the
 session logs for the start, for each host's result and for the end, and to the

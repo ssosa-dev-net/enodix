@@ -1249,8 +1249,8 @@ impl RunRecorder {
                 self.unsaved = true;
                 self.save_now_and_then()
             }
-            // Progress is live only.
-            JobEvent::Progress { .. } => self.save_now_and_then(),
+            // Both are live only.
+            JobEvent::Progress { .. } | JobEvent::WaitsFor { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {
                 let Some(entry) = self.run.host(host) else {
                     return Ok(());

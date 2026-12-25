@@ -248,6 +248,7 @@
   const outputs = $derived<Record<string, string>>(live?.outputs ?? {});
   const backups = $derived<Record<string, SaveOutcome>>(live?.backups ?? {});
   const gitStore = $derived(live?.gitStore ?? null);
+  const waits = $derived<Record<string, string>>(live?.waits ?? {});
   const progress = $derived<Record<string, [number, number | null]>>(
     live?.progress ?? {},
   );
@@ -1400,6 +1401,11 @@
                 class="reason"
                 class:quiet={state.kind === "notTried"}
                 data-job-reason>{stateReason(state)}</span
+              >
+            {/if}
+            {#if waits[host.id]}
+              <span class="reason quiet" data-job-waits
+                >waits for {waits[host.id]}</span
               >
             {/if}
             {#if backups[host.id]}

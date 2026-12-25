@@ -39,6 +39,8 @@ export interface LiveJob {
   target: JobTarget;
   plan: JobPlan;
   states: Record<string, HostState>;
+  /** What each host's login waits for now, if it does (#622); live only. */
+  waits: Record<string, string>;
   outputs: Record<string, string>;
   /** What a config backup kept, per host. */
   backups: Record<string, SaveOutcome>;
@@ -111,6 +113,10 @@ export function liveJob(run: string): LiveJob | undefined {
 export function apply(job: LiveJob, event: JobEvent) {
   if (event.kind === "state") {
     job.states[event.host] = event.state;
+    delete job.waits[event.host];
+  } else if (event.kind === "waitsFor") {
+    if (event.what === null) delete job.waits[event.host];
+    else job.waits[event.host] = event.what;
   } else if (event.kind === "output") {
     job.outputs[event.host] = (job.outputs[event.host] ?? "") + event.text;
   } else if (event.kind === "backup") {
@@ -132,6 +138,7 @@ export function apply(job: LiveJob, event: JobEvent) {
       if (host.bytes !== null) job.bytes[host.id] = host.bytes;
       if (host.fetched) job.fetched[host.id] = host.fetched;
     }
+    job.waits = {};
     job.file = event.file ?? null;
     job.finished = true;
     liveJobs.revision += 1;
@@ -234,6 +241,7 @@ export async function launchJob(
       target,
       plan,
       states: {},
+      waits: {},
       outputs: {},
       backups: {},
       gitStore: null,

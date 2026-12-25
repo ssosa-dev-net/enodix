@@ -183,6 +183,10 @@ it, and the terminals in tabs and split panes.
   computer is shown above the list, every command and pattern of it, with
   **Approve on this computer**, and its hosts warn that the job will
   refuse them until then.
+- **waits for r1 to accept the same password** (beside a host in a job's
+  results, and in the tab of a run still going): what the host's login waits
+  for before it goes on. The login to a jump host that several hosts go
+  through is named the same way.
 - **Not tried** (a job's results, a past run): the hosts that were sent
   nothing because another one refused the password, each with which one.
   **Go on anyway…** above the list opens a pre-flight of only those hosts

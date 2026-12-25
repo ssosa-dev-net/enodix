@@ -76,6 +76,7 @@ use super::login_methods::LoginMethod;
 use crate::approvals::PlatformApproval;
 use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
+use crate::past_prompt::PastPrompt;
 
 /// How long a question must stay the last thing shown, with nothing after
 /// it, before it is answered.
@@ -545,14 +546,16 @@ pub(super) struct LoginWatch {
     waits: Option<TurnWait>,
     /// A line after the password says that it was refused ([`REFUSALS`]).
     said_no: bool,
+    /// The prompt after the password, once a log message follows it.
+    past: PastPrompt,
 }
 
 /// A login question that waits for another host's login (#488).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TurnWait {
     pub(super) since: Instant,
-    /// The host that tries the password, once one does.
-    pub(super) host: Option<String>,
+    /// The host it waits for.
+    pub(super) host: String,
 }
 
 /// A pattern that must match a whole line, blanks around it aside.
@@ -740,6 +743,7 @@ impl LoginWatch {
             held: None,
             waits: None,
             said_no: false,
+            past: PastPrompt::default(),
         }
     }
 
@@ -831,6 +835,15 @@ impl LoginWatch {
         if self.pass.is_some() && self.answered.password {
             let said = completed.to_lowercase();
             self.said_no |= REFUSALS.iter().any(|refusal| said.contains(refusal));
+            if self.wrote_past_its_prompt(&completed) {
+                self.logged_in();
+                self.past = PastPrompt::default();
+                // The privilege command waits for the prompt to be shown.
+                if self.stage == Stage::Answered {
+                    self.stop();
+                    return;
+                }
+            }
         }
         if self.stage == Stage::EnableSent && !self.only_the_command(&completed) {
             // The device said something after the privilege command: what
@@ -898,6 +911,22 @@ impl LoginWatch {
                 self.pending = Some((question, now + SETTLE));
             }
         }
+    }
+
+    /// Whether the device let the login in, by the lines it `completed` after
+    /// the password: its prompt and then a log message, as of the login
+    /// itself (`login on-success log`), with the prompt not shown again
+    /// (#513, #622). Any other line after the prompt says nothing: a banner
+    /// may hold one that looks like it.
+    fn wrote_past_its_prompt(&mut self, completed: &str) -> bool {
+        if self.stands_in {
+            return false;
+        }
+        let (prompt, limited) = (&self.prompt, self.limited);
+        self.past.completed(completed, None, |line| {
+            !(limited && line.len() > MAX_QUESTION_LINE) && prompt.matches(line)
+        });
+        self.past.prompt(&self.text.current_line()).is_some()
     }
 
     /// Whether the device let the login in, by a `line` after the password
@@ -1033,6 +1062,11 @@ impl LoginWatch {
                 }
                 Look::Held(why) => {
                     self.held = Some(why);
+                    self.stop();
+                    return None;
+                }
+                // The job closes it.
+                Look::Cancelled => {
                     self.stop();
                     return None;
                 }
@@ -1445,6 +1479,32 @@ mod tests {
             watch.pass = Some(crate::session::login_gate::a_pass());
             watch.output(output.as_bytes(), Instant::now());
             assert_eq!(watch.pending.is_some(), prompt, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_message_right_after_the_prompt_says_that_the_password_was_taken() {
+        const MESSAGE: &str = "*Dec 24 10:00:00: %SEC_LOGIN-5-LOGIN_SUCCESS: Login Success";
+        for (output, taken) in [
+            (format!("\r\nr1#\r\n{MESSAGE}\r\n"), true),
+            // It may come in any pieces, and with more messages.
+            (format!("\r\nr1#|\r\n|{MESSAGE}|\r\n{MESSAGE}\r\n"), true),
+            (format!("\r\n{MESSAGE}\r\n"), false),
+            ("\r\nr1#\r\nAuthorized users only\r\n".into(), false),
+            (
+                "\r\n% Login invalid\r\n%SEC_LOGIN-4-LOGIN_FAILED: Login failed\r\n".into(),
+                false,
+            ),
+        ] {
+            let mut watch = watch();
+            watch.answered.password = true;
+            watch.stage = Stage::Answered;
+            watch.pass = Some(crate::session::login_gate::a_pass());
+            for piece in output.split('|') {
+                watch.output(piece.as_bytes(), Instant::now());
+            }
+            // Its pass is over once the password was taken.
+            assert_eq!(!watch.watching(), taken, "{output:?}");
         }
     }
 

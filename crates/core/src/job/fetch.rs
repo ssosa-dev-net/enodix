@@ -361,7 +361,7 @@ impl Fetcher {
             // The cancel first, as in `HostRunner::run`.
             biased;
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
-            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching") => opened,
+            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching", &self.events) => opened,
         };
         let (state, fetched) = match opened {
             Ok((ready, said)) => {

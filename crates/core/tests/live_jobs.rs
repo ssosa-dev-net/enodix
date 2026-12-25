@@ -140,6 +140,36 @@ fn events_are_kept_and_numbered_from_one() {
 }
 
 #[test]
+fn what_a_host_waits_for_stands_until_it_is_over_or_the_host_goes_on() {
+    let mut jobs = LiveJobs::default();
+    started(&mut jobs, 1, "run-a");
+    let waits = |id: &str, what: Option<&str>| JobEvent::WaitsFor {
+        host: host(id),
+        what: what.map(Into::into),
+    };
+    let r1 = "r1 to accept the same password";
+    for id in ["Madrid/r2.yaml", "Madrid/r3.yaml"] {
+        jobs.record(1, &waits(id, Some(r1)));
+        assert_eq!(jobs.jobs()[0].waits[&host(id)], r1);
+    }
+    jobs.record(1, &waits("Madrid/r2.yaml", None));
+    jobs.record(1, &state("Madrid/r3.yaml", HostState::Running));
+    assert!(jobs.jobs()[0].waits.is_empty());
+
+    // Whatever was still said is over with the job.
+    jobs.record(1, &waits("Madrid/r2.yaml", Some(r1)));
+    jobs.record(
+        1,
+        &JobEvent::Finished(JobReport {
+            hosts: vec![result("Madrid/r2.yaml", HostState::Cancelled, "")],
+            file: None,
+            logins: Vec::new(),
+        }),
+    );
+    assert!(jobs.jobs()[0].waits.is_empty());
+}
+
+#[test]
 fn an_event_of_an_unknown_job_is_not_kept() {
     let mut jobs = LiveJobs::default();
     started(&mut jobs, 1, "run-a");
