@@ -496,7 +496,8 @@ impl FileBrowsers {
         })?;
         let mut upload = Transfer::upload(scratch.file(), remote)
             .in_place(options.direct)
-            .write_in_place(options.direct);
+            .write_in_place(options.direct)
+            .edited();
         if !options.overwrite {
             upload = upload.expecting(Expected::Opened(opened.clone()));
         }

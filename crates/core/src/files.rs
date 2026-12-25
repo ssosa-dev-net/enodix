@@ -38,6 +38,7 @@
 mod browser;
 mod failed_uploads;
 mod local;
+mod recorded;
 mod scp;
 mod sftp;
 mod transfer;

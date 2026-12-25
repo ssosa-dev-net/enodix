@@ -6,7 +6,9 @@
 //! [`super::store::ApprovalFile::update`], which compares what the file held
 //! before with what it holds after. So whatever gives or takes back one is
 //! recorded, and what changed nothing is not. One that is only replaced (a
-//! retention with another value) is told as taken back and given.
+//! retention with another value) is told as taken back and given. One given for
+//! the session that asked only changes no file: who asked says so
+//! ([`Recorded::once`]).
 //!
 //! What can hold a secret stays out: a proxy command's arguments and the
 //! text a session types, its hash too, as a short text can be guessed from
@@ -43,11 +45,18 @@ impl Recorded {
                 for (id, value) in some {
                     if !others.contains_key(id) {
                         let covers = covers(*kind, value);
-                        self.record.keep_approval(*kind, given, covers);
+                        self.record.keep_approval(*kind, (given, false), covers);
                     }
                 }
             }
         }
+    }
+
+    /// Records that what `value` covers was approved for the session that
+    /// asked only, so it is in no file (#616).
+    pub(super) fn once(&self, kind: ApprovalKind, value: &Value) {
+        let covers = covers(kind, value);
+        self.record.keep_approval(kind, (true, true), covers);
     }
 }
 

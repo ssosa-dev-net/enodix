@@ -32,6 +32,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::recorded::Recorded;
+use super::ApprovalKind;
 use crate::known_hosts::{self, Reader, SaveLock};
 
 /// How long a save, or a look-up that meets one just putting its file in
@@ -112,6 +113,14 @@ impl ApprovalFile {
             recorded.changed(&before, &after);
         }
         Ok(answer)
+    }
+
+    /// Records that the approval `key` of `kind` was given for the session that
+    /// asked only. It is kept nowhere.
+    pub(crate) fn given_once(&self, kind: ApprovalKind, key: &impl Serialize) {
+        if let (Some(recorded), Ok(value)) = (&self.recorded, serde_json::to_value(key)) {
+            recorded.once(kind, &value);
+        }
     }
 
     /// [`Self::update`]: also what was kept before, and what is after.

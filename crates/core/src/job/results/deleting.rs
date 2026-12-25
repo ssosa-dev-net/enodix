@@ -17,7 +17,8 @@
 //! **Two records are told**, if they are two: the one the run is in
 //! ([`super::RunRecord`]), and the one of the log folder of now if it tells of
 //! the run too, being the same record, moved or copied. The first can be away,
-//! or gone for good: its note waits for a year ([`GIVEN_UP_AFTER`]).
+//! or gone for good: its note waits for a year ([`GIVEN_UP_AFTER`]), and goes
+//! when one more try after that does not reach it either.
 //!
 //! Someone who can write the folder with the job results can write such a note
 //! too, and so have the app say that it deleted a run. They could as well
@@ -46,8 +47,8 @@ const DELETED: &str = ".deleted-";
 /// What the record is still to be told, in the folder of a deleted run.
 const NOTE_FILE: &str = "deleted.json";
 
-/// How long a note waits for a log folder that is away. A note is a small file,
-/// but there is one for every deleted run.
+/// How long a note waits for a log folder that is away, before the last try. A
+/// note is a small file, but there is one for every deleted run.
 const GIVEN_UP_AFTER: chrono::Duration = chrono::Duration::days(365);
 
 /// Held while a note is told, changed or removed: the thread of a record and
@@ -205,10 +206,10 @@ impl RunStore {
         let is_told = |chain: &Chain| note.told.iter().any(|told| told == chain.folder());
         let records = note.records(&now);
         let all: Vec<PathBuf> = records.iter().map(|c| c.folder().to_path_buf()).collect();
-        let given_up = Local::now() - when > GIVEN_UP_AFTER;
+        let last_try = Local::now() - when > GIVEN_UP_AFTER;
         let left: Vec<Chain> = records.into_iter().filter(|c| !is_told(c)).collect();
         // One that is there again was put back.
-        if left.is_empty() || given_up || self.is_still_there(&note) {
+        if left.is_empty() || self.is_still_there(&note) {
             return aside.remove().map(drop);
         }
         if let Entry::RunDeleted { by, .. } = &mut note.entry {
@@ -219,6 +220,7 @@ impl RunStore {
             let file = NoteFile {
                 file,
                 all: all.clone(),
+                last_try,
             };
             let when = when.min(Local::now());
             chain.keep_deleted(when, note.entry.clone(), &note.log_folder, Some(file));
@@ -416,11 +418,14 @@ fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
 pub(crate) struct NoteFile {
     pub(crate) file: PathBuf,
     all: Vec<PathBuf>,
+    /// It has waited for so long that a log folder of before that cannot be
+    /// told now counts as told.
+    pub(crate) last_try: bool,
 }
 
 impl NoteFile {
-    /// What it says is in the record of `log_folder`. If all were told, it
-    /// goes, and what was the run's folder with it.
+    /// What it says is in the record of `log_folder`, or never will be. If all
+    /// were told, it goes, and what was the run's folder with it.
     pub(crate) fn recorded(&self, log_folder: &Path) {
         let _one = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(folder) = self.file.parent().map(Path::to_path_buf) else {

@@ -1138,11 +1138,30 @@ which computer did it, and with which version of the app:
   sessions, how many lines, and a digest of the lines of a paste or a script
   that only this computer can compare.
 - An **approval** kept on this computer that was given or
-  [taken back](#taking-an-approval-back), and what it covers.
+  [taken back](#taking-an-approval-back), and what it covers. A yes for one
+  session only (`once`) is there if it forwards the SSH agent or opens a port
+  forward, and for a config backup on login whose answer could not be kept.
+- The **config backup made as you log in**
+  ([back up on login](config-backups.md#back-up-on-login)): of which host, how
+  it ended, and, if the app could begin on the device, the digest of the lines
+  for that host.
+- What the **Files tab** changed on a device: a file sent or saved in the
+  editor, a file or folder deleted or renamed, a folder made, permissions set.
+  It is one line for each, also for those of a folder or of **Synchronise**: the
+  host, the path and how it ended. Of a file sent or saved through a link the
+  path is that of the file the link leads to, or the link's own if the device
+  does not say where it leads. A file sent has its size and SHA-256, one
+  saved in the editor only its size, as a short text can be guessed from its
+  hash. The line is written when the change ended. What the device refused is
+  not there, nor what stopped before anything was sent. A change that was cut
+  off, or that the device never answered for, is there as failed or cancelled:
+  it may have been made. So is a file that the device refused over SCP, or once
+  its bytes had begun to go: the app cannot tell what is left of it.
 
-No line holds output, a line that was sent, or a secret. Why a host failed is
-left to `run.yaml`, as it can quote what the device said, and an approval's line
-leaves out a proxy command's arguments and a text the app types, its hash too.
+No line holds output, a line that was sent, what is in a file, or a secret. Why a
+host failed is left to `run.yaml`, as it can quote what the device said, and an
+approval's line leaves out a proxy command's arguments and a text the app types,
+its hash too.
 
 No setting of a host turns these lines off. **Logging** and **Log what the app
 did** are about the session logs, and others who write the workspace can change
@@ -1165,7 +1184,9 @@ wrong as `jobs/<workspace id>/<run>`:
   folder with the job results (mostly in `.deleted-<run>`). It writes the line
   once that folder can be written again: when you open a workspace, after a job
   and before **Check the logs**. So does the next `enodix-cli run` or `backup`.
-  Until then the run is **missing**, and the check says why. A note waits a year.
+  Until then the run is **missing**, and the check says why. A note waits a
+  year. After that it is tried once more, and dropped if a log folder you no
+  longer use still cannot be written.
 - A run **without an end** is still going, or the app was ended in it. The
   hosts that ended are checked, the others are not.
 - If a file of a run could not be written when it ended (a full disk), the record
@@ -1191,9 +1212,12 @@ With `--expect`, the check says which runs were deleted, went on or started
 after the line you kept. It does not say that the device did what it was sent.
 
 Not in the record: a paste or a snippet without steps that was sent without a
-question (it is in the session's log, if that is on), a config backup made by
-itself as you log in, files sent from the Files tab, and a question you answered
-for this once only.
+question (it is in the session's log, if that is on), a file you downloaded, a
+file sent through a terminal (ZMODEM, XMODEM, YMODEM) or taken from a
+[temporary server](files.md#a-tftp-server-for-devices-that-fetch-files), what was
+going on in the Files tab or in a backup on login when the app was ended, a no,
+and a yes for one session to any other question, such as a host key, a proxy
+command or a keepalive text.
 
 ### Copies of the logs elsewhere
 

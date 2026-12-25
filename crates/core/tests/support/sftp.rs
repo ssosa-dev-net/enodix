@@ -96,6 +96,16 @@ pub struct SftpQuirks {
     /// A `stat` or `lstat` of a file of this name is never answered, while
     /// every other request is (#359): a device that drops one request.
     never_answer: Mutex<Option<String>>,
+    /// A file of this name is opened for writing, and another renamed to it, but
+    /// neither is ever answered (#616): a device whose answer is lost.
+    keep_quiet_about: Mutex<Option<String>>,
+    /// A file of this name is opened for writing, and a folder of this name
+    /// made, and then SFTP ends in place of the answer, the connection staying
+    /// up (#616).
+    quit_after: Mutex<Option<String>>,
+    /// A folder of this name is made, and answered as if the connection were
+    /// lost, though it is not (#616).
+    claim_lost_at: Mutex<Option<String>>,
     /// A `stat` or `lstat` of a file of this name is answered this long
     /// after the answer is ready, while other answers go out meanwhile
     /// (#359): a device that answers one request late.
@@ -136,6 +146,9 @@ impl Default for SftpQuirks {
             mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
             never_answer: Mutex::new(None),
+            keep_quiet_about: Mutex::new(None),
+            quit_after: Mutex::new(None),
+            claim_lost_at: Mutex::new(None),
             answer_late: Mutex::new(None),
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
@@ -164,6 +177,34 @@ impl SftpQuirks {
     fn unanswered(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         self.never_answer.lock().unwrap().as_deref() == Some(name)
+    }
+
+    /// From now on a file called `name` is opened for writing, and another
+    /// renamed to it, without the answer ever going out.
+    pub fn keep_quiet_about(&self, name: &str) {
+        *self.keep_quiet_about.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// SFTP ends once a file called `name` was opened for writing, or a folder
+    /// called so was made.
+    pub fn quit_after(&self, name: &str) {
+        *self.quit_after.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// The answer to making a folder called `name` says that the connection is
+    /// lost, and SFTP goes on.
+    pub fn claim_lost_at(&self, name: &str) {
+        *self.claim_lost_at.lock().unwrap() = Some(name.to_owned());
+    }
+
+    fn quits_after(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.quit_after.lock().unwrap().as_deref() == Some(name)
+    }
+
+    fn is_quiet_about(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.keep_quiet_about.lock().unwrap().as_deref() == Some(name)
     }
 
     /// From now on the answer to a `stat` or `lstat` of a file called
@@ -455,6 +496,13 @@ fn ok(id: u32) -> Status {
 /// ([`SftpQuirks::never_answer`]).
 const UNANSWERED: &str = "enodix-test: this answer is never sent";
 
+/// The words at which [`Mangling`] ends SFTP ([`SftpQuirks::quit_after`]).
+const QUITS: &str = "enodix-test: SFTP ends here";
+
+fn quits() -> StatusReply {
+    StatusReply::new(StatusCode::Failure).with_message(QUITS)
+}
+
 fn unanswered() -> StatusReply {
     StatusReply::new(StatusCode::Failure).with_message(UNANSWERED)
 }
@@ -720,6 +768,13 @@ impl russh_sftp::server::Handler for FolderServer {
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         fs::create_dir(self.local(&path)?).map_err(|e| refusal(&e))?;
+        if self.quirks.quits_after(&path) {
+            return Err(quits());
+        }
+        let name = path.rsplit('/').next();
+        if self.quirks.claim_lost_at.lock().unwrap().as_deref() == name {
+            return Err(StatusCode::ConnectionLost.into());
+        }
         Ok(ok(id))
     }
 
@@ -765,6 +820,9 @@ impl russh_sftp::server::Handler for FolderServer {
             return Err(StatusCode::Failure.into());
         }
         fs::rename(from, to).map_err(|e| refusal(&e))?;
+        if self.quirks.is_quiet_about(&newpath) {
+            return Err(unanswered());
+        }
         Ok(ok(id))
     }
 
@@ -808,8 +866,15 @@ impl russh_sftp::server::Handler for FolderServer {
         if closed.is_some_and(|name| folder == Some(name.as_ref())) && !path.exists() {
             return Err(StatusCode::PermissionDenied.into());
         }
+        let writes = pflags.contains(OpenFlags::WRITE);
         let options: fs::OpenOptions = pflags.into();
         let file = options.open(path).map_err(|e| refusal(&e))?;
+        if writes && self.quirks.is_quiet_about(&filename) {
+            return Err(unanswered());
+        }
+        if writes && self.quirks.quits_after(&filename) {
+            return Err(quits());
+        }
         let handle = self.handle(Open::File(file));
         Ok(Handle { id, handle })
     }
@@ -890,6 +955,8 @@ pub struct Mangling<S> {
     held: Option<(tokio::time::Instant, Vec<u8>)>,
     /// Bytes of a held answer, being written ahead of the next packet.
     sending: Vec<u8>,
+    /// SFTP has ended: nothing more is read ([`SftpQuirks::quit_after`]).
+    quit: bool,
 }
 
 impl<S> Mangling<S> {
@@ -901,6 +968,7 @@ impl<S> Mangling<S> {
             dropping: 0,
             held: None,
             sending: Vec::new(),
+            quit: false,
         }
     }
 }
@@ -916,6 +984,9 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Mangling<S> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
+        if self.quit {
+            return std::task::Poll::Ready(Ok(()));
+        }
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
@@ -932,6 +1003,11 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Mangling<S> {
             if buf.windows(marker.len()).any(|window| window == marker) {
                 let length = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
                 self.dropping = 4 + length;
+            }
+            let marker = QUITS.as_bytes();
+            if buf.windows(marker.len()).any(|window| window == marker) {
+                self.quit = true;
+                return std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
         }
         if self.dropping > 0 {

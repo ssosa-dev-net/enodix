@@ -94,7 +94,8 @@ definition comes from the workspace and you have not approved it, the bar
 shows every command and pattern of it, and backing up approves it too (see
 [Approving the workspace's definitions](jobs.md#approving-the-workspaces-definitions));
 a definition changed since asks again. While the backup runs, the header
-says **Backing up**.
+says **Backing up**. That it ran, and how it ended, is in the
+[record beside the session logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
 
 ## Where versions are kept
 
