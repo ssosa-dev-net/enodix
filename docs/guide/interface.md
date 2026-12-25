@@ -13,7 +13,7 @@ it, and the terminals in tabs and split panes.
   left, the tab bars across the rest. Dragging an empty part of it moves
   the window (and snaps it to screen edges), a double click maximizes or
   restores it; a tab, button or field never drags. Minimize, Maximize or
-  Restore, and Close sit at the right end of the top-right pane's bar;
+  Restore, and Close sit at the right end of the top-right pane's bar.
   They stay inside the
   window at every size it can take: as the window narrows, the side
   view and the other panes give way, and the top-right pane keeps room for
@@ -429,8 +429,13 @@ it, and the terminals in tabs and split panes.
   folder, switching workspace (and keeping or closing its sessions),
   making a folder of other things a workspace, the
   workspace switcher, the vault's forms, the unlock and start-over screen,
+  whether to save changes to a host or a snippet before its tab closes,
+  opening a layout over Files tabs with transfers or text not saved,
   closing the main window, and closing a session window with live
-  sessions (over that window).
+  sessions (over that window). So does "Remove a comment from …?": a change
+  that cannot be saved without taking comments out of a workspace file names
+  them first, and **Cancel** saves nothing (see
+  [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).
 - **First window**: with no workspace open, the active pane shows the
   welcome view (recent workspaces, open a folder, create a workspace,
   quick connect); side views that need a workspace say so. The

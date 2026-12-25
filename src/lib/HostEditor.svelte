@@ -27,6 +27,7 @@
     unsaved,
   } from "./hostDrafts.svelte";
   import { inventory, select, selectedHost } from "./inventory.svelte";
+  import { notSaved } from "./lostComments.svelte";
   import { openView } from "./views";
   import { findHost, type Host, type Protocol } from "./workspace";
 
@@ -192,7 +193,7 @@
     >
   </div>
   {#if error}
-    <p class="error" role="alert" data-host-save-error>Not saved: {error}</p>
+    <p class="error" role="alert" data-host-save-error>{notSaved(error)}</p>
   {/if}
   {#if saved && bothChanged.length > 0}
     {@const id = saved.id}

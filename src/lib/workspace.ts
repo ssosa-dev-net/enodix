@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
-import { lostWords, mayGo, type LostComments } from "./lostComments.svelte";
+import { keptComments, mayGo, type LostComments } from "./lostComments.svelte";
 import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
@@ -1154,8 +1154,7 @@ async function editing<T>(
       if (changedOnDisk)
         throw new ChangedOnDisk(changedOnDisk.why, changedOnDisk.now);
       if (!lost) throw refused;
-      if (!(await mayGo(lost)))
-        throw `Nothing was saved: the change would remove ${lostWords(lost)}.`;
+      if (!(await mayGo(lost))) throw keptComments(lost);
       await invoke("comments_let_go", {
         workspace: args.workspace,
         lost,

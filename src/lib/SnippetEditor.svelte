@@ -15,6 +15,7 @@
     registerSnippet,
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
+  import { notSaved } from "./lostComments.svelte";
   import { followOnDisk, sameName } from "./onDisk.svelte";
   import { variablesOf } from "./snippets.svelte";
   import {
@@ -368,7 +369,7 @@
         >
       </div>
       {#if error}
-        <p class="error" role="alert" data-snippet-error>Not saved: {error}</p>
+        <p class="error" role="alert" data-snippet-error>{notSaved(error)}</p>
       {/if}
       {#if otherTitle}
         <ChangedOnDisk

@@ -48,6 +48,19 @@ export function letNoneGo() {
   lostComments.current?.answer(false);
 }
 
+const NOTHING_SAVED = "Nothing was saved";
+
+/** Why an edit was not made: `lost` may not go. */
+export function keptComments(lost: LostComments[]): string {
+  return `${NOTHING_SAVED}: the change would remove ${lostWords(lost)}.`;
+}
+
+/** Why a form was not saved, for the line under it: `why` alone where it
+ * says so itself (`keptComments`). */
+export function notSaved(why: string): string {
+  return why.startsWith(NOTHING_SAVED) ? why : `Not saved: ${why}`;
+}
+
 /** `lost` in words: `a comment from r1.yaml`, `3 comments from 2 files`. */
 export function lostWords(lost: LostComments[]): string {
   const count = lost.reduce((sum, { comments }) => sum + comments.length, 0);

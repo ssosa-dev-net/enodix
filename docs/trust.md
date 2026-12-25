@@ -28,7 +28,9 @@ name](#the-move-from-the-former-name).
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
   session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server you set for copies of the session logs.
+  syslog server you set for copies of the session logs. `enodix-cli run` and
+  `enodix-cli backup`, one of which a schedule runs, connect to that server
+  too.
   A local shell is a program the app starts as you, in a pseudo terminal:
   it can do whatever you type, and nothing it does is seen or limited by
   the app. The app gives it only the workspace folder and the headless
@@ -668,7 +670,7 @@ readable by anyone who can read your files:
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
 | Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
-| The record of the session logs (names of hosts and logs, sizes, hashes) | `integrity` in the log folder    | No, and not signed                      |
+| The record of the session logs, and of what was sent outside them: job runs, steps, pastes, scripts, approvals (names of hosts, logs and operators, sizes, hashes, digests) | `integrity` in the log folder    | No, and not signed                      |
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
@@ -712,7 +714,10 @@ shows more only to someone who kept the hash of its last line, or a copy
 of the chain, where that person could not change it, and the lines after that
 one are theirs to judge: the check names what they say of the older logs
 ([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
-Job results and config backups have no such chain.
+The same chain has the starts and ends of job runs, with the hashes of the files
+kept of them, and the check compares those too
+([Job runs, pastes and approvals in the record](guide/sessions.md#job-runs-pastes-and-approvals-in-the-record)).
+The versions in the config history have no such chain.
 
 Job results stay until you delete them. **Delete job runs after** in
 Preferences deletes old ones by age
@@ -1095,7 +1100,7 @@ with other text, at most 1024 bytes at once).
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
-| Copies of the session logs             | The app, while you have a **Syslog server** set in Preferences, as the logs are written; into a folder you set, as each session ends | The syslog server you typed (TLS, TCP or UDP), or the folder, which can be on a file server |
+| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while you have a **Syslog server** set in Preferences, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | The syslog server you typed (TLS, TCP or UDP), or the folder, which can be on a file server |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -1110,7 +1115,13 @@ every connection it carries.
 
 Off until you set a folder or a syslog server in Preferences → Session logs.
 Only you can, on this computer: neither a workspace nor a job can name one.
-What goes there is what the logs hold, secrets a device shows included.
+What goes there is what the logs hold, secrets a device shows included, and the
+lines of their record. Those tell of job runs, a snippet's steps, pastes you
+confirmed, what scripts sent and approvals, also for a host whose **Logging** is
+off: who did what on which hosts, with digests, and never output, a line that
+was sent or a secret. `enodix-cli run` and `enodix-cli backup` write such lines
+as well, to the same server and folder. A schedule runs one of them, so it does
+so with the app closed too.
 
 - Over `tls://` the server must show a certificate for the name you typed,
   signed by an authority this computer trusts; there is no way to accept
