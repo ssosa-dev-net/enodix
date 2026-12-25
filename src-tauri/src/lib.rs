@@ -7331,7 +7331,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(CredentialAgent(agent));
             let title = product_name(app.handle());
             #[cfg(all(windows, not(test)))]
-            engine::start(app.handle())?;
+            if let Err(why) = engine::start(app.handle()) {
+                eprintln!("the app cannot start: {why}");
+                // Nobody would close it in a test run.
+                if !smoke {
+                    engine::tell_it_cannot_start(&title, &why);
+                }
+                std::process::exit(1);
+            }
             let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)

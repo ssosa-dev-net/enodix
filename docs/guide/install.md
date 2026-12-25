@@ -95,7 +95,8 @@ missing.
 On a computer with neither WebView2 nor internet access (a Windows Server
 jump box, say), install Microsoft's Evergreen Standalone WebView2 runtime
 first. The portable copy needs it too: it cannot install WebView2, and
-without it the app does not start.
+without it the app does not start. When WebView2 is missing or broken, the
+app says so in an error window, with what Windows reported, and ends.
 
 Run the installer, or unpack the portable zip and run `enodix.exe`. The
 installer puts the program in `%LOCALAPPDATA%\enodix` and adds Start menu
