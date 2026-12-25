@@ -70,13 +70,11 @@ struct Place {
 }
 
 impl Place {
-    /// What `workspace` suggests, which is kept.
-    fn know(&mut self, workspace: &Workspace) -> Option<Suggested> {
-        let suggested = Suggested::by(workspace);
+    /// Keeps that `workspace` suggests `suggested`.
+    fn know(&mut self, workspace: &Workspace, suggested: &Option<Suggested>) {
         if let Some(id) = workspace.id() {
             self.known.insert(id.to_owned(), suggested.clone());
         }
-        suggested
     }
 
     fn chain(self) -> Chain {
@@ -124,16 +122,23 @@ impl ActionRecord {
 
     /// The open workspace is `workspace` now, or as it is now.
     pub fn set_workspace(&self, workspace: Option<&Workspace>) {
+        // Not under the lock: it is a file, and its disk may be slow.
+        let suggested = workspace.and_then(Suggested::by);
         if let Some(place) = self.lock().as_mut() {
-            place.suggested = workspace.and_then(|workspace| place.know(workspace));
+            if let Some(workspace) = workspace {
+                place.know(workspace, &suggested);
+            }
+            place.suggested = suggested;
         }
     }
 
     /// Takes note of the log folder that `workspace` suggests, open or not
     /// ([`Self::of_workspace`]).
     pub(crate) fn know(&self, workspace: &Workspace) {
+        // Not under the lock, as above.
+        let suggested = Suggested::by(workspace);
         if let Some(place) = self.lock().as_mut() {
-            place.know(workspace);
+            place.know(workspace, &suggested);
         }
     }
 
