@@ -12,6 +12,7 @@ import FolderDetails from "./FolderDetails.svelte";
 import {
   letNoneGo,
   lostComments,
+  notSaved,
   type LostComments,
 } from "./lostComments.svelte";
 import {
@@ -118,6 +119,13 @@ test("without a yes nothing is saved, and the edit says why", async () => {
   );
   expect(shell.called("comments_let_go")).toEqual([]);
   expect(shell.called("snippet_delete")).toHaveLength(1);
+});
+
+test("a reason that says nothing was saved is not told twice", () => {
+  expect(notSaved("the workspace changed, so nothing was saved")).toBe(
+    "The workspace changed, so nothing was saved",
+  );
+  expect(notSaved("the disk is full")).toBe("Not saved: the disk is full");
 });
 
 test("a workspace left takes the questions that wait along too", async () => {

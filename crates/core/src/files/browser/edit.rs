@@ -400,7 +400,7 @@ impl Drop for Scratch {
     }
 }
 
-const DIRECT_NOTICE: &str = "this device offers SCP only, which cannot rename: Save writes the file directly, so a failure part-way would leave it partly written. It cannot be checked for changes except by reading it again";
+const DIRECT_NOTICE: &str = "This device offers SCP only, which cannot rename: Save writes the file directly, so a failure part-way would leave it partly written. It cannot be checked for changes except by reading it again.";
 
 impl FileBrowsers {
     /// Where the editor's scratch folders are made.
@@ -444,7 +444,7 @@ impl FileBrowsers {
         };
         let mut notices = Vec::new();
         if link.protocol() == Protocol::Scp {
-            notices.push(format!("This {DIRECT_NOTICE}."));
+            notices.push(DIRECT_NOTICE.into());
         }
         if format.mixed {
             notices.push(

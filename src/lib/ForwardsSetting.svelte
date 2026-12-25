@@ -405,10 +405,8 @@
     <p class="note">
       Kept on this computer only, never in the workspace: colleagues do not see
       them. Each opens with SSH sessions to this host without asking while the
-      host is reached as when it was added{#if now !== null}<span
-          data-own-forwards-now
-        >
-          (now {at(now)})</span
+      host is reached as when it was added{#if now !== null}{" "}<span
+          data-own-forwards-now>(now {at(now)})</span
         >{/if}; otherwise it asks first. They replace a workspace forward of the
       same name.
     </p>

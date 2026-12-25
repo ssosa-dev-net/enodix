@@ -5,6 +5,7 @@
   import { onMount } from "svelte";
   import { unsaved } from "./hostDrafts.svelte";
   import { inventory } from "./inventory.svelte";
+  import { notSaved } from "./lostComments.svelte";
   import { NEW_SNIPPET } from "./snippetDrafts.svelte";
   import { findHost } from "./workspace";
 
@@ -81,7 +82,7 @@
     </p>
     {#if error}
       <p class="error" role="alert" data-unsaved-error>
-        Not saved: {error}
+        {notSaved(error)}
       </p>
     {/if}
     <div class="actions">
