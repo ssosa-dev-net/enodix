@@ -4070,7 +4070,7 @@ async fn job_start(
         .map_err(|refused| refused.to_string())?
         .clone();
     let workspace = planned.workspace.clone().ok_or_else(no_workspace_id)?;
-    let options = JobOptions {
+    let mut options = JobOptions {
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
         script,
@@ -4088,6 +4088,7 @@ async fn job_start(
         .0
         .begin(&workspace, &planned.target, &planned.plan)
         .map_err(|error| format!("the run cannot be kept, so the job did not start: {error}"))?;
+    options.recorded = recorder.recorded();
     let mut started = planned.plan.clone();
     // The lines were shown before the start: `jobs_live` stays small.
     for host in &mut started.hosts {
@@ -5048,6 +5049,7 @@ fn host_options(
         jumps: JumpUse::default(),
         // The user sits at it, to touch a security key (#124).
         attended: true,
+        of_a_job: false,
     }
 }
 

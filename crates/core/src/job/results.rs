@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, ScriptRun,
-    SentFile, SCRIPT_OUTPUT,
+    FetchedFile, HostState, JobEvent, JobPlan, JobRecorded, JobStep, JobTarget, ProfileLogin,
+    ScriptRun, SentFile, SCRIPT_OUTPUT,
 };
 use crate::activity::run_text;
 use crate::configs::{GitOutcome, SaveOutcome};
@@ -1251,6 +1251,12 @@ impl RunRecorder {
     /// The run as kept so far.
     pub fn run(&self) -> &StoredRun {
         &self.run
+    }
+
+    /// For [`super::JobOptions::recorded`]: that the run was handed in to the
+    /// record beside the logs; `None` if this store tells no record.
+    pub fn recorded(&self) -> Option<JobRecorded> {
+        Some(JobRecorded(self.chain.as_ref()?.handed_in()))
     }
 
     /// Keeps `reason` as why the run was cancelled, if it ends with a host

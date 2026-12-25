@@ -164,8 +164,9 @@ it, and the terminals in tabs and split panes.
   On a computer with a [policy](policy.md), Preferences has a section **Set
   by your organisation** with what it decides. What it decides is locked where
   you would set it, with a note beside it: **Legacy crypto** in the settings
-  of a host or folder and in a quick connection, and **Check for a new version
-  at start** with **Check now**.
+  of a host or folder and in a quick connection, **Logging** in the settings of
+  a host or folder, and in Preferences **Check for a new version at start** with
+  **Check now**, **Log folder** and **Syslog server**.
   In a snippet or backup job, a host reached over telnet is marked
   **telnet (unencrypted)** (or **raw TCP (unencrypted)**) in its
   row; a host on a serial console names its port and whether the job logs

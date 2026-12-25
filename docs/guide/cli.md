@@ -696,8 +696,10 @@ enodix-cli logs check --expect 3f9c...e1    # with a hash kept elsewhere
 enodix-cli logs check --copy /mnt/copies/NOC-PC7-1a2b3c4d
 ```
 
-Without a folder it takes the one in Preferences, or the app's own; a folder a
-workspace suggests has to be named. It only reads, and needs no running app.
+Without a folder it takes the one your organisation set
+([its policy](policy.md#session-logs)), the one in Preferences, or the app's own;
+a folder a workspace suggests has to be named. It only reads, and needs no
+running app.
 It prints a line for each log that is `missing`, `changed`, `added` or
 `unreadable` and for each place where the `record` does not hold together, the
 logs that were never finished, how many are from before the record began, and
@@ -804,6 +806,8 @@ this computer ([A policy for everybody on a computer](policy.md)):
 Policy of this computer: C:\Program Files\enodix policy\policy.yaml
   Outdated algorithms   forbidden
   Update check          forbidden
+  Session logs          required
+  Log folder            D:\Session logs
 ```
 
 Without a policy it says so, and which file it would be. The exit status is 0,
@@ -812,8 +816,9 @@ why. A setting this version does not know is listed, but is no reason for a 1.
 
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
 is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
-and `rule`), `not_applied` (each with `kind`, `setting`, `line` and `what`),
-`notices` and `also_changeable_by`, with `"format": 1`.
+and `rule`, and with `value` where the rule is `set`: the folder or the server),
+`not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
+`also_changeable_by`, with `"format": 1`.
 
 `enodix-cli policy check <file>` reads a policy file anywhere, before you roll
 it out, and names what is not in order. The exit status is 1 if anything is, a

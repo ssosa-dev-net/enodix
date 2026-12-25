@@ -95,7 +95,7 @@ fn without_a_policy_it_says_so_and_no_command_says_anything() {
 #[test]
 fn a_policy_is_shown_in_words_and_as_json() {
     let (_folder, policy) =
-        file("legacy_crypto: forbidden\nupdate_check: required\nlog_folder: D:\\Logs\n");
+        file("legacy_crypto: forbidden\nupdate_check: required\nlog_colour: blue\n");
     let shown = run_under(&policy, &["policy"]);
     // A setting of a later version is named and is no failure.
     assert_eq!(status(&shown), 0, "{}", stderr(&shown));
@@ -106,7 +106,7 @@ fn a_policy_is_shown_in_words_and_as_json() {
              Outdated algorithms   forbidden\n  \
              Update check          required\n\
              Not applied as written\n  \
-             log_folder   unknown setting (line 3)\n",
+             log_colour   unknown setting (line 3)\n",
             policy.display()
         )
     );
@@ -126,12 +126,51 @@ fn a_policy_is_shown_in_words_and_as_json() {
                 {"setting": "update_check", "title": "Update check", "rule": "required"},
             ],
             "not_applied": [{
-                "kind": "unknown_setting", "setting": "log_folder", "line": 3,
+                "kind": "unknown_setting", "setting": "log_colour", "line": 3,
                 "what": "unknown setting",
             }],
             "notices": [],
             "also_changeable_by": [],
         })
+    );
+}
+
+/// A setting that takes a value is shown with it, in words and as JSON, and
+/// the rule beside it stays a word of its own.
+#[test]
+fn a_value_is_shown_with_its_setting() {
+    let folder = if cfg!(windows) {
+        r"D:\Session logs"
+    } else {
+        "/srv/session-logs"
+    };
+    let (_folder, policy) = file(&format!(
+        "session_logs: required\nlog_folder: {folder}\nlog_syslog: tls://logs.example.com\n"
+    ));
+    let shown = run_under(&policy, &["policy"]);
+    assert_eq!(status(&shown), 0, "{}", stderr(&shown));
+    let words = format!(
+        "  Session logs    required\n  \
+           Log folder      {folder}\n  \
+           Syslog server   tls://logs.example.com:6514\n"
+    );
+    assert!(stdout(&shown).contains(&words), "{}", stdout(&shown));
+    let checked = run(None, &["policy", "check", policy.to_str().unwrap()]);
+    assert_eq!(status(&checked), 0, "{}", stderr(&checked));
+    assert!(stdout(&checked).contains(&words), "{}", stdout(&checked));
+
+    let shown = run_under(&policy, &["policy", "--json"]);
+    let answer: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        answer["settings"],
+        json!([
+            {"setting": "session_logs", "title": "Session logs", "rule": "required"},
+            {"setting": "log_folder", "title": "Log folder", "rule": "set", "value": folder},
+            {
+                "setting": "log_syslog", "title": "Syslog server", "rule": "set",
+                "value": "tls://logs.example.com:6514",
+            },
+        ])
     );
 }
 

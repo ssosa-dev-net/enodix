@@ -629,8 +629,15 @@ pub(super) async fn run(
         }
         link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
+        let logged = link.once_logged();
         tokio::select! {
-            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() && transfer.is_none() => {
+            answerable = async {
+                logged.await;
+                login_answer::answerable(login.as_ref()).await
+            }, if login_due.is_some() && transfer.is_none() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Never an answer after a lock of the vault (#355), nor by
                 // a definition whose approval was taken back or cannot be
                 // read (#211).

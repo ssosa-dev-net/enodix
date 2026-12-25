@@ -157,13 +157,9 @@ pub(super) fn spawn(
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
 ) {
-    let name = match &plan.step {
-        JobStep::Script { path } => path.clone(),
-        JobStep::Enrich => ENRICH_TITLE.to_string(),
-        _ => unreachable!("a script is planned only for a script step"),
-    };
+    let (id, name) = output_of(&plan.step).expect("a script is planned only for a script step");
     let runner = Runner {
-        id: HostId::new(SCRIPT_OUTPUT),
+        id,
         name,
         facts: (plan.step == JobStep::Enrich).then(|| {
             std::env::temp_dir().join(format!("enodix-facts-{}.json", uuid::Uuid::new_v4()))
@@ -204,6 +200,17 @@ pub(super) fn spawn(
             drop(jumps);
         })
         .expect("a thread starts");
+}
+
+/// What stands for the hosts of a job of a script: its output, by the script's
+/// name. `None` for a step that runs none.
+pub(super) fn output_of(step: &JobStep) -> Option<(HostId, String)> {
+    let name = match step {
+        JobStep::Script { path } => path.clone(),
+        JobStep::Enrich => ENRICH_TITLE.to_string(),
+        _ => return None,
+    };
+    Some((HostId::new(SCRIPT_OUTPUT), name))
 }
 
 struct Runner {

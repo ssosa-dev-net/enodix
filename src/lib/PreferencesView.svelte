@@ -34,7 +34,7 @@
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
-  import { heldPreference, policyRule } from "./policy.svelte";
+  import { heldOr, heldPreference, policyRule } from "./policy.svelte";
   import ApprovalsSection from "./ApprovalsSection.svelte";
   import LogSettings from "./LogSettings.svelte";
   import RunRetention from "./RunRetention.svelte";
@@ -872,7 +872,7 @@
           <input
             type="checkbox"
             name="preference-check-for-updates"
-            checked={heldCheck?.value ?? current.checkForUpdates}
+            checked={heldOr(heldCheck, current.checkForUpdates)}
             disabled={heldCheck !== null}
             aria-describedby={heldCheck ? "held-check-for-updates" : undefined}
             onchange={(event) =>

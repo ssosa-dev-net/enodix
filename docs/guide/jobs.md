@@ -204,6 +204,8 @@ one: its credential profile, its jump hosts, its legacy-crypto setting. Your
 open terminals are not touched, and job sessions are not logged. That the job
 ran, on which devices and how each of them ended is in
 [the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
+Where your organisation [requires session logs](policy.md#session-logs) and that
+record cannot be written, every host fails with that reason and nothing is sent.
 
 On each device a job:
 

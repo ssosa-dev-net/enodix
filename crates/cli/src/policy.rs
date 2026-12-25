@@ -127,7 +127,14 @@ fn as_json(report: &PolicyReport) -> Value {
     let settings: Vec<Value> = report
         .settings
         .iter()
-        .map(|each| json!({"setting": each.setting, "title": each.title, "rule": each.rule}))
+        .map(|each| {
+            let mut setting =
+                json!({"setting": each.setting, "title": each.title, "rule": each.rule});
+            if let Some(value) = &each.value {
+                setting["value"] = json!(value);
+            }
+            setting
+        })
         .collect();
     let not_applied: Vec<Value> = report
         .not_applied
@@ -201,7 +208,7 @@ fn settings(text: &mut String, settings: &[AppliedSetting]) {
     }
     let width = widest(settings.iter().map(|each| each.title));
     for each in settings {
-        let _ = writeln!(text, "  {:width$}   {}", each.title, each.rule.word());
+        let _ = writeln!(text, "  {:width$}   {}", each.title, each.rule.written());
     }
 }
 

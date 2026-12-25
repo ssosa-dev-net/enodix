@@ -131,8 +131,8 @@ pub use routes::{JobRoute, LogInError};
 use routes::{PlanJumps, Routes};
 pub use run::{
     check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
-    HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobReport, SentFile,
-    StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
+    HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded, JobReport,
+    SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
     DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY,
     PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };

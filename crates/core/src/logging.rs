@@ -3,13 +3,15 @@
 //! Logs live under a per-user log folder ([`LogFolder`]), never in a
 //! workspace, so they cannot end up in a shared repository. The folder is
 //! the user's choice ([`choose_root`]; a workspace may only suggest one,
-//! which counts after the user's yes). A workspace host's logs go to
+//! which counts after the user's yes), unless this computer's policy says
+//! where (#176). A workspace host's logs go to
 //! `workspaces/<workspace folder name>-<short id>/<tree path>/<host>/`, a
 //! quick connection's to `quick connect/<address or port>/`; each
 //! connection of a session writes one file, named by a template
 //! ([`LogNameTemplate`]) that is its local start time,
 //! `YYYY-MM-DD_HH-MM-SS.log`, unless the user chose another. Whether a host
-//! is logged follows its resolved `logging` setting (on by default).
+//! is logged follows its resolved `logging` setting (on by default); where the
+//! policy requires logs, every session is.
 //!
 //! A log begins with a header (who was at this computer, as which user on
 //! which device, through which jump hosts, with which version of the app,
@@ -68,15 +70,16 @@ pub use runs::{DeletedRun, RunCheck, RunsElsewhere};
 pub use syslog::{SyslogAddress, SyslogTransport};
 pub use template::{LogNameTemplate, NameValues, DEFAULT_TEMPLATE, FIELDS};
 
-pub(crate) use actions::Chain;
+pub(crate) use actions::{Chain, HandedIn};
 pub(crate) use integrity::{hex, ActionKind, By, Entry, JobHostName, JobResult, KeptFile};
 use integrity::{Event, Identity, Outside};
 #[cfg(windows)]
 pub(crate) use machine::system_user;
-pub(crate) use machine::this_machine;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};
+pub(crate) use machine::{this_machine, user_folder};
 pub(crate) use place::MovingLogs;
 use place::Place;
+use root::make_folders_in;
 use sha2::{Digest, Sha256};
 use template::numbered;
 
@@ -205,11 +208,12 @@ impl LogFolder {
         self
     }
 
-    /// The same folder, logging where [`choose_root`] says: the user's
-    /// `preference`, else what `workspace` suggests once approved, else
-    /// here (this folder is then the app's own). A suggestion's approval is
-    /// looked up again when each connection's log starts: once taken back
-    /// (#211), the log goes below this folder instead.
+    /// The same folder, logging where [`choose_root`] says: the policy's
+    /// folder, else the user's `preference`, else what `workspace` suggests
+    /// once approved, else here (this folder is then the app's own). A
+    /// suggestion's approval is looked up again when each connection's log
+    /// starts: once taken back (#211), the log goes below this folder
+    /// instead.
     #[must_use]
     pub fn with_chosen_root(
         self,
@@ -309,15 +313,17 @@ impl LogFolder {
                 format!("{id} is not in the workspace"),
             )
         })?;
-        crate::private::make_folders(&folder)?;
+        make_folders_in(&self.root, &folder)?;
         Ok(folder)
     }
 
     /// Where sessions to the workspace host `id` are logged; `None` if its
-    /// resolved `logging` setting is off (or there is no such host).
+    /// resolved `logging` setting is off, unless the policy requires logs
+    /// (#176), or if there is no such host.
     pub fn host_log(&self, workspace: &Workspace, id: &HostId) -> Option<SessionLog> {
         let resolved = workspace.resolve_host(id)?;
-        if !resolved.settings.logging.value {
+        let required = crate::policy::in_force().session_logs().are_required();
+        if !resolved.settings.logging.value && !required {
             return None;
         }
         Some(
@@ -737,6 +743,30 @@ impl SessionLog {
         }
     }
 
+    /// Goes to the policy's log folder, if it names one and this log is not
+    /// there (#176): it may be of before the policy.
+    pub(crate) fn follow_policy(&mut self) {
+        let Some(root) = crate::policy::in_force().log_root() else {
+            return;
+        };
+        if root == self.root() {
+            return;
+        }
+        let folder = self.folder();
+        let below = folder.strip_prefix(self.root()).unwrap_or(Path::new(""));
+        self.place = Place::new(root.join(below));
+        self.root = root;
+        self.suggested = None;
+    }
+
+    /// Whether a log can be written here as things are now: the record beside
+    /// the logs can be opened to be written to. Waits for the disk.
+    pub(crate) fn try_out(&self) -> Result<(), LogFailure> {
+        self.settle_folder();
+        let root = self.root();
+        integrity::try_out(root).map_err(|error| LogFailure::new(root, &error))
+    }
+
     /// Goes back to the app's own folder if the suggested one is no longer
     /// approved (#211).
     fn settle_folder(&self) {
@@ -970,23 +1000,32 @@ impl LogFailure {
     }
 }
 
-/// Tells the session's owner that logging stopped, once.
+/// Tells the session's owner that the log is there, and that logging stopped,
+/// each once.
 pub(crate) struct LogReporter {
-    report: Box<dyn Fn(LogFailure) + Send + Sync>,
+    report: Box<dyn Fn(Result<(), LogFailure>) + Send + Sync>,
     reported: AtomicBool,
 }
 
 impl LogReporter {
-    pub(crate) fn new(report: impl Fn(LogFailure) + Send + Sync + 'static) -> Arc<Self> {
+    /// `report` is told `Ok` once the log's first file was made and its header
+    /// written, and why logging stopped, if it does.
+    pub(crate) fn new(
+        report: impl Fn(Result<(), LogFailure>) + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
             report: Box::new(report),
             reported: AtomicBool::new(false),
         })
     }
 
+    fn begun(&self) {
+        (self.report)(Ok(()));
+    }
+
     fn report(&self, failure: LogFailure) {
         if !self.reported.swap(true, Ordering::AcqRel) {
-            (self.report)(failure);
+            (self.report)(Err(failure));
         }
     }
 }
@@ -1570,7 +1609,7 @@ impl NewFile {
             if let Some(Creating(creating)) = &log.creating {
                 creating(folder);
             }
-            let (path, error, is_gone) = match crate::private::make_folders(folder) {
+            let (path, error, is_gone) = match make_folders_in(log.root(), folder) {
                 Err(error) => (folder.clone(), error, false),
                 Ok(()) => match names.first_free(log, folder, create_new) {
                     (name, Ok(file)) => break (name, file),
@@ -1659,7 +1698,7 @@ impl NewFile {
         {
             return Ok(());
         }
-        crate::private::make_folders(to).map_err(|error| LogFailure::new(to, &error))?;
+        make_folders_in(log.root(), to).map_err(|error| LogFailure::new(to, &error))?;
         let (name, moved) = names.first_free(log, to, |new| {
             MovedFile::rename_new(old.clone(), new.to_path_buf())
         });
@@ -1984,6 +2023,7 @@ impl Writer {
         // be in the file).
         let mut failed = 0;
         if result.is_ok() {
+            self.reporter.begun();
             while let Some(message) = shared.next() {
                 if let Err(failure) = self.handle(&message) {
                     if message.kind == Kind::Output {

@@ -18,8 +18,8 @@ use enodix_core::data_folders;
 use enodix_core::import::netbox::visible;
 use enodix_core::job::results::RunStore;
 use enodix_core::logging::{
-    check_logs_and_runs, finish_with_the_app, read_copy_settings, ActionRecord, LogCheck,
-    LogCopies, LogFindingKind, LogFolder, WhyDeleted,
+    check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings, ActionRecord,
+    LogCheck, LogCopies, LogFindingKind, LogFolder, WhyDeleted,
 };
 use enodix_core::preferences::Preferences;
 use enodix_core::workspace::Workspace;
@@ -231,14 +231,13 @@ fn check(args: &[String]) -> Result<(), Failure> {
     }
 }
 
-/// The folder the app logs to on this computer, but for a folder a
-/// workspace suggests.
+/// The folder the app logs to on this computer (the policy's, if it names
+/// one), but for a folder a workspace suggests.
 fn own_folder() -> Result<PathBuf, Failure> {
-    let chosen = Preferences::load(&data_folder()?).log_folder;
-    if Path::new(&chosen).is_absolute() {
-        return Ok(PathBuf::from(chosen));
-    }
-    Ok(local_folder()?.join("logs"))
+    let settings = data_folder()?;
+    let chosen = Preferences::load(&settings).log_folder;
+    let approvals = Approvals::in_data_folder(&settings);
+    Ok(choose_root(&local_folder()?.join("logs"), &chosen, None, &approvals).folder)
 }
 
 fn told(check: &LogCheck) -> String {
