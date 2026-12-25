@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -394,7 +394,10 @@ async fn a_schedule_is_held_after_a_refusal_until_something_is_done_about_it() {
         )
     };
     let plan = lab.plan(&site, &snippet("Check"));
-    assert_eq!(plan.login_profiles(), BTreeSet::from(["lab".to_string()]));
+    assert_eq!(
+        plan.login_profiles(),
+        BTreeMap::from([("lab".to_string(), true)])
+    );
     assert_eq!(held(&plan), []);
 
     // The first night: one host finds out.
@@ -472,7 +475,7 @@ async fn a_schedule_goes_on_once_the_job_was_let_in_by_hand() {
             &lab.id(),
             &site,
             &snippet("Check"),
-            &BTreeSet::from(["lab".to_string()]),
+            &BTreeMap::from([("lab".to_string(), true)]),
             |_| None,
         )
     };
@@ -505,7 +508,7 @@ fn held_next(lab: &Lab, runs: &RunStore, changed: Option<DateTime<FixedOffset>>)
         &lab.id(),
         &folder("Site"),
         &snippet("Check"),
-        &BTreeSet::from(["lab".to_string()]),
+        &BTreeMap::from([("lab".to_string(), true)]),
         |_| changed,
     )
 }
@@ -678,7 +681,7 @@ async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
 
 /// The refusal may stand on the line of the prompt itself (#658).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_on_the_prompts_own_line_lets_no_other_console_try() {
+async fn a_refusal_on_the_prompts_own_line_goes_to_no_other_console() {
     let (devices, lab) = consoles(5, b"\r\n", b"Access denied. Retry>").await;
     lab.put(with_password(USERNAME, WRONG));
     let options = JobOptions {
@@ -686,14 +689,14 @@ async fn a_refusal_on_the_prompts_own_line_lets_no_other_console_try() {
         ..JobOptions::default()
     };
     let ran = run_check(&support::manager(), &lab, options).await;
-    assert_eq!(outcome(&ran).1.len(), 3, "{:?}", ran.report.hosts);
+    assert_eq!(outcome(&ran).1.len(), 4, "{:?}", ran.report.hosts);
     let sent = |device: &&RawDevice| {
         let received = device.received();
         received
             .windows(WRONG.len())
             .any(|bytes| bytes == WRONG.as_bytes())
     };
-    assert_eq!(devices.iter().filter(sent).count(), 2);
+    assert_eq!(devices.iter().filter(sent).count(), 1);
 }
 
 /// A device that ends the connection as there were too many failures has

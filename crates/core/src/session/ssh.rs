@@ -3642,7 +3642,8 @@ type EndedWhy = Arc<std::sync::Mutex<Option<Farewell>>>;
 /// Whether the device ends the connection because the login was refused too
 /// often, and not for a reason that says nothing of it (#658): by RFC 4253's
 /// code for it, or in OpenSSH's words ("Too many authentication failures"),
-/// which come with the code of a protocol error.
+/// which come with the code of a protocol error. Some servers say "password"
+/// or "login" there.
 fn refuses_the_login(info: &client::RemoteDisconnectInfo) -> bool {
     let said = info.message.to_lowercase();
     matches!(
@@ -3650,6 +3651,11 @@ fn refuses_the_login(info: &client::RemoteDisconnectInfo) -> bool {
         russh::Disconnect::NoMoreAuthMethodsAvailable
     ) || said.contains("too many authentication")
         || said.contains("authentication fail")
+        || (said.contains("too many")
+            && said.contains("fail")
+            && ["password", "login", "logon"]
+                .iter()
+                .any(|word| said.contains(word)))
 }
 
 /// What a connection that ended while the session logged in reports, by
@@ -4113,7 +4119,18 @@ mod tests {
                 "Too many authentication failures for admin",
                 true,
             ),
+            (
+                Disconnect::ProtocolError,
+                "Too many password failures for admin",
+                true,
+            ),
+            (
+                Disconnect::ByApplication,
+                "Too many failed login attempts",
+                true,
+            ),
             (Disconnect::NoMoreAuthMethodsAvailable, "", true),
+            (Disconnect::ByApplication, "Too many login sessions", false),
             (Disconnect::TooManyConnections, "Too many users", false),
             (Disconnect::ByApplication, "session timed out", false),
         ] {

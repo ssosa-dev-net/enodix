@@ -485,6 +485,9 @@ enum Question {
     LoggedIn,
     /// The same, by a line that only looks like one ([`looks_like_a_prompt`]).
     OtherPrompt,
+    /// A line that would look like one, but says that the password was refused
+    /// (`Access denied. Retry>`, #658).
+    Refusal,
 }
 
 /// Where the watch is.
@@ -884,6 +887,8 @@ impl LoginWatch {
                     && self.shows_another_prompt(&line)
                 {
                     self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
+                } else if self.pass.is_some() && self.answered.password && self.refuses(&line) {
+                    self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
                 }
             }
             Stage::EnableSent => {
@@ -903,6 +908,9 @@ impl LoginWatch {
                     Question::Username
                 } else if self.shows_another_prompt(&line) {
                     self.pending = Some((Question::OtherPrompt, now + OTHER_PROMPT_SETTLE));
+                    return;
+                } else if self.refuses(&line) {
+                    self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
                     return;
                 } else {
                     return;
@@ -933,6 +941,12 @@ impl LoginWatch {
     /// that is no prompt the platform's pattern knows.
     fn shows_another_prompt(&self, line: &str) -> bool {
         !self.said_no && looks_like_a_prompt(line, &self.answers.username)
+    }
+
+    /// Whether a `line` after the password that waits for something to be typed
+    /// says itself that the password was refused.
+    fn refuses(&self, line: &str) -> bool {
+        waits_after_a_refusal(line, &self.answers.username)
     }
 
     /// Whether the privilege command is due at the prompt `line`: the host
@@ -979,6 +993,8 @@ impl LoginWatch {
             Some((Question::LoggedIn | Question::OtherPrompt, _))
         ) {
             self.logged_in();
+        } else if matches!(self.pending, Some((Question::Refusal, _))) {
+            self.login_refused();
         }
         let strict = self.pending.is_some() || self.answered.password || self.stage != Stage::Login;
         if bytes
@@ -1075,6 +1091,10 @@ impl LoginWatch {
         let answer = match question {
             // Known by now, one way or the other ([`Self::found`]).
             Question::Unsure | Question::OtherPrompt => None,
+            Question::Refusal => {
+                self.login_refused();
+                None
+            }
             Question::LoggedIn => {
                 self.logged_in();
                 None
@@ -1461,14 +1481,38 @@ fn looks_like_a_prompt(line: &str, username: &str) -> bool {
     let line = line.trim_end().to_lowercase();
     let own = username.to_lowercase();
     let mut words = line.split(|c: char| !c.is_alphanumeric());
-    // Without the name it logged in with, which may hold any word.
-    let others = match own.trim() {
-        "" => line.clone(),
-        own => line.replace(own, ""),
-    };
     line.ends_with(ENDS_A_PROMPT)
-        && !says_no(&others)
+        && !says_no(&without_name(&line, &own))
         && !words.any(|word| word != own && NOT_IN_A_PROMPT.contains(&word))
+}
+
+/// Whether `line`, not ended yet, ends as a prompt does but says that the
+/// login of `username` was refused.
+fn waits_after_a_refusal(line: &str, username: &str) -> bool {
+    let line = line.trim_end().to_lowercase();
+    line.ends_with(ENDS_A_PROMPT) && says_no(&without_name(&line, &username.to_lowercase()))
+}
+
+/// `line` without the `name` that was logged in with, which may be any word:
+/// only where it stands alone, as a short one is part of others (`ed`, #658).
+fn without_name(line: &str, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return line.to_owned();
+    }
+    let mut others = String::with_capacity(line.len());
+    let mut from = 0;
+    for (at, _) in line.match_indices(name) {
+        let end = at + name.len();
+        let alone = !line[..at].ends_with(char::is_alphanumeric)
+            && !line[end..].starts_with(char::is_alphanumeric);
+        if alone {
+            others.push_str(&line[from..at]);
+            from = end;
+        }
+    }
+    others.push_str(&line[from..]);
+    others
 }
 
 /// `text` and Enter (a bare CR: telnet sends it as CR LF).
@@ -1520,20 +1564,28 @@ mod tests {
         }
         assert!(!looks_like_a_prompt("Enter user> ", "admin"));
         assert!(looks_like_a_prompt("[invalid@R1] >", "invalid"));
+        // A short name is part of other words.
+        for name in ["ed", "e", "den", "nie", ""] {
+            assert!(!looks_like_a_prompt("Access denied. Retry>", name));
+            assert!(waits_after_a_refusal("Access denied. Retry>", name));
+        }
+        assert!(!waits_after_a_refusal("[invalid@R1] >", "invalid"));
+        assert!(!waits_after_a_refusal("Access denied", "admin"));
     }
 
     #[test]
     fn a_refusal_before_a_line_like_a_prompt_is_no_acceptance() {
-        for (output, prompt) in [
-            ("\r\nWelcome\r\n<HUAWEI>", true),
-            ("\r\nAccess denied\r\n<HUAWEI>", false),
-            ("\r\nAccess denied. Retry>", false),
+        for (output, found) in [
+            ("\r\nWelcome\r\n<HUAWEI>", Some(Question::OtherPrompt)),
+            ("\r\nAccess denied\r\n<HUAWEI>", None),
+            ("\r\nAccess denied. Retry>", Some(Question::Refusal)),
         ] {
             let mut watch = watch();
             watch.answered.password = true;
             watch.pass = Some(crate::session::login_gate::a_pass());
             watch.output(output.as_bytes(), Instant::now());
-            assert_eq!(watch.pending.is_some(), prompt, "{output:?}");
+            let pending = watch.pending.map(|(question, _)| question);
+            assert_eq!(pending, found, "{output:?}");
         }
     }
 

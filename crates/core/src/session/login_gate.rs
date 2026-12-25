@@ -154,7 +154,7 @@ pub(crate) enum ProfileOutcome {
     /// Only a jump host did, and no device said anything against it.
     AcceptedByJumpHost,
     /// No device did, and this one refused it, at `at` (RFC 3339).
-    /// `by_device`: it is no jump host.
+    /// `by_device`: it is no jump host, or devices gave no answer as well.
     Refused {
         host: String,
         at: String,
@@ -498,9 +498,23 @@ impl LoginRun {
         let (accepted, refused): (Vec<_>, Vec<_>) = of_jump_hosts
             .into_iter()
             .partition(|(_, outcome)| *outcome == ProfileOutcome::AcceptedByJumpHost);
-        let others = refused.into_iter().chain(self.unanswered());
+        let unanswered = self.unanswered();
+        let others = refused.into_iter().chain(unanswered.iter().cloned());
         for (profile, outcome) in others.chain(accepted) {
             outcomes.entry(profile).or_insert(outcome);
+        }
+        // A jump host's refusal is named first, but where every host is tried
+        // anyway, devices may have given no answer beside it.
+        for (profile, silent) in unanswered {
+            if let (
+                Some(ProfileOutcome::Refused { by_device, .. }),
+                ProfileOutcome::Unanswered {
+                    by_device: devices, ..
+                },
+            ) = (outcomes.get_mut(&profile), silent)
+            {
+                *by_device |= devices;
+            }
         }
         outcomes
     }
@@ -1438,6 +1452,32 @@ mod tests {
                 };
                 assert!(as_the_devices, "{outcome:?}");
             }
+        }
+    }
+
+    /// Where every host is tried anyway, the jump host's refusal is named, and
+    /// the devices that gave no answer hold the schedule as well.
+    #[test]
+    fn a_jump_host_that_refuses_a_password_does_not_hide_the_silent_devices() {
+        for silent in [0, 2] {
+            let (run, _cancel) = job(&gate(), true);
+            let mut jump = run.pass(&bastion("wrong"));
+            jump.sending();
+            jump.refused();
+            drop(jump);
+            for host in &["r1", "r2"][..silent] {
+                let own = run.clone().for_host(host, Some("core"));
+                own.pass(&login(host, "wrong")).sending();
+            }
+            let outcome = core_of(&run);
+            let Some(ProfileOutcome::Refused {
+                host, by_device, ..
+            }) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(host, "the jump host bastion");
+            assert_eq!(by_device, silent > 0);
         }
     }
 

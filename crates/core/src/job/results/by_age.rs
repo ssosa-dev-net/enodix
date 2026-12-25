@@ -279,7 +279,7 @@ fn keep_refusals(runs: &[StoredRun], kept: &mut BTreeSet<usize>) {
     // Where in `order` each profile was last accepted, by a device or jump
     // host and by a device: only the last lets go what rests on one (#658).
     let mut accepted: [BTreeMap<String, usize>; 2] = Default::default();
-    let mut refused: Vec<(String, &StoredRun)> = Vec::new();
+    let mut refused: Vec<(String, bool, &StoredRun)> = Vec::new();
     for (place, &at) in order.iter().enumerate() {
         let run = &runs[at];
         for login in &run.logins {
@@ -292,13 +292,16 @@ fn keep_refusals(runs: &[StoredRun], kept: &mut BTreeSet<usize>) {
                 continue;
             };
             if !accepted[usize::from(why.by_device)].contains_key(&profile)
-                && !refused.iter().any(|(other, seen)| {
+                // One that rests on jump hosts alone may be let go before an
+                // older one that does not.
+                && !refused.iter().any(|(other, by_device, seen)| {
                     *other == profile
+                        && (*by_device || !why.by_device)
                         && seen.target == run.target
                         && same_work(&seen.step, &run.step)
                 })
             {
-                refused.push((profile, run));
+                refused.push((profile, why.by_device, run));
                 kept.insert(at);
             }
         }
@@ -314,10 +317,14 @@ fn keep_refusals(runs: &[StoredRun], kept: &mut BTreeSet<usize>) {
                 let Some(why) = &login.refused else {
                     continue;
                 };
-                let accepted = &accepted[usize::from(why.by_device)];
-                if let Some(&later) = accepted.get(&folded(&login.profile)) {
-                    if later < place {
-                        kept.insert(order[later]);
+                // A device's refusal is let go by a jump host as well where
+                // only jump hosts log in with the profile.
+                let by_any = &accepted[..=usize::from(why.by_device)];
+                for accepted in by_any {
+                    if let Some(&later) = accepted.get(&folded(&login.profile)) {
+                        if later < place {
+                            kept.insert(order[later]);
+                        }
                     }
                 }
             }

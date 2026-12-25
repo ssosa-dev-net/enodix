@@ -465,7 +465,13 @@ fn a_deletion_cut_short_is_finished_the_next_time() {
 
 /// Which profiles a schedule of `step` must not log in with (#488).
 fn held(kept: &Kept, step: &JobStep) -> Vec<String> {
-    let profiles = ["lab", "core"].map(String::from).into();
+    held_where(kept, step, true)
+}
+
+/// `of_devices`: the hosts log in with them, and not only their jump hosts.
+fn held_where(kept: &Kept, step: &JobStep, of_devices: bool) -> Vec<String> {
+    let profiles = ["lab", "core"].map(|name| (name.to_string(), of_devices));
+    let profiles = BTreeMap::from(profiles);
     kept.store
         .held_logins(WS, &folder("Site"), step, &profiles, |_| None)
         .into_iter()
@@ -603,4 +609,52 @@ fn a_hold_kept_by_an_older_version_ends_with_any_accepted_login() {
         run.logins = vec![accepted_by_a_jump_host("lab")];
     });
     assert!(held(&kept, &step).is_empty());
+}
+
+/// A jump host refused the password last, and devices before it: the older run
+/// stays too, or a jump host that accepts it later would let the schedule go
+/// (#658).
+#[test]
+fn a_jump_hosts_refusal_hides_no_older_one_by_a_device_from_deleting_by_age() {
+    let step = JobStep::ConfigBackup;
+    for deleted in [false, true] {
+        let kept = Kept::new();
+        let known = kept.known("{}\n");
+        let night = |days: i64, step: &JobStep, logins: Vec<ProfileLogin>| {
+            kept.run_in(WS, days, step, |run| run.logins = logins)
+        };
+        night(95, &step, vec![refused("lab")]);
+        night(90, &step, vec![refused_by_a_jump_host("lab")]);
+        night(70, &step, vec![]);
+        if deleted {
+            kept.delete(known.as_ref());
+        }
+        night(
+            50,
+            &snippet("other", &[]),
+            vec![accepted_by_a_jump_host("lab")],
+        );
+        assert_eq!(held(&kept, &step), ["lab"], "deleted: {deleted}");
+    }
+}
+
+/// The devices log in with another profile by now, and only their jump host
+/// with the one that a device refused: no device will ever accept it, so the
+/// jump host lets the schedule go (#658).
+#[test]
+fn a_profile_that_only_jump_hosts_use_is_let_go_by_one() {
+    let step = JobStep::ConfigBackup;
+    let kept = Kept::new();
+    let known = kept.known("{}\n");
+    kept.run_in(WS, 90, &step, |run| run.logins = vec![refused("lab")]);
+    assert_eq!(held_where(&kept, &step, false), ["lab"]);
+    kept.run_in(WS, 80, &step, |run| {
+        run.logins = vec![accepted_by_a_jump_host("lab")];
+    });
+    kept.run_in(WS, 70, &step, |run| run.logins = vec![]);
+    for _ in 0..2 {
+        assert!(held_where(&kept, &step, false).is_empty());
+        assert_eq!(held(&kept, &step), ["lab"]);
+        kept.delete(known.as_ref());
+    }
 }

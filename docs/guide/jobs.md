@@ -566,7 +566,8 @@ How the app runs it:
   device that hangs up on a wrong password sends it in each run.
 - A jump host that accepts the password, in that run or in a later one, does
   not let the schedule go on when it was a device that refused the password or
-  did not answer: it says nothing of the devices behind it.
+  did not answer: it says nothing of the devices behind it. Where only the jump
+  host still uses that profile, it does.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.
