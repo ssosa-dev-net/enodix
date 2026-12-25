@@ -3616,7 +3616,7 @@ async fn log_in_with(
             {
                 fixed_group = true;
                 algorithms::leave_out_group_exchange(&mut preferred);
-                // What carried the first connection ends before the next.
+                // What carried the first connection is told to end.
                 guard = None;
                 cut = None;
                 progress.set(first_step(&hop, via.as_ref()));

@@ -89,6 +89,14 @@ nothing the first did not, and leaves out `diffie-hellman-group1-sha1`,
 whose group has 1024 bits. The first connection ends before the host key is
 checked and before the login, so it uses up no login attempt.
 
+A device's group arrives before anything proves who sent it. Somebody who can
+change the traffic can therefore send a small group themselves and so bring
+about the second connection, with a fixed group where the device would have
+sent a larger one. They gain no more than that: the second connection uses
+only what your settings allow, and its host key is checked as always. This
+concerns only devices that offer none of the ECDH, Curve25519 or ML-KEM
+exchanges in the first table, which a session prefers.
+
 Otherwise the session closes, and its message names the size the device
 sent, such as "The device sent a 2048-bit key-exchange group". It says that
 turning on Legacy crypto would help when the session would then take the
