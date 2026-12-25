@@ -397,6 +397,7 @@
   async function connectClosed(tabs: TabId[], named: OwnButton | null) {
     const workspace = sessions[tabs[0]]?.restored?.workspace;
     if (!workspace) return;
+    const mark = keyMark();
     let result;
     try {
       result = await connectRestored(workspace, tabs, named);
@@ -404,7 +405,7 @@
       error = `The tabs could not be connected: ${reason}`;
       return;
     }
-    openRestored(result.released, named === null ? Date.now() : null);
+    openRestored(result.released, named === null ? Date.now() : null, mark);
     for (const tab of tabs) {
       const restored = sessions[tab]?.restored;
       if (restored && !result.released.includes(tab))
@@ -416,8 +417,9 @@
   }
 
   /** Opens the sessions of the closed tabs `tabs`, which the core released.
-   * `together`: when they were asked for, if no one of them was (#488). */
-  function openRestored(tabs: TabId[], together: number | null) {
+   * `together`: when they were asked for, if no one of them was (#488).
+   * `mark`: the `keyMark()` then, if an answer was waited for. */
+  function openRestored(tabs: TabId[], together: number | null, mark?: number) {
     for (const tab of tabs) {
       const session = sessions[tab];
       if (!session?.restored || session.source.kind !== "target") continue;
@@ -428,7 +430,7 @@
       };
       session.restored = undefined;
     }
-    if (tabs.length > 0) requestKeys();
+    if (tabs.length > 0) requestKeys(mark);
   }
 
   /** Layout edits sent and not answered yet (#141, as in App). */

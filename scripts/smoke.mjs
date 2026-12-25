@@ -13650,6 +13650,41 @@ async function filesTab({
       "the path box, a folder, Up and Refresh list; a missing path says so and the listing stays",
     );
 
+    // A narrow tab: the buttons are their icons, so the names keep their room
+    // and the toolbar fits.
+    const narrowTab = (width) =>
+      evaluate(`(() => {
+        const tab = document.querySelector(${json(tabOf(r1))});
+        tab.style.width = ${json(width)};
+        const bar = tab.querySelector("form");
+        const labels = [...tab.querySelectorAll("form .label, td.actions .label")];
+        const names = [...tab.querySelectorAll("tbody td.name")];
+        return {
+          words: labels.filter((each) => each.getBoundingClientRect().width > 1).length,
+          labels: labels.length,
+          name: Math.min(...names.map((each) => each.getBoundingClientRect().width)),
+          sideways: bar.scrollWidth - bar.clientWidth,
+          nameless: [...tab.querySelectorAll("form button, td.actions button")].filter(
+            (each) => !each.textContent.trim() && !each.getAttribute("aria-label"),
+          ).length,
+        };
+      })()`);
+    const narrowed = await narrowTab("44rem");
+    if (
+      narrowed.words !== 0 ||
+      narrowed.labels === 0 ||
+      narrowed.name < 100 ||
+      narrowed.sideways > 0 ||
+      narrowed.nameless !== 0
+    )
+      fail(`a narrow Files tab shows ${json(narrowed)}`);
+    const widened = await narrowTab("");
+    if (widened.labels !== narrowed.labels)
+      fail(`the Files tab shows ${json(widened)} at its width again`);
+    step(
+      "a narrow Files tab shows its buttons as icons: the names stay readable and the toolbar fits",
+    );
+
     // Rename, a rename onto an existing name, new folder, delete.
     const entryAction = (host, name, action) =>
       `${tabOf(host)} [data-files-entry="${name}"] [data-files-entry-action=${action}]`;

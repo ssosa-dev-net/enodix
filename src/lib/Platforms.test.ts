@@ -5,6 +5,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { approvalChanges } from "./approvals.svelte";
 import { inventory } from "./inventory.svelte";
+import { unsavedForms } from "./leftBehind.svelte";
 import Platforms from "./Platforms.svelte";
 import type { SavedPlatform, WorkspaceView } from "./workspace";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
@@ -230,4 +231,35 @@ test("a definition removed on disk is saved as a new one, or dropped", async () 
   await reload(null);
   await keep("theirs");
   expect(document.querySelector("[data-platform-form]")).toBeNull();
+});
+
+test("the form has the keyboard as it opens", async () => {
+  await press("new");
+  expect(document.activeElement).toBe(field("name"));
+  await press("cancel");
+
+  // The name of a built-in platform stays.
+  inventory.workspace = {
+    root: "/w",
+    platforms: [{ ...MINE, source: "builtIn" }],
+  } as unknown as WorkspaceView;
+  await settle();
+  await press("edit");
+  expect(document.activeElement).toBe(field("other-names"));
+});
+
+test("a form is unsaved once something in it was changed", async () => {
+  for (const [open, named] of [
+    ["new", "the form for a new platform"],
+    ["edit", "the form for the platform mine"],
+  ]) {
+    await press(open);
+    expect(unsavedForms()).toEqual([]);
+    field("prompt").value = "[$]";
+    field("prompt").dispatchEvent(new Event("input", { bubbles: true }));
+    await settle();
+    expect(unsavedForms()).toEqual([named]);
+    await press("cancel");
+    expect(unsavedForms()).toEqual([]);
+  }
 });

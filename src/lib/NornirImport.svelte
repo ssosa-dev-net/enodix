@@ -3,6 +3,7 @@
   // one previewed inventory): files, preview, report. The tree stays in
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
+  import { giveToView } from "./keys";
   import {
     inventory,
     reveal,
@@ -252,7 +253,7 @@
         </div>
       </form>
     {:else if step === "preview" && preview}
-      <p class="note" data-preview-summary>
+      <p class="note" tabindex="-1" data-preview-summary {@attach giveToView}>
         {counts.create} new, {counts.exists} already in the workspace,
         {counts.fail} with errors. Nothing is written until you import.
       </p>
@@ -357,7 +358,7 @@
         >
       </div>
     {:else if step === "report" && report}
-      <div class="scroll" data-import-report>
+      <div class="scroll" tabindex="-1" data-import-report {@attach giveToView}>
         {#each [["created", "Created", report.created], ["updated", "Replaced", report.updated], ["skipped", "Skipped", report.skipped], ["failed", "Failed", report.failed]] as const as [key, title, entries] (key)}
           <section data-report={key} data-count={entries.length}>
             <h3>{title}: {entries.length}</h3>
@@ -428,6 +429,11 @@
     flex-direction: column;
     gap: var(--space-2);
     padding: var(--space-3);
+  }
+
+  /* A step has the keyboard as it appears, for Tab to go on from. */
+  [tabindex="-1"]:focus {
+    outline: none;
   }
 
   h2 {

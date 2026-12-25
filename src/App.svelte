@@ -193,7 +193,7 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
-  import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import { leftBehind, openForms, unsavedForms } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
@@ -1078,6 +1078,7 @@
    * from then on.
    */
   async function connectClosed(tabs: TabId[], named: OwnButton | null) {
+    const mark = keyMark();
     // The core releases none whose workspace is not open any more (#518).
     const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
@@ -1087,7 +1088,7 @@
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
     }
-    openAllRestored(result.released, named === null ? Date.now() : null);
+    openAllRestored(result.released, named === null ? Date.now() : null, mark);
     for (const tab of tabs) {
       const session = sessions[tab];
       if (session?.restored && !result.released.includes(tab)) {
@@ -1098,14 +1099,23 @@
 
   /** Opens the closed tabs `tabs`, which the core released. `together`:
    * when they were asked for, if no one of them was, so that one finds out
-   * whether a stored password is right before the others send it (#488). */
-  function openAllRestored(tabs: TabId[], together: number | null) {
-    for (const tab of tabs) openRestored(tab, together ?? undefined);
+   * whether a stored password is right before the others send it (#488).
+   * `mark`: the `keyMark()` as they were asked for. */
+  function openAllRestored(
+    tabs: TabId[],
+    together: number | null,
+    mark?: number,
+  ) {
+    for (const tab of tabs) openRestored(tab, together ?? undefined, mark);
   }
 
   /** Opens the session of the closed tab `tab`, which the core released:
    * it connects as its target says. */
-  function openRestored(tab: TabId, together: number | undefined) {
+  function openRestored(
+    tab: TabId,
+    together: number | undefined,
+    mark?: number,
+  ) {
     const session = sessions[tab];
     if (!session?.restored) return;
     session.restored = undefined;
@@ -1127,7 +1137,7 @@
         );
       }
     }
-    requestKeys();
+    requestKeys(mark);
   }
 
   /** The tab as a session of this page, closed; `workspace`: the one whose
@@ -2128,6 +2138,7 @@
     jobs: number;
     edits: number;
     descriptions: string[];
+    forms: string[];
   } | null>(null);
 
   /** How long closing waits for the edits, and the changes of the
@@ -2180,9 +2191,20 @@
     // One that changed on disk is the user's to choose: asked about, as the
     // choice may be out of sight.
     const descriptions = unsavedDescriptions();
-    if (live + transfers + jobs + edits + descriptions.length === 0)
-      await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs, edits, descriptions };
+    // Neither are the forms that no question above is about.
+    const forms = unsavedForms();
+    const lost = descriptions.length + forms.length;
+    if (live + transfers + jobs + edits + lost === 0) await closeMainWindow();
+    else
+      quitting = {
+        live,
+        elsewhere,
+        transfers,
+        jobs,
+        edits,
+        descriptions,
+        forms,
+      };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -3950,15 +3972,9 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs, edits, descriptions } = quitting}
   <ConfirmQuit
     product={name}
-    {live}
-    {elsewhere}
-    {transfers}
-    {jobs}
-    {edits}
-    {descriptions}
+    {...quitting}
     onquit={() => void closeMainWindow()}
     oncancel={() => (quitting = null)}
   />

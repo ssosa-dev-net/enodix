@@ -5,6 +5,7 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import HighlightRules from "./HighlightRules.svelte";
 import { inventory } from "./inventory.svelte";
+import { unsavedForms } from "./leftBehind.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 import type { HighlightRule, WorkspaceView } from "./workspace";
@@ -160,4 +161,36 @@ test("a switch refused because the rule changed goes back and says why", async (
   // The form opened next has nothing to ask.
   await click("[data-rule=edit]");
   expect(question()).toBeNull();
+});
+
+test("the form has the keyboard as it opens", async () => {
+  await click("[data-rule=new]");
+  expect(document.activeElement).toBe(input("rule-name"));
+  await click("[data-rule-form] button[type=button]");
+
+  // The name of a built-in rule stays.
+  inventory.workspace = {
+    ...holding(IDLE),
+    highlight_rules: [{ rule: IDLE, source: "builtIn", error: null }],
+  };
+  await settle();
+  await click("[data-rule=edit]");
+  expect(document.activeElement).toBe(input("rule-pattern"));
+});
+
+test("a form is unsaved once something in it was changed", async () => {
+  expect(unsavedForms()).toEqual([]);
+  await click("[data-rule=new]");
+  expect(unsavedForms()).toEqual([]);
+  await type("rule-pattern", "Down");
+  expect(unsavedForms()).toEqual(["the form for a new highlight rule"]);
+  await click("[data-rule-form] button[type=button]");
+  expect(unsavedForms()).toEqual([]);
+
+  await click("[data-rule=edit]");
+  expect(unsavedForms()).toEqual([]);
+  await type("rule-pattern", "Idle|Down");
+  expect(unsavedForms()).toEqual(["the form for the highlight rule idle"]);
+  await click("[data-rule=save]");
+  expect(unsavedForms()).toEqual([]);
 });

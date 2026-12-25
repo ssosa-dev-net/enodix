@@ -18,9 +18,11 @@ use enodix_core::files::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{
-    HostKeyDecision, HostSession, HostWay, ReconnectRefused, SshAuth, SshTarget, TypedLogin,
+    HostKeyDecision, HostKeyQuestion, HostSession, HostWay, ReconnectRefused, SshAuth, SshTarget,
+    TypedLogin,
 };
 use enodix_core::workspace::HostId;
+use russh::keys::{Algorithm, PrivateKey};
 use russh::MethodKind;
 use support::jobs::Lab;
 use support::{
@@ -439,6 +441,53 @@ async fn over_scp_each_transfer_logs_in_with_the_typed_login() {
     assert!(events.try_recv().is_err(), "nothing is asked");
     assert_eq!(server.logins(), 3);
     assert!(tab.keeps(id));
+}
+
+/// The host key the login asks about, which must be its next event.
+async fn asks_key(events: &mut Events) -> HostKeyQuestion {
+    match next(events).await {
+        BrowserEvent::HostKey { question } => question,
+        other => panic!("expected a host key, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn over_scp_a_key_trusted_once_is_not_asked_about_for_each_transfer() {
+    let (server, _remote) = scp_server().await;
+    let mut tab = Tab::new(server.port());
+    let (id, mut events) = tab.typed(USERNAME, PASSWORD);
+    let key = asks_key(&mut events).await;
+    tab.browsers
+        .decide_host_key_question(id, key.id, HostKeyDecision::TrustOnce);
+    assert!(matches!(
+        next(&mut events).await,
+        BrowserEvent::TransferOnly { .. }
+    ));
+    for name in ["a.cfg", "b.cfg"] {
+        assert!(is_done(&ended(tab.send(id, name)).await));
+    }
+    assert!(events.try_recv().is_err(), "nothing is asked");
+
+    // Another key is stored for the device meanwhile: the question is not the
+    // one that was answered. The answer to it holds from then on.
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    tab.known_hosts
+        .remember("127.0.0.1", server.port(), other.public_key())
+        .unwrap();
+    let sent = tab.send(id, "c.cfg");
+    let changed = asks_key(&mut events).await;
+    assert!(changed.changed());
+    assert_eq!(changed.key, key.key);
+    tab.browsers
+        .decide_host_key_question(id, changed.id, HostKeyDecision::TrustOnce);
+    assert!(is_done(&ended(sent).await));
+    assert!(is_done(&ended(tab.send(id, "d.cfg")).await));
+    assert!(events.try_recv().is_err(), "nothing is asked");
+
+    // Once was for that tab.
+    tab.known_hosts = KnownHosts::in_memory();
+    let (_, mut events) = tab.typed(USERNAME, PASSWORD);
+    asks_key(&mut events).await;
 }
 
 #[tokio::test]

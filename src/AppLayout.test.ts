@@ -528,3 +528,23 @@ test("closed tabs that arrive leave the keys where they are", async () => {
   expect(document.activeElement).toBe(field);
   field.remove();
 });
+
+test("a closed tab leaves the keyboard where the user put it meanwhile", async () => {
+  await start();
+  shell.answer("session_open", () => opened(7));
+  shell.answer("layout_restore", () => CLOSED);
+  const released = pending<unknown>();
+  shell.answer("layout_connect_restored", () => released.promise);
+  await openLayout();
+  await click("[data-closed-connect]");
+  const field = document.body.appendChild(document.createElement("input"));
+  field.focus();
+  released.resolve({ released: [5], leftProduction: 0 });
+  await settled();
+  sessionEvents(
+    shell.called("session_open")[0].args as unknown as SessionChannels,
+  ).connected();
+  await settled();
+  expect(document.activeElement).toBe(field);
+  field.remove();
+});

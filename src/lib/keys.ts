@@ -227,6 +227,24 @@ export function questionHasKeys(element: Element): boolean {
   return !!question && (!tab || tab.contains(element));
 }
 
+/**
+ * Gives the keyboard to `element` of a view as it appears: its tab opened a
+ * moment ago, or a step or a button that had it is gone. It takes it from
+ * nothing, or as its tab was asked for and the keyboard has not moved since;
+ * never under a dialog, in another pane than the active one, or from a card
+ * that waits in the tab.
+ */
+export function giveToView(element: HTMLElement | null | undefined) {
+  if (!element || covered(element)) return;
+  const tab = element.closest<HTMLElement>(TAB);
+  if (tab && (!("viewActive" in tab.dataset) || cardIn(tab))) return;
+  if (
+    keysFree() ||
+    (tab && !tab.contains(document.activeElement) && keysAsked())
+  )
+    focus(element);
+}
+
 /** Gives the keyboard to the card that waits in the view shown in the active
  * pane (Files, Port forwards, a job), as a terminal's tab does for its own. */
 export function giveToWaitingCard() {

@@ -9,6 +9,7 @@
     workspaceHere,
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
+  import { giveToView } from "./keys";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { followOnDisk } from "./onDisk.svelte";
   import {
@@ -36,6 +37,13 @@
   const rules = $derived(currentRules());
   const editable = $derived(inventory.workspace !== null);
 
+  /** A new rule's form as it opens. */
+  const NEW: HighlightRule = {
+    name: "",
+    pattern: "",
+    color: "yellow",
+    enabled: true,
+  };
   /** The rule being edited (`shown`: as the form was last shown it, which it
    * is saved over; null for a new one). */
   let editing = $state<{
@@ -43,14 +51,19 @@
     builtIn: boolean;
     rule: HighlightRule;
   } | null>(null);
-  closesWithWorkspace(() =>
-    editing === null
-      ? null
-      : `the form for ${
-          editing.shown === null
-            ? "a new highlight rule"
-            : `the highlight rule ${editing.shown.name}`
-        }`,
+  const edited = () =>
+    editing !== null &&
+    VALUES.some(({ of }) => of(editing!.rule) !== of(editing!.shown ?? NEW));
+  closesWithWorkspace(
+    () =>
+      editing === null
+        ? null
+        : `the form for ${
+            editing.shown === null
+              ? "a new highlight rule"
+              : `the highlight rule ${editing.shown.name}`
+          }`,
+    edited,
   );
   let error = $state<string | null>(null);
   let saving = $state(false);
@@ -60,9 +73,7 @@
     listed: (name) =>
       rules.find(({ rule }) => sameName(rule.name, name))?.rule ?? null,
     mine: () => editing?.rule ?? null,
-    edited: () =>
-      !!editing?.shown &&
-      VALUES.some(({ of }) => of(editing!.rule) !== of(editing!.shown!)),
+    edited: () => !!editing?.shown && edited(),
     saving: () => saving,
     keep(now) {
       if (editing) editing.shown = now;
@@ -156,7 +167,7 @@
     editing = {
       shown: null,
       builtIn: false,
-      rule: { name: "", pattern: "", color: "yellow", enabled: true },
+      rule: { ...NEW },
     };
   }
 
@@ -228,6 +239,9 @@
           name="rule-name"
           bind:value={rule.name}
           disabled={editing.builtIn}
+          {@attach (field) => {
+            if (!field.disabled) giveToView(field);
+          }}
         />
         <label for="rule-pattern">Pattern</label>
         <input
@@ -237,6 +251,7 @@
           spellcheck="false"
           placeholder={"(?i)\\bdown\\b"}
           bind:value={rule.pattern}
+          {@attach giveToView}
         />
         <label for="rule-color">Colour</label>
         <span class="color">

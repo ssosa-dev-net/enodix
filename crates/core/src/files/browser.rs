@@ -1809,10 +1809,14 @@ async fn run(
         let _ = notices.send(BrowserEvent::Notice { text });
     });
     let mut opening = FileConnection::open_gated(target, known_hosts, moves, lock_gate);
+    let mut trusted = TrustedOnce::default();
     let connection = loop {
         tokio::select! {
             event = opening.next() => match event {
-                Some(OpeningEvent::HostKey(question)) => send(BrowserEvent::HostKey { question }),
+                Some(OpeningEvent::HostKey(question)) => {
+                    trusted.asked(&question);
+                    send(BrowserEvent::HostKey { question });
+                }
                 Some(OpeningEvent::Prompt(prompt)) => send(BrowserEvent::Prompt { prompt }),
                 Some(OpeningEvent::Notice(text)) => send(BrowserEvent::Notice { text }),
                 Some(OpeningEvent::Waiting(text)) => send(BrowserEvent::Waiting { text }),
@@ -1829,7 +1833,10 @@ async fn run(
             },
             command = commands.recv() => match command {
                 Some(Command::Answer(answers)) => opening.reply(answers),
-                Some(Command::Decide(decision)) => opening.decide(decision),
+                Some(Command::Decide(decision)) => {
+                    trusted.decided(&decision);
+                    opening.decide(decision);
+                }
                 Some(Command::Cancel) | None => {
                     drop(opening);
                     return send(failed("the login was cancelled".into(), false));
@@ -1873,6 +1880,7 @@ async fn run(
                 sends_typed: AtomicBool::new(typed.is_kept()),
                 typed: typed.clone(),
                 refused: AtomicBool::new(false),
+                trusted: Mutex::new(trusted),
             })
             .with_record(record);
             open.lock().unwrap_or_else(|e| e.into_inner()).link = Some(link.clone());
@@ -1947,6 +1955,67 @@ async fn run(
     });
 }
 
+/// The host keys the user trusted once in a browser. Without SFTP each of its
+/// transfers makes a connection of its own, which would ask about the same key
+/// again: "once" is for the browser, and for that very key.
+#[derive(Default)]
+struct TrustedOnce {
+    /// The question that waits for its answer.
+    waiting: Option<HostKeyQuestion>,
+    keys: Vec<HostKeyQuestion>,
+}
+
+impl TrustedOnce {
+    fn asked(&mut self, question: &HostKeyQuestion) {
+        self.waiting = Some(question.clone());
+    }
+
+    /// Notes `decision`, unless it answers another question than the one that
+    /// waits.
+    fn decided(&mut self, decision: &Reply<HostKeyDecision>) {
+        let Some(asked) = &self.waiting else { return };
+        if decision.question().is_some_and(|named| named != asked.id) {
+            return;
+        }
+        let asked = self.waiting.take();
+        if *decision.value() == HostKeyDecision::TrustOnce {
+            self.keys.extend(asked);
+        }
+    }
+
+    /// Whether the user already trusted the key `question` is about, for the
+    /// same host and beside the same stored keys. What is not a host key (a
+    /// proxy command) and an address that moved are always asked about.
+    fn covers(&self, question: &HostKeyQuestion) -> bool {
+        let HostKeyQuestion {
+            id: _,
+            host,
+            port,
+            key,
+            stored,
+            certificate,
+            moved: None,
+            unvouched,
+            cannot_remember: _,
+            ca_file: None,
+            tls: None,
+            proxy_command: None,
+            anti_idle: None,
+        } = question
+        else {
+            return false;
+        };
+        self.keys.iter().any(|trusted| {
+            trusted.host == *host
+                && trusted.port == *port
+                && trusted.key == *key
+                && trusted.stored == *stored
+                && trusted.certificate == *certificate
+                && trusted.unvouched == *unvouched
+        })
+    }
+}
+
 /// How an SCP-only browser's transfers connect, one connection each:
 /// attended, as the browser's own login was. A host-key or login question
 /// goes out as the browser's event and its answer comes in through the
@@ -1975,6 +2044,7 @@ struct Asking {
     sends_typed: AtomicBool,
     /// It was dropped because a device refused it to a transfer.
     refused: AtomicBool,
+    trusted: Mutex<TrustedOnce>,
 }
 
 impl Connect for Asking {
@@ -2080,6 +2150,10 @@ impl Asking {
         });
     }
 
+    fn trusted(&self) -> std::sync::MutexGuard<'_, TrustedOnce> {
+        self.trusted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     async fn attended(&self) -> Result<FileConnection, ConnectFailure> {
         let failed = |error: ConnectError| ConnectFailure::Failed(error.to_string());
         if let Some(dropped) = self.dropped() {
@@ -2131,7 +2205,11 @@ impl Asking {
                     Some(OpeningEvent::Prompt(prompt)) if !attended => {
                         return Err(failed(ConnectError::QuestionRefused(Box::new(prompt))));
                     }
+                    Some(OpeningEvent::HostKey(question)) if self.trusted().covers(&question) => {
+                        opening.decide(Reply::to(question.id, HostKeyDecision::TrustOnce));
+                    }
                     Some(OpeningEvent::HostKey(question)) => {
+                        self.trusted().asked(&question);
                         waiting = Some(question.id);
                         open.ask(BrowserEvent::HostKey { question });
                     }
@@ -2190,6 +2268,7 @@ impl Asking {
                         open.answered();
                         waiting = None;
                         declined |= *decision.value() == HostKeyDecision::Cancel;
+                        self.trusted().decided(&decision);
                         opening.decide(decision);
                     }
                     Some(Command::Cancel) => {

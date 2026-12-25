@@ -159,7 +159,8 @@
       <p class="lead">
         Serves one folder to devices that fetch files over TFTP (an image, a
         config), until you stop it or its time is up. It opens a port on the
-        network: Windows may ask whether to let enodix use it.
+        network. The firewall of this computer may ask whether to let the app
+        use it, or must be told to.
       </p>
       <ServeFields
         marker="tftp"

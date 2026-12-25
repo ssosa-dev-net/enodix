@@ -8,6 +8,7 @@
     type ProfileDraft,
     type ProfileSummary,
   } from "./credentials";
+  import { giveToView } from "./keys";
   import { profiles, refreshProfiles, saveProfile } from "./profiles.svelte";
   import { onlyTheVault, vaultRequired } from "./policy.svelte";
   import SecretPlace from "./SecretPlace.svelte";
@@ -353,11 +354,10 @@
           data-needs-vault-action="back"
           onclick={() => (needsVault = null)}>Back</button
         >
-        <!-- svelte-ignore a11y_autofocus -->
         <button
           type="button"
           class="primary"
-          autofocus
+          {@attach giveToView}
           data-needs-vault-action="turn-on"
           onclick={() => (needsVault = "turn-on")}>Turn on the vault…</button
         >
@@ -429,12 +429,11 @@
     {#if fixedName === undefined}
       <label>
         Profile name
-        <!-- svelte-ignore a11y_autofocus -->
         <input
           name="profile-name"
           bind:value={name}
           required
-          autofocus
+          {@attach giveToView}
           autocomplete="off"
           spellcheck="false"
         />
@@ -442,12 +441,13 @@
     {/if}
     <label>
       Username
-      <!-- svelte-ignore a11y_autofocus -->
       <input
         name="profile-username"
         bind:value={username}
         required
-        autofocus={fixedName !== undefined}
+        {@attach (field) => {
+          if (fixedName !== undefined) giveToView(field);
+        }}
         autocomplete="off"
         spellcheck="false"
       />
