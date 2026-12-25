@@ -32,7 +32,7 @@ use support::{
     PASSWORD, PROMPT, USERNAME, WAIT,
 };
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
@@ -875,6 +875,87 @@ async fn a_tunnel_to_a_host_behind_a_proxy_alone_goes_through_it() {
     drop(tunnels);
     let mut rest = Vec::new();
     let end = tokio::time::timeout(WAIT, socket.read_to_end(&mut rest))
+        .await
+        .expect("the carried connection stayed open");
+    assert_eq!(
+        end.expect_err("an ordinary end").kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+}
+
+/// A device that breaks off while the program reads slowly and still sends:
+/// the program gets a reset, though it is what it sends that fails first
+/// (#613).
+#[tokio::test]
+async fn a_download_through_a_proxy_that_breaks_off_does_not_look_complete() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let proxy = listener.local_addr().unwrap().port();
+    // A SOCKS5 proxy whose device sends all that is taken, then breaks off.
+    let broke = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 2];
+        socket.read_exact(&mut greeting).await.unwrap();
+        let mut methods = vec![0; greeting[1].into()];
+        socket.read_exact(&mut methods).await.unwrap();
+        socket.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0u8; 5];
+        socket.read_exact(&mut request).await.unwrap();
+        assert_eq!(request[3], 3, "the device's name is sent to the proxy");
+        let mut name = vec![0; usize::from(request[4]) + 2];
+        socket.read_exact(&mut name).await.unwrap();
+        socket
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
+        while tokio::time::timeout(Duration::from_secs(1), socket.write_all(&chunk))
+            .await
+            .is_ok_and(|written| written.is_ok())
+        {}
+        socket.set_zero_linger().unwrap();
+    });
+
+    let device = TestSshServer::start().await;
+    let (_temp, workspace) = workspace(&[(
+        "r1.yaml",
+        device_host(&device, &format!("proxy: socks5://127.0.0.1:{proxy}\n")),
+    )]);
+    known_hosts()
+        .remember(DEVICE, device.port(), device.host_key())
+        .unwrap();
+    let store = store(&workspace, None);
+    let plan = tunnel::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace),
+        &known_hosts(),
+        &[HostId::new("r1.yaml")],
+        &[],
+    );
+    let tunnels = Tunnels::open(plan, known_hosts(), TunnelOptions::default(), |_| {})
+        .await
+        .unwrap();
+    let port = match &tunnels.status()[0].state {
+        TunnelState::Listening { port, .. } => *port,
+        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+    };
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    // Nothing is read until the device has broken off.
+    tokio::time::timeout(Duration::from_secs(30), broke)
+        .await
+        .expect("the device went on sending")
+        .unwrap();
+    if let Err(error) = socket.write_all(b"more").await {
+        // Reset already: an error is told once, so not by the read too.
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(30), socket.read_to_end(&mut rest))
         .await
         .expect("the carried connection stayed open");
     assert_eq!(

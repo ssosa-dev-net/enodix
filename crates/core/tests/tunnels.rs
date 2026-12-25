@@ -799,6 +799,7 @@ async fn a_reader_that_lets_too_much_wait_loses_its_connection() {
                 stalled: Duration::from_secs(1),
                 ..UnreadLimits::default()
             },
+            ..TunnelOptions::default()
         },
     )
     .await;
@@ -864,6 +865,7 @@ async fn a_slow_reader_past_the_first_limit_gets_all_of_it() {
                 stalled: Duration::from_secs(5),
                 ..UnreadLimits::default()
             },
+            ..TunnelOptions::default()
         },
     )
     .await;
@@ -1247,6 +1249,7 @@ async fn a_reader_on_an_extra_port_that_lets_too_much_wait_loses_its_connection(
                 most: 1024 * 1024,
                 ..UnreadLimits::default()
             },
+            ..TunnelOptions::default()
         },
     )
     .await;

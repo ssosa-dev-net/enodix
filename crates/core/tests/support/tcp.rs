@@ -19,6 +19,9 @@ enum Mode {
     /// Sends that many bytes, then closes, as a server whose answer ends
     /// with its connection.
     File(usize),
+    /// Reads until the client ends its sending half, waits a moment, then
+    /// sends that many bytes and closes.
+    Answer(usize),
     /// Ends its sending half at once and goes on reading.
     Take,
     /// Sends a line every 50 ms until the connection ends.
@@ -49,6 +52,12 @@ impl TcpService {
     /// it.
     pub async fn file(bytes: usize) -> Self {
         Self::start(Mode::File(bytes)).await
+    }
+
+    /// A service that takes a request until its client ends its sending
+    /// half, and a moment later answers with `bytes` bytes and closes.
+    pub async fn answer(bytes: usize) -> Self {
+        Self::start(Mode::Answer(bytes)).await
     }
 
     /// A service that ends its sending half of each connection at once and
@@ -103,6 +112,11 @@ impl TcpService {
                             while let Ok(n @ 1..) = socket.read(&mut buffer).await {
                                 taken.fetch_add(n, Ordering::SeqCst);
                             }
+                        }
+                        Mode::Answer(bytes) => {
+                            while matches!(socket.read(&mut buffer).await, Ok(n) if n > 0) {}
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            let _ = socket.write_all(&vec![b'x'; bytes]).await;
                         }
                         Mode::Ticks => loop {
                             if socket.write_all(b"tick\n").await.is_err() {
