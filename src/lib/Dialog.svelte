@@ -7,7 +7,7 @@
     onclose: () => void;
     /** It was closed while its edit was under way (#494), which failed: the
      * dialog can no longer say so. */
-    onfailedlater: (error: string) => void;
+    onfailedlater?: (error: string) => void;
   }
 
   let { request, onclose, onfailedlater }: Props = $props();
@@ -35,7 +35,7 @@
     busy = true;
     const failed = await request.onconfirm({ ...values });
     if (closed) {
-      if (failed !== null) onfailedlater(failed);
+      if (failed !== null) onfailedlater?.(failed);
       return;
     }
     error = failed;
