@@ -203,7 +203,7 @@ The Linux app was driven by a script, on virtual screens:
 | --------------------------------- | -------------- | -------------------- | ---------------- |
 | XFCE (X11), Ubuntu 24.04          | .deb, AppImage | after 0.9.0 (`main`) | 25 December 2026 |
 | GNOME (Wayland), Ubuntu 26.04     | .deb, AppImage | 0.4.1                | 22 November 2026 |
-| XFCE (X11), Fedora 45 (container) | .rpm           | 0.4.1                | 22 November 2026 |
+| XFCE (X11), Fedora 45 (container) | .rpm           | after 0.9.0 (`main`) | 25 December 2026 |
 
 The .deb on XFCE is checked again every night. Not checked yet: a computer with a
 Linux desktop of its own, and KDE. [enodix on

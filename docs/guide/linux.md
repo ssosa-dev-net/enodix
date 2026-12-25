@@ -17,6 +17,9 @@ the desktop app itself has been run on x86_64 only. Beyond that:
   the app is driven in an XFCE session on a virtual screen
   (`npm run test:linux-desktop`): SSH, telnet and serial sessions, the vault,
   a Python script, the window's frame, light and dark.
+- **An Ubuntu 24.04 cloud container**, 25 December 2026, with a build after
+  0.9.0: the same check in XFCE, on the .deb, the AppImage and, in a Fedora 45
+  container, the .rpm.
 - **WSL**, November 2026, with 0.4.1: `npm run test:linux`; the desktop check in
   XFCE and GNOME sessions; the .rpm in a Fedora container.
 - **An Ubuntu 24.04 cloud container**, 26 November 2026: the core's and the

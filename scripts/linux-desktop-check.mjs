@@ -39,7 +39,7 @@
 // An `sshd` of this computer, started as the user who runs the check and
 // offering only the MAC `hmac-md5`, plays the old device that the app's SSH
 // library cannot reach (#82): the failure card must offer the system ssh tab,
-// and that tab must log in, with the test key in the check's agent.
+// and that tab must log in, with a key made for the run in the check's agent.
 //
 // `--desktop xfce|gnome` (#58) runs all of it inside a real desktop
 // session out of sight (scripts/linux-desktop-session.mjs: XFCE on a
@@ -411,23 +411,27 @@ async function startServers() {
 
 /** The old device: an `sshd` that offers `hmac-md5` as its only MAC, with a
  * cipher that needs one (a cipher with its own integrity check would do
- * without, and the app could connect). It runs as this user, who alone can
- * log in to it, with the test key; instead of a shell it answers each line
- * typed. */
+ * without, and the app could connect). It runs as this user and lets in only
+ * a key made for this run, held by the check's agent: the test key is public.
+ * Instead of a shell it answers each line typed, and it forwards nothing. */
 async function startOldDevice() {
   const folder = join(temp, "old-device");
   mkdirSync(folder);
   const hostKey = join(folder, "host_key");
-  const made = spawnSync(
-    "ssh-keygen",
-    ["-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", hostKey],
-    { encoding: "utf8" },
-  );
-  if (made.status !== 0) fail(`ssh-keygen: ${made.stderr}`);
-  copyFileSync(
-    join(ROOT, "crates/core/tests/fixtures/keys/rsa_client.pub"),
-    join(folder, "authorized_keys"),
-  );
+  const clientKey = join(folder, "client_key");
+  for (const file of [hostKey, clientKey]) {
+    const made = spawnSync(
+      "ssh-keygen",
+      ["-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", file],
+      { encoding: "utf8" },
+    );
+    if (made.status !== 0) fail(`ssh-keygen: ${made.stderr}`);
+  }
+  const added = spawnSync("ssh-add", [clientKey], {
+    env: { ...process.env, SSH_AUTH_SOCK: agentSocket },
+    encoding: "utf8",
+  });
+  if (added.status !== 0) fail(`ssh-add: ${added.stderr}`);
   const device = join(folder, "device.sh");
   writeFileSync(
     device,
@@ -448,13 +452,15 @@ async function startOldDevice() {
       `HostKey ${hostKey}`,
       "Ciphers aes256-ctr",
       "MACs hmac-md5",
-      `AuthorizedKeysFile ${join(folder, "authorized_keys")}`,
+      `AuthorizedKeysFile ${clientKey}.pub`,
       "PasswordAuthentication no",
       "KbdInteractiveAuthentication no",
       // The folder is in the temporary one, which others may write to.
       "StrictModes no",
       `PidFile ${join(folder, "sshd.pid")}`,
       `ForceCommand ${device}`,
+      "DisableForwarding yes",
+      "PermitUserRC no",
       // The log then names the algorithms agreed on.
       "LogLevel DEBUG1",
       "",
@@ -473,7 +479,12 @@ async function startOldDevice() {
     () =>
       existsSync(oldDeviceLog) &&
       readFileSync(oldDeviceLog, "utf8").includes("Server listening"),
-  );
+  ).catch((error) => {
+    // sshd says why in its log, not in its output.
+    if (existsSync(oldDeviceLog))
+      note(`sshd: ${readFileSync(oldDeviceLog, "utf8").trim().slice(-600)}`);
+    throw error;
+  });
 }
 
 /** The app's environment: temporary data and XDG folders, the agent, the
@@ -1413,8 +1424,8 @@ async function desktopOpener(release) {
   ]) {
     if (!window) continue;
     // A program in a container (test:linux-fedora) has a process id of
-    // the container's, not readable here.
-    if (!existsSync(`/proc/${window.pid}/environ`)) {
+    // the container's: here it is nobody's, or another program's.
+    if (options.packaged || !existsSync(`/proc/${window.pid}/environ`)) {
       report.push(`${name}: in another process namespace, not read`);
       continue;
     }
@@ -2367,6 +2378,8 @@ try {
       "data",
       "workspace",
       "keys",
+      "old-device",
+      "old-device.log",
       "xdg-data",
       "xdg-cache",
       "xdg-config",

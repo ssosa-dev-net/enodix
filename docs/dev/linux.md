@@ -260,11 +260,12 @@ same day after #140, #141, #142 and #143: all five runs above (without
 | The .rpm on Fedora           | Checked in a Fedora 45 container: dnf installs the .rpm with its dependencies (WebKitGTK 2.54.2), its menu entry is valid with its icons, and the whole check passes with the app from it on the XFCE session: the update notice says a package manager updates it, Python from Fedora's own, serial, Thunar and GNOME Web from Fedora. The container shares the kernel, the X display and the session bus with WSL, so this is Fedora's userland, not a Fedora desktop: Fedora's GNOME session, SELinux and its packaging of the desktop are not in it. A second WSL distribution would add a systemd user session but no more than that, and was not installed. |
 
 Verified on 2026-12-25 in an Ubuntu 24.04.5 cloud container (WebKitGTK
-2.52.6, xfwm4 4.18.0, tauri-driver 2.1.0): the .deb and the AppImage of a
-build of `main` after 0.9.0, on XFCE. GNOME and Fedora were not run again
-then: their last run is the one above, with 0.4.1. Since then a serial port
-is opened only by its name in `/dev`, so the check opens the pseudo terminal
-as `/dev/pts/<n>`, no longer through a link.
+2.52.6, xfwm4 4.18.0, tauri-driver 2.1.0), with a build of `main` after
+0.9.0, on XFCE: the .deb, the AppImage, and the .rpm in a Fedora 45 container
+(WebKitGTK 2.54.5, podman 4.9.3). GNOME was not run again then: its last run
+is the one above, with 0.4.1. Since then a serial port is opened only by its
+name in `/dev`, so the check opens the pseudo terminal as `/dev/pts/<n>`, no
+longer through a link.
 
 What WSL cannot show at all: a USB serial adapter, a GPU without the
 D3D12 translation, KDE, and a person's hand on a real pointer (the
