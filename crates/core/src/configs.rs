@@ -32,16 +32,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::diff::{diff_lines, lines, DiffLine};
+use crate::logging::ActionRecord;
 use crate::workspace::{Host, HostId, Workspace};
 
 mod git;
 mod mask;
+mod recorded;
 pub use git::{GitOutcome, GitRepositories, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
@@ -381,6 +384,10 @@ pub struct ConfigStore {
     /// Secrets are masked in what the git store commits (#163, part 4):
     /// on as it starts.
     git_mask: Arc<AtomicBool>,
+    /// Where the versions are recorded (#617).
+    record: ActionRecord,
+    /// When the records were last told what waits for them.
+    told: Arc<Mutex<Option<Instant>>>,
 }
 
 /// What tells the store the time (tests set it).
@@ -404,7 +411,17 @@ impl ConfigStore {
             git_running: Arc::default(),
             git_timeout: Arc::new(Mutex::new(git::GIT_TIMEOUT)),
             git_mask: Arc::new(AtomicBool::new(true)),
+            record: ActionRecord::default(),
+            told: Arc::default(),
         }
+    }
+
+    /// The same store, that tells `record` of each version it keeps, deletes
+    /// and moves (#617).
+    #[must_use]
+    pub fn with_record(mut self, record: ActionRecord) -> Self {
+        self.record = record;
+        self
     }
 
     /// The same store reading the time from `clock` instead of the
@@ -483,6 +500,8 @@ impl ConfigStore {
         let Some(id) = workspace.id() else {
             return claimed;
         };
+        self.know_workspace(workspace);
+        self.tell_waiting();
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut folders = vec![workspace.tree()];
         while let Some(folder) = folders.pop() {
@@ -562,7 +581,7 @@ impl ConfigStore {
             ));
             return;
         }
-        let mut stayed = Vec::new();
+        let (mut stayed, mut moved) = (Vec::new(), Vec::new());
         for file in versions {
             let to = own.join(&file);
             if fs::symlink_metadata(&to).is_ok() {
@@ -578,10 +597,12 @@ impl ConfigStore {
                 ));
                 continue;
             }
-            if let Err(error) = fs::rename(older.join(&file), &to) {
-                stayed.push(format!("{} ({error})", file.to_string_lossy()));
+            match fs::rename(older.join(&file), &to) {
+                Ok(()) => moved.push(file),
+                Err(error) => stayed.push(format!("{} ({error})", file.to_string_lossy())),
             }
         }
+        self.record_moved(workspace, &older, &own, &moved);
         if stayed.is_empty() {
             // Only if empty: it may also be a tree folder of the same name.
             let _ = fs::remove_dir(&older);
@@ -655,6 +676,7 @@ impl ConfigStore {
         let claimed = claim_version(&folder, &stamp, &temporary);
         let _ = fs::remove_file(&temporary);
         let version = claimed?;
+        self.record_kept(workspace, &folder, &version, text);
         match fs::remove_file(folder.join(UNCHANGED_NOTE)) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 return Err(io_error(&folder.join(UNCHANGED_NOTE))(error))
@@ -692,16 +714,42 @@ impl ConfigStore {
         let folder = self.host_folder(workspace, host)?;
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let (doomed, held) = self.pass(&folder, retention, true)?;
-        let mut removed = Vec::new();
-        for id in doomed {
-            let path = version_path(&folder, &id);
-            match fs::remove_file(&path) {
-                Ok(()) => removed.push(id),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error(&path)(error)),
-            }
-        }
+        let removed = self.remove(workspace, &folder, retention, doomed)?;
         Ok(Pruned { removed, held })
+    }
+
+    /// Deletes the versions `doomed` in `folder`, and tells the record: those
+    /// that were there. What an error stops stays for the next pass.
+    fn remove(
+        &self,
+        workspace: &str,
+        folder: &Path,
+        retention: Retention,
+        mut doomed: Vec<String>,
+    ) -> Result<Vec<String>, ConfigError> {
+        // One that somebody took away is not one the app deleted.
+        doomed.retain(|id| version_path(folder, id).is_file());
+        let mut all = Vec::new();
+        for doomed in doomed.chunks(recorded::VERSIONS_A_LINE) {
+            let before = self.before_deleting(workspace, folder, retention, doomed);
+            let mut removed = Vec::new();
+            let mut result = Ok(());
+            for id in doomed {
+                let path = version_path(folder, id);
+                match fs::remove_file(&path) {
+                    Ok(()) => removed.push(id.clone()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        result = Err(io_error(&path)(error));
+                        break;
+                    }
+                }
+            }
+            self.record_deleted(before, &removed);
+            result?;
+            all.append(&mut removed);
+        }
+        Ok(all)
     }
 
     /// The versions of `host` that `retention` would remove now, newest
@@ -760,15 +808,7 @@ impl ConfigStore {
         if doomed.len() != expected {
             return Ok(Err(doomed.len()));
         }
-        let mut removed = Vec::new();
-        for id in doomed {
-            let path = version_path(&folder, &id);
-            match fs::remove_file(&path) {
-                Ok(()) => removed.push(id),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_error(&path)(error)),
-            }
-        }
+        let removed = self.remove(workspace, &folder, retention, doomed)?;
         Ok(Ok(removed))
     }
 

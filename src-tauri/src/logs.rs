@@ -6,8 +6,8 @@ use std::path::Path;
 use std::sync::PoisonError;
 
 use enodix_core::logging::{
-    approve_suggestion, check_logs_and_runs, choose_root, read_copy_settings, wait_until_recorded,
-    LogCheck, LogCopyStatus, LogNameTemplate, LogRoot, DEFAULT_TEMPLATE, FIELDS,
+    approve_suggestion, check_logs_and_kept, choose_root, read_copy_settings, wait_until_recorded,
+    KeptHere, LogCheck, LogCopyStatus, LogNameTemplate, LogRoot, DEFAULT_TEMPLATE, FIELDS,
 };
 use enodix_core::workspace::{HostId, MadeFor};
 use tauri::{Manager, State};
@@ -81,9 +81,10 @@ fn log_settings_now(shell: &Shell, preferred: &UserPreferences) -> LogSettings {
     }
 }
 
-/// Checks the folder logs go to now, and the job runs kept here (#495),
-/// against the record beside the logs (#154). Reads every log and every run,
-/// so it runs off the window's thread and holds no lock meanwhile.
+/// Checks the folder logs go to now, the job runs kept here (#495) and the
+/// config history (#617) against the record beside the logs (#154). Reads
+/// every one of them, so it runs off the window's thread and holds no lock
+/// meanwhile.
 #[tauri::command]
 pub(super) async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
     off_app(app, |app| {
@@ -93,12 +94,19 @@ pub(super) async fn logs_check(app: AppHandle) -> Result<LogCheck, String> {
             shell.log_folder(guard.as_ref()).root().to_path_buf()
         };
         let runs = app.state::<Runs>();
+        let configs = app.state::<Configs>();
         // The runs deleted while this folder was away, if logs went to
-        // another one meanwhile (#495).
+        // another one meanwhile (#495), and what became of versions in the
+        // config history while it was (#617).
         runs.0.tell_deleted();
+        configs.0.tell_waiting();
         // What was logged a moment ago, so that it is not told as added.
         wait_until_recorded(&root, std::time::Duration::from_secs(5));
-        check_logs_and_runs(&root, None, false, &runs.0)
+        let here = KeptHere {
+            runs: Some(&runs.0),
+            configs: Some(&configs.0),
+        };
+        check_logs_and_kept(&root, None, false, here)
             .map_err(|error| format!("the logs in {} cannot be checked: {error}", root.display()))
     })
     .await?

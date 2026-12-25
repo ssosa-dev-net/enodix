@@ -110,7 +110,9 @@ sorted by the time they name, and never renamed.
 Nothing is encrypted, and nothing is deleted unless you ask for it (see
 [Keep fewer versions](#keep-fewer-versions)). A backup is as sensitive as the
 configuration it holds: passwords and keys that appear in a configuration are
-in its backups too, so protect them as you would the devices.
+in its backups too, so protect them as you would the devices. The
+[record beside the session logs](sessions.md#the-config-history-in-the-record)
+has the SHA-256 of each version, so a check tells whether one was changed.
 
 When you rename or move a host, or a folder above it, its history follows it.
 
@@ -431,7 +433,9 @@ secrets masked (see [Mask secrets](#mask-secrets)).
 - An all-digit `key 123456` alone on a line in a TACACS+ block is not masked:
   a number alone is a key chain id.
 - Versions are deleted only by the retention settings above, and are not
-  encrypted or masked; delete the files yourself if you need to.
+  encrypted or masked; delete the files yourself if you need to. **Check the
+  logs** then names them as
+  [missing](sessions.md#the-config-history-in-the-record).
 - A history is never merged into another host's. If a renamed host lands on a
   name that already has history, its own history stays where it was and the
   app tells you.

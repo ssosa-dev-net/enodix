@@ -1384,13 +1384,14 @@ fn a_run_is_recorded_where_the_policy_says_or_does_nothing() {
     let lines = server.until_a_job_ended(&["s3cret"]);
     assert_eq!(
         kinds(&lines),
-        ["begin", "jobStarted", "jobHost", "jobEnded"]
+        ["begin", "jobStarted", "versionKept", "jobHost", "jobEnded"]
     );
     assert!(!mine.exists());
     let checked = cli(&["logs", "check"]);
     let said = stdout(&checked);
     assert!(checked.status.success(), "{said}{}", stderr(&checked));
     assert!(said.contains("1 job run unchanged"), "{said}");
+    assert!(said.contains("1 config version unchanged"), "{said}");
     let folder = json(&cli(&["logs", "check", "--json"]))["folder"].clone();
     let folder = PathBuf::from(folder.as_str().unwrap());
     assert_eq!(folder.parent(), Some(theirs.as_path()), "one for each user");
@@ -1411,6 +1412,45 @@ fn a_run_is_recorded_where_the_policy_says_or_does_nothing() {
     assert_eq!(device.logins(), logins);
     // The run is kept and says so.
     assert_eq!(setup.runs().len(), 2);
+}
+
+/// The version a backup keeps is in the record too (#617), so the check names
+/// one that is not what was kept.
+#[test]
+fn a_version_that_a_backup_kept_is_checked_with_the_logs() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let output = setup.run("backup", &["--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let summary = json(&output);
+    let version = summary["hosts"][0]["backup"]["version"].as_str().unwrap();
+    let check = |args: &[&str]| {
+        let args = [&["logs", "check"], args].concat();
+        setup.command(&args).output().unwrap()
+    };
+    let good = check(&[]);
+    let said = stdout(&good);
+    assert!(good.status.success(), "{said}{}", stderr(&good));
+    assert!(
+        said.contains("1 config version unchanged since they were kept"),
+        "{said}"
+    );
+
+    let name = format!("{SCOPE}/Site/r1/{version}.txt");
+    let file = setup.data.join("configs").join(&name);
+    fs::write(&file, fs::read_to_string(&file).unwrap() + "! added\n").unwrap();
+    let bad = check(&[]);
+    assert_eq!(bad.status.code(), Some(1));
+    let said = stdout(&bad);
+    assert!(
+        said.contains(&format!("changed    configs/{name}: ")),
+        "{said}"
+    );
+    let bad = json(&check(&["--json"]));
+    assert_eq!(bad["format"], 1);
+    assert_eq!(bad["configs"]["unchanged"], 0);
 }
 
 /// The log folder is on a share that is away while a run deletes an old one:

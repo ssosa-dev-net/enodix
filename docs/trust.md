@@ -723,7 +723,8 @@ one are theirs to judge: the check names what they say of the older logs
 The same chain has the starts and ends of job runs, with the hashes of the files
 kept of them, and the check compares those too
 ([Job runs, pastes and approvals in the record](guide/sessions.md#job-runs-pastes-and-approvals-in-the-record)).
-The versions in the config history have no such chain.
+It has the hash of each version kept in the config history as well, so the
+check names one that was changed or deleted on disk.
 
 Job results stay until you delete them. **Delete job runs after** in
 Preferences deletes old ones by age
