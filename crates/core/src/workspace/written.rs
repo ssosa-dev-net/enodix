@@ -40,7 +40,7 @@ pub(crate) fn parse(text: &str) -> Result<Value, Error> {
         Ok(value) => Read::from(value),
         // Perhaps only for two keys that are the same number but are written
         // differently, `65000.1` and `65000.10` (#623).
-        Err(error) => serde_norway::from_str(text).map_err(|_| error)?,
+        Err(_) => serde_norway::from_str(text)?,
     };
     AsWritten(read).deserialize(serde_norway::Deserializer::from_str(text))
 }
@@ -167,10 +167,11 @@ pub(crate) fn plain(value: &Value) -> &Value {
 
 /// `value` for a writer that knows no marks (JSON, a message): a marked
 /// number becomes the text that was written, since any number would lose it
-/// again, and a marked boolean the boolean.
+/// again, and a marked boolean the boolean. A key is always the text: `True`
+/// and `true` are two of them.
 pub(crate) fn without_marks(value: &Value) -> Value {
-    value_with(value, &mut |written, plain| match plain {
-        Value::Bool(flag) => Value::Bool(*flag),
+    value_with(value, false, &mut |written, plain, is_key| match plain {
+        Value::Bool(flag) if !is_key => Value::Bool(*flag),
         _ => Value::String(written.to_owned()),
     })
 }
@@ -187,7 +188,7 @@ fn marked(value: &Value) -> Option<(String, &Value)> {
 /// `document` as YAML text, each marked value as it was written.
 pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     let mut written = Vec::new();
-    let quoted = with_marks(document, &mut |text, _| {
+    let quoted = with_marks(document, &mut |text, _, _| {
         written.push(text.to_owned());
         Value::String(text.to_owned())
     });
@@ -202,7 +203,7 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
         .find(|word| !quoted.contains(word.as_str()))
         .expect("a text holds finitely many words");
     let mut index = 0;
-    let held = with_marks(document, &mut |_, _| {
+    let held = with_marks(document, &mut |_, _, _| {
         index += 1;
         Value::String(format!("{word}{}n", index - 1))
     });
@@ -221,29 +222,38 @@ pub(super) fn to_text(document: &Mapping) -> Result<String, Error> {
     }
 }
 
-/// What a mark becomes, from the text written and the value it holds.
-type Replace<'a> = dyn FnMut(&str, &Value) -> Value + 'a;
+/// What a mark becomes, from the text written, the value it holds and
+/// whether it is the key of a mapping.
+type Replace<'a> = dyn FnMut(&str, &Value, bool) -> Value + 'a;
 
 /// `document` with each mark replaced by what `replace` gives for it.
 fn with_marks(document: &Mapping, replace: &mut Replace<'_>) -> Mapping {
     document
         .iter()
-        .map(|(key, value)| (value_with(key, replace), value_with(value, replace)))
+        .map(|(key, value)| {
+            (
+                value_with(key, true, replace),
+                value_with(value, false, replace),
+            )
+        })
         .collect()
 }
 
 /// `value` with each mark in it replaced by what `replace` gives for it.
-fn value_with(value: &Value, replace: &mut Replace<'_>) -> Value {
+fn value_with(value: &Value, is_key: bool, replace: &mut Replace<'_>) -> Value {
     match value {
-        Value::Sequence(items) => {
-            Value::Sequence(items.iter().map(|item| value_with(item, replace)).collect())
-        }
+        Value::Sequence(items) => Value::Sequence(
+            items
+                .iter()
+                .map(|item| value_with(item, false, replace))
+                .collect(),
+        ),
         Value::Mapping(entries) => Value::Mapping(with_marks(entries, replace)),
         Value::Tagged(tagged) => match marked(value) {
-            Some((written, plain)) => replace(&written, plain),
+            Some((written, plain)) => replace(&written, plain, is_key),
             None => Value::Tagged(Box::new(TaggedValue {
                 tag: tagged.tag.clone(),
-                value: value_with(&tagged.value, replace),
+                value: value_with(&tagged.value, is_key, replace),
             })),
         },
         value => value.clone(),
@@ -341,13 +351,15 @@ fn changed<E: serde::de::Error>() -> E {
     E::custom("its values cannot be read twice")
 }
 
-/// Why a mapping with `key` twice is refused, as the YAML library says it.
+/// Why a mapping with `key` twice is refused, in the words of the YAML
+/// library, but with a number or a boolean as it was written.
 fn duplicate(key: &Value) -> String {
-    match key {
-        Value::String(text) => format!("duplicate entry with key {text:?}"),
-        key => match scalar_text(key) {
-            Some(text) => format!("duplicate entry with key {text}"),
-            None => "duplicate entry in YAML map".into(),
-        },
-    }
+    let name = match (key, scalar_text(key)) {
+        (Value::Null, _) => "with null key".into(),
+        (Value::String(text), _) => format!("with key {text:?}"),
+        (_, Some(text)) if plain(key).is_bool() => format!("with key `{text}`"),
+        (_, Some(text)) => format!("with key {text}"),
+        _ => "in YAML map".into(),
+    };
+    format!("duplicate entry {name}")
 }

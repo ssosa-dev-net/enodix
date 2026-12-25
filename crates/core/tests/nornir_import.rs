@@ -2053,3 +2053,24 @@ all:
         }
     }
 }
+
+#[test]
+fn names_that_differ_only_in_how_they_are_written_stay_apart_in_json() {
+    let (_temp, _root, mut ws) = workspace();
+    let hosts = "\
+r1:
+  hostname: 10.0.0.1
+  data:
+    list: [{True: a, true: b, 1.0: c, 1.00: d, up: True}]
+";
+    import(hosts, None, None, "Empty")
+        .run(&mut ws, &[])
+        .unwrap();
+    assert_eq!(
+        custom(&ws, "Empty/r1.yaml"),
+        [(
+            "list".to_string(),
+            r#"[{"True":"a","true":"b","1.0":"c","1.00":"d","up":true}]"#.to_string()
+        )]
+    );
+}

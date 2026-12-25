@@ -387,7 +387,7 @@ fn two_names_that_are_one_number_are_two_names() {
 }
 
 #[test]
-fn a_name_written_twice_in_one_way_is_still_refused() {
+fn a_file_refused_beside_such_names_says_what_is_wrong_with_it() {
     for (twice, reason) in [
         (
             "65000.1: a\n  65000.1: b",
@@ -400,6 +400,12 @@ fn a_name_written_twice_in_one_way_is_still_refused() {
         (
             "65000.1: a\n  65000.10: b\n  site: c\n  site: d",
             "duplicate entry with key \"site\"",
+        ),
+        ("true: a\n  true: 1", "duplicate entry with key `true`"),
+        // The names are fine: what is wrong comes after them.
+        (
+            "65000.1: a\n  65000.10: b\nserial: [1, 2",
+            "did not find expected ',' or ']'",
         ),
         ("site: c\n  site: 1.50", "duplicate entry with key \"site\""),
     ] {
