@@ -2220,8 +2220,24 @@ export function pageTools(app, devtools) {
   const mouse = (type, { x, y }, extra = {}) =>
     devtools.send("Input.dispatchMouseEvent", { type, x, y, ...extra });
   // A real double-click, through the mouse, in the middle of the element.
-  const doubleClick = (selector) =>
-    mouseClick(evaluate, selector, { double: true });
+  // On a host: a tab or the connect view comes for it a moment later. Until
+  // then the session shown is still the one before, and a connected one would
+  // pass for the host's own.
+  const doubleClick = async (selector) => {
+    const selected = () =>
+      evaluate(
+        `[...document.querySelectorAll("[role=tab][aria-selected=true]")].map((tab) => tab.dataset.tab).join()`,
+      );
+    const before = (await status()) === "Connected" && (await selected());
+    await mouseClick(evaluate, selector, { double: true });
+    if (before === false) return;
+    await until(
+      `${selector} opened, or an error saying why not`,
+      async () =>
+        (await selected()) !== before ||
+        (await evaluate(`!!document.querySelector(".edit-error")`)),
+    );
+  };
   // Waits for the host-key question of the given kind ("first-use" or
   // "changed") and returns its text and fingerprints. The card comes once
   // the app has the device's key: after the TCP connect, the SSH
