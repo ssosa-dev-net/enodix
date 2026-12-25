@@ -808,6 +808,8 @@ What a device cannot do:
   5 minutes, is closed. So is one that takes none of the file it asked for
   for a minute, or has more than 8 MB of requests waiting (a script may ask
   for a whole file ahead, as Paramiko does): the log says which.
+  One connection may have 2 SFTP sessions open at once, and 1000 in all;
+  after that the device has to connect again.
 
 A device that only speaks legacy SSH algorithms (SHA-1 key exchange, CBC
 ciphers, as old IOS releases) cannot connect: use the TFTP or the FTP
