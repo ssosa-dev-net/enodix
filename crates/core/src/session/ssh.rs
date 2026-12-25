@@ -985,66 +985,20 @@ async fn pump(
     // An anti-idle string waiting for its turn: it goes after what the user
     // wrote, and whether it may go is asked right before (#111).
     let mut idle_text: Option<Vec<u8>> = None;
-    // A file transfer (#135, #136): while it runs, the shell's output is its,
-    // and what the user types waits in `held`.
-    let mut transfer: Option<Box<modem::Transfer>> = None;
-    // A transfer asked for while input was still going out: it starts once
-    // that is sent, so nothing typed before it lands in its stream.
-    let mut starting: Option<Box<modem::Transfer>> = None;
-    let mut held: Vec<super::Input> = Vec::new();
-    // A device's `sz` or `rz` starting, offered to the user.
-    let mut offers = modem::OfferWatch::default();
-    // While a transfer runs, what the device sent is given to it only once
-    // it read all it had and nothing it said waits behind what is going out:
-    // a device that never takes what it asks for cannot make the session
-    // queue more and more. The channel is still read meanwhile (russh
-    // stops sending for a channel nobody reads), into `parked`, and a
-    // device that sends far more than it takes fails the transfer.
-    let mut parked: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut parked_bytes = 0usize;
+    // File transfers (#135, #136). The channel is read whether or not the
+    // transfer can take what comes: russh stops sending for a channel nobody
+    // reads.
+    let mut files = modem::Driver::default();
     let ended = loop {
-        if unsent.is_empty() {
-            let now = std::time::Instant::now();
-            if sending.is_none() {
-                if let Some(mut new) = starting.take() {
-                    new.start(now);
-                    transfer = Some(new);
-                }
-            }
-            if let Some(running) = &mut transfer {
-                // What it said is on its way: it reads on.
-                running.read_on(now);
-            }
-            let mut gone = !transfer_step(&mut transfer, &mut held, &mut unsent, link);
-            while !gone && unsent.is_empty() {
-                let Some(running) = transfer.as_mut() else {
-                    break;
-                };
-                if !running.wants_input() {
-                    break;
-                }
-                let Some(bytes) = parked.pop_front() else {
-                    break;
-                };
-                parked_bytes -= bytes.len();
-                running.received(&bytes, now);
-                gone = !transfer_step(&mut transfer, &mut held, &mut unsent, link);
-            }
-            if gone {
-                break Ended::Here;
-            }
+        let written = unsent.is_empty() && sending.is_none();
+        let step = files.step(written, modem::Line::Ready, link);
+        if !step.to_device.is_empty() {
+            unsent.push_back(super::Input::free(step.to_device));
         }
-        if transfer.is_none() && !parked.is_empty() {
-            // The transfer ended: what came after it is the terminal's.
-            parked_bytes = 0;
-            if !parked.drain(..).all(|bytes| link.output(bytes)) {
-                break Ended::Here;
-            }
+        if !step.to_terminal.is_empty() && !link.output(step.to_terminal) {
+            break Ended::Here;
         }
-        let deadline = transfer
-            .as_ref()
-            .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
-        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
+        let files_due = files.due().map(tokio::time::Instant::from_std);
         if sending.is_none() {
             let next = unsent.pop_front().or_else(|| {
                 idle_text
@@ -1099,16 +1053,15 @@ async fn pump(
                     }
                     // Typed into the device: never into a group member,
                     // nor into a transfer.
-                    Some(text) if transfer.is_none() && starting.is_none() => {
+                    Some(text) if !files.has_the_line() => {
                         idle_text = Some(text.bytes().to_vec());
                     }
                     Some(_) => {}
                 }
             }
-            command = link.command() => match command {
-                Command::Write(input) if transfer.is_some() || starting.is_some() => {
-                    held.push(input);
-                }
+            // What was typed during a transfer goes before anything else.
+            command = files.command(link) => match command {
+                held @ (Command::Write(_) | Command::Break) if files.busy() => files.hold(held),
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
@@ -1138,41 +1091,12 @@ async fn pump(
                 | Command::AgentForwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break => {}
-                Command::Transfer { transfer: new, reply } => {
-                    if transfer.is_some() || starting.is_some() {
-                        let _ = reply.send(Err(super::TransferError::Running));
-                    } else {
-                        offers.started();
+                about_files @ (Command::Transfer { .. }
+                | Command::CancelTransfer
+                | Command::AnswerTransfer { .. }
+                | Command::RefuseZmodem) => {
+                    if files.take(about_files, link) {
                         idle_text = None;
-                        // Input not yet sent waits for the transfer's end,
-                        // with what is typed meanwhile; what is going out
-                        // already goes first, then the transfer starts.
-                        held.extend(unsent.drain(..));
-                        let _ = reply.send(Ok(()));
-                        starting = Some(new);
-                    }
-                }
-                Command::CancelTransfer => {
-                    if let Some(mut new) = starting.take() {
-                        // Never started: ended here (the device is told,
-                        // as it may be waiting).
-                        new.cancel();
-                        transfer = Some(new);
-                    } else if let Some(transfer) = &mut transfer {
-                        transfer.cancel();
-                    }
-                }
-                Command::AnswerTransfer { question, yes } => {
-                    if let Some(transfer) = &mut transfer {
-                        transfer.answer(question, yes, std::time::Instant::now());
-                    }
-                }
-                Command::RefuseZmodem => {
-                    if transfer.is_none()
-                        && starting.is_none()
-                        && offers.refused(std::time::Instant::now())
-                    {
-                        unsent.push_back(super::Input::free(modem::cancel_sequence()));
                     }
                 }
                 Command::Close => break Ended::Here,
@@ -1183,36 +1107,16 @@ async fn pump(
                 flow.room_to_read().await;
                 incoming.wait().await
             } => match message {
-                Some(ChannelMsg::Data { data }) => match &mut transfer {
-                    // Consumed here: the terminal never sees it.
-                    Some(running)
-                        if parked.is_empty() && running.wants_input() && unsent.is_empty() =>
-                    {
-                        running.received(&data, std::time::Instant::now());
-                    }
-                    Some(running) => {
-                        parked_bytes += data.len();
-                        parked.push_back(data.to_vec());
-                        if parked_bytes > PARKED_MOST {
-                            running.give_up(
-                                "the device sent far more than it took in: \
-                                 it may not be running a file transfer",
-                            );
-                        }
-                    }
-                    None => {
-                        let offer = offers.output(&data, std::time::Instant::now());
-                        if !link.output(data.to_vec()) {
+                Some(ChannelMsg::Data { data }) => {
+                    let data = files.received(data.to_vec());
+                    if !data.is_empty() {
+                        let offer = files.offer(&data);
+                        if !link.output(data) {
                             break Ended::Here;
                         }
-                        if offers.take_closed() {
-                            link.report(SessionEvent::ZmodemOfferClosed);
-                        }
-                        if let Some(direction) = offer {
-                            link.report(SessionEvent::ZmodemOffer(direction));
-                        }
+                        files.tell(offer, link);
                     }
-                },
+                }
                 // Never part of a transfer's stream.
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !link.output(data.to_vec()) {
@@ -1229,60 +1133,43 @@ async fn pump(
                 }
                 None => break Ended::There(CloseReason::ConnectionLost),
             },
-            // An open offer closes once the device stayed quiet.
-            () = until(offer_due), if offer_due.is_some() => {
-                offers.tick(std::time::Instant::now());
-                if offers.take_closed() {
-                    link.report(SessionEvent::ZmodemOfferClosed);
-                }
-            }
-            () = until(deadline), if deadline.is_some() => {
-                if let Some(transfer) = &mut transfer {
-                    transfer.tick(std::time::Instant::now());
-                }
-            }
-        }
-        if !transfer_step(&mut transfer, &mut held, &mut unsent, link) {
-            break Ended::Here;
+            () = until(files_due), if files_due.is_some() => files.tick(link),
         }
     };
-    // A transfer cut short by the channel's end: a file half received goes
-    // (or is kept to resume), and the window hears how it ended.
-    if transfer.is_none() {
-        transfer = starting.take();
-    }
-    if let Some(running) = &mut transfer {
-        running.cut_short(&match &ended {
+    let step = files.end(
+        &match &ended {
             Ended::Here => CloseReason::ClosedLocally,
             Ended::Exited(exit_status) => CloseReason::RemoteExited {
                 exit_status: *exit_status,
             },
             Ended::There(reason) => reason.clone(),
-        });
-        let last = running.take_output();
-        let _ = transfer_step(&mut transfer, &mut held, &mut unsent, link);
-        if matches!(ended, Ended::Here) {
-            // Closed from this side: the device is told to stop, after the
-            // block going out, as telnet and serial sessions do. Behind a
-            // console server its line outlives the session. What was typed
-            // meanwhile is not sent.
-            let _ = tokio::time::timeout(CLOSE_FLUSH, async {
-                if sending.is_some() {
-                    let _ = finish(&mut sending).await;
+        },
+        link,
+    );
+    if !step.to_terminal.is_empty() {
+        link.output(step.to_terminal);
+    }
+    if step.ended && matches!(ended, Ended::Here) {
+        // Closed from this side: the device is told to stop, after the
+        // block going out, as telnet and serial sessions do. Behind a
+        // console server its line outlives the session. What was typed
+        // meanwhile is not sent.
+        let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+            if sending.is_some() {
+                let _ = finish(&mut sending).await;
+            }
+            let _ = outgoing.data_bytes(step.to_device).await;
+            // The device answers once it has read that far: a
+            // connection dropped with its data unread is reset, and
+            // the cancel lost with it.
+            if let Some(connection) = connection {
+                tokio::select! {
+                    _ = connection.send_ping() => {}
+                    () = async { while incoming.wait().await.is_some() {} } => {}
                 }
-                let _ = outgoing.data_bytes(last).await;
-                // The device answers once it has read that far: a
-                // connection dropped with its data unread is reset, and
-                // the cancel lost with it.
-                if let Some(connection) = connection {
-                    tokio::select! {
-                        _ = connection.send_ping() => {}
-                        () = async { while incoming.wait().await.is_some() {} } => {}
-                    }
-                }
-            })
-            .await;
-        }
+            }
+        })
+        .await;
     }
     drop(sending);
     match ended {
@@ -1294,39 +1181,6 @@ async fn pump(
 /// How long a session closed from this side during a transfer waits for the
 /// device to take the cancel.
 const CLOSE_FLUSH: Duration = Duration::from_secs(2);
-
-/// What a running transfer keeps of the device's data while it waits for
-/// its own to go out (#135).
-const PARKED_MOST: usize = 256 * 1024;
-
-/// After each step of a transfer: queues what it has to send, reports how
-/// it stands, and once it has ended gives the channel back to the terminal
-/// (what the device sent after it, then the input held meanwhile). Returns
-/// `false` if nobody is listening any more.
-fn transfer_step(
-    transfer: &mut Option<Box<modem::Transfer>>,
-    held: &mut Vec<super::Input>,
-    unsent: &mut VecDeque<super::Input>,
-    link: &mut Link,
-) -> bool {
-    let Some(running) = transfer else {
-        return true;
-    };
-    let output = running.take_output();
-    if !output.is_empty() {
-        unsent.push_back(super::Input::free(output));
-    }
-    if let Some(status) = running.take_status() {
-        link.report(SessionEvent::Transfer(status));
-    }
-    if !running.ended() {
-        return true;
-    }
-    let leftover = running.take_leftover();
-    *transfer = None;
-    unsent.extend(held.drain(..));
-    leftover.is_empty() || link.output(leftover)
-}
 
 /// Resolves at `deadline`; never without one.
 async fn until(deadline: Option<tokio::time::Instant>) {

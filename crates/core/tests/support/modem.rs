@@ -11,7 +11,7 @@
 //! [`VirtualDevice`]: super::serial::VirtualDevice
 
 use std::collections::VecDeque;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,9 @@ pub struct Faults {
     /// Receiving, the device says nothing at first and only listens for
     /// this long ([`Seen::before`]).
     pub listen_first: Option<Duration>,
+    /// Receiving, the device falls quiet once after this many data blocks:
+    /// for this long it only listens, then it goes on with what came.
+    pub listen_after: Option<(u64, Duration)>,
 }
 
 /// A byte lost on the line: byte `index` of data block `block` (0 is its
@@ -230,6 +233,17 @@ impl ModemDevice {
                 Ok(Some(0)) => return None,
                 Ok(Some(count)) => self.pending.extend(&buffer[..count]),
                 Ok(None) => {}
+                // The session closed its end before it had what the device
+                // said last: on Windows that ends the line with an error, on
+                // Linux with nothing more to read.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return None
+                }
                 Err(error) => panic!("the device cannot read: {error}"),
             }
         }
@@ -279,6 +293,7 @@ impl ModemDevice {
         let ask = if self.faults.checksum_only { NAK } else { b'C' };
         self.crc = ask == b'C';
         let mut files = Vec::new();
+        let mut listen_after = self.faults.listen_after;
         loop {
             // Ask for the file (or the next header) until something comes.
             let first = loop {
@@ -317,6 +332,10 @@ impl ModemDevice {
                     if let Some(ended) = self.stop_before(self.blocks + 1) {
                         return ended;
                     }
+                }
+                if let Some((_, limit)) = listen_after.take_if(|(after, _)| *after == self.blocks) {
+                    let came = self.drain(limit);
+                    self.pending.extend(came);
                 }
                 match self.byte(WAIT).expect("the session stopped sending") {
                     EOT if self.faults.refuse_eot => {
