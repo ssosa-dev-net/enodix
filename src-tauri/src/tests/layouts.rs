@@ -8,11 +8,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use super::app::{TestApp, SESSION_WAIT};
+use super::app::{answer_of, TestApp, SESSION_WAIT};
 
 fn describe(app: &TestApp, tab: u64, host: &str) {
     app.call(
@@ -145,6 +147,37 @@ fn the_production_host_is_not_released_at_once_even_when_the_user_chose_that() {
 
     let tabs = restored["tabs"].as_array().unwrap();
     assert_eq!(restored["released"], json!([tabs[0]["tab"]]));
+}
+
+/// What an import does that marks r1 production while the user opens the
+/// layout: it opens once that is done, and r1 is not connected at once.
+#[test]
+fn a_layout_waits_for_a_change_that_marks_its_host_production() {
+    let (_temp, root, app) = saved();
+    let mut chosen = app.call("preferences_get", json!({}));
+    chosen["reconnectRestoredTabs"] = Value::Bool(true);
+    app.call("preferences_save", json!({ "preferences": chosen }));
+    let source = json!({ "source": { "kind": "named", "name": "Both" } });
+
+    let main = app.main_thread();
+    let (sent, reading) = channel();
+    app.change_workspace(|workspace| {
+        let reading = main.send("layout_read", source.clone());
+        assert_eq!(
+            reading.recv_timeout(Duration::from_millis(500)).err(),
+            Some(RecvTimeoutError::Timeout),
+            "the layout waits for the change under way"
+        );
+        let r1 = "address: 127.0.0.1\nenvironment: production\n";
+        fs::write(root.join("r1.yaml"), r1).unwrap();
+        workspace.as_mut().unwrap().refresh().unwrap();
+        sent.send(reading).unwrap();
+    });
+    answer_of("layout_read", &reading.recv().unwrap()).expect("it is read");
+    let restored = main.call("layout_restore", source);
+
+    assert_eq!(restored["tabs"][0]["production"], true, "{restored}");
+    assert_eq!(restored["released"], json!([]));
 }
 
 #[test]

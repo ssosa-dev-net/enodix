@@ -158,7 +158,9 @@ pub(super) async fn layout_delete_named(
 
 /// Reads the layout `source` ahead of [`layout_restore`], which then waits
 /// for no disk: nothing changes between the window's last look at its
-/// sessions and the layout that replaces them (#494).
+/// sessions and the layout that replaces them (#494). It also waits for a
+/// change of the workspace under way, such as an import, so that a host it
+/// marks production counts as one when the layout opens.
 #[tauri::command]
 pub(super) async fn layout_read(
     app: AppHandle,
@@ -172,6 +174,7 @@ pub(super) async fn layout_read(
             LayoutSource::Last => shell.layouts.offer(&key).is_some(),
             LayoutSource::Named { name } => shell.layouts.read_named(&key, name),
         };
+        drop(shell.hold_workspace());
         found.then_some(()).ok_or_else(|| source.missing())
     })
     .await?
@@ -201,9 +204,9 @@ pub(super) fn layout_restore(
     let reconnect_preferred = preferred.lock().reconnect_restored_tabs;
     // The workspace is not held while the windows are locked below. It is as
     // the last finished change left it: the page waits for the hosts and
-    // folders it saves before it asks for this, but a host marked production
-    // by an import still under way does not count as one yet, nor in
-    // `session_window_take`.
+    // folders it saves before it asks for this, and `layout_read` waited for
+    // an import that was under way, so a host either marked production
+    // counts as one, in `session_window_take` too.
     let (key, known, production) = read_of(&shell, &workspace, |w| {
         (
             w.credential_scope(),
