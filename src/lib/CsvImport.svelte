@@ -4,6 +4,7 @@
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
   import { giveToView } from "./keys";
+  import { readAgain } from "./readAgain";
   import {
     inventory,
     reveal,
@@ -216,17 +217,20 @@
     });
   }
 
+  const previewing = readAgain(async () => {
+    preview = await previewCsv(
+      workspace,
+      mapping,
+      target,
+      splitPort,
+      profiles(),
+    );
+  });
+
   /** The preview again, after a profile was named; the ticks are kept. */
   function refresh() {
-    return attempt(async () => {
-      preview = await previewCsv(
-        workspace,
-        mapping,
-        target,
-        splitPort,
-        profiles(),
-      );
-    });
+    if (busy) previewing.changed();
+    else void attempt(previewing.run);
   }
 
   function run() {

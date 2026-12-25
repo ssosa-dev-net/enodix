@@ -3,7 +3,7 @@
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test } from "vitest";
-import { fakeShell, settle } from "../test/shell";
+import { fakeShell, pending, settle } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 import { inventory, openSessionImport } from "./inventory.svelte";
 import SessionImport from "./SessionImport.svelte";
@@ -81,4 +81,62 @@ test("opening one tool's tab leaves the folder chosen for another's", () => {
     putty: "Paris",
   });
   inventory.sessionImport = {};
+});
+
+test("the preview has the keyboard, and follows a name changed while it is read", async () => {
+  const shell = fakeShell();
+  inventory.workspace = workspaceView("/ws");
+  shell.answer("session_import_read", () => 2);
+  const proposed = ["ann", "bob"].map((username) => ({
+    username,
+    suggestedName: username,
+    rows: 1,
+    problem: null,
+    exists: false,
+  }));
+  const preview = {
+    hosts: [],
+    skipped: [],
+    newFolders: [],
+    proposedProfiles: proposed,
+  };
+  shell.answer("session_import_preview", () => preview);
+  const props = { tool: "putty" as const, folder: "", onclose() {} };
+  shown = mount(SessionImport, { target: document.body, props });
+  flushSync();
+  const type = async (selector: string, value: string) => {
+    const field = document.querySelector<HTMLInputElement>(selector)!;
+    field.value = value;
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle();
+    flushSync();
+    return field;
+  };
+  (await type("[name=session-file]", "/tmp/putty.reg")).form!.requestSubmit();
+  await settle();
+  flushSync();
+  expect(document.activeElement).toBe(
+    document.querySelector("[data-preview-summary]"),
+  );
+
+  // Two names are changed while the preview for the first one is read, which
+  // fails: the core is asked again with both.
+  shell.calls.length = 0;
+  const first = pending<typeof preview>();
+  shell.answer("session_import_preview", () =>
+    shell.called("session_import_preview").length === 1
+      ? first.promise
+      : preview,
+  );
+  await type("[name=session-profile-0]", "lab");
+  await type("[name=session-profile-1]", "core");
+  first.reject("no such name");
+  await settle();
+  flushSync();
+  const asked = shell.called("session_import_preview");
+  expect(asked).toHaveLength(2);
+  expect(JSON.stringify(asked[1].args)).toContain('"name":"lab"');
+  expect(JSON.stringify(asked[1].args)).toContain('"name":"core"');
+  expect(document.querySelector("[data-session-import-error]")).toBeNull();
 });
