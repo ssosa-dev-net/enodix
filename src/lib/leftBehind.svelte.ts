@@ -13,7 +13,12 @@ interface Form {
   words: Words;
   /** Whether closing it loses what was typed. */
   unsaved: () => boolean;
+  view: FormView | null;
 }
+
+/** The view tabs that ask before they close over a form not saved. There is
+ * one tab of each. */
+export type FormView = "platforms" | "highlights";
 
 const open = new Set<Form>();
 
@@ -21,13 +26,15 @@ const open = new Set<Form>();
  * This component's form closes with the workspace it is for. `words` names
  * it as the notice does (`“Edit admin” in Credentials`), or is null
  * while none is open. `unsaved`: whether something typed in it is not saved,
- * which closing the main window asks about. Call during component setup.
+ * which closing the main window asks about; `view`: the tab it fills, which
+ * asks too as it is closed. Call during component setup.
  */
 export function closesWithWorkspace(
   words: Words,
   unsaved: () => boolean = () => false,
+  view: FormView | null = null,
 ) {
-  const form = { words, unsaved };
+  const form = { words, unsaved, view };
   open.add(form);
   onDestroy(() => open.delete(form));
 }
@@ -42,6 +49,13 @@ export function unsavedForms(): string[] {
   return [...open].flatMap(({ words, unsaved }) =>
     unsaved() ? (words() ?? []) : [],
   );
+}
+
+/** The form in the tab of `view`, if something typed in it is not saved. */
+export function unsavedFormIn(view: string): string | null {
+  for (const form of open)
+    if (form.view === view && form.unsaved()) return form.words();
+  return null;
 }
 
 export const leftBehind = $state<{

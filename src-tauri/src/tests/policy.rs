@@ -178,6 +178,8 @@ fn a_device_that_needs_outdated_algorithms_says_they_are_not_allowed() {
             let failure = fails();
             assert_eq!(failure["legacyCryptoWouldHelp"], true);
             assert_eq!(failure["notAllowed"], false);
+            let version = failure["version"].as_str().unwrap();
+            assert!(version.starts_with("SSH-2.0-"), "{version}");
 
             policy.becomes("legacy_crypto: forbidden\n", &told);
             let failure = fails();

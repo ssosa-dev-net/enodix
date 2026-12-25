@@ -38,12 +38,17 @@
 //   ENODIX_UPDATER_PUBKEY              optional: the public key (path or
 //                                       contents); default
 //                                       src-tauri/updater-key.pub
+//   ENODIX_UPDATER_SPARE_PUBKEY        optional: the spare key's public half
+//                                       (path or contents), which installed
+//                                       copies trust as well (#175); default
+//                                       src-tauri/updater-spare-key.pub, if
+//                                       it exists and the release key is the
+//                                       committed one
 //   ENODIX_RELEASE_OUT                 optional: write to this folder instead
 //                                       of target/dist/<version> (only
 //                                       scripts/update-path-build.mjs does)
 
 import { spawnSync } from "node:child_process";
-import { createHash, createPublicKey, verify } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -51,7 +56,6 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -69,9 +73,16 @@ import {
   NOTICES_FILE,
   writeThirdPartyNotices,
 } from "./third-party-notices.mjs";
+import {
+  contentsOf,
+  keyId,
+  publicKey,
+  RELEASE_KEY_FILE,
+  spareFor,
+  verifySignature,
+} from "./updater-keys.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const PUBLIC_KEY_FILE = join(ROOT, "src-tauri", "updater-key.pub");
 /** The file that makes a copy portable (`enodix_core::update::PORTABLE_MARKER`). */
 const PORTABLE_MARKER = "portable.txt";
 /** Marks the Linux packages' copies (`enodix_core::update::PACKAGE_MARKER`). */
@@ -122,13 +133,6 @@ function insideRepository(path) {
   return !rel.startsWith("..") && !/^[a-zA-Z]:/.test(rel);
 }
 
-/** A value that is either a file's path or the contents themselves. */
-function contentsOf(value) {
-  return existsSync(value) && statSync(value).isFile()
-    ? readFileSync(value, "utf8").trim()
-    : value.trim();
-}
-
 function run(command, args, env = {}) {
   const result = spawnSync(command, args, {
     cwd: ROOT,
@@ -136,61 +140,6 @@ function run(command, args, env = {}) {
     env: { ...process.env, ...env },
   });
   if (result.status !== 0) fail(`${command} ${args.join(" ")} failed`);
-}
-
-// --- Minisign, as the Tauri updater signs and checks ----------------------
-
-/** The lines of a base64-wrapped minisign file (Tauri's .pub and .sig). */
-function minisignLines(base64) {
-  return Buffer.from(base64.trim(), "base64").toString("utf8").split(/\r?\n/);
-}
-
-function publicKey(base64) {
-  const [, line] = minisignLines(base64);
-  const raw = Buffer.from(line ?? "", "base64");
-  if (raw.length !== 42 || raw.subarray(0, 2).toString() !== "Ed") {
-    fail("the updater public key is not a minisign public key");
-  }
-  return {
-    id: raw.subarray(2, 10),
-    key: createPublicKey({
-      key: {
-        kty: "OKP",
-        crv: "Ed25519",
-        x: raw.subarray(10).toString("base64url"),
-      },
-      format: "jwk",
-    }),
-  };
-}
-
-/** Checks `file` against its signature the way the updater will, so that a
- * release signed with another key never goes out (it would strand every
- * installed copy). Returns the signature's trusted comment. */
-function verifySignature(file, signature, pub) {
-  const lines = minisignLines(signature);
-  const sig = Buffer.from(lines[1] ?? "", "base64");
-  const trusted = (lines[2] ?? "").replace(/^trusted comment: /, "");
-  const global = Buffer.from(lines[3] ?? "", "base64");
-  if (sig.length !== 74) fail(`${basename(file)}'s signature is not readable`);
-  const algorithm = sig.subarray(0, 2).toString();
-  if (!sig.subarray(2, 10).equals(pub.id)) {
-    fail(
-      `${basename(file)} was signed with another key than the public key given: ` +
-        "check TAURI_SIGNING_PRIVATE_KEY and the public key",
-    );
-  }
-  const data = readFileSync(file);
-  const message =
-    algorithm === "ED" ? createHash("blake2b512").update(data).digest() : data;
-  if (!verify(null, message, pub.key, sig.subarray(10))) {
-    fail(`${basename(file)}'s signature does not match the file`);
-  }
-  const signed = Buffer.concat([sig.subarray(10), Buffer.from(trusted)]);
-  if (!verify(null, signed, pub.key, global)) {
-    fail(`${basename(file)}'s signature comment does not match`);
-  }
-  return trusted;
 }
 
 // --- The release ----------------------------------------------------------
@@ -282,6 +231,28 @@ function clearOwnFiles(pattern) {
   }
 }
 
+/** Runs a check of the updater's keys; a failed one ends the release. */
+function checked(check) {
+  try {
+    return check();
+  } catch (error) {
+    fail(error.message);
+  }
+}
+
+/** The spare key's public half (#175), which the app trusts beside the
+ * release key's (`pubkey`), or null; says which. */
+function spareKey(pubkey) {
+  const given = process.env.ENODIX_UPDATER_SPARE_PUBKEY?.trim();
+  const spare = checked(() => spareFor(pubkey, { given }));
+  console.log(
+    spare
+      ? `release: the app also trusts the spare updater key ${keyId(publicKey(spare))}`
+      : "release: no spare updater key: if the release key is lost, copies of this release cannot update themselves (docs/dev/spare-update-key.md)",
+  );
+  return spare;
+}
+
 /** The release key's public half and where this release will be served,
  * checked before anything is built. */
 function signing() {
@@ -307,14 +278,15 @@ function signing() {
   delete process.env.TAURI_SIGNING_PRIVATE_KEY;
   delete process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
   const pubkeySource =
-    process.env.ENODIX_UPDATER_PUBKEY?.trim() || PUBLIC_KEY_FILE;
-  if (pubkeySource === PUBLIC_KEY_FILE && !existsSync(PUBLIC_KEY_FILE)) {
+    process.env.ENODIX_UPDATER_PUBKEY?.trim() || RELEASE_KEY_FILE;
+  if (pubkeySource === RELEASE_KEY_FILE && !existsSync(RELEASE_KEY_FILE)) {
     fail(
-      `no public key: create the release key and commit ${relative(ROOT, PUBLIC_KEY_FILE)}`,
+      `no public key: create the release key and commit ${relative(ROOT, RELEASE_KEY_FILE)}`,
     );
   }
   const pubkey = contentsOf(pubkeySource);
-  const pub = publicKey(pubkey);
+  const pub = checked(() => publicKey(pubkey));
+  const sparePubkey = spareKey(pubkey);
   const releaseUrl = httpsUrl(
     "ENODIX_RELEASE_URL",
     required("ENODIX_RELEASE_URL"),
@@ -326,7 +298,7 @@ function signing() {
     ? httpsUrl("ENODIX_RELEASE_PAGE", process.env.ENODIX_RELEASE_PAGE.trim())
         .href
     : releaseUrl.href;
-  return { pubkey, pub, base, page, key };
+  return { pubkey, sparePubkey, pub, base, page, key };
 }
 
 /** Signs `file` for the updater with the release key, naming `version` in
@@ -461,6 +433,9 @@ function windows() {
       plugins: {
         updater: {
           pubkey: signed.pubkey,
+          // The app's own setting, which the plugin does not read: the
+          // shell checks with it what the spare key signed (#175).
+          ...(signed.sparePubkey && { sparePubkey: signed.sparePubkey }),
           endpoints: [endpoint.href],
           // The signature names the version it was signed for, so a forged
           // manifest cannot pass an older signed release off as newer.
@@ -493,7 +468,10 @@ function windows() {
     if (!existsSync(`${installer}.sig`))
       fail(`${installerName} has no updater signature`);
     signature = readFileSync(`${installer}.sig`, "utf8").trim();
-    const trusted = verifySignature(installer, signature, signed.pub);
+    // A release signed with another key would strand every installed copy.
+    const trusted = checked(() =>
+      verifySignature(installer, signature, signed.pub),
+    );
     // The app requires the signed version (requireSignedVersion): without it
     // every install of this release would fail.
     if (!trusted.split("\t").includes(`version:${version}`)) {

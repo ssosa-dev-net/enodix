@@ -270,6 +270,11 @@ impl FakeDevice {
         Self::listen(port, offer, None).await
     }
 
+    /// [`Self::start`], sending `greeting` in place of its own version line.
+    pub async fn start_greeting(greeting: &[u8], offer: Offer) -> Self {
+        Self::listen_greeting(greeting, 0, offer, None).await
+    }
+
     /// [`Self::start_on`], answering the client's key-exchange message
     /// (once it has sent its init and that message) with a reply that
     /// presents `host_key`, whose type must be the offer's host-key
@@ -290,6 +295,16 @@ impl FakeDevice {
     }
 
     async fn listen(port: u16, offer: Offer, reply: Option<Vec<u8>>) -> Self {
+        Self::listen_greeting(b"SSH-2.0-OldDevice_1.0\r\n", port, offer, reply).await
+    }
+
+    async fn listen_greeting(
+        greeting: &[u8],
+        port: u16,
+        offer: Offer,
+        reply: Option<Vec<u8>>,
+    ) -> Self {
+        let greeting = greeting.to_vec();
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let packet = kexinit_packet(&offer);
@@ -298,10 +313,10 @@ impl FakeDevice {
         let task = tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
-                let packet = packet.clone();
+                let (greeting, packet) = (greeting.clone(), packet.clone());
                 let mut reply = reply.clone();
                 tokio::spawn(async move {
-                    let _ = socket.write_all(b"SSH-2.0-OldDevice_1.0\r\n").await;
+                    let _ = socket.write_all(&greeting).await;
                     let _ = socket.write_all(&packet).await;
                     // Read until the client gives up, answering once it has
                     // sent two packets (its init and its key exchange).

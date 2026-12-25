@@ -72,7 +72,7 @@ use enodix_core::session::{
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
 use enodix_core::template::Variables;
-use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
+use enodix_core::update::{InstallKind, SpareKey, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
     checked_forwards, folder_kind, workspace_id_at, ConnectPlan, EditError, EffectiveSettings,
     EntryNow, ExpandError, FilterView, Folder, FolderContents, FolderDeletion, FolderKind,
@@ -98,6 +98,10 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
 mod computer_lock;
+// The shell's tests have no webview.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod engine;
 mod files;
 mod forwards;
 mod ftp;
@@ -134,23 +138,6 @@ use runs::delete_old_runs;
 /// What the app takes from its environment and command line (#98): the
 /// core decides which variables a run honours (`enodix_core::launch`).
 use enodix_core::launch::{Launch, CREDENTIAL_STORE_VARIABLE, DATA_DIR_VARIABLE};
-
-/// What every window's WebView2 is started with (#115). wry's own defaults
-/// (no mini menu, no PDF menu, no SmartScreen, sound without a click),
-/// which giving any arguments replaces, and three more: left to itself
-/// WebView2 fetches Edge's configuration from `config.edge.skype.com` (with
-/// a client id, the OS version and the install date), looks the name
-/// `wpad` up for a proxy script and, a minute in, asks
-/// `edge.microsoft.com` for component updates and downloads them. The page
-/// is the app's own and never leaves the computer, so it needs no
-/// background networking, no proxy and no components. The nine features
-/// after wry's three are Edge's sign-in with the Windows account (#135):
-/// on a computer signed in to a Microsoft account the engine's sign-in
-/// library (OneAuth) otherwise fetches that account's profile from
-/// Microsoft's Office servers a few seconds after a start; see
-/// docs/trust.md. Every window must use the same arguments: WebView2
-/// refuses another set for the same data folder.
-pub(crate) const WEBVIEW_ARGUMENTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msOneAuthWAM,msForceOneAuthWAM,msOneAuthIDHRD,msLoadOneAuthInBackground,msImplicitSignin,msImplicitSignInNetworkRetry,msM365LinksImplicitSignin,msSeamlessWebToBrowserSignIn,msEnableWebToBrowserSignIn --autoplay-policy=no-user-gesture-required --disable-background-networking --no-proxy-server --disable-component-update";
 
 /// The app's pages and its commands are addressed to the engine as
 /// `https://tauri.localhost` and `https://ipc.localhost`, never `http://`
@@ -1092,6 +1079,8 @@ struct NegotiationMessage {
     kind: AlgorithmKind,
     /// What the device (or jump host) offered.
     offered: AlgorithmLists,
+    /// What it calls its SSH software; `None` if that could not be read.
+    version: Option<String>,
     /// Whether the session had the legacy-crypto switch on.
     legacy_crypto: bool,
     /// Turning the switch on would let the session agree with it.
@@ -1123,6 +1112,7 @@ impl From<SessionState> for StateMessage {
                         jump_host: jump_host.map(str::to_owned),
                         kind: failure.kind,
                         offered: failure.offered.clone(),
+                        version: failure.version.clone(),
                         legacy_crypto: failure.legacy_crypto,
                         legacy_crypto_would_help: failure.legacy_crypto_would_help(),
                         unsupported: failure.unsupported_even_with_legacy_crypto(),
@@ -6357,6 +6347,8 @@ struct Updates {
     /// The updater plugin is registered (only in builds made by the release
     /// script, which gives it the release key and the server's address).
     updater_plugin: bool,
+    /// The second key this build trusts, if it was given one (#175).
+    spare_key: Option<SpareKey>,
 }
 
 /// How this copy was deployed and whether it can check at all.
@@ -6400,8 +6392,8 @@ async fn update_check_now(updates: State<'_, Updates>) -> Result<UpdateStatus, S
 /// allows it (an installed copy with the updater, and no policy against it:
 /// asked before the updater's own request), and only the version
 /// offered. The updater asks the same release server, checks the
-/// download's signature against the release key, starts the installer and
-/// ends the app.
+/// download's signature against the release key (or the spare key, if that
+/// signed it: `find_update`), starts the installer and ends the app.
 #[tauri::command]
 async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -6413,21 +6405,20 @@ async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(
         .checker
         .source()
         .ok_or("this build has no release server")?;
-    let endpoint = source.url().parse().map_err(|error| format!("{error}"))?;
-    let ending = app.clone();
-    let update = app
-        .updater_builder()
-        // On Windows it ends the app itself, which then does nothing of what
-        // it does as it quits: what is being written is waited for here
-        // (#494).
-        .on_before_exit(move || {
-            ending.state::<InOrder>().finish_with_the_app();
-            ending.cleanup_before_exit();
-        })
-        .endpoints(vec![endpoint])
-        .and_then(|builder| builder.build())
-        .map_err(|error| error.to_string())?
-        .check()
+    let endpoint: tauri::Url = source.url().parse().map_err(|error| format!("{error}"))?;
+    let builder = || {
+        let ending = app.clone();
+        app.updater_builder()
+            // On Windows it ends the app itself, which then does nothing of
+            // what it does as it quits: what is being written is waited for
+            // here (#494).
+            .on_before_exit(move || {
+                ending.state::<InOrder>().finish_with_the_app();
+                ending.cleanup_before_exit();
+            })
+            .endpoints(vec![endpoint.clone()])
+    };
+    let update = find_update(builder, updates.spare_key.as_ref())
         .await
         .map_err(|error| format!("the update could not be fetched: {error}"))?
         .ok_or("the release server no longer offers a newer version")?;
@@ -6443,6 +6434,28 @@ async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Result<(
         .map_err(|error| format!("the update could not be installed: {error}"))?;
     // On Windows the installer has taken over and the app has ended.
     app.restart();
+}
+
+/// Asks the release server for a newer release with the updater `builder`
+/// makes, which checks what it downloads with the release key. A release
+/// whose signature names the spare key (#175) is given to an updater that
+/// checks with that key instead: the same answer of the server, not asked
+/// again. Either way nothing is installed that its key did not sign for the
+/// version announced.
+async fn find_update(
+    builder: impl Fn() -> tauri_plugin_updater::Result<tauri_plugin_updater::UpdaterBuilder>,
+    spare: Option<&SpareKey>,
+) -> tauri_plugin_updater::Result<Option<tauri_plugin_updater::Update>> {
+    let Some(update) = builder()?.build()?.check().await? else {
+        return Ok(None);
+    };
+    match spare.filter(|spare| spare.signed(&update.signature)) {
+        Some(spare) => builder()?
+            .pubkey(spare.pubkey())
+            .build()?
+            .restore_update(update.raw_json),
+        None => Ok(Some(update)),
+    }
 }
 
 /// Opens the offered release's web page in the default browser.
@@ -6661,7 +6674,8 @@ pub fn run() {
     let updater_plugin = updater.is_some();
     let mut builder = tauri::Builder::<Runtime>::new()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(pages::as_opened());
     if let Some(updater) = updater {
         builder = builder.plugin(updater);
     }
@@ -7263,6 +7277,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(Updates {
                 checker,
                 updater_plugin,
+                spare_key: updater_config.as_ref().and_then(SpareKey::of_config),
             });
             let log_copies = LogCopies::default();
             log_copies.tell(activity.clone());
@@ -7302,6 +7317,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let agent = scripts::start(app.handle(), &agent_folder, agent_store, access, activity);
             app.manage(CredentialAgent(agent));
             let title = product_name(app.handle());
+            #[cfg(all(windows, not(test)))]
+            engine::start(app.handle())?;
             let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)

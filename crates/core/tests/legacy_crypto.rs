@@ -83,7 +83,7 @@ async fn close_reason(target: SshTarget) -> CloseReason {
     }
 }
 
-async fn negotiation_fails(target: SshTarget) -> NegotiationFailure {
+async fn negotiation_fails(target: SshTarget) -> Box<NegotiationFailure> {
     match close_reason(target).await {
         CloseReason::Failed(OpenError::Negotiation(failure)) => failure,
         other => panic!("expected a failed negotiation, got {other:?}"),
@@ -468,6 +468,21 @@ async fn an_old_jump_host_without_the_switch_fails_naming_it() {
         reason.to_string().starts_with("jump host bastion.yaml: "),
         "{reason}"
     );
+}
+
+/// The card's Copy hands it on in a report, so nothing in it may act on what
+/// shows it.
+#[tokio::test]
+async fn the_devices_ssh_version_is_told_with_a_failed_negotiation() {
+    let device = FakeDevice::start(md5_only_device()).await;
+    let failure = negotiation_fails(target(device.port(), false)).await;
+    assert_eq!(failure.version.as_deref(), Some("SSH-2.0-OldDevice_1.0"));
+
+    let greeting = b"Welcome to core-sw1\r\nSSH-2.0-Old\x1b[31m\xc3\xa9 Lab \r\n";
+    let device = FakeDevice::start_greeting(greeting, md5_only_device()).await;
+    let failure = negotiation_fails(target(device.port(), false)).await;
+    assert_eq!(failure.version.as_deref(), Some("SSH-2.0-Old[31m Lab"));
+    assert_eq!(failure.offered.mac, ["hmac-md5", "hmac-md5-96"]);
 }
 
 #[tokio::test]

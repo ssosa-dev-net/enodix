@@ -16,6 +16,7 @@
   import { visible } from "./visible";
   import {
     sameName,
+    UNVERIFIED,
     type ListedPlatform,
     type PlatformDefinition,
     type SavedPlatform,
@@ -259,6 +260,7 @@
               : `the platform ${editing.opened.name}`
           }`,
     edited,
+    "platforms",
   );
   let error = $state<string | null>(null);
   let saving = $state(false);
@@ -596,6 +598,9 @@
                 <small class="mono" data-platform-file-folder
                   >files in {definition.fileFolder}</small
                 >
+              {/if}
+              {#if listed.unverified}
+                <small data-platform-unverified>{UNVERIFIED}</small>
               {/if}
               {#if listed.error}
                 <small class="error" data-platform-error

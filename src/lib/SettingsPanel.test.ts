@@ -67,6 +67,7 @@ async function start(
   settings: Settings,
   applied: EffectiveSettings,
   item: Item = { kind: "host", id: "Site/r1.yaml" },
+  part: "device" | "connection" = "connection",
 ) {
   document.body.innerHTML = "";
   saved = [];
@@ -78,10 +79,10 @@ async function start(
     target,
     props: {
       item,
+      part,
       settings,
       effective: applied,
       hostIds: [],
-      part: "connection",
       onchange: async (change: (current: Settings) => Settings) => {
         saved.push(change(settings));
       },
@@ -512,4 +513,34 @@ test("behind a jump host, a proxy that cannot be read keeps nothing from connect
   const chip = text("[data-inherited=proxy]");
   expect(chip).toContain("cannot be read");
   expect(chip).toContain("not used behind a jump host");
+});
+
+test("a platform tried on no real device says so where it is chosen", async () => {
+  await start(
+    own({ platform: "nxos" }),
+    effective({ platform: { value: "nxos", origin: { kind: "host" } } }),
+    undefined,
+    "device",
+  );
+  const listed = (name: string, unverified?: boolean) => ({
+    definition: { name },
+    source: "builtIn",
+    error: null,
+    unverified,
+  });
+  inventory.workspace = {
+    ...workspaceView("/ws"),
+    platforms: [listed("ios"), listed("nxos", true)],
+    platform_names: { nxos: { definition: "nxos", usable: true } },
+  } as unknown as typeof inventory.workspace;
+  flushSync();
+
+  const offered = (name: string) =>
+    document
+      .querySelector(`#platforms option[value="${name}"]`)
+      ?.getAttribute("label");
+  expect(offered("nxos")).toBe("nxos: not verified on a real device");
+  expect(offered("ios")).toBeNull();
+  const match = document.querySelector('[data-platform-match="nxos"]');
+  expect(match?.textContent).toContain("(not verified on a real device)");
 });

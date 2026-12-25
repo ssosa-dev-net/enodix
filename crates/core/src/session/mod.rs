@@ -1461,7 +1461,7 @@ pub enum OpenError {
     /// The device and the session had no algorithm in common for some
     /// kind (an old device, say): says what the device offered.
     #[error("{0}")]
-    Negotiation(NegotiationFailure),
+    Negotiation(Box<NegotiationFailure>),
     /// A jump host on the way failed: `error` says how (unreachable,
     /// login refused, host key not trusted, ...). A device a jump host
     /// cannot reach is a [`OpenError::Connect`] of the device instead.

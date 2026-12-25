@@ -66,7 +66,9 @@ name](#the-move-from-the-former-name).
   without its password, its code or a touch of your security key (see "Shared
   connections to jump hosts" below).
 - There is no telemetry, no account, no cloud service and no crash
-  reporting.
+  reporting. Up to 0.9.0 the window's engine, Microsoft's WebView2, could
+  send Microsoft a report when one of its own processes crashed; the app now
+  tells it not to (see "Crash reports of the window's engine" below).
 - The app cannot keep your logins from a program that runs as you: with
   the vault off it can read them from Credential Manager (or the Secret
   Service) itself, and it can drive the app's window. A program outside a
@@ -699,7 +701,7 @@ readable by anyone who can read your files:
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
 | Files you download from devices           | where you save them                                   | No                                      |
-| The window's web view data                | `<local folder>\EBWebView`                            | No                                      |
+| The window's web view data                | `<local folder>\EBWebView`                            | No, but a crash report of the window's engine in it can hold what a terminal showed or what was being typed |
 
 Session logs, job results and config backups hold what the devices print.
 A configuration can contain secrets (SNMP communities, pre-shared keys,
@@ -1449,9 +1451,12 @@ system's certificate authorities).
   an installed copy offers that. The updater then fetches `latest.json`
   again (its user agent names the updater and its version), downloads the
   installer, checks its signature against the release key and runs it. A
+  release build may also carry the public half of a spare key, kept offline
+  for the day the release key is lost: a release signed with that one is
+  checked against it in the same way, and no other key is accepted. A
   portable copy, and every copy on Linux, only shows the release's page,
   which opens in your browser.
-- The signature also names the version it was signed for (the release key
+- The signature also names the version it was signed for (the key
   signs that too), and the updater installs only when it is the version
   `latest.json` announces. So the release server, or someone who can
   change its answer, cannot offer an older signed release as a newer one:
@@ -1862,16 +1867,19 @@ connections showed it:
   from `substrate.office.com`, on Microsoft's Office and Exchange Online
   addresses, now and then a few seconds to half a minute after the
   window opens, whatever you do in it (see "The sign-in with your
-  Windows account" below).
+  Windows account" below);
+- send a report to Microsoft when one of its own processes crashes (see
+  "Crash reports of the window's engine" below). This one is from
+  Microsoft's documents: it was not caught in the act.
 
 The app turns the first four off: WebView2 is started with
 `--disable-background-networking`, `--no-proxy-server` and
 `--disable-component-update` (and SmartScreen off), its general autofill
 is off, and every field of the interface, the terminals' input included,
 is marked `writingsuggestions="false"`. The first three were each seen
-to stop the connection they name. The last one is turned off since
-0.5.0 by switching off Edge's sign-in with the Windows account (see
-below).
+to stop the connection they name. The sign-in is turned off since
+0.5.0, and the crash reports since the version after 0.9.0 (see below for
+both).
 
 One thing the engine still does needs no connection: when it resolves a
 name, the app's own `tauri.localhost` included, it asks Windows whether
@@ -2002,6 +2010,31 @@ that use WebView2 with your account, such as the new Outlook, off from
 Exchange Online). Edge's own policies (for example `BrowserSignin`,
 `ImplicitSignInEnabled`) are not read by WebView2, and were reported not
 to stop it.
+
+#### Crash reports of the window's engine
+
+When a process of WebView2 crashes, it writes a dump, which is a copy of
+parts of that process's memory. Microsoft's documents say that WebView2
+sends such dumps to Microsoft, as far as Windows' own setting for
+diagnostic data allows, unless the app tells it not to
+([Data and privacy in WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy)).
+Up to 0.9.0 the app did not tell it, and this page did not say so. The dump
+of a window's page can hold text its terminals showed.
+
+Since then the app starts the engine of every window with the setting for
+that (`IsCustomCrashReportingEnabled`), with which, in Microsoft's words,
+"Windows won't send crash data to Microsoft endpoint". The app reads and
+sends none of them either. The dumps stay on your computer, in the engine's
+folder `<local folder>\EBWebView`, below `Crashpad`. You can delete them
+while the app is closed.
+
+What this rests on is Microsoft's description and a test that the app asks
+for the setting. A connection to a Microsoft address on port 443 was seen
+with WebView2 159 at the moment the end-to-end test crashes a window on
+purpose. A crash report is the likely cause, but nobody has yet compared
+the two on the computer where it was seen (issue #447). This is only about the
+crash of a WebView2 process: what Windows itself reports when any
+other program crashes is set in Windows.
 
 ### The installer
 

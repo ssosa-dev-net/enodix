@@ -1040,41 +1040,286 @@ fn how_a_protocol_authenticates_is_no_secret() {
 }
 
 /// A configuration of each built-in platform with secrets planted in it, in
-/// the forms its vendor documents: `fixtures/masking/<platform>.cfg`. Every
-/// secret holds `Pr0be` or, where it is hexadecimal, `C0FFEE`. A platform
-/// without its file fails here: a new one (#160) comes with its own.
+/// the forms its vendor documents: `fixtures/masking/<platform>.cfg`. A
+/// platform without its file fails here: a new one (#160) comes with its own.
 #[test]
 fn no_planted_secret_of_a_built_in_platform_is_left() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/masking");
     for platform in built_in_platforms() {
-        let name = platform.definition.name;
-        let file = folder.join(format!("{name}.cfg"));
-        let text = fs::read_to_string(&file)
-            .unwrap_or_else(|error| panic!("{name} needs {}: {error}", file.display()));
-        assert!(holds_a_planted_secret(&text), "{name}: nothing planted");
-        let masked = mask_config(&text, &MaskRules::default());
-        assert_eq!(
-            text.lines().count(),
-            masked.text.lines().count(),
-            "{name}: lines added or dropped"
-        );
-        for (number, (line, kept)) in text.lines().zip(masked.text.lines()).enumerate() {
-            let at = format!("{name}, line {}: {line:?} became {kept:?}", number + 1);
-            assert!(!holds_a_planted_secret(kept), "{at}");
-            if holds_a_planted_secret(line) {
-                assert!(kept.contains(MASK), "{at}");
-            } else {
-                assert_eq!(line, kept, "{name}: a line without a secret changed");
-            }
-            assert!(
-                !masked.may_hold_secret.contains(&(number + 1)),
-                "reported, though a rule should know it: {at}"
-            );
-        }
-        let again = mask_config(&masked.text, &MaskRules::default());
-        assert_eq!(again.text, masked.text, "{name}: twice");
-        assert!(again.may_hold_secret.is_empty(), "{name}: twice");
+        leaves_no_planted_secret(platform.definition.name.as_str());
     }
+}
+
+// The same for the platforms that are not built in (#160). These samples were
+// written from the vendors' manuals: no real device has shown its own.
+
+#[test]
+fn no_planted_secret_of_cisco_asa_is_left() {
+    leaves_no_planted_secret("asa");
+}
+
+#[test]
+fn no_planted_secret_of_cisco_ios_xr_is_left() {
+    leaves_no_planted_secret("iosxr");
+}
+
+#[test]
+fn no_planted_secret_of_fortios_is_left() {
+    leaves_no_planted_secret("fortios");
+}
+
+#[test]
+fn no_planted_secret_of_pan_os_is_left() {
+    leaves_no_planted_secret("panos");
+    leaves_no_planted_secret("panos-set");
+}
+
+#[test]
+fn no_planted_secret_of_aos_cx_is_left() {
+    leaves_no_planted_secret("aoscx");
+}
+
+#[test]
+fn no_planted_secret_of_routeros_is_left() {
+    leaves_no_planted_secret("routeros");
+}
+
+#[test]
+fn lines_of_platforms_not_built_in_keep_what_is_no_secret() {
+    for (line, expected) in [
+        (
+            "snmp-server host inside 10.0.0.1 community 8 Pr0be version 2c udp-port 162",
+            "snmp-server host inside 10.0.0.1 community 8 <masked> version 2c udp-port 162",
+        ),
+        (
+            "aaa-server OLD (inside) host 10.0.0.5 Pr0beKey timeout 20",
+            "aaa-server OLD (inside) host 10.0.0.5 <masked> timeout 20",
+        ),
+        (
+            "authentication key eigrp 100 8 Pr0beKey key-id 2",
+            "authentication key eigrp 100 8 <masked> key-id 2",
+        ),
+        (
+            "logging ftp-server 10.0.0.8 /logs bob 8 Pr0beKey",
+            "logging ftp-server 10.0.0.8 /logs bob 8 <masked>",
+        ),
+        (
+            "encryption ipsec spi 257 esp 3des password 08C0FFEE0A authentication md5 password 08C0FFEE0B",
+            "encryption ipsec spi 257 esp 3des password <masked> authentication md5 password <masked>",
+        ),
+        (
+            "snmpv3 user bob auth sha auth-pass plaintext Pr0beA priv aes priv-pass plaintext Pr0beB access-level rw",
+            "snmpv3 user bob auth sha auth-pass plaintext <masked> priv aes priv-pass plaintext <masked> access-level rw",
+        ),
+        (
+            "add auth-method=pre-shared-key-xauth password=Pr0be peer=p secret=\"Pr0be \\\" Pr0be\" username=bob",
+            "add auth-method=pre-shared-key-xauth password=<masked> peer=p secret=<masked> username=bob",
+        ),
+        // A quote that never ends takes the rest.
+        ("add name=x secret=\"Pr0be Pr0be", "add name=x secret=<masked>"),
+        ("add name=x secret=\"Pr0be \\", "add name=x secret=<masked>"),
+        (
+            "<secret>-AQ==Pr0be/+x=</secret>",
+            "<secret><masked></secret>",
+        ),
+    ] {
+        hides(line, expected, false);
+    }
+    for line in [
+        "aaa-server TAC (inside) host 10.0.0.5",
+        "aaa-server TAC (inside) host 10.0.0.5 timeout 20",
+        "snmp-server host inside 10.0.0.2 version 3 ops",
+        "set comments \"key and password in the safe\"",
+        "add auth-method=pre-shared-key peer=p",
+        "add static-transmit-key=key-1 public-key=\"cHVibGlj\"",
+        " lsp-password keychain KC",
+    ] {
+        hides(line, line, false);
+    }
+}
+
+/// What the review of #160 found the first version to leave.
+#[test]
+fn what_is_known_of_routeros_uncovers_no_other_secret() {
+    for (line, expected, reported) in [
+        (
+            "exec foo --mode=psk Pr0be",
+            "exec foo --mode=psk <masked>",
+            false,
+        ),
+        ("auth=password Pr0be", "auth=password <masked>", false),
+        ("auth=password Pr0be==", "auth=password <masked>", false),
+        ("mode=psk 5 Pr0be=", "mode=psk 5 <masked>", false),
+        ("private-key=ab Pr0be=", "private-key=<masked>", true),
+        (
+            "/snmp/community/add name=Pr0be",
+            "/snmp/community/add name=<masked>",
+            false,
+        ),
+        ("private-key=my Pr0be", "private-key=<masked>", true),
+        (
+            "set url ftp://u:Pr0be@192.0.2.1/ comment hello",
+            "set url ftp://u:<masked>@192.0.2.1/ comment hello",
+            false,
+        ),
+        (
+            "set mgt-config users a phash $1$abc$Pr0be comment hello",
+            "set mgt-config users a phash <masked> comment hello",
+            false,
+        ),
+        (
+            "add source=\"/tool fetch password=\\\"my Pr0be pw\\\" mode=ftp\"",
+            "add source=\"/tool fetch password=<masked> mode=ftp\"",
+            false,
+        ),
+        (
+            "/snmp/community add name=Pr0be security=none",
+            "/snmp/community add name=<masked> security=none",
+            false,
+        ),
+        (
+            "/zerotier set zt1 identity=\"1:0:a:Pr0be\"",
+            "/zerotier set zt1 identity=<masked>",
+            false,
+        ),
+    ] {
+        hides(line, expected, reported);
+    }
+    // The community is named `community`.
+    let masked = mask_secrets("snmp-server host 10.0.0.1 version 2c community udp-port 162");
+    assert_eq!(
+        masked,
+        "snmp-server host 10.0.0.1 version 2c <masked> udp-port 162"
+    );
+    // Lines that only look broken by RouterOS.
+    hides(
+        "set foo\\\n    secret Pr0be\nadd x \\\n    description\\\n    password Pr0be\n",
+        "set foo\\\n    secret <masked>\nadd x \\\n    description\\\n    password <masked>\n",
+        false,
+    );
+    hides(
+        "/foo \\\n    -----BEGIN RSA PRIVATE KEY-----\nPr0beKey\n-----END RSA PRIVATE KEY-----\nend\n",
+        "/foo \\\n    -----BEGIN RSA PRIVATE KEY-----\n<masked>\n-----END RSA PRIVATE KEY-----\nend\n",
+        false,
+    );
+}
+
+/// Where only the lines above tell what a line holds.
+#[test]
+fn a_secret_is_known_by_where_its_line_stands() {
+    for (text, expected) in [
+        (
+            "config system snmp community\n    edit 1\n        set name \"Pr0be x\"\n        config hosts\n            edit 1\n                set ip 10.0.0.1 255.255.255.255\n            next\n        end\n        set status enable\n    next\nend\nconfig system zone\n    edit 1\n        set name \"inside\"\n",
+            "config system snmp community\n    edit 1\n        set name <masked>\n        config hosts\n            edit 1\n                set ip 10.0.0.1 255.255.255.255\n            next\n        end\n        set status enable\n    next\nend\nconfig system zone\n    edit 1\n        set name \"inside\"\n",
+        ),
+        (
+            "/snmp community\r\nset [ find default=yes ] name=Pr0be security=none\r\n/interface bridge\r\nadd name=bridge1\r\n",
+            "/snmp community\r\nset [ find default=yes ] name=<masked> security=none\r\n/interface bridge\r\nadd name=bridge1\r\n",
+        ),
+        (
+            "snmp-server vrf MGMT\n host 10.0.0.1 traps version 2c Pr0be bgp\n!\nobject-group network ipv4 G\n host 10.0.0.1\n",
+            "snmp-server vrf MGMT\n host 10.0.0.1 traps version 2c <masked> bgp\n!\nobject-group network ipv4 G\n host 10.0.0.1\n",
+        ),
+        // NX-OS too.
+        (
+            "interface Vlan10\n  hsrp 1\n    authentication Pr0be\n    ip 10.0.0.254\ncrypto ikev1 policy 1\n  authentication pre-share\n",
+            "interface Vlan10\n  hsrp 1\n    authentication <masked>\n    ip 10.0.0.254\ncrypto ikev1 policy 1\n  authentication pre-share\n",
+        ),
+        (
+            "snmptrap {\n  T1 {\n    community Pr0be;\n  }\n}\npolicy {\n  community BLACKHOLE;\n}\n",
+            "snmptrap {\n  T1 {\n    community <masked>;\n  }\n}\npolicy {\n  community BLACKHOLE;\n}\n",
+        ),
+    ] {
+        hides(text, expected, false);
+    }
+}
+
+/// RouterOS breaks a long line with a `\`, between a name and its value or
+/// inside of the value.
+#[test]
+fn a_line_broken_by_routeros_is_masked_as_one() {
+    hides(
+        "/ip ipsec identity\r\nadd peer=p secret=\\\r\n    \"Pr0be\\\r\n    Pr0be\" username=bob\r\nadd name=x\r\n",
+        "/ip ipsec identity\r\nadd peer=p secret=<masked> username=bob\r\nadd name=x\r\n",
+        false,
+    );
+    // Without a secret it stays broken.
+    let text = "/ip address\nadd address=192.0.2.1/24 interface=ether1 \\\n    network=192.0.2.0\n";
+    hides(text, text, false);
+    // Not where `\` only ends a line: each line is read by itself.
+    hides(
+        " description x\\\n    password Pr0be\n",
+        " description x\\\n    password <masked>\n",
+        false,
+    );
+}
+
+/// Masks `fixtures/masking/<name>.cfg`. Every secret in it holds `Pr0be` or,
+/// where it is hexadecimal, `C0FFEE`: none is left or reported, and a line
+/// without one stays as it is, broken where it was. Blocks from `-----BEGIN` to `-----END` lose
+/// lines, and are only checked for what is left.
+fn leaves_no_planted_secret(name: &str) {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/masking")
+        .join(format!("{name}.cfg"));
+    let text = fs::read_to_string(&file)
+        .unwrap_or_else(|error| panic!("{name} needs {}: {error}", file.display()));
+    assert!(holds_a_planted_secret(&text), "{name}: nothing planted");
+    let masked = mask_config(&text, &MaskRules::default());
+    let mut wrong = Vec::new();
+    for (number, kept) in masked.text.lines().enumerate() {
+        if holds_a_planted_secret(kept) {
+            wrong.push(format!("left: {kept}"));
+        }
+        if masked.may_hold_secret.contains(&(number + 1)) {
+            wrong.push(format!("reported, though a rule should know it: {kept}"));
+        }
+    }
+    let mut kept = masked.text.lines();
+    let mut lines = text.lines();
+    let mut in_block = false;
+    while let Some(line) = lines.next() {
+        if in_block {
+            in_block = !line.contains("-----END ");
+            continue;
+        }
+        if line.contains("-----BEGIN ") {
+            in_block = true;
+            while kept.next().is_some_and(|line| !line.contains("-----END ")) {}
+            continue;
+        }
+        // RouterOS breaks a long line with a `\`: one line if it is masked.
+        let mut whole = vec![line];
+        while whole.last().is_some_and(|line| line.ends_with('\\')) {
+            whole.extend(lines.next());
+        }
+        if whole.len() > 1 {
+            let broken = whole.join("\n");
+            let kept: Vec<_> = if holds_a_planted_secret(&broken) {
+                kept.next().into_iter().collect()
+            } else {
+                kept.by_ref().take(whole.len()).collect()
+            };
+            if holds_a_planted_secret(&broken) != kept.join("\n").contains(MASK)
+                || (kept.len() > 1 && kept != whole)
+            {
+                wrong.push(format!("{whole:?} became {kept:?}"));
+            }
+            continue;
+        }
+        let kept = kept.next().unwrap_or("(no line)");
+        if holds_a_planted_secret(line) {
+            if !kept.contains(MASK) {
+                wrong.push(format!("not masked: {line:?} became {kept:?}"));
+            }
+        } else if line != kept {
+            wrong.push(format!("held no secret: {line:?} became {kept:?}"));
+        }
+    }
+    assert_eq!(kept.next(), None, "{name}: lines added");
+    assert!(wrong.is_empty(), "{name}:\n{}", wrong.join("\n"));
+    let again = mask_config(&masked.text, &MaskRules::default());
+    assert_eq!(again.text, masked.text, "{name}: twice");
+    assert!(again.may_hold_secret.is_empty(), "{name}: twice");
 }
 
 fn host() -> HostId {

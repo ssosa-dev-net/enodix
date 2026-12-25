@@ -131,6 +131,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedPlatform>, Vec<String>) {
                 PlatformSource::Workspace
             },
             error,
+            unverified: original.is_some_and(|original| original.unverified),
         };
         match named.entry(trimmed_key(&name)) {
             Entry::Occupied(at) if listed[*at.get()].source == PlatformSource::BuiltIn => {

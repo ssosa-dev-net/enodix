@@ -182,12 +182,32 @@ shown. Other platforms may work but have not been tested.
 | Juniper cJunos Evolved                | 25.4R1.13-EVO  | yes | not tested | SFTP once its server is on; SCP   |
 | Old OpenSSH, Dropbear (legacy crypto) | 7.5p1, 2022.83 | yes | not tested | not tested                        |
 
-Each was checked on 27 November 2026 for login, commands, host keys, large
-output, session logs, jobs and config backups with the built-in platform
+The first five were checked on 27 November 2026 for login, commands, host keys,
+large output, session logs, jobs and config backups with the built-in platform
 definition, and file transfers, all through an SSH jump host: 13 of the
 suite's 15 checks, with the NAPALM and tunnel-port checks not run. Cisco NX-OS
-has not been tested. Old equipment that only speaks outdated SSH algorithms
-is reached with the [Legacy crypto](docs/guide/legacy-crypto.md) setting.
+has not been tested.
+
+Old OpenSSH and Dropbear were checked on 20 December 2026, for connecting only,
+through an SSH jump host: nine servers, each limited to one outdated set of
+algorithms. Old equipment that only speaks such algorithms is reached with the
+[Legacy crypto](docs/guide/legacy-crypto.md) setting. One of the nine offers
+only `hmac-md5`, which that setting does not cover: enodix refuses it, and
+offers a tab with the system's ssh client instead.
+
+### Linux desktops
+
+The Linux app was driven by a script, on virtual screens:
+
+| Desktop                           | Package        | enodix version       | Checked          |
+| --------------------------------- | -------------- | -------------------- | ---------------- |
+| XFCE (X11), Ubuntu 24.04          | .deb, AppImage | after 0.9.0 (`main`) | 25 December 2026 |
+| GNOME (Wayland), Ubuntu 26.04     | .deb, AppImage | 0.4.1                | 22 November 2026 |
+| XFCE (X11), Fedora 45 (container) | .rpm           | after 0.9.0 (`main`) | 25 December 2026 |
+
+The .deb on XFCE is checked again every night. Not checked yet: a computer with a
+Linux desktop of its own, and KDE. [enodix on
+Linux](docs/guide/linux.md) lists the limits.
 
 ## Documentation
 

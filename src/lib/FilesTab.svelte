@@ -86,6 +86,7 @@
   import WaitsFor from "./WaitsFor.svelte";
   import { saidToo } from "./notices";
   import { profiles } from "./profiles.svelte";
+  import { wheelSideways } from "./sideways";
   import { onVaultChanged } from "./vault";
   import {
     answerFiles,
@@ -1428,6 +1429,7 @@
   {#if phase.kind === "connected" || (phase.kind === "lost" && listing)}
     <form
       class="bar"
+      onwheel={wheelSideways}
       onsubmit={(event) => {
         event.preventDefault();
         go(path);
@@ -2573,9 +2575,10 @@
     gap: var(--space-1-5);
     align-items: center;
     /* One row, scrolled sideways when narrow: a wrapped toolbar took the
-       height the panes' listings need (800x520). */
+       height the panes' listings need (800x520). No scrollbar: see
+       sideways.ts. */
     overflow-x: auto;
-    scrollbar-width: thin;
+    scrollbar-width: none;
     flex: none;
     container: files-bar / inline-size;
   }

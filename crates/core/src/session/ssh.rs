@@ -3523,8 +3523,10 @@ async fn log_in_with(
                 // A group exchange whose group was refused, or another fault;
                 // without a group exchange there is no such group to read.
                 Err(ClientError::Ssh(russh::Error::KexInit)) if !fixed_group => Err(
-                    algorithms::refused_group(&first_bytes.take(), legacy_crypto)
-                        .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation),
+                    algorithms::refused_group(&first_bytes.take(), legacy_crypto).map_or_else(
+                        || protocol(russh::Error::KexInit),
+                        |failure| OpenError::Negotiation(failure.into()),
+                    ),
                 ),
                 Err(ClientError::Ssh(russh::Error::WrongServerSig)) => {
                     Err(OpenError::HostKeySignature)
@@ -3712,7 +3714,15 @@ fn negotiation_failure(
         }
         offered
     });
-    OpenError::Negotiation(NegotiationFailure::new(kind, offered, legacy_crypto))
+    OpenError::Negotiation(
+        NegotiationFailure::new(
+            kind,
+            offered,
+            algorithms::identification(first_bytes),
+            legacy_crypto,
+        )
+        .into(),
+    )
 }
 
 /// Asks the user for the password, and for the username if `username` is

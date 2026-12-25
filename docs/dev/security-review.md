@@ -29,7 +29,7 @@ in private.
 | **Somebody on the network** | Reads and changes what is not encrypted: telnet, TFTP, FTP. | Once the host key or certificate is trusted, they can only break an SSH or TLS connection. At the first connection the user compares the fingerprint. |
 | **A script the user runs** | Runs as the user. As a job, it gets the logins of that job's hosts and the named secrets of its workspace. | No other host's login from the app. A session only after the user ticks it, for that run, and through the same checks as a paste. |
 | **A secret manager's client** (1Password, Vault and others) | Is run by the app and gives it a login. | The secret stays in memory for a short time, and is in no log or error message. |
-| **GitHub, and who can publish a release** | Serve updates. | An installed copy takes only an update signed with the project's key, whose signed version is the one offered. Whoever holds that key can put code on every installed copy. |
+| **GitHub, and who can publish a release** | Serve updates. | An installed copy takes only an update signed with the project's release key, or with the [spare key](spare-update-key.md) if the copy was built with one, whose signed version is the one offered. Whoever holds such a key can put code on the copies that trust it. |
 
 What the app does not try to protect against is listed in [the trust
 page](../trust.md#what-it-does-not-protect-against).
@@ -83,12 +83,12 @@ Read the issue before you spend time on one of these; it has the state of today.
 
 | What | Issue |
 | --- | --- |
-| One key signs the updates of every installed copy, and copies trust no spare one. The tags that start a release are not protected. | [#175](https://github.com/ssosa-dev-net/enodix/issues/175) |
+| One key signs the updates of every installed copy. The app can trust a [spare one](spare-update-key.md), but the maintainer has not made it yet. The tags that start a release are not protected. | [#175](https://github.com/ssosa-dev-net/enodix/issues/175) |
 | The programs for Windows have no code signature, so Windows warns. | [#169](https://github.com/ssosa-dev-net/enodix/issues/169) |
 | The Linux packages have no signature until the maintainer makes the key. | [#174](https://github.com/ssosa-dev-net/enodix/issues/174) |
 | An RSA login key may still sign with SHA-1 on a device that offers nothing better. The app warns; a later release refuses. | [#497](https://github.com/ssosa-dev-net/enodix/issues/497) |
-| WebView2, the engine of the window on Windows, was seen connecting to Microsoft. Perhaps crash reports. | [#447](https://github.com/ssosa-dev-net/enodix/issues/447) |
-| Four suspicions to confirm, one of them about which SSH agent is forwarded on Windows. | [#543](https://github.com/ssosa-dev-net/enodix/issues/543) |
+| WebView2, the engine of the window on Windows, was seen connecting to Microsoft. Perhaps crash reports: those are off now, but it is not yet confirmed that this ends it. | [#447](https://github.com/ssosa-dev-net/enodix/issues/447) |
+| Suspicions to confirm, one of them about which SSH agent is forwarded on Windows. | [#543](https://github.com/ssosa-dev-net/enodix/issues/543) |
 | The maintainer's account can merge although a check is red. | [#490](https://github.com/ssosa-dev-net/enodix/issues/490) |
 
 And by choice: session logs, job results and config backups are plain files

@@ -78,7 +78,7 @@ const TREE = [
   "crates/core/src/data_folders/former_name.rs",
   "Cargo.toml",
 ];
-const TIMEOUT_MS = { smoke: 45 * 60 * 1000, installer: 40 * 60 * 1000 };
+const TIMEOUT_MS = { smoke: 45 * 60 * 1000, installer: 50 * 60 * 1000 };
 
 function usage(message) {
   console.error(message);

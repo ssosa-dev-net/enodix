@@ -1156,7 +1156,9 @@ which computer did it, and with which version of the app:
   path is that of the file the link leads to, or the link's own if the device
   does not say where it leads. A file sent has its size and SHA-256, one
   saved in the editor only its size, as a short text can be guessed from its
-  hash. The line is written when the change ended. What the device refused is
+  hash. The line is written when the change ended, where the logs of the
+  workspace go that the tab was opened in, also if you opened another one
+  meanwhile. What the device refused is
   not there, nor what stopped before anything was sent. A change that was cut
   off, or that the device never answered for, is there as failed or cancelled:
   it may have been made. So is a file that the device refused over SCP, or once

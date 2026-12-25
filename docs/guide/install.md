@@ -221,7 +221,8 @@ download page; it never replaces itself. Unpack the new zip over the old
 folder.
 
 Updates are signed: the app installs only a download signed with the
-project's release key.
+project's release key, or with its spare key if your version knows one (kept
+for the day the release key is lost).
 
 ### Turn the update check off
 

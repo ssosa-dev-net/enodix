@@ -215,7 +215,7 @@ async fn open<'a>(
     .await)
 }
 
-fn negotiation(failure: Failure) -> Result<NegotiationFailure, String> {
+fn negotiation(failure: Failure) -> Result<Box<NegotiationFailure>, String> {
     match failure {
         Failure::Closed(CloseReason::Failed(OpenError::Negotiation(failure))) => Ok(failure),
         other => Err(format!("expected a failed negotiation, got: {other}")),
