@@ -14,6 +14,8 @@ import {
   type PolicyRule,
   type PolicyView,
 } from "./policy.svelte";
+import LogSettingsSection from "./LogSettings.svelte";
+import type { LogSettings } from "./logs";
 import PolicyNotice from "./PolicyNotice.svelte";
 import { preferences } from "./preferences.svelte";
 import PreferencesView from "./PreferencesView.svelte";
@@ -27,6 +29,7 @@ const FILE = "C:\\Program Files\\enodix policy\\policy.yaml";
 const NOTE = "Set by your organisation";
 const TURNED_ON =
   "This workspace turns it on; your organisation does not allow it";
+const TURNED_OFF = "This workspace turns it off; your organisation requires it";
 
 const NO_REPORT: PolicyReport = {
   set: false,
@@ -97,14 +100,18 @@ beforeEach(() => {
   shell.answer("serial_ports", () => []);
   // As the core notes it (`Policy::held_settings`).
   shell.answer("policy_held_settings", ({ settings }) => {
-    const on = (settings as Partial<Settings>).legacy_crypto === true;
-    return (policy.view?.settings ?? []).map((held) => ({
-      ...held,
-      overrides: on,
-      note: on ? TURNED_ON : NOTE,
-    }));
+    const { legacy_crypto, logging } = settings as Partial<Settings>;
+    return (policy.view?.settings ?? []).map((held) => {
+      const [overrides, note] =
+        held.field === "logging"
+          ? [logging === false, TURNED_OFF]
+          : [legacy_crypto === true, TURNED_ON];
+      return { ...held, overrides, note: overrides ? note : NOTE };
+    });
   });
   preferences.current.checkForUpdates = true;
+  preferences.current.logFolder = "";
+  preferences.current.logSyslog = "";
 });
 
 afterEach(async () => {
@@ -353,6 +360,152 @@ test("legacy crypto is not written to many hosts at once either", async () => {
   const refused = await inventory.dialog!.onconfirm({
     setting: "legacy_crypto",
     value: "on",
+  });
+  expect(refused).toContain(NOTE);
+  expect(shell.called("setting_plan")).toHaveLength(0);
+});
+
+// ---- Session logs ----
+
+const FOLDER = "D:\\Session logs";
+const SERVER = "tls://logs.example.com:6514";
+
+/** The shell's answer for a policy that decides all of the logs. */
+function logsView(): PolicyView {
+  const rule = (
+    setting: PolicyReport["settings"][number]["setting"],
+    value?: string,
+  ) => ({
+    setting,
+    title: setting,
+    rule: value === undefined ? ("required" as const) : ("set" as const),
+    ...(value === undefined ? {} : { value }),
+    explanation: "About it.",
+  });
+  const settings = [
+    rule("session_logs"),
+    rule("log_folder", FOLDER),
+    rule("log_syslog", SERVER),
+  ];
+  const held = { overrides: false, note: NOTE };
+  return {
+    report: { ...NO_REPORT, set: true, file: FILE, settings },
+    preferences: [
+      { ...held, field: "logFolder", setting: "log_folder", value: FOLDER },
+      { ...held, field: "logSyslog", setting: "log_syslog", value: SERVER },
+    ],
+    settings: [
+      { ...held, field: "logging", setting: "session_logs", value: true },
+    ],
+  };
+}
+
+/** Preferences' section on logs, `root` being where they go. */
+async function logSection(root: Partial<LogSettings["root"]>) {
+  const settings: LogSettings = {
+    defaultFolder: "C:\\logs",
+    root: {
+      folder: "C:\\logs",
+      source: "default",
+      problem: null,
+      suggestion: null,
+      ...root,
+    },
+    fields: [],
+    defaultTemplate: "{date}",
+    copies: { folder: null, syslog: null },
+    copiesProblem: null,
+  };
+  shell.answer("log_settings", () => settings);
+  shell.answer("log_copy_status", () => settings.copies);
+  await show(LogSettingsSection, {});
+}
+
+test("Preferences shows the folder and the server the organisation has set", async () => {
+  await under(logsView());
+  await show(PreferencesView, {});
+  expect(text("[data-policy-setting=session_logs]")).toBe("required About it.");
+  expect(text("[data-policy-setting=log_folder]")).toBe(`${FOLDER} About it.`);
+  expect(text("[data-policy-setting=log_syslog] [data-policy-value]")).toBe(
+    SERVER,
+  );
+});
+
+test("the log folder and the syslog server are locked, and the user's own are kept", async () => {
+  preferences.current.logFolder = "E:\\mine";
+  preferences.current.logSyslog = "udp://192.0.2.1";
+  await under(logsView());
+  await logSection({ source: "policy", folder: `${FOLDER}\\anna` });
+  const [folder, server] = ["folder", "syslog"].map((name) =>
+    input(`preference-log-${name}`),
+  );
+  expect([folder.value, folder.disabled]).toEqual([FOLDER, true]);
+  expect([server.value, server.disabled]).toEqual([SERVER, true]);
+  for (const [field, setting] of [
+    [folder, "log_folder"],
+    [server, "log_syslog"],
+  ] as const) {
+    expect(text(`[data-held=${setting}]`)).toBe(NOTE);
+    expect(field.getAttribute("aria-describedby")).toBe(
+      find(`[data-held=${setting}]`)!.id,
+    );
+  }
+  expect(find<HTMLButtonElement>("[data-log-folder-browse]")!.disabled).toBe(
+    true,
+  );
+  expect(text("[data-log-folder-now]")).toContain(
+    `${FOLDER}\\anna (your own folder in the one your organisation set)`,
+  );
+  // The copies stay the user's to choose.
+  expect(input("preference-log-copy-folder").disabled).toBe(false);
+
+  // Another preference saved: what the policy says does not go with it.
+  const name = input("preference-log-file-name");
+  shell.answer("log_file_name_preview", () => ({ example: "x", error: null }));
+  name.value = "{host}";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  name.dispatchEvent(new Event("change", { bubbles: true }));
+  await settle();
+  const saved = shell.called("preferences_save").at(-1)!.args
+    .preferences as typeof preferences.current;
+  expect([saved.logFolder, saved.logSyslog]).toEqual([
+    "E:\\mine",
+    "udp://192.0.2.1",
+  ]);
+
+  // The policy goes: asked again where logs go, and unlocked.
+  const asked = shell.called("log_settings").length;
+  shell.answer("policy_get", () => NONE);
+  await shell.emit("policy-changed", null);
+  await settle();
+  flushSync();
+  expect([folder.value, folder.disabled]).toEqual(["E:\\mine", false]);
+  expect([server.value, server.disabled]).toEqual(["udp://192.0.2.1", false]);
+  expect(shell.called("log_settings").length).toBeGreaterThan(asked);
+});
+
+test("a host's logging is locked on, saying that the workspace turns it off", async () => {
+  await under(logsView());
+  await settingsOf(
+    {},
+    { logging: { value: false, origin: { kind: "folder", path: "Old" } } },
+  );
+  const row = "[data-setting=logging]";
+  const select = find<HTMLSelectElement>(`${row} select`)!;
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].textContent).toBe("On");
+  expect(text(`${row} [data-held]`)).toBe(TURNED_OFF);
+  // What logs hold is said, and not to turn them off.
+  expect(text(`${row} [data-setting-note]`)).toContain("can contain secrets");
+  expect(text(`${row} [data-setting-note]`)).not.toContain("Turn logging off");
+});
+
+test("logging is not turned off for many hosts at once either", async () => {
+  await under(logsView());
+  editSettingOf(["r1.yaml", "r2.yaml"]);
+  const refused = await inventory.dialog!.onconfirm({
+    setting: "logging",
+    value: "off",
   });
   expect(refused).toContain(NOTE);
   expect(shell.called("setting_plan")).toHaveLength(0);

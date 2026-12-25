@@ -9,6 +9,7 @@ import {
   logInForJob,
   type JumpLoginMessage,
 } from "./jumps.svelte";
+import { saidToo } from "./notices";
 import type { HostKeyDecision, HostKeyQuestion, LoginPrompt } from "./session";
 
 export class JumpLogin {
@@ -88,7 +89,7 @@ export class JumpLogin {
       this.hostKey = null;
       this.prompt = message.prompt;
     } else if (message.kind === "notice") {
-      this.notice = message.text;
+      this.notice = saidToo(this.notice, message.text);
     } else if (message.kind === "waiting") {
       this.waitsFor = message.text;
     } else if (message.kind === "loggedIn") {

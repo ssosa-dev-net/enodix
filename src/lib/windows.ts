@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import type { Layout, TabId } from "./layout";
+import type { ClosedTabs, Layout, TabId } from "./layout";
 import type { SessionRecord } from "./session";
 import type { HostMove, WorkspaceView } from "./workspace";
 import type { WorkspaceRoot } from "./madeFor";
@@ -120,11 +120,14 @@ export interface TakenSession {
   record: SessionRecord | null;
 }
 
-/** This session window's sessions, once one moved here, and its layout. */
+/** This session window's sessions, once one moved here, its restored tabs
+ * still closed (null: none, #233), and its layout. */
 export function takeSessions() {
-  return invoke<{ sessions: TakenSession[]; layout: Layout }>(
-    "session_window_take",
-  );
+  return invoke<{
+    sessions: TakenSession[];
+    closed: ClosedTabs | null;
+    layout: Layout;
+  }>("session_window_take");
 }
 
 /** The session of the tab `tab` moved into this open session window
@@ -191,7 +194,8 @@ export function closeSessionWindow() {
   return invoke<void>("session_window_close");
 }
 
-/** An open session window, named by the session its active tab shows. */
+/** An open session window, named by the session its active tab shows, or
+ * the host of its closed one. */
 export interface ListedWindow {
   window: number;
   /** Empty while that is not known. */
@@ -264,6 +268,18 @@ export interface ArrivedSession {
   snapshot: string | null;
   record: SessionRecord | null;
   layout: Layout;
+}
+
+/** Calls `handler` in the main window when it is given the restored tabs,
+ * still closed, of a session window that died or could not be opened
+ * (#233): `closed` is every closed tab it has then. */
+export function onClosedArrived(
+  handler: (arrived: { closed: ClosedTabs; layout: Layout }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ closed: ClosedTabs; layout: Layout }>(
+    "closed-arrived",
+    (event) => handler(event.payload),
+  );
 }
 
 /** Calls `handler` with each session the main window is given. */
@@ -442,8 +458,9 @@ export function closeWorkspaceSessionsElsewhere(workspace: WorkspaceRoot) {
   return invoke<void>("session_windows_close_workspace", { workspace });
 }
 
-/** Closes the Files tabs of every session window (#167): the main window
- * switched workspace, whatever it chose about the sessions. */
+/** Closes the Files tabs of every session window (#167) and its restored
+ * tabs still closed (#233): the main window switched workspace, whatever it
+ * chose about the sessions. */
 export function closeSessionWindowFiles() {
   return invoke<void>("session_windows_close_files");
 }

@@ -464,6 +464,12 @@ password you choose. The line at the top of the Credentials view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
 locked).
 
+An administrator can require the vault for everybody on a computer, and say
+when it locks at the latest ([A policy for everybody on a
+computer](policy.md#the-vault)). While the vault is off there, the logins in the
+keychain are listed, but not used, and none can be saved. **Turn on the vault…**
+moves them into it.
+
 On **Linux** without a Secret Service (a headless or SSH session, WSL, a
 desktop without a keyring), the Credentials view says "No keychain is
 available here" and why, and the vault is the only store: it must be on
@@ -516,6 +522,12 @@ If Credential Manager (on Linux, the keyring) cannot be read just when such a
 vault is unlocked, the app cannot know whether it has newer logins. The card
 says so, and no login of the vault is used until then. Unlock the keyring and
 press **Look again**, or press **Use the vault's** to use them as they are.
+
+A login that only Credential Manager has is moved into the vault. If the app
+says that the vault file is older than the one this computer last saw, the
+login stays in Credential Manager too, so that it is not lost when you put the
+newer file back. It is removed there once the vault has it for good: you chose
+**Use this file as it is**, you saved a change, or the newer file is back.
 
 ### Two copies of the app
 

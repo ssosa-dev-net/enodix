@@ -16,7 +16,7 @@ use super::syslog::{kinds, SyslogServer};
 
 /// A workspace with a host that nobody answers at, an app that has a login
 /// for it, and what the preferences then are.
-fn started(root: &Path) -> (TestApp, Value) {
+pub(super) fn started(root: &Path) -> (TestApp, Value) {
     fs::create_dir_all(root).unwrap();
     fs::write(root.join("_workspace.yaml"), "id: ws-1\n").unwrap();
     fs::write(root.join("_snippets.yaml"), "Show: show version\n").unwrap();
@@ -40,7 +40,7 @@ fn started(root: &Path) -> (TestApp, Value) {
 }
 
 /// Runs the snippet on every host; the run's id.
-fn run(app: &TestApp) -> String {
+pub(super) fn run(app: &TestApp) -> String {
     let plan = app.call(
         "job_plan",
         json!({
@@ -56,7 +56,7 @@ fn run(app: &TestApp) -> String {
 }
 
 /// What the record of `logs` says, once it has a line that `is_there`.
-fn lines_with(logs: &Path, is_there: impl Fn(&Value) -> bool) -> Vec<Value> {
+pub(super) fn lines_with(logs: &Path, is_there: impl Fn(&Value) -> bool) -> Vec<Value> {
     let end = Instant::now() + Duration::from_secs(30);
     loop {
         let days = fs::read_dir(logs.join(RECORD_FOLDER));

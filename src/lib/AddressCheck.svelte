@@ -7,6 +7,7 @@
   // Stop is the safe answer and has the focus; nothing goes until "Send it
   // there", which keeps the new address for the next logins.
   import { onMount } from "svelte";
+  import { covered } from "./overWindow";
   import { addressChangeText, type AddressChange } from "./credentials";
 
   interface Props {
@@ -23,6 +24,8 @@
   let busy = $state(false);
 
   onMount(() => {
+    // It can come late, under a dialog opened meanwhile.
+    if (covered(card)) return;
     card.querySelector<HTMLButtonElement>("[data-address-check=stop]")?.focus();
   });
 

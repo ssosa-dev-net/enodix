@@ -151,7 +151,14 @@ async fn two_devices_files_of_one_name_are_both_there_at_the_end() {
     assert_eq!(second.local, local.path().join(SECOND));
 
     let note = placed(end(second_watch).await).expect("its name is said");
-    assert!(note.ends_with(&format!("saved as {SECOND}")), "{note}");
+    // Not with the file's name first: the tab starts it with a capital.
+    assert_eq!(
+        note,
+        format!(
+            "the name {NAME} was taken here, or another download was on its way to it: \
+             this file was saved as {SECOND}"
+        )
+    );
     slow.release();
     assert_eq!(placed(end(first_watch).await), None);
     assert_eq!(

@@ -4,6 +4,7 @@
   // opens. Pane-scoped like the other questions about one session. Empty
   // or Skip goes on with no ticket; Escape does the same.
   import { onMount } from "svelte";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     /** The ticket typed, or null to go on without one. */
@@ -15,7 +16,7 @@
   let ticket = $state("");
   let field = $state<HTMLInputElement>();
 
-  onMount(() => field?.focus());
+  onMount(() => focusUncovered(field));
 
   function submit(event: SubmitEvent) {
     event.preventDefault();

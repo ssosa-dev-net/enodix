@@ -34,8 +34,11 @@
 //! `relo`, `reloa` and `reload`; `wr[ite] e[rase]` matches `wr e`,
 //! `write erase` and `wri era`. A word without brackets must be given in
 //! full, except one in angle brackets (`<asn>`), which stands for any one
-//! word. Matching ignores case. A line matches when its first words match
-//! the command's words, whatever follows (`reload in 5` is `reload`).
+//! word, and `<number>`, which stands for a word that begins with a digit
+//! (`10`, `10,20-30`; #541), or for a value a snippet's step fills in later
+//! (`{{vlan}}`), so that the question comes before the steps run. Matching
+//! ignores case. A line matches when its first words match the command's
+//! words, whatever follows (`reload in 5` is `reload`).
 //!
 //! Before matching, a line is cut at `;`, `&` and `|` (each part is checked:
 //! `show clock; reload`) and loses the words that run another command
@@ -112,7 +115,8 @@
 //! scripts on the device, and commands written inside quotes or another
 //! shell's syntax (`bash -c "reboot"`, `'reboot'`, `r\eboot`). A command split over
 //! two lines. A configuration change that cuts the device off (an ACL, `shutdown` on
-//! the management interface) is not a command the guard knows; a workspace
+//! the management interface) is not a command the guard knows, but for the
+//! one that replaces a trunk's VLAN list (#541); a workspace
 //! adds such commands to its definitions. A shell's wildcards, in a path or
 //! a name: `/sbin/re?oot` runs `/sbin/reboot`, and so do `/sbin/reb*` and
 //! `/sbin/re[b]oot` (#462). A line in which one tab separates words and
@@ -187,6 +191,25 @@ const RUNS_ANOTHER: &[&str] = &[
     "do", "ru[n]", "sudo", "bash", "env", "exec", "nohup", "command",
 ];
 
+/// What a guarded command does, where its name does not say it (#541): the
+/// question shows it with the line. Looked up by the command as written.
+const NOTES: &[(&str, &str)] = &[
+    (TRUNK_VLANS, REPLACES_VLANS),
+    (TRUNK_NO_VLANS, REMOVES_VLANS),
+];
+
+/// Replaces a trunk's list of allowed VLANs: with `add` left out, every
+/// VLAN not in the line stops at once (#541).
+pub(crate) const TRUNK_VLANS: &str = "sw[itchport] tr[unk] al[lowed] vl[an] <number>";
+
+/// The same with no VLAN at all.
+pub(crate) const TRUNK_NO_VLANS: &str = "sw[itchport] tr[unk] al[lowed] vl[an] n[one]";
+
+const REPLACES_VLANS: &str =
+    "This replaces the list of allowed VLANs. To add VLANs to it, write add before the number.";
+
+const REMOVES_VLANS: &str = "This removes every VLAN from the trunk.";
+
 /// The options of `sudo` that take the next word as their value (lower
 /// case: a line is matched in lower case).
 const SUDO_VALUES: &[&str] = &["-u", "-g", "-h", "-p", "-c", "-d"];
@@ -205,10 +228,14 @@ pub enum GuardSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Word {
-    /// The shortest accepted form; empty for any word (`<asn>`).
+    /// The shortest accepted form; empty for any word (`<asn>`) and for a
+    /// number.
     least: String,
-    /// The whole word.
+    /// The whole word; empty as `least` is.
     full: String,
+    /// `<number>`: only a word that begins with a digit, or a value still
+    /// to be filled in (#541).
+    number: bool,
 }
 
 impl Word {
@@ -218,6 +245,7 @@ impl Word {
             return Ok(Self {
                 least: String::new(),
                 full: String::new(),
+                number: text == "<number>",
             });
         }
         let (least, full) = match text.find('[') {
@@ -240,12 +268,20 @@ impl Word {
         if full[least.len()..].contains(['[', ']']) || least.contains(']') {
             return Err(format!("{text:?}: a word has one pair of brackets at most"));
         }
-        Ok(Self { least, full })
+        Ok(Self {
+            least,
+            full,
+            number: false,
+        })
     }
 
     /// Whether `given` (lower case) is this word or a form of it at least
     /// as long as the shortest.
     fn takes(&self, given: &str) -> bool {
+        if self.number {
+            // `{{vlan}}`: a kept value not known yet, in a preview.
+            return given.starts_with(|c: char| c.is_ascii_digit()) || given.starts_with("{{");
+        }
         self.full.is_empty() || (given.len() >= self.least.len() && self.full.starts_with(given))
     }
 
@@ -335,7 +371,7 @@ impl GuardedCommand {
         }
         if words[0].full.is_empty() {
             return Err(format!(
-                "{text:?}: a command cannot begin with a word in angle brackets, which stands for any word: it would ask before every line"
+                "{text:?}: a command cannot begin with a word in angle brackets, which stands for any word or number: it would ask before every line"
             ));
         }
         Ok(Self {
@@ -343,6 +379,15 @@ impl GuardedCommand {
             source,
             words,
         })
+    }
+
+    /// What the command does, for one of the app's own whose name does not
+    /// say it ([`NOTES`]).
+    fn note(&self) -> Option<&'static str> {
+        NOTES
+            .iter()
+            .find(|(command, _)| self.source != GuardSource::Workspace && *command == self.command)
+            .map(|(_, note)| *note)
     }
 
     /// Whether `words` (lower case, slices of `part`) begin with this
@@ -395,6 +440,9 @@ pub struct GuardHit {
     /// The command it matched, as written.
     pub command: String,
     pub source: GuardSource,
+    /// What the command does, where its name does not say it (#541).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
 /// What is guarded on one host: see the module.
@@ -559,7 +607,11 @@ impl CommandGuard {
                     usize::MAX
                 })
             });
-            (blank || command.words.len() == 1) && least.all(|letter| letters.contains(&letter))
+            let numbers = letters.iter().any(char::is_ascii_digit)
+                || !command.words.iter().any(|word| word.number);
+            (blank || command.words.len() == 1)
+                && numbers
+                && least.all(|letter| letters.contains(&letter))
         })
     }
 
@@ -590,6 +642,7 @@ impl CommandGuard {
                     line: named.trim().to_string(),
                     command: command.command.clone(),
                     source: command.source,
+                    note: command.note(),
                 })
             })
             .collect()
@@ -1001,13 +1054,17 @@ impl Pieces {
 
     /// Whether `word`, or a short form of it, could stand on the line.
     fn hold(&self, word: &Word) -> bool {
+        // A piece that ends (or begins) with a blank or a mark, put in
+        // before (or after) a letter, makes a word begin (or end) there.
+        let mark = |edges: &Characters| edges.iter().any(|c| !c.is_alphanumeric());
+        if word.number {
+            let digit = |among: &Characters| among.iter().any(char::is_ascii_digit);
+            return digit(&self.begins) || (digit(&self.characters) && mark(&self.last));
+        }
         let letters: Vec<char> = word.full.chars().collect();
         let Some(first) = letters.first() else {
             return true;
         };
-        // A piece that ends (or begins) with a blank or a mark, put in
-        // before (or after) a letter, makes a word begin (or end) there.
-        let mark = |edges: &Characters| edges.iter().any(|c| !c.is_alphanumeric());
         let begins = self.begins.contains(first) || mark(&self.last);
         let ends = |c| self.ends.contains(c) || mark(&self.first);
         let least = word.least.chars().count();

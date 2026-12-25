@@ -1349,6 +1349,70 @@ fn a_run_is_recorded_with_the_logs_and_sent_to_the_syslog_server() {
     assert!(said.contains("1 job run started after the entry"), "{said}");
 }
 
+/// Where the policy says how logs are kept (#176), a run is recorded in its
+/// folder and sent to its server, not to the user's, and `logs check` looks
+/// there. If it cannot be recorded, nothing is sent to any device.
+#[test]
+fn a_run_is_recorded_where_the_policy_says_or_does_nothing() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let _app = setup.serve();
+    let (mine, theirs) = (setup.data.join("mine"), setup.data.join("theirs"));
+    let server = SyslogServer::start();
+    let preferences = Preferences {
+        log_folder: mine.display().to_string(),
+        ..Preferences::default()
+    };
+    preferences.save(&setup.data).unwrap();
+    let policy = setup.data.join("policy.yaml");
+    let text = format!(
+        "session_logs: required\nlog_folder: '{}'\nlog_syslog: {}\n",
+        theirs.display(),
+        server.address()
+    );
+    fs::write(&policy, text).unwrap();
+    let cli = |args: &[&str]| {
+        let mut command = setup.command(args);
+        command.env("ENODIX_POLICY_FILE", &policy);
+        command.output().unwrap()
+    };
+
+    let output = cli(&["backup", setup.ws()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("warning"), "{}", stderr(&output));
+    let lines = server.until_a_job_ended(&["s3cret"]);
+    assert_eq!(
+        kinds(&lines),
+        ["begin", "jobStarted", "jobHost", "jobEnded"]
+    );
+    assert!(!mine.exists());
+    let checked = cli(&["logs", "check"]);
+    let said = stdout(&checked);
+    assert!(checked.status.success(), "{said}{}", stderr(&checked));
+    assert!(said.contains("1 job run unchanged"), "{said}");
+    let folder = json(&cli(&["logs", "check", "--json"]))["folder"].clone();
+    let folder = PathBuf::from(folder.as_str().unwrap());
+    assert_eq!(folder.parent(), Some(theirs.as_path()), "one for each user");
+
+    // As good as a disk that is full or away.
+    let logins = device.logins();
+    fs::rename(&theirs, setup.data.join("away")).unwrap();
+    fs::write(&theirs, "").unwrap();
+    let output = cli(&["backup", setup.ws(), "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let summary = json(&output);
+    assert_eq!(summary["ok"], false);
+    let host = entry(&summary, "hosts", "r1.yaml");
+    assert_eq!(host["state"]["kind"], "failed");
+    let reason = host["state"]["reason"].as_str().unwrap();
+    let why = "nothing was sent: your organisation requires a record of every job";
+    assert!(reason.starts_with(why), "{reason}");
+    assert_eq!(device.logins(), logins);
+    // The run is kept and says so.
+    assert_eq!(setup.runs().len(), 2);
+}
+
 /// The log folder is on a share that is away while a run deletes an old one:
 /// the old run is gone, and the record hears of it from the next run after the
 /// share is back.

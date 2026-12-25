@@ -120,6 +120,7 @@ fn record_finished(recorder: &mut RunRecorder, plan: &JobPlan, outputs: &[&str])
             facts: None,
             bytes: None,
             fetched: None,
+            login_warnings: Vec::new(),
         });
     }
     recorder

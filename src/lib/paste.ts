@@ -122,6 +122,8 @@ export interface GuardHit {
   /** Where that command comes from: every host's, the host's built-in
    * platform's, or what the workspace's definition adds. */
   source: "everywhere" | "platform" | "workspace";
+  /** What the command does, where its name does not say it (#541). */
+  note?: string;
 }
 
 /** A guarded line as a question names it: in a paste to several sessions,
@@ -132,8 +134,8 @@ export interface GuardedLine extends GuardHit {
 }
 
 /** The guarded lines of a paste to several sessions (each with its own
- * plan's hits), each line once with the sessions it goes to, in line
- * order. */
+ * plan's hits), each line once with the sessions it goes to and what it
+ * does if any of them says so, in line order. */
 export function guardedLines(
   members: { name: string; guarded: GuardHit[] }[],
 ): GuardedLine[] {
@@ -143,8 +145,10 @@ export function guardedLines(
       const same = lines.find(
         (line) => line.number === hit.number && line.line === hit.line,
       );
-      if (same) same.sessions.push(member.name);
-      else lines.push({ ...hit, sessions: [member.name] });
+      if (same) {
+        same.sessions.push(member.name);
+        same.note ??= hit.note;
+      } else lines.push({ ...hit, sessions: [member.name] });
     }
   }
   return lines.sort((a, b) => a.number - b.number);

@@ -439,6 +439,9 @@ struct HostShown {
     state: HostState,
     #[serde(rename = "backup", skip_serializing_if = "Option::is_none")]
     backup: Option<SaveOutcome>,
+    /// What there is to know of its logins, though they worked (#497).
+    #[serde(rename = "login_warnings", skip_serializing_if = "Vec::is_empty")]
+    login_warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -778,6 +781,7 @@ fn unattended(
             name: host.name,
             state: host.state,
             backup: host.backup,
+            login_warnings: host.login_warnings,
         })
         .collect();
     summary.git = outcome.git;
@@ -1039,6 +1043,9 @@ fn text(summary: &Summary, what: &str) -> String {
     if let Some(git) = &summary.git {
         out.push_str(&format!("{}\n", git.summary()));
     }
+    for (warning, hosts) in login_warnings(&summary.hosts) {
+        out.push_str(&format!("Warning for {}: {warning}.\n", hosts.join(", ")));
+    }
     let not_tried = |host: &HostShown| matches!(host.state, HostState::NotTried { .. });
     if summary.schedule.is_none() && summary.hosts.iter().any(not_tried) {
         out.push_str(&format!(
@@ -1059,6 +1066,21 @@ fn text(summary: &Summary, what: &str) -> String {
         ));
     }
     out
+}
+
+/// Each warning about the hosts' logins once, with the names of the hosts it
+/// is about: many are often behind one jump host.
+fn login_warnings(hosts: &[HostShown]) -> Vec<(&str, Vec<&str>)> {
+    let mut warnings: Vec<(&str, Vec<&str>)> = Vec::new();
+    for host in hosts {
+        for warning in &host.login_warnings {
+            match warnings.iter_mut().find(|(known, _)| known == warning) {
+                Some((_, names)) => names.push(&host.name),
+                None => warnings.push((warning, vec![&host.name])),
+            }
+        }
+    }
+    warnings
 }
 
 fn line(state: &str, name: &str, id: &str, detail: &str) -> String {
@@ -1174,6 +1196,7 @@ mod tests {
                 name: "r1".into(),
                 state: HostState::Done,
                 backup: None,
+                login_warnings: Vec::new(),
             }],
             skipped: (0..skipped)
                 .map(|n| SkippedShown {
@@ -1229,5 +1252,44 @@ mod tests {
         failed.ok = false;
         failed.hosts[0].state = HostState::Cancelled;
         assert_eq!(status(failed, true), 1);
+    }
+
+    /// A warning about logins that worked (#497) says which hosts it is
+    /// about, once however many share it, and changes neither the exit
+    /// status nor what a run without one prints.
+    #[test]
+    fn login_warnings_name_their_hosts_and_fail_nothing() {
+        let quiet = summary(0, None);
+        assert!(!text(&quiet, "the config backup").contains("Warning"));
+        let shown = serde_json::to_value(&quiet).unwrap();
+        assert_eq!(shown["hosts"][0].get("login_warnings"), None);
+
+        let mut warned = summary(0, None);
+        for name in ["r2", "r3"] {
+            warned.hosts.push(HostShown {
+                id: format!("{name}.yaml"),
+                name: name.into(),
+                state: HostState::Done,
+                backup: None,
+                login_warnings: vec!["the jump host b signs with SHA-1".into()],
+            });
+        }
+        warned.hosts[2]
+            .login_warnings
+            .push("this device signs with SHA-1".into());
+        let said = text(&warned, "the config backup");
+        assert!(
+            said.ends_with(
+                "Warning for r2, r3: the jump host b signs with SHA-1.\n\
+                 Warning for r3: this device signs with SHA-1.\n"
+            ),
+            "{said}"
+        );
+        let shown = serde_json::to_value(&warned).unwrap();
+        assert_eq!(
+            shown["hosts"][1]["login_warnings"],
+            serde_json::json!(["the jump host b signs with SHA-1"])
+        );
+        assert_eq!(status(warned, false), 0);
     }
 }

@@ -435,6 +435,72 @@ async fn a_telnet_server_that_turns_binary_off_ends_the_transfer() {
     shell.terminal_is_back().await;
 }
 
+/// The wait for the answer is each transfer's own: one asked for right after
+/// the device refused another has all of it, though nothing came between.
+#[tokio::test]
+async fn a_transfer_after_a_refused_one_waits_its_whole_time_for_the_answer() {
+    use std::io::{Read, Write};
+    const IAC: u8 = 255;
+    const DONT: u8 = 254;
+    const DO: u8 = 253;
+    const WONT: u8 = 252;
+    const WILL: u8 = 251;
+    const BINARY: u8 = 0;
+    const SUPPRESS_GO_AHEAD: u8 = 3;
+    let reply = Duration::from_secs(2);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let device = tokio::task::spawn_blocking(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let asked = |socket: &mut std::net::TcpStream| {
+            let mut last = [0; 3];
+            while last != [IAC, WILL, BINARY] {
+                last.rotate_left(1);
+                socket.read_exact(&mut last[2..]).unwrap();
+            }
+        };
+        socket.write_all(&[IAC, WILL, SUPPRESS_GO_AHEAD]).unwrap();
+        socket.write_all(b"r1> ").unwrap();
+        asked(&mut socket);
+        socket
+            .write_all(&[IAC, DONT, BINARY, IAC, WONT, BINARY])
+            .unwrap();
+        // The second time it agrees, late but in time.
+        asked(&mut socket);
+        std::thread::sleep(reply * 2 / 5);
+        socket
+            .write_all(&[IAC, WILL, BINARY, IAC, DO, BINARY])
+            .unwrap();
+        // Then it cancels, as soon as the transfer runs to hear it.
+        while socket.write_all(&[0x18; 2]).is_ok() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let mut target = RawDevice::sending(Vec::new()).await.telnet_target();
+    target.port = port;
+    let mut shell = Shell::open(SessionTarget::Telnet(target), b"r1> ").await;
+    output_ending_with(&mut shell.events, b"r1> ").await;
+    let file = shell.file("image.bin", &awkward(1000));
+    let timeouts = TransferTimeouts { reply, ..QUICK };
+    let send = TransferAction::Send(vec![file]);
+    shell
+        .start_with(ModemProtocol::Xmodem1k, send.clone(), timeouts)
+        .await;
+    let reason = shell.failed().await;
+    assert!(reason.contains("refused"), "{reason}");
+    // Most of the first one's wait passes.
+    tokio::time::sleep(reply * 4 / 5).await;
+    shell
+        .start_with(ModemProtocol::Xmodem1k, send, timeouts)
+        .await;
+    assert_eq!(
+        shell.ended().await.state,
+        TransferState::Cancelled { by_device: true }
+    );
+    shell.manager.close(shell.id).unwrap();
+    tokio::time::timeout(WAIT, device).await.unwrap().unwrap();
+}
+
 /// Cancelled while the server has not answered yet: its answer, once it
 /// comes, is undone, and the next transfer asks anew.
 #[tokio::test]

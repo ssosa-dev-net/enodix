@@ -1422,6 +1422,50 @@ fn a_lock_during_an_unlock_keeps_the_vault_locked() {
     panic!("a lock never stopped an unlock that was running");
 }
 
+/// The computer locking while an unlock derives its key wins as well: the
+/// vault is not left unlocked on a locked computer (#615).
+#[test]
+fn the_computer_locking_during_an_unlock_keeps_the_vault_locked() {
+    let temp = TempDir::new().unwrap();
+    let store = slow_vault(&temp.path().join("data"));
+    let locker = VaultLocker::new(store.clone(), support::manager());
+    // An unlock that the computer locks in the middle of, `wait` after it
+    // was asked for, and whether the vault was unlocked by then.
+    let locked_after = |wait| {
+        let unlocking = {
+            let store = store.clone();
+            std::thread::spawn(move || store.unlock(MASTER))
+        };
+        std::thread::sleep(Duration::from_millis(wait));
+        let was_unlocked = locker.computer_locked();
+        (was_unlocked, unlocking.join().unwrap())
+    };
+
+    // Not wanted: the unlock stands.
+    let (_, unlocked) = locked_after(50);
+    unlocked.unwrap();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    store.lock().unwrap();
+
+    locker.set_lock_with_computer(true);
+    // On a busy machine the unlock may not have begun as the computer locks,
+    // or be done by then: neither says anything, so it is tried again, the
+    // computer locking a little later each time.
+    for wait in [50, 100, 200, 400, 800] {
+        let (was_unlocked, unlocked) = locked_after(wait);
+        let Err(refused) = unlocked else {
+            store.lock().unwrap();
+            continue;
+        };
+        assert!(!was_unlocked, "it was not unlocked yet");
+        assert!(refused.to_string().contains("locked again"), "{refused}");
+        assert_eq!(store.status(), VaultStatus::Locked);
+        store.unlock(MASTER).unwrap();
+        return;
+    }
+    panic!("the computer locking never stopped an unlock that was running");
+}
+
 /// A key passphrase card for a key read from a credential profile ends at
 /// a lock: the passphrase given afterwards opens nothing (#355).
 #[tokio::test]

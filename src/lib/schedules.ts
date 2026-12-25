@@ -96,7 +96,8 @@ export interface ScheduleCheck {
 export interface SchedulesView {
   /** Why schedules cannot be set here (macOS, a portable copy). */
   refused: string | null;
-  /** The logins are in the vault: scheduled runs cannot unlock it. */
+  /** The logins are in the vault, or the policy requires that: scheduled
+   * runs cannot unlock it. */
   vault: boolean;
   schedules: Schedule[];
   checked: ScheduleCheck | null;

@@ -1,6 +1,7 @@
 <script lang="ts">
   // The open workspace's platform definitions, in their tab (#72; one at a
   // time), so a prompt pattern can be edited next to a live terminal.
+  import { tick } from "svelte";
   import { approvalsChanged } from "./approvals.svelte";
   import {
     deletePlatform,
@@ -153,7 +154,7 @@
       label: "Guarded commands",
       mono: true,
       placeholder: "optional, e.g. sys[tem] res[et], clear all",
-      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out.",
+      note: "Commands that ask before a paste, a snippet or the command window sends them, on top of those the app always guards (reload, write erase and the like), which cannot be removed. Separate them with commas; the part in brackets may be left out, and <number> stands for a number.",
     },
     {
       key: "usernamePrompt",
@@ -234,6 +235,7 @@
   );
   let error = $state<string | null>(null);
   let saving = $state(false);
+  let view: HTMLElement | undefined;
   /** The last save, and whether it approved the definition (#212). */
   let saved = $state<{ name: string; result: SavedPlatform } | null>(null);
 
@@ -389,6 +391,12 @@
       result = await savePlatform(workspace, opened, shown, fromForm(form));
     }, open);
     saving = false;
+    if (!done) {
+      // Why, or what to choose first, stands above the form, and Save below
+      // it: they do not fit in the window together.
+      await tick();
+      view?.querySelector("[role=alert]")?.scrollIntoView({ block: "nearest" });
+    }
     if (!done || !result) return;
     if (editing === open) editing = null;
     saved = { name: form.name.trim(), result };
@@ -453,7 +461,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="view" data-view="platforms" {onkeydown}>
+<div class="view" data-view="platforms" bind:this={view} {onkeydown}>
   <section class="inner" aria-labelledby="platforms-title">
     <h2 id="platforms-title">Platform definitions</h2>
     <p>

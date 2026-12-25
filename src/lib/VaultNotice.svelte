@@ -1,12 +1,15 @@
 <script lang="ts">
   // What the vault's record found (#98): its file gone while the vault is
   // on, or the file in use older than the one last saved on this computer;
-  // and the logins it has with other values than the keychain (#520).
+  // and the logins it has with other values than the keychain (#520). And
+  // that the policy requires a vault that is off (#176).
   // A card in the corner that never takes focus and never blocks the
   // window: the app goes on, and saved logins wait for the answer.
   import { onMount } from "svelte";
+  import { vaultRequired } from "./policy.svelte";
   import { followUndecided, undecided } from "./undecided.svelte";
   import UndecidedLogins from "./UndecidedLogins.svelte";
+  import { openView } from "./views";
   import {
     acceptVaultFile,
     forgetMissingVault,
@@ -25,6 +28,9 @@
   } = $props();
 
   let missing = $state(false);
+  let off = $state(false);
+  /** Turning on the vault that is required is put off, until the next start. */
+  let notNow = $state(false);
   let older = $state<OlderVaultFile | null>(null);
   let message = $state("");
   /** The logins to choose are put off, until the next unlock. */
@@ -39,6 +45,7 @@
     vaultStatus().then(
       (status) => {
         missing = status === "missing";
+        off = status === "off";
         if (status === "unlocked") compare();
       },
       () => {},
@@ -48,6 +55,8 @@
       older = null;
       message = "";
       later = false;
+      missing = status === "missing";
+      off = status === "off";
       if (status === "unlocked") compare();
     });
     return () => void stop.then((unlisten) => unlisten());
@@ -67,6 +76,7 @@
       return;
     }
     missing = false;
+    off = status === "off";
     message = "";
     if (status === "locked") onlocked();
   }
@@ -75,6 +85,7 @@
     try {
       await forgetMissingVault();
       missing = false;
+      off = true;
       message = "";
     } catch (error) {
       message = vaultFailure(error).message;
@@ -98,7 +109,10 @@
     <p class="detail">
       The vault was on, but its file is gone. Saved logins are not read from or
       saved to the system's keychain in its place. Put the file back and look
-      again, or turn the vault off to save logins in the keychain from now on.
+      again, or turn the vault off
+      {vaultRequired()
+        ? "and on again to begin a new one, without the logins that were in it."
+        : "to save logins in the keychain from now on."}
       Everything else works as before.
     </p>
     {#if message}<p class="detail" data-vault-notice-message>{message}</p>{/if}
@@ -114,6 +128,30 @@
         data-vault-notice="turn-off"
         onmousedown={(event) => event.preventDefault()}
         onclick={turnOff}>Turn the vault off</button
+      >
+    </div>
+  </aside>
+{:else if off && vaultRequired() && !notNow}
+  <aside class="notice" aria-live="polite" data-vault-notice="required">
+    <p class="title">Turn on the vault to use saved logins</p>
+    <p class="detail">
+      Your organisation requires the vault, and it is off. Until you turn it on,
+      saved logins are not used and none can be saved: a host asks for its login
+      instead. Turning it on moves the logins saved on this computer into it,
+      behind a master password you choose.
+    </p>
+    <div class="actions">
+      <button
+        type="button"
+        data-vault-notice="not-now"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => (notNow = true)}>Not now</button
+      >
+      <button
+        type="button"
+        data-vault-notice="open"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => openView("preferences")}>Turn on in Preferences…</button
       >
     </div>
   </aside>

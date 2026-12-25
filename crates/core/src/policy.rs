@@ -7,7 +7,8 @@
 //! headless binary, a job, a tunnel. Those functions take a permit
 //! ([`LegacyCrypto`], [`OutdatedClient`], [`UpdatePermit`]) that only this
 //! module can make, so a new way to connect that does not ask does not
-//! compile. A new sink asks [`in_force`].
+//! compile. A new sink asks [`in_force`]. Where logs go is asked in the same
+//! way, where a log folder is worked out and where a log starts.
 //!
 //! **Reading** is done by a thread of its own, at the start and then every
 //! minute ([`Watcher`]). A decision takes the last answer and never waits,
@@ -36,12 +37,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::logging::{user_folder, SyslogAddress};
+
 mod places;
 mod settings;
 mod text;
 
 pub use places::{Account, AskUser, FileRead, Place, Reading, Writers, FILE_NAME};
-pub use settings::{Held, Rule, Setting, SET_BY_ORGANISATION};
+pub use settings::{Held, HeldValue, Rule, Setting, SET_BY_ORGANISATION};
 pub use text::{Mistake, MistakeKind, MAX_FILE_BYTES};
 
 // --- What the policy says ---------------------------------------------------
@@ -82,11 +85,18 @@ impl Policy {
             ..Self::default()
         };
         match text::read(&read.bytes) {
-            Ok(contents) => Self {
-                rules: contents.rules,
-                mistakes: contents.mistakes,
-                ..blank
-            },
+            Ok(contents) => {
+                // The system can take its time to say who the user is: asked
+                // here, where nobody waits for it but the policy.
+                if contents.rules.contains_key(&Setting::LogFolder) {
+                    user_folder();
+                }
+                Self {
+                    rules: contents.rules,
+                    mistakes: contents.mistakes,
+                    ..blank
+                }
+            }
             Err(reason) => Self {
                 state: State::Unreadable {
                     reason,
@@ -126,7 +136,7 @@ impl Policy {
 
     /// What it says about `setting`; `None` leaves it to the user.
     pub fn rule(&self, setting: Setting) -> Option<Rule> {
-        self.rules.get(&setting).copied()
+        self.rules.get(&setting).cloned()
     }
 
     fn forbids(&self, setting: Setting) -> bool {
@@ -177,8 +187,8 @@ impl Policy {
                 kept: false,
             } => notices.push(format!(
                 "Your organisation's policy cannot be read just now. Until it can, everything \
-                 it might forbid is off. Tell your administrator if this stays. \
-                 ({file}: {reason})"
+                 it might forbid is off, every session is logged and saved logins are used from \
+                 the vault only. Tell your administrator if this stays. ({file}: {reason})"
             )),
             State::Unreadable { reason, kept: true } | State::KeptAway { reason, kept: true } => {
                 notices.push(format!(
@@ -264,6 +274,9 @@ pub struct AppliedSetting {
     /// [`Setting::title`].
     pub title: &'static str,
     pub rule: Rule,
+    /// What it is set to ([`Rule::Set`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     /// [`Setting::explanation`].
     pub explanation: &'static str,
 }
@@ -271,10 +284,11 @@ pub struct AppliedSetting {
 fn applied(rules: &BTreeMap<Setting, Rule>) -> Vec<AppliedSetting> {
     rules
         .iter()
-        .map(|(&setting, &rule)| AppliedSetting {
+        .map(|(&setting, rule)| AppliedSetting {
             setting,
             title: setting.title(),
-            rule,
+            rule: rule.clone(),
+            value: rule.value().map(str::to_owned),
             explanation: setting.explanation(rule),
         })
         .collect()
@@ -313,6 +327,22 @@ pub(crate) struct UpdatePermit {
     pub(crate) required: bool,
 }
 
+/// Leave to read logins from the keychain and to save them there.
+#[derive(Debug)]
+pub struct LoginsInKeychain(());
+
+/// Whether sessions must have a log, and jobs a record of what they do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionLogs {
+    required: bool,
+}
+
+impl SessionLogs {
+    pub(crate) fn are_required(self) -> bool {
+        self.required
+    }
+}
+
 /// Something the policy does not allow, as the user reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Forbidden {
@@ -322,6 +352,31 @@ pub enum Forbidden {
     SystemSsh,
     #[error("Your organisation installs updates of this program.")]
     Updates,
+    /// A login read from or saved in the keychain (#176).
+    #[error(
+        "your organisation requires the vault, and it is off: turn it on in the app \
+         (Preferences, Security) to use saved logins and to save any"
+    )]
+    LoginsInKeychain,
+    /// The same, while the policy could not be read yet.
+    #[error(
+        "the policy of this computer could not be read yet, and it may require the vault: until \
+         it is read, saved logins are used from the vault only, and it is off"
+    )]
+    LoginsInKeychainForNow,
+}
+
+impl Forbidden {
+    /// Why the vault is not turned off, where this is why it is needed.
+    pub(crate) fn vault_stays_on(self) -> &'static str {
+        match self {
+            Self::LoginsInKeychainForNow => {
+                "the policy of this computer could not be read yet, and it may require the vault: \
+                 try again in a moment"
+            }
+            _ => "your organisation requires the vault, so it stays on",
+        }
+    }
 }
 
 impl Policy {
@@ -347,6 +402,64 @@ impl Policy {
             rule => Ok(UpdatePermit {
                 required: rule == Some(Rule::Required),
             }),
+        }
+    }
+
+    /// Asked by what opens a session ([`crate::session`]) and by what starts
+    /// a job ([`crate::job::start`]).
+    pub(crate) fn session_logs(&self) -> SessionLogs {
+        SessionLogs {
+            required: self.rule(Setting::SessionLogs) == Some(Rule::Required),
+        }
+    }
+
+    /// Where this user's logs go if the policy says where: a folder of their
+    /// own in the one it names, as what is logged is for its user alone.
+    pub(crate) fn log_root(&self) -> Option<PathBuf> {
+        match self.rule(Setting::LogFolder) {
+            Some(Rule::Set(folder)) => Some(Path::new(&folder).join(user_folder())),
+            _ => None,
+        }
+    }
+
+    /// Asked by whatever reads a login from the keychain or saves one there
+    /// ([`crate::credentials::ActiveStore`], the headless binary). Moving them
+    /// between the keychain and the vault needs no permit.
+    pub fn logins_in_keychain(&self) -> Result<LoginsInKeychain, Forbidden> {
+        match (self.rule(Setting::Vault), &self.state) {
+            (None, _) => Ok(LoginsInKeychain(())),
+            (Some(_), State::KeptAway { kept: false, .. }) => {
+                Err(Forbidden::LoginsInKeychainForNow)
+            }
+            (Some(_), _) => Err(Forbidden::LoginsInKeychain),
+        }
+    }
+
+    /// After how many minutes without input the vault locks (0: never), where
+    /// the user chose `chosen`: the policy's, unless theirs are fewer.
+    pub(crate) fn vault_lock_minutes(&self, chosen: u32) -> u32 {
+        match self.vault_locks_within() {
+            Some(most) if chosen == 0 || chosen > most => most,
+            _ => chosen,
+        }
+    }
+
+    fn vault_locks_within(&self) -> Option<u32> {
+        let rule = self.rule(Setting::VaultLockMinutes)?;
+        rule.value()?.parse().ok()
+    }
+
+    /// Whether the vault locks with the computer, where the user chose
+    /// `chosen`.
+    pub(crate) fn vault_locks_with_computer(&self, chosen: bool) -> bool {
+        chosen || self.rule(Setting::VaultLockWithComputer).is_some()
+    }
+
+    /// The syslog server the policy names.
+    pub(crate) fn log_syslog(&self) -> Option<SyslogAddress> {
+        match self.rule(Setting::LogSyslog) {
+            Some(Rule::Set(address)) => address.parse().ok(),
+            _ => None,
         }
     }
 }

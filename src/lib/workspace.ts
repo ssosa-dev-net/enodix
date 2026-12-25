@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
-import { lostWords, mayGo, type LostComments } from "./lostComments.svelte";
+import { keptComments, mayGo, type LostComments } from "./lostComments.svelte";
 import type { WorkspaceRoot } from "./madeFor";
 
 export interface CustomField {
@@ -330,6 +330,9 @@ export interface EffectiveSettings {
   port: Effective<number> | null;
   credential_profile: Effective<string> | null;
   jump_host: Effective<string> | null;
+  /** Where the jump host that would apply is set, when it cannot be read
+   * (#620): `jump_host` is then null, and nothing connects. */
+  unusable_jump_host: Origin | null;
   legacy_crypto: Effective<boolean>;
   /** Off by default. */
   agent_forwarding: Effective<boolean>;
@@ -400,6 +403,10 @@ export interface EffectiveSettings {
   proxy_login: Effective<string> | null;
   /** `null`: none, or a nearer `proxy` counts. */
   proxy_command: Effective<string> | null;
+  /** Where the proxy (or proxy command) that would apply is set, when it
+   * cannot be read (#620): both are then null, and nothing connects
+   * unless a jump host is reached first. */
+  unusable_proxy: Origin | null;
   platform: Effective<string> | null;
   web_links: Effective<WebLink>[];
   forwards: Effective<ForwardSetting>[];
@@ -1171,8 +1178,7 @@ async function editing<T>(
       if (changedOnDisk)
         throw new ChangedOnDisk(changedOnDisk.why, changedOnDisk.now);
       if (!lost) throw refused;
-      if (!(await mayGo(lost)))
-        throw `Nothing was saved: the change would remove ${lostWords(lost)}.`;
+      if (!(await mayGo(lost))) throw keptComments(lost);
       await invoke("comments_let_go", {
         workspace: args.workspace,
         lost,
@@ -1586,28 +1592,33 @@ export function readSessions(tool: string, path: string) {
   return invoke<number>("session_import_read", { tool, path });
 }
 
-/** What importing the sessions read last into `target` would do. */
+/** What importing the sessions of `tool` read last into `target` would do. */
 export function previewSessions(
   workspace: WorkspaceRoot,
+  tool: string,
   target: string,
   profiles: ProfileChoice[],
 ) {
   return invoke<SessionPreview>("session_import_preview", {
     workspace,
+    tool,
     target,
     profiles,
   });
 }
 
-/** Imports the sessions read last; existing hosts only if in `replace`. */
+/** Imports the sessions of `tool` read last; existing hosts only if in
+ * `replace`. */
 export function importSessions(
   workspace: WorkspaceRoot,
+  tool: string,
   target: string,
   profiles: ProfileChoice[],
   replace: string[],
 ) {
   return invoke<Edited<ImportReport>>("session_import_run", {
     workspace,
+    tool,
     target,
     profiles,
     replace,

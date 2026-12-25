@@ -357,6 +357,11 @@ pub fn rsa_client_key() -> PathBuf {
     core_folder().join("tests/fixtures/keys/rsa_client")
 }
 
+/// An RSA client key as [`rsa_client_key`], which no server accepts.
+pub fn rsa_stranger_key() -> PathBuf {
+    core_folder().join("tests/fixtures/keys/rsa_stranger")
+}
+
 /// A DSA host key (OpenSSH format, no passphrase), for servers restricted
 /// to `ssh-dss`. A throwaway test key.
 pub fn dsa_host_key() -> PathBuf {
@@ -538,6 +543,8 @@ pub struct ServerQuirks {
     /// logins started, over all connections.
     password_attempts: AtomicUsize,
     interactive_attempts: AtomicUsize,
+    /// Passwords that arrived ([`Self::passwords_sent`]).
+    passwords_sent: AtomicUsize,
     /// The password method refuses everyone
     /// ([`Self::refuse_password_method`]).
     refuse_password_method: AtomicBool,
@@ -603,6 +610,13 @@ impl ServerQuirks {
     /// How many times a client tried the password method.
     pub fn password_attempts(&self) -> usize {
         self.password_attempts.load(Ordering::SeqCst)
+    }
+
+    /// How many passwords came by the password method, whatever the server
+    /// then did: those it hung up on at [`Stage::Login`] or has yet to answer
+    /// count too.
+    pub fn passwords_sent(&self) -> usize {
+        self.passwords_sent.load(Ordering::SeqCst)
     }
 
     /// From now on, the password method refuses everyone, as once a
@@ -883,6 +897,15 @@ impl TestSshServer {
         let received = self.received.lock().unwrap();
         let last = received.last()?.lock().unwrap();
         algorithms::parse_offer(&last)
+    }
+
+    /// What each client to connect so far offered, oldest first.
+    pub fn client_offers(&self) -> Vec<algorithms::Offer> {
+        let received = self.received.lock().unwrap();
+        received
+            .iter()
+            .filter_map(|bytes| algorithms::parse_offer(&bytes.lock().unwrap()))
+            .collect()
     }
 
     /// The Ed25519 client key the server accepts for [`USERNAME`].
@@ -2898,6 +2921,7 @@ impl Handler for ScriptedShell {
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.quirks.passwords_sent.fetch_add(1, Ordering::SeqCst);
         self.quirks.at(Stage::Login).await?;
         self.quirks.password_attempts.fetch_add(1, Ordering::SeqCst);
         if user == STALLING_USERNAME {

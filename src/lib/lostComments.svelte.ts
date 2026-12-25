@@ -19,12 +19,17 @@ export const lostComments = $state<{
 /** The questions asked so far: each waits for the answer to the last. */
 let asked: Promise<unknown> = Promise.resolve();
 
+/** How many questions there were so far. */
+let count = 0;
+export const commentQuestions = () => count;
+
 /** How often a workspace was left: its questions are not asked any more. */
 let left = 0;
 
 /** Asks whether the comments `lost` may go. */
 export function mayGo(lost: LostComments[]): Promise<boolean> {
   const leftThen = left;
+  count += 1;
   const answered = asked.then(() => {
     if (left !== leftThen) return false;
     return new Promise<boolean>((resolve) => {
@@ -46,6 +51,19 @@ export function mayGo(lost: LostComments[]): Promise<boolean> {
 export function letNoneGo() {
   left += 1;
   lostComments.current?.answer(false);
+}
+
+/** Why an edit was not made: `lost` may not go. */
+export function keptComments(lost: LostComments[]): string {
+  return `Nothing was saved: the change would remove ${lostWords(lost)}.`;
+}
+
+/** Why a form was not saved, for the line under it: `why` alone where it
+ * says so itself (`keptComments`, and some of the core's reasons). */
+export function notSaved(why: string): string {
+  return /\bnothing was saved\b/i.test(why)
+    ? why.charAt(0).toUpperCase() + why.slice(1)
+    : `Not saved: ${why}`;
 }
 
 /** `lost` in words: `a comment from r1.yaml`, `3 comments from 2 files`. */

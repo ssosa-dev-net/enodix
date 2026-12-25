@@ -5,6 +5,7 @@
   // leaves as it is.
   import { onMount } from "svelte";
   import { lostWords, type LostComments } from "./lostComments.svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     lost: LostComments[];
@@ -18,28 +19,13 @@
 
   const one = $derived(lost.length === 1 && lost[0].comments.length === 1);
 
-  // Enter by reflex keeps the comments. The focus goes back to what had it.
-  onMount(() => {
-    const before = document.activeElement;
-    cancel.focus();
-    return () => {
-      if (before instanceof HTMLElement) before.focus();
-    };
-  });
-
-  // Caught before the dialog below sees it, which would close too.
-  function onkeydowncapture(event: KeyboardEvent) {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    oncancel();
-  }
+  // Enter by reflex keeps the comments.
+  onMount(() => cancel.focus());
 </script>
-
-<svelte:window {onkeydowncapture} />
 
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="lost-comments-title"
@@ -84,7 +70,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 50;
     display: grid;
     place-items: center;
     padding: var(--space-6);

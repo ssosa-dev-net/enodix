@@ -329,14 +329,27 @@ through a production jump host is left for its own button too.
 
 Only sessions to hosts of the workspace, shells on your computer and the host
 editor, snippets, preferences and similar tabs are kept; a quick connection
-is not (it holds a password you typed), and nor are session windows. A host
+is not (it holds a password you typed). A host
 you deleted meanwhile is left out and the app says so. A layout with no tab
 never replaces the one the last run left, so closing every tab on purpose
 does not stop the next start from offering the old one.
 
+[Session windows](#a-terminal-in-its-own-window) are kept too, each with its
+tabs, panes and sizes and where it was on the screen, and the card says how
+many there are. They come back with the main window, every tab closed under
+the same rules: each window has its own **Connect all**, which
+connects that window's hosts and leaves the production ones to their own
+buttons. A window comes back maximized if it was, and one that was on a
+screen you no longer have opens on a screen you do. A Files tab or a
+duplicate of a session in a session window is not kept. A closed tab of a
+session window cannot be moved or docked back until you connect it.
+
 To keep a layout for good, press Ctrl+K and choose **Save layout as…**, give it
 a name (say "Core routers"), and later choose **Open layout: Core routers**.
-Opening one replaces the tabs, so close the open sessions first. It asks before
+A layout saved this way has its session windows too.
+Opening one replaces the tabs, so close the open sessions first. A session
+window with a session or a Files tab stays open beside those of the layout;
+one with nothing but closed tabs goes. It asks before
 it closes a host or snippet editor with unsaved changes, or a Files tab with
 unsaved text or a transfer running or waiting; **Cancel** keeps your tabs as
 they are. **Delete layout** forgets it.
@@ -675,7 +688,8 @@ removing the BGP process, `no router bgp` with its AS number or without.
 Each built-in platform adds its own: on IOS `erase` with anything after
 it (`erase flash:`, `erase /all nvram:`), `format`, `configure replace`,
 `factory-reset`, `install activate` and clearing every BGP session; on NX-OS `init system`, `install all`, `format`, `no feature bgp`; on EOS `zerotouch
-cancel` and `zerotouch disable` (both reload the switch); on Junos `request vmhost reboot`, `load factory-default`, `restart
+cancel` and `zerotouch disable` (both reload the switch); on IOS, NX-OS and
+EOS `switchport trunk allowed vlan` with a number or `none` after it; on Junos `request vmhost reboot`, `load factory-default`, `restart
 routing`; on SR Linux `tools platform chassis reboot`. A host whose
 platform is not a built-in one (no platform, or one your workspace
 defines) also gets every built-in platform's `erase`, `format`, `reload`
@@ -683,6 +697,13 @@ and `write` commands, such as `erase /all nvram:` and `erase flash:`,
 since those take a device down whatever it is. A workspace adds
 more for a platform with `guarded_commands` in its platform definitions
 (see [Inventory](inventory.md#platforms)); it cannot remove the app's.
+
+`switchport trunk allowed vlan 10` does not add VLAN 10 to a trunk: it
+replaces the whole list with it, and every other VLAN stops at once. The
+card says so. With `add`, `remove`, `except` or `all` the line asks nothing.
+A saved configuration holds this line for every trunk, so pasting one back
+asks too. It is caught from `sw tr al vl 10`; a shorter form that a device
+may take is not.
 
 A host's anti-idle text (`anti_idle_send`) that runs one of these commands
 is never typed, and never asked about: the session sends only a keepalive
@@ -833,6 +854,10 @@ Both are in **Preferences → Session logs**, and are per computer.
   workspace chose is not used until you say yes: Preferences shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
+- Your **organisation** can decide the folder with a [policy](policy.md#session-logs).
+  Preferences then shows it locked, and your logs are in a folder of your own
+  in it, named after your account. It comes before your own folder and a
+  workspace's. Logs you have already stay where they are.
 - **File name.** A template of text and fields in braces, with `.log` added.
   The fields are `{host}`, `{address}` (without the port), `{protocol}`,
   `{user}` (the device login), `{ticket}`, `{date}` (`2026-11-28`), `{time}`
@@ -893,9 +918,16 @@ up at <time>: <why>; <n> bytes of output waiting to be written were dropped,
 and nothing after them is in this log ---`. A log the disk had not finished
 writing when the session closed (it waits 3 seconds) is also listed under
 **Today** in the Jobs view, with its file (or its folder, if the file was not
-created yet), as a session log not closed; if the disk never answers, that file
-just stops. Turn the header and footer off for a host or a folder with the
+created yet), as a session log not closed; if the disk never answers, or only
+after you quit the app (which does not wait for it again), that file just stops.
+Turn the header and footer off for a host or a folder with the
 **Log header and footer** setting (`log_header`).
+
+Where your organisation [requires session logs](policy.md#session-logs), it is
+stricter: a session starts only if its log can be written. If the log folder
+cannot be, nothing is sent to the device and the tab says why. What you type
+before the log's file is there waits for it, and the session ends if there is
+no file after 10 seconds. A log that stops later does not end the session.
 
 A session that runs for days does not make one huge file. A log starts a new
 file at midnight (**Log: new file at midnight**, `log_rotate_daily`, on by
@@ -1113,7 +1145,9 @@ leaves out a proxy command's arguments and a text the app types, its hash too.
 
 No setting of a host turns these lines off. **Logging** and **Log what the app
 did** are about the session logs, and others who write the workspace can change
-them.
+them. Without a log folder that can be written a job runs all the same, unless
+your organisation [requires session logs](policy.md#session-logs): then it sends
+nothing until the line that says it started is written.
 
 The check reads the job runs where this computer keeps them and names what is
 wrong as `jobs/<workspace id>/<run>`:
@@ -1165,7 +1199,8 @@ for this once only.
 **Preferences → Session logs** has two places the session logs can go besides
 the log folder. Both are off until you set them, and are settings of this
 computer: a workspace cannot set or suggest one, as the copies hold what the
-logs hold, secrets a device shows included.
+logs hold, secrets a device shows included. Your organisation can decide the
+syslog server with a [policy](policy.md#session-logs); it is then on, and locked.
 
 **Copy logs to** is a folder, for example on a file server. When a session
 ends, its log (the raw one too) is copied there, and then its lines of the
@@ -1431,7 +1466,9 @@ A proxy that fails says so, naming the proxy: it could not be reached or
 refused the connection, refused the login, asked for a login and none is
 set, could not reach the device (with the proxy's reason), or answered as
 no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
-host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
+host's **Connect timeout**, as a device would. A proxy or proxy command that
+is set but [cannot be read](inventory.md#problems-in-files) keeps the host
+from being connected to: it is never reached directly instead. HTTPS proxies (TLS to the
 proxy) are not supported yet.
 
 ### Proxy commands
@@ -1512,6 +1549,13 @@ The command runs with no window, and ends with the session (or the Files
 tab, or the tunnel), when the connect timeout passes, and with everything it
 started. If it fails, the session says so with the start of what it wrote
 to its error output.
+
+In a script's tunnel, the command's exit status says whether the device ended
+the connection (0) or the command failed (any other, as `ssh -W` does when it
+loses its bastion): then the script sees a connection reset, so what it got
+does not look complete. A command that still runs two seconds after its output
+ended counts as not failed. Once the script has ended its side, a command that
+says nothing for a minute is ended, with a connection reset too.
 
 ## Port forwards
 
@@ -1853,7 +1897,8 @@ telnet connection is alive, which puts nothing in the file, but types no
 anti-idle text, answers no login question, and holds a [break](#break) as it
 holds what you type. If the connection drops, the transfer ends and the bar says
 so. If you close the session, the device is told to stop first, as its
-console line stays up behind the console server.
+console line stays up behind the console server, and what it held is not
+sent.
 
 ### ZMODEM
 
@@ -2244,5 +2289,7 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   names them; a device that names its address differently than it was asked
   has its connections refused. Remote forwards to a Unix socket and remote
   SOCKS (`ssh -R port` alone) are not supported.
+- X11 forwarding is not supported, and not planned for 1.0
+  ([Coming from another client](coming-from-another-client.md)).
 - Session windows have been checked on Windows; on Linux they are built but
   not yet tried on a desktop.

@@ -119,6 +119,11 @@ export function sessionEvents(channels: SessionChannels) {
     waiting(waiting: string | null) {
       channels.onState.onmessage({ state: "connecting", waiting });
     },
+    /** What each connection agreed on (`NegotiatedAlgorithms`), sent just
+     * before `connected`. */
+    algorithms(algorithms: unknown[]) {
+      channels.onAlgorithms.onmessage(algorithms);
+    },
     /** Where the backup on login stands (`LoginBackupOutcome`). */
     backup(outcome: unknown) {
       channels.onBackup.onmessage(outcome);

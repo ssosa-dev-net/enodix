@@ -28,7 +28,7 @@
 //! ([`WorkspaceWatcher`]) and calling [`Workspace::refresh`].
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -41,6 +41,7 @@ use serde_norway::{Mapping, Value};
 
 use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, Highlighter, ListedRule};
+use crate::import::netbox::{shared_ids, synced_as};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName};
 use crate::session::{
@@ -63,6 +64,7 @@ mod jobs;
 mod jumps;
 mod kind;
 mod made_for;
+mod misspelt;
 mod moves;
 mod no_replace;
 mod patterns;
@@ -89,10 +91,12 @@ pub use highlights::HIGHLIGHTS_FILE;
 pub(crate) use identity::read_workspace_id;
 pub use identity::{workspace_id_at, WORKSPACE_FILE};
 pub use jobs::{secret_answer_values, secret_answers, without_secret_answers, SavedJob, JOBS_FILE};
-pub use jumps::JumpChainError;
+pub use jumps::{JumpChainError, UnreadableWay};
 pub use kind::{folder_kind, FolderKind};
 pub use made_for::{MadeFor, NotItsWorkspace};
 pub use moves::{HostMove, Moved};
+use no_replace::rename_new;
+pub(crate) use no_replace::rename_open_new;
 pub use platforms::PLATFORMS_FILE;
 pub use reach::Unavailable;
 pub use roles::{Role, RoleIcon, RoleSource, NEUTRAL_ROLE_COLOR, ROLES_FILE};
@@ -1028,7 +1032,7 @@ impl Workspace {
         let mut problems = Vec::new();
         let id = identity::load_id(&root, &mut problems);
         let tree = load_folder(&root, name, String::new(), &mut problems);
-        problems.extend(crate::import::netbox::shared_ids(&tree));
+        problems.extend(shared_ids(&tree));
         let roles = load_roles(&root, &mut problems);
         let filters = load_filters(&root, &mut problems);
         let highlights = load_highlights(&root, &mut problems);
@@ -1996,7 +2000,9 @@ impl Workspace {
             let wanted = if now == shown {
                 clean_tags(tags)
             } else {
-                let stays = |tag: &&String| tags.contains(tag) || !shown.contains(tag);
+                let edited: HashSet<&String> = tags.iter().collect();
+                let shown: HashSet<&String> = shown.iter().collect();
+                let stays = |tag: &&String| edited.contains(tag) || !shown.contains(tag);
                 let added = tags.iter().filter(|tag| !shown.contains(tag));
                 let merged: Vec<String> = now.iter().filter(stays).chain(added).cloned().collect();
                 clean_tags(&merged)
@@ -2030,7 +2036,13 @@ impl Workspace {
                     how: "was changed",
                 });
             }
-            apply_settings(document, shown, edit, set_folder_key)
+            // What was shown comes from the window, which is not told that the
+            // proxy cannot be read (#620): the file says it.
+            let shown = Settings {
+                unusable_proxy: now.unusable_proxy,
+                ..shown.clone()
+            };
+            apply_settings(document, &shown, edit, set_folder_key)
         })
     }
 
@@ -2376,9 +2388,10 @@ impl Workspace {
     /// is read back rather than the document written trusted, so that what
     /// is in memory is what is on disk. Returns false, changing nothing,
     /// where a reload is needed instead: the file does not read as a host,
-    /// or the host's name changed (its place among its folder's hosts, and
+    /// the host's name changed (its place among its folder's hosts, and
     /// which of two names in two Unicode forms counts as the first, depend
-    /// on it).
+    /// on it), or the save may have changed the [`Self::problems`]: the file
+    /// has or had one, or the host is another device's of a sync (#624).
     fn take_in_written_host(&mut self, id: &HostId) -> bool {
         let (folder_path, file_name) = id.split();
         let Some(stem) = yaml_stem(file_name) else {
@@ -2387,7 +2400,13 @@ impl Workspace {
         let Ok(document) = read_mapping(&self.root.join(id.as_str())) else {
             return false;
         };
-        // A forward left out is a problem to show: a reload says it.
+        if self.problems.iter().any(|known| known.file == id.as_str()) {
+            return false;
+        }
+        // A key misspelt or a forward left out is a problem to show.
+        if !misspelt::in_host(&document).is_empty() {
+            return false;
+        }
         let Ok((fresh, dropped)) = host_from_document(id.clone(), stem, document) else {
             return false;
         };
@@ -2406,7 +2425,13 @@ impl Workspace {
             return false;
         };
         match folder.hosts.get_mut(index) {
-            Some(slot) if slot.id == *id && slot.name == fresh.name => *slot = fresh,
+            Some(slot)
+                if slot.id == *id
+                    && slot.name == fresh.name
+                    && synced_as(slot) == synced_as(&fresh) =>
+            {
+                *slot = fresh;
+            }
             _ => return false,
         }
         let roles = &self.roles;
@@ -2861,9 +2886,12 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
         write_tags(&mut document, tags, set_key);
     }
 
+    let pair = |field: &CustomField| (field.key.clone(), field.value.clone());
+    let shown: HashSet<(String, String)> = current.custom.iter().map(pair).collect();
+    let mut keys = HashSet::new();
     let mut custom: Vec<CustomField> = Vec::new();
     for field in &edit.custom {
-        let field = if current.custom.contains(field) {
+        let field = if shown.contains(&pair(field)) {
             field.clone()
         } else {
             CustomField::new(field.key.trim(), field.value.trim())
@@ -2876,7 +2904,7 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
                 "a custom field has a value but no name".into(),
             ));
         }
-        if custom.iter().any(|seen| seen.key == field.key) {
+        if !keys.insert(field.key.clone()) {
             return Err(EditError::Invalid(format!(
                 "custom field `{}` appears twice",
                 field.key
@@ -2889,16 +2917,13 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
             document.shift_remove(CUSTOM);
         } else {
             let old = current.document.get(CUSTOM).and_then(Value::as_mapping);
+            // By its text: a name written as a number is one too.
+            let old = first_by_text(old.into_iter().flatten(), |(key, _)| key);
             let mapping = custom
                 .into_iter()
                 .map(|field| {
-                    // By its text: a name written as a number is one too.
-                    let entry = old
-                        .into_iter()
-                        .flatten()
-                        .find(|(key, _)| scalar_text(key).as_ref() == Some(&field.key));
-                    let unchanged = current.custom.contains(&field);
-                    match entry {
+                    let unchanged = shown.contains(&pair(&field));
+                    match old.get(&field.key).copied() {
                         Some((key, value)) if unchanged => (key.clone(), value.clone()),
                         Some((key, _)) => (key.clone(), field.value.into()),
                         None => (field.key.into(), field.value.into()),
@@ -2914,14 +2939,27 @@ fn updated_document(current: &Host, edit: &Host) -> Result<Mapping, EditError> {
 
 /// Trimmed tags without blanks or repeats.
 fn clean_tags(tags: &[String]) -> Vec<String> {
-    let mut clean: Vec<String> = Vec::new();
-    for tag in tags {
-        let tag = tag.trim();
-        if !tag.is_empty() && !clean.iter().any(|seen| seen == tag) {
-            clean.push(tag.to_string());
+    let mut seen = HashSet::new();
+    tags.iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `entries` by the text of what `value` gives of each, the first of those
+/// that have the same; one that is no text is left out.
+fn first_by_text<'a, T: Copy>(
+    entries: impl Iterator<Item = T>,
+    value: impl Fn(T) -> &'a Value,
+) -> HashMap<String, T> {
+    let mut by_text = HashMap::new();
+    for entry in entries {
+        if let Some(text) = scalar_text(value(entry)) {
+            by_text.entry(text).or_insert(entry);
         }
     }
-    clean
+    by_text
 }
 
 /// Writes `tags`, or removes the key if there are none. A tag that was there
@@ -2931,14 +2969,12 @@ fn write_tags(document: &mut Mapping, tags: Vec<String>, set: fn(&mut Mapping, &
         document.shift_remove(TAGS);
     } else {
         let old = document.get(TAGS).and_then(Value::as_sequence);
+        let old = first_by_text(old.into_iter().flatten(), |item| item);
         let list = tags
             .into_iter()
-            .map(|tag| {
-                old.into_iter()
-                    .flatten()
-                    .find(|item| scalar_text(item).as_ref() == Some(&tag))
-                    .cloned()
-                    .unwrap_or_else(|| tag.into())
+            .map(|tag| match old.get(&tag) {
+                Some(&item) => item.clone(),
+                None => tag.into(),
             })
             .collect();
         set(document, TAGS, Value::Sequence(list));
@@ -3045,7 +3081,7 @@ fn put_text(root: &Path, file: &str, text: &str, put: Put) -> Result<(), EditErr
     fs::write(&temporary, text)
         .and_then(|()| match put {
             Put::Replace => fs::rename(&temporary, &path),
-            Put::New => no_replace::rename_new(&temporary, &path),
+            Put::New => rename_new(&temporary, &path),
         })
         .map_err(|error| {
             let _ = fs::remove_file(&temporary);
@@ -3298,6 +3334,9 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
             // Reserved for workspace-wide definitions.
         } else if let Some(stem) = yaml_stem(&entry_name) {
             match read_mapping(&entry.path()).and_then(|document| {
+                for message in misspelt::in_host(&document) {
+                    problems.push(problem(&entry_path, message));
+                }
                 host_from_document(HostId::new(entry_path.clone()), stem, document)
             }) {
                 Ok((host, dropped)) => {
@@ -3322,19 +3361,32 @@ fn load_folder(dir: &Path, name: String, path: String, problems: &mut Vec<Proble
 /// Reads the folder settings file at `path` into `folder`; returns what is
 /// wrong with it. Each key counts by itself: one that cannot be used is
 /// left out alone (#514). A file that cannot be read at all may have said
-/// anything, so the hosts below count as production.
+/// anything, so the hosts below count as production, and are not connected
+/// to where it may name a jump host or a proxy (#620).
 fn read_folder_file(path: &Path, folder: &mut Folder) -> Vec<String> {
-    let document = match read_mapping(path) {
+    let text = read_file_text(path);
+    let document = match text
+        .as_deref()
+        .map_err(Clone::clone)
+        .and_then(parse_mapping)
+    {
         Ok(document) => document,
         Err(message) => {
-            folder.settings.unusable_environment = true;
-            return vec![format!(
+            let settings = &mut folder.settings;
+            settings.unusable_environment = true;
+            (settings.unusable_jump_host, settings.unusable_proxy) =
+                settings::may_set_a_way(text.as_deref().ok());
+            let mut said = format!(
                 "{message}; none of its settings count, and {}",
                 settings::COUNTS_AS_PRODUCTION
-            )];
+            );
+            if settings.unusable_jump_host || settings.unusable_proxy {
+                said = format!("{said}; {}", settings::MAY_REFUSE_BELOW);
+            }
+            return vec![said];
         }
     };
-    let mut problems = Vec::new();
+    let mut problems = misspelt::in_folder(&document);
     folder.description = optional_text(&document, DESCRIPTION).unwrap_or_else(|message| {
         problems.push(settings::left_out(&message));
         None
@@ -3417,11 +3469,15 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Reads a YAML file whose top level must be a mapping (see
 /// [`parse_mapping`]).
 fn read_mapping(path: &Path) -> Result<Mapping, String> {
-    let text = read_text(path).map_err(|error| match error.kind() {
+    parse_mapping(&read_file_text(path)?)
+}
+
+/// [`read_text`], its error in the words of a [`Problem`].
+fn read_file_text(path: &Path) -> Result<String, String> {
+    read_text(path).map_err(|error| match error.kind() {
         io::ErrorKind::FileTooLarge => error.to_string(),
         _ => format!("cannot read file: {error}"),
-    })?;
-    parse_mapping(&text)
+    })
 }
 
 /// The text of a workspace file. One above [`MAX_FILE_BYTES`] fails with

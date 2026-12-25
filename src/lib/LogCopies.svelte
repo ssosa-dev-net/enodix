@@ -1,8 +1,10 @@
 <script lang="ts">
   // Where else session logs go (#154), in the Preferences view's session
-  // log section: a folder and a syslog server, both of this computer. The
-  // core copies; this shows how that goes.
+  // log section: a folder and a syslog server, both of this computer; the
+  // organisation's policy may name the server (#176), which is then locked.
+  // The core copies; this shows how that goes.
   import { logCopyStatus, type LogSettings } from "./logs";
+  import { heldPreference, heldText } from "./policy.svelte";
   import {
     changePreferences,
     preferences,
@@ -17,6 +19,8 @@
   }: { settings: LogSettings | null; reload: () => Promise<void> } = $props();
 
   const current = $derived(preferences.current);
+  const heldServer = $derived(heldPreference("logSyslog"));
+  const server = $derived(heldText("logSyslog") ?? current.logSyslog);
   let refused = $state<string | null>(null);
 
   async function save(changes: Partial<Preferences>) {
@@ -36,7 +40,7 @@
   // again: the settings are read from the workspace, which can be on a share
   // that does not answer.
   const REFRESH = 3000;
-  const copying = $derived(!!current.logCopyFolder || !!current.logSyslog);
+  const copying = $derived(!!current.logCopyFolder || !!server);
   let copies = $derived(settings?.copies ?? null);
   $effect(() => {
     if (!copying) return;
@@ -82,15 +86,24 @@
       type="text"
       name="preference-log-syslog"
       placeholder="tls://logs.example.com:6514"
-      value={current.logSyslog}
+      value={server}
+      disabled={heldServer !== null}
+      aria-describedby={heldServer ? "held-log-syslog" : undefined}
       title="Each line of a log is sent there as it is written. tls://, tcp:// or udp://, a host, and a port if it is not the usual one."
       onchange={(event) =>
         void save({ logSyslog: event.currentTarget.value.trim() })}
     />
+    {#if heldServer}
+      <span></span>
+      <p class="hint" id="held-log-syslog" data-held={heldServer.setting}>
+        {heldServer.note}
+      </p>
+    {/if}
   </div>
   <p class="hint">
-    Copies hold what the logs hold, secrets a device shows included. Only you
-    choose where they go: a workspace cannot.
+    Copies hold what the logs hold, secrets a device shows included. {heldServer
+      ? "Your organisation chooses the server and you the folder"
+      : "Only you choose where they go"}: a workspace cannot.
   </p>
   {#if refused}
     <p class="problem" role="alert" data-log-copy-refused>{refused}.</p>

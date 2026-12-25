@@ -3,6 +3,7 @@
   // core found no host files and no workspace file in it, and opening it
   // writes _workspace.yaml there. Nothing is written before the answer.
   import { onMount } from "svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     /** The folder, as it was chosen or typed. */
@@ -17,20 +18,11 @@
 
   // A folder chosen by mistake is the likely case: Enter by reflex cancels.
   onMount(() => cancel.focus());
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
 </script>
-
-<svelte:window {onkeydown} />
 
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-folder-title"
@@ -68,7 +60,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobStep, JobTarget, ProfileLogin, ScriptRun,
-    SentFile, SCRIPT_OUTPUT,
+    FetchedFile, HostState, JobEvent, JobPlan, JobRecorded, JobStep, JobTarget, ProfileLogin,
+    ScriptRun, SentFile, SCRIPT_OUTPUT,
 };
 use crate::activity::run_text;
 use crate::configs::{GitOutcome, SaveOutcome};
@@ -305,6 +305,12 @@ pub struct RunHost {
     /// run (#153).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_digest: Option<String>,
+    /// What the user has to know of the logins to it and to its jump hosts,
+    /// though they worked (#497): [`HostResult::login_warnings`].
+    ///
+    /// [`HostResult::login_warnings`]: super::HostResult::login_warnings
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub login_warnings: Vec<String>,
 }
 
 /// A host pre-flight skipped, and why.
@@ -727,6 +733,7 @@ impl RunStore {
             started: None,
             ended: None,
             sent_digest: None,
+            login_warnings: Vec::new(),
         };
         let missing = !plan.missing_variables.is_empty();
         let (hosts, targets) = match &plan.step {
@@ -1253,6 +1260,12 @@ impl RunRecorder {
         &self.run
     }
 
+    /// For [`super::JobOptions::recorded`]: that the run was handed in to the
+    /// record beside the logs; `None` if this store tells no record.
+    pub fn recorded(&self) -> Option<JobRecorded> {
+        Some(JobRecorded(self.chain.as_ref()?.handed_in()))
+    }
+
     /// Keeps `reason` as why the run was cancelled, if it ends with a host
     /// cancelled (a job that finished meanwhile keeps none). Written with
     /// the end.
@@ -1308,8 +1321,8 @@ impl RunRecorder {
                 self.unsaved = true;
                 self.save_now_and_then()
             }
-            // Progress is live only.
-            JobEvent::Progress { .. } => self.save_now_and_then(),
+            // Both are live only.
+            JobEvent::Progress { .. } | JobEvent::WaitsFor { .. } => self.save_now_and_then(),
             JobEvent::Output { host, text } => {
                 let Some(entry) = self.run.host(host) else {
                     return Ok(());
@@ -1345,6 +1358,7 @@ impl RunRecorder {
                     entry.exit_status = result.exit_status;
                     entry.bytes = result.bytes;
                     entry.fetched.clone_from(&result.fetched);
+                    entry.login_warnings.clone_from(&result.login_warnings);
                     if result.facts.is_some() {
                         self.run.facts.clone_from(&result.facts);
                     }

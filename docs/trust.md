@@ -28,7 +28,10 @@ name](#the-move-from-the-former-name).
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
   session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server you set for copies of the session logs.
+  syslog server that you, or your organisation's
+  [policy](guide/policy.md), set for copies of the session logs.
+  `enodix-cli run` and `enodix-cli backup`, one of which a schedule runs,
+  connect to that server too.
   A local shell is a program the app starts as you, in a pseudo terminal:
   it can do whatever you type, and nothing it does is seen or limited by
   the app. The app gives it only the workspace folder and the headless
@@ -274,6 +277,9 @@ those. If the app stops between writing the file and deleting the entries
 (a crash, a power cut), the copies left in Credential Manager are deleted
 the next time you unlock the vault. If turning it on fails, everything is as
 it was, at the next start too.
+Where an [administrator's policy](guide/policy.md#the-vault) requires the vault,
+the logins in Credential Manager are not used while it is off, only listed. The
+policy never sees or sets a master password.
 While that file exists the vault is the only store; turning the vault off
 moves everything back (an entry too large for Credential Manager, which
 holds 2,560 bytes per entry, is named before anything is moved).
@@ -414,7 +420,8 @@ a share that does not answer.
   spent asleep counts. It also locks when the computer locks or goes to
   sleep (**Lock when the computer locks or sleeps**, on as it starts:
   locking costs only typing the master password again, and a locked or
-  sleeping computer is one you have walked away from). Locking wipes the key and every profile and secret
+  sleeping computer is one you have walked away from). An unlock still
+  running when the vault is locked is refused, so it stays locked. Locking wipes the key and every profile and secret
   read from the vault from memory (overwritten, not only let go), forgets
   the key passphrases you let the app remember until it closes, and drops
   the copies of passwords the app keeps to log in again later: those
@@ -637,7 +644,8 @@ list of known workspaces, saved tab layouts and the Python environment's setting
 folder the app makes in it is 0700. `enodix-cli` makes the data folder
 yours alone too when it uses it. Session logs in a folder you chose in
 Preferences are created 0600 too, in folders 0700; the folder itself is
-yours and left as it is. The git repository config backups can be
+yours and left as it is. So are those in the folder of your own that the app
+makes where your [organisation](guide/policy.md#session-logs) says logs go. The git repository config backups can be
 committed to, in a folder you chose, follows your umask, as any repository
 you make does: the app writes its files and git its own with the system's
 default permissions.
@@ -667,8 +675,8 @@ readable by anyone who can read your files:
 | ----------------------------------------- | ----------------------------------------------------- | --------------------------------------- |
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
-| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences | No                          |
-| The record of the session logs (names of hosts and logs, sizes, hashes) | `integrity` in the log folder    | No, and not signed                      |
+| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences or your organisation set | No |
+| The record of the session logs, and of what was sent outside them: job runs, steps, confirmed pastes, scripts, approvals (names and addresses of hosts, names of logs, jobs, snippets, scripts and operators, what each approval covers, sizes, hashes, digests) | `integrity` in the log folder    | No, and not signed                      |
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
@@ -712,7 +720,10 @@ shows more only to someone who kept the hash of its last line, or a copy
 of the chain, where that person could not change it, and the lines after that
 one are theirs to judge: the check names what they say of the older logs
 ([Checking that the logs were not changed](guide/sessions.md#checking-that-the-logs-were-not-changed)).
-Job results and config backups have no such chain.
+The same chain has the starts and ends of job runs, with the hashes of the files
+kept of them, and the check compares those too
+([Job runs, pastes and approvals in the record](guide/sessions.md#job-runs-pastes-and-approvals-in-the-record)).
+The versions in the config history have no such chain.
 
 Job results stay until you delete them. **Delete job runs after** in
 Preferences deletes old ones by age
@@ -1095,7 +1106,7 @@ with other text, at most 1024 bytes at once).
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
-| Copies of the session logs             | The app, while you have a **Syslog server** set in Preferences, as the logs are written; into a folder you set, as each session ends | The syslog server you typed (TLS, TCP or UDP), or the folder, which can be on a file server |
+| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while a **Syslog server** is set in Preferences or by your organisation's policy, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | That syslog server (TLS, TCP or UDP), or the folder, which can be on a file server |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -1108,9 +1119,18 @@ every connection it carries.
 
 ### Copies of the session logs
 
-Off until you set a folder or a syslog server in Preferences → Session logs.
-Only you can, on this computer: neither a workspace nor a job can name one.
-What goes there is what the logs hold, secrets a device shows included.
+Off until you set a folder or a syslog server in Preferences → Session logs, or
+an administrator of this computer names a server in its
+[policy](guide/policy.md#the-settings) (`log_syslog`), which Preferences then
+shows. Neither a workspace nor a job can name one.
+What goes there is what the logs hold, secrets a device shows included, and the
+lines of their record. Those tell of job runs, a snippet's steps, pastes you
+confirmed, what scripts sent and approvals, also for a host whose **Logging** is
+off: who did what on which hosts, by name and address, with digests, and never
+output, a line that was sent or a secret. `enodix-cli run` and
+`enodix-cli backup` write such lines as well, to the same server and folder, and
+copy into the folder every ended log of the record that is not there yet. A
+schedule runs one of them, so it does both with the app closed too.
 
 - Over `tls://` the server must show a certificate for the name you typed,
   signed by an authority this computer trusts; there is no way to accept
@@ -2100,7 +2120,9 @@ taken as its first and use the logins without asking.
 - It never uploads your inventory, your logins, session output or
   configs. Device output leaves the computer only if you copy it, a
   script of yours sends it, or you set a folder on a file server or a syslog
-  server for copies of the session logs.
+  server for copies of the session logs, or your organisation's policy names
+  such a server or folder. The names and addresses of the hosts you work on go
+  there with them, in the lines of their record.
 - It opens no port reachable from the network unless you start the TFTP,
   SFTP or FTP server, and then only that server: the TFTP server's port on the
   address you chose and, for each transfer, a port the system picks on the

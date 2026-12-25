@@ -181,8 +181,13 @@ pub struct ExportedHost {
     /// broken, and for a host not reached over SSH (only SSH is tunnelled).
     pub jump_hosts: Vec<ExportedJumpHost>,
     /// Why the jump hosts of an SSH host cannot be worked out, if they
-    /// cannot.
+    /// cannot; for a telnet or raw host, `way_error` alone.
     pub jump_chain_error: Option<String>,
+    /// Why nothing may connect to the host over the network, if its jump
+    /// host or its proxy is set but cannot be read (#620). A script must
+    /// not use `address` then: that would go around what is set. `None`
+    /// otherwise, and for a serial host.
+    pub way_error: Option<String>,
     /// The proxy its first hop (its first jump host, else itself) is
     /// reached through (#127), as the setting writes it, never with a
     /// login; a proxy command as `command ` and the command. `None` when
@@ -459,8 +464,13 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         .rsplit_once('/')
         .map_or("", |(folder, _)| folder)
         .to_owned();
-    let (jump_hosts, jump_chain_error) = if resolved.settings.protocol.value != Protocol::Ssh {
-        (Vec::new(), None)
+    let protocol = resolved.settings.protocol.value;
+    let way_error = (protocol != Protocol::Serial)
+        .then(|| workspace.unreadable_way(resolved))
+        .flatten()
+        .map(|error| error.to_string());
+    let (jump_hosts, jump_chain_error) = if protocol != Protocol::Ssh {
+        (Vec::new(), way_error.clone())
     } else {
         match workspace.jump_chain(resolved) {
             Ok(chain) => (chain.iter().map(exported_jump_host).collect(), None),
@@ -501,7 +511,8 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         settings: exported_settings(resolved),
         jump_hosts,
         jump_chain_error,
-        proxy: (resolved.settings.protocol.value != Protocol::Serial)
+        way_error,
+        proxy: (protocol != Protocol::Serial)
             .then(|| workspace.first_hop(resolved).proxy_route())
             .flatten()
             .map(|proxy| proxy.to_string()),

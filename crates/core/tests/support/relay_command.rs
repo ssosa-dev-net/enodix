@@ -4,7 +4,7 @@
 //! a real program the core starts.
 //!
 //! ```text
-//! enodix-test-relay [--pid-file FILE] [--args-file FILE] [--cwd-file FILE] [--note TEXT] [--fail CODE] [--linger] HOST PORT
+//! enodix-test-relay [--pid-file FILE] [--args-file FILE] [--cwd-file FILE] [--note TEXT] [--fail CODE] [--end CODE] [--linger] HOST PORT
 //! ```
 //!
 //! - `--pid-file`: writes its process id there first (so a test can tell
@@ -15,6 +15,8 @@
 //!   what `%h` or `%r` became).
 //! - `--fail`: writes a line to its standard error and ends with `CODE`,
 //!   connecting nowhere.
+//! - `--end`: once the connection ended, writes a line to its standard
+//!   error and ends with `CODE`, as `ssh -W` does when it lost its server.
 //! - `--linger`: once the connection ended, waits a minute instead of
 //!   ending (so that only being ended by the app ends it soon).
 //!
@@ -31,6 +33,7 @@ fn main() {
     let mut args_file = None;
     let mut cwd_file = None;
     let mut fail = None;
+    let mut end = None;
     let mut linger = false;
     let mut rest = Vec::new();
     while let Some(arg) = args.next() {
@@ -39,6 +42,7 @@ fn main() {
             "--args-file" => args_file = args.next(),
             "--cwd-file" => cwd_file = args.next(),
             "--fail" => fail = args.next().and_then(|code| code.parse::<i32>().ok()),
+            "--end" => end = args.next().and_then(|code| code.parse::<i32>().ok()),
             "--linger" => linger = true,
             // Only kept in the arguments file (`%h` there, say).
             "--note" => {
@@ -104,6 +108,10 @@ fn main() {
         }
     }
     drop(stdout);
+    if let Some(code) = end {
+        eprintln!("relay: connection closed by remote host");
+        std::process::exit(code);
+    }
     if linger {
         std::thread::sleep(Duration::from_secs(60));
     }

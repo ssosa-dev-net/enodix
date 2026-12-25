@@ -11,6 +11,7 @@
     type TransferAction,
   } from "./modem";
   import { sizeText } from "./files";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     direction: "send" | "receive";
@@ -47,7 +48,7 @@
       : receiveTo !== null,
   );
 
-  onMount(() => first.focus());
+  onMount(() => focusUncovered(first));
 
   function changeProtocol() {
     // A file name chosen for XMODEM is no folder for YMODEM, and back.

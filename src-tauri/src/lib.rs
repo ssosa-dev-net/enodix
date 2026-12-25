@@ -18,10 +18,10 @@ use enodix_core::configs::{
 use enodix_core::credentials::{
     prepare_workspace, vault_file, vault_offer_file, vault_record_file, ActiveStore, AddressChange,
     AddressChanges, AgentAccess, AgentDecision, AgentQuestion, AgentRequest, AgentServer,
-    FolderAccess, FolderKeychain, HostLogin, KeychainStore, LoginChoice, LoginPlaces, ManagedDraft,
-    MemoryStore, Moment, OlderVaultFile, OtherLogins, ProfileDraft, ProfileError, ProfileSummary,
-    Profiles, SecretLookups, SecretPrograms, Secrets, UndecidedLogin, VaultError, VaultLocker,
-    VaultStatus,
+    CredentialStore, FolderAccess, FolderKeychain, HostLogin, KeychainStore, LoginChoice,
+    LoginPlaces, ManagedDraft, MemoryStore, Moment, OlderVaultFile, OtherLogins, ProfileDraft,
+    ProfileError, ProfileSummary, Profiles, SecretLookups, SecretPrograms, Secrets, UndecidedLogin,
+    VaultError, VaultLocker, VaultStatus,
 };
 use enodix_core::data_folders;
 use enodix_core::diff::DiffLine;
@@ -48,8 +48,8 @@ use enodix_core::job::{
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
-    InputOrigin, LayoutError, LayoutStore, Offered, PaneId, Released, RestoredTab, SavedTab, Split,
-    TabId, View, WindowId, WindowView, Windows,
+    InputOrigin, LayoutError, LayoutStore, Offered, OwnButton, PaneId, Released, RestoredTab,
+    SavedTab, Split, TabId, View, WindowId, WindowView, Windows,
 };
 use enodix_core::logging::{
     approve_suggestion, check_logs_and_runs, choose_root, finish_with_the_app, read_copy_settings,
@@ -115,6 +115,7 @@ mod forwards;
 mod ftp;
 mod group;
 mod jumps;
+mod kept_layouts;
 mod page_watch;
 mod paste_wait;
 mod policy;
@@ -1309,11 +1310,14 @@ fn relocate<T>(
     let windows_differ = session_windows::hosts_moved(
         app,
         &app.state::<Tabs>(),
+        made_for,
         &relocated.workspace,
         &relocated.moved,
     );
     if sessions_moved || windows_differ {
         session_windows::announce(app, &app.state::<Tabs>(), &records);
+    } else {
+        kept_layouts::keep(app);
     }
     Ok(relocated)
 }
@@ -1735,7 +1739,8 @@ struct ProfilesView {
     /// Those the user marked as proxy logins on this computer (#344).
     proxy_logins: Vec<String>,
     /// Nothing can be stored until the vault is turned on: the system has
-    /// no keychain the app can use (Linux).
+    /// no keychain the app can use (Linux), or the policy requires the vault
+    /// (#176).
     needs_vault: bool,
     /// Why there is no keychain (on Linux, no Secret Service in this
     /// session, #97), said plainly in the Credentials view; `None` when
@@ -1792,7 +1797,8 @@ fn with_profiles<E: std::fmt::Display>(
         missing: profiles.missing().map_err(text)?,
         secrets: secrets.list().map_err(|error| error.to_string())?,
         proxy_logins: secrets.proxy_logins().map_err(|error| error.to_string())?,
-        needs_vault: !has_keychain && shell.credentials.status() == VaultStatus::Off,
+        needs_vault: shell.credentials.withholds_logins().is_some()
+            || (!has_keychain && shell.credentials.status() == VaultStatus::Off),
         no_keychain,
     })
 }
@@ -1978,9 +1984,25 @@ async fn vault_turn_on(
     repeated: String,
 ) -> Result<VaultStatus, VaultFailure> {
     off_app(app, move |app| {
-        vault_turn_on_now(app.state::<Shell>(), password, repeated)
+        let turned = vault_turn_on_now(app.state::<Shell>(), password, repeated);
+        // One that fails may have left it on (some entries stay in the
+        // keychain): the message says so, and the windows are told all the
+        // same.
+        let now = app.state::<Shell>().credentials.status();
+        if now != VaultStatus::Off {
+            tell_vault(app, now);
+        }
+        turned
     })
     .await?
+}
+
+/// Tells every window that the vault was turned on or off: what asks for that
+/// in another one (#176) is done.
+fn tell_vault(app: &AppHandle, now: VaultStatus) -> VaultStatus {
+    app.state::<VaultLock>().0.follow_policy();
+    let _ = app.emit(VAULT_CHANGED_EVENT, now);
+    now
 }
 
 fn vault_turn_on_now(
@@ -2029,7 +2051,8 @@ async fn vault_change_password(
 #[tauri::command]
 async fn vault_turn_off(app: AppHandle, password: String) -> Result<VaultStatus, VaultFailure> {
     off_app(app, move |app| {
-        vault_turn_off_now(app.state::<Shell>(), password)
+        let now = vault_turn_off_now(app.state::<Shell>(), password)?;
+        Ok(tell_vault(app, now))
     })
     .await?
 }
@@ -2046,7 +2069,11 @@ fn vault_turn_off_now(
 /// "Start over", after its confirmation).
 #[tauri::command]
 async fn vault_start_over(app: AppHandle) -> Result<VaultStatus, VaultFailure> {
-    off_app(app, move |app| vault_start_over_now(app.state::<Shell>())).await?
+    off_app(app, move |app| {
+        let now = vault_start_over_now(app.state::<Shell>())?;
+        Ok(tell_vault(app, now))
+    })
+    .await?
 }
 
 fn vault_start_over_now(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
@@ -2203,9 +2230,12 @@ fn vault_noticed(app: &AppHandle, now: VaultStatus) {
 /// Turns the vault off while its file is missing (#98): logins are saved
 /// in the keychain from now on.
 #[tauri::command]
-fn vault_forget_missing(shell: State<'_, Shell>) -> Result<VaultStatus, VaultFailure> {
+fn vault_forget_missing(
+    app: AppHandle,
+    shell: State<'_, Shell>,
+) -> Result<VaultStatus, VaultFailure> {
     shell.credentials.forget_missing_vault()?;
-    Ok(shell.credentials.status())
+    Ok(tell_vault(&app, shell.credentials.status()))
 }
 
 /// Quits the app (the unlock screen's Quit).
@@ -2337,6 +2367,9 @@ enum LoginView {
     Profile { profile: String, username: String },
     /// The host names a profile that is not set up on this computer.
     NotSetUp { profile: String },
+    /// Its profile is stored and not used now, and `why`: ask for a username
+    /// and password.
+    Withheld { profile: String, why: String },
     /// Ask for a username and password.
     Prompt,
     /// Over telnet: connect at once; the device asks in the terminal.
@@ -2348,6 +2381,9 @@ enum LoginView {
     /// The host or a jump host is at another address than its stored
     /// password last went to (#93): asked before anything is sent.
     Moved(AddressChanges),
+    /// Its jump host or proxy is set but cannot be read (#620): nothing
+    /// connects, so no login is asked for. `reason` says which file.
+    Unreadable { reason: String },
 }
 
 /// How the host `id` logs in over `protocol`, or over its own protocol
@@ -2371,12 +2407,33 @@ fn host_login_now(
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
-    Ok(match profile_login(&shell, workspace, &id, protocol)? {
+    let guard = shell.workspace();
+    let login = {
+        let profiles = shell.profiles(workspace.among(guard.as_ref())?);
+        match protocol {
+            Some(protocol) => profiles.login_with(&id, protocol),
+            None => profiles.login(&id),
+        }
+    };
+    let login = match login {
+        Ok(login) => login,
+        Err(ProfileError::JumpChain(error)) if error.is_unreadable() => {
+            return Ok(LoginView::Unreadable {
+                reason: error.to_string(),
+            })
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(match login {
         HostLogin::Profile { profile, target } => LoginView::Profile {
             profile,
             username: target.username,
         },
         HostLogin::NotSetUp { profile } => LoginView::NotSetUp { profile },
+        HostLogin::Withheld { profile, why } => LoginView::Withheld {
+            profile,
+            why: why.to_string(),
+        },
         HostLogin::Prompt => LoginView::Prompt,
         HostLogin::Telnet => LoginView::Telnet,
         HostLogin::Raw => LoginView::Raw,
@@ -2477,18 +2534,6 @@ fn workspace_folder_approve(
     }
     let _ = app.emit(PROFILES_CHANGED_EVENT, ());
     Ok(())
-}
-
-fn profile_login(
-    shell: &Shell,
-    made_for: &MadeFor,
-    id: &HostId,
-    protocol: Option<Protocol>,
-) -> Result<HostLogin, String> {
-    with_profiles_of(shell, made_for, |profiles| match protocol {
-        Some(protocol) => profiles.login_with(id, protocol),
-        None => profiles.login(id),
-    })
 }
 
 /// Asks the credential profiles of the workspace `made_for` something, if
@@ -3331,20 +3376,21 @@ fn ssh_config_import_run_now(
     })
 }
 
-/// The sessions of another terminal's files last read (SecureCRT, #138): the
-/// preview and the import use them, so a profile name typed in between does
-/// not read the files again.
-struct SessionFiles(Mutex<Option<Vec<Session>>>);
+/// The sessions of another terminal's files last read (SecureCRT, #138), by
+/// that tool's name: each has a tab of its own, and imports what it shows
+/// (#646). The preview and the import use them, so a profile name typed in
+/// between does not read the files again.
+struct SessionFiles(Mutex<BTreeMap<String, Vec<Session>>>);
 
 impl SessionFiles {
-    fn lock(&self) -> MutexGuard<'_, Option<Vec<Session>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Vec<Session>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt` or
-/// `mobaxterm`; `path` is its export or sessions folder, or its session file) and keeps them; returns how
-/// many there are. Writes nothing.
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt`,
+/// `mobaxterm` or `putty`; `path` is its export or sessions folder, or its
+/// session file) and keeps them; returns how many there are. Writes nothing.
 #[tauri::command]
 fn session_import_read(
     files: State<'_, SessionFiles>,
@@ -3377,18 +3423,20 @@ fn session_import_read(
         other => return Err(format!("{other} files cannot be imported")),
     };
     let count = sessions.len();
-    *files.lock() = Some(sessions);
+    files.lock().insert(tool, sessions);
     Ok(count)
 }
 
 fn session_import(
     files: &SessionFiles,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionImport, String> {
     let sessions = files
         .lock()
-        .clone()
+        .get(tool)
+        .cloned()
         .ok_or("no session file has been read")?;
     Ok(SessionImport {
         sessions,
@@ -3398,12 +3446,13 @@ fn session_import(
     })
 }
 
-/// What importing the sessions read last into `target` would do; writes
-/// nothing.
+/// What importing the sessions of `tool` read last into `target` would do;
+/// writes nothing.
 #[tauri::command]
 async fn session_import_preview(
     app: AppHandle,
     workspace: MadeFor,
+    tool: String,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
@@ -3412,6 +3461,7 @@ async fn session_import_preview(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
             &workspace,
+            &tool,
             target,
             profiles,
         )
@@ -3423,10 +3473,11 @@ fn session_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     workspace: &MadeFor,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
-    let mut import = session_import(&files, target, profiles)?;
+    let mut import = session_import(&files, tool, target, profiles)?;
     read_of(&shell, workspace, |workspace| {
         import.existing_profiles = existing_profiles(&shell, workspace);
         import.preview(workspace)
@@ -3434,12 +3485,13 @@ fn session_import_preview_now(
     .map_err(|error| error.to_string())
 }
 
-/// Imports the sessions read last. Existing hosts are only written if
+/// Imports the sessions of `tool` read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
 async fn session_import_run(
     app: AppHandle,
     workspace: MadeFor,
+    tool: String,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
@@ -3449,6 +3501,7 @@ async fn session_import_run(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
             &workspace,
+            &tool,
             target,
             profiles,
             replace,
@@ -3461,11 +3514,12 @@ fn session_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     workspace: &MadeFor,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let mut import = session_import(&files, target, profiles)?;
+    let mut import = session_import(&files, tool, target, profiles)?;
     let mut guard = shell.workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
@@ -4070,7 +4124,7 @@ async fn job_start(
         .map_err(|refused| refused.to_string())?
         .clone();
     let workspace = planned.workspace.clone().ok_or_else(no_workspace_id)?;
-    let options = JobOptions {
+    let mut options = JobOptions {
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
         script,
@@ -4088,6 +4142,7 @@ async fn job_start(
         .0
         .begin(&workspace, &planned.target, &planned.plan)
         .map_err(|error| format!("the run cannot be kept, so the job did not start: {error}"))?;
+    options.recorded = recorder.recorded();
     let mut started = planned.plan.clone();
     // The lines were shown before the start: `jobs_live` stays small.
     for host in &mut started.hosts {
@@ -5048,6 +5103,7 @@ fn host_options(
         jumps: JumpUse::default(),
         // The user sits at it, to touch a security key (#124).
         attended: true,
+        of_a_job: false,
     }
 }
 
@@ -6039,8 +6095,14 @@ struct RestoredLayout {
     /// then never a production host (the core decides, as it does for
     /// `layout_connect_restored`).
     released: Vec<TabId>,
+    /// When those were asked for, in milliseconds since 1970: the session
+    /// windows' tabs that connect at once say the same (#488).
+    together: Option<u64>,
     /// Tabs left out, their host no longer in the workspace.
     dropped: usize,
+    /// The session windows it has (#233), for `layout_open_windows` to
+    /// open.
+    windows: Vec<WindowId>,
 }
 
 /// Which layout to open.
@@ -6076,29 +6138,28 @@ fn layout_names(shell: State<'_, Shell>) -> Vec<String> {
     key.map(|key| shell.layouts.names(&key)).unwrap_or_default()
 }
 
-/// Saves the main window layout under `name`.
+/// Saves the windows' layout under `name`, the session windows with where
+/// they are (#233).
 #[tauri::command]
 fn layout_save_named(
+    app: AppHandle,
     shell: State<'_, Shell>,
     tabs: State<'_, Tabs>,
     workspace: MadeFor,
     name: String,
 ) -> Result<(), String> {
+    kept_layouts::note_places(&app);
     // The workspace first, then the windows (as everywhere else).
-    let (key, layout) = {
+    let (key, windows) = {
         let guard = shell.workspace();
         let made_for = workspace;
         let workspace = made_for.among(guard.as_ref())?;
-        let layout = tabs
-            .lock()
-            .layout(WindowId::MAIN)
-            .ok_or("the main window has no layout")?
-            .kept_for(&made_for);
-        (workspace.credential_scope(), layout)
+        let windows = tabs.lock().kept_for(&made_for);
+        (workspace.credential_scope(), windows)
     };
     shell
         .layouts
-        .save_named(&key, &name, &layout)
+        .save_named(&key, &name, windows)
         .map_err(|error| error.to_string())
 }
 
@@ -6117,8 +6178,10 @@ fn layout_delete_named(
         .map_err(|error| error.to_string())
 }
 
-/// Replaces the main window layout with a kept one. Nothing connects here:
-/// the tabs come back closed (see `enodix_core::layout::Restored`).
+/// Replaces the main window layout with a kept one, and makes its session
+/// windows' beside it (#233), in place of those holding only closed tabs;
+/// `layout_open_windows` then opens them. Nothing connects here: the tabs
+/// come back closed (see `enodix_core::layout::Restored`).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn layout_restore(
@@ -6162,18 +6225,20 @@ fn layout_restore(
     }
     // Its Port forwards tabs too (#126).
     port_forwards.connections.close_all();
-    let (restored, released, layout) = {
+    // Only what the user chose connects by itself, and the core leaves
+    // production hosts out of it as it does for every release.
+    let together = reconnect_preferred.then(now_millis);
+    let host = |host: &HostId| known.contains(host).then(|| production.contains(host));
+    let mut opened = Vec::new();
+    let (replaced, restored, dropped, released, layout) = {
         let mut windows = tabs.lock();
+        let replaced = windows.close_unconnected_windows();
         let restored = windows
-            .restore(WindowId::MAIN, &saved, &|host| {
-                known.contains(host).then(|| production.contains(host))
-            })
+            .restore(WindowId::MAIN, &saved.main, &host)
             .map_err(|error| error.to_string())?;
         if let Some(mut layout) = windows.layout_mut(WindowId::MAIN) {
             layout.made_for(&workspace);
         }
-        // Only what the user chose connects by itself, and the core leaves
-        // production hosts out of it as it does for every release.
         let released = if reconnect_preferred {
             let every: Vec<TabId> = restored.tabs.iter().map(|tab| tab.tab).collect();
             windows
@@ -6185,24 +6250,50 @@ fn layout_restore(
         } else {
             Vec::new()
         };
-        (restored, released, window_view(&windows, WindowId::MAIN)?)
+        let mut dropped = restored.dropped;
+        for saved in &saved.windows {
+            let (window, left_out) = windows.open_restored_window(saved, &workspace, &host);
+            dropped += left_out;
+            let Some(window) = window else {
+                continue;
+            };
+            if let Some(asked) = together {
+                windows.connect_at_once(window, asked);
+            }
+            opened.push(window);
+        }
+        let layout = window_view(&windows, WindowId::MAIN)?;
+        (replaced, restored, dropped, released, layout)
     };
-    group::tell_windows(&app, &tabs, &records);
+    session_windows::destroy_closed(&app, replaced);
+    session_windows::announce(&app, &tabs, &records);
     Ok(RestoredLayout {
         layout,
         released,
-        dropped: restored.dropped,
+        together,
+        dropped,
         tabs: restored.tabs,
+        windows: opened,
     })
+}
+
+/// Now, in milliseconds since 1970.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Lets restored tabs connect (#104). The core decides, from the workspace
 /// as it is now (a host marked production since, one that inherits it, one
 /// reached through a production jump host): a production tab is released
-/// only when `tabs` is that one tab and `named` is it, the press of its own
-/// button. The others are counted in `leftProduction` and stay closed,
-/// whatever this window sent; a session cannot open in a tab that was not
-/// released (`session_open` asks the core again).
+/// only when `restored` is that one tab and `named` is it, the press of its
+/// own button, which named it as production. The others are counted in
+/// `leftProduction` and stay closed, whatever this window sent; a session
+/// cannot open in a tab that was not released (`session_open` asks the core
+/// again).
 #[tauri::command]
 fn layout_connect_restored(
     window: WebviewWindow,
@@ -6210,7 +6301,7 @@ fn layout_connect_restored(
     tabs: State<'_, Tabs>,
     workspace: MadeFor,
     restored: Vec<TabId>,
-    named: Option<TabId>,
+    named: Option<OwnButton>,
 ) -> Result<Released, String> {
     let window = calling_window(&window)?;
     // The workspace first, then the windows (as everywhere else).
@@ -6236,35 +6327,22 @@ fn layout_edit(
     edit: LayoutEdit,
 ) -> Result<LayoutChanged, String> {
     let window = calling_window(&window)?;
-    let (changed, kept) = {
+    let changed = {
         // The workspace first, then the windows (as everywhere else).
         let workspace = shell.workspace();
         let safety = |session| records.paste_safety(session, workspace.as_ref());
         let mut windows = tabs.lock();
         let created = apply_layout_edit(&mut windows, window, edit, safety)
             .map_err(|error| error.to_string())?;
-        let kept = (window == WindowId::MAIN)
-            .then(|| {
-                let open = workspace.as_ref()?;
-                let layout = windows.layout(window)?.kept_for(&MadeFor::new(open));
-                Some((open.credential_scope(), layout))
-            })
-            .flatten();
-        (
-            LayoutChanged {
-                layout: window_view(&windows, window)?,
-                created,
-            },
-            kept,
-        )
-    };
-    // What the window looks like is kept for the next start (#104).
-    if let Some((key, layout)) = kept {
-        if let Err(error) = shell.layouts.remember(&key, &layout) {
-            eprintln!("the window layout could not be kept: {error}");
+        LayoutChanged {
+            layout: window_view(&windows, window)?,
+            created,
         }
-    }
-    if window != WindowId::MAIN {
+    };
+    // What the windows look like is kept for the next start (#104).
+    if window == WindowId::MAIN {
+        kept_layouts::keep(&app);
+    } else {
         session_windows::announce(&app, &tabs, &records);
     }
     group::tell_windows(&app, &tabs, &records);
@@ -8172,6 +8250,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .with_approvals(
                     Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
                 );
+            app.manage(kept_layouts::Keeping::default());
             // Anti-idle strings are never sent to a multi-send member (#111).
             let tabs = Tabs::new();
             tabs.lock().share_group_with(manager.multi_send_sessions());
@@ -8250,7 +8329,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
-            app.manage(SessionFiles(Mutex::new(None)));
+            app.manage(SessionFiles(Mutex::new(BTreeMap::new())));
             app.manage(JobPlans::default());
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by
@@ -8313,7 +8392,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let shared_jumps = app.state::<SessionManager>().shared_jumps();
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
-            policy::tell_windows(app.handle().clone());
+            policy::tell_windows(app.handle().clone(), locker.clone());
             app.manage(UserPreferences(Mutex::new(preferences)));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks
@@ -8331,10 +8410,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             }
             // The idle lock (#96): the core says when it is time.
             let idle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(IDLE_LOCK_CHECK);
-                if locker.lock_if_idle(Moment::now()) {
-                    let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+            std::thread::spawn(move || {
+                // Here, as the policy's first reading may take a moment.
+                locker.follow_policy();
+                loop {
+                    std::thread::sleep(IDLE_LOCK_CHECK);
+                    if locker.lock_if_idle(Moment::now()) {
+                        let _ = idle.emit(VAULT_CHANGED_EVENT, VaultStatus::Locked);
+                    }
                 }
             });
             let program_folder = std::env::current_exe()?
@@ -8445,10 +8528,18 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
         // A session window gone without docking back hands its sessions to
         // the main window (#84).
         .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_)
+            ) {
+                kept_layouts::moved(window.app_handle(), window.label());
+            }
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;
             }
             if window.label() == MAIN_WINDOW {
+                // The session windows go now: what is kept has them still.
+                window.state::<kept_layouts::Keeping>().end();
                 // The Files tabs' connections go with their window.
                 window.state::<files::FileTabs>().browsers.close_all();
                 // And every port opened without a terminal (#126).
@@ -8782,6 +8873,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             layout_save_named,
             layout_delete_named,
             layout_restore,
+            session_windows::layout_open_windows,
             layout_connect_restored,
             preferences_get,
             reserved_keys,

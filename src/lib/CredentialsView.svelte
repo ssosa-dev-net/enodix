@@ -28,6 +28,7 @@
   import { inventory, workspaceHere } from "./inventory.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { openView } from "./views";
+  import { onlyTheVault } from "./policy.svelte";
   import ProfileForm from "./ProfileForm.svelte";
   import {
     deleteProfile,
@@ -258,8 +259,11 @@
             Kept in the vault, unlocked.
           {:else if vault === "locked"}
             Kept in the vault, which is locked.
-          {:else if view.needs_vault}
+          {:else if view.needs_vault && view.no_keychain}
             No keychain here and the vault is off.
+          {:else if view.needs_vault}
+            In this computer's keychain and not used. {onlyTheVault() ??
+              "The vault is needed"}, and it is off.
           {:else}
             Kept in this computer's keychain; the vault is off.
           {/if}
@@ -281,8 +285,8 @@
       {/if}
       {#if view.needs_vault}
         <p class="note" data-profiles-needs-vault>
-          The vault is off, so nothing can be saved yet: saving a profile or a
-          secret offers to turn it on.
+          The vault is off, so nothing can be saved yet. Turn it on in
+          Preferences, Security; saving a profile offers it too.
         </p>
       {/if}
       {#if profiles.error}

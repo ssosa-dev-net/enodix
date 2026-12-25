@@ -11,21 +11,42 @@
     /** The host's address, shown beside the name; null: none. */
     address: string | null;
     environment: Environment | null;
+    /** Whether the core counts the host as production: its environment, or
+     * that of a jump host it is reached through. */
+    production: boolean;
     /** Whether it holds the keys now: its button then has the focus. */
     focused: boolean;
-    onconnect: () => void;
+    /** Its button was pressed; `production`: whether it said so. */
+    onconnect: (production: boolean) => void;
   }
 
-  let { name, address, environment, focused, onconnect }: Props = $props();
+  let {
+    name,
+    address,
+    environment,
+    production: held,
+    focused,
+    onconnect,
+  }: Props = $props();
 
-  let button: HTMLButtonElement;
-  const production = $derived(environment === "production");
+  let button = $state<HTMLButtonElement>();
+  const production = $derived(held || environment === "production");
+
+  /** The second press of a double click never connects a production host:
+   * the first may have been of a button that did not name it yet. */
+  function press(event: MouseEvent) {
+    if (production && event.detail > 1) return;
+    onconnect(production);
+  }
 
   // Taken from the terminal's place so that the keys land here, except on a
   // production host: one Enter must not connect it, only a press that names
-  // it.
+  // it. Nor are they taken from a field or a button that has them: a tab may
+  // come here by itself, from a session window that died (#233).
   onMount(() => {
-    if (focused && !production) button.focus();
+    const holder = document.activeElement;
+    const free = holder === null || holder === document.body;
+    if (focused && !production && free) button?.focus();
   });
 </script>
 
@@ -44,13 +65,18 @@
         ? ", and a production host only here"
         : ""}.
     </p>
-    <button
-      type="button"
-      data-closed-connect
-      bind:this={button}
-      onclick={onconnect}
-      >{production ? `Connect ${name} (production)` : "Connect"}</button
-    >
+    <!-- Another button once the host is production: the next Enter was meant
+      for the one before, and a dialog that closes gives the keys back to
+      nothing that has left the page. -->
+    {#key production}
+      <button
+        type="button"
+        data-closed-connect
+        bind:this={button}
+        onclick={press}
+        >{production ? `Connect ${name} (production)` : "Connect"}</button
+      >
+    {/key}
   </div>
 </div>
 
@@ -102,8 +128,10 @@
   }
 
   .body {
+    min-height: 0;
+    overflow-y: auto;
     display: grid;
-    place-content: center;
+    place-content: safe center;
     justify-items: center;
     gap: var(--space-3);
     padding: var(--space-4);

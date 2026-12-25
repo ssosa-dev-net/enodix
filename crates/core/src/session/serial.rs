@@ -33,9 +33,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
 use super::login_answer;
-use super::modem::{cancel_sequence, OfferWatch, Transfer};
+use super::modem::{Driver, Line};
 use super::output::Flow;
-use super::{CloseReason, Command, Link, OpenError, SessionEvent, SessionState, TransferError};
+use super::{CloseReason, Command, Link, OpenError, SessionEvent, SessionState};
 use crate::workspace::{
     FlowControl, Parity, DEFAULT_BAUD_RATE, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
 };
@@ -575,62 +575,35 @@ pub(super) async fn run(
         port: port.clone(),
         reason: error.to_string(),
     };
-    // An XMODEM, YMODEM or ZMODEM transfer (#47, #135): while it runs, what
-    // the device sends is its, and typed input and breaks wait in `held`.
-    let mut transfer: Option<Box<Transfer>> = None;
-    // A transfer asked for while input was still queued for the port: it
-    // starts once that is written, so nothing typed before it lands in its
-    // stream.
-    let mut starting: Option<Box<Transfer>> = None;
-    // A device's `sz` or `rz` starting, offered to the user (#135).
-    let mut offers = OfferWatch::default();
-    let mut held: Vec<Job> = Vec::new();
+    // XMODEM, YMODEM and ZMODEM transfers (#47, #135).
+    let mut files = Driver::default();
     let mut login = link
         .login_answers_now()
         .and_then(|answers| link.login_watch(answers, &port, 0));
     let reason = loop {
-        if jobs.idle() {
-            if let Some(mut new) = starting.take() {
-                new.start(Instant::now());
-                transfer = Some(new);
-            } else if let Some(running) = &mut transfer {
-                // What it said is written: it reads on in what the device
-                // sent.
-                running.read_on(Instant::now());
-            }
-            if !pump(&mut transfer, &mut held, &jobs, link) {
-                break CloseReason::ClosedLocally;
-            }
+        let step = files.step(jobs.idle(), Line::Ready, link);
+        if !step.to_device.is_empty() {
+            let _ = jobs.send(Job::Write(super::Input::free(step.to_device)));
         }
-        // While a transfer runs, what the device sent is taken only once
-        // all it sent before is read and all the transfer said is written:
-        // a device that never takes what it asks for cannot make the
-        // session hold more and more (the reader stops at the window of
-        // flow control).
-        //
-        // While a transfer runs or waits to start, the writer finishing
-        // always wakes the loop (each job finished leaves one wakeup, so at
-        // most one turn more). Armed only while not idle, the writer could
-        // finish between the checks above and here: then neither the read
-        // nor this wait was armed, and what the device sent lay unread until
-        // the transfer's timeout (10 s, then a retry that lrzsz took for the
-        // answer to its next block, #382).
-        let may_take = transfer
-            .as_ref()
-            .is_none_or(|running| running.wants_input() && jobs.idle());
-        let waiting = transfer.is_some() || starting.is_some();
-        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
-        let deadline = transfer
-            .as_ref()
-            .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
+        if !step.to_terminal.is_empty() && !link.output(step.to_terminal) {
+            break CloseReason::ClosedLocally;
+        }
+        let files_due = files.due().map(tokio::time::Instant::from_std);
         // Ended once done, and at a lock of the vault (#355).
         if login.as_ref().is_some_and(|watch| !watch.watching()) || link.login_locked() {
             login = None;
         }
         link.login_waits(login.as_ref().and_then(login_answer::LoginWatch::waits));
         let login_due = login.as_ref().and_then(login_answer::LoginWatch::deadline);
+        let logged = link.once_logged();
         tokio::select! {
-            answerable = login_answer::answerable(login.as_ref()), if login_due.is_some() && transfer.is_none() => {
+            answerable = async {
+                logged.await;
+                login_answer::answerable(login.as_ref()).await
+            }, if login_due.is_some() && !files.has_the_line() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Never an answer after a lock of the vault (#355), nor by
                 // a definition whose approval was taken back or cannot be
                 // read (#211).
@@ -659,13 +632,9 @@ pub(super) async fn run(
                     break reason;
                 }
             }
-            command = link.command() => match command {
-                Command::Write(bytes) if transfer.is_some() || starting.is_some() => {
-                    held.push(Job::Write(bytes));
-                }
-                Command::Break if transfer.is_some() || starting.is_some() => {
-                    held.push(Job::Break);
-                }
+            // What was typed during a transfer goes before anything else.
+            command = files.command(link) => match command {
+                held @ (Command::Write(_) | Command::Break) if files.busy() => files.hold(held),
                 Command::Write(bytes) => {
                     if let Some(watch) = &mut login {
                         watch.typed(&bytes.bytes);
@@ -675,41 +644,16 @@ pub(super) async fn run(
                 Command::Break => {
                     let _ = jobs.send(Job::Break);
                 }
-                Command::Transfer { transfer: new, reply } => {
-                    if transfer.is_some() || starting.is_some() {
-                        let _ = reply.send(Err(TransferError::Running));
-                    } else {
-                        offers.started();
-                        let _ = reply.send(Ok(()));
-                        // It writes to the device: what that shows next
-                        // may answer it.
+                about_files @ (Command::Transfer { .. }
+                | Command::CancelTransfer
+                | Command::AnswerTransfer { .. }
+                | Command::RefuseZmodem) => {
+                    if files.take(about_files, link) {
+                        // A transfer writes to the device: what it shows
+                        // next may answer that.
                         if let Some(watch) = &mut login {
                             watch.interrupted();
                         }
-                        starting = Some(new);
-                    }
-                }
-                Command::CancelTransfer => {
-                    if let Some(mut new) = starting.take() {
-                        // Never started: ended here (the device is told,
-                        // as it may be waiting).
-                        new.cancel();
-                        transfer = Some(new);
-                    } else if let Some(transfer) = &mut transfer {
-                        transfer.cancel();
-                    }
-                }
-                Command::AnswerTransfer { question, yes } => {
-                    if let Some(transfer) = &mut transfer {
-                        transfer.answer(question, yes, Instant::now());
-                    }
-                }
-                Command::RefuseZmodem => {
-                    if transfer.is_none()
-                        && starting.is_none()
-                        && offers.refused(Instant::now())
-                    {
-                        let _ = jobs.send(Job::Write(super::Input::free(cancel_sequence())));
                     }
                 }
                 // A serial line has no window size, and asks nothing.
@@ -721,61 +665,43 @@ pub(super) async fn run(
                 | Command::OpenChannel { .. } => {}
                 Command::Close => break CloseReason::ClosedLocally,
             },
-            read = output.recv(), if may_take => match read {
-                Some(Ok(bytes)) => match &mut transfer {
-                    Some(transfer) => {
-                        // Consumed here: the terminal never sees it.
-                        link.flow().acknowledge(bytes.len());
-                        transfer.received(&bytes, Instant::now());
-                    }
-                    None => {
+            read = output.recv(), if files.may_read() => match read {
+                Some(Ok(bytes)) => {
+                    let count = bytes.len();
+                    let bytes = files.received(bytes);
+                    if bytes.is_empty() {
+                        // The transfer's: the terminal never sees it.
+                        link.flow().acknowledge(count);
+                    } else {
                         if let Some(watch) = &mut login {
                             watch.output(&link.text_of(&bytes), Instant::now());
                         }
-                        let offer = offers.output(&bytes, Instant::now());
+                        let offer = files.offer(&bytes);
                         if !link.forward_counted(bytes) {
                             break CloseReason::ClosedLocally;
                         }
-                        if offers.take_closed() {
-                            link.report(SessionEvent::ZmodemOfferClosed);
-                        }
-                        if let Some(direction) = offer {
-                            link.report(SessionEvent::ZmodemOffer(direction));
-                        }
+                        files.tell(offer, link);
                     }
-                },
+                }
                 Some(Err(error)) => break lost(error),
                 None => break lost(io::Error::other("reading it stopped")),
             },
-            // An open offer closes once the device stayed quiet.
-            () = sleep_until(offer_due), if offer_due.is_some() => {
-                offers.tick(Instant::now());
-                if offers.take_closed() {
-                    link.report(SessionEvent::ZmodemOfferClosed);
-                }
-            }
-            () = sleep_until(deadline), if deadline.is_some() => {
-                if let Some(transfer) = &mut transfer {
-                    transfer.tick(Instant::now());
-                }
-            },
+            () = sleep_until(files_due), if files_due.is_some() => files.tick(link),
             Some(error) = write_failed.recv() => break lost(error),
-            // The writer finished something: the top of the loop looks
-            // again.
-            () = written.notified(), if waiting => {}
-        }
-        if !pump(&mut transfer, &mut held, &jobs, link) {
-            break CloseReason::ClosedLocally;
+            // The writer finished something (each job leaves one wakeup):
+            // the transfer may go on.
+            () = written.notified(), if files.busy() => {}
         }
     };
-    // A transfer cut short by the session's end: the device is told, and
-    // a file half received goes.
-    if transfer.is_none() {
-        transfer = starting.take();
+    // What became of the login is known now, and not only once the port is
+    // closed: a job that closed the session does not wait for long (#622).
+    drop(login);
+    let step = files.end(&reason, link);
+    if !step.to_device.is_empty() {
+        let _ = jobs.send(Job::Write(super::Input::free(step.to_device)));
     }
-    if let Some(running) = &mut transfer {
-        running.cut_short(&reason);
-        let _ = pump(&mut transfer, &mut held, &jobs, link);
+    if !step.to_terminal.is_empty() {
+        link.output(step.to_terminal);
     }
 
     // Closing from this side lets typed input still queued go out first;
@@ -794,37 +720,6 @@ pub(super) async fn run(
         let _ = tokio::time::timeout(CLOSE_FLUSH, finished.recv()).await;
     }
     reason
-}
-
-/// After each step of a transfer: sends what it has to say, reports how
-/// it stands, and once it has ended gives the line back to the terminal
-/// (what the device sent after it, then the input held meanwhile).
-/// Returns `false` if nobody is listening any more.
-fn pump(
-    transfer: &mut Option<Box<Transfer>>,
-    held: &mut Vec<Job>,
-    jobs: &Writer,
-    link: &mut Link,
-) -> bool {
-    let Some(running) = transfer else {
-        return true;
-    };
-    let output = running.take_output();
-    if !output.is_empty() {
-        let _ = jobs.send(Job::Write(super::Input::free(output)));
-    }
-    if let Some(status) = running.take_status() {
-        link.report(SessionEvent::Transfer(status));
-    }
-    if !running.ended() {
-        return true;
-    }
-    let leftover = running.take_leftover();
-    *transfer = None;
-    for job in held.drain(..) {
-        let _ = jobs.send(job);
-    }
-    leftover.is_empty() || link.output(leftover)
 }
 
 /// The queue of the writer thread, and how many of its jobs are not done.

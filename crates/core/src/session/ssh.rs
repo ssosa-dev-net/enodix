@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -21,7 +21,7 @@ use russh::{
     Disconnect, MethodKind, MethodSet, SshId,
 };
 
-use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
+use super::algorithms::{self, AlgorithmKind, NegotiationFailure, Sha1Login};
 use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
@@ -33,6 +33,7 @@ use super::recording::{FirstBytes, Recording};
 use super::shared_jumps::{
     FullHop, Heard, Identity, JumpAccess, Lease, LoggedIn, SharedJumpUse, Turn, Way,
 };
+use super::unclaimed::Unclaimed;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
@@ -50,6 +51,7 @@ use zeroize::Zeroize;
 const KEEPALIVES_UNANSWERED: u32 = super::DEFAULT_KEEPALIVE_MAX;
 
 /// The client side of the connection: checks the server's host key.
+#[derive(Clone)]
 pub(super) struct Client {
     /// The host and port as the target names them: what keys are known by.
     host: String,
@@ -802,24 +804,36 @@ impl DeviceConnection {
     }
 
     /// A channel to `host:port` as the device reaches them, for a program
-    /// that connected from `from`.
+    /// that connected from `from`. It is opened by a task of its own: a
+    /// channel the device opens once nobody waits for it, after the connect
+    /// timeout or because this was dropped, is closed ([`Unclaimed`]).
     pub(super) async fn direct_tcpip(
         &self,
         host: &str,
         port: u16,
         from: std::net::SocketAddr,
-    ) -> Result<Channel<client::Msg>, forward::Refusal> {
-        let opening = self.connection.channel_open_direct_tcpip(
-            host,
-            u32::from(port),
-            from.ip().to_string(),
-            u32::from(from.port()),
-        );
+    ) -> Result<Unclaimed, forward::Refusal> {
+        let connection = self.connection.clone();
+        let destination = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opened = connection
+                .channel_open_direct_tcpip(
+                    destination,
+                    u32::from(port),
+                    from.ip().to_string(),
+                    u32::from(from.port()),
+                )
+                .await;
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        // Without an answer, the task has gone with the app's runtime.
+        let answered = async { answered.await.unwrap_or(Err(russh::Error::Disconnect)) };
         let refused = |reason: String, socks_reply| forward::Refusal {
             reason: format!("the device could not reach {host} port {port} ({reason})"),
             socks_reply,
         };
-        match tokio::time::timeout(self.timeout, opening).await {
+        match tokio::time::timeout(self.timeout, answered).await {
             Ok(Ok(channel)) => Ok(channel),
             Ok(Err(error)) => {
                 let reply = match &error {
@@ -985,66 +999,20 @@ async fn pump(
     // An anti-idle string waiting for its turn: it goes after what the user
     // wrote, and whether it may go is asked right before (#111).
     let mut idle_text: Option<Vec<u8>> = None;
-    // A file transfer (#135, #136): while it runs, the shell's output is its,
-    // and what the user types waits in `held`.
-    let mut transfer: Option<Box<modem::Transfer>> = None;
-    // A transfer asked for while input was still going out: it starts once
-    // that is sent, so nothing typed before it lands in its stream.
-    let mut starting: Option<Box<modem::Transfer>> = None;
-    let mut held: Vec<super::Input> = Vec::new();
-    // A device's `sz` or `rz` starting, offered to the user.
-    let mut offers = modem::OfferWatch::default();
-    // While a transfer runs, what the device sent is given to it only once
-    // it read all it had and nothing it said waits behind what is going out:
-    // a device that never takes what it asks for cannot make the session
-    // queue more and more. The channel is still read meanwhile (russh
-    // stops sending for a channel nobody reads), into `parked`, and a
-    // device that sends far more than it takes fails the transfer.
-    let mut parked: VecDeque<Vec<u8>> = VecDeque::new();
-    let mut parked_bytes = 0usize;
+    // File transfers (#135, #136). The channel is read whether or not the
+    // transfer can take what comes: russh stops sending for a channel nobody
+    // reads.
+    let mut files = modem::Driver::default();
     let ended = loop {
-        if unsent.is_empty() {
-            let now = std::time::Instant::now();
-            if sending.is_none() {
-                if let Some(mut new) = starting.take() {
-                    new.start(now);
-                    transfer = Some(new);
-                }
-            }
-            if let Some(running) = &mut transfer {
-                // What it said is on its way: it reads on.
-                running.read_on(now);
-            }
-            let mut gone = !transfer_step(&mut transfer, &mut held, &mut unsent, link);
-            while !gone && unsent.is_empty() {
-                let Some(running) = transfer.as_mut() else {
-                    break;
-                };
-                if !running.wants_input() {
-                    break;
-                }
-                let Some(bytes) = parked.pop_front() else {
-                    break;
-                };
-                parked_bytes -= bytes.len();
-                running.received(&bytes, now);
-                gone = !transfer_step(&mut transfer, &mut held, &mut unsent, link);
-            }
-            if gone {
-                break Ended::Here;
-            }
+        let written = unsent.is_empty() && sending.is_none();
+        let step = files.step(written, modem::Line::Ready, link);
+        if !step.to_device.is_empty() {
+            unsent.push_back(super::Input::free(step.to_device));
         }
-        if transfer.is_none() && !parked.is_empty() {
-            // The transfer ended: what came after it is the terminal's.
-            parked_bytes = 0;
-            if !parked.drain(..).all(|bytes| link.output(bytes)) {
-                break Ended::Here;
-            }
+        if !step.to_terminal.is_empty() && !link.output(step.to_terminal) {
+            break Ended::Here;
         }
-        let deadline = transfer
-            .as_ref()
-            .map(|transfer| tokio::time::Instant::from_std(transfer.deadline()));
-        let offer_due = offers.deadline().map(tokio::time::Instant::from_std);
+        let files_due = files.due().map(tokio::time::Instant::from_std);
         if sending.is_none() {
             let next = unsent.pop_front().or_else(|| {
                 idle_text
@@ -1099,16 +1067,15 @@ async fn pump(
                     }
                     // Typed into the device: never into a group member,
                     // nor into a transfer.
-                    Some(text) if transfer.is_none() && starting.is_none() => {
+                    Some(text) if !files.has_the_line() => {
                         idle_text = Some(text.bytes().to_vec());
                     }
                     Some(_) => {}
                 }
             }
-            command = link.command() => match command {
-                Command::Write(input) if transfer.is_some() || starting.is_some() => {
-                    held.push(input);
-                }
+            // What was typed during a transfer goes before anything else.
+            command = files.command(link) => match command {
+                held @ (Command::Write(_) | Command::Break) if files.busy() => files.hold(held),
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
@@ -1138,41 +1105,12 @@ async fn pump(
                 | Command::AgentForwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break => {}
-                Command::Transfer { transfer: new, reply } => {
-                    if transfer.is_some() || starting.is_some() {
-                        let _ = reply.send(Err(super::TransferError::Running));
-                    } else {
-                        offers.started();
+                about_files @ (Command::Transfer { .. }
+                | Command::CancelTransfer
+                | Command::AnswerTransfer { .. }
+                | Command::RefuseZmodem) => {
+                    if files.take(about_files, link) {
                         idle_text = None;
-                        // Input not yet sent waits for the transfer's end,
-                        // with what is typed meanwhile; what is going out
-                        // already goes first, then the transfer starts.
-                        held.extend(unsent.drain(..));
-                        let _ = reply.send(Ok(()));
-                        starting = Some(new);
-                    }
-                }
-                Command::CancelTransfer => {
-                    if let Some(mut new) = starting.take() {
-                        // Never started: ended here (the device is told,
-                        // as it may be waiting).
-                        new.cancel();
-                        transfer = Some(new);
-                    } else if let Some(transfer) = &mut transfer {
-                        transfer.cancel();
-                    }
-                }
-                Command::AnswerTransfer { question, yes } => {
-                    if let Some(transfer) = &mut transfer {
-                        transfer.answer(question, yes, std::time::Instant::now());
-                    }
-                }
-                Command::RefuseZmodem => {
-                    if transfer.is_none()
-                        && starting.is_none()
-                        && offers.refused(std::time::Instant::now())
-                    {
-                        unsent.push_back(super::Input::free(modem::cancel_sequence()));
                     }
                 }
                 Command::Close => break Ended::Here,
@@ -1183,36 +1121,16 @@ async fn pump(
                 flow.room_to_read().await;
                 incoming.wait().await
             } => match message {
-                Some(ChannelMsg::Data { data }) => match &mut transfer {
-                    // Consumed here: the terminal never sees it.
-                    Some(running)
-                        if parked.is_empty() && running.wants_input() && unsent.is_empty() =>
-                    {
-                        running.received(&data, std::time::Instant::now());
-                    }
-                    Some(running) => {
-                        parked_bytes += data.len();
-                        parked.push_back(data.to_vec());
-                        if parked_bytes > PARKED_MOST {
-                            running.give_up(
-                                "the device sent far more than it took in: \
-                                 it may not be running a file transfer",
-                            );
-                        }
-                    }
-                    None => {
-                        let offer = offers.output(&data, std::time::Instant::now());
-                        if !link.output(data.to_vec()) {
+                Some(ChannelMsg::Data { data }) => {
+                    let data = files.received(data.to_vec());
+                    if !data.is_empty() {
+                        let offer = files.offer(&data);
+                        if !link.output(data) {
                             break Ended::Here;
                         }
-                        if offers.take_closed() {
-                            link.report(SessionEvent::ZmodemOfferClosed);
-                        }
-                        if let Some(direction) = offer {
-                            link.report(SessionEvent::ZmodemOffer(direction));
-                        }
+                        files.tell(offer, link);
                     }
-                },
+                }
                 // Never part of a transfer's stream.
                 Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !link.output(data.to_vec()) {
@@ -1229,60 +1147,43 @@ async fn pump(
                 }
                 None => break Ended::There(CloseReason::ConnectionLost),
             },
-            // An open offer closes once the device stayed quiet.
-            () = until(offer_due), if offer_due.is_some() => {
-                offers.tick(std::time::Instant::now());
-                if offers.take_closed() {
-                    link.report(SessionEvent::ZmodemOfferClosed);
-                }
-            }
-            () = until(deadline), if deadline.is_some() => {
-                if let Some(transfer) = &mut transfer {
-                    transfer.tick(std::time::Instant::now());
-                }
-            }
-        }
-        if !transfer_step(&mut transfer, &mut held, &mut unsent, link) {
-            break Ended::Here;
+            () = until(files_due), if files_due.is_some() => files.tick(link),
         }
     };
-    // A transfer cut short by the channel's end: a file half received goes
-    // (or is kept to resume), and the window hears how it ended.
-    if transfer.is_none() {
-        transfer = starting.take();
-    }
-    if let Some(running) = &mut transfer {
-        running.cut_short(&match &ended {
+    let step = files.end(
+        &match &ended {
             Ended::Here => CloseReason::ClosedLocally,
             Ended::Exited(exit_status) => CloseReason::RemoteExited {
                 exit_status: *exit_status,
             },
             Ended::There(reason) => reason.clone(),
-        });
-        let last = running.take_output();
-        let _ = transfer_step(&mut transfer, &mut held, &mut unsent, link);
-        if matches!(ended, Ended::Here) {
-            // Closed from this side: the device is told to stop, after the
-            // block going out, as telnet and serial sessions do. Behind a
-            // console server its line outlives the session. What was typed
-            // meanwhile is not sent.
-            let _ = tokio::time::timeout(CLOSE_FLUSH, async {
-                if sending.is_some() {
-                    let _ = finish(&mut sending).await;
+        },
+        link,
+    );
+    if !step.to_terminal.is_empty() {
+        link.output(step.to_terminal);
+    }
+    if step.ended && matches!(ended, Ended::Here) {
+        // Closed from this side: the device is told to stop, after the
+        // block going out, as telnet and serial sessions do. Behind a
+        // console server its line outlives the session. What was typed
+        // meanwhile is not sent.
+        let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+            if sending.is_some() {
+                let _ = finish(&mut sending).await;
+            }
+            let _ = outgoing.data_bytes(step.to_device).await;
+            // The device answers once it has read that far: a
+            // connection dropped with its data unread is reset, and
+            // the cancel lost with it.
+            if let Some(connection) = connection {
+                tokio::select! {
+                    _ = connection.send_ping() => {}
+                    () = async { while incoming.wait().await.is_some() {} } => {}
                 }
-                let _ = outgoing.data_bytes(last).await;
-                // The device answers once it has read that far: a
-                // connection dropped with its data unread is reset, and
-                // the cancel lost with it.
-                if let Some(connection) = connection {
-                    tokio::select! {
-                        _ = connection.send_ping() => {}
-                        () = async { while incoming.wait().await.is_some() {} } => {}
-                    }
-                }
-            })
-            .await;
-        }
+            }
+        })
+        .await;
     }
     drop(sending);
     match ended {
@@ -1294,39 +1195,6 @@ async fn pump(
 /// How long a session closed from this side during a transfer waits for the
 /// device to take the cancel.
 const CLOSE_FLUSH: Duration = Duration::from_secs(2);
-
-/// What a running transfer keeps of the device's data while it waits for
-/// its own to go out (#135).
-const PARKED_MOST: usize = 256 * 1024;
-
-/// After each step of a transfer: queues what it has to send, reports how
-/// it stands, and once it has ended gives the channel back to the terminal
-/// (what the device sent after it, then the input held meanwhile). Returns
-/// `false` if nobody is listening any more.
-fn transfer_step(
-    transfer: &mut Option<Box<modem::Transfer>>,
-    held: &mut Vec<super::Input>,
-    unsent: &mut VecDeque<super::Input>,
-    link: &mut Link,
-) -> bool {
-    let Some(running) = transfer else {
-        return true;
-    };
-    let output = running.take_output();
-    if !output.is_empty() {
-        unsent.push_back(super::Input::free(output));
-    }
-    if let Some(status) = running.take_status() {
-        link.report(SessionEvent::Transfer(status));
-    }
-    if !running.ended() {
-        return true;
-    }
-    let leftover = running.take_leftover();
-    *transfer = None;
-    unsent.extend(held.drain(..));
-    leftover.is_empty() || link.output(leftover)
-}
 
 /// Resolves at `deadline`; never without one.
 async fn until(deadline: Option<tokio::time::Instant>) {
@@ -1659,7 +1527,7 @@ async fn authenticate(
             ask_after_refusal = true;
             let mut result = None;
             // The certificate first: a server that trusts its authority
-            // may not know the key itself.
+            // may not know the key itself. (russh signs with SHA-2 for one.)
             if let Some(certificate) = certificate {
                 let identity = Identity::of_certificate(&certificate);
                 let tried = connection
@@ -1675,7 +1543,7 @@ async fn authenticate(
                 Some(result) => result,
                 None => {
                     let hash = rsa_hash(connection, key.algorithm()).await?;
-                    let identity = Identity::of_key(key.public_key().clone());
+                    let identity = Identity::of_key(key.public_key().clone()).signing_with(hash);
                     let tried = connection
                         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, hash))
                         .await
@@ -1860,7 +1728,8 @@ fn refused_outright(result: &AuthResult) -> bool {
 }
 
 /// The hash an RSA key signs with: the best SHA-2 one the server accepts,
-/// else SHA-1 (`ssh-rsa`). Other key types have one algorithm.
+/// else SHA-1 (`ssh-rsa`), which the user is told about ([`Sha1Login`]).
+/// Other key types have one algorithm.
 async fn rsa_hash(
     connection: &Handle<Client>,
     algorithm: Algorithm,
@@ -1944,7 +1813,8 @@ async fn with_agents(
             let tries = match &identity {
                 agent::Identity::Key(key) => Identity::of_key(key.clone()),
                 agent::Identity::Certificate(certificate) => Identity::of_certificate(certificate),
-            };
+            }
+            .signing_with(hash);
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -2335,11 +2205,38 @@ enum JumpLink {
 }
 
 struct OwnLink {
-    handle: Handle<Client>,
+    handle: Arc<Handle<Client>>,
+    /// Dropped with it: ends what [`OwnLink::open`] still waits for.
+    held: watch::Sender<()>,
     algorithms: NegotiatedAlgorithms,
     _guard: CommandGuard,
     /// Closes the channel it goes over, on a shared jump host's.
     _cut: Option<HopCut>,
+}
+
+impl OwnLink {
+    /// A channel to `host:port` as the jump host reaches them. It is opened
+    /// by a task of its own, which ends with the link: a channel the jump
+    /// host confirms after its asker has gone is closed, as others may go
+    /// over the connection too (a script's tunnels).
+    async fn open(&self, host: &str, port: u16) -> Result<Channel<client::Msg>, russh::Error> {
+        let handle = self.handle.clone();
+        let mut held = self.held.subscribe();
+        let host = host.to_owned();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opening = handle.channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0);
+            let opened = tokio::select! {
+                opened = opening => opened,
+                // Nothing is ever sent: the link has gone, and with this
+                // the connection.
+                _ = held.changed() => return,
+            };
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        let opened = answered.await.unwrap_or(Err(russh::Error::Disconnect));
+        opened.map(Unclaimed::take)
+    }
 }
 
 impl JumpLink {
@@ -2603,6 +2500,9 @@ async fn connect_device_once(
         Ok(connected) => connected,
         Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps.links, error).await),
     };
+    if access.has_a_reader() {
+        warn_of_sha1_logins([&logged_in.algorithms], prompter);
+    }
     let mut algorithms: Vec<_> = jumps
         .links
         .iter()
@@ -2618,6 +2518,23 @@ async fn connect_device_once(
         address,
         password,
     })
+}
+
+/// Tells the user which of `connections` a coming release refuses to log in
+/// to, as an RSA key signed the login with SHA-1 (#497); each once.
+fn warn_of_sha1_logins<'a>(
+    connections: impl IntoIterator<Item = &'a NegotiatedAlgorithms>,
+    prompter: &Prompter,
+) {
+    let mut warned = (prompter.warned.lock()).unwrap_or_else(PoisonError::into_inner);
+    for warning in connections
+        .into_iter()
+        .filter_map(NegotiatedAlgorithms::sha1_login_warning)
+    {
+        if warned.insert(warning.clone()) {
+            prompter.notice(&warning);
+        }
+    }
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -2902,7 +2819,8 @@ async fn connect_jumps_once(
                 JumpLink::Shared(lease)
             }
             Err(own) => JumpLink::Own(Box::new(OwnLink {
-                handle: own.handle,
+                handle: Arc::new(own.handle),
+                held: watch::Sender::new(()),
                 algorithms: own.algorithms,
                 _guard: own.guard,
                 _cut: own.cut,
@@ -2919,6 +2837,7 @@ async fn connect_jumps_once(
         for hop in &used_again {
             prompter.notice(&hop.told());
         }
+        warn_of_sha1_logins(links.iter().map(JumpLink::algorithms), prompter);
     }
     Ok(Jumps {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
@@ -2958,6 +2877,12 @@ impl JumpConnections {
     /// logged in to before it was opened (#125).
     pub(super) fn shared(&self) -> (Vec<SharedJumpUse>, Vec<SharedJumpUse>) {
         (self.jumps.shared(), self.jumps.used_again.clone())
+    }
+
+    /// What each connection agreed on, in connect order.
+    pub(crate) fn algorithms(&self) -> Vec<NegotiatedAlgorithms> {
+        let links = self.jumps.links.iter();
+        links.map(|link| link.algorithms().clone()).collect()
     }
 
     /// Why what went over them ended, if a jump host's connection did.
@@ -3260,11 +3185,7 @@ async fn channel_through(
     port: u16,
 ) -> Result<Channel<client::Msg>, OpenError> {
     let opened = match via.link {
-        JumpLink::Own(own) => {
-            own.handle
-                .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
-                .await
-        }
+        JumpLink::Own(own) => own.open(host, port).await,
         JumpLink::Shared(lease) => hop_channel::open(lease, host, port).await,
     };
     opened.map_err(|error| {
@@ -3494,16 +3415,6 @@ async fn log_in_with(
         // certificate nothing trusts would only fall back to its key.
         preferred.host_key_certificates = preferred.key.clone();
     }
-    let config = Arc::new(client::Config {
-        preferred,
-        // A link that goes silent is lost once the device has answered no
-        // keepalive for about three keepalive intervals (by default, connect
-        // timeouts); none at all when the setting is off (#111).
-        keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
-        keepalive_max: hop.keepalive_max as usize,
-        gex: algorithms::group_exchange(legacy_crypto),
-        ..client::Config::default()
-    });
     let negotiated = Arc::default();
     let ended = EndedWhy::default();
     let shown = Arc::default();
@@ -3523,15 +3434,13 @@ async fn log_in_with(
         shown: Arc::clone(&shown),
         heard: heard.clone(),
         negotiated: Arc::clone(&negotiated),
-        followed: hop.followed,
+        followed: hop.followed.clone(),
         ended: Arc::clone(&ended),
-        forward_agent: hop.forward_agent,
-        remote_forwards: hop.remote_forwards,
+        forward_agent: hop.forward_agent.clone(),
+        remote_forwards: hop.remote_forwards.clone(),
         authorities,
         revoked,
     };
-    // What the server sends first, for reporting a failed negotiation.
-    let first_bytes = FirstBytes::new();
     // A proxy command's failure, said if the handshake then fails (#127).
     let mut watch = None;
     // And what ends it with the session: held from here, so that a
@@ -3545,68 +3454,103 @@ async fn log_in_with(
     // The address this computer's socket is connected to, when it goes
     // straight to the hop (#352).
     let mut address = None;
-    let connected = async {
-        let connected = match via {
-            None => {
-                let carried = super::proxy::open(
-                    hop.proxy,
-                    hop.host,
-                    hop.port,
-                    Some(hop.username),
-                    hop.connect_timeout,
-                    Some(asker),
-                )
-                .await?;
-                watch = carried.watch();
-                address = carried.device_address(hop.proxy);
-                guard = carried.guard();
-                command = carried.approved().cloned();
-                progress.set(Step::Handshake(first_bytes.clone()));
-                let stream =
-                    Recording::new(carried.boxed(), first_bytes.clone()).telling(heard.clone());
-                client::connect_stream(config, stream, client).await
+    // Connecting again without the group exchange (#130).
+    let mut fixed_group = false;
+    let connected = loop {
+        // What the server sends first, for reporting a failed negotiation.
+        let first_bytes = FirstBytes::new();
+        let config = Arc::new(client::Config {
+            preferred: preferred.clone(),
+            // A link that goes silent is lost once the device has answered no
+            // keepalive for about three keepalive intervals (by default, connect
+            // timeouts); none at all when the setting is off (#111).
+            keepalive_interval: hop.keepalive.interval(hop.connect_timeout),
+            keepalive_max: hop.keepalive_max as usize,
+            gex: algorithms::group_exchange(legacy_crypto),
+            ..client::Config::default()
+        });
+        let client = client.clone();
+        let connected = async {
+            let connected = match via {
+                None => {
+                    let carried = super::proxy::open(
+                        hop.proxy,
+                        hop.host,
+                        hop.port,
+                        Some(hop.username),
+                        hop.connect_timeout,
+                        Some(asker),
+                    )
+                    .await?;
+                    watch = carried.watch();
+                    address = carried.device_address(hop.proxy);
+                    guard = carried.guard();
+                    command = carried.approved().cloned();
+                    progress.set(Step::Handshake(first_bytes.clone()));
+                    let stream =
+                        Recording::new(carried.boxed(), first_bytes.clone()).telling(heard.clone());
+                    client::connect_stream(config, stream, client).await
+                }
+                Some(via) => {
+                    let (stream, its_cut) = open_through(&via, hop.host, hop.port).await?;
+                    cut = its_cut;
+                    progress.set(Step::Handshake(first_bytes.clone()));
+                    let stream = Recording::new(stream, first_bytes.clone()).telling(heard.clone());
+                    client::connect_stream(config, stream, client).await
+                }
+            };
+            match connected {
+                Ok(connection) => Ok(connection),
+                Err(ClientError::Refused(error)) => Err(error),
+                // Not a byte from the device: it hung up before its banner.
+                Err(ClientError::Ssh(russh::Error::IO(_) | russh::Error::Disconnect))
+                    if first_bytes.is_empty() =>
+                {
+                    Err(OpenError::ClosedBeforeLogin)
+                }
+                Err(ClientError::Ssh(russh::Error::IO(error))) => Err(handshake_broke(&error)),
+                Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
+                    negotiation_failure(kind, theirs, &first_bytes.take(), legacy_crypto),
+                ),
+                // A group exchange whose group was refused, or another fault;
+                // without a group exchange there is no such group to read.
+                Err(ClientError::Ssh(russh::Error::KexInit)) if !fixed_group => Err(
+                    algorithms::refused_group(&first_bytes.take(), legacy_crypto)
+                        .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation),
+                ),
+                Err(ClientError::Ssh(russh::Error::WrongServerSig)) => {
+                    Err(OpenError::HostKeySignature)
+                }
+                Err(ClientError::Ssh(error)) => Err(protocol(error)),
             }
-            Some(via) => {
-                let (stream, its_cut) = open_through(&via, hop.host, hop.port).await?;
-                cut = its_cut;
-                progress.set(Step::Handshake(first_bytes.clone()));
-                let stream = Recording::new(stream, first_bytes.clone()).telling(heard.clone());
-                client::connect_stream(config, stream, client).await
-            }
-        };
-        match connected {
-            Ok(connection) => Ok(connection),
-            Err(ClientError::Refused(error)) => Err(error),
-            // Not a byte from the device: it hung up before its banner.
-            Err(ClientError::Ssh(russh::Error::IO(_) | russh::Error::Disconnect))
-                if first_bytes.is_empty() =>
-            {
-                Err(OpenError::ClosedBeforeLogin)
-            }
-            Err(ClientError::Ssh(russh::Error::IO(error))) => Err(handshake_broke(&error)),
-            Err(ClientError::Ssh(russh::Error::NoCommonAlgo { kind, theirs, .. })) => Err(
-                negotiation_failure(kind, theirs, &first_bytes.take(), legacy_crypto),
-            ),
-            // A group exchange whose group was refused, or another fault.
-            Err(ClientError::Ssh(russh::Error::KexInit)) => Err(algorithms::refused_group(
-                &first_bytes.take(),
-                legacy_crypto,
-            )
-            .map_or_else(|| protocol(russh::Error::KexInit), OpenError::Negotiation)),
-            Err(ClientError::Ssh(russh::Error::WrongServerSig)) => Err(OpenError::HostKeySignature),
-            Err(ClientError::Ssh(error)) => Err(protocol(error)),
         }
-    }
-    .await;
-    // Needed only for a failed negotiation: stop keeping what arrives.
-    drop(first_bytes.take());
+        .await;
+        // Needed only for a failed negotiation: stop keeping what arrives.
+        drop(first_bytes.take());
+        match connected {
+            // The device's group was too small, and it offers a fixed one the
+            // session takes: once more, without the group exchange. The
+            // host key was not looked at yet, and no login tried.
+            Err(OpenError::Negotiation(failure))
+                if !fixed_group && failure.reached_without_group_exchange() =>
+            {
+                fixed_group = true;
+                algorithms::leave_out_group_exchange(&mut preferred);
+                // What carried the first connection is told to end.
+                guard = None;
+                cut = None;
+                progress.set(first_step(&hop, via.as_ref()));
+            }
+            connected => break connected,
+        }
+    };
     let mut connection = match connected {
         Ok(connection) => connection,
         Err(error) => return Err(blame_proxy_command(error, watch, hop.proxy).await),
     };
     progress.set(Step::At(ConnectStage::Login));
     prompter.login_begins();
-    let agreed = negotiated
+    let mut agreed = negotiated
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
@@ -3639,6 +3583,9 @@ async fn log_in_with(
         OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
         error => error,
     })?;
+    if identity.as_ref().is_some_and(|key| key.signed_with_sha1) {
+        agreed.sha1_login = Some(Sha1Login::under(legacy_crypto));
+    }
     if hop.jump_host.is_some() {
         *opener
             .lock()

@@ -9,6 +9,7 @@
     type ProfileSummary,
   } from "./credentials";
   import { profiles, refreshProfiles, saveProfile } from "./profiles.svelte";
+  import { onlyTheVault, vaultRequired } from "./policy.svelte";
   import SecretPlace from "./SecretPlace.svelte";
   import { placeDraft, placeReference } from "./secretManagers";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
@@ -67,8 +68,9 @@
   let enablePlace = $state(placeDraft(initial?.managed?.enable_secret));
   let error = $state<string | null>(null);
   let busy = $state(false);
-  /** Saving where only the vault can keep a profile (no keychain, vault
-   * off): why it must be turned on, then the form that does it. */
+  /** Saving where only the vault can keep a profile (no keychain, or a
+   * policy that requires the vault, #176) and it is off: why it must be
+   * turned on, then the form that does it. */
   let needsVault = $state<"explain" | "turn-on" | null>(null);
   /** Saving the first password of somebody new (#509): where it should be
    * kept, then the form that turns the vault on, then what that had to say
@@ -315,11 +317,13 @@
   }
 
   /** The vault is on: the profile typed is saved into it. */
-  async function vaultTurnedOn() {
+  async function vaultTurnedOn(status: VaultStatus, note?: string) {
     needsVault = null;
-    await refreshProfiles();
-    await save();
+    await vaultChosen(status, note);
   }
+
+  /** There is a keychain, which the policy keeps from being used. */
+  const keychainBarred = $derived(profiles.view.no_keychain === null);
 
   const keep = (stored: boolean) => (stored ? "Unchanged" : "");
 </script>
@@ -328,13 +332,17 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="needs-vault" data-needs-vault={needsVault} {onkeydown}>
     <p>
-      This system has no keychain the app can use, so profiles can only be kept
-      in the vault, behind a master password. Turn the vault on to save this
-      profile; what you typed is kept meanwhile.
+      {keychainBarred
+        ? `${onlyTheVault() ?? "The vault is needed"}, so profiles can only be kept there, behind a master password.`
+        : "This system has no keychain the app can use, so profiles can only be kept in the vault, behind a master password."}
+      {keychainBarred && !vaultRequired()
+        ? "Try again in a moment, or turn the vault on to save this profile now"
+        : "Turn the vault on to save this profile"}; what you typed is kept
+      meanwhile.
     </p>
     {#if needsVault === "turn-on"}
       <TurnOnVaultForm
-        keychain={false}
+        keychain={keychainBarred}
         onturnedon={vaultTurnedOn}
         oncancel={() => (needsVault = "explain")}
       />

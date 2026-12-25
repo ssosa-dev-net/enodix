@@ -6,6 +6,7 @@
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import CopyButton from "./CopyButton.svelte";
   import { inventory, setFolderDescription } from "./inventory.svelte";
+  import { listDescription } from "./leftFields";
   import { followOnDisk } from "./onDisk.svelte";
   import type { WorkspaceRoot } from "./madeFor";
   import { ChangedOnDisk as Changed } from "./workspace";
@@ -32,11 +33,18 @@
   // svelte-ignore state_referenced_locally
   let text = $state(description ?? "");
   let saving = $state(false);
+  /** Ends with the saves begun so far. */
+  let running: Promise<unknown> = Promise.resolve();
   let closed = false;
+  const folder = here || "the workspace folder";
   onDestroy(() => {
     closed = true;
     if (disk.other)
-      inventory.editError = `What you typed as the description of ${here || "the workspace folder"} was not saved: it changed on disk meanwhile.`;
+      inventory.editError = `What you typed as the description of ${folder} was not saved: it changed on disk meanwhile.`;
+  });
+  listDescription({
+    unsaved: () => (text === shown.text ? null : folder),
+    saved: () => running,
   });
 
   const disk = followOnDisk({
@@ -54,6 +62,10 @@
 
   /** The box was left, with other text than what is being saved. */
   let leftAgain = false;
+
+  function begin() {
+    running = Promise.allSettled([running, save()]);
+  }
 
   async function save() {
     // The user chooses first.
@@ -109,7 +121,7 @@
     keepTitle="Save what you typed over the version on disk"
     onchoose={(_, keep) => {
       disk.choose(keep);
-      void save();
+      begin();
     }}
   />
 {/if}
@@ -121,7 +133,7 @@
     bind:value={text}
     onchange={(event) => {
       text = event.currentTarget.value;
-      void save();
+      begin();
     }}></textarea>
   <CopyButton value={shown.text} what="description" />
 </span>

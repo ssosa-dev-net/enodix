@@ -9,7 +9,7 @@ use tauri::async_runtime::block_on;
 use tauri::ipc::InvokeResponseBody;
 use tempfile::TempDir;
 
-use super::app::{Hearing, TestApp, SESSION_WAIT};
+use super::app::{Heard, TestApp, SESSION_WAIT};
 use super::support::{TestSshServer, PASSWORD, USERNAME};
 
 /// The next event of `kind`, whatever comes before it.
@@ -138,7 +138,7 @@ fn a_session_window_is_told_that_its_files_tabs_host_was_renamed() {
 
 /// Waits until the windows are told of the session windows `wanted` and
 /// their names.
-fn told_of_the_session_windows(told: &Hearing<String>, wanted: &[&str]) {
+fn told_of_the_session_windows(told: &Heard<String>, wanted: &[&str]) {
     let mut last = None;
     loop {
         let Ok(windows) = told.recv_timeout(SESSION_WAIT) else {

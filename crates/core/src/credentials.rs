@@ -22,6 +22,7 @@
 //! No `Debug` output here shows a secret.
 
 use crate::names;
+use crate::policy::Forbidden;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -349,6 +350,13 @@ pub trait CredentialStore: Send + Sync {
         VaultStatus::Off
     }
 
+    /// Why this store names its logins and gives none out, where it does:
+    /// the policy requires the vault, which is off (#176). Connecting then
+    /// asks for a login, as if they were not set up here.
+    fn withholds_logins(&self) -> Option<Forbidden> {
+        None
+    }
+
     /// Whether every entry of `contents` could be put into this store,
     /// checked before any is: the first that could not, named. Stores with
     /// no limit of their own hold anything.
@@ -571,6 +579,12 @@ impl StoreContents {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct StoreError(pub String);
+
+impl From<Forbidden> for StoreError {
+    fn from(why: Forbidden) -> Self {
+        Self(why.to_string())
+    }
+}
 
 /// A store that keeps profiles and secrets in memory until it is dropped.
 #[derive(Default)]
@@ -811,6 +825,9 @@ pub enum HostLogin {
     /// The host names a profile this store has nothing for: the user has
     /// to set it up (or log in by hand).
     NotSetUp { profile: String },
+    /// Its profile is stored here and not given out
+    /// ([`CredentialStore::withholds_logins`]): the user can log in by hand.
+    Withheld { profile: String, why: Forbidden },
     /// No profile: ask for a username and password.
     Prompt,
     /// Over telnet: the device asks for the login in the terminal, so
@@ -828,6 +845,12 @@ pub enum HostLogin {
     /// (#93): nothing is sent until the user confirms the new address
     /// ([`Profiles::accept_address`]); then ask again.
     Moved(AddressChanges),
+}
+
+impl From<Forbidden> for ProfileError {
+    fn from(why: Forbidden) -> Self {
+        Self::Store(why.into())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -917,7 +940,8 @@ pub(crate) struct Sighting {
 }
 
 /// The [`Sighting`] of each of the hosts `ids` of `workspace`: none for a
-/// host that is not there, a raw TCP one, or a serial one with no port.
+/// host that is not there, a raw TCP one, a serial one with no port, or one
+/// whose way cannot be read (#620).
 pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> {
     ids.iter()
         .filter_map(|id| {
@@ -930,6 +954,10 @@ pub(crate) fn sightings(workspace: &Workspace, ids: &[HostId]) -> Vec<Sighting> 
             };
             let mut place = place_of(&host, way)?;
             if way != LoginWay::Serial {
+                // Not where a login would go: seen once it can be read.
+                if workspace.unreadable_way(&host).is_some() {
+                    return None;
+                }
                 let first = workspace.first_hop(&host);
                 if first.host.id == host.host.id {
                     place = place.through(first.proxy_route().map(|proxy| proxy.to_string()));
@@ -1118,6 +1146,30 @@ impl<'a> Profiles<'a> {
     /// nothing stored can be read until it is unlocked.
     pub fn vault_locked(&self) -> bool {
         self.store.vault_status() == VaultStatus::Locked
+    }
+
+    /// The profile called `name` to connect with: none where the store
+    /// withholds it ([`CredentialStore::withholds_logins`]), so that the user
+    /// can type a login.
+    pub(crate) fn usable(&self, name: &str) -> Result<Option<CredentialProfile>, ProfileError> {
+        match self.profile(name) {
+            Err(ProfileError::Store(_)) if self.store.withholds_logins().is_some() => Ok(None),
+            found => found,
+        }
+    }
+
+    /// Why the profile called `name` is not given out now, where it is stored
+    /// and withheld (#176).
+    pub(crate) fn withheld(&self, name: &str) -> Option<Forbidden> {
+        let why = self.store.withholds_logins()?;
+        (!matches!(self.profile_summary(name), Ok(None))).then_some(why)
+    }
+
+    /// Why the jump host called `name` ([`JumpHost::name`]) asks for its
+    /// login, where its own profile is [`withheld`](Self::withheld).
+    pub(crate) fn jump_login_withheld(&self, name: &str) -> Option<Forbidden> {
+        let jump = self.workspace.resolve_host(&HostId::new(name))?;
+        self.withheld(&jump.settings.credential_profile.as_ref()?.value)
     }
 
     /// The stored profiles, by name ignoring case.
@@ -1412,11 +1464,27 @@ impl<'a> Profiles<'a> {
         self.login_over(&host, protocol)
     }
 
+    /// Refuses `host` over `protocol` when its jump host or proxy is set but
+    /// cannot be read (#620). The serial console goes no way at all.
+    fn refuse_unreadable_way(
+        &self,
+        host: &ResolvedHost,
+        protocol: Protocol,
+    ) -> Result<(), ProfileError> {
+        match self.workspace.unreadable_way(host) {
+            Some(refused) if protocol != Protocol::Serial => Err(refused.into()),
+            _ => Ok(()),
+        }
+    }
+
     fn login_over(
         &self,
         host: &ResolvedHost,
         protocol: Protocol,
     ) -> Result<HostLogin, ProfileError> {
+        // Nobody types a login, or says yes to an address, for a host that
+        // is then refused.
+        self.refuse_unreadable_way(host, protocol)?;
         // The host's own profile over SSH, and over telnet or serial when
         // it answers the device's login questions (#131); jump hosts
         // unless on the serial console.
@@ -1446,14 +1514,18 @@ impl<'a> Profiles<'a> {
         let Some(name) = host.settings.credential_profile.as_ref() else {
             return Ok(HostLogin::Prompt);
         };
-        Ok(match self.profile(&name.value)? {
+        Ok(match self.usable(&name.value)? {
             Some(profile) => HostLogin::Profile {
                 target: host.ssh_target_with(profile.username.clone(), self.ssh_auth(&profile)),
                 profile: profile.name.clone(),
             },
-            None => HostLogin::NotSetUp {
-                profile: name.value.clone(),
-            },
+            None => {
+                let profile = name.value.clone();
+                match self.withheld(&profile) {
+                    Some(why) => HostLogin::Withheld { profile, why },
+                    None => HostLogin::NotSetUp { profile },
+                }
+            }
         })
     }
 
@@ -1539,6 +1611,9 @@ impl<'a> Profiles<'a> {
     /// serves sessions.
     pub fn host_profile(&self, id: &HostId) -> Result<CredentialProfile, ProfileError> {
         let host = self.resolve(id)?;
+        // Nor to a script that would use it where the workspace says to go
+        // another way (#620).
+        self.refuse_unreadable_way(&host, host.settings.protocol.value)?;
         // Refused at a new address; else the place is kept, so that a host
         // only scripts reach is guarded too. A script logs in the way the
         // host's protocol goes (#343): a telnet host's password goes over
@@ -1571,6 +1646,7 @@ impl<'a> Profiles<'a> {
         let mut target = match self.login_over(&host, Protocol::Ssh)? {
             HostLogin::Profile { target, .. } => target,
             HostLogin::NotSetUp { profile } => return Err(ProfileError::NotSetUp(profile)),
+            HostLogin::Withheld { why, .. } => return Err(why.into()),
             HostLogin::Moved(changes) => return Err(ProfileError::AddressChanged(changes)),
             HostLogin::Prompt | HostLogin::Telnet | HostLogin::Raw | HostLogin::Serial => {
                 return Err(ProfileError::Invalid(format!(
@@ -1612,7 +1688,10 @@ impl<'a> Profiles<'a> {
     /// it last went to waits for the user's yes
     /// ([`ProfileError::AddressChanged`], #93).
     pub(crate) fn proxy_of(&self, host: &ResolvedHost) -> Result<Option<Proxy>, ProfileError> {
-        let first = self.workspace.first_hop(host);
+        // Never `None` for a way that cannot be worked out: that reads as
+        // connected directly.
+        let chain = self.workspace.jump_chain(host)?;
+        let first = chain.first().unwrap_or(host);
         let address = match first.proxy_route() {
             None => return Ok(None),
             // A proxy command (#127, part 2): run once approved on this
@@ -1776,9 +1855,13 @@ impl<'a> Profiles<'a> {
             ),
             proxy,
         });
-        // Never a secret: only what the profile says, not its password.
+        // Never a secret: only what the profile says, not its password. One
+        // that is withheld says why, as there is nowhere to type a username.
         let profile = match host.settings.credential_profile.as_ref() {
-            Some(named) => self.profile_summary(&named.value)?,
+            Some(named) => match self.withheld(&named.value) {
+                Some(why) => return Err(why.into()),
+                None => self.profile_summary(&named.value)?,
+            },
             None => None,
         };
         let identity_file = profile.as_ref().and_then(|profile| match &profile.auth {
@@ -1862,7 +1945,7 @@ impl<'a> Profiles<'a> {
             .as_ref()
             .map_or(0, |(pool, _)| pool.profile_changes());
         let profile = match jump.settings.credential_profile.as_ref() {
-            Some(profile) => self.profile(&profile.value)?,
+            Some(profile) => self.usable(&profile.value)?,
             None => None,
         };
         let used = profile.as_ref().map(|profile| profile.name.clone());
@@ -2077,7 +2160,9 @@ impl<'a> Profiles<'a> {
 
     /// The logins with a stored profile on the way to `host`: `host`'s own
     /// going `own` (if any), then its jump hosts' (if `jumps`). A jump
-    /// chain that cannot be worked out adds none (connecting says why).
+    /// chain that cannot be worked out adds none (connecting says why), and
+    /// a way that cannot be read leaves out the host's own too (#620):
+    /// where it goes is not known, so there is no place to say yes to.
     fn legs(
         &self,
         host: &ResolvedHost,
@@ -2086,6 +2171,9 @@ impl<'a> Profiles<'a> {
     ) -> Result<Vec<Leg>, ProfileError> {
         let mut legs = Vec::new();
         if self.places.is_none() {
+            return Ok(legs);
+        }
+        if own != Some(LoginWay::Serial) && self.workspace.unreadable_way(host).is_some() {
             return Ok(legs);
         }
         // The first hop's place is through its proxy (#127): a proxy put
@@ -2199,7 +2287,14 @@ impl<'a> Profiles<'a> {
                 return Ok(found.clone());
             }
         }
-        let found = self.profile(name)?.map(|mut profile| {
+        // One that is withheld (#176) counts all the same: it may be given out
+        // by the time the connection is made.
+        let withheld = |profile: ProfileSummary| LegProfile {
+            name: profile.name,
+            password: matches!(profile.auth, AuthSummary::Password),
+            enable_secret: profile.has_enable_secret,
+        };
+        let read = |mut profile: CredentialProfile| {
             let summary = LegProfile {
                 name: profile.name.clone(),
                 // Wherever it is kept: one from a secret manager is sent
@@ -2216,7 +2311,13 @@ impl<'a> Profiles<'a> {
             };
             profile.wipe();
             summary
-        });
+        };
+        let found = match self.profile(name) {
+            Err(ProfileError::Store(_)) if self.store.withholds_logins().is_some() => {
+                self.profile_summary(name)?.map(withheld)
+            }
+            found => found?.map(read),
+        };
         if let Some(memo) = self
             .memo
             .lock()
@@ -2402,7 +2503,7 @@ impl Profiles<'_> {
         let Some(named) = host.settings.credential_profile.as_ref() else {
             return Ok(None);
         };
-        let Some(mut profile) = self.profile(&named.value)? else {
+        let Some(mut profile) = self.usable(&named.value)? else {
             return Ok(None);
         };
         if let Err(error) = self.settle(host, Some(way), false) {

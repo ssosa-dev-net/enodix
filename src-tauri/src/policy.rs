@@ -2,6 +2,9 @@
 //! which controls it decides and what is wrong with it. The core reads it and
 //! enforces it by itself; no command here changes anything.
 
+use std::sync::Arc;
+
+use enodix_core::credentials::VaultLocker;
 use enodix_core::policy::{self, Held, PolicyReport};
 use enodix_core::workspace::Settings;
 use serde::Serialize;
@@ -26,9 +29,11 @@ pub(super) struct PolicyView {
 }
 
 /// Tells the windows of every change of the policy, as long as the app
-/// runs. Called on the thread that reads it.
-pub(super) fn tell_windows(app: AppHandle) {
+/// runs, and `locker`, which drops the logins it takes out of use. Called on
+/// the thread that reads it.
+pub(super) fn tell_windows(app: AppHandle, locker: Arc<VaultLocker>) {
     policy::on_change(move || {
+        locker.follow_policy();
         let _ = app.emit(POLICY_CHANGED_EVENT, ());
     });
 }

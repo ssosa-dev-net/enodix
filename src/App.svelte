@@ -21,6 +21,7 @@
   import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
   import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
   import {
+    commentQuestions,
     letNoneGo,
     lostComments,
     lostWords,
@@ -91,6 +92,7 @@
     onDockRun,
     MAIN_WINDOW_ID,
     onMainWindowRequest,
+    onClosedArrived,
     onSessionArrived,
     onSessionWindowAnswering,
     onSnippetTarget,
@@ -150,6 +152,7 @@
   } from "./lib/jobs.svelte";
   import { forgetClosedDrafts, jobDrafts } from "./lib/jobTabs.svelte";
   import {
+    failedEdits,
     hostRole,
     hostSafety,
     inventory,
@@ -175,10 +178,12 @@
     workspaceChanged,
     workspaceHere,
     type Item,
+    type SessionTool,
   } from "./lib/inventory.svelte";
   import {
     acceptLoginAddress,
     hostLogin,
+    withheldText,
     type AddressChange,
   } from "./lib/credentials";
   import { trackHighlightRules } from "./lib/highlight.svelte";
@@ -188,6 +193,7 @@
     type WorkspaceRoot,
   } from "./lib/madeFor";
   import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
     followProfiles,
@@ -235,6 +241,7 @@
     editLayout,
     layoutNames,
     layoutOffer,
+    openLayoutWindows,
     panesOf,
     resetLayout,
     restoreLayout,
@@ -244,6 +251,7 @@
     type LayoutSource,
     type OfferedLayout,
     type PaneId,
+    type OwnButton,
     type RestoredTab,
     type SavedTab,
     type TabId,
@@ -251,13 +259,20 @@
     viewOf,
   } from "./lib/layout";
   import ClosedTab from "./lib/ClosedTab.svelte";
+  import { closedTarget, movedTab, savedOf } from "./lib/closedTabs";
   import { TabMarks } from "./lib/tabMarks.svelte";
   import RestoreBar from "./lib/RestoreBar.svelte";
   import SaveLayout from "./lib/SaveLayout.svelte";
   import Save from "@lucide/svelte/icons/save";
   import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
   import Trash2 from "@lucide/svelte/icons/trash-2";
-  import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
+  import {
+    askForKeys,
+    givingKeys,
+    keyMark,
+    keysAsked,
+    keysNow,
+  } from "./lib/keys";
   import {
     activeKeys,
     bindingOf,
@@ -300,6 +315,8 @@
         /** The protocol the user chose; null: the host's own. */
         protocol: Protocol | null;
         missingProfile: string | null;
+        /** What to say of a profile that is stored and not used now. */
+        withheld?: string;
         /** Why the host's profile could not log in, and its username. */
         fallback?: { reason: string; username: string };
       }
@@ -347,7 +364,12 @@
      * production is the core's word. `workspace`: the one whose layout it
      * is of, by its root.
      */
-    restored?: { production: boolean; workspace: WorkspaceRoot };
+    restored?: {
+      production: boolean;
+      workspace: WorkspaceRoot;
+      /** What it is kept as, by its host's id now. */
+      saved: SavedTab;
+    };
   }
 
   let name = $state("");
@@ -621,6 +643,17 @@
           const moved = moves.find((move) => move.from === session.hostId);
           if (!moved) continue;
           session.hostId = moved.to;
+          // A closed tab connects to the host by its new id (#233).
+          const { restored } = session;
+          const saved = restored && movedTab(restored.saved, moves);
+          const closed = saved && closedTarget(saved, root);
+          if (saved && closed) {
+            const { target, name, title } = closed;
+            restored.saved = saved;
+            session.source = { kind: "target", target, name, title };
+            session.name = name;
+            session.title = title;
+          }
           const host = tree ? findHost(tree, moved.to) : null;
           if (session.profileLogin && host) session.profileLogin.host = host;
         }
@@ -964,25 +997,6 @@
   // Kept layouts (#104): the last run's, offered at a start, and the ones
   // saved by name. Restoring never connects: each tab comes back closed.
 
-  /** What a tab was, as a layout keeps it; null for one it cannot keep. */
-  function savedOf(target: ConnectTarget, name: string): SavedTab | null {
-    switch (target.kind) {
-      case "host":
-        return { kind: "host", host: target.id, protocol: "own", name };
-      case "telnet":
-        return { kind: "host", host: target.id, protocol: "telnet", name };
-      case "raw":
-        return { kind: "host", host: target.id, protocol: "raw", name };
-      case "serial":
-        return { kind: "host", host: target.id, protocol: "serial", name };
-      case "local":
-        return { kind: "local", shell: target.shell };
-      default:
-        // A quick connection holds a typed password and names no host.
-        return null;
-    }
-  }
-
   /** The layout the last run left, on offer; null: none or answered. */
   let layoutOffered = $state<OfferedLayout | null>(null);
   /** The names of the layouts saved for the open workspace. */
@@ -1031,10 +1045,11 @@
   /**
    * Asks the core to connect the closed tabs `tabs` (#104): `named` is the
    * one whose own button was pressed. The core decides from the workspace as
-   * it is now and refuses a production host unless it is named alone; a tab
-   * it left closed shows as production from then on.
+   * it is now and refuses a production host unless it is named alone, by a
+   * button that said it is one; a tab it left closed shows as production
+   * from then on.
    */
-  async function connectClosed(tabs: TabId[], named: TabId | null) {
+  async function connectClosed(tabs: TabId[], named: OwnButton | null) {
     // The core releases none whose workspace is not open any more (#518).
     const workspace = sessions[tabs[0]]?.restored?.workspace ?? NO_WORKSPACE;
     let result;
@@ -1044,7 +1059,7 @@
       inventory.editError = `The tabs could not be connected: ${error}`;
       return;
     }
-    openAllRestored(result.released, named === null);
+    openAllRestored(result.released, named === null ? Date.now() : null);
     for (const tab of tabs) {
       const session = sessions[tab];
       if (session?.restored && !result.released.includes(tab)) {
@@ -1054,11 +1069,10 @@
   }
 
   /** Opens the closed tabs `tabs`, which the core released. `together`:
-   * the user asked for no one of them, so that one finds out whether a
-   * stored password is right before the others send it (#488). */
-  function openAllRestored(tabs: TabId[], together: boolean) {
-    const at = together ? Date.now() : undefined;
-    for (const tab of tabs) openRestored(tab, at);
+   * when they were asked for, if no one of them was, so that one finds out
+   * whether a stored password is right before the others send it (#488). */
+  function openAllRestored(tabs: TabId[], together: number | null) {
+    for (const tab of tabs) openRestored(tab, together ?? undefined);
   }
 
   /** Opens the session of the closed tab `tab`, which the core released:
@@ -1094,51 +1108,25 @@
     restored: RestoredTab,
     workspace: WorkspaceRoot,
   ): OpenSession | null {
-    const saved = restored.saved;
-    if (saved.kind === "host") {
-      const id = saved.host;
-      const target: ConnectTarget =
-        saved.protocol === "own"
-          ? { kind: "host", workspace, id, credentials: null }
-          : { kind: saved.protocol, workspace, id };
-      const host = inventory.workspace
-        ? findHost(inventory.workspace.tree, saved.host)
-        : null;
-      const title = host ? host.name : saved.name;
-      return {
-        source: { kind: "target", target, name: saved.name, title },
-        name: saved.name,
-        title,
-        address: host ? addressBesides(host, title) : null,
-        jumpHost: null,
-        hostId: saved.host,
+    const closed = closedTarget(restored.saved, workspace);
+    if (!closed) return null;
+    const { target, name, title, address, safety, role } = closed;
+    return {
+      source: { kind: "target", target, name, title },
+      name,
+      title,
+      address,
+      jumpHost: null,
+      hostId: closed.host,
+      workspace: closed.workspace,
+      safety,
+      role,
+      restored: {
+        production: restored.production,
         workspace,
-        safety: hostSafety(saved.host) ?? NO_SAFETY,
-        role: hostRole(saved.host),
-        restored: { production: restored.production, workspace },
-      };
-    }
-    if (saved.kind === "local") {
-      const target: ConnectTarget = { kind: "local", shell: saved.shell };
-      return {
-        source: {
-          kind: "target",
-          target,
-          name: "Local shell",
-          title: "Local shell",
-        },
-        name: "Local shell",
-        title: "Local shell",
-        address: null,
-        jumpHost: null,
-        hostId: null,
-        workspace: null,
-        safety: NO_SAFETY,
-        role: null,
-        restored: { production: false, workspace },
-      };
-    }
-    return null;
+        saved: restored.saved,
+      },
+    };
   }
 
   /** Whether any tab has a session running: opening a layout would end it. */
@@ -1172,7 +1160,8 @@
   async function restoreKept(source: LayoutSource) {
     if (refusedBySessions()) return;
     const workspace = workspaceHere();
-    // Session windows keep their tabs: only this window's are replaced.
+    // Session windows keep what they have open: only this window's tabs are
+    // replaced, and windows of nothing but closed tabs.
     const losing = await beforeTabsClose("opening the layout", false);
     if (!losing) return requestKeys();
     const { transfers, edits } = losing;
@@ -1199,8 +1188,12 @@
     }
     losing.settled();
     layoutOffered = null;
+    // A newer layout is shown already if closed tabs arrived meanwhile
+    // (`onClosedArrived`): what it has stays.
+    const newer = layout !== null && layout.revision > restored.layout.revision;
     for (const key of Object.keys(sessions)) {
       const tab = Number(key);
+      if (newer && placement.has(tab)) continue;
       delete sessions[tab];
       delete states[tab];
       delete sizes[tab];
@@ -1216,7 +1209,15 @@
     }
     // Only what the user chose connects by itself, and never a production
     // host (the core leaves those out of `released`).
-    openAllRestored(restored.released, true);
+    openAllRestored(restored.released, restored.together);
+    // Its session windows open beside this one, their tabs closed (#233).
+    if (restored.windows.length > 0) {
+      try {
+        await openLayoutWindows(restored.windows);
+      } catch (error) {
+        inventory.editError = `A session window of the layout could not be opened: ${error}`;
+      }
+    }
   }
 
   function dismissOffer() {
@@ -2081,19 +2082,37 @@
     transfers: number;
     jobs: number;
     edits: number;
+    descriptions: string[];
   } | null>(null);
 
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
   // every window and every session, and cancels every job (#124): asked
   // once if a session is opening or connected in any window, a transfer or
-  // a job runs, else at once.
+  // a job runs or something typed is not saved, else at once.
+  let savingFields = false;
   void getCurrentWindow().onCloseRequested(async (event) => {
     event.preventDefault();
-    if (quitting) return;
+    // The question about comments is of an edit not saved yet: answered
+    // first, also if it came of the field committed here.
+    if (quitting || savingFields || lostComments.current) return;
     // Unsaved host edits first (#10): Cancel keeps the window open. A
-    // field being typed in is committed first, so that it is asked about.
+    // field being typed in is committed first, so that it is asked about,
+    // and has the keys again after Cancel.
+    const failedBefore = failedEdits();
+    const askedBefore = commentQuestions();
+    const notSaved = () =>
+      lostComments.current !== null || failedEdits() !== failedBefore;
+    const keys = keysNow();
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
+    keys.giveBack();
+    // One that could not be saved keeps the window open, and the panel says
+    // why; so does one that asks about comments, however it is answered and
+    // however soon (#650).
+    savingFields = true;
+    await leftFieldsSaved();
+    savingFields = false;
+    if (notSaved() || commentQuestions() !== askedBefore) return;
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -2101,8 +2120,13 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs + edits === 0) await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs, edits };
+    if (notSaved()) return;
+    // One that changed on disk is the user's to choose: asked about, as the
+    // choice may be out of sight.
+    const descriptions = unsavedDescriptions();
+    if (live + transfers + jobs + edits + descriptions.length === 0)
+      await closeMainWindow();
+    else quitting = { live, elsewhere, transfers, jobs, edits, descriptions };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -2467,6 +2491,19 @@
     requestKeys();
   });
 
+  // The closed tabs of a session window that died, or that could not be
+  // opened (#233), come here as they were.
+  void onClosedArrived(({ closed, layout: shown }) => {
+    for (const restored of closed.tabs) {
+      if (sessions[restored.tab]) continue;
+      const session = closedSession(restored, closed.workspace);
+      if (session) sessions[restored.tab] = session;
+    }
+    adopt(shown);
+    // An older layout than the one shown: some may be gone by now.
+    forgetClosedTabs();
+  });
+
   // A session window whose page stopped answering (#120), as the shell
   // tells it: offered to bring its sessions here, until it answers again,
   // is closed, or the user chooses to wait.
@@ -2509,11 +2546,16 @@
     await edit({ kind: "dismissTab", tab });
   }
 
-  /** Shows the connect view (with `next`) in the active pane. */
-  async function showConnectView(next: View) {
+  /** Shows the connect view (with `next`) in the active pane. `ask`: as
+   * for `edit`. */
+  async function showConnectView(next: View, ask = true) {
     view = next;
     if (layout)
-      await edit({ kind: "showConnectView", pane: layout.activePane });
+      await edit(
+        { kind: "showConnectView", pane: layout.activePane },
+        undefined,
+        ask,
+      );
   }
 
   // The profiles a workspace names change with its files, and each
@@ -2556,6 +2598,12 @@
     // Another workspace opened meanwhile: nothing is asked for a host it
     // does not have, or has as another device (#518).
     if (leftMeanwhile(workspace, host.name)) return false;
+    if (login.kind === "unreadable") {
+      // Nothing to log in to (#620); several at once are counted.
+      if (!quiet)
+        inventory.editError = `Cannot connect ${host.name}: ${login.reason}`;
+      return false;
+    }
     if (login.kind === "moved") {
       // Several at once: not opened, and not asked about here.
       if (quiet) return false;
@@ -2583,13 +2631,19 @@
     }
     if (quiet) return false;
     const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-    void showConnectView({
-      kind: "prompt",
-      workspace,
-      host,
-      protocol,
-      missingProfile,
-    });
+    // The form takes the keyboard only where the user left it.
+    askForKeys(mark);
+    void showConnectView(
+      {
+        kind: "prompt",
+        workspace,
+        host,
+        protocol,
+        missingProfile,
+        withheld: login.kind === "withheld" ? withheldText(login) : undefined,
+      },
+      false,
+    );
     return true;
   }
 
@@ -2717,9 +2771,11 @@
       return;
     }
     let username: string | null = null;
+    let withheld: string | undefined;
     try {
       const login = await hostLogin(workspace, host.id, "ssh");
       if (login.kind === "profile") username = login.username;
+      if (login.kind === "withheld") withheld = withheldText(login);
     } catch {
       // The profiles cannot be read: log in by hand.
     }
@@ -2730,6 +2786,7 @@
       host,
       protocol: "ssh",
       missingProfile: null,
+      withheld,
       fallback:
         username === null ? undefined : { reason: request.reason, username },
     });
@@ -3036,6 +3093,9 @@
       inventory.dialog ||
       inventory.palette ||
       lostComments.current ||
+      unsavedQuestion.current ||
+      savingLayout !== null ||
+      vaultAsked ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
@@ -3179,8 +3239,10 @@
                 name={session.name}
                 address={session.address}
                 environment={safetyOf(session).environment}
+                production={session.restored.production}
                 {focused}
-                onconnect={() => void connectClosed([tab], tab)}
+                onconnect={(production) =>
+                  void connectClosed([tab], { tab, production })}
               />
             {:else}
               <TerminalSession
@@ -3359,12 +3421,15 @@
                 }}
               />
             {:else if (item.view === "securecrt-import" || item.view === "mobaxterm-import" || item.view === "putty-import") && inventory.workspace}
+              {@const tool = item.view.slice(
+                0,
+                -"-import".length,
+              ) as SessionTool}
               <Lazy
                 load={views.loadSessionImport}
                 props={{
-                  tool: item.view.slice(0, -"-import".length) as
-                    "securecrt" | "mobaxterm" | "putty",
-                  folder: inventory.sessionImport ?? "",
+                  tool,
+                  folder: inventory.sessionImport[tool] ?? "",
                   onclose: () => closeViewTab(item.tab, true),
                 }}
               />
@@ -3524,6 +3589,7 @@
                   {workspace}
                   {host}
                   missingProfile={view.missingProfile}
+                  withheld={view.withheld}
                   fallback={view.fallback}
                   oncancel={() => (view = { kind: "quick" })}
                   onconnect={(credentials) =>
@@ -3812,7 +3878,7 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs, edits } = quitting}
+  {@const { live, elsewhere, transfers, jobs, edits, descriptions } = quitting}
   <ConfirmQuit
     product={name}
     {live}
@@ -3820,11 +3886,9 @@
     {transfers}
     {jobs}
     {edits}
+    {descriptions}
     onquit={() => void closeMainWindow()}
-    oncancel={() => {
-      quitting = null;
-      requestKeys();
-    }}
+    oncancel={() => (quitting = null)}
   />
 {/if}
 
@@ -3882,9 +3946,13 @@
     reason="Stored logins wait for the master password. Open sessions stayed connected."
     onunlocked={() => {
       vaultAsked = false;
+      requestKeys();
       void refreshProfiles();
     }}
-    oncancel={() => (vaultAsked = false)}
+    oncancel={() => {
+      vaultAsked = false;
+      requestKeys();
+    }}
   />
 {/if}
 

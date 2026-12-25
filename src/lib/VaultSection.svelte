@@ -3,8 +3,15 @@
   // the keychain or the vault; turning the vault on, changing its master
   // password and turning it off. Without a keychain (Linux) the vault is
   // the only store: it has to be on to keep anything, and cannot be turned
-  // off.
+  // off. A policy (#176) can require it too, and say when it locks at the
+  // latest: that part is shown as it holds, with a note.
   import { refreshProfiles } from "./profiles.svelte";
+  import {
+    heldNumber,
+    heldOr,
+    heldPreference,
+    vaultRequired,
+  } from "./policy.svelte";
   import { changePreferences, preferences } from "./preferences.svelte";
   import TurnOnVaultForm from "./TurnOnVaultForm.svelte";
   import { followUndecided, refreshUndecided } from "./undecided.svelte";
@@ -22,6 +29,9 @@
     type ComputerWatch,
     type VaultStatus,
   } from "./vault";
+
+  /** The longest idle lock there is. */
+  const LONGEST_IDLE_MINUTES = 1440;
 
   /** The minutes offered for the idle lock where the computer locking is
    * not heard. */
@@ -87,12 +97,35 @@
     });
     return () => void stop.then((unlisten) => unlisten());
   });
+  /** What the policy says of the two locks, and what holds with it. */
+  const heldMinutes = $derived(heldPreference("vaultLockMinutes"));
+  const heldComputer = $derived(heldPreference("vaultLockWithComputer"));
+  const idleMinutes = $derived(
+    heldNumber("vaultLockMinutes", preferences.current.vaultLockMinutes),
+  );
+  const locksWithComputer = $derived(
+    heldOr(heldComputer, preferences.current.vaultLockWithComputer),
+  );
   /** The option is on, but the computer locking is not heard. */
   const notWatched = $derived(
-    preferences.current.vaultLockWithComputer &&
-      watch !== null &&
-      !watch.locking,
+    locksWithComputer && watch !== null && !watch.locking,
   );
+
+  /** Keeps the minutes typed; what cannot be used is put back. */
+  function chooseMinutes(field: HTMLInputElement) {
+    const minutes = Number(field.value);
+    const most = heldMinutes?.atMost;
+    const usable =
+      field.value !== "" &&
+      Number.isInteger(minutes) &&
+      minutes >= (heldMinutes ? 1 : 0) &&
+      (most === undefined || minutes <= most);
+    if (usable)
+      void changePreferences({
+        vaultLockMinutes: Math.min(minutes, LONGEST_IDLE_MINUTES),
+      });
+    field.value = String(idleMinutes);
+  }
 
   function turnedOn(next: VaultStatus, note?: string) {
     status = next;
@@ -173,6 +206,13 @@
       secrets can only be kept in the vault: an encrypted file behind a master
       password asked for once at every start. Turn it on to store any.
     </p>
+  {:else if status === "off" && vaultRequired()}
+    <p data-held="vault">
+      Your organisation requires the vault: an encrypted file behind a master
+      password asked for once at every start. Until you turn it on, the
+      credential profiles and secrets in the system's keychain are not used, and
+      none can be saved. Turning it on moves them into it.
+    </p>
   {:else if status === "off"}
     <p>
       Credential profiles and secrets are kept in the system's keychain. A vault
@@ -184,7 +224,10 @@
     <p data-vault-missing>
       The vault was on, but its file is gone: saved logins are neither read nor
       saved until it is back. Put the file back and start the app again, or turn
-      the vault off to keep logins in the system's keychain from now on.
+      the vault off
+      {vaultRequired()
+        ? "and on again to begin a new one, without the logins that were in it."
+        : "to keep logins in the system's keychain from now on."}
     </p>
     {#if missingError}<p class="error" data-vault-error>{missingError}</p>{/if}
     <div>
@@ -212,29 +255,33 @@
         id="vault-lock-minutes"
         name="vault-lock-minutes"
         type="number"
-        min="0"
-        max="1440"
+        min={heldMinutes ? 1 : 0}
+        max={heldMinutes?.atMost ?? LONGEST_IDLE_MINUTES}
         step="1"
-        value={preferences.current.vaultLockMinutes}
-        onchange={(event) => {
-          const minutes = Number(event.currentTarget.value);
-          if (Number.isInteger(minutes) && minutes >= 0)
-            void changePreferences({
-              vaultLockMinutes: Math.min(minutes, 1440),
-            });
-          else
-            event.currentTarget.value = String(
-              preferences.current.vaultLockMinutes,
-            );
-        }}
+        value={idleMinutes}
+        aria-describedby={heldMinutes ? "held-vault-lock-minutes" : undefined}
+        onchange={(event) => chooseMinutes(event.currentTarget)}
       />
-      <span>minutes without input (0: never)</span>
+      <span>minutes without input{heldMinutes ? "" : " (0: never)"}</span>
     </div>
+    {#if heldMinutes}
+      <p
+        class="held"
+        id="held-vault-lock-minutes"
+        data-held={heldMinutes.setting}
+      >
+        {heldMinutes.note}
+      </p>
+    {/if}
     <label class="check">
       <input
         type="checkbox"
         name="vault-lock-with-computer"
-        checked={preferences.current.vaultLockWithComputer}
+        checked={locksWithComputer}
+        disabled={heldComputer !== null}
+        aria-describedby={heldComputer
+          ? "held-vault-lock-with-computer"
+          : undefined}
         onchange={(event) =>
           void changePreferences({
             vaultLockWithComputer: event.currentTarget.checked,
@@ -242,6 +289,15 @@
       />
       Lock when the computer locks or sleeps
     </label>
+    {#if heldComputer}
+      <p
+        class="held"
+        id="held-vault-lock-with-computer"
+        data-held={heldComputer.setting}
+      >
+        {heldComputer.note}
+      </p>
+    {/if}
     {#if notWatched && watch}
       <p
         class="warning"
@@ -253,7 +309,7 @@
           : "The computer locking and sleeping are not heard here"}{watch.problem
           ? ` (${watch.problem})`
           : ""}.
-        {#if preferences.current.vaultLockMinutes === 0}
+        {#if idleMinutes === 0}
           Lock after some minutes without input instead:
           <button
             type="button"
@@ -264,8 +320,8 @@
               })}>Lock after {OFFERED_IDLE_MINUTES} minutes</button
           >
         {:else}
-          The vault still locks after {preferences.current.vaultLockMinutes}
-          minutes without input.
+          The vault still locks after {idleMinutes}
+          {idleMinutes === 1 ? "minute" : "minutes"} without input.
         {/if}
       </p>
     {/if}
@@ -280,10 +336,19 @@
         <button type="button" data-vault="change" onclick={() => open("change")}
           >Change the master password…</button
         >
-        <button type="button" data-vault="turn-off" onclick={() => open("off")}
-          >Turn off the vault…</button
-        >
+        {#if !vaultRequired()}
+          <button
+            type="button"
+            data-vault="turn-off"
+            onclick={() => open("off")}>Turn off the vault…</button
+          >
+        {/if}
       </div>
+    {/if}
+    {#if vaultRequired()}
+      <p class="held" data-held="vault">
+        Your organisation requires the vault, so it stays on
+      </p>
     {/if}
   {/if}
 
@@ -487,6 +552,11 @@
   .note {
     color: var(--muted);
     line-height: 1.5;
+  }
+
+  .held {
+    color: var(--muted);
+    font-size: var(--text-xs);
   }
 
   .error {

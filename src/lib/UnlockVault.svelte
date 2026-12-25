@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
   import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
   import {
@@ -8,6 +9,7 @@
     vaultFailure,
     type VaultFailure,
   } from "./vault";
+  import { covered, overWindow } from "./overWindow";
   import WindowControls from "./WindowControls.svelte";
 
   interface Props {
@@ -29,8 +31,8 @@
   let keep = $state<HTMLButtonElement>();
 
   $effect(() => {
-    if (startingOver) keep?.focus();
-    else input?.focus();
+    const takes = startingOver ? keep : input;
+    if (takes && !covered(takes)) takes.focus();
   });
 
   async function submit(event: SubmitEvent) {
@@ -44,10 +46,12 @@
     } catch (error) {
       failure = vaultFailure(error);
       password = "";
-      input?.focus();
     } finally {
       busy = false;
     }
+    // The field, off meanwhile, has lost the keyboard.
+    await tick();
+    if (input && !covered(input)) input.focus();
   }
 
   async function startOver() {
@@ -64,23 +68,19 @@
     }
   }
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && startingOver && !busy) {
-      event.stopPropagation();
-      startingOver = false;
-    }
+  function escape() {
+    if (!busy) startingOver = false;
   }
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="screen"
+  use:overWindow={escape}
   role="dialog"
   aria-modal="true"
   aria-labelledby="unlock-title"
   tabindex="-1"
   data-unlock-screen
-  {onkeydown}
 >
   <!-- The screen covers the window's top bar: a strip of its own moves
        the window and holds its buttons (#80). -->
@@ -180,7 +180,6 @@
   .screen {
     position: fixed;
     inset: 0;
-    z-index: 100;
     display: grid;
     place-items: center;
     padding: var(--space-4);

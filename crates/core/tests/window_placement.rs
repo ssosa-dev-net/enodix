@@ -1,10 +1,12 @@
 //! Where a new session window opens (#90): 40 logical pixels right and
 //! down of the window it comes from, fitted inside that window's monitor's
 //! work area, worked out in physical pixels so that the position names one
-//! monitor whatever each monitor's display scaling is.
+//! monitor whatever each monitor's display scaling is. And where one a kept
+//! layout brings back opens (#233): where it was, on a monitor there is.
 
 use enodix_core::layout::{
-    place_session_window, Frame, PhysicalRect, Placement, SESSION_WINDOW_MIN_SIZE,
+    place_restored_window, place_session_window, Frame, PhysicalRect, Placement, Screen,
+    WindowPlace, SESSION_WINDOW_MIN_SIZE,
 };
 
 /// The invisible frame of a window with a shadow and no title bar at 150%.
@@ -248,4 +250,122 @@ fn it_is_never_smaller_than_the_least_a_session_window_has() {
         Frame::default(),
     );
     assert_eq!((placed.width, placed.height), SESSION_WINDOW_MIN_SIZE);
+}
+
+// Brought back with a kept layout (#233).
+
+const SCREENS: [Screen; 3] = [
+    Screen {
+        area: PRIMARY,
+        scale: 1.0,
+    },
+    Screen {
+        area: LAPTOP,
+        scale: 1.5,
+    },
+    Screen {
+        area: LEFT,
+        scale: 1.0,
+    },
+];
+
+fn at(x: i32, y: i32, width: f64, height: f64) -> WindowPlace {
+    WindowPlace {
+        x,
+        y,
+        width,
+        height,
+        maximized: false,
+    }
+}
+
+#[test]
+fn a_restored_window_opens_exactly_where_it_was() {
+    for place in [
+        at(100, 120, 900.0, 600.0),
+        at(-1800, 300, 1000.0, 700.0),
+        // Its visible area flush with the screen's edge, the frame outside.
+        at(3440 - 11, 0, 960.0, 700.0),
+    ] {
+        let placed = place_restored_window(place, &SCREENS, SHADOW_FRAME).unwrap();
+        assert_eq!(
+            (placed.x, placed.y, placed.width, placed.height),
+            (place.x, place.y, place.width, place.height)
+        );
+    }
+}
+
+#[test]
+fn a_restored_window_partly_off_its_screen_is_moved_inside_it() {
+    // Most of it was on the left monitor, a part below it.
+    let placed =
+        place_restored_window(at(-900, 900, 800.0, 600.0), &SCREENS, Frame::default()).unwrap();
+    assert!(inside(placed, 1.0, LEFT), "{placed:?}");
+    assert_eq!(
+        (placed.x, placed.width, placed.height),
+        (-900, 800.0, 600.0)
+    );
+}
+
+#[test]
+fn a_restored_window_across_two_screens_goes_to_the_one_with_most_of_it() {
+    let placed =
+        place_restored_window(at(-300, 300, 900.0, 600.0), &SCREENS, Frame::default()).unwrap();
+    assert!(inside(placed, 1.0, PRIMARY), "{placed:?}");
+}
+
+#[test]
+fn a_restored_window_larger_than_its_screen_is_shrunk_and_a_tiny_one_grown() {
+    let large = at(3500, 100, 5000.0, 5000.0);
+    let placed = place_restored_window(large, &SCREENS, Frame::default()).unwrap();
+    assert!(inside(placed, 1.5, LAPTOP), "{placed:?}");
+    let tiny = at(100, 100, -5.0, 0.0);
+    let placed = place_restored_window(tiny, &SCREENS, Frame::default()).unwrap();
+    assert_eq!((placed.width, placed.height), SESSION_WINDOW_MIN_SIZE);
+}
+
+#[test]
+fn a_restored_window_whose_monitor_is_gone_has_no_place() {
+    let place = at(-1800, 300, 900.0, 600.0);
+    assert_eq!(
+        place_restored_window(place, &SCREENS[..2], Frame::default()),
+        None
+    );
+    assert_eq!(place_restored_window(place, &[], Frame::default()), None);
+    // Nonsense in the file is no place either.
+    let far = at(i32::MAX, i32::MIN, f64::MAX, f64::MAX);
+    assert_eq!(place_restored_window(far, &SCREENS, Frame::default()), None);
+}
+
+#[test]
+fn a_maximized_window_keeps_the_place_it_goes_back_to() {
+    let normal = at(200, 160, 900.0, 600.0);
+    let filling = at(-8, -8, 3440.0, 1400.0);
+    assert_eq!(
+        filling.maximized_from(1.0, Some(normal)),
+        WindowPlace {
+            maximized: true,
+            ..normal
+        }
+    );
+    // Dragged to another monitor and maximized there: it opens on that one,
+    // with the size it goes back to.
+    let there = at(3432, -8, 1920.0, 1168.0);
+    assert_eq!(
+        there.maximized_from(1.5, Some(normal)),
+        WindowPlace {
+            x: 3432,
+            y: -8,
+            width: 900.0,
+            height: 600.0,
+            maximized: true,
+        }
+    );
+    assert_eq!(
+        there.maximized_from(1.5, None),
+        WindowPlace {
+            maximized: true,
+            ..there
+        }
+    );
 }

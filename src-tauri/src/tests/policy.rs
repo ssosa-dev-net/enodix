@@ -1,6 +1,7 @@
 //! The administrator's policy (#176) as the window learns of it: `policy_get`
-//! and `policy-changed`, what the update commands answer under it, and the
-//! failure of a session that needs what it forbids. What a policy does is
+//! and `policy-changed`, what the update commands answer under it, the
+//! failure of a session that needs what it forbids, and that sessions, jobs
+//! and Preferences go by its log folder. What a policy does is
 //! the core's (`crates/core/tests/policy.rs`, `policy_enforcement.rs`).
 //!
 //! The policy is the process's, so each test runs in one of its own, under a
@@ -18,7 +19,8 @@ use serde_json::{json, Value};
 use tauri::async_runtime::block_on;
 use tempfile::TempDir;
 
-use super::app::{Hearing, TestApp};
+use super::app::{Heard, TestApp, COLS, ROWS};
+use super::job_records;
 use super::support::http::TestHttpServer;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
 use crate::policy::POLICY_CHANGED_EVENT;
@@ -75,7 +77,7 @@ impl TestPolicy {
     }
 
     /// The file says `text`, and the app has told its windows.
-    fn becomes(&self, text: &str, told: &Hearing<()>) {
+    fn becomes(&self, text: &str, told: &Heard<()>) {
         fs::write(&self.file, text).unwrap();
         told.recv_timeout(SOON).expect("the windows are told");
     }
@@ -182,6 +184,224 @@ fn a_device_that_needs_outdated_algorithms_says_they_are_not_allowed() {
             assert_eq!(failure["legacyCryptoWouldHelp"], false);
             assert_eq!(failure["notAllowed"], true);
             assert_eq!(failure["needsOutdated"], true);
+        },
+    );
+}
+
+/// The user's own folder is another one, and comes back with their choice.
+/// Under the policy sessions and jobs both go to its folder, and nothing
+/// reaches a device while that cannot be written.
+#[test]
+fn logs_go_where_the_policy_says_or_nothing_is_opened() {
+    alone(
+        "logs_go_where_the_policy_says_or_nothing_is_opened",
+        |policy: &TestPolicy| {
+            let device = block_on(TestSshServer::start());
+            let temp = TempDir::new().unwrap();
+            let (app, mut preferences) = job_records::started(&temp.path().join("workspace"));
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            let (mine, theirs) = (temp.path().join("mine"), temp.path().join("theirs"));
+            preferences["logFolder"] = json!(mine);
+            app.call("preferences_save", json!({ "preferences": preferences }));
+            let root = || app.call("log_settings", json!({}))["root"].clone();
+            assert_eq!(
+                (&root()["source"], &root()["folder"]),
+                (&json!("preference"), &json!(mine))
+            );
+
+            policy.becomes(
+                &format!(
+                    "session_logs: required\nlog_folder: '{}'\n",
+                    theirs.display()
+                ),
+                &told,
+            );
+            let view = app.call("policy_get", json!({}));
+            let locked = &view["preferences"][0];
+            assert_eq!(
+                (&locked["field"], &locked["value"], &locked["overrides"]),
+                (&json!("logFolder"), &json!(theirs), &json!(true))
+            );
+            let off = json!({ "settings": { "logging": false } });
+            let off = app.call("policy_held_settings", off);
+            assert_eq!(
+                (&off[0]["field"], &off[0]["value"], &off[0]["overrides"]),
+                (&json!("logging"), &json!(true), &json!(true))
+            );
+            assert_eq!(root()["source"], "policy");
+            let folder = PathBuf::from(root()["folder"].as_str().unwrap());
+            assert_eq!(folder.parent(), Some(theirs.as_path()));
+
+            let open = || {
+                app.open_session(json!({
+                    "kind": "quick",
+                    "host": "127.0.0.1",
+                    "port": device.port(),
+                    "username": USERNAME,
+                    "login": { "kind": "password", "password": PASSWORD },
+                    "jumpHost": null,
+                    "legacyCrypto": false,
+                    "terminalType": "xterm-256color",
+                }))
+            };
+            let mut session = open();
+            let question = session.host_key_question();
+            app.call(
+                "session_decide_host_key",
+                json!({
+                    "id": session.id, "question": question["id"], "decision": "trustOnce",
+                }),
+            );
+            session.connected();
+            session.type_text("size\r");
+            session.output_showing(&format!("{COLS}x{ROWS}"));
+            session.close();
+            session.closed();
+            let id = job_records::run(&app);
+            let started = |line: &Value| line["kind"] == "jobStarted";
+            let lines = job_records::lines_with(&folder, started);
+            assert!(
+                lines.iter().any(|line| line["run"] == format!("ws-1/{id}")),
+                "{lines:?}"
+            );
+            let check = app.call("logs_check", json!({}));
+            assert_eq!(
+                (&check["folder"], &check["unchanged"]),
+                (&json!(folder), &json!(1)),
+                "{check}"
+            );
+            assert!(!mine.exists());
+
+            // As good as a disk that is full or away.
+            let connections = device.connections();
+            fs::rename(&theirs, temp.path().join("away")).unwrap();
+            fs::write(&theirs, "").unwrap();
+            let closed = open().closed();
+            let reason = closed["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with("your organisation requires a log of every session"),
+                "{reason}"
+            );
+            assert!(closed["advice"].as_str().unwrap().contains("Session logs"));
+            assert_eq!(device.connections(), connections);
+
+            // The user's own choice is as it was.
+            let kept = app.call("preferences_get", json!({}));
+            assert_eq!(kept["logFolder"], json!(mine));
+            policy.becomes("", &told);
+            assert_eq!(root()["source"], "preference");
+        },
+    );
+}
+
+/// The logins of before stay in the keychain, listed and unused, until the
+/// vault is turned on; every window is told of that, and nobody turns it off.
+#[test]
+fn a_vault_that_is_required_is_asked_for_until_it_is_on() {
+    alone(
+        "a_vault_that_is_required_is_asked_for_until_it_is_on",
+        |policy: &TestPolicy| {
+            let device = block_on(TestSshServer::start());
+            let temp = TempDir::new().unwrap();
+            let root = temp.path().join("workspace");
+            fs::create_dir_all(&root).unwrap();
+            let host = format!(
+                "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+                device.port()
+            );
+            fs::write(root.join("r1.yaml"), host).unwrap();
+            fs::write(root.join("_snippets.yaml"), "Show: show\n").unwrap();
+            let (app, _saver) = TestApp::owning_saver();
+            let told = app.hears(POLICY_CHANGED_EVENT);
+            app.open_workspace(&root);
+            let save = |name: &str| {
+                app.invoke(
+                    "profile_save",
+                    json!({
+                        "previous": null,
+                        "draft": {
+                            "name": name,
+                            "username": USERNAME,
+                            "auth": { "kind": "password", "password": PASSWORD },
+                        },
+                    }),
+                )
+            };
+            save("lab").unwrap();
+            let needs = || app.call("profiles_list", json!({}))["needs_vault"].clone();
+            let schedules = || app.call("schedules_list", json!({}))["vault"].clone();
+            assert_eq!((needs(), schedules()), (json!(false), json!(false)));
+            let plan = app.call(
+                "job_plan",
+                json!({
+                    "target": { "kind": "folder", "path": "" },
+                    "step": { "kind": "snippet", "name": "Show", "answers": {}, "carryOn": false },
+                }),
+            );
+
+            policy.becomes(
+                "vault: required\nvault_lock_minutes: 15\nvault_lock_with_computer: required\n",
+                &told,
+            );
+            let list = app.call("profiles_list", json!({}));
+            assert_eq!(list["profiles"][0]["name"], "lab");
+            assert_eq!((needs(), schedules()), (json!(true), json!(true)));
+            assert_eq!(app.call("vault_offered", json!({})), false);
+            let why = "your organisation requires the vault, and it is off";
+            for refused in [
+                save("other").unwrap_err(),
+                app.try_open_session_in(json!({ "kind": "host", "id": "r1.yaml" }), app.open_tab())
+                    .unwrap_err(),
+            ] {
+                assert!(refused.to_string().contains(why), "{refused}");
+            }
+            // Nor with what was read from the keychain before.
+            let start = json!({ "plan": plan["id"], "confirmedProduction": [], "label": "all" });
+            let refused = app.invoke("job_start", start).unwrap_err();
+            assert!(
+                refused.to_string().contains("plan the job again"),
+                "{refused}"
+            );
+            assert_eq!(device.connections(), 0);
+            // Who types the login gets in, and every tab is told to ask.
+            let login = app.call("host_login", json!({ "id": "r1.yaml", "protocol": "ssh" }));
+            assert_eq!(login["kind"], "withheld", "{login}");
+            assert_eq!(login["profile"], "lab");
+            assert!(login["why"].as_str().unwrap().contains(why), "{login}");
+            let typed = json!({ "username": USERNAME, "password": PASSWORD });
+            let session = app.open_session(json!({
+                "kind": "host",
+                "id": "r1.yaml",
+                "credentials": typed,
+            }));
+            session.host_key_question();
+            session.close();
+            let held = &app.call("policy_get", json!({}))["preferences"];
+            assert_eq!(
+                (&held[0]["field"], &held[0]["value"], &held[0]["atMost"]),
+                (&json!("vaultLockMinutes"), &json!(15), &json!(15))
+            );
+            assert_eq!(held[1]["field"], "vaultLockWithComputer");
+            assert!(held[1].get("atMost").is_none());
+
+            let changed = app.hears("vault-changed");
+            let password = "correct horse battery staple";
+            let master = json!({ "password": password, "repeated": password });
+            assert_eq!(app.call("vault_turn_on", master), "unlocked");
+            changed.recv_timeout(SOON).expect("the windows are told");
+            assert_eq!((needs(), schedules()), (json!(false), json!(true)));
+            save("other").unwrap();
+            let session = app.open_session(json!({ "kind": "host", "id": "r1.yaml" }));
+            session.host_key_question();
+            session.close();
+            let off = json!({ "password": password });
+            let refused = app.invoke("vault_turn_off", off.clone()).unwrap_err();
+            assert!(refused.to_string().contains("so it stays on"), "{refused}");
+
+            policy.becomes("", &told);
+            assert_eq!(app.call("vault_turn_off", off), "off");
+            changed.recv_timeout(SOON).expect("the windows are told");
+            assert_eq!((needs(), schedules()), (json!(false), json!(false)));
         },
     );
 }

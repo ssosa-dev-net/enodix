@@ -715,14 +715,13 @@ async fn over_scp_a_file_opens_with_the_direct_write_said_and_saves() {
     assert_eq!(opened.text, "a\n");
     assert_eq!(opened.format.line_ending, LineEnding::CrLf);
     assert_eq!(opened.version.modified, None);
-    assert!(
-        opened
-            .notice
-            .as_deref()
-            .unwrap()
-            .contains("writes the file directly"),
-        "{:?}",
-        opened.notice
+    assert_eq!(
+        opened.notice.as_deref(),
+        Some(
+            "This device offers SCP only, which cannot rename: Save writes the file directly, \
+             so a failure part-way would leave it partly written. It cannot be checked for \
+             changes except by reading it again."
+        )
     );
 
     match save(

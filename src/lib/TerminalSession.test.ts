@@ -4045,6 +4045,64 @@ describe("a mapped Break (#101)", () => {
   });
 });
 
+describe("a login key that signed with SHA-1 (#497)", () => {
+  const marker = () =>
+    document.querySelector<HTMLElement>("[data-legacy-crypto]");
+  const modern = {
+    jumpHost: null,
+    keyExchange: "curve25519-sha256",
+    hostKey: "ssh-ed25519",
+    cipher: "aes256-ctr",
+    mac: "hmac-sha2-256",
+    legacy: [],
+    sha1Login: null,
+  };
+  const connected = async (algorithms: unknown[]) => {
+    const tab = await openTab();
+    await tab.answerOpen();
+    tab.events.algorithms(algorithms);
+    tab.events.connected();
+    await settle();
+  };
+
+  test("the marker shows with Legacy crypto off, and says what is coming", async () => {
+    await connected([
+      { ...modern, jumpHost: "bastion", sha1Login: "needsLegacyCrypto" },
+      modern,
+    ]);
+    expect(marker()?.dataset.sha1Login).toBe("needsLegacyCrypto");
+    expect(marker()?.title).toBe(
+      "Outdated algorithms in use:\n" +
+        "Jump host bastion: ssh-rsa (login key's signature)\n" +
+        "A coming release will refuse this login unless Legacy crypto is on for it",
+    );
+  });
+
+  test("under a policy it names the organisation, not the switch", async () => {
+    await connected([{ ...modern, sha1Login: "notAllowed" }]);
+    expect(marker()?.title).toContain(
+      "your organisation does not allow outdated algorithms",
+    );
+    expect(marker()?.title).not.toContain("Legacy crypto is on");
+  });
+
+  test("with Legacy crypto on it is listed beside the others, with no warning", async () => {
+    await connected([
+      { ...modern, legacy: ["aes128-cbc"], sha1Login: "allowed" },
+    ]);
+    expect(marker()?.dataset.legacyCrypto).toBe("aes128-cbc");
+    expect(marker()?.title).toBe(
+      "Outdated algorithms in use:\n" +
+        "This device: aes128-cbc, ssh-rsa (login key's signature)",
+    );
+  });
+
+  test("a modern login has no marker", async () => {
+    await connected([modern]);
+    expect(marker()).toBeNull();
+  });
+});
+
 describe("a login answered from the credential profile (#131)", () => {
   const marker = () =>
     document.querySelector<HTMLElement>("[data-login-answered]");

@@ -8,20 +8,31 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Settings } from "./workspace";
 
-export type PolicySetting = "legacy_crypto" | "update_check";
-export type PolicyRule = "forbidden" | "required";
+export type PolicySetting =
+  | "legacy_crypto"
+  | "update_check"
+  | "session_logs"
+  | "log_folder"
+  | "log_syslog"
+  | "vault"
+  | "vault_lock_minutes"
+  | "vault_lock_with_computer";
+/** `set`: a value counts, which stands beside it. */
+export type PolicyRule = "forbidden" | "required" | "set";
 
 /** One of the user's or a workspace's settings that the policy decides. */
 export interface Held {
   /** The field of `Preferences` or `Settings`. */
   field: string;
   setting: PolicySetting;
-  /** What holds. */
-  value: boolean;
+  /** What holds: on or off, a text or a number. */
+  value: boolean | string | number;
   /** The user or the workspace chose something else. */
   overrides: boolean;
-  /** Shown beside the locked control. */
+  /** Shown beside the control. */
   note: string;
+  /** The control is not locked: the user may choose a number from 1 to this. */
+  atMost?: number;
 }
 
 export interface PolicyReport {
@@ -32,6 +43,8 @@ export interface PolicyReport {
     setting: PolicySetting;
     title: string;
     rule: PolicyRule;
+    /** What it is set to; only with the rule `set`. */
+    value?: string;
     explanation: string;
   }[];
   /** What stands in the file and does not count as written. */
@@ -88,6 +101,44 @@ export function heldPreference(field: string): Held | null {
 /** The setting `field` of hosts and folders, if the policy decides it. */
 export function heldSetting(field: string): Held | null {
   return policy.view?.settings.find((held) => held.field === field) ?? null;
+}
+
+/** Whether what `held` decides is on; `chosen` where nothing is decided. */
+export function heldOr(held: Held | null, chosen: boolean): boolean {
+  return held ? held.value === true : chosen;
+}
+
+/** The text the policy puts in the preference `field`, whatever the user
+ * chose; null if it decides none. */
+export function heldText(field: string): string | null {
+  const value = heldPreference(field)?.value;
+  return typeof value === "string" ? value : null;
+}
+
+/** The number that holds for the preference `field` where the user chose
+ * `chosen` (0 for never): theirs, unless the policy allows fewer. */
+export function heldNumber(field: string, chosen: number): number {
+  const most = heldPreference(field)?.atMost;
+  return most !== undefined && (chosen < 1 || chosen > most) ? most : chosen;
+}
+
+/** Whether the policy requires the vault: while it is off, no saved login is
+ * used and none is saved. Not so while the policy could not be read yet: the
+ * core then goes by it all the same, but nobody is asked to turn it on for a
+ * rule that may not be there. */
+export function vaultRequired(): boolean {
+  return (
+    policyRule("vault") === "required" && policy.view?.report.readAtMs !== null
+  );
+}
+
+/** Why saved logins are used from the vault only, as a sentence begins;
+ * null where the policy does not say so. */
+export function onlyTheVault(): string | null {
+  if (vaultRequired()) return "Your organisation requires the vault";
+  return policyRule("vault") === "required"
+    ? "The policy of this computer could not be read yet, and it may require the vault"
+    : null;
 }
 
 /** What the policy decides of a host or folder to which `settings` apply

@@ -46,6 +46,33 @@ pub const ROWS: u32 = 30;
 /// app starting meanwhile takes the saver over.
 static SAVER: RwLock<()> = RwLock::new(());
 
+/// An event that says nothing ([`Heard`]).
+const NUDGE: &str = "test-nudge";
+const NUDGE_EVERY: Duration = Duration::from_millis(200);
+
+/// What the app says from now on ([`TestApp::hears`]). An event emitted while
+/// another thread emits one is put off by Tauri, for listeners in Rust (never
+/// for a page), until the next one there is: waiting here sees to a next one.
+pub struct Heard<T> {
+    main: WebviewWindow,
+    heard: Receiver<T>,
+}
+
+impl<T> Heard<T> {
+    pub fn recv_timeout(&self, within: Duration) -> Result<T, RecvTimeoutError> {
+        let until = Instant::now() + within;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.heard.recv_timeout(left.min(NUDGE_EVERY)) {
+                Err(RecvTimeoutError::Timeout) if left > NUDGE_EVERY => {
+                    self.main.emit(NUDGE, ()).unwrap();
+                }
+                said => return said,
+            }
+        }
+    }
+}
+
 /// Where each channel's messages go: the channel id the "page" made, to
 /// the test reading it.
 type Routes = Arc<Mutex<HashMap<u32, Sender<InvokeResponseBody>>>>;
@@ -55,42 +82,6 @@ const CHANNEL_PREFIX: &str = "__CHANNEL__:";
 
 /// Channel ids, as a page's `new Channel()` makes them.
 static NEXT_CHANNEL: AtomicU32 = AtomicU32::new(1);
-
-/// Said by the tests alone, and listened to by every [`TestApp`]: see
-/// [`Hearing`].
-const NUDGE_EVENT: &str = "test-nudge";
-
-/// How long [`Hearing`] waits before it says [`NUDGE_EVENT`].
-const NUDGE_AFTER: Duration = Duration::from_millis(100);
-
-/// What the app tells its windows, heard by a test.
-///
-/// An event told while another thread is telling one is put aside by Tauri
-/// (2.12: `Listeners::emit_filter` only tries its lock), and reaches those who
-/// listen in Rust only once an event somebody listens to is told after it. The
-/// pages get theirs at once: only the tests listen in Rust. So a test that
-/// waits tells an event of its own now and then, or it could wait for ever for
-/// one that was told long ago (#255).
-pub struct Hearing<T> {
-    heard: Receiver<T>,
-    app: tauri::AppHandle<MockRuntime>,
-}
-
-impl<T> Hearing<T> {
-    /// The next one, waiting for it at most `limit`.
-    pub fn recv_timeout(&self, limit: Duration) -> Result<T, RecvTimeoutError> {
-        let until = Instant::now() + limit;
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match self.heard.recv_timeout(left.min(NUDGE_AFTER)) {
-                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {
-                    self.app.emit(NUDGE_EVENT, ()).expect("an event is told");
-                }
-                heard => return heard,
-            }
-        }
-    }
-}
 
 /// The app as `run` builds it, with its main window, on the mock runtime.
 pub struct TestApp {
@@ -180,7 +171,6 @@ impl TestApp {
         let main = app
             .get_webview_window(MAIN_WINDOW)
             .expect("the setup made the main window");
-        main.listen_any(NUDGE_EVENT, |_| {});
         Self {
             main,
             _app: app,
@@ -192,7 +182,16 @@ impl TestApp {
 
     /// Calls `command` and returns where its answer will arrive, without
     /// waiting for it: for a command that is meant to wait.
-    pub fn invoke_later(&self, command: &str, mut args: Value) -> Receiver<InvokeResponse> {
+    pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
+        self.invoke_later_in(&self.main, command, args)
+    }
+
+    fn invoke_later_in(
+        &self,
+        window: &WebviewWindow,
+        command: &str,
+        mut args: Value,
+    ) -> Receiver<InvokeResponse> {
         self.say_made_for(command, &mut args);
         let url = if cfg!(windows) {
             "https://tauri.localhost/"
@@ -209,7 +208,7 @@ impl TestApp {
             invoke_key: INVOKE_KEY.into(),
         };
         let (answer, answered) = mpsc::channel();
-        let webview = self.main.as_ref().clone();
+        let webview = window.as_ref().clone();
         // A command that is not `async` runs on the thread that calls it:
         // never the test's own, so that a deadlock cannot hold the test.
         std::thread::spawn(move || {
@@ -247,7 +246,29 @@ impl TestApp {
     /// has not answered within [`COMMAND_WAIT`], or ended without
     /// answering (it panicked).
     pub fn invoke(&self, command: &str, args: Value) -> Result<Value, Value> {
-        let answered = self.invoke_later(command, args);
+        self.invoke_in(&self.main, command, args)
+    }
+
+    /// [`Self::invoke`], from the page of the session window `window`.
+    pub fn invoke_from(&self, window: u64, command: &str, args: Value) -> Result<Value, Value> {
+        let window = self
+            .session_window(window)
+            .unwrap_or_else(|| panic!("the session window {window} is not open"));
+        self.invoke_in(&window, command, args)
+    }
+
+    /// The real window of the session window `window`, if it is open.
+    pub fn session_window(&self, window: u64) -> Option<WebviewWindow> {
+        self._app.get_webview_window(&format!("session-{window}"))
+    }
+
+    fn invoke_in(
+        &self,
+        window: &WebviewWindow,
+        command: &str,
+        args: Value,
+    ) -> Result<Value, Value> {
+        let answered = self.invoke_later_in(window, command, args);
         match answered.recv_timeout(COMMAND_WAIT) {
             Ok(InvokeResponse::Ok(body)) => {
                 let answer = body.deserialize::<Value>().unwrap();
@@ -289,28 +310,25 @@ impl TestApp {
     }
 
     /// Where each time the app tells its windows `event` arrives.
-    pub fn hears(&self, event: &str) -> Hearing<()> {
-        self.hearing(event, |_| ())
+    pub fn hears(&self, event: &str) -> Heard<()> {
+        self.hears_as(event, |_| ())
     }
 
     /// [`Self::hears`], with what is said (JSON), whichever window it is
     /// said to.
-    pub fn hears_saying(&self, event: &str) -> Hearing<String> {
-        self.hearing(event, str::to_owned)
+    pub fn hears_saying(&self, event: &str) -> Heard<String> {
+        self.hears_as(event, |payload| payload.to_owned())
     }
 
-    fn hearing<T: Send + 'static>(
-        &self,
-        event: &str,
-        said: impl Fn(&str) -> T + Send + 'static,
-    ) -> Hearing<T> {
-        let (heard, hearing) = mpsc::channel();
+    fn hears_as<T: Send + 'static>(&self, event: &str, take: fn(&str) -> T) -> Heard<T> {
+        let (said, heard) = mpsc::channel();
         self.main.listen_any(event.to_string(), move |event| {
-            let _ = heard.send(said(event.payload()));
+            let _ = said.send(take(event.payload()));
         });
-        Hearing {
-            heard: hearing,
-            app: self._app.handle().clone(),
+        self.main.listen_any(NUDGE, |_| {});
+        Heard {
+            main: self.main.clone(),
+            heard,
         }
     }
 
@@ -362,6 +380,40 @@ impl TestApp {
         windows
             .move_session(WindowId::MAIN, tab, window)
             .expect("the session moves");
+    }
+
+    /// Moves the main window's tab `tab` to a new session window at `place`,
+    /// as the core keeps it (no real window opens); returns that window.
+    pub fn tab_to_a_window(&self, tab: u64, place: Value) -> u64 {
+        use enodix_core::layout::{TabId, WindowId};
+        let tabs = self._app.state::<crate::Tabs>();
+        let mut windows = tabs.lock();
+        let window = windows.open_session_window();
+        windows
+            .move_session(WindowId::MAIN, TabId(tab), window)
+            .expect("the tab moves");
+        windows
+            .set_place(window, serde_json::from_value(place).unwrap())
+            .expect("the window is there");
+        window.0
+    }
+
+    /// Moves the main window's tab `tab` to the session window `window`, as
+    /// [`Self::tab_to_a_window`].
+    pub fn tab_into_window(&self, tab: u64, window: u64) {
+        use enodix_core::layout::{TabId, WindowId};
+        let tabs = self._app.state::<crate::Tabs>();
+        tabs.lock()
+            .move_session(WindowId::MAIN, TabId(tab), WindowId(window))
+            .expect("the tab moves");
+        // As the command that moves one says.
+        crate::kept_layouts::keep(self._app.handle());
+    }
+
+    /// The main window was closed, as far as what is kept of the windows goes
+    /// (the mock runtime closes no window).
+    pub fn main_window_goes(&self) {
+        self._app.state::<crate::kept_layouts::Keeping>().end();
     }
 
     /// Tells the app the computer locked or is going to sleep, as the
@@ -457,6 +509,22 @@ impl TestApp {
         args["name"] = json!("test");
         args["title"] = json!("test");
         self.invoke("session_open", args)
+    }
+
+    /// [`Self::try_open_session_in`], from the page of the session window
+    /// `window`.
+    pub fn try_open_session_from(
+        &self,
+        window: u64,
+        target: Value,
+        tab: u64,
+    ) -> Result<Value, Value> {
+        let (mut args, _channels) = self.session_channels();
+        args["target"] = target;
+        args["tab"] = json!(tab);
+        args["name"] = json!("test");
+        args["title"] = json!("test");
+        self.invoke_from(window, "session_open", args)
     }
 
     /// The size and the eight channels a terminal passes to

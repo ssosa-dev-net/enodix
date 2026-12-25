@@ -195,6 +195,36 @@ async fn an_approved_remote_forward_carries_bytes_both_ways() {
     assert!(!data.path().join("remote_forwards.json").exists());
 }
 
+/// Stopping a remote forward ends the connections the device took for it,
+/// on the device too, though the session goes on (#626).
+#[tokio::test]
+async fn a_stopped_remote_forward_ends_its_connections_on_the_device() {
+    let server = TestSshServer::start().await;
+    let service = TcpService::echo("local service").await;
+    let lab = lab_with(&server, &format!("  web: R 8080:{}\n", service.port()));
+    let data = TempDir::new().unwrap();
+    let manager = manager_in(data.path());
+    let (id, mut events) = open_host(&manager, &lab);
+    first_question(&mut events).await;
+    manager
+        .decide_remote_forward(id, RemoteForwardDecision::OpenThisSession)
+        .unwrap();
+    logged_in(&mut events).await.expect("the forwards reported");
+    let channel = server.open_forwarded("localhost", 8080).await.unwrap();
+    let mut stream = channel.into_stream();
+    assert_eq!(line(&mut stream).await, "local service");
+
+    assert_eq!(manager.stop_forward(id, "web").await, Ok(true));
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(WAIT, stream.read_to_end(&mut rest))
+        .await
+        .expect("the device still has the connection open")
+        .unwrap();
+    manager.write(id, b"show clock\r".to_vec()).unwrap();
+    output_ending_with(&mut events, PROMPT).await;
+}
+
 #[tokio::test]
 async fn an_unapproved_remote_forward_is_never_requested() {
     let server = TestSshServer::start().await;

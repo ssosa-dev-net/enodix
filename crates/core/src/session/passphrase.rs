@@ -51,7 +51,7 @@ static SAVER: Mutex<Option<Saver>> = Mutex::new(None);
 /// asked for before a forget is not remembered after it (#355).
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 /// Nothing is remembered from a lock of the vault until it is unlocked
-/// (#355).
+/// (#355) or started over (#615).
 static HELD: AtomicBool = AtomicBool::new(false);
 
 /// How many times the remembered passphrases were forgotten so far: read
@@ -67,7 +67,7 @@ pub fn hold_remembering() {
     HELD.store(true, Ordering::SeqCst);
 }
 
-/// Remembers passphrases again (the vault was unlocked).
+/// Remembers passphrases again (the vault was unlocked, or started over).
 pub fn resume_remembering() {
     HELD.store(false, Ordering::SeqCst);
 }

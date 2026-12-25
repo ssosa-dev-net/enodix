@@ -37,7 +37,7 @@ use crate::files::{
     Verification,
 };
 use crate::known_hosts::KnownHosts;
-use crate::session::{JobJumps, JumpUse};
+use crate::session::{JobJumps, JumpUse, NegotiatedAlgorithms};
 use crate::workspace::HostId;
 
 /// Why a host fails when its device cannot say whether the file is there.
@@ -92,6 +92,7 @@ pub(super) fn spawn(
                 reference: reference.clone(),
                 overwrite,
                 output: String::new(),
+                login_warnings: Vec::new(),
                 approvals: approvals.clone(),
             };
             (
@@ -123,6 +124,7 @@ pub(super) fn spawn(
                     facts: None,
                     bytes: None,
                     fetched: None,
+                    login_warnings: Vec::new(),
                 }
             });
             hosts.push(result);
@@ -255,6 +257,8 @@ struct Sender {
     overwrite: bool,
     /// What happened, for the user: the host's output.
     output: String,
+    /// [`HostResult::login_warnings`].
+    login_warnings: Vec<String>,
     /// What the user approved on this computer (#89).
     approvals: Approvals,
 }
@@ -270,11 +274,15 @@ pub(super) struct Ready {
 /// Connects to `host` over an unattended file connection and reaches its
 /// files (SFTP, or SCP where it has no SFTP); the line to put in its
 /// output (`doing` is "sending" or "fetching"), or why the host fails.
+/// `events` hear what its login waits for.
+/// `warnings` gets what is to be said of its logins, also if it fails then.
 pub(super) async fn open_link(
     host: &PlannedHost,
     logins: &JobLogins,
     (known_hosts, jumps): (&KnownHosts, &JumpUse),
     doing: &str,
+    events: &mpsc::UnboundedSender<JobEvent>,
+    warnings: &mut Vec<String>,
 ) -> Result<(Ready, String), HostState> {
     let target = host
         .work
@@ -282,9 +290,15 @@ pub(super) async fn open_link(
         .clone()
         .ok_or_else(|| failed("there is nothing to connect it with".into()))?;
     let connection =
-        FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone())
-            .await
-            .map_err(|error| gated::not_opened(&error))?;
+        FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone(), |what| {
+            let _ = events.send(JobEvent::WaitsFor {
+                host: host.id.clone(),
+                what,
+            });
+        })
+        .await
+        .map_err(|error| gated::not_opened(&error))?;
+    *warnings = NegotiatedAlgorithms::login_warnings(connection.algorithms());
     // A lock while it logged in (#96): the connection is not the
     // manager's, so nothing refused it; it is closed before it is used.
     if logins.locked() {
@@ -476,8 +490,15 @@ impl Sender {
         cancel: watch::Receiver<bool>,
     ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let (ready, said) =
-            open_link(host, logins, (&self.known_hosts, &self.jumps), "sending").await?;
+        let (ready, said) = open_link(
+            host,
+            logins,
+            (&self.known_hosts, &self.jumps),
+            "sending",
+            &self.events,
+            &mut self.login_warnings,
+        )
+        .await?;
         self.line(&said);
         // The login took its time too: it may have asked a secret manager.
         if let Err(refused) = self.approved(host) {
@@ -712,6 +733,7 @@ impl Sender {
             facts: None,
             bytes,
             fetched: None,
+            login_warnings: self.login_warnings,
         }
     }
 

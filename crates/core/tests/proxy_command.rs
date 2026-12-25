@@ -11,6 +11,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use enodix_core::approvals::{Approvals, KeptApprovals, ProxyCommandKey};
@@ -26,15 +27,17 @@ use enodix_core::session::{
     SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport,
     PROXY_COMMAND_ALGORITHM,
 };
-use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
+use enodix_core::tunnel::{self, TunnelEvent, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::workspace::{HostId, Workspace};
 use support::processes::{running, wait_gone};
+use support::tcp::TcpService;
 use support::{
     known_hosts, next_host_key_question, next_state, output_ending_with, TestSshServer, PASSWORD,
     PROMPT, USERNAME, WAIT,
 };
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
@@ -1015,6 +1018,43 @@ async fn the_command_ends_with_the_session() {
     );
 }
 
+/// A device connected to again without the group exchange (#130): the
+/// command that carried the first connection is ended, even one that would
+/// stay, and running it once is asked about once.
+#[tokio::test]
+async fn connecting_again_for_a_small_group_ends_the_first_command_and_asks_once() {
+    let server = TestSshServer::start_with_algorithms(russh::Preferred {
+        kex: vec![russh::kex::DH_GEX_SHA256, russh::kex::DH_G14_SHA256].into(),
+        ..russh::Preferred::default()
+    })
+    .await;
+    server
+        .quirks()
+        .send_group(russh::kex::dh::groups::DH_GROUP1);
+    trust(&server);
+    let mut target = support::target_at(DEVICE, server.port());
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse(&command("--linger")).unwrap(),
+    ));
+    let manager = manager(&Approvals::in_memory());
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert!(question.proxy_command.is_some());
+    manager
+        .decide_host_key(id, HostKeyDecision::TrustOnce)
+        .unwrap();
+
+    // Another question would end this.
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    assert_eq!(server.connections(), 2);
+    let ended = tokio::time::timeout(WAIT, async {
+        while server.connections_alive() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert!(ended.await.is_ok(), "{}", server.connections_alive());
+}
+
 /// A command whose device never answers is ended at the connect timeout.
 #[tokio::test]
 async fn the_command_ends_at_the_connect_timeout() {
@@ -1089,6 +1129,133 @@ async fn a_tunnel_goes_through_an_approved_command() {
         .proxy
         .as_deref()
         .is_some_and(|proxy| proxy.starts_with("command ")));
+}
+
+/// A script's tunnel to `service`, through the relay run with `options`: a
+/// connection to it, and what the tunnels say. The tunnels end when dropped.
+async fn through_the_relay(
+    service: &TcpService,
+    options: &str,
+    tunnel: TunnelOptions,
+) -> (Tunnels, TcpStream, Arc<Mutex<Vec<TunnelEvent>>>) {
+    // A host is only tunnelled to if its key is trusted: any will do, as
+    // the service speaks no SSH.
+    let key = TestSshServer::start().await;
+    known_hosts()
+        .remember(DEVICE, service.port(), key.host_key())
+        .unwrap();
+    let host = format!(
+        "address: {DEVICE}\nport: {}\ncredential_profile: lab\n{}",
+        service.port(),
+        setting(options)
+    );
+    let (_temp, workspace) = workspace(&[("r1.yaml", host)]);
+    let store = store(&workspace);
+    let approvals = Approvals::in_memory();
+    approvals
+        .approve_proxy_command(key_of(&command(options)))
+        .unwrap();
+    let plan = tunnel::plan(
+        &workspace,
+        &Profiles::new(&store, &workspace).with_approvals(approvals),
+        &known_hosts(),
+        &[HostId::new("r1.yaml")],
+        &[],
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let said = events.clone();
+    let tunnels = Tunnels::open(plan, known_hosts(), tunnel, move |event| {
+        said.lock().unwrap().push(event)
+    })
+    .await
+    .unwrap();
+    let port = match &tunnels.status()[0].state {
+        TunnelState::Listening { port, .. } => *port,
+        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+    };
+    let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    (tunnels, socket, events)
+}
+
+/// All that `socket` still gets, and how it ends.
+async fn the_rest(socket: &mut TcpStream) -> (usize, std::io::Result<()>) {
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(WAIT, socket.read_to_end(&mut rest))
+        .await
+        .expect("the connection stayed open");
+    (rest.len(), end.map(|_| ()))
+}
+
+/// A program that ends its sending half first gets the whole answer, and
+/// an ordinary end after it (#613).
+#[tokio::test]
+async fn an_answer_through_a_command_is_whole_though_the_program_ended_its_half() {
+    const SENT: usize = 300_000;
+    let service = TcpService::answer(SENT).await;
+    let (_tunnels, mut socket, events) =
+        through_the_relay(&service, "", TunnelOptions::default()).await;
+    socket.write_all(b"the request").await.unwrap();
+    socket.shutdown().await.unwrap();
+    let (got, end) = the_rest(&mut socket).await;
+    assert_eq!(got, SENT);
+    end.unwrap();
+    assert_eq!(*events.lock().unwrap(), []);
+}
+
+/// A command that fails while it carries a connection cuts it off: the
+/// program sees a reset, and the tunnel says how the command ended (#613).
+#[tokio::test]
+async fn a_command_that_fails_midway_does_not_look_like_the_end() {
+    let service = TcpService::file(1000).await;
+    let (_tunnels, mut socket, events) =
+        through_the_relay(&service, "--end 255", TunnelOptions::default()).await;
+    let (_, end) = the_rest(&mut socket).await;
+    assert_eq!(
+        end.expect_err("an ordinary end").kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+    let until = std::time::Instant::now() + WAIT;
+    while events.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let events = events.lock().unwrap();
+    assert!(
+        matches!(&events[..], [TunnelEvent::Failed { reason, .. }]
+            if reason.contains("exit code 255: relay: connection closed by remote host")),
+        "{events:?}"
+    );
+}
+
+/// A command that goes on once the program and the device have ended is
+/// ended all the same, a while later (#613).
+#[tokio::test]
+async fn a_command_that_ignores_the_end_of_its_input_is_not_left_behind() {
+    let service = TcpService::echo("hello").await;
+    let temp = TempDir::new().unwrap();
+    let pid_file = temp.path().join("relay.pid");
+    let options = format!("--linger --pid-file \"{}\"", pid_file.display());
+    let tunnel = TunnelOptions {
+        last_answer: Duration::from_secs(1),
+        ..TunnelOptions::default()
+    };
+    let (_tunnels, mut socket, _events) = through_the_relay(&service, &options, tunnel).await;
+    let mut hello = [0u8; 6];
+    tokio::time::timeout(WAIT, socket.read_exact(&mut hello))
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = pid_in(&pid_file);
+    assert!(running(pid));
+    drop(socket);
+    // Not by a wait that holds up the runtime: the tunnel runs on it.
+    let until = std::time::Instant::now() + WAIT;
+    while running(pid) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the relay outlived its connection"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A proxy command added in front of a host whose stored password went
