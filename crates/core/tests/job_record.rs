@@ -1108,7 +1108,7 @@ fn a_scheduled_run_that_did_not_run_is_recorded_without_why() {
     let place = site();
     let runs = place.runs.clone().with_schedule("nightly");
     let run = runs
-        .keep_not_run(place.id(), &target(), &show(), "the vault is locked")
+        .keep_not_run(place.id(), &target(), &show(), None, "the vault is locked")
         .unwrap();
     let lines = place.lines("jobNotRun");
     assert_eq!(lines[0]["schedule"], "nightly");

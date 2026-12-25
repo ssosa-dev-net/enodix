@@ -4971,7 +4971,12 @@ async function scheduledRunNotRun(evaluate, step) {
   }
   await closeTabOf(evaluate, details);
   // A saved job that is gone (#532): the run is kept too, naming it, and
-  // there is nothing to run again.
+  // there is nothing to run again. The Jobs side view is open meanwhile, and
+  // lists the run as it comes (#602).
+  await showSideView(evaluate, "jobs");
+  await until("the runs listed before the next one", () =>
+    evaluate(`!!document.querySelector(${JSON.stringify(row)})`),
+  );
   const gone = spawnSync(
     join(APP_FOLDER, "enodix-cli.exe"),
     [
@@ -4997,9 +5002,6 @@ async function scheduledRunNotRun(evaluate, step) {
       `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
     );
   }
-  // openRun went back to the hosts; the list of runs is read as the
-  // Jobs side view opens.
-  await showSideView(evaluate, "jobs");
   await until("the scheduled run of a job that is gone listed", () =>
     evaluate(
       `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
@@ -5022,7 +5024,7 @@ async function scheduledRunNotRun(evaluate, step) {
   }
   await closeTabOf(evaluate, goneDetails);
   step(
-    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone",
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone, and as it comes in a Jobs view left open",
   );
 }
 
@@ -17092,6 +17094,10 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
     await until("the run in its tab", () =>
       exists(`${view} [data-run-details] [data-save-job=open]`),
     );
+    // It says which saved job it was (#602).
+    if (!(await exists(`${view} [data-run-saved-job="Jobs check"]`))) {
+      fail("the saved job's run does not name the job");
+    }
     await clickOn(`${view} [data-save-job=open]`);
     await until("the run tab's save form", () =>
       exists(`${view} [data-save-job-form]`),

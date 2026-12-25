@@ -392,6 +392,8 @@ export interface JobPlan {
   routes?: JobRoute[];
   /** What is wrong with the settings files of its hosts' folders (#514). */
   folderProblems?: FolderProblem[];
+  /** The saved job it is a run of (#602). */
+  savedJob?: string;
 }
 
 export type HostState =
@@ -546,14 +548,22 @@ export interface ShownPlan extends JobPlan {
   digest: string;
 }
 
-/** Works out the pre-flight list (connects to nothing). */
+/** Works out the pre-flight list (connects to nothing). `savedJob`: the one
+ * it was opened from, whose run it stays while it does the same step. */
 export function planJob(
   workspace: WorkspaceRoot,
   target: JobTarget,
   step: JobStep,
   settings: JobSettings = {},
+  savedJob?: string,
 ) {
-  return invoke<ShownPlan>("job_plan", { workspace, target, step, settings });
+  return invoke<ShownPlan>("job_plan", {
+    workspace,
+    target,
+    step,
+    settings,
+    savedJob,
+  });
 }
 
 /** Lets the shell forget a plan no tab shows any more (closed, or planned
@@ -631,6 +641,8 @@ export interface StoredRun {
   workspace: string;
   target: JobTarget;
   step: JobStep;
+  /** The saved job it was started from, by its name then (#602). */
+  saved_job?: string;
   /** RFC 3339, local time. */
   started: string;
   /** null while it runs, or if the app closed first. */
@@ -661,6 +673,8 @@ export interface RunList {
   damaged: { id: string; reason: string }[];
   /** The runs whose jobs still run. */
   running: string[];
+  /** Changes once another program keeps a run (`followKeptRuns`). */
+  mark: string;
 }
 
 /** One host's output in a kept run. */

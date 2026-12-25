@@ -423,6 +423,48 @@ async fn tab(server: &TestSshServer, browsers: &FileBrowsers) -> BrowserId {
     id
 }
 
+/// The file `path` open in a second tab, while uploads of the `first` one
+/// take every turn until the server's hold is released.
+async fn opened_while_busy(
+    server: &TestSshServer,
+    browsers: &FileBrowsers,
+    first: BrowserId,
+    path: &str,
+) -> (BrowserId, EditOpened, Vec<TransferWatch>, TempDir) {
+    let local = TempDir::new().unwrap();
+    let images: Vec<_> = (0..PARALLEL_DEFAULT)
+        .map(|n| local.path().join(format!("{n}.bin")))
+        .collect();
+    for image in &images {
+        fs::write(image, vec![7u8; 2 * 1024 * 1024]).unwrap();
+    }
+    server.sftp_quirks().hold_from(512 * 1024);
+    let uploads: Vec<_> = browsers
+        .upload(first, "/", images)
+        .unwrap()
+        .into_iter()
+        .map(|(_, watch)| watch)
+        .collect();
+    // Each has its turn. Not that each has moved a byte: a held write holds
+    // up the requests of the uploads after it.
+    let turns = async {
+        for upload in &uploads {
+            while !matches!(upload.status(), Status::Running { .. }) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, turns)
+        .await
+        .expect("every upload has its turn");
+    let second = tab(server, browsers).await;
+    // The editor's read needs a turn of its own.
+    browsers.set_parallel(second, PARALLEL_DEFAULT + 1);
+    let opened = browsers.edit_open(second, path).await.unwrap();
+    browsers.set_parallel(second, PARALLEL_DEFAULT);
+    (second, opened, uploads, local)
+}
+
 /// #525: with two tabs on a host and as many uploads under way as run at
 /// once, a save waits after it looked at the file. A change made meanwhile
 /// brings the question.
@@ -431,24 +473,9 @@ async fn a_change_made_while_the_save_waits_for_its_turn_is_not_overwritten() {
     let remote = TempDir::new().unwrap();
     let path = remote.path().join("run.cfg");
     fs::write(&path, "a\n").unwrap();
-    let local = TempDir::new().unwrap();
-    let images: Vec<_> = (0..PARALLEL_DEFAULT)
-        .map(|n| local.path().join(format!("{n}.bin")))
-        .collect();
-    for image in &images {
-        fs::write(image, vec![7u8; 2 * 1024 * 1024]).unwrap();
-    }
     let (server, browsers, first, _events) = connected(remote.path()).await;
-    server.sftp_quirks().hold_from(512 * 1024);
-    let uploads = browsers.upload(first, "/", images).unwrap();
-    let second = tab(&server, &browsers).await;
-    let opened = {
-        // The editor's read needs a turn of its own.
-        browsers.set_parallel(second, PARALLEL_DEFAULT + 1);
-        let opened = browsers.edit_open(second, "/run.cfg").await.unwrap();
-        browsers.set_parallel(second, PARALLEL_DEFAULT);
-        opened
-    };
+    let (second, opened, uploads, _local) =
+        opened_while_busy(&server, &browsers, first, "/run.cfg").await;
 
     server
         .sftp_quirks()
@@ -475,7 +502,7 @@ async fn a_change_made_while_the_save_waits_for_its_turn_is_not_overwritten() {
         other => panic!("expected the question, got {other:?}"),
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), "a colleague's\n");
-    for (_, upload) in uploads {
+    for upload in uploads {
         let outcome = upload.outcome().await;
         assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
     }
@@ -753,6 +780,343 @@ async fn over_scp_a_changed_file_is_found_by_reading_it_again() {
         .unwrap(),
         SaveOutcome::Saved { .. }
     ));
+}
+
+/// #594: over SCP a file that is gone is a refusal in the device's words.
+/// Save asks, as it does over SFTP, and writes it again when told.
+#[tokio::test]
+async fn a_file_deleted_on_the_device_can_be_saved_again() {
+    for scp in [true, false] {
+        let remote = TempDir::new().unwrap();
+        let path = remote.path().join("run.cfg");
+        fs::write(&path, "a\n").unwrap();
+        let (_server, browsers, id, _events) = if scp {
+            scp_only(remote.path()).await
+        } else {
+            connected(remote.path()).await
+        };
+        let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let saved = |overwrite| {
+            let options = SaveOptions {
+                overwrite,
+                ..SaveOptions::default()
+            };
+            save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        };
+        match saved(false).await.unwrap() {
+            SaveOutcome::Changed { reason } => {
+                assert_eq!(reason, "it is no longer on the device", "scp {scp}")
+            }
+            other => panic!("scp {scp}: expected the question, got {other:?}"),
+        }
+        assert!(!path.exists(), "scp {scp}: nothing was written");
+        let outcome = saved(true).await.unwrap();
+        assert!(
+            matches!(outcome, SaveOutcome::Saved { .. }),
+            "scp {scp}: {outcome:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n", "scp {scp}");
+    }
+}
+
+/// #594: words the app does not know do not say that the file is gone: Save
+/// asks with them, and never says that it changed.
+#[tokio::test]
+async fn over_scp_a_file_the_device_will_not_give_back_is_asked_about() {
+    let remote = TempDir::new().unwrap();
+    let path = remote.path().join("run.cfg");
+    fs::write(&path, "a\n").unwrap();
+    let (server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    server.scp_quirk(ScpQuirk::FetchRefused("%Error 5 on flash:"));
+
+    let saved = |overwrite| {
+        let options = SaveOptions {
+            overwrite,
+            ..SaveOptions::default()
+        };
+        save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+    };
+    match saved(false).await.unwrap() {
+        SaveOutcome::Unread { reason } => assert_eq!(reason, "%Error 5 on flash:"),
+        other => panic!("expected the question, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
+    let outcome = saved(true).await.unwrap();
+    assert!(matches!(outcome, SaveOutcome::Saved { .. }), "{outcome:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+}
+
+/// #594: a name that a folder has now is no question, as the device would put
+/// the file inside the folder. A missing `scp` program does not say that the
+/// file is gone.
+#[tokio::test]
+async fn over_scp_a_folder_at_the_name_is_an_error_and_a_missing_program_no_missing_file() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("run.cfg"), "a\n").unwrap();
+    let (server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    let options = SaveOptions::default();
+
+    server.scp_quirk(ScpQuirk::FetchRefused(
+        "bash: line 1: /usr/bin/scp: No such file or directory",
+    ));
+    let outcome = save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SaveOutcome::Unread { .. }), "{outcome:?}");
+
+    server.serve_scp(remote.path());
+    server.scp_quirk(ScpQuirk::FetchRefused("scp: run.cfg: not a regular file"));
+    let error = save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+}
+
+/// #594: with SCP turned off on the device nothing could be written either,
+/// so Save says what to do instead of asking.
+#[tokio::test]
+async fn a_save_after_scp_was_turned_off_fails_with_the_devices_words() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("run.cfg"), "a\n").unwrap();
+    let (server, browsers, id, _events) = scp_only(remote.path()).await;
+    let opened = browsers.edit_open(id, "/run.cfg").await.unwrap();
+    server.scp_quirk(ScpQuirk::AdministrativelyDisabled);
+
+    let options = SaveOptions::default();
+    let error = save(&browsers, id, "/run.cfg", &opened, "mine\n", options)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Administratively disabled"),
+        "{error}"
+    );
+}
+
+/// The symbolic link `at` to `target`, or `false` where this computer lets
+/// nobody make one (Windows without the right to).
+fn linked(target: &str, at: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, at);
+    #[cfg(windows)]
+    // Windows follows no `/` inside a link.
+    let made = std::os::windows::fs::symlink_file(target.replace('/', "\\"), at);
+    made.inspect_err(|error| eprintln!("skipped: no symbolic link could be made ({error})"))
+        .is_ok()
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|there| there.file_type().is_symlink())
+}
+
+/// A folder with `etc/run.cfg`, and `link.cfg` that leads there through
+/// another link; `None` where no link can be made.
+fn linked_file() -> Option<TempDir> {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("etc")).unwrap();
+    fs::write(remote.path().join("etc/run.cfg"), "a\n").unwrap();
+    let made = linked("run.cfg", &remote.path().join("etc/current.cfg"))
+        && linked("etc/current.cfg", &remote.path().join("link.cfg"));
+    made.then_some(remote)
+}
+
+/// #594: Save used to rename its copy over the link, which left a plain file
+/// there and the linked file as it was.
+#[tokio::test]
+async fn a_file_opened_through_a_link_is_saved_where_the_link_leads() {
+    for replaces in [false, true] {
+        let Some(remote) = linked_file() else { return };
+        let target = remote.path().join("etc/run.cfg");
+        let (server, browsers, id, _events) = connected(remote.path()).await;
+        if replaces {
+            server.sftp_quirks().rename_replaces();
+        }
+        let opened = browsers.edit_open(id, "/link.cfg").await.unwrap();
+        assert_eq!(opened.text, "a\n");
+
+        let options = SaveOptions::default();
+        let saved = save(&browsers, id, "/link.cfg", &opened, "mine\n", options).await;
+        let Ok(SaveOutcome::Saved { version, note }) = saved else {
+            panic!("expected a save, got {saved:?}");
+        };
+        assert_eq!(note, None);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
+        assert!(is_link(&remote.path().join("link.cfg")));
+        assert!(is_link(&remote.path().join("etc/current.cfg")));
+        assert_eq!(files_in(remote.path()), ["etc", "link.cfg"]);
+        assert_eq!(
+            files_in(&remote.path().join("etc")),
+            ["current.cfg", "run.cfg"]
+        );
+
+        // The next save knows the version this one made, and still asks when
+        // the linked file changes.
+        fs::write(&target, "a colleague's\n").unwrap();
+        let next = browsers
+            .edit_save(id, "/link.cfg", "b\n", &opened.format, &version, options)
+            .await
+            .unwrap();
+        assert!(matches!(next, SaveOutcome::Changed { .. }), "{next:?}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a colleague's\n");
+    }
+}
+
+/// #594: a change to the linked file is seen whenever it comes, as for any
+/// file (#525).
+#[tokio::test]
+async fn a_change_to_a_linked_file_during_the_save_is_not_overwritten() {
+    for looks in 1..=2 {
+        let Some(remote) = linked_file() else { return };
+        let target = remote.path().join("etc/run.cfg");
+        let (server, browsers, id, _events) = connected(remote.path()).await;
+        let opened = browsers.edit_open(id, "/link.cfg").await.unwrap();
+        server
+            .sftp_quirks()
+            .change_after_stat("run.cfg", looks, b"a colleague's\n");
+
+        let options = SaveOptions::default();
+        let outcome = save(&browsers, id, "/link.cfg", &opened, "mine\n", options)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SaveOutcome::Changed { .. }),
+            "after look {looks}: {outcome:?}"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "a colleague's\n");
+        assert!(is_link(&remote.path().join("link.cfg")));
+    }
+}
+
+/// #594: a link that is turned to another file while the save waits for its
+/// turn brings the question, and the answer writes where it leads then. Where
+/// the device does not say where it leads, a linked file deleted meanwhile
+/// does not cost the link.
+#[tokio::test]
+async fn a_link_that_changes_while_the_save_waits_is_asked_about() {
+    for follows in [true, false] {
+        let Some(remote) = linked_file() else { return };
+        let target = remote.path().join("etc/run.cfg");
+        let new = remote.path().join("etc/new.cfg");
+        fs::write(&new, "the new revision\n").unwrap();
+        let (server, browsers, first, _events) = connected(remote.path()).await;
+        if !follows {
+            server.sftp_quirks().realpath_keeps_links();
+        }
+        let (second, opened, uploads, _local) =
+            opened_while_busy(&server, &browsers, first, "/link.cfg").await;
+
+        let saved = |overwrite, direct| {
+            let options = SaveOptions { overwrite, direct };
+            save(&browsers, second, "/link.cfg", &opened, "mine\n", options)
+        };
+        let saving = saved(!follows, !follows);
+        tokio::pin!(saving);
+        // Long enough to have asked where the link leads.
+        let waited = tokio::time::timeout(Duration::from_secs(1), &mut saving).await;
+        assert!(waited.is_err(), "it waits for its turn: {waited:?}");
+        if follows {
+            fs::remove_file(remote.path().join("etc/current.cfg")).unwrap();
+            assert!(linked("new.cfg", &remote.path().join("etc/current.cfg")));
+        } else {
+            fs::remove_file(&target).unwrap();
+        }
+        server.sftp_quirks().release();
+
+        let outcome = saving.await.unwrap();
+        assert!(
+            matches!(outcome, SaveOutcome::Changed { .. }),
+            "follows {follows}: {outcome:?}"
+        );
+        assert!(is_link(&remote.path().join("link.cfg")));
+        if follows {
+            assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&new).unwrap(), "the new revision\n");
+            let outcome = saved(true, false).await.unwrap();
+            assert!(matches!(outcome, SaveOutcome::Saved { .. }), "{outcome:?}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
+            assert_eq!(fs::read_to_string(&new).unwrap(), "mine\n");
+            assert!(is_link(&remote.path().join("link.cfg")));
+        }
+        for upload in uploads {
+            let outcome = upload.outcome().await;
+            assert!(matches!(outcome, Outcome::Done(_)), "{outcome:?}");
+        }
+    }
+}
+
+/// #594: where the device does not say what a link leads to, the file behind
+/// it can only be written in place, which is asked first.
+#[tokio::test]
+async fn a_link_the_device_does_not_follow_is_asked_about_and_kept() {
+    let Some(remote) = linked_file() else { return };
+    let target = remote.path().join("etc/run.cfg");
+    let (server, browsers, id, _events) = connected(remote.path()).await;
+    server.sftp_quirks().realpath_keeps_links();
+    let opened = browsers.edit_open(id, "/link.cfg").await.unwrap();
+
+    let saved = |overwrite, direct| {
+        let options = SaveOptions { overwrite, direct };
+        save(&browsers, id, "/link.cfg", &opened, "mine\n", options)
+    };
+    match saved(false, false).await.unwrap() {
+        SaveOutcome::DirectOnly { reason } => assert!(reason.contains("is a link"), "{reason}"),
+        other => panic!("expected the question, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "a\n");
+    match saved(false, true).await.unwrap() {
+        SaveOutcome::Saved { note, .. } => {
+            let note = note.expect("the direct write is said");
+            assert!(note.contains("where the link leads"), "{note}");
+        }
+        other => panic!("expected a save, got {other:?}"),
+    }
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
+    assert!(is_link(&remote.path().join("link.cfg")));
+
+    // With nothing behind it there is nothing to write in place, and the
+    // link is not replaced.
+    fs::remove_file(&target).unwrap();
+    let first = saved(false, false).await.unwrap();
+    assert!(matches!(first, SaveOutcome::Changed { .. }), "{first:?}");
+    let error = saved(true, true).await.unwrap_err();
+    assert!(
+        error.to_string().contains("what it leads to is not there"),
+        "{error}"
+    );
+    assert!(is_link(&remote.path().join("link.cfg")));
+    assert_eq!(files_in(remote.path()), ["etc", "link.cfg"]);
+}
+
+/// #594: a linked file that is gone comes back where the link leads.
+#[tokio::test]
+async fn a_linked_file_that_was_deleted_is_written_where_the_link_leads() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("etc")).unwrap();
+    let target = remote.path().join("etc/run.cfg");
+    fs::write(&target, "a\n").unwrap();
+    if !linked("etc/run.cfg", &remote.path().join("link.cfg")) {
+        return;
+    }
+    let (_server, browsers, id, _events) = connected(remote.path()).await;
+    let opened = browsers.edit_open(id, "/link.cfg").await.unwrap();
+    fs::remove_file(&target).unwrap();
+
+    let saved = |overwrite| {
+        let options = SaveOptions {
+            overwrite,
+            ..SaveOptions::default()
+        };
+        save(&browsers, id, "/link.cfg", &opened, "mine\n", options)
+    };
+    let first = saved(false).await.unwrap();
+    assert!(matches!(first, SaveOutcome::Changed { .. }), "{first:?}");
+    let second = saved(true).await.unwrap();
+    assert!(matches!(second, SaveOutcome::Saved { .. }), "{second:?}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "mine\n");
+    assert!(is_link(&remote.path().join("link.cfg")));
 }
 
 /// Waits until `upload` left the queue and moved bytes (or ended).
