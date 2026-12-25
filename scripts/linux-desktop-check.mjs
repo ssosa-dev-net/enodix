@@ -21,7 +21,7 @@
 // window as the X server has it (ImageMagick's `import`, found by
 // `xdotool`).
 //
-// It starts, on ports 24722-24728 of 127.0.0.1: the example SSH server
+// It starts, on ports 24722-24729 of 127.0.0.1: the example SSH server
 // (with telnet), a release server for the update check, and tauri-driver.
 // It starts an ssh-agent of its own holding the test key. The app gets a
 // temporary data folder (ENODIX_DATA_DIR) and temporary XDG folders, so
@@ -178,6 +178,8 @@ async function until(description, probe, timeout = TIMEOUT_MS) {
       last = await probe();
       if (last) return last;
     } catch (error) {
+      // The probe itself called `fail`: no use trying again.
+      if (error?.reported) throw error;
       last = error;
     }
     await sleep(150);
@@ -495,10 +497,17 @@ async function startApp(env) {
       )[ELEMENT],
     /** A WebDriver click: refused if the control is covered. */
     click: async (selector) => {
-      const element = await until(`${selector} to click`, () =>
-        page.find(selector),
-      );
-      await call("POST", at(`/element/${element}/click`), {});
+      for (let tries = 1; ; tries++) {
+        const element = await until(`${selector} to click`, () =>
+          page.find(selector),
+        );
+        try {
+          return await call("POST", at(`/element/${element}/click`), {});
+        } catch (error) {
+          // Drawn anew between the two calls: nothing was clicked.
+          if (tries === 5 || !/stale element/.test(error.message)) throw error;
+        }
+      }
     },
     /** Types into a field (WebDriver's key events). */
     type: async (selector, text) => {
@@ -1506,6 +1515,11 @@ function tabIds(page) {
   );
 }
 
+/** "Trust and remember" of the host key question in `slot`, once it takes a
+ * click (a question just shown takes none for a moment). */
+const trustButton = (slot) =>
+  `${slot} [data-host-key=first-use] [data-decision=trustAndRemember]:not(:disabled)`;
+
 /** Double-clicks the host and waits for its new tab's session to show
  * `prompt` (trusting the host key if asked); resolves to the tab's slot
  * and whether the key was asked about. */
@@ -1516,22 +1530,16 @@ async function connectHost(page, host, prompt = "test-ssh$") {
     (await tabIds(page)).find((id) => !before.includes(id)),
   );
   const slot = `.slot[data-tab="${tab}"]`;
+  const trust = trustButton(slot);
   const shown = await until(
     `${host}: connected or a host key question`,
     async () => {
-      if (
-        await page.exists(
-          `${slot} [data-host-key=first-use] [data-decision=trustAndRemember]`,
-        )
-      )
-        return "question";
+      if (await page.exists(trust)) return "question";
       return (await screen(page, slot)).includes(prompt) && "connected";
     },
   );
   if (shown === "question") {
-    await page.click(
-      `${slot} [data-host-key=first-use] [data-decision=trustAndRemember]`,
-    );
+    await page.click(trust);
     await until(`${host}'s prompt`, async () =>
       (await screen(page, slot)).includes(prompt),
     );
@@ -1690,10 +1698,20 @@ async function terminal(page, first) {
   );
 }
 
+/** Closes the tab of a session that is still connected: it asks first. */
+async function closeLiveTab(page, tab) {
+  await closeTab(page, `[role=tab][data-tab="${tab}"]`);
+  await page.click("[data-confirm-close] [data-confirm=close]");
+  await until(
+    `the tab ${tab} closed`,
+    async () => !(await tabIds(page)).includes(tab),
+  );
+}
+
 /** A console on a pseudo terminal: `socat` makes one at `consolePort`
  * and forwards it to a TCP port, where the script plays the device (a
  * console server's port reached this way looks the same to the app).
- * Resolves to the device: `send`, `received()`. */
+ * Resolves to the device: `port` (its name), `send`, `received()`. */
 async function startConsole() {
   const forwarder = await startProcess(
     "socat",
@@ -1719,6 +1737,8 @@ async function startConsole() {
   await until("the console's pseudo terminal", () => existsSync(consolePort));
   return {
     forwarder,
+    // The device itself: the app opens a port by its name in /dev only.
+    port: readlinkSync(consolePort),
     send: (text) => socket.write(text),
     received: () => received,
     close: () => socket.destroy(),
@@ -1735,7 +1755,7 @@ async function serialConsole(page) {
   await paneTool(page, "[data-new-tab]", "New connection in this pane");
   const form = ".slot.connect [data-quick-serial]";
   await page.click(".slot.connect [data-quick-mode=serial]");
-  await page.type(`${form} [name=serial-port]`, consolePort);
+  await page.type(`${form} [name=serial-port]`, device.port);
   await page.type(`${form} [name=baud-rate]`, "115200");
   await page.click(`${form} button[type=submit]`);
   const tab = await until("the serial session's tab", async () =>
@@ -1759,7 +1779,7 @@ async function serialConsole(page) {
   );
   await page.picture("4-serial");
   step(
-    `serial: ${consolePort} (a pseudo terminal) opened from quick connect at 115200; the console's output shown, typing reached it`,
+    `serial: ${device.port} (a pseudo terminal) opened from quick connect at 115200; the console's output shown, typing reached it`,
   );
 
   await page.click(`${slot} [data-session-menu]`);
@@ -1773,13 +1793,7 @@ async function serialConsole(page) {
   step(
     "Send break (the session's menu) was taken, and the session went on: the line typed after it reached the console",
   );
-  await closeTab(page, `[role=tab][data-tab="${tab}"]`);
-  // A live session's tab asks first.
-  await page.click("[data-confirm-close] [data-confirm=close]");
-  await until(
-    "the serial tab closed",
-    async () => !(await tabIds(page)).includes(tab),
-  );
+  await closeLiveTab(page, tab);
   device.close();
 }
 
@@ -1946,11 +1960,15 @@ async function opener(page) {
     );
     await page.click("[data-check-details]");
   }
-  await page.click("[data-details-sheet] [data-web-link=status]");
-  await until("the web link handed to the opener", () =>
-    readFileSync(openedFile, "utf8").includes(WEB_LINK),
-  );
-  await page.click("[data-details-sheet] [data-open-logs]");
+  // The folder before the link: a browser's window that comes up closes an
+  // open menu.
+  await until('"Session logs" in the host\'s Open menu', async () => {
+    if (await page.exists("[data-details-sheet] [role=menu] [data-open-logs]"))
+      return true;
+    await page.click("[data-details-sheet] [data-menu-open]");
+    return false;
+  });
+  await page.click("[data-details-sheet] [role=menu] [data-open-logs]");
   // Under WSL as a Windows path (\\wsl$\<distribution>\tmp\...).
   await until("the log folder handed to the opener", () =>
     readFileSync(openedFile, "utf8")
@@ -1958,6 +1976,10 @@ async function opener(page) {
       .some((line) =>
         line.replaceAll("\\", "/").includes(`${dataFolder}/logs/`),
       ),
+  );
+  await page.click("[data-details-sheet] [data-web-link=status]");
+  await until("the web link handed to the opener", () =>
+    readFileSync(openedFile, "utf8").includes(WEB_LINK),
   );
   const lines = readFileSync(openedFile, "utf8").trim().split("\n");
   step(

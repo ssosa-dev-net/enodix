@@ -121,7 +121,7 @@ to check what is shown. It starts the example SSH server (with telnet),
 an `ssh-agent` of its own holding the test key, a release server for the
 update check and the app with a temporary data folder and temporary XDG
 folders (the user's own `~/.local/share` is never touched), on ports
-24722-24728. The desktop's openers (`xdg-open` and the others the app
+24722-24729. The desktop's openers (`xdg-open` and the others the app
 tries; under WSL first `powershell.exe`, which hands links to Windows'
 browser) are replaced on the app's PATH by scripts that record what they
 were asked to open. Pictures of the window go to `--pictures <folder>`
@@ -129,7 +129,7 @@ were asked to open. Pictures of the window go to `--pictures <folder>`
 as the X server has it. It needs, once, in the distribution (as root):
 
 ```
-apt-get install webkitgtk-webdriver xdotool imagemagick openssh-client
+apt-get install webkitgtk-webdriver xdotool imagemagick openssh-client socat
 # webkit2gtk-driver on releases before Ubuntu 26.04
 ```
 
@@ -256,10 +256,29 @@ same day after #140, #141, #142 and #143: all five runs above (without
 | The frame                    | Checked on X11 (xfwm4) and Wayland (GNOME's Mutter): moved, resized from all four edges and corners, tiled by drag and key, restored, maximized and restored by a double click, minimized and brought back, all with the desktop's pointer and read from the window manager. On Wayland the app cannot tell it is minimized (`is_minimized` stays false: Wayland does not say). xfwm4 tiles on drag only with "wrap windows to the next workspace" off (Thunar the same). Not seen: KWin and other window managers, HiDPI scaling. |
 | The .rpm on Fedora           | Checked in a Fedora 45 container: dnf installs the .rpm with its dependencies (WebKitGTK 2.54.2), its menu entry is valid with its icons, and the whole check passes with the app from it on the XFCE session: the update notice says a package manager updates it, Python from Fedora's own, serial, Thunar and GNOME Web from Fedora. The container shares the kernel, the X display and the session bus with WSL, so this is Fedora's userland, not a Fedora desktop: Fedora's GNOME session, SELinux and its packaging of the desktop are not in it. A second WSL distribution would add a systemd user session but no more than that, and was not installed. |
 
+Verified on 2026-12-25 in an Ubuntu 24.04.5 cloud container (WebKitGTK
+2.52.6, xfwm4 4.18.0, tauri-driver 2.1.0): the .deb and the AppImage of a
+build of `main` after 0.9.0, on XFCE. GNOME and Fedora were not run again
+then: their last run is the one above, with 0.4.1. Since then a serial port
+is opened only by its name in `/dev`, so the check opens the pseudo terminal
+as `/dev/pts/<n>`, no longer through a link.
+
 What WSL cannot show at all: a USB serial adapter, a GPU without the
 D3D12 translation, KDE, and a person's hand on a real pointer (the
 checks inject input at the X server or compositor, the layer real
 devices reach).
+
+## Every night
+
+The job "Linux app (XFCE)" of the [Nightly workflow](../../.github/workflows/nightly.yml)
+builds the packages with the release script (`npm run release -- --unsigned`),
+installs the .deb on `ubuntu-24.04` and runs
+`npm run test:linux-desktop -- --desktop xfce` (#87). A check that fails, fails
+the night; the job's log says which, and the pictures of the window and of the
+whole screen are the run's artifact `linux-app-pictures`. A pull request that
+changes `scripts/linux-desktop-*` or the workflow runs it too. GNOME, Fedora
+and the AppImage are not run there: run them once for each release
+([releasing.md](releasing.md)).
 
 ## Checking the packages on a Linux desktop
 

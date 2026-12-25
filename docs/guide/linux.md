@@ -13,8 +13,12 @@ svelte-check and every Rust test) and the Python bridge tests on
 ARM64 packages are built by the release workflow on `ubuntu-22.04-arm`;
 the desktop app itself has been run on x86_64 only. Beyond that:
 
-- **WSL**: `npm run test:linux`; the desktop check (`npm run test:linux-desktop`)
-  in XFCE and GNOME sessions; the .rpm in a Fedora container.
+- **Every night**, on `ubuntu-24.04`: the .deb is built and installed, and
+  the app is driven in an XFCE session on a virtual screen
+  (`npm run test:linux-desktop`): SSH, telnet and serial sessions, the vault,
+  a Python script, the window's frame, light and dark.
+- **WSL**, November 2026, with 0.4.1: `npm run test:linux`; the desktop check in
+  XFCE and GNOME sessions; the .rpm in a Fedora container.
 - **An Ubuntu 24.04 cloud container**, 26 November 2026: the core's and the
   headless binary's tests (1,367 passed, none failed, 24 ignored), and the
   interface type-checks and builds. The desktop shell was not built or run
