@@ -739,6 +739,7 @@ export interface SaveOptions {
 export type SaveOutcome =
   | { kind: "saved"; version: FileVersion; note: string | null }
   | { kind: "changed"; reason: string }
+  | { kind: "unread"; reason: string }
   | { kind: "directOnly"; reason: string };
 
 /** The editor opens files up to this size (the core's `EDIT_MAX_BYTES`). */
