@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import GuardedLines from "./GuardedLines.svelte";
+  import { focusUncovered } from "./overWindow";
   import { ENVIRONMENT_NAMES, type GuardedLine } from "./paste";
   import type { Environment } from "./workspace";
 
@@ -38,7 +39,9 @@
   // Taken from the terminal; on a production host, or with a line that
   // takes a device down, Enter by reflex cancels.
   onMount(() =>
-    (environment === "production" || guarded.length > 0 ? cancel : run).focus(),
+    focusUncovered(
+      environment === "production" || guarded.length > 0 ? cancel : run,
+    ),
   );
 
   function onkeydown(event: KeyboardEvent) {

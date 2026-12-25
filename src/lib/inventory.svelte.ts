@@ -17,6 +17,7 @@ import {
 } from "./jobs";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
+import { keyMark } from "./keys";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
@@ -62,6 +63,10 @@ export interface DialogRequest {
   fields: DialogField[];
   confirm: string;
   danger?: boolean;
+  /** The `keyMark` at the user's action, for a question that waits for an
+   * answer of the core first: if the keyboard moved meanwhile, a key meant
+   * for elsewhere must not confirm it. */
+  asked?: number;
   /** Resolves to an error to show, or null to close the dialog. */
   onconfirm: (values: Record<string, string>) => Promise<string | null>;
 }
@@ -108,8 +113,8 @@ export const inventory = $state({
   nornirImport: null as string | null,
   /** The same for the SSH config import tab. */
   sshConfigImport: null as string | null,
-  /** The same for the tabs importing another terminal's sessions. */
-  sessionImport: null as string | null,
+  /** The same for the tabs importing another terminal's sessions, by tool. */
+  sessionImport: {} as Partial<Record<SessionTool, string>>,
   /**
    * What the last rename or move could not bring along (#99): history
    * left where it was and references not rewritten; null when it brought
@@ -390,21 +395,25 @@ export type SessionTool = "securecrt" | "mobaxterm" | "putty";
 /** Opens the tab importing `tool`'s sessions (or brings it forward) with
  * `folder` as its target. */
 export function openSessionImport(tool: SessionTool, folder: string) {
-  inventory.sessionImport = folder;
+  inventory.sessionImport[tool] = folder;
   openView(`${tool}-import`);
 }
 
 /**
- * Runs the sessions import the last read showed (see `api.importSessions`)
- * and shows the reloaded workspace; returns the report. Errors propagate.
+ * Runs the import of `tool`'s sessions that its last read showed (see
+ * `api.importSessions`) and shows the reloaded workspace; returns the
+ * report. Errors propagate.
  */
 export async function runSessionImport(
   workspace: WorkspaceRoot,
+  tool: SessionTool,
   target: string,
   profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importSessions(workspace, target, profiles, replace));
+  return apply(
+    await api.importSessions(workspace, tool, target, profiles, replace),
+  );
 }
 
 /**
@@ -446,7 +455,7 @@ export function setWorkspace(workspace: WorkspaceView | null) {
   inventory.csvImport = null;
   inventory.nornirImport = null;
   inventory.sshConfigImport = null;
-  inventory.sessionImport = null;
+  inventory.sessionImport = {};
 }
 
 // Under a filter, the selected item (one just created, say, or edited out
@@ -1070,14 +1079,31 @@ export function workspaceChanged(workspace: WorkspaceView) {
   }
 }
 
+/** The edits outside a dialog that run now. */
+const attempts = new Set<Promise<void>>();
+let failed = 0;
+
 /** Runs an edit outside a dialog, showing a failure in the panel. */
 async function attempt(edit: () => Promise<void>) {
+  const run = edit();
+  attempts.add(run);
   try {
-    await edit();
+    await run;
   } catch (error) {
+    failed += 1;
     inventory.editError = String(error);
+  } finally {
+    attempts.delete(run);
   }
 }
+
+/** How many edits have failed so far, each shown in the panel. */
+export const failedEdits = () => failed;
+
+/** Ends with the edits outside a dialog made so far, those that wait for
+ * another one too. */
+export const editsEnded = (): Promise<unknown> =>
+  Promise.allSettled([saving, ...attempts]);
 
 /** Runs a dialog's edit: a failure is shown in the dialog. */
 async function inDialog(edit: () => Promise<void>): Promise<string | null> {
@@ -1359,15 +1385,18 @@ export function remove(item: Item) {
         inDialog(async () => {
           // It holds something else by now: asked about again.
           const again = await deleted(contents);
-          if (again) thenAsk(again);
+          // Not on its red button: a second press by reflex was for the
+          // question before (#628).
+          if (again) thenAsk({ ...again, asked });
         }),
     };
   };
   // An empty folder goes at once; one with files in it asks first, hosts or
   // not: the tree does not show them all (#516).
+  const asked = keyMark();
   attempt(async () => {
     const question = await deleted(null);
-    if (question) inventory.dialog = question;
+    if (question) inventory.dialog = { ...question, asked };
   });
 }
 
@@ -1409,6 +1438,7 @@ export async function connectHosts(
   open: (id: string) => Promise<"opened" | "needs-login" | "gone">,
 ) {
   const workspace = workspaceHere();
+  const asked = keyMark();
   let plan: api.ConnectPlan;
   try {
     plan = await api.connectPlan(workspace, selection);
@@ -1455,7 +1485,8 @@ export async function connectHosts(
     }
     if (said.length > 0) inventory.editError = said.join(" ");
   };
-  const askProduction = () => {
+  /** `first`: nothing was asked before it. */
+  const askProduction = (first: boolean) => {
     if (plan.production.length === 0) {
       void go();
       return;
@@ -1470,6 +1501,7 @@ export async function connectHosts(
       fields: [],
       confirm: `Connect to ${countOf(plan.hosts.length)}`,
       danger: true,
+      asked: first ? asked : undefined,
       onconfirm: async () => {
         void go();
         return null;
@@ -1477,7 +1509,7 @@ export async function connectHosts(
     };
   };
   if (!plan.asksForCount) {
-    askProduction();
+    askProduction(true);
     return;
   }
   inventory.dialog = {
@@ -1485,12 +1517,13 @@ export async function connectHosts(
     message: `This opens ${plan.hosts.length} sessions, each in a tab of its own. They do not join multi-send.`,
     fields: [],
     confirm: `Open ${plan.hosts.length} tabs`,
+    asked,
     onconfirm: async () => {
       if (plan.production.length === 0) {
         void go();
       } else {
         // Production asks again, after this dialog has closed.
-        setTimeout(askProduction, 0);
+        setTimeout(() => askProduction(false), 0);
       }
       return null;
     },

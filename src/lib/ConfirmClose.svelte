@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { transfersText } from "./fileTransfers.svelte";
+  import { focusUncovered } from "./overWindow";
   import type { Environment } from "./workspace";
 
   interface Props {
@@ -38,7 +39,7 @@
   // Taken from the terminal, which would otherwise keep the keys. On a
   // production host, or with transfers to lose, Enter by reflex keeps them.
   onMount(() =>
-    (environment === "production" || files ? cancel : confirm).focus(),
+    focusUncovered(environment === "production" || files ? cancel : confirm),
   );
 
   function onkeydown(event: KeyboardEvent) {

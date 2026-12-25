@@ -1,6 +1,7 @@
 <script lang="ts">
   // The name a layout is saved under (#104).
   import { onMount } from "svelte";
+  import { overWindow } from "./overWindow";
 
   interface Props {
     /** Names already saved: saving one again replaces it. */
@@ -18,23 +19,15 @@
   const replaces = $derived(taken.includes(name.trim()));
 
   onMount(() => field.focus());
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
 </script>
 
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
-  tabindex="-1"
+  aria-modal="true"
   aria-labelledby="save-layout-title"
   data-save-layout
-  {onkeydown}
 >
   <form
     onsubmit={(event) => {
@@ -71,7 +64,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 60;
     display: grid;
     place-items: center;
     padding: var(--space-4);

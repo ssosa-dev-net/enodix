@@ -14,7 +14,7 @@
 </div>
 
 <style>
-  /* Above the status line, under dialogs (z-index 20) and the palette. The
+  /* Above the status line, under dialogs (overWindow.ts) and the palette. The
      column scrolls when the notices outgrow the window; its empty part
      lets clicks through to what is under it. */
   .bottom-notices {

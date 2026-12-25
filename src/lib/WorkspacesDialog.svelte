@@ -1,6 +1,8 @@
 <script lang="ts">
   import Button from "./Button.svelte";
   import { tick } from "svelte";
+  import { keysFree } from "./keys";
+  import { covered, overWindow } from "./overWindow";
   import {
     createWorkspace,
     forgetWorkspace,
@@ -77,6 +79,9 @@
     } finally {
       busy = false;
     }
+    // The button, off meanwhile, may have lost it.
+    await tick();
+    if (input && keysFree() && !covered(input)) input.focus();
   }
 
   function switchTo(workspace: KnownWorkspace) {
@@ -130,19 +135,15 @@
     }
   }
 
-  function onwindowkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !busy) {
-      event.preventDefault();
-      onclose();
-    }
+  function escape() {
+    if (!busy) onclose();
   }
 </script>
-
-<svelte:window onkeydown={onwindowkeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   class="backdrop"
+  use:overWindow={escape}
   onclick={(event) => {
     if (event.target === event.currentTarget && !busy) onclose();
   }}
@@ -276,7 +277,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 22;
     display: flex;
     justify-content: center;
     align-items: flex-start;

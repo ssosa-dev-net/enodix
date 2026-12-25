@@ -9,6 +9,7 @@
     reveal,
     runSessionImport,
     workspaceHere,
+    type SessionTool,
   } from "./inventory.svelte";
   import {
     allFolders,
@@ -24,7 +25,7 @@
 
   interface Props {
     /** The tool whose sessions are imported. */
-    tool: "securecrt" | "mobaxterm" | "putty";
+    tool: SessionTool;
     /** The folder the hosts go to: the last one the import was opened on
      * (it becomes the target again while no preview is shown). */
     folder: string;
@@ -137,7 +138,7 @@
     return attempt(async () => {
       await readSessions(tool, path.trim());
       profileNames = {};
-      let shown = await previewSessions(workspace, target, profiles());
+      let shown = await previewSessions(workspace, tool, target, profiles());
       // A username met for the first time is proposed under its own name,
       // until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -147,7 +148,7 @@
         for (const proposed of added) {
           profileNames[proposed.username] = proposed.suggestedName;
         }
-        shown = await previewSessions(workspace, target, profiles());
+        shown = await previewSessions(workspace, tool, target, profiles());
       }
       preview = shown;
       replace = {};
@@ -158,13 +159,19 @@
   /** The preview again, after a profile was named; the ticks are kept. */
   function refresh() {
     return attempt(async () => {
-      preview = await previewSessions(workspace, target, profiles());
+      preview = await previewSessions(workspace, tool, target, profiles());
     });
   }
 
   function run() {
     return attempt(async () => {
-      report = await runSessionImport(workspace, target, profiles(), confirmed);
+      report = await runSessionImport(
+        workspace,
+        tool,
+        target,
+        profiles(),
+        confirmed,
+      );
       if (target) reveal(target, true);
       step = "report";
     });

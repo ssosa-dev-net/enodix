@@ -3331,20 +3331,21 @@ fn ssh_config_import_run_now(
     })
 }
 
-/// The sessions of another terminal's files last read (SecureCRT, #138): the
-/// preview and the import use them, so a profile name typed in between does
-/// not read the files again.
-struct SessionFiles(Mutex<Option<Vec<Session>>>);
+/// The sessions of another terminal's files last read (SecureCRT, #138), by
+/// that tool's name: each has a tab of its own, and imports what it shows
+/// (#646). The preview and the import use them, so a profile name typed in
+/// between does not read the files again.
+struct SessionFiles(Mutex<BTreeMap<String, Vec<Session>>>);
 
 impl SessionFiles {
-    fn lock(&self) -> MutexGuard<'_, Option<Vec<Session>>> {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Vec<Session>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// Reads the sessions of another tool's files (`tool` names it: `securecrt` or
-/// `mobaxterm`; `path` is its export or sessions folder, or its session file) and keeps them; returns how
-/// many there are. Writes nothing.
+/// Reads the sessions of another tool's files (`tool` names it: `securecrt`,
+/// `mobaxterm` or `putty`; `path` is its export or sessions folder, or its
+/// session file) and keeps them; returns how many there are. Writes nothing.
 #[tauri::command]
 fn session_import_read(
     files: State<'_, SessionFiles>,
@@ -3377,18 +3378,20 @@ fn session_import_read(
         other => return Err(format!("{other} files cannot be imported")),
     };
     let count = sessions.len();
-    *files.lock() = Some(sessions);
+    files.lock().insert(tool, sessions);
     Ok(count)
 }
 
 fn session_import(
     files: &SessionFiles,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionImport, String> {
     let sessions = files
         .lock()
-        .clone()
+        .get(tool)
+        .cloned()
         .ok_or("no session file has been read")?;
     Ok(SessionImport {
         sessions,
@@ -3398,12 +3401,13 @@ fn session_import(
     })
 }
 
-/// What importing the sessions read last into `target` would do; writes
-/// nothing.
+/// What importing the sessions of `tool` read last into `target` would do;
+/// writes nothing.
 #[tauri::command]
 async fn session_import_preview(
     app: AppHandle,
     workspace: MadeFor,
+    tool: String,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
@@ -3412,6 +3416,7 @@ async fn session_import_preview(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
             &workspace,
+            &tool,
             target,
             profiles,
         )
@@ -3423,10 +3428,11 @@ fn session_import_preview_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     workspace: &MadeFor,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
 ) -> Result<SessionPreview, String> {
-    let mut import = session_import(&files, target, profiles)?;
+    let mut import = session_import(&files, tool, target, profiles)?;
     read_of(&shell, workspace, |workspace| {
         import.existing_profiles = existing_profiles(&shell, workspace);
         import.preview(workspace)
@@ -3434,12 +3440,13 @@ fn session_import_preview_now(
     .map_err(|error| error.to_string())
 }
 
-/// Imports the sessions read last. Existing hosts are only written if
+/// Imports the sessions of `tool` read last. Existing hosts are only written if
 /// listed in `replace` (the user confirmed them).
 #[tauri::command]
 async fn session_import_run(
     app: AppHandle,
     workspace: MadeFor,
+    tool: String,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
@@ -3449,6 +3456,7 @@ async fn session_import_run(
             app.state::<Shell>(),
             app.state::<SessionFiles>(),
             &workspace,
+            &tool,
             target,
             profiles,
             replace,
@@ -3461,11 +3469,12 @@ fn session_import_run_now(
     shell: State<'_, Shell>,
     files: State<'_, SessionFiles>,
     workspace: &MadeFor,
+    tool: &str,
     target: String,
     profiles: Vec<ProfileChoice>,
     replace: Vec<HostId>,
 ) -> Result<Edited<ImportReport>, String> {
-    let mut import = session_import(&files, target, profiles)?;
+    let mut import = session_import(&files, tool, target, profiles)?;
     let mut guard = shell.workspace();
     let workspace = workspace.among_mut(guard.as_mut())?;
     import.existing_profiles = existing_profiles(&shell, workspace);
@@ -8252,7 +8261,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(CsvFile(Mutex::new(None)));
             app.manage(NornirFiles(Mutex::new(None)));
             app.manage(SshConfigFiles(Mutex::new(None)));
-            app.manage(SessionFiles(Mutex::new(None)));
+            app.manage(SessionFiles(Mutex::new(BTreeMap::new())));
             app.manage(JobPlans::default());
             app.manage(EnrichPreviews(Mutex::new(None)));
             // Job runs are per user, in the local data folder, keyed by

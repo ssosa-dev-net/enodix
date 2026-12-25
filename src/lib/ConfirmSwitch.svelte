@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { transfersText, unsavedEditsText } from "./fileTransfers.svelte";
+  import { overWindow } from "./overWindow";
   import { inSessionWindows } from "./windows";
 
   interface Props {
@@ -42,20 +43,11 @@
   const cancelled = $derived(
     `${transfersText(transfers)} in its Files tabs ${transfers === 1 ? "is" : "are"} running or waiting; switching closes those tabs and cancels ${transfers === 1 ? "it" : "them"}.`,
   );
-
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
 </script>
-
-<svelte:window {onkeydown} />
 
 <div
   class="backdrop"
+  use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
   aria-labelledby="confirm-switch-title"
@@ -123,7 +115,6 @@
   .backdrop {
     position: fixed;
     inset: 0;
-    z-index: 24;
     display: grid;
     place-items: center;
     padding: var(--space-6);

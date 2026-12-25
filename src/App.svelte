@@ -21,6 +21,7 @@
   import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
   import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
   import {
+    commentQuestions,
     letNoneGo,
     lostComments,
     lostWords,
@@ -150,6 +151,7 @@
   } from "./lib/jobs.svelte";
   import { forgetClosedDrafts, jobDrafts } from "./lib/jobTabs.svelte";
   import {
+    failedEdits,
     hostRole,
     hostSafety,
     inventory,
@@ -175,6 +177,7 @@
     workspaceChanged,
     workspaceHere,
     type Item,
+    type SessionTool,
   } from "./lib/inventory.svelte";
   import {
     acceptLoginAddress,
@@ -188,6 +191,7 @@
     type WorkspaceRoot,
   } from "./lib/madeFor";
   import { leftBehind, openForms } from "./lib/leftBehind.svelte";
+  import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
   import {
     followProfiles,
@@ -257,7 +261,13 @@
   import Save from "@lucide/svelte/icons/save";
   import LayoutPanelTop from "@lucide/svelte/icons/layout-panel-top";
   import Trash2 from "@lucide/svelte/icons/trash-2";
-  import { askForKeys, givingKeys, keyMark, keysAsked } from "./lib/keys";
+  import {
+    askForKeys,
+    givingKeys,
+    keyMark,
+    keysAsked,
+    keysNow,
+  } from "./lib/keys";
   import {
     activeKeys,
     bindingOf,
@@ -2081,19 +2091,37 @@
     transfers: number;
     jobs: number;
     edits: number;
+    descriptions: string[];
   } | null>(null);
 
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
   // every window and every session, and cancels every job (#124): asked
   // once if a session is opening or connected in any window, a transfer or
-  // a job runs, else at once.
+  // a job runs or something typed is not saved, else at once.
+  let savingFields = false;
   void getCurrentWindow().onCloseRequested(async (event) => {
     event.preventDefault();
-    if (quitting) return;
+    // The question about comments is of an edit not saved yet: answered
+    // first, also if it came of the field committed here.
+    if (quitting || savingFields || lostComments.current) return;
     // Unsaved host edits first (#10): Cancel keeps the window open. A
-    // field being typed in is committed first, so that it is asked about.
+    // field being typed in is committed first, so that it is asked about,
+    // and has the keys again after Cancel.
+    const failedBefore = failedEdits();
+    const askedBefore = commentQuestions();
+    const notSaved = () =>
+      lostComments.current !== null || failedEdits() !== failedBefore;
+    const keys = keysNow();
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
+    keys.giveBack();
+    // One that could not be saved keeps the window open, and the panel says
+    // why; so does one that asks about comments, however it is answered and
+    // however soon (#650).
+    savingFields = true;
+    await leftFieldsSaved();
+    savingFields = false;
+    if (notSaved() || commentQuestions() !== askedBefore) return;
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -2101,8 +2129,13 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (live + transfers + jobs + edits === 0) await closeMainWindow();
-    else quitting = { live, elsewhere, transfers, jobs, edits };
+    if (notSaved()) return;
+    // One that changed on disk is the user's to choose: asked about, as the
+    // choice may be out of sight.
+    const descriptions = unsavedDescriptions();
+    if (live + transfers + jobs + edits + descriptions.length === 0)
+      await closeMainWindow();
+    else quitting = { live, elsewhere, transfers, jobs, edits, descriptions };
   });
 
   // Changes from outside the app (a git pull) show without a restart. The
@@ -2509,11 +2542,16 @@
     await edit({ kind: "dismissTab", tab });
   }
 
-  /** Shows the connect view (with `next`) in the active pane. */
-  async function showConnectView(next: View) {
+  /** Shows the connect view (with `next`) in the active pane. `ask`: as
+   * for `edit`. */
+  async function showConnectView(next: View, ask = true) {
     view = next;
     if (layout)
-      await edit({ kind: "showConnectView", pane: layout.activePane });
+      await edit(
+        { kind: "showConnectView", pane: layout.activePane },
+        undefined,
+        ask,
+      );
   }
 
   // The profiles a workspace names change with its files, and each
@@ -2589,13 +2627,12 @@
     }
     if (quiet) return false;
     const missingProfile = login.kind === "notSetUp" ? login.profile : null;
-    void showConnectView({
-      kind: "prompt",
-      workspace,
-      host,
-      protocol,
-      missingProfile,
-    });
+    // The form takes the keyboard only where the user left it.
+    askForKeys(mark);
+    void showConnectView(
+      { kind: "prompt", workspace, host, protocol, missingProfile },
+      false,
+    );
     return true;
   }
 
@@ -3042,6 +3079,9 @@
       inventory.dialog ||
       inventory.palette ||
       lostComments.current ||
+      unsavedQuestion.current ||
+      savingLayout !== null ||
+      vaultAsked ||
       switcher ||
       tftpPanel ||
       sftpPanel ||
@@ -3365,12 +3405,15 @@
                 }}
               />
             {:else if (item.view === "securecrt-import" || item.view === "mobaxterm-import" || item.view === "putty-import") && inventory.workspace}
+              {@const tool = item.view.slice(
+                0,
+                -"-import".length,
+              ) as SessionTool}
               <Lazy
                 load={views.loadSessionImport}
                 props={{
-                  tool: item.view.slice(0, -"-import".length) as
-                    "securecrt" | "mobaxterm" | "putty",
-                  folder: inventory.sessionImport ?? "",
+                  tool,
+                  folder: inventory.sessionImport[tool] ?? "",
                   onclose: () => closeViewTab(item.tab, true),
                 }}
               />
@@ -3818,7 +3861,7 @@
 {/if}
 
 {#if quitting}
-  {@const { live, elsewhere, transfers, jobs, edits } = quitting}
+  {@const { live, elsewhere, transfers, jobs, edits, descriptions } = quitting}
   <ConfirmQuit
     product={name}
     {live}
@@ -3826,11 +3869,9 @@
     {transfers}
     {jobs}
     {edits}
+    {descriptions}
     onquit={() => void closeMainWindow()}
-    oncancel={() => {
-      quitting = null;
-      requestKeys();
-    }}
+    oncancel={() => (quitting = null)}
   />
 {/if}
 
@@ -3888,9 +3929,13 @@
     reason="Stored logins wait for the master password. Open sessions stayed connected."
     onunlocked={() => {
       vaultAsked = false;
+      requestKeys();
       void refreshProfiles();
     }}
-    oncancel={() => (vaultAsked = false)}
+    oncancel={() => {
+      vaultAsked = false;
+      requestKeys();
+    }}
   />
 {/if}
 

@@ -247,7 +247,7 @@ test("the question names every comment and its file, and Cancel has the focus", 
   expect(handlers.oncancel).not.toHaveBeenCalled();
 });
 
-test("Escape answers the question alone, not the dialog below it", () => {
+test("Escape answers the question alone, not the dialog below it", async () => {
   const onclose = vi.fn();
   mounted.push(
     mount(Dialog, {
@@ -273,6 +273,6 @@ test("Escape answers the question alone, not the dialog below it", () => {
 
   expect(oncancel).toHaveBeenCalledOnce();
   expect(onclose).not.toHaveBeenCalled();
-  void unmount(mounted.pop()!);
+  await unmount(mounted.pop()!);
   expect(document.activeElement).toBe(confirm);
 });

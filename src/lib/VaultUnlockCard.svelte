@@ -3,8 +3,9 @@
   // stored login, or the user's Unlock (the status line, the palette).
   // Asked in the pane for a reconnect, over the window otherwise. The
   // password goes to the core for one call and is not kept here.
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import LockKeyhole from "@lucide/svelte/icons/lock-keyhole";
+  import { focusUncovered, overWindow } from "./overWindow";
   import { unlockVault, vaultFailure } from "./vault";
 
   interface Props {
@@ -23,9 +24,9 @@
   let password = $state("");
   let failure = $state<string | null>(null);
   let busy = $state(false);
-  let input: HTMLInputElement;
+  let input: HTMLInputElement | undefined;
 
-  onMount(() => input.focus());
+  onMount(() => focusUncovered(input));
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -38,10 +39,12 @@
     } catch (error) {
       failure = vaultFailure(error).message;
       password = "";
-      input.focus();
     } finally {
       busy = false;
     }
+    // The field, off meanwhile, has lost the keyboard.
+    await tick();
+    focusUncovered(input);
   }
 
   function onkeydown(event: KeyboardEvent) {
@@ -53,7 +56,7 @@
   }
 </script>
 
-<div class="overlay" class:window>
+<div class="overlay" class:window use:overWindow={window ? oncancel : null}>
   <div
     class="card"
     role="alertdialog"
@@ -114,7 +117,6 @@
 
   .overlay.window {
     position: fixed;
-    z-index: 20;
   }
 
   .card {

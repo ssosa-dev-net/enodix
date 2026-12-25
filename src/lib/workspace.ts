@@ -1592,28 +1592,33 @@ export function readSessions(tool: string, path: string) {
   return invoke<number>("session_import_read", { tool, path });
 }
 
-/** What importing the sessions read last into `target` would do. */
+/** What importing the sessions of `tool` read last into `target` would do. */
 export function previewSessions(
   workspace: WorkspaceRoot,
+  tool: string,
   target: string,
   profiles: ProfileChoice[],
 ) {
   return invoke<SessionPreview>("session_import_preview", {
     workspace,
+    tool,
     target,
     profiles,
   });
 }
 
-/** Imports the sessions read last; existing hosts only if in `replace`. */
+/** Imports the sessions of `tool` read last; existing hosts only if in
+ * `replace`. */
 export function importSessions(
   workspace: WorkspaceRoot,
+  tool: string,
   target: string,
   profiles: ProfileChoice[],
   replace: string[],
 ) {
   return invoke<Edited<ImportReport>>("session_import_run", {
     workspace,
+    tool,
     target,
     profiles,
     replace,

@@ -14,6 +14,7 @@
     type SyncMode,
     type SyncPlan,
   } from "./files";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     id: number;
@@ -93,7 +94,7 @@
     }
     if (mine === latest) busy = false;
     await tick();
-    (production ? cancelButton : confirmButton)?.focus();
+    focusUncovered(production ? cancelButton : confirmButton);
   }
 
   onMount(async () => {

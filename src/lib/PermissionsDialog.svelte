@@ -10,6 +10,7 @@
     setFilePermissions,
     type Permissions,
   } from "./files";
+  import { focusUncovered } from "./overWindow";
 
   interface Props {
     id: number;
@@ -73,7 +74,7 @@
         busy = false;
       }
       await tick();
-      octalInput?.focus();
+      focusUncovered(octalInput);
     })();
   });
 
