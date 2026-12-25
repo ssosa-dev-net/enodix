@@ -1985,8 +1985,19 @@ impl<'a> Profiles<'a> {
     /// the others are only said (on the host-key card). Empty without
     /// [`Self::with_places`], and for hosts never logged in to here.
     pub fn address_changes(&self, id: &HostId) -> Result<Vec<AddressChange>, ProfileError> {
+        self.address_changes_by(id, Some(LoginWay::Ssh))
+    }
+
+    /// [`Self::address_changes`], with the login of the host's own profile
+    /// going `own`: none for a host that is sent no stored login (raw TCP),
+    /// whose jump hosts are looked at alone.
+    pub(crate) fn address_changes_by(
+        &self,
+        id: &HostId,
+        own: Option<LoginWay>,
+    ) -> Result<Vec<AddressChange>, ProfileError> {
         let host = self.resolve(id)?;
-        Ok(self.changes_of(&self.legs(&host, Some(LoginWay::Ssh), true)?))
+        Ok(self.changes_of(&self.legs(&host, own, true)?))
     }
 
     /// The user confirmed the changes they were `shown` (from

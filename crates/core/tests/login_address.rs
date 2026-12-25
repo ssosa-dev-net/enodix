@@ -931,6 +931,32 @@ async fn a_file_connection_s_host_key_card_says_the_host_moved_too() {
     opening.decide_host_key(HostKeyDecision::Cancel);
 }
 
+/// The certificate card says what `address_moves` holds: a telnet login is
+/// compared as one, and turning TLS on is no move. A raw TCP port gets no
+/// stored login, so nothing of its own is compared.
+#[test]
+fn a_telnet_host_that_stays_a_telnet_host_has_not_moved() {
+    let text = |tls: bool| {
+        format!("address: 127.0.0.1\nport: 2323\nprotocol: telnet\nanswer_login: true\ntelnet_tls: {tls}\ncredential_profile: lab\n")
+    };
+    let mut lab = Lab::new(&[("r1.yaml", text(false))]);
+    lab.password_profile("lab");
+    let r1 = host_id("r1.yaml");
+    // Noted as it is now: nothing is asked about it.
+    assert!(lab.profiles().logins_waiting().unwrap().is_empty());
+    lab.rewrite("r1.yaml", &text(true));
+    for way in [HostWay::Telnet, HostWay::Raw] {
+        let session = lab.profiles().host_session(&r1, way).unwrap();
+        let moves: Vec<String> = session
+            .origin
+            .address_moves()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(moves, [""; 0]);
+    }
+}
+
 #[test]
 fn a_yes_goes_through_when_a_key_jump_host_moved_too() {
     let mut lab = Lab::new(&[
