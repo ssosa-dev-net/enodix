@@ -6,6 +6,7 @@ import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import ProfileForm from "./ProfileForm.svelte";
 import type { AgentKey, ProfileSummary } from "./credentials";
+import { overWindow } from "./overWindow";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import { rootAt } from "../test/workspace";
 
@@ -453,4 +454,29 @@ test("a vault turned on elsewhere meanwhile is said, not taken for the keychain"
   expect(shell.called("profile_save")).toHaveLength(0);
   await answerOffer("save");
   expect(shell.called("profile_save")).toHaveLength(1);
+});
+
+test("it takes the keyboard from nothing, but not under a dialog", async () => {
+  const props = {
+    workspace: rootAt("/ws"),
+    profile: null,
+    fixedName: "lab",
+    confirm: "Save",
+    onsaved() {},
+    oncancel() {},
+  };
+  const dialog = document.body.appendChild(document.createElement("div"));
+  const open = overWindow(dialog, () => {}) as { destroy(): void };
+  shown = mount(ProfileForm, { target, props });
+  await settle();
+  expect(document.activeElement).toBe(document.body);
+  await unmount(shown);
+  open.destroy();
+  dialog.remove();
+
+  shown = mount(ProfileForm, { target, props });
+  await settle();
+  expect(document.activeElement).toBe(
+    target.querySelector("[name=profile-username]"),
+  );
 });
