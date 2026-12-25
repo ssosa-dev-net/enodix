@@ -3218,7 +3218,7 @@ impl SessionManager {
                 automatic,
                 jumps,
                 used_again: Vec::new(),
-                login_warnings: Vec::new(),
+                jump_algorithms: Vec::new(),
                 warned: Arc::default(),
                 login_waits: None,
                 carried_by: None,
@@ -4183,9 +4183,9 @@ struct Link {
     jumps: JumpAccess,
     /// The shared ones it goes over that it did not log in to, for its log.
     used_again: Vec<SharedJumpUse>,
-    /// What the logins to its jump hosts told the user in the pane only,
-    /// for the log once it is connected (#497).
-    login_warnings: Vec<String>,
+    /// What the connections to its jump hosts agreed on, until it is
+    /// connected ([`Link::goes_through_chain`]).
+    jump_algorithms: Vec<NegotiatedAlgorithms>,
     /// [`Prompter::warned`], over every try to connect.
     warned: Arc<Mutex<BTreeSet<String>>>,
     /// A console's login question waits for another host's login (#488):
@@ -5050,14 +5050,12 @@ impl Link {
 
     /// [`Self::goes_through`] for a session that is not SSH's own, behind
     /// the jump hosts of `chain`: its owner learns what those connections
-    /// agreed on. What their logins told the user went to the pane past the
-    /// log, so that is noted there too (#497).
+    /// agreed on once it is connected. What their logins told the user went to
+    /// the pane past the log, so that is noted there too (#497).
     fn goes_through_chain(&mut self, chain: &ssh::JumpConnections) {
         let (shared, used_again) = chain.shared();
         self.goes_through(shared, used_again);
-        let algorithms = chain.algorithms();
-        self.login_warnings = NegotiatedAlgorithms::login_warnings(&algorithms);
-        self.algorithms(algorithms);
+        self.jump_algorithms = chain.algorithms();
     }
 
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
@@ -5087,6 +5085,12 @@ impl Link {
         }
         let connected = state == SessionState::Connected;
         self.connected.store(connected, Ordering::Release);
+        let mut login_warnings = Vec::new();
+        if connected && !self.jump_algorithms.is_empty() {
+            let algorithms = std::mem::take(&mut self.jump_algorithms);
+            login_warnings = NegotiatedAlgorithms::login_warnings(&algorithms);
+            self.algorithms(algorithms);
+        }
         let _ = self.events.send(SessionEvent::State(state));
         if connected {
             self.start_log();
@@ -5094,7 +5098,7 @@ impl Link {
             for hop in std::mem::take(&mut self.used_again) {
                 self.log_notes.note(&hop.told());
             }
-            for warning in std::mem::take(&mut self.login_warnings) {
+            for warning in login_warnings {
                 self.log_notes.note(&warning);
             }
             if let Some(when_connected) = &self.when_connected {
