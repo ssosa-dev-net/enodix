@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { fakeShell, settle } from "../test/shell";
-import { showSmokeBanner } from "./smokeRun";
+import { showSmokeBanner, testHandles } from "./smokeRun";
 
 let target: HTMLElement;
 
@@ -29,6 +29,8 @@ test("a run started with --smoke shows the banner, which takes no click", async 
   expect(getComputedStyle(banner!).position).toBe("fixed");
   expect(getComputedStyle(banner!).pointerEvents).toBe("none");
   expect(shell.called("smoke_run")).toHaveLength(1);
+  testHandles(target, { held: 1 });
+  expect("held" in target).toBe(true);
 });
 
 /** The style sources of the interface, by path. */
@@ -66,6 +68,8 @@ test("a run started without --smoke shows no banner", async () => {
   await settle();
 
   expect(target.querySelector("[data-smoke-banner]")).toBeNull();
+  testHandles(target, { held: 1 });
+  expect("held" in target).toBe(false);
 });
 
 test("a shell that cannot say shows no banner", async () => {

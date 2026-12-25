@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { hostSavesDone } from "./hostSaves";
+import { testRun } from "./smokeRun";
 import type { HostMove } from "./workspace";
 import type { WorkspaceRoot } from "./madeFor";
 
@@ -307,18 +308,20 @@ export function resetLayout(): Promise<Layout> {
 }
 
 /**
- * For the end-to-end test only (#141); nothing in the app sets these.
- * While the page holds a promise in `__smokeHoldLayoutAnswers`, the core's
- * answers wait for it, as on a computer too busy to answer at once; once
- * the page has set `__smokeLayoutInFlight` (to 0), it counts the edits sent
- * and not yet answered.
+ * For the end-to-end test only (#141), in a run started with `--smoke`
+ * (`testRun`); nothing in the app sets these. While the page holds a
+ * promise in `__smokeHoldLayoutAnswers`, the core's answers wait for it, as
+ * on a computer too busy to answer at once; once the page has set
+ * `__smokeLayoutInFlight` (to 0), it counts the edits sent and not yet
+ * answered.
  */
-const smoke = globalThis as {
+interface SmokeHooks {
   __smokeHoldLayoutAnswers?: Promise<void>;
   __smokeLayoutInFlight?: number;
-};
+}
 
 export async function editLayout(edit: LayoutEdit): Promise<LayoutChanged> {
+  const smoke = testRun.smoke ? (globalThis as SmokeHooks) : {};
   const counted = smoke.__smokeLayoutInFlight !== undefined;
   if (counted)
     smoke.__smokeLayoutInFlight = (smoke.__smokeLayoutInFlight ?? 0) + 1;

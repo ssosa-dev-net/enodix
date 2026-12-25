@@ -1836,7 +1836,17 @@ passive ports; a rule by port must name them too
 
 The interface is a web page drawn by Microsoft Edge WebView2. The page
 and its typeface ship inside the app; its content security policy lets it
-load nothing but the app's own files and talk to nothing but the app.
+load nothing but the app's own files and talk to nothing but the app. No
+page of the app goes to another address or opens a window by itself.
+
+Each window may use only those of the app's commands that its own page
+needs, and the app refuses the rest. The window that shows a job run, for
+example, can read the runs, copy one to a folder and cancel a job, but
+cannot log in to a device, type into a session, or change a host or a saved
+login. The lists are in `src-tauri/permissions/`. They do not cover what
+the framework itself offers every window: a script in one could still
+close or minimize another, and hear what the app tells another, the text of
+a terminal that moves between windows included.
 
 Left to itself WebView2 connects to Microsoft. Watching the app's
 connections showed it:

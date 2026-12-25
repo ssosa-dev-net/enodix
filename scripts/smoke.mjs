@@ -10323,6 +10323,7 @@ async function detachedRunWindow({ evaluate, exists, clickOn, run, step }) {
     })()`),
   );
   step(`the run's window has the app's own frame, titled "${titled}"`);
+  await heldToItsPage(window.evaluate, showing.bind(null, window), step);
   {
     const least = await narrowFrame(window.evaluate, "the run's window", 420);
     step(
@@ -10438,6 +10439,45 @@ async function closingTheMainWindow({ app, evaluate, step }) {
   );
   step(
     "the config history's window has the app's own frame; the main window's Close button closed the run and config history windows and ended the app",
+  );
+}
+
+/**
+ * What a script in the run's window could not do (#493): call a command its
+ * page does not use, open a window, or take the page to another address.
+ * `showing` waits until the page shows its run.
+ */
+async function heldToItsPage(evaluate, showing, step) {
+  for (const command of ["session_open", "secret_save", "host_save"]) {
+    await evaluate(`(() => {
+      window.__smokeRefused = null;
+      window.__TAURI_INTERNALS__
+        .invoke(${JSON.stringify(command)}, {})
+        .then(() => (window.__smokeRefused = "answered"), (error) => (window.__smokeRefused = String(error)));
+    })()`);
+    const said = await until(`the answer to ${command}`, () =>
+      evaluate("window.__smokeRefused"),
+    );
+    if (!/not allowed/.test(said))
+      fail(`the run's window may call ${command}: ${said}`);
+  }
+  // An address of this computer where nothing listens.
+  const elsewhere = "https://127.0.0.1:1/";
+  // Counted: a refused window.open still returns an object in WebView2.
+  const windows = (await pageTargets()).length;
+  await evaluate(`(() => {
+    window.open(${JSON.stringify(elsewhere)});
+    window.__smokeStays = true;
+    window.location.href = ${JSON.stringify(elsewhere)};
+  })()`);
+  await sleep(1000);
+  if ((await evaluate("window.__smokeStays")) !== true)
+    fail("the run's window left the app's page");
+  if ((await pageTargets()).length !== windows)
+    fail("the run's window opened another window");
+  await showing("held to its page");
+  step(
+    "the run's window was refused commands its page does not use, opened no window and stayed on the app's page",
   );
 }
 

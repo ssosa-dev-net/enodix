@@ -4,6 +4,7 @@
   "description": "What a session window may do (#84): show its sessions, name itself after the one shown (#85), pick files for a serial transfer (#47), and minimize, maximize, drag and close itself.",
   "windows": ["session-*"],
   "permissions": [
+    "session-window",
     "core:default",
     "core:window:allow-close",
     "core:window:allow-minimize",

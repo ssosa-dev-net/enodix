@@ -16,22 +16,24 @@ const target = document.getElementById("app")!;
 // Each is its own chunk, loaded here: a window carries only what it shows
 // (#81).
 const view = detachedView();
+// A run started with `--smoke` says so in every window, for the whole run
+// (#98). Known before the view is there: a test run's has handles (#493).
+const smokeKnown = showSmokeBanner(document.body);
 async function start() {
   if (isSessionWindow()) {
     const { default: SessionWindow } = await import("./SessionWindow.svelte");
+    await smokeKnown;
     return mount(SessionWindow, { target });
   }
   if (view !== null) {
     const { default: Detached } = await import("./Detached.svelte");
+    await smokeKnown;
     return mount(Detached, { target, props: { view } });
   }
   const { default: App } = await import("./App.svelte");
+  await smokeKnown;
   return mount(App, { target });
 }
-
-// A run started with `--smoke` says so in every window, for the whole run
-// (#98).
-void showSmokeBanner(document.body);
 
 // A chunk that cannot be loaded leaves a plain message, not a blank window.
 export default start().catch((error) => {
