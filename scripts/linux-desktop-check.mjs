@@ -1829,6 +1829,12 @@ async function systemSsh(page) {
     "a device that offers only hmac-md5 was refused; the failure card says so and offers the system ssh",
   );
 
+  // In a narrow pane the card is taller than its room: a click does not
+  // scroll to its last buttons by itself here.
+  await page.js(
+    `document.querySelector(arguments[0]).scrollIntoView({ block: "center" })`,
+    `${card} [data-system-ssh]`,
+  );
   await page.click(`${card} [data-system-ssh]`);
   // The local tab takes the failed one's place, under an id of its own.
   const tab = await until("the system ssh tab", () =>
