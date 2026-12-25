@@ -2210,7 +2210,24 @@ export async function multiSend({
     }
     await screenshot("multi-send-paste-called-off");
     await reachedNone([b, a, d, c], "ms-off", "a called-off group paste");
-    await clickOn(".edit-error .dismiss");
+    // Said whichever side view is shown (#666): with one that does not show
+    // it itself, at the bottom of the window.
+    await showSideView(evaluate, "credentials");
+    const notice = await until("the called-off paste said at the bottom", () =>
+      evaluate(
+        `document.querySelector("[data-edit-error][role=alert] span")?.textContent ?? null`,
+      ),
+    );
+    if (notice !== calledOff)
+      fail(`beside the Credentials view the window says ${json(notice)}`);
+    await screenshot("edit-error-notice");
+    await clickOn('[data-edit-error] [aria-label="Dismiss"]');
+    await until("the notice dismissed", () =>
+      evaluate(`!document.querySelector("[data-edit-error]")`),
+    );
+    await showSideView(evaluate, "hosts");
+    if ((await editError()) !== null)
+      fail("a dismissed notice is still in the Hosts view");
     await show(a);
     await sessionAction(evaluate, "multi-send", slot(a));
     await until(

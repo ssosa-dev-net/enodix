@@ -26,6 +26,7 @@ import {
   clickButton,
   closeHostEditor,
   closeTabOf,
+  closeUnsavedForm,
   connectWindow,
   editHostField,
   entriesBelow,
@@ -2422,7 +2423,21 @@ export async function editInventory({
     "the platforms file gone with its last definition",
     () => contents(platformsFile) === null,
   );
-  await closePlatforms();
+  // A definition typed and not saved (#666): closing the tab asks first.
+  await clickOn(`${platformsDialog} [data-platform-action=new]`);
+  await until("the new platform form", formOpen);
+  await closeUnsavedForm(
+    evaluate,
+    "platforms",
+    "the form for a new platform",
+    "platform-name",
+    "not-saved",
+  );
+  if (contents(platformsFile) !== null)
+    fail("closing the tab saved the platform that was not saved");
+  step(
+    "closing the platforms with a definition not saved asked first: Cancel kept what was typed, Close tab dropped it",
+  );
   await clickOn('.side [aria-label="Clear Platform"]');
   await until(
     "the folder's platform cleared again",

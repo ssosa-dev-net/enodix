@@ -841,6 +841,64 @@ export async function closeTabOf(evaluate, selector) {
   );
 }
 
+/**
+ * Types `typed` into the open form's empty field `field` of the view tab
+ * `view` and closes the tab by its close button: the question about what is
+ * not saved, named `form`, has Cancel focused; Cancel keeps the tab, the text
+ * and the keyboard in the field, and Close tab closes it.
+ */
+export async function closeUnsavedForm(evaluate, view, form, field, typed) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const input = `[data-view=${view}] [name=${field}]`;
+  const question = "[data-confirm-close][data-confirm-unsaved]";
+  const inField = () =>
+    evaluate(`(() => {
+      const input = document.querySelector(${json(input)});
+      return !!input && input === document.activeElement && input.value === ${json(typed)};
+    })()`);
+  const ask = async () => {
+    await mouseClick(evaluate, `[data-tab-view=${view}] [data-tab-close]`);
+    await until(`the question about ${form}`, () => exists(question));
+  };
+
+  await mouseClick(evaluate, input);
+  await evaluate.devtools.send("Input.insertText", { text: typed });
+  await until(`${json(typed)} typed into ${field}`, inField);
+  await ask();
+  const asked = await evaluate(`(() => {
+    const card = document.querySelector(${json(question)});
+    return {
+      title: card.querySelector("h2").textContent.trim(),
+      text: card.querySelector("p").textContent.trim(),
+      close: card.querySelector("[data-confirm=close]").textContent.trim(),
+    };
+  })()`);
+  if (
+    asked.title !== `Close ${form}?` ||
+    !asked.text.includes("What you typed in it is not saved.") ||
+    asked.close !== "Close tab"
+  )
+    fail(`closing a tab with an unsaved form asks ${json(asked)}`);
+  await until("Cancel focused", () =>
+    evaluate(
+      `document.activeElement === document.querySelector(${json(`${question} [data-confirm=cancel]`)})`,
+    ),
+  );
+  await mouseClick(evaluate, `${question} [data-confirm=cancel]`);
+  await until("the question gone", async () => !(await exists(question)));
+  await until("the keyboard back in the kept text", inField);
+  await ask();
+  await mouseClick(evaluate, `${question} [data-confirm=close]`);
+  await until(
+    `the ${view} tab closed`,
+    async () =>
+      !(await exists(`[data-view=${view}]`)) &&
+      !(await exists(`[data-tab-view=${view}]`)),
+  );
+}
+
 /** The Credentials side view (profiles, secrets, the vault's state). */
 export const CREDENTIALS = "[data-credentials]";
 

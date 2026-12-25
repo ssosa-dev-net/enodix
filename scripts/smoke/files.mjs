@@ -40,6 +40,7 @@ import {
   newProfile,
   openRun,
   paneTool,
+  reachable,
   readClipboard,
   scpFolder,
   screenOf,
@@ -48,6 +49,7 @@ import {
   sftpFolder,
   showDetails,
   showSideView,
+  still,
   tabsIn,
   until,
   userData,
@@ -594,6 +596,57 @@ export async function filesTab({
 
     await terminal("show sftp", "sftp connections: 1");
     await closeFilesTab(prod);
+
+    // A narrow Files tab (#666): its toolbar is one row without a scrollbar
+    // (on Linux that one took the clicks), and the wheel moves it.
+    await clickOn(`[data-tab-bar] [data-tab="${r1Tab}"]`);
+    await until("files-r1's tab shown", () =>
+      exists(`.slot[data-tab="${r1Tab}"]:not([hidden])`),
+    );
+    await paneTool(
+      evaluate,
+      `document.querySelector('[data-tab-bar] [data-tab="${r1Tab}"]').closest("[data-tab-bar]")`,
+      "split-right",
+      "the Files tab's pane",
+    );
+    await until("the Files tab in a pane of its own", () =>
+      evaluate(
+        `document.querySelector('[data-tab-bar] [data-tab="${r1Tab}"]').closest("[data-tab-bar]").querySelectorAll("[data-tab]").length === 1`,
+      ),
+    );
+    const toolbar = `${tabOf(r1)} form.bar`;
+    await still(evaluate, toolbar, "the narrow Files toolbar");
+    const measureToolbar = () =>
+      evaluate(`(() => {
+        const bar = document.querySelector(${json(toolbar)});
+        const box = bar.getBoundingClientRect();
+        return {
+          x: box.x + box.width / 2,
+          y: box.y + box.height / 2,
+          at: bar.scrollLeft,
+          hidden: bar.scrollWidth - bar.clientWidth,
+          scrollbar: bar.offsetHeight - bar.clientHeight,
+        };
+      })()`);
+    const narrow = await measureToolbar();
+    if (narrow.hidden <= 0 || narrow.at !== 0 || narrow.scrollbar !== 0)
+      fail(`the narrow Files toolbar measures ${json(narrow)}`);
+    await screenshot("files-narrow");
+    await devtools.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: narrow.x,
+      y: narrow.y,
+      deltaX: 0,
+      deltaY: 2000,
+    });
+    await until("the toolbar moved to its end by the wheel", async () => {
+      const now = await measureToolbar();
+      return now.at >= now.hidden - 1 || Promise.reject(json(now));
+    });
+    await reachable(evaluate, `${toolbar} [data-files-action=download]`);
+    step(
+      "the toolbar of a narrow Files tab is one row with no scrollbar, and the wheel moved it to its last button",
+    );
     await closeFilesTab(r1);
     await terminal("show sftp", "sftp connections: 0");
     if (
