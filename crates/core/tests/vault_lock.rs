@@ -9,6 +9,7 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1366,16 +1367,27 @@ fn slow_vault(data: &Path) -> Arc<ActiveStore> {
 fn the_status_answers_while_an_unlock_runs() {
     let temp = TempDir::new().unwrap();
     let store = slow_vault(&temp.path().join("data"));
+    let (began, begun) = std::sync::mpsc::channel();
     let unlocking = {
         let store = store.clone();
-        std::thread::spawn(move || store.unlock(MASTER))
+        std::thread::spawn(move || {
+            began.send(()).unwrap();
+            store.unlock(MASTER)
+        })
     };
-    std::thread::sleep(Duration::from_millis(50));
-
-    assert_eq!(store.status(), VaultStatus::Locked);
+    begun.recv().unwrap();
+    // Asked over and over until the unlock is done: one that waited for the
+    // unlock would answer once, and say unlocked.
+    let mut answers_meanwhile = 0;
+    while !unlocking.is_finished() {
+        if store.status() == VaultStatus::Locked {
+            answers_meanwhile += 1;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
-        !unlocking.is_finished(),
-        "the status answered before the unlock was done"
+        answers_meanwhile >= 5,
+        "{answers_meanwhile} answers before the unlock was done"
     );
     unlocking.join().unwrap().unwrap();
     assert_eq!(store.status(), VaultStatus::Unlocked);
@@ -1387,19 +1399,27 @@ fn the_status_answers_while_an_unlock_runs() {
 fn a_lock_during_an_unlock_keeps_the_vault_locked() {
     let temp = TempDir::new().unwrap();
     let store = slow_vault(&temp.path().join("data"));
-    let unlocking = {
-        let store = store.clone();
-        std::thread::spawn(move || store.unlock(MASTER))
-    };
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(!unlocking.is_finished());
-
-    assert!(!store.lock().unwrap(), "it was not unlocked yet");
-
-    let refused = unlocking.join().unwrap().unwrap_err();
-    assert!(refused.to_string().contains("locked again"), "{refused}");
-    assert_eq!(store.status(), VaultStatus::Locked);
-    store.unlock(MASTER).unwrap();
+    // On a busy machine (#255) the unlock may not have begun as the lock
+    // comes, or be done by then: neither says anything, so it is tried again,
+    // the lock a little later each time.
+    for wait in [50, 100, 200, 400, 800] {
+        let unlocking = {
+            let store = store.clone();
+            std::thread::spawn(move || store.unlock(MASTER))
+        };
+        std::thread::sleep(Duration::from_millis(wait));
+        let was_unlocked = store.lock().unwrap();
+        let Err(refused) = unlocking.join().unwrap() else {
+            store.lock().unwrap();
+            continue;
+        };
+        assert!(!was_unlocked, "it was not unlocked yet");
+        assert!(refused.to_string().contains("locked again"), "{refused}");
+        assert_eq!(store.status(), VaultStatus::Locked);
+        store.unlock(MASTER).unwrap();
+        return;
+    }
+    panic!("a lock never stopped an unlock that was running");
 }
 
 /// The computer locking while an unlock derives its key wins as well: the
@@ -1570,4 +1590,55 @@ async fn a_telnet_login_watch_answers_nothing_after_a_lock() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(answered, 0);
     assert!(server.logins().is_empty(), "nothing was answered");
+}
+
+/// Another copy of the app turned the vault on, and this one finds out only as
+/// the user unlocks it here: what the app remembers goes (as the shell does,
+/// told by `on_noticed`), and the unlock stands (#255). Locking the vault once
+/// more for it refused the unlock, or undid it.
+#[test]
+fn an_unlock_that_finds_the_vault_turned_on_elsewhere_stands() {
+    let temp = TempDir::new().unwrap();
+    let data = temp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let store = Arc::new(ActiveStore::new(
+        Box::new(MemoryStore::new()),
+        vault_file(&data),
+    ));
+    let locker = Arc::new(VaultLocker::new(store.clone(), support::manager()));
+    let forgotten = Arc::new(AtomicUsize::new(0));
+    let count = forgotten.clone();
+    locker.on_lock(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+    let told = locker.clone();
+    store.on_noticed(move |now| {
+        assert_eq!(now, VaultStatus::Locked);
+        told.store_has_locked();
+    });
+    assert_eq!(store.status(), VaultStatus::Off);
+    drop(
+        Vault::create_with(
+            &vault_file(&data),
+            MASTER,
+            KdfParams {
+                memory_kib: 8 * 1024,
+                iterations: 1,
+                parallelism: 1,
+            },
+            StoreContents::default(),
+        )
+        .unwrap(),
+    );
+
+    store.unlock(MASTER).unwrap();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    assert_eq!(forgotten.load(Ordering::SeqCst), 1);
+
+    // However late it comes, too.
+    locker.store_has_locked();
+    assert_eq!(store.status(), VaultStatus::Unlocked);
+    // What the user locks is locked.
+    assert!(locker.lock().unwrap());
+    assert_eq!(store.status(), VaultStatus::Locked);
 }

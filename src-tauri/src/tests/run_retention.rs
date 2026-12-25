@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::app::TestApp;
+use super::support::unlistened_port;
 
 /// Keeps a run of the snippet `name` in the workspace `ws-1` that ended in
 /// 2020; its id.
@@ -104,9 +105,7 @@ fn a_job_that_ends_deletes_the_runs_grown_old_since() {
     let root = temp.path().join("workspace");
     workspace(&root);
     // Nothing listens there: the job ends at once, its host failed.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
+    let port = unlistened_port();
     fs::write(
         root.join("r1.yaml"),
         format!("address: 127.0.0.1\nport: {port}\nplatform: frr\ncredential_profile: lab\n"),

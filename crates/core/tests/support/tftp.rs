@@ -8,8 +8,12 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
-/// How long the client waits for any answer.
-pub const WAIT: Duration = Duration::from_secs(3);
+/// How long the client waits for any answer: far longer than one takes, as
+/// everything else on the computer may be busy (#255).
+pub const WAIT: Duration = Duration::from_secs(30);
+
+/// How long [`ignored`] waits for the answer that is not to come.
+const NOTHING_WITHIN: Duration = Duration::from_secs(3);
 
 /// How a transfer failed, as the device sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +149,16 @@ pub async fn get_with(
 /// Fetches `file`.
 pub async fn get(server: SocketAddr, file: &str) -> Result<Vec<u8>, Failure> {
     get_with(server, file, &[]).await.map(|(data, _)| data)
+}
+
+/// Asks for `file`; whether nothing came back.
+pub async fn ignored(server: SocketAddr, file: &str) -> bool {
+    let socket = device().await;
+    socket
+        .send_to(&request(1, file, &[]), server)
+        .await
+        .unwrap();
+    receive(&socket, NOTHING_WITHIN).await.is_none()
 }
 
 /// Sends `data` as `file`, asking for `options`.

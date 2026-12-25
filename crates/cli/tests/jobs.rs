@@ -12,12 +12,12 @@
 //! the device received, and the known hosts left as they were.
 
 use std::fs;
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use closed_port::closed_port;
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
@@ -35,6 +35,8 @@ use serde_json::Value;
 use syslog::{kinds, SyslogServer};
 use tempfile::TempDir;
 
+#[path = "support/closed_port.rs"]
+mod closed_port;
 /// Whether there is a keychain to test against, and the sweep of what
 /// killed test processes left in Credential Manager.
 #[cfg(any(windows, target_os = "linux"))]
@@ -1467,9 +1469,7 @@ fn a_run_is_done_when_its_record_cannot_be_sent() {
     let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
     setup.trust(DEVICE_KEY, &[device.port]);
     let _app = setup.serve();
-    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = unused.local_addr().unwrap();
-    drop(unused);
+    let address = format!("127.0.0.1:{}", closed_port());
     let preferences = Preferences {
         log_syslog: format!("tcp://{address}"),
         ..Preferences::default()
@@ -1479,7 +1479,7 @@ fn a_run_is_done_when_its_record_cannot_be_sent() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(json(&output)["ok"], true);
     let said = stderr(&output);
-    assert!(said.contains(&address.to_string()), "{said}");
+    assert!(said.contains(&address), "{said}");
     let check = setup.command(&["logs", "check"]).output().unwrap();
     assert!(check.status.success(), "{}", stdout(&check));
 }
@@ -1495,9 +1495,7 @@ fn ctrl_c_ends_the_wait_for_the_record() {
     let setup = Setup::new(&[("r1.yaml", host(&device, ""))]);
     setup.trust(DEVICE_KEY, &[device.port]);
     let _app = setup.serve();
-    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = unused.local_addr().unwrap();
-    drop(unused);
+    let address = format!("127.0.0.1:{}", closed_port());
     let preferences = Preferences {
         log_syslog: format!("tcp://{address}"),
         ..Preferences::default()

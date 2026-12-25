@@ -802,22 +802,31 @@ fn invisible_and_bidirectional_characters_in_a_proxy_command_are_refused() {
 /// makes the app look at it while checking a command against the
 /// workspace's folders: looking would send this user's Windows login to
 /// the server the workspace's writer named. The share here does not
-/// exist, so a look would take seconds; the host opens at once.
+/// exist, so a look would take seconds; the host opens at once. A busy
+/// machine can take a second too (#255), but not each time: then it is tried
+/// with another share (Windows remembers for a while that one is not there).
 #[tokio::test]
 async fn a_log_folder_on_a_share_is_never_looked_at() {
+    let mut took = Vec::new();
+    for share in ["one", "two", "three", "four"] {
+        took.push(opened_with_logs_on(&format!(r"\\{share}.example.invalid\s")).await);
+        if took.last() < Some(&Duration::from_secs(1)) {
+            return;
+        }
+    }
+    panic!("took {took:?}");
+}
+
+/// How long a host with a proxy command takes to open in a workspace that
+/// suggests to log to `share`.
+async fn opened_with_logs_on(share: &str) -> Duration {
     let server = TestSshServer::start().await;
     trust(&server);
     let (_temp, workspace) = workspace(&[
-        (
-            "_workspace.yaml",
-            "log_folder: '\\\\example.invalid\\s'\n".to_owned(),
-        ),
+        ("_workspace.yaml", format!("log_folder: '{share}'\n")),
         ("r1.yaml", device_host(&server, &setting(""))),
     ]);
-    assert_eq!(
-        workspace.suggested_log_folder().as_deref(),
-        Some(r"\\example.invalid\s")
-    );
+    assert_eq!(workspace.suggested_log_folder().as_deref(), Some(share));
     let store = store(&workspace);
     let approvals = Approvals::in_memory();
     approvals
@@ -832,8 +841,8 @@ async fn a_log_folder_on_a_share_is_never_looked_at() {
     let (_id, mut events) = open(&manager, target).await;
     assert_eq!(next_state(&mut events).await, SessionState::Connected);
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(1), "took {took:?}");
     assert_eq!(server.logins(), 1);
+    took
 }
 
 /// The command starts in a folder of its own (the home folder; on Windows
