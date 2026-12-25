@@ -41,6 +41,7 @@ use serde_norway::{Mapping, Value};
 
 use crate::guard::CommandGuard;
 use crate::highlight::{HighlightRule, HighlightSource, Highlighter, ListedRule};
+use crate::import::netbox::Flavor;
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName, PlatformSource};
 use crate::session::{
@@ -2176,7 +2177,9 @@ impl Workspace {
     /// rest of the workspace is not read again, so a save costs the same
     /// with 20 000 hosts as with ten. Where that cannot be done in place (the
     /// file no longer reads as a host, or its name and so its place in the
-    /// tree changed) the whole workspace is read again, as before.
+    /// tree changed, or a problem is listed for the file, or its device ids
+    /// or sync records changed, which the problems depend on (#624)) the
+    /// whole workspace is read again, as before.
     pub fn write_host(&mut self, host: &Host) -> Result<(), EditError> {
         let current = self.existing_host(&host.id)?;
         let document = updated_document(current, host)?;
@@ -2232,9 +2235,11 @@ impl Workspace {
     /// is read back rather than the document written trusted, so that what
     /// is in memory is what is on disk. Returns false, changing nothing,
     /// where a reload is needed instead: the file does not read as a host,
-    /// or the host's name changed (its place among its folder's hosts, and
+    /// the host's name changed (its place among its folder's hosts, and
     /// which of two names in two Unicode forms counts as the first, depend
-    /// on it).
+    /// on it), a forward is left out, a problem is listed for the file, or
+    /// its device ids or sync records changed (the sync problems of
+    /// [`crate::import::netbox::shared_ids`] depend on them, #624).
     fn take_in_written_host(&mut self, id: &HostId) -> bool {
         let (folder_path, file_name) = id.split();
         let Some(stem) = yaml_stem(file_name) else {
@@ -2248,6 +2253,20 @@ impl Workspace {
             return false;
         };
         if !dropped.is_empty() {
+            return false;
+        }
+        // A problem listed for this file may be put right by the save, and a
+        // change of the device ids or sync records may add or remove a
+        // problem: a reload says what is left.
+        let Some(old) = self.host(id) else {
+            return false;
+        };
+        if self
+            .problems
+            .iter()
+            .any(|problem| problem.file == id.as_str())
+            || sync_identity_changed(old, &fresh)
+        {
             return false;
         }
         let Some(&index) = self.places.hosts.get(id) else {
@@ -3314,6 +3333,26 @@ fn parse_mapping(text: &str) -> Result<Mapping, String> {
         Ok(_) => Err("expected a mapping of keys to values at the top level".into()),
         Err(error) => Err(format!("invalid YAML: {error}")),
     }
+}
+
+/// Whether the device ids (`netbox_id`, `nautobot_id`) or the records the
+/// sync wrote (`netbox_sync`, `nautobot_sync`) differ between `old` and
+/// `fresh`: what [`crate::import::netbox::shared_ids`] reads from a host.
+fn sync_identity_changed(old: &Host, fresh: &Host) -> bool {
+    [Flavor::NetBox, Flavor::Nautobot]
+        .into_iter()
+        .any(|flavor| {
+            custom_value(old, flavor.marker()) != custom_value(fresh, flavor.marker())
+                || old.synced_from(flavor.record()) != fresh.synced_from(flavor.record())
+        })
+}
+
+/// The value of the host's own field `key`, the first when there are more.
+fn custom_value<'a>(host: &'a Host, key: &str) -> Option<&'a str> {
+    host.custom
+        .iter()
+        .find(|field| field.key == key)
+        .map(|field| field.value.as_str())
 }
 
 /// The host a host file holds, and what was left out of its settings

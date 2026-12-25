@@ -7,7 +7,9 @@
 use std::fs;
 use std::path::Path;
 
-use enodix_core::workspace::{Condition, CustomField, EditError, HostId, SavedFilter, Workspace};
+use enodix_core::workspace::{
+    Condition, CustomField, EditError, ForwardSetting, HostId, SavedFilter, Workspace,
+};
 use tempfile::TempDir;
 
 /// A workspace whose hosts take tags and a platform from their folders,
@@ -432,4 +434,62 @@ fn a_batch_of_many_files_is_taken_for_a_change_without_reading_them() {
     assert!(workspace.awaits_reload());
     workspace.refresh().unwrap();
     assert!(!workspace.awaits_reload());
+}
+
+/// A host file that records a sync from NetBox (#360), with the device id
+/// `netbox_id` when given.
+fn synced_host(netbox_id: Option<&str>) -> String {
+    let custom = netbox_id.map_or(String::new(), |id| format!("custom:\n  netbox_id: {id}\n"));
+    format!("address: 10.0.0.2\n{custom}netbox_sync:\n  source: https://netbox.example\n")
+}
+
+/// The problems after a save are those a fresh open lists (#624): a save
+/// that puts a listed problem right, or that adds one, or a forward put
+/// right, reads the workspace again rather than keep the old list.
+#[test]
+fn a_save_that_changes_what_the_problems_depend_on_reads_the_workspace_again() {
+    let id = HostId::new("Madrid/core-r2.yaml");
+
+    // A shared device id is removed from one of two hosts.
+    let temp = workspace();
+    let root = temp.path();
+    fs::write(root.join(id.as_str()), synced_host(Some("7"))).unwrap();
+    fs::write(root.join("top.yaml"), synced_host(Some("7"))).unwrap();
+    let mut loaded = Workspace::open(root).unwrap();
+    assert_eq!(loaded.problems().len(), 1, "{:?}", loaded.problems());
+    let mut host = loaded.host(&id).unwrap().clone();
+    host.custom.retain(|field| field.key != "netbox_id");
+    loaded.write_host(&host).unwrap();
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    assert_eq!(loaded.problems(), Workspace::open(root).unwrap().problems());
+    assert_as_on_disk(&mut loaded, root);
+
+    // A shared device id is added to a host.
+    let temp = workspace();
+    let root = temp.path();
+    fs::write(root.join(id.as_str()), synced_host(None)).unwrap();
+    fs::write(root.join("top.yaml"), synced_host(Some("7"))).unwrap();
+    let mut loaded = Workspace::open(root).unwrap();
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    let mut host = loaded.host(&id).unwrap().clone();
+    host.custom.push(CustomField::new("netbox_id", "7"));
+    loaded.write_host(&host).unwrap();
+    assert_eq!(loaded.problems().len(), 1, "{:?}", loaded.problems());
+    assert_eq!(loaded.problems(), Workspace::open(root).unwrap().problems());
+
+    // A forward left out is put right by the save.
+    let temp = workspace();
+    let root = temp.path();
+    fs::write(
+        root.join(id.as_str()),
+        "address: 10.0.0.2\nforwards:\n  web: nonsense\n",
+    )
+    .unwrap();
+    let mut loaded = Workspace::open(root).unwrap();
+    assert_eq!(loaded.problems().len(), 1, "{:?}", loaded.problems());
+    let mut host = loaded.host(&id).unwrap().clone();
+    host.settings.forwards = vec![ForwardSetting::new("web", "L 8443:10.0.0.1:443")];
+    loaded.write_host(&host).unwrap();
+    assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
+    assert_as_on_disk(&mut loaded, root);
 }
