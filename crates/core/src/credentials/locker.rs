@@ -6,9 +6,9 @@
 //! ([`ActiveStore::lock`]), the logins sessions keep for their reconnects
 //! ([`SessionManager::forget_logins`]), the key passphrases remembered
 //! until the app closes ([`crate::session::forget_key_passphrases`], with
-//! the vault off too; none is remembered again until an unlock), and
-//! whatever else the app keeps logins in, through the hooks given to
-//! [`VaultLocker::on_lock`] (the job plans on screen, the Files tabs). A
+//! the vault off too; none is remembered again until an unlock or a start
+//! over), and whatever else the app keeps logins in, through the hooks given
+//! to [`VaultLocker::on_lock`] (the job plans on screen, the Files tabs). A
 //! session waiting for the user at a card with a stored login to send
 //! afterwards ends ([`crate::session::OpenError::VaultLocked`]). Open
 //! sessions stay connected. From then on the credential agent answers
@@ -163,11 +163,17 @@ impl VaultLocker {
     /// (or its file missing) it is refused, and only the remembered key
     /// passphrases are forgotten.
     pub fn lock(&self) -> Result<bool, VaultError> {
-        // The store holds remembering first (until its next unlock, #355);
-        // then what was remembered goes, with the vault off too.
+        // The store holds remembering first (until its next unlock or start
+        // over, #355); then what was remembered goes, with the vault off too.
         let locked = self.store.lock();
         self.forget_remembered();
         let locked = locked?;
+        self.forget_unlocked();
+        Ok(locked)
+    }
+
+    /// What goes with the vault's key, whatever locked it.
+    fn forget_unlocked(&self) {
         // Dropped even when it was locked already: an unlock elsewhere
         // never refills them, so this costs nothing.
         self.sessions.forget_logins();
@@ -183,7 +189,6 @@ impl VaultLocker {
         {
             forget();
         }
-        Ok(locked)
     }
 
     /// The vault locks after `minutes` without input (0: never; at most
@@ -210,22 +215,32 @@ impl VaultLocker {
     }
 
     /// The computer's session locked or the computer is going to sleep:
-    /// locks the vault as [`Self::lock`] does, if the user wants that and
-    /// it is unlocked. Whether it locked it now. The kept connections to
+    /// locks the vault as [`Self::lock`] does, if the user wants that.
+    /// Whether it was unlocked and is locked now. The kept connections to
     /// jump hosts take no new session from then on, whatever the user wants
     /// for the vault (#125): somebody else may come back to it. Nothing here
     /// tells the two apart, or looks at the system: the caller noticed.
+    ///
+    /// A vault that is locked already is locked again: an unlock still
+    /// deriving its key is refused, and does not leave the vault unlocked on
+    /// a locked computer (#615).
     pub fn computer_locked(&self) -> bool {
         self.sessions.shared_jumps().lock();
         if !self.locks_with_computer() {
             return false;
         }
-        if self.store.status() != VaultStatus::Unlocked {
-            // With no vault to lock, what the app remembers still goes.
+        if matches!(self.store.status(), VaultStatus::Off | VaultStatus::Missing) {
+            // With no vault to lock, what the app remembers still goes, at
+            // once: a lock would wait for a keychain call under way.
             self.forget_remembered();
             return false;
         }
-        self.lock().unwrap_or(false)
+        let locked = self.store.lock().unwrap_or(false);
+        self.forget_remembered();
+        if locked {
+            self.forget_unlocked();
+        }
+        locked
     }
 
     /// The user gave the app input now.

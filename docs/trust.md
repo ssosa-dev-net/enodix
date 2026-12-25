@@ -416,7 +416,8 @@ a share that does not answer.
   spent asleep counts. It also locks when the computer locks or goes to
   sleep (**Lock when the computer locks or sleeps**, on as it starts:
   locking costs only typing the master password again, and a locked or
-  sleeping computer is one you have walked away from). Locking wipes the key and every profile and secret
+  sleeping computer is one you have walked away from). An unlock still
+  running when the vault is locked is refused, so it stays locked. Locking wipes the key and every profile and secret
   read from the vault from memory (overwritten, not only let go), forgets
   the key passphrases you let the app remember until it closes, and drops
   the copies of passwords the app keeps to log in again later: those

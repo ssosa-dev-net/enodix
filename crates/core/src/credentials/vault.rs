@@ -2793,8 +2793,8 @@ impl ActiveStore {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         // Under the state's lock: an unlock deriving its key now sees it.
         self.locks.fetch_add(1, Ordering::SeqCst);
-        // Nothing is remembered until the next unlock (#355), held under
-        // the same lock that unlock resumes it under.
+        // Nothing is remembered until the next unlock or start over (#355),
+        // held under the same lock that those resume it under.
         if matches!(*state, State::Locked | State::Unlocked(_)) {
             crate::session::hold_remembering();
         }
@@ -3504,6 +3504,8 @@ impl ActiveStore {
         }
         self.remove_vault()?;
         *state = State::Off;
+        // No unlock will come to resume it (#615).
+        crate::session::resume_remembering();
         Ok(())
     }
 
