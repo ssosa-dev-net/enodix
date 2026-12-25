@@ -112,8 +112,8 @@ export const inventory = $state({
   nornirImport: null as string | null,
   /** The same for the SSH config import tab. */
   sshConfigImport: null as string | null,
-  /** The same for the tabs importing another terminal's sessions. */
-  sessionImport: null as string | null,
+  /** The same for the tabs importing another terminal's sessions, by tool. */
+  sessionImport: {} as Partial<Record<SessionTool, string>>,
   /**
    * What the last rename or move could not bring along (#99): history
    * left where it was and references not rewritten; null when it brought
@@ -388,21 +388,25 @@ export type SessionTool = "securecrt" | "mobaxterm" | "putty";
 /** Opens the tab importing `tool`'s sessions (or brings it forward) with
  * `folder` as its target. */
 export function openSessionImport(tool: SessionTool, folder: string) {
-  inventory.sessionImport = folder;
+  inventory.sessionImport[tool] = folder;
   openView(`${tool}-import`);
 }
 
 /**
- * Runs the sessions import the last read showed (see `api.importSessions`)
- * and shows the reloaded workspace; returns the report. Errors propagate.
+ * Runs the import of `tool`'s sessions that its last read showed (see
+ * `api.importSessions`) and shows the reloaded workspace; returns the
+ * report. Errors propagate.
  */
 export async function runSessionImport(
   workspace: WorkspaceRoot,
+  tool: SessionTool,
   target: string,
   profiles: api.ProfileChoice[],
   replace: string[],
 ): Promise<api.ImportReport> {
-  return apply(await api.importSessions(workspace, target, profiles, replace));
+  return apply(
+    await api.importSessions(workspace, tool, target, profiles, replace),
+  );
 }
 
 /**
@@ -444,7 +448,7 @@ export function setWorkspace(workspace: WorkspaceView | null) {
   inventory.csvImport = null;
   inventory.nornirImport = null;
   inventory.sshConfigImport = null;
-  inventory.sessionImport = null;
+  inventory.sessionImport = {};
 }
 
 // Under a filter, the selected item (one just created, say, or edited out

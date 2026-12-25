@@ -175,6 +175,7 @@
     workspaceChanged,
     workspaceHere,
     type Item,
+    type SessionTool,
   } from "./lib/inventory.svelte";
   import {
     acceptLoginAddress,
@@ -3378,12 +3379,15 @@
                 }}
               />
             {:else if (item.view === "securecrt-import" || item.view === "mobaxterm-import" || item.view === "putty-import") && inventory.workspace}
+              {@const tool = item.view.slice(
+                0,
+                -"-import".length,
+              ) as SessionTool}
               <Lazy
                 load={views.loadSessionImport}
                 props={{
-                  tool: item.view.slice(0, -"-import".length) as
-                    "securecrt" | "mobaxterm" | "putty",
-                  folder: inventory.sessionImport ?? "",
+                  tool,
+                  folder: inventory.sessionImport[tool] ?? "",
                   onclose: () => closeViewTab(item.tab, true),
                 }}
               />
