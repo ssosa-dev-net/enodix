@@ -42,9 +42,19 @@ function minisignLines(base64) {
   return Buffer.from(base64.trim(), "base64").toString("utf8").split(/\r?\n/);
 }
 
-/** Reads a public key (a `.pub` file's contents); throws if it is not one. */
+/** Whether `text` is base64 and nothing else. Node skips what it can't read,
+ * and the app does not: a key file saved as UTF-16, or with a line break in
+ * it, would pass here and be no key there. */
+function isStrictBase64(text) {
+  return Buffer.from(text, "base64").toString("base64") === text;
+}
+
+/** Reads a public key (a `.pub` file's contents); throws if it is not one,
+ * as the app reads it. */
 export function publicKey(base64) {
   const [, line] = minisignLines(base64);
+  if (!isStrictBase64(base64.trim()) || !isStrictBase64((line ?? "").trim()))
+    throw new Error("the updater public key is not a minisign public key");
   const raw = Buffer.from(line ?? "", "base64");
   if (raw.length !== 42 || raw.subarray(0, 2).toString() !== "Ed") {
     throw new Error("the updater public key is not a minisign public key");
@@ -79,6 +89,22 @@ export function sparePublicKey(base64, pub) {
   if (spare.id.equals(pub.id))
     throw new Error("the spare public key is the release key itself");
   return base64.trim();
+}
+
+/** The spare public key a build with the release key `pubkey` carries: the
+ * one given (a path or the contents), else the committed one if `pubkey` is
+ * the committed release key (a test's build with another key does not get
+ * it), else null. Throws if it is no key or the release key. */
+export function spareFor(
+  pubkey,
+  { given, releaseFile = RELEASE_KEY_FILE, spareFile = SPARE_KEY_FILE } = {},
+) {
+  const committed =
+    existsSync(spareFile) &&
+    existsSync(releaseFile) &&
+    contentsOf(releaseFile) === pubkey.trim();
+  const source = given || (committed ? spareFile : null);
+  return source ? sparePublicKey(contentsOf(source), publicKey(pubkey)) : null;
 }
 
 /** Checks `file` against its signature the way the updater will. Returns

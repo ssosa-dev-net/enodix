@@ -66,9 +66,16 @@ letter Windows gives yours.
    Type the password. It must end with `OK. This is the spare key`. Compare
    the 16 characters after it with what step 6 shows later.
 
-6. Copy `enodix-spare.key` to the second stick, put that one in, and run the
-   check of step 5 on it too (with its letter). Now both copies are known to
-   work.
+6. Put the second stick in as well (the steps call it `G:`), copy the key
+   from stick to stick, never by way of the computer's own folders, and check
+   the copy:
+
+   ```powershell
+   copy "F:\enodix-spare.key" "G:\"
+   npm run update-key:check -- "G:\enodix-spare.key"
+   ```
+
+   With one USB port only, use a hub.
 
 7. Take both sticks out and put them in two different places, neither beside
    this computer. Don't put the private file in the password manager, in cloud
@@ -87,14 +94,20 @@ and builds as before.
 
 **Check the release key the same way** while you are at it, on each of its
 backups: `npm run update-key:check -- <file>` must say `This is the release
-key`. Once a year, check all of them again: a stick can die without telling.
+key`. If a backup had to be downloaded for the check (from the password
+manager, say), delete that file afterwards and empty the Recycle Bin. Once a year, check all of them again: a stick can die without telling.
 
 ## If the release key is lost or leaks
 
 The spare key becomes the release key, and a new spare key takes its place.
 
-1. Make a **new** spare key pair as above (steps 1 to 7), named
-   `enodix-new-spare.key`. Leave out step 4 and the checks for now.
+1. Put in two new sticks (`F:` and `H:` here) and make a **new** spare key with a
+   new password (steps 1 to 3 above), but don't put the sticks away yet:
+
+   ```powershell
+   npx tauri signer generate -w "F:\enodix-new-spare.key"
+   copy "F:\enodix-new-spare.key" "H:\"
+   ```
 
 2. In the repository, on a branch: the spare's public half takes the release
    key's place, then the new spare's public half takes the spare's.
@@ -104,15 +117,19 @@ The spare key becomes the release key, and a new spare key takes its place.
    copy "F:\enodix-new-spare.key.pub" src-tauri\updater-spare-key.pub
    ```
 
-3. Check both, the old spare first:
+3. Put in a stick with the old spare key (`G:` here) and check all three
+   files, the old spare first:
 
    ```powershell
    npm run update-key:check -- "G:\enodix-spare.key"
    npm run update-key:check -- "F:\enodix-new-spare.key"
+   npm run update-key:check -- "H:\enodix-new-spare.key"
    ```
 
-   The first must now say `This is the release key`, the second `This is the
-   spare key`.
+   The first must now say `This is the release key`, the other two `This is the
+   spare key`. In [Making a release](releasing.md), write down the new release
+   key's 16 characters and where both keys are now kept, instead of the lost
+   one's.
 
 4. Replace the two secrets that sign releases with the old spare's file and
    password (see [Making a release](releasing.md); the second line asks for the
@@ -125,7 +142,8 @@ The spare key becomes the release key, and a new spare key takes its place.
 
 5. Merge the branch, and make a release the usual way. The release script
    refuses to finish if the secrets and the public key don't belong together.
-   Every installed copy that knows the spare key updates itself to it.
+   Every installed copy that knows the spare key updates itself to it. Then put
+   all sticks away again, in different places.
 
 6. Before promoting it, let an installed copy of the previous version install
    the pre-release ([Checking the update path](releasing.md#checking-the-update-path),

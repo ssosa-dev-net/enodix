@@ -21,6 +21,7 @@ import {
   publicKey,
   RELEASE_KEY_FILE,
   SPARE_KEY_FILE,
+  spareFor,
   sparePublicKey,
   verifySignature,
   whichKey,
@@ -74,6 +75,38 @@ test("a spare key must be a key, and not the release key", () => {
       () => sparePublicKey(wrong, keys.release),
       /spare public key is not a minisign public key/,
     );
+});
+
+test("a key file the app could not read is refused", () => {
+  const text = spare.pub.trim();
+  for (const unreadable of [
+    Buffer.from(`\ufeff${text}`, "utf16le").toString("utf8"),
+    `${text.slice(0, 60)}\r\n${text.slice(60)}`,
+    `"${text}"`,
+  ])
+    assert.throws(
+      () => sparePublicKey(unreadable, keys.release),
+      /is not a minisign public key/,
+    );
+});
+
+test("a build carries the committed spare key only beside its release key", () => {
+  const files = {
+    releaseFile: `${release.file}.pub`,
+    spareFile: `${spare.file}.pub`,
+  };
+  const without = { ...files, spareFile: join(folder, "none.pub") };
+  const text = spare.pub.trim();
+  assert.equal(spareFor(release.pub, files), text);
+  assert.equal(spareFor(release.pub, without), null);
+  // Another release key (a test's build): only a spare key it is given.
+  assert.equal(spareFor(stranger.pub, files), null);
+  const given = `${spare.file}.pub`;
+  assert.equal(spareFor(stranger.pub, { ...files, given }), text);
+  assert.throws(
+    () => spareFor(release.pub, { ...without, given: release.pub }),
+    /is the release key itself/,
+  );
 });
 
 test("a signature is accepted for its own key and file only", () => {

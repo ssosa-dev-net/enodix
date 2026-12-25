@@ -42,8 +42,8 @@
 //                                       (path or contents), which installed
 //                                       copies trust as well (#175); default
 //                                       src-tauri/updater-spare-key.pub, if
-//                                       it exists and ENODIX_UPDATER_PUBKEY
-//                                       is not set
+//                                       it exists and the release key is the
+//                                       committed one
 //   ENODIX_RELEASE_OUT                 optional: write to this folder instead
 //                                       of target/dist/<version> (only
 //                                       scripts/update-path-build.mjs does)
@@ -78,8 +78,7 @@ import {
   keyId,
   publicKey,
   RELEASE_KEY_FILE,
-  SPARE_KEY_FILE,
-  sparePublicKey,
+  spareFor,
   verifySignature,
 } from "./updater-keys.mjs";
 
@@ -242,24 +241,14 @@ function checked(check) {
 }
 
 /** The spare key's public half (#175), which the app trusts beside the
- * release key's, or null. A build with another release key than the
- * committed one (a test's) does not get the committed spare key. */
-function spareKey(pubkeySource, pub) {
+ * release key's (`pubkey`), or null; says which. */
+function spareKey(pubkey) {
   const given = process.env.ENODIX_UPDATER_SPARE_PUBKEY?.trim();
-  const source =
-    given ||
-    (pubkeySource === RELEASE_KEY_FILE && existsSync(SPARE_KEY_FILE)
-      ? SPARE_KEY_FILE
-      : null);
-  if (!source) {
-    console.log(
-      "release: no spare updater key: if the release key is lost, copies of this release cannot update themselves (docs/dev/releasing.md)",
-    );
-    return null;
-  }
-  const spare = checked(() => sparePublicKey(contentsOf(source), pub));
+  const spare = checked(() => spareFor(pubkey, { given }));
   console.log(
-    `release: the app also trusts the spare updater key ${keyId(publicKey(spare))}`,
+    spare
+      ? `release: the app also trusts the spare updater key ${keyId(publicKey(spare))}`
+      : "release: no spare updater key: if the release key is lost, copies of this release cannot update themselves (docs/dev/spare-update-key.md)",
   );
   return spare;
 }
@@ -297,7 +286,7 @@ function signing() {
   }
   const pubkey = contentsOf(pubkeySource);
   const pub = checked(() => publicKey(pubkey));
-  const sparePubkey = spareKey(pubkeySource, pub);
+  const sparePubkey = spareKey(pubkey);
   const releaseUrl = httpsUrl(
     "ENODIX_RELEASE_URL",
     required("ENODIX_RELEASE_URL"),
