@@ -17,8 +17,11 @@ on:
 permissions:
   contents: read
 
+# A pull request's newer push ends the run of the older. On `main` every
+# commit keeps its own run to the end (#490): each run is a group of its own,
+# as GitHub also drops the waiting run of a group when another comes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -100,6 +103,9 @@ jobs:
 
       - name: Tests of the list of tests that fail under load
         run: npm run stress:check
+
+      - name: Tests of how the smoke test is put together
+        run: npm run smoke:check
 
       - name: Release gate tests
         if: runner.os == 'Linux'
@@ -200,17 +206,16 @@ jobs:
           cargo test -p enodix-core --test python_env -- --ignored | tee python-setup.log
           grep -q "test result: ok. 1 passed; 0 failed; 0 ignored" python-setup.log
 
-  # The end-to-end smoke test (scripts/smoke.mjs):
-  # builds the app and drives its real windows through WebView2's DevTools
-  # port. A job of its own, so that its name is a stable status check and the
-  # Windows runner's cache is not shared with `check`. It runs on the runner's
-  # own desktop (an interactive, unlocked session: the clipboard works there,
-  # so no step is skipped; a desktop made by run-on-desktop.py does not work
-  # on the runner, WebView2 cannot make its window there). The release gate
+  # The end-to-end smoke test (scripts/smoke.mjs) drives the app's real
+  # windows through WebView2's DevTools port. The app and the test server are
+  # built once; then the test runs in jobs of their own: on a pull request its
+  # groups of areas (scripts/smoke/areas.mjs) side by side, each to its end
+  # whatever the others do, and on `main` everything in one row, which finds
+  # what one area leaves behind for the next. The release gate
   # (scripts/release-gate.sh) needs a green ci.yml run on a tag's commit, and
-  # this job is part of that run.
-  smoke:
-    name: Smoke test (Windows)
+  # that whole run is part of it.
+  smoke-build:
+    name: Smoke test build (Windows)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -228,11 +233,6 @@ jobs:
           node-version: 22
           cache: npm
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        id: python
-        with:
-          python-version: "3.12"
-
       # Both programs are built in debug and release profiles of their own;
       # the cache keeps target/ keyed on the lock file, so a run that
       # changed no dependency compiles only the workspace's own crates.
@@ -249,6 +249,57 @@ jobs:
       - name: Build the test SSH server
         run: cargo build -p enodix-core --example test_ssh_server
 
+      # What the test needs of the two builds, as scripts/sandbox.mjs takes it.
+      - name: Gather what the test runs
+        shell: bash
+        run: |
+          # The cache can bring back the folder of an earlier run.
+          rm -rf target/smoke-app
+          mkdir -p target/smoke-app
+          cp target/release/enodix.exe target/release/enodix-cli.exe target/smoke-app/
+          cp -r target/release/python target/smoke-app/python
+          cp target/debug/examples/test_ssh_server.exe target/smoke-app/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-app
+          path: target/smoke-app
+          if-no-files-found: error
+          retention-days: 3
+
+  smoke-areas:
+    name: Smoke test areas (${{ matrix.group }})
+    needs: smoke-build
+    strategy:
+      # One run shows what fails in every group.
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(github.event_name == 'pull_request' && '["logins", "terminals", "jobs"]' || '["everything"]') }}
+    # The runner's own desktop (an interactive, unlocked session: the
+    # clipboard works there, so no step is skipped; a desktop made by
+    # run-on-desktop.py does not work on the runner, WebView2 cannot make its
+    # window there).
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-app
+          path: target/smoke-app
+
       # WebView2 150 and later ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS in
       # an elevated process, and the runner's user is an administrator:
       # SMOKE_WEBVIEW2_POLICY makes the test also write its arguments to the
@@ -259,7 +310,9 @@ jobs:
           mkdir -p target/smoke-net-logs target/smoke-pictures
           node scripts/smoke.mjs 2>&1 | tee target/smoke.log
         env:
-          SMOKE_TEST_SERVER: target/debug/examples/test_ssh_server.exe
+          SMOKE_GROUP: ${{ matrix.group != 'everything' && matrix.group || '' }}
+          SMOKE_APP_FOLDER: target/smoke-app
+          SMOKE_TEST_SERVER: target/smoke-app/test_ssh_server.exe
           SMOKE_PYTHON: ${{ steps.python.outputs.python-path }}
           SMOKE_WEBVIEW2_POLICY: "1"
           SMOKE_SCREENSHOTS: ${{ github.workspace }}/target/smoke-pictures
@@ -269,10 +322,26 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: smoke-failure
+          name: smoke-failure-${{ matrix.group }}
           path: |
             target/smoke.log
             target/smoke-pictures
             target/smoke-net-logs
           if-no-files-found: warn
           retention-days: 14
+
+  # One name for the smoke test, whatever its groups are called, that a branch
+  # rule can require. `always()`: a job left out would count as passed there.
+  smoke:
+    name: Smoke test (Windows)
+    if: always()
+    needs: [smoke-build, smoke-areas]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every group passed
+        env:
+          RESULTS: ${{ needs.smoke-build.result }} ${{ needs.smoke-areas.result }}
+        run: |
+          echo "the build and the groups: $RESULTS"
+          [ "$RESULTS" = "success success" ]

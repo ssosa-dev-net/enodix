@@ -359,7 +359,7 @@ one. Nothing is tagged until all of this holds:
    "Smoke test (Windows)" job) and the lab run of condition 2. A
    local `npm run app:build && npm run smoke:hidden` is only needed when that job cannot run or a step needs repeating. A pull
    request that adds or changes a screen adds its smoke steps
-   (`scripts/smoke.mjs`) in the same pull request; the release gate counts on
+   (`scripts/smoke/`) in the same pull request; the release gate counts on
    the smoke job having something to check. The installer checks of step 4 of
    "Each release" go there too.
 2. **A lab run on that commit**, when what it checks has changed since the

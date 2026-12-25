@@ -106,7 +106,8 @@ How to build, test and send a change is in
   serial port, and in the keychain only entries under a random `enodix-test-`
   prefix. The containerlab suite, which you start yourself, may use the agent.
 - **A changed or new screen has its steps in the smoke test**
-  (`scripts/smoke.mjs`), in the same pull request.
+  (`scripts/smoke.mjs`, its areas in `scripts/smoke/`), in the same pull
+  request.
 
 ## Dependencies
 
