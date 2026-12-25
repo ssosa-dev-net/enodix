@@ -76,7 +76,8 @@ export const inventory = $state({
   workspace: null as WorkspaceView | null,
   /** Why the workspace could not be opened, if it could not. */
   openError: null as string | null,
-  /** Why the last edit failed, if it did. */
+  /** Why the last edit failed, if it did: in the Hosts and Snippets views,
+   * or at the bottom of the main window while neither is shown. */
   editError: null as string | null,
   /** The item selected alone; null with nothing or several selected. */
   selected: null as Item | null,
@@ -1083,6 +1084,8 @@ export function workspaceChanged(workspace: WorkspaceView) {
 /** The edits [`inDialog`] and [`attempt`] run now. */
 const attempts = new Set<Promise<void>>();
 let failed = 0;
+/** Why the last one outside a dialog failed, and `failed` then. */
+let failedWhy = { at: 0, why: "" };
 
 /** Runs a dialog's edit and answers why it failed, or null: the dialog shows
  * it, or the panel if that was closed meanwhile. */
@@ -1103,13 +1106,21 @@ async function inDialog(edit: () => Promise<void>): Promise<string | null> {
 /** Runs an edit outside a dialog, showing a failure in the panel. */
 async function attempt(edit: () => Promise<void>) {
   const error = await inDialog(edit);
-  if (error !== null) inventory.editError = error;
+  if (error === null) return;
+  inventory.editError = error;
+  failedWhy = { at: failed, why: error };
 }
 
 /** How many edits have failed so far, each shown in its dialog or in the
  * panel. The main window, being closed, stays open for one that fails while
  * it waits. */
 export const failedEdits = () => failed;
+
+/** Why the last one outside a dialog failed, if one did since `before` of them
+ * had (`failedEdits`); also once a later edit that worked cleared
+ * `inventory.editError`. */
+export const failedEditReason = (before: number): string | null =>
+  failedWhy.at > before ? failedWhy.why : null;
 
 /** Ends with the edits made so far, those that wait for another one too. */
 export const editsEnded = (): Promise<unknown> =>

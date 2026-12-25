@@ -153,6 +153,7 @@
   } from "./lib/jobs.svelte";
   import { forgetClosedDrafts, jobDrafts } from "./lib/jobTabs.svelte";
   import {
+    failedEditReason,
     failedEdits,
     hostRole,
     hostSafety,
@@ -2178,7 +2179,13 @@
       preferencesSaved(SAVES_WAIT_MS),
     ]);
     savingFields = false;
-    if (notSaved() || commentQuestions() !== askedBefore) return;
+    if (notSaved() || commentQuestions() !== askedBefore) {
+      // Why the window stays open: an edit that worked after the one that
+      // failed took its reason away.
+      if (failedEdits() !== failedBefore)
+        inventory.editError ??= failedEditReason(failedBefore);
+      return;
+    }
     const losing = await beforeTabsClose(`closing ${name}`, true);
     if (!losing) return;
     const { transfers, edits } = losing;
@@ -3829,6 +3836,19 @@
     </JobNotice>
   {/if}
   <LeftBehindNotice />
+  {#if inventory.editError && !(leftShown && (sideView === "hosts" || sideView === "snippets"))}
+    <!-- Those two views show it themselves. -->
+    <JobNotice role="alert" data-edit-error>
+      <span>{inventory.editError}</span>
+      <button
+        type="button"
+        class="compact dismiss"
+        aria-label="Dismiss"
+        onclick={() => (inventory.editError = null)}
+        ><X size={14} aria-hidden="true" /></button
+      >
+    </JobNotice>
+  {/if}
   {#if jobNotice}
     {@const notice = jobNotice}
     <JobNotice role="status" data-job-still-running={notice.run}>
