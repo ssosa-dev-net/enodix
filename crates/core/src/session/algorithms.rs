@@ -645,6 +645,12 @@ impl NegotiatedAlgorithms {
         ))
     }
 
+    /// [`Self::sha1_login_warning`] of each of a connection's hops, for who
+    /// connects with nobody there to read it.
+    pub(crate) fn login_warnings(hops: &[Self]) -> Vec<String> {
+        hops.iter().filter_map(Self::sha1_login_warning).collect()
+    }
+
     pub(super) fn from_names(jump_host: Option<String>, names: &russh::Names) -> Self {
         let client_mac = names.client_mac.as_ref();
         let server_mac = names.server_mac.as_ref();

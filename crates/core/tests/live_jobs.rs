@@ -79,6 +79,7 @@ fn result(id: &str, state: HostState, output: &str) -> HostResult {
         facts: None,
         bytes: None,
         fetched: None,
+        login_warnings: Vec::new(),
     }
 }
 

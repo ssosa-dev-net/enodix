@@ -44,6 +44,7 @@ fn report(plan: &JobPlan, output: &str) -> JobReport {
                 facts: None,
                 bytes: None,
                 fetched: None,
+                login_warnings: Vec::new(),
             })
             .collect(),
         file: None,

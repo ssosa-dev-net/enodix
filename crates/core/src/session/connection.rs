@@ -4,6 +4,7 @@
 //! login flow, legacy crypto, connect timeouts, keepalives) and stops before
 //! the shell.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -465,6 +466,7 @@ impl Askers {
                 // Whoever answers its questions can touch a security key.
                 attended: !jumps.unattended(),
                 jumps: jumps.clone(),
+                warned: BTreeSet::new(),
             },
             asker: HostKeyAsker {
                 events: asked,

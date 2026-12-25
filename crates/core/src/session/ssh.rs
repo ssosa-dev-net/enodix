@@ -2626,16 +2626,18 @@ async fn connect_device_once(
 }
 
 /// Tells the user which of `connections` a coming release refuses to log in
-/// to, as an RSA key signed the login with SHA-1 (#497).
+/// to, as an RSA key signed the login with SHA-1 (#497); each once.
 fn warn_of_sha1_logins<'a>(
     connections: impl IntoIterator<Item = &'a NegotiatedAlgorithms>,
-    prompter: &Prompter,
+    prompter: &mut Prompter,
 ) {
     for warning in connections
         .into_iter()
         .filter_map(NegotiatedAlgorithms::sha1_login_warning)
     {
-        prompter.notice(&warning);
+        if prompter.warned.insert(warning.clone()) {
+            prompter.notice(&warning);
+        }
     }
 }
 
@@ -2978,6 +2980,14 @@ impl JumpConnections {
     /// logged in to before it was opened (#125).
     pub(super) fn shared(&self) -> (Vec<SharedJumpUse>, Vec<SharedJumpUse>) {
         (self.jumps.shared(), self.jumps.used_again.clone())
+    }
+
+    /// What the user has to know of the logins to the jump hosts, though they
+    /// worked (#497).
+    pub(crate) fn login_warnings(&self) -> Vec<String> {
+        (self.jumps.links.iter())
+            .filter_map(|link| link.algorithms().sha1_login_warning())
+            .collect()
     }
 
     /// Why what went over them ended, if a jump host's connection did.

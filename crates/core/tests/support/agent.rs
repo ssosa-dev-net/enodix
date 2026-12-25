@@ -218,6 +218,31 @@ impl TestAgent {
         Self::start_with_identities(identities).await
     }
 
+    /// Starts an agent that lists the RSA key `rsa`, which signs with SHA-1
+    /// whatever it is asked, and then `other` ([`Self::start`] lists its keys
+    /// in no order that can be told).
+    pub async fn start_with_sha1_rsa_before(rsa: PrivateKey, other: PrivateKey) -> Self {
+        use russh::keys::signature::Signer;
+        use russh::keys::ssh_encoding::Encode;
+        let identity = |key: &PrivateKey, sign: Sign| Identity {
+            blob: key.public_key().key_data().encode_vec().unwrap(),
+            comment: "test identity".into(),
+            sign,
+        };
+        let first = identity(
+            &rsa.clone(),
+            std::sync::Arc::new(move |data| {
+                let key = rsa.key_data().rsa().expect("an RSA key");
+                (key, None).try_sign(data).unwrap()
+            }),
+        );
+        let second = identity(
+            &other.clone(),
+            std::sync::Arc::new(move |data| other.try_sign(data).unwrap()),
+        );
+        Self::start_with_identities(vec![first, second]).await
+    }
+
     /// Starts an agent holding a FIDO security key (`sk-ssh-ed25519@openssh.com`)
     /// whose public key is the Ed25519 `key`'s, as an agent does for a key
     /// on a YubiKey: it lists the security key and signs as the device

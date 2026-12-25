@@ -1055,3 +1055,49 @@ describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () 
     expect(notice()).toBe(null);
   });
 });
+
+test("a job says which hosts' logins a coming release refuses once it ended (#497)", async () => {
+  liveJobs.jobs = [];
+  shell.answer("jobs_live", () => []);
+  shell.answer("jobs_forget_finished", () => null);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  const plan = planned(1, SNIPPET, true);
+  mountPlan(plan);
+  await settle();
+  start().click();
+  await settle();
+  expect(document.querySelector("[data-login-warning]")).toBeNull();
+
+  const [{ id, name }] = plan.hosts;
+  apply(
+    liveJobs.jobs.find((job) => job.id === 1)!,
+    {
+      kind: "finished",
+      hosts: [
+        {
+          id,
+          name,
+          state: { kind: "done" },
+          output: "",
+          backup: null,
+          exit_status: null,
+          bytes: null,
+          login_warnings: ["this device did not say that it accepts SHA-2"],
+        },
+      ],
+    },
+  );
+  await settle();
+
+  expect(
+    document
+      .querySelector("[data-login-warning]")
+      ?.textContent?.replace(/\s+/g, " ")
+      .trim(),
+  ).toBe(`${name}: this device did not say that it accepts SHA-2.`);
+  expect(
+    document
+      .querySelector("[data-job-progress]")
+      ?.textContent?.replace(/\s+/g, " "),
+  ).toContain("1 done, 0 failed of 1.");
+});

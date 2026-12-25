@@ -353,6 +353,11 @@ with their `state` and `backup`, `skipped` with their `reason`, `git`,
 ...}`; `ok` is true when every host that ran finished, and `unkept` says
 why the run could not be kept whole, if it could not. A `backup` that is far
 smaller than the version before has `shrunk`, with the lines `from` and `to`.
+A host that logged in, but in a way that
+[a coming release refuses](legacy-crypto.md#rsa-login-keys), is named in a
+warning below the summary and has `login_warnings` in the JSON (a list of
+texts, left out when there are none). It changes neither `ok` nor the exit
+status.
 The exit status:
 
 | Status | When |

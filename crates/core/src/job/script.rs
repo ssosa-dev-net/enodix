@@ -261,6 +261,7 @@ impl Runner {
                 facts,
                 bytes: None,
                 fetched: None,
+                login_warnings: Vec::new(),
             }],
             file: None,
             logins: Vec::new(),

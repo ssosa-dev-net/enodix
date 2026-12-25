@@ -57,13 +57,20 @@ refused. Until then every such login still works, and enodix tells you which
 ones they are:
 
 - A session says so in its terminal while it connects, naming the device or
-  the jump host, and in its log. A **Files** tab says so too.
-- The **Legacy crypto** marker shows also with the switch off, and lists
-  `ssh-rsa (login key's signature)`.
+  the jump host, and in its log. A telnet or raw TCP session does so for its
+  jump hosts. The **Files** and **Port forwards** tabs say it too.
+- The **Legacy crypto** marker of an SSH session shows also with the switch
+  off, and lists `ssh-rsa (login key's signature)`.
+- A **job** names the hosts above its results once it has ended, and so does
+  its kept run, also one that a schedule started; `enodix-cli run` and
+  `enodix-cli backup` print it below their summary. The hosts count as done as
+  before.
+- The **tunnels of a script** name the jump host where the script's warnings
+  go. Whether the script's own login to a device uses SHA-1, enodix cannot
+  tell.
 
-Nothing is said when the switch is on, except in the marker's list. Jobs and
-the tunnels of scripts do not say it either: to check a host that one of them
-logs in to with an RSA key, open a session to it.
+Nothing is said when the switch is on, except in the marker's list. The back
+up on login says nothing of its own, because its session does.
 
 To be ready, use an Ed25519 or ECDSA login key, or turn on SHA-2 signatures
 (`rsa-sha2-256`, `rsa-sha2-512`) on the device by updating it. If neither is

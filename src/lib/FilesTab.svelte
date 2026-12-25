@@ -78,6 +78,7 @@
   import TransferVerification from "./TransferVerification.svelte";
   import VaultUnlockCard from "./VaultUnlockCard.svelte";
   import WaitsFor from "./WaitsFor.svelte";
+  import { saidToo } from "./notices";
   import { profiles } from "./profiles.svelte";
   import { onVaultChanged } from "./vault";
   import {
@@ -519,11 +520,9 @@
         prompt = { prompt: event.prompt, key: ++questions };
         break;
       case "notice":
-        // A login may say more than one thing, such as which of its hosts
-        // took an RSA key with SHA-1 only (#497): none hides another.
         notice =
-          phase.kind === "connecting" && notice && notice !== event.text
-            ? `${notice}; ${event.text}`
+          phase.kind === "connecting"
+            ? saidToo(notice, event.text)
             : event.text;
         // The device may have lowered how many run at once.
         if (browser !== null) void readParallel(browser);

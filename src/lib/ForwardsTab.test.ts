@@ -261,6 +261,17 @@ test("what the login waits for is shown while it does, and can be given up", asy
   expect(waits()).toBeNull();
 });
 
+test("what a login says of two hosts stays, each once (#497)", async () => {
+  await show();
+  const bastion = "the jump host bastion took SHA-1";
+  for (const text of [bastion, "this device took SHA-1", bastion])
+    await send({ kind: "notice", text });
+  await connected();
+  expect(find("[data-forwards-notice]")?.textContent).toBe(
+    `${bastion}; this device took SHA-1`,
+  );
+});
+
 test("a lost connection says why and connects again only when asked", async () => {
   await show();
   await connected();

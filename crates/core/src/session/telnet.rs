@@ -205,8 +205,7 @@ pub(super) async fn run(
     };
     link.reached(address);
     if let Some(jumps) = &jumps {
-        let (shared, used_again) = jumps.shared();
-        link.goes_through(shared, used_again);
+        link.goes_through_chain(jumps);
     }
 
     // Input is written by its own task, so reading goes on while the

@@ -282,6 +282,7 @@ pub(super) fn spawn(
                 jumps: JumpUse::of_job(jumps).for_host(&host.name, host.work.profile.as_deref()),
                 overwrite,
                 output: String::new(),
+                login_warnings: Vec::new(),
             };
             (
                 index,
@@ -310,6 +311,7 @@ pub(super) fn spawn(
                     facts: None,
                     bytes: None,
                     fetched: None,
+                    login_warnings: Vec::new(),
                 }
             });
             hosts.push(result);
@@ -333,6 +335,8 @@ struct Fetcher {
     overwrite: bool,
     /// What happened, for the user: the host's output.
     output: String,
+    /// [`HostResult::login_warnings`].
+    login_warnings: Vec<String>,
 }
 
 impl Fetcher {
@@ -361,7 +365,13 @@ impl Fetcher {
             // The cancel first, as in `HostRunner::run`.
             biased;
             () = cancelled(&mut cancel) => Err(HostState::Cancelled),
-            opened = open_link(&host, &logins, (&self.known_hosts, &self.jumps), "fetching") => opened,
+            opened = open_link(
+                &host,
+                &logins,
+                (&self.known_hosts, &self.jumps),
+                "fetching",
+                &mut self.login_warnings,
+            ) => opened,
         };
         let (state, fetched) = match opened {
             Ok((ready, said)) => {
@@ -532,6 +542,7 @@ impl Fetcher {
             facts: None,
             bytes: fetched.as_ref().map(|fetched| fetched.size),
             fetched,
+            login_warnings: self.login_warnings,
         }
     }
 

@@ -31,6 +31,7 @@
   } from "./forwardConnections";
   import { forwardText, type ForwardStatus } from "./forwards.svelte";
   import { hostSafety, inventory, workspaceHere } from "./inventory.svelte";
+  import { saidToo } from "./notices";
   import { profiles } from "./profiles.svelte";
   import {
     reconnectFailure,
@@ -233,7 +234,10 @@
         prompt = { prompt: event.prompt, key: ++questions };
         break;
       case "notice":
-        notice = event.text;
+        notice =
+          phase.kind === "connecting"
+            ? saidToo(notice, event.text)
+            : event.text;
         break;
       case "waiting":
         waitsFor = event.text;

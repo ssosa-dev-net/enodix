@@ -6,6 +6,6 @@ Security
   works in this release. **A coming release will refuse it** unless Legacy
   crypto is on for that host or jump host, and always where your organisation's
   policy forbids outdated algorithms. To be ready, use an Ed25519 or ECDSA
-  login key, or turn on Legacy crypto for the hosts the warning names. Jobs do
-  not show the warning, so open a session to check the hosts they reach with an
-  RSA key [497].
+  login key, or turn on Legacy crypto for the hosts the warning names. Jobs,
+  their kept runs, `enodix-cli run` and `backup`, and the tunnels of scripts
+  name them too [497].

@@ -58,7 +58,7 @@ pub(crate) mod fuzzed {
     pub(crate) use super::telnet::fuzzed::telnet;
 }
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -3196,6 +3196,7 @@ impl SessionManager {
                 automatic,
                 jumps,
                 used_again: Vec::new(),
+                login_warnings: Vec::new(),
                 login_waits: None,
                 carried_by: None,
                 attended,
@@ -4153,6 +4154,9 @@ struct Link {
     jumps: JumpAccess,
     /// The shared ones it goes over that it did not log in to, for its log.
     used_again: Vec<SharedJumpUse>,
+    /// What the logins to its jump hosts told the user in the pane only,
+    /// for the log once it is connected (#497).
+    login_warnings: Vec<String>,
     /// A console's login question waits for another host's login (#488):
     /// whether that was said yet.
     login_waits: Option<bool>,
@@ -4539,6 +4543,7 @@ impl Link {
             automatic: self.automatic,
             jumps: self.jumps.clone(),
             attended: self.attended && !self.jumps.unattended(),
+            warned: BTreeSet::new(),
         };
         let asker = HostKeyAsker {
             events: events.clone(),
@@ -4803,6 +4808,15 @@ impl Link {
         }
     }
 
+    /// [`Self::goes_through`] for a session that is not SSH's own, behind
+    /// the jump hosts of `chain`. What their logins told the user went to
+    /// the pane past the log, so that is noted there too (#497).
+    fn goes_through_chain(&mut self, chain: &ssh::JumpConnections) {
+        let (shared, used_again) = chain.shared();
+        self.goes_through(shared, used_again);
+        self.login_warnings = chain.login_warnings();
+    }
+
     fn algorithms(&mut self, algorithms: Vec<NegotiatedAlgorithms>) {
         let _ = self.events.send(SessionEvent::Algorithms(algorithms));
     }
@@ -4836,6 +4850,9 @@ impl Link {
             // Dropped if it is not logged, as any note.
             for hop in std::mem::take(&mut self.used_again) {
                 self.log_notes.note(&hop.told());
+            }
+            for warning in std::mem::take(&mut self.login_warnings) {
+                self.log_notes.note(&warning);
             }
             if let Some(when_connected) = &self.when_connected {
                 when_connected(&self.events);
@@ -4900,6 +4917,7 @@ pub(crate) async fn open_jump_chain_unattended(
         automatic: false,
         jumps: jumps.clone(),
         attended: false,
+        warned: BTreeSet::new(),
     };
     let asker = HostKeyAsker {
         events,
@@ -4997,6 +5015,9 @@ struct Prompter {
     /// Somebody is there to touch a security key (#124,
     /// [`OpenOptions::attended`]).
     attended: bool,
+    /// The logins the user was warned about ([`ssh::warn_of_sha1_logins`]):
+    /// not again when the device is connected to once more.
+    warned: BTreeSet<String>,
 }
 
 /// Whether the session being opened waits for the user (to answer login
@@ -5109,10 +5130,15 @@ impl Prompter {
     }
 
     /// Tells the user something in the pane, in the dim style of the login
-    /// banners. Never given a secret.
+    /// banners. Never given a secret. It may name a host as the workspace
+    /// does, which must not drive the terminal.
     fn notice(&self, text: &str) {
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
         if let Some(notices) = &self.notices {
-            let _ = notices.send(text.to_owned());
+            let _ = notices.send(text);
             return;
         }
         let line = format!("\x1b[2m--- {text} ---\x1b[0m\r\n");
