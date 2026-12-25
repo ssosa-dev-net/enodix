@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use enodix_core::serve::sftp::{
     SftpOperation, SftpOptions, SftpOutcome, SftpServer, SftpStartError, SftpStatus,
-    MAX_FAILED_LOGINS, MAX_TIME_LIMIT, MAX_WAITING_LOGINS_PER_ADDRESS,
+    MAX_CONNECTIONS_PER_ADDRESS, MAX_FAILED_LOGINS, MAX_SESSIONS_IN_ALL, MAX_SFTP_SESSIONS,
+    MAX_TIME_LIMIT, MAX_WAITING_LOGINS_PER_ADDRESS,
 };
 use enodix_core::serve::{Peers, ServerEnd};
 use enodix_core::session::{
@@ -1236,6 +1237,115 @@ async fn scp_ends_well_both_ways() {
         settled(&server, SftpOperation::Fetch, "/one.bin").await,
         SftpOutcome::Sent { bytes: 5000 }
     );
+}
+
+/// The server closes a session that its device ended in order, as OpenSSH
+/// does for each file copied over one shared connection: such a session
+/// gives its place back too.
+#[tokio::test]
+async fn a_device_may_open_one_session_after_another() {
+    let folder = folder();
+    fs::write(folder.served.join("r1.cfg"), b"hostname r1\n").unwrap();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    for _ in 0..3 * MAX_SFTP_SESSIONS {
+        let mut sftp = device.raw_sftp().await;
+        let handle = opened(&mut sftp, "/r1.cfg", OpenFlags::READ).await;
+        sftp.send(vec![close(handle)]).await;
+        assert_eq!(status(&mut sftp).await, StatusCode::Ok);
+        assert_eq!(sftp.exit_status().await, Some(0));
+    }
+
+    // At once there are no more than before.
+    let mut open = Vec::new();
+    for _ in 0..MAX_SFTP_SESSIONS {
+        open.push(device.session().await.expect("a session was refused"));
+    }
+    assert!(device.session().await.is_none(), "one too many");
+}
+
+/// russh keeps a little of each session until its connection ends, so a
+/// connection has only so many.
+#[tokio::test]
+async fn a_connection_has_only_so_many_sessions_in_all() {
+    let folder = folder();
+    let server = start(options(&folder, Peers::Any)).await;
+    let device = device(&server).await;
+    for number in 0..MAX_SESSIONS_IN_ALL {
+        let Some(mut session) = device.session().await else {
+            panic!("session {number} was refused: {:?}", server.status().log);
+        };
+        session.request_shell(true).await.unwrap();
+        while session.wait().await.is_some() {}
+    }
+    assert!(device.session().await.is_none(), "it goes on");
+    assert!(device.session().await.is_none(), "it goes on");
+
+    let status = server.status();
+    let told: Vec<String> = status
+        .log
+        .iter()
+        .filter(|entry| entry.file == "a session")
+        .map(|entry| refused(&entry.outcome))
+        .collect();
+    assert_eq!(
+        told,
+        ["this connection had 1000 already: the device has to connect again"],
+    );
+    // Another connection is served.
+    let again = self::device(&server).await;
+    assert!(again.sftp().await.is_ok());
+}
+
+/// A device that still reads its connection is told why it is disconnected,
+/// with answers waiting for it or not.
+#[tokio::test]
+async fn a_device_is_told_why_it_is_disconnected() {
+    let folder = folder();
+    image_of(&folder, 64 * 1024 * 1024);
+    let mut limited = options(&folder, Peers::Any);
+    limited.answer_wait = Duration::from_secs(2);
+    let server = start(limited).await;
+    let quiet = device(&server).await;
+    let reading = device_taking(&server, Takes::OneByte).await;
+    let mut sftp = reading.raw_sftp().await;
+    sftp.send(vec![open("/image.bin", OpenFlags::READ)]).await;
+    sftp.send(reads(FIRST_HANDLE, 1024, 64 * 1024)).await;
+    assert_eq!(
+        reading.told().await.as_deref(),
+        Some("no answer was taken in time")
+    );
+
+    server.stop().await;
+    assert_eq!(
+        quiet.told().await.as_deref(),
+        Some("the server was stopped")
+    );
+}
+
+/// Devices that do not listen hold a stop up for one short wait, not for
+/// one each.
+#[tokio::test]
+async fn devices_that_do_not_listen_hold_a_stop_up_together() {
+    let folder = folder();
+    image_of(&folder, 64 * 1024 * 1024);
+    let server = start(options(&folder, Peers::Any)).await;
+    let mut deaf = Vec::new();
+    for _ in 0..MAX_CONNECTIONS_PER_ADDRESS {
+        let device = device_taking(&server, Takes::NothingUnread).await;
+        let mut sftp = device.raw_sftp().await;
+        sftp.send(vec![open("/image.bin", OpenFlags::READ)]).await;
+        sftp.send(reads(FIRST_HANDLE, 1024, 64 * 1024)).await;
+        deaf.push((device, sftp));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let asked = Instant::now();
+    server.stop().await;
+    let took = asked.elapsed();
+    // Four waits of half a second, one after the other, take two at least.
+    assert!(took < Duration::from_secs(2), "it took {took:?}");
+    assert_eq!(server.status().connections, 0);
 }
 
 /// A device that takes no more answers loses its place, and the log says

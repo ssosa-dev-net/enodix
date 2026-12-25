@@ -5,8 +5,11 @@
 //! can no longer be reached that way is said so; a quick connection, or a
 //! session of a workspace that is not open, reconnects as it was made.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::credentials::{
@@ -241,7 +244,9 @@ async fn a_host_deleted_meanwhile_is_said_so() {
     connected(&mut events).await;
     exit(&manager, id, &mut events).await;
 
-    lab.workspace.delete_host(&HostId::new("r1.yaml")).unwrap();
+    lab.workspace
+        .delete_listed_host(&HostId::new("r1.yaml"))
+        .unwrap();
     let refused = lab.reconnection(&manager, id).err().unwrap();
 
     assert!(matches!(refused, ReconnectRefused::Gone { .. }));

@@ -8,12 +8,15 @@
 //! (NTFS: case-insensitive, reserved device names) and on Linux (ext4:
 //! case-sensitive, any name but `/` and NUL).
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 
 use enodix_core::inventory::{self, Limit};
-use enodix_core::workspace::{EditError, FolderDeletion, Workspace};
+use enodix_core::workspace::{EditError, Workspace};
 use support::workspaces::files;
 use tempfile::TempDir;
 
@@ -49,7 +52,7 @@ fn names_with_spaces_and_accents_are_created_found_edited_and_exported() {
     assert_eq!(export.hosts[0].description.as_deref(), Some("sala técnica"));
 
     let moved = workspace.rename_host(&id, "núcleo r1 (antiguo)").unwrap();
-    workspace.delete_host(&moved.to).unwrap();
+    workspace.delete_listed_host(&moved.to).unwrap();
     assert_eq!(files(temp.path()), ["Sede Málaga/", "_workspace.yaml"]);
 }
 
@@ -161,9 +164,7 @@ fn a_host_whose_path_is_longer_than_windows_old_limit_loads_and_is_edited() {
     workspace.write_host(&host).unwrap();
     let moved = workspace.move_host(&id, "").unwrap();
     assert!(workspace.host(&moved.to).is_some());
-    workspace
-        .delete_folder(&top, FolderDeletion::IfEmpty)
-        .unwrap();
+    workspace.delete_listed_folder(&top).unwrap();
     assert_eq!(files(temp.path()).len(), 2);
 }
 

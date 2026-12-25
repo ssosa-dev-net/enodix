@@ -3,10 +3,11 @@
 
 use std::fmt;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{
     host_from_document, io_error, join, read_mapping, yaml_stem, EditError, HostId, Workspace,
@@ -16,9 +17,13 @@ use super::{
 /// What git users put in a folder to keep it when it is empty.
 const EMPTY_FOLDER_MARKER: &str = ".gitkeep";
 
+/// The whole numbers JavaScript can hold: 53 bits.
+const SEEN_BITS: u64 = (1 << 53) - 1;
+
 /// What deleting a folder would take with it, counted on disk in it and
 /// every folder below it: files the app does not show are in it too.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FolderContents {
     /// Every file, the folders' settings and the hosts included. A link
     /// counts as one file: what it leads to is not deleted.
@@ -27,10 +32,31 @@ pub struct FolderContents {
     pub hosts: usize,
     /// Those of `files` that are named as hosts and cannot be read as one.
     pub unread_hosts: usize,
+    /// Which files these are: another number once one is added, removed,
+    /// renamed or written. Good only while the app runs, and small enough for
+    /// a JavaScript number to hold.
+    pub seen: u64,
     /// Whether nothing is lost with the folder: it holds only folders, their
     /// settings and the empty files that keep a folder in git.
     #[serde(skip)]
     pub(super) nothing_to_lose: bool,
+}
+
+impl FolderContents {
+    /// Whether `told`, what the user was told, says what this says.
+    pub(super) fn told_as(&self, told: &Self) -> bool {
+        self.to_string() == told.to_string() && self.seen == told.seen
+    }
+
+    /// Counts in `seen` the file at `path`, in whatever order they come.
+    fn see(&mut self, path: &str, metadata: Option<&fs::Metadata>) {
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        metadata
+            .map(|metadata| (metadata.len(), metadata.modified().ok()))
+            .hash(&mut hasher);
+        self.seen = self.seen.wrapping_add(hasher.finish()) & SEEN_BITS;
+    }
 }
 
 /// `12 files, 8 of them hosts that could not be read`.
@@ -115,8 +141,10 @@ impl Workspace {
                 continue;
             }
             contents.files += 1;
-            let marks_empty_folder = name == EMPTY_FOLDER_MARKER
-                && entry.metadata().is_ok_and(|metadata| metadata.len() == 0);
+            let metadata = entry.metadata().ok();
+            contents.see(&entry_path, metadata.as_ref());
+            let marks_empty_folder =
+                name == EMPTY_FOLDER_MARKER && metadata.is_some_and(|metadata| metadata.len() == 0);
             if (name == FOLDER_SETTINGS_FILE && kind.is_file()) || marks_empty_folder {
                 continue;
             }

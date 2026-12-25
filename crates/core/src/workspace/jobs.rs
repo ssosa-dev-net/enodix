@@ -547,6 +547,19 @@ fn keep_ignored_answers(old: &Value, definition: &mut Value) {
     }
 }
 
+/// The saved job called `name` in the jobs file's `document`, as [`load`]
+/// lists it; `Err` if its entry cannot be read as one.
+pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<SavedJob>, ()> {
+    let job = load(document)
+        .0
+        .into_iter()
+        .find(|job| same(&job.name, name));
+    match job {
+        None if document.keys().any(|key| same_key(key, name)) => Err(()),
+        found => Ok(found),
+    }
+}
+
 /// Removes the entry called `name` (ignoring case); false if there is none.
 pub(super) fn remove(document: &mut Mapping, name: &str) -> bool {
     let key = document.keys().find(|key| same_key(key, name)).cloned();

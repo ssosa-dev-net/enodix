@@ -18,10 +18,17 @@
   interface Props {
     title: string;
     changes: Change[];
+    /** What "Keep mine" does, where that is not up to a Save button. */
+    keepTitle?: string;
     onchoose: (id: string, keep: "mine" | "theirs") => void;
   }
 
-  let { title, changes, onchoose }: Props = $props();
+  let {
+    title,
+    changes,
+    keepTitle = "Keep what is in the form; Save writes it over the version on disk",
+    onchoose,
+  }: Props = $props();
 
   const linesOf = (text: string) =>
     visible(text)
@@ -72,7 +79,7 @@
           <Button
             size="compact"
             data-changed-keep="mine"
-            title="Keep what is in the form; Save writes it over the version on disk"
+            title={keepTitle}
             onclick={() => onchoose(change.id, "mine")}>Keep mine</Button
           >
           <Button

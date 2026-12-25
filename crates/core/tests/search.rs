@@ -3,8 +3,11 @@
 //! management address, tags (inherited ones included), built-in fields and
 //! custom field values.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -250,7 +253,7 @@ fn the_index_follows_edits_to_the_files() {
         .create_host("Lisbon", "lis-fw1", "10.2.0.1")
         .unwrap();
     assert_eq!(found(&workspace, "lis-fw"), [new.as_str()]);
-    workspace.delete_host(&new).unwrap();
+    workspace.delete_listed_host(&new).unwrap();
     assert!(found(&workspace, "lis-fw").is_empty());
 
     // A folder tag applies to the hosts moved below it.

@@ -2,8 +2,11 @@
 //! settings, checking what each host and folder ends up with, where each
 //! value came from, and what setting or clearing one writes to the files.
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
 mod support;
 
+use as_listed::AsListed;
 use std::fs;
 use std::time::Duration;
 
@@ -394,7 +397,7 @@ fn folder_tags_are_written_to_its_settings_file() {
     let mut workspace = Workspace::open(&root).unwrap();
 
     workspace
-        .set_folder_tags(
+        .tag_folder(
             "Core",
             &["dc1".into(), " ".into(), "dc1".into(), "spine".into()],
         )
@@ -419,7 +422,7 @@ fn folder_tags_are_written_to_its_settings_file() {
         ]
     );
 
-    workspace.set_folder_tags("Core", &[]).unwrap();
+    workspace.tag_folder("Core", &[]).unwrap();
     assert_eq!(
         read(&root, "Core/_folder.yaml"),
         "description: Core layer\n"

@@ -393,7 +393,11 @@ test("the question about lost comments closes with its workspace, and nothing is
   let read!: (workspace: ReturnType<typeof view>) => void;
   shell.answer("workspace_open", () => new Promise((done) => (read = done)));
   await switchToB();
-  const deleted = deleteSnippet(rootAt(A), "vlan");
+  const deleted = deleteSnippet(rootAt(A), {
+    name: "vlan",
+    group: null,
+    text: "show vlan",
+  });
   deleted.catch(() => {});
   await settled();
   expect(find("[data-lost-comments]")).not.toBeNull();

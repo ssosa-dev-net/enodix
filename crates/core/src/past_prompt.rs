@@ -3,8 +3,9 @@
 //! A console shows its log messages wherever the cursor is, and IOS without
 //! `logging synchronous` does not show the prompt again after one: the
 //! device waits for a line, but the last line it shows is empty. Whoever
-//! waits for the prompt (a job, a snippet's steps) follows the lines the
-//! device completes here, and presses Enter once to see the prompt again.
+//! waits for the prompt (a job, a snippet's steps, a paste) follows the
+//! lines the device completes here, and presses Enter once to see the prompt
+//! again.
 
 use std::time::Duration;
 
