@@ -714,6 +714,15 @@ enum Slow {
     Answering,
 }
 
+/// Every step of creating a log and its raw log: how the disk is slow, and
+/// after how many files.
+const STEPS: [(Slow, usize); 4] = [
+    (Slow::Creating, 0),
+    (Slow::Answering, 0),
+    (Slow::Creating, 1),
+    (Slow::Answering, 1),
+];
+
 /// A disk that is slow with one file.
 struct SlowDisk {
     asked: mpsc::Receiver<()>,
@@ -860,10 +869,10 @@ impl Renaming {
 /// too.
 #[tokio::test]
 async fn a_first_log_still_being_created_follows_the_renamed_host() {
-    for slow in [Slow::Creating, Slow::Answering] {
-        println!("{slow:?}");
+    for (slow, quick) in STEPS {
+        println!("{slow:?} after {quick}");
         let mut renaming = Renaming::new().await;
-        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, 0);
+        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, quick);
         let (session, mut events) = renaming.open(log.clone()).await;
         disk.is_asked();
 
@@ -884,12 +893,12 @@ async fn a_first_log_still_being_created_follows_the_renamed_host() {
 /// after them, and takes no other's name.
 #[tokio::test]
 async fn a_log_still_being_created_goes_after_the_earlier_ones() {
-    for slow in [Slow::Creating, Slow::Answering] {
-        println!("{slow:?}");
+    for (slow, quick) in STEPS {
+        println!("{slow:?} after {quick}");
         let mut renaming = Renaming::new().await;
         let (session, mut events) = renaming.open(renaming.log().with_raw(true)).await;
         renaming.close(session, &mut events).await;
-        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, 0);
+        let (disk, log) = SlowDisk::under(renaming.log().with_raw(true), slow, quick);
         let (session, mut events) = renaming.open(log).await;
         disk.is_asked();
 

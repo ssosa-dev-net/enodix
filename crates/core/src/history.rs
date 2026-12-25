@@ -9,7 +9,8 @@
 //! records of sessions to it name its new id ([`SessionRecords::move_hosts`]).
 //! History is never merged into another host's: when the new place already
 //! holds files (an earlier host of that name), the host's history stays
-//! where it was. What stays, wholly or partly, is reported
+//! where it was. A host that has none yet logs there from then on, as any
+//! host with that name does. What stays, wholly or partly, is reported
 //! ([`LeftHistory`]), never dropped silently.
 
 use std::fs;
@@ -94,7 +95,11 @@ pub fn carry(
         // Until the files are where the logs are, and the record says so.
         let mut moving = None;
         let result = move_files(&from, &to, &logs_root, &mut files, || {
-            moving = sessions.map(|sessions| sessions.manager.move_logs(&from, &to));
+            let logs = sessions.map(|sessions| sessions.manager.move_logs(&from, &to));
+            moving
+                .insert(logs)
+                .as_ref()
+                .is_some_and(|logs| !logs.is_empty())
         });
         // So that the check looks for them where they are now (#154).
         logs.record_moves(&from, &was, &to, &files);
@@ -112,7 +117,7 @@ pub fn carry(
             };
             let result = match configs.host_folder(id, &moved.to) {
                 Ok(to) => configs.while_not_saving(|| {
-                    move_files(&from, &to, &configs_root, &mut Vec::new(), || {})
+                    move_files(&from, &to, &configs_root, &mut Vec::new(), || false)
                 }),
                 Err(error) if files_in(&from).is_ok_and(|files| !files.is_empty()) => {
                     Err(error.to_string())
@@ -136,15 +141,15 @@ pub fn carry(
 /// removes `from` and its parents below `root` that are left empty.
 /// Refused, moving nothing, when both hold files. `before` runs once it is
 /// known that this is not so, also with no files in `from`: a session may be
-/// about to log there. What is in `from` after that is moved. `moved` gets
-/// what moved, from where to where: each file, or the folder when it moved
-/// whole.
+/// about to log there. It says whether there may be more files in `from` by
+/// then: they are moved too. `moved` gets what moved, from where to where:
+/// each file, or the folder when it moved whole.
 fn move_files(
     from: &Path,
     to: &Path,
     root: &Path,
     moved: &mut Vec<MovedFile>,
-    before: impl FnOnce(),
+    before: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     let left = || match files_in(from) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -152,7 +157,8 @@ fn move_files(
     };
     // Where only the case of a name changed, on a system that ignores it, the
     // folder is found under either name.
-    if !left()?.is_empty() && !same_folder(from, to) {
+    let mut files = left()?;
+    if !files.is_empty() && !same_folder(from, to) {
         match files_in(to) {
             Ok(held) if !held.is_empty() => {
                 return Err(format!(
@@ -168,11 +174,12 @@ fn move_files(
         fs::create_dir_all(to)
             .map_err(|error| format!("{} could not be created: {error}", to.display()))?;
     }
-    before();
-    // Listed only now: a session that logged in the old folder until then
-    // may just have created its file there. One that creates it from now on
-    // takes it along itself.
-    let files = left()?;
+    if before() {
+        // A session that logged in the old folder until now may just have
+        // created its file there. One that creates it after this takes it
+        // along itself.
+        files = left()?;
+    }
     if files.is_empty() {
         return Ok(());
     }
@@ -185,13 +192,7 @@ fn move_files(
         .map_err(|error| format!("{} could not be created: {error}", to.display()))?;
     let mut failed = Vec::new();
     for file in files {
-        let new = to.join(&file);
-        let result = if new.exists() {
-            Err(io::Error::from(io::ErrorKind::AlreadyExists))
-        } else {
-            MovedFile::rename(from.join(&file), new)
-        };
-        match result {
+        match MovedFile::rename_new(from.join(&file), to.join(&file)) {
             Ok(file) => moved.push(file),
             Err(error) => failed.push(format!("{} ({error})", file.to_string_lossy())),
         }

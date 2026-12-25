@@ -126,5 +126,9 @@ async fn quitting_waits_for_no_log_that_was_given_up_at_close() {
     let log = fs::read_dir(folder).unwrap().next().unwrap().unwrap();
     let text = fs::read_to_string(log.path()).unwrap();
     assert_eq!(text.matches("# Ended: ").count(), 1, "{text}");
+    // The other test expects every log of the process to be finished.
     drop(answer);
+    while !finish_with_the_app(Duration::from_secs(20)) {
+        thread::sleep(Duration::from_millis(10));
+    }
 }

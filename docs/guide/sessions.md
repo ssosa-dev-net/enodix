@@ -893,8 +893,9 @@ up at <time>: <why>; <n> bytes of output waiting to be written were dropped,
 and nothing after them is in this log ---`. A log the disk had not finished
 writing when the session closed (it waits 3 seconds) is also listed under
 **Today** in the Jobs view, with its file (or its folder, if the file was not
-created yet), as a session log not closed; if the disk never answers, that file
-just stops. Turn the header and footer off for a host or a folder with the
+created yet), as a session log not closed; if the disk never answers, or only
+after you quit the app (which does not wait for it again), that file just stops.
+Turn the header and footer off for a host or a folder with the
 **Log header and footer** setting (`log_header`).
 
 A session that runs for days does not make one huge file. A log starts a new

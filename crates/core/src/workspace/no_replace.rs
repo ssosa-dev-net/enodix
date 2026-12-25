@@ -1,6 +1,7 @@
 //! Putting a file in place under a name only if nothing has that name yet
 //! (#412): imports write a new host beside its file, then move it here, and
-//! never over a file someone else created meanwhile.
+//! never over a file someone else created meanwhile. Session logs that move
+//! with their host use it too (#618).
 
 use std::io;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::path::Path;
 /// [`io::ErrorKind::AlreadyExists`] otherwise. One step on Windows
 /// (`MoveFileExW` without its replace flag).
 #[cfg(windows)]
-pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let wide = |path: &Path| -> Vec<u16> {
@@ -37,7 +38,7 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 /// file renamed. Only that last way has a gap: a file created at `to`
 /// between the check and the rename is replaced.
 #[cfg(unix)]
-pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     match exclusive_rename(from, to) {
         Err(error) if unsupported(&error) => {}
         done => return done,

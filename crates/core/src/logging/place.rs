@@ -92,6 +92,11 @@ impl MovingLogs {
         Self(moving)
     }
 
+    /// Whether no log changed its folder.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn and(mut self, mut other: Self) -> Self {
         self.0.append(&mut other.0);
         self

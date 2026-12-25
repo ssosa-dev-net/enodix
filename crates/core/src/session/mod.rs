@@ -2835,9 +2835,10 @@ impl SessionManager {
     /// Makes every session (open or closed, not discarded) that logs to
     /// the folder `from`, and every log still being written there, log to `to`
     /// from now on: a connection already logging goes on in its file wherever
-    /// it was moved to, and the next ones start there. The caller moves the
-    /// files, then drops what it gets: no log creates a file until then
-    /// (#618).
+    /// it was moved to, and the next ones start there. The caller then moves
+    /// the files and drops what it gets. Until that, no log begins to create a
+    /// file; one that was creating it in `from` just then takes it along
+    /// itself afterwards (#618).
     pub(crate) fn move_logs(
         &self,
         from: &std::path::Path,
