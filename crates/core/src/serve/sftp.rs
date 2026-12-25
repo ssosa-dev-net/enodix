@@ -32,8 +32,9 @@
 //!   from one address, of which [`MAX_WAITING_LOGINS`] (and
 //!   [`MAX_WAITING_LOGINS_PER_ADDRESS`] from one address) not logged in
 //!   yet, [`CONNECTIONS_PER_ADDRESS`] new ones per address in
-//!   [`RATE_WINDOW`], [`MAX_SFTP_SESSIONS`] SFTP sessions and
-//!   [`MAX_HANDLES`] open files or folders per connection; a connection
+//!   [`RATE_WINDOW`], [`MAX_SFTP_SESSIONS`] SFTP sessions at once,
+//!   [`MAX_SESSIONS_IN_ALL`] in all and [`MAX_HANDLES`] open files or
+//!   folders per connection; a connection
 //!   idle for [`IDLE_TIMEOUT`] is closed, and so is one that takes no
 //!   answer for [`ANSWER_WAIT`] or has too many requests waiting (`line`);
 //! - its log keeps the last [`MAX_LOG`] lines.
@@ -93,6 +94,11 @@ pub const MAX_SFTP_SESSIONS: usize = 2;
 /// work through what was sent before.
 const MAX_SESSIONS_WORKING: usize = 2 * MAX_SFTP_SESSIONS;
 
+/// Sessions opened on one connection from its start to its end, however
+/// they ended. russh keeps the queue of a session that the server closed
+/// first (some KB) until the connection ends.
+pub const MAX_SESSIONS_IN_ALL: usize = 1000;
+
 /// Files and folders open at once on one connection.
 pub const MAX_HANDLES: usize = 16;
 
@@ -105,7 +111,8 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// are counted apart ([`MAX_LOGIN_ATTEMPTS`]).
 const MAX_LOGIN_REQUESTS: usize = 10;
 
-/// How long a stop waits for one connection to be told.
+/// How long a connection that is closed has to be told so, and to close
+/// its side.
 const DISCONNECT_WAIT: Duration = Duration::from_millis(500);
 
 /// The RSA host key's size, for devices that know no other kind.
@@ -459,7 +466,8 @@ impl Shared {
     }
 
     /// Closes the connection `number`: the device is told, then its socket
-    /// closed.
+    /// closed, once the device closes its side or [`DISCONNECT_WAIT`] is
+    /// over. Closed at once, it would take the message with it.
     async fn close(&self, number: u64, reason: &str) {
         let (handle, socket, flow) = {
             match self.connections().get_mut(&number) {
@@ -472,12 +480,18 @@ impl Shared {
                 None => return,
             }
         };
+        if handle.is_none() && socket.is_none() {
+            // Being closed already: its device may still be told.
+            return;
+        }
         if let Some(handle) = handle {
-            let _ = tokio::time::timeout(
-                DISCONNECT_WAIT,
-                handle.disconnect(Disconnect::ByApplication, reason.into(), "en".into()),
-            )
-            .await;
+            let told = async {
+                let told = handle.disconnect(Disconnect::ByApplication, reason.into(), "en".into());
+                if told.await.is_ok() {
+                    flow.socket_closed().await;
+                }
+            };
+            let _ = tokio::time::timeout(DISCONNECT_WAIT, told).await;
         }
         if let Some(socket) = socket {
             let _ = socket.shutdown(std::net::Shutdown::Both);
@@ -485,12 +499,15 @@ impl Shared {
         flow.cut();
     }
 
-    /// Closes every connection.
-    async fn close_all(&self, reason: &str) {
+    /// Closes every connection, all at once: each may take a while.
+    async fn close_all(self: &Arc<Self>, reason: &'static str) {
         let numbers: Vec<u64> = self.connections().keys().copied().collect();
+        let mut closing = JoinSet::new();
         for number in numbers {
-            self.close(number, reason).await;
+            let shared = self.clone();
+            closing.spawn(async move { shared.close(number, reason).await });
         }
+        while closing.join_next().await.is_some() {}
     }
 }
 
@@ -501,11 +518,13 @@ impl Shared {
 /// `connections` set, but russh runs its session in a task it spawns
 /// (`run_stream`), and russh-sftp each SFTP session in another
 /// (`russh_sftp::server::run`); neither is aborted by aborting ours. What
-/// ends them is the connection's socket: `close` tells the device, drops
-/// what its channels hold (`line::Flow::end`: megabytes of requests may
-/// wait, and the session for room among them), then shuts the socket down
-/// through the second handle every connection keeps (one that cannot get
-/// it is never served) and cuts it off for the session (`line::Flow::cut`),
+/// ends them is the connection's socket: `close` drops what its channels
+/// hold (`line::Flow::end`: megabytes of requests may wait, and the session
+/// for room among them), tells the device and gives it a moment to close
+/// its side ([`DISCONNECT_WAIT`], for all connections together), then shuts
+/// the socket down through the second handle every connection keeps (one
+/// that cannot get it is never served) and cuts it off for the session
+/// (`line::Flow::cut`),
 /// so the session reads its end, and its SFTP sessions their channels'
 /// end, and they return. Their handlers hold a
 /// [`Task`] each: the server waits (at most [`STOP_WAIT`] in all) until
@@ -652,7 +671,7 @@ async fn connection(
         logged_in: logged_in.clone(),
         passwords_refused: 0,
         channels: HashMap::new(),
-        open: std::collections::HashSet::new(),
+        sessions_opened: 0,
         limits: limits.clone(),
         flow: flow.clone(),
         refusals_logged: 0,
@@ -776,8 +795,8 @@ struct Device {
     /// Channels opened and not yet SFTP sessions. What comes on them is
     /// taken off already, so that it cannot hold up the connection.
     channels: HashMap<ChannelId, line::Requests>,
-    /// Channels open now (SFTP sessions and the others).
-    open: std::collections::HashSet<ChannelId>,
+    /// Channels opened so far (SFTP sessions and the others).
+    sessions_opened: usize,
     limits: Arc<files::Limits>,
     flow: Arc<line::Flow>,
     refusals_logged: u32,
@@ -812,8 +831,10 @@ impl Device {
         session: &mut Session,
     ) -> Result<(), russh::Error> {
         session.channel_failure(channel)?;
+        // Dropped, it closes the channel too (`line::send_answers`), and may
+        // be first to: only one close is sent.
         self.channels.remove(&channel);
-        if self.open.remove(&channel) {
+        if self.flow.closed(channel) {
             session.close(channel)?;
         }
         Ok(())
@@ -893,15 +914,31 @@ impl russh::server::Handler for Device {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sessions_opened >= MAX_SESSIONS_IN_ALL {
+            if self.sessions_opened == MAX_SESSIONS_IN_ALL {
+                // Said once.
+                self.sessions_opened += 1;
+                let reason = format!(
+                    "this connection had {MAX_SESSIONS_IN_ALL} already: \
+                     the device has to connect again"
+                );
+                let outcome = SftpOutcome::Refused { reason };
+                self.shared
+                    .log
+                    .add(self.peer, SftpOperation::Other, "a session", outcome);
+            }
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
         if !self.logged_in.load(Ordering::Acquire)
-            || self.open.len() >= MAX_SFTP_SESSIONS
+            || self.flow.open() >= MAX_SFTP_SESSIONS
             || self.flow.sessions() >= MAX_SESSIONS_WORKING
         {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
         }
+        self.sessions_opened += 1;
         let id = channel.id();
-        self.open.insert(id);
         let requests = line::Requests::of(channel, self.flow.clone());
         self.channels.insert(id, requests);
         reply.accept().await;
@@ -914,7 +951,7 @@ impl russh::server::Handler for Device {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.channels.remove(&channel);
-        self.open.remove(&channel);
+        self.flow.closed(channel);
         Ok(())
     }
 
