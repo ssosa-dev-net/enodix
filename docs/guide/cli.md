@@ -829,20 +829,31 @@ Policy of this computer: C:\Program Files\enodix policy\policy.yaml
   Vault                 required
 ```
 
+On Windows the policy can also come from
+[Group Policy](policy.md#group-policy). The first line then names its registry
+key, and with a policy file as well, each line says which of the two it comes
+from.
+
 Without a policy it says so, and which file it would be. The exit status is 0,
 or 1 when there is a policy that is not applied as it should be: the output says
 why. A setting this version does not know is listed, but is no reason for a 1.
 
 `enodix-cli policy --json` prints the same for a program: `set` (whether there
-is a policy), `file`, `fully_applied`, `settings` (each with `setting`, `title`
-and `rule`, and with `value` where the rule is `set`: the folder, the server or
-the minutes, as text),
-`not_applied` (each with `kind`, `setting`, `line` and `what`), `notices` and
-`also_changeable_by`, with `"format": 1`.
+is a policy), `file`, `group_policy` (the registry key; either is `null` where
+there is none), `fully_applied`, `settings` (each with `setting`, `title`,
+`rule` and `source`, which is `file` or `group_policy`, and with `value` where the
+rule is `set`: the folder, the server or the minutes, as text; `workspace_folders`
+has `values` instead, a list), `not_applied` (each with `kind`, `setting`, `line`,
+`what` and `source`), `notices` and `also_changeable_by`, with `"format": 1`.
 
 `enodix-cli policy check <file>` reads a policy file anywhere, before you roll
 it out, and names what is not in order. The exit status is 1 if anything is, a
 setting it does not know included. It does not check who can change the file.
+
+`enodix-cli policy template <folder>` writes the template for the Group Policy
+editor to a folder, `enodix.admx` and `en-US\enodix.adml`, and prints both paths.
+It makes the folder if it is not there, and replaces a template that is
+([Group Policy](policy.md#group-policy)). It runs on Linux too.
 
 The policy holds for every command. When something is wrong with it, each command
 says so on standard error, as a warning, and goes on; its output and its exit
@@ -851,6 +862,11 @@ status stay the same.
 Where the policy requires the vault and it is off, no saved login is given out,
 used or saved, and the command says so. The vault is turned on in the app
 ([The vault](policy.md#the-vault)).
+
+Where the policy says which folders workspaces are opened from, a command given
+another one ends with an error that names them. No proxy command is started
+where the policy forbids them: a host behind one is refused
+([What a workspace may do](policy.md#what-a-workspace-may-do)).
 
 ## The environment it reads
 

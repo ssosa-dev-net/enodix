@@ -1026,12 +1026,16 @@
   // otherwise. What the workspace says stays in its files.
   let heldHere = $state<Held[]>([]);
   $effect(() => {
-    const decided = policy.view?.settings ?? [];
+    // The forwards' own section says what the policy decides of them.
+    const decided = (policy.view?.settings ?? []).filter(
+      ({ field }) => field !== "forwards",
+    );
     if (part !== "connection" || decided.length === 0) {
       heldHere = [];
       return;
     }
-    type Field = "legacy_crypto" | "logging";
+    type Field =
+      "legacy_crypto" | "logging" | "agent_forwarding" | "proxy_command";
     const applying = Object.fromEntries(
       decided.map(({ field }) => [
         field,
@@ -1054,6 +1058,9 @@
     const held = heldSetting(key);
     return held && (heldHere.find((each) => each.field === key) ?? held);
   }
+  /** What is only said beside its control: others who share the workspace may
+   * use it, so it can be changed here all the same. */
+  const SAID_ONLY = "proxy_command";
 
   /** The serial line matters when it is the protocol or a port is set. */
   const serialUsed = $derived(
@@ -1219,8 +1226,9 @@
   {@const edited = saved !== undefined && row.own(saved) !== own}
   {@const error = errors[row.key]}
   {@const held = heldAt(row.key)}
+  {@const locked = row.key === SAID_ONLY ? null : held}
   {@const inherits =
-    held === null && own === "" && !overriding[row.key] && !error}
+    locked === null && own === "" && !overriding[row.key] && !error}
   {@const warning =
     row.warns === true ||
     (row.key === "logging" &&
@@ -1288,14 +1296,14 @@
       {/if}
       <!-- Kept in the page when the setting is inherited (hidden). -->
       <span class="row" hidden={inherits}>
-        {#if held}
+        {#if locked}
           <select
             id={controlId(row)}
             name="setting-{row.key}"
             disabled
             aria-describedby={describedBy}
           >
-            <option>{held.value ? "On" : "Off"}</option>
+            <option>{locked.value ? "On" : "Off"}</option>
           </select>
         {:else if row.input.kind === "choice"}
           <select
@@ -1336,7 +1344,7 @@
               commit(row, event.currentTarget.value, event.currentTarget)}
           />
         {/if}
-        {#if !held}
+        {#if !locked}
           <IconButton
             icon={X}
             label="Clear {row.label}"

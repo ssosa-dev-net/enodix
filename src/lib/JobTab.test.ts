@@ -13,6 +13,7 @@ import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
 import { policy, type PolicyView } from "./policy.svelte";
+import { python, type PythonView } from "./python.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
 import { rootAt, workspaceView } from "../test/workspace";
 
@@ -1131,4 +1132,43 @@ test("a job says which hosts' logins a coming release refuses once it ended (#49
       .querySelector("[data-job-progress]")
       ?.textContent?.replace(/\s+/g, " "),
   ).toContain("1 done, 0 failed of 1.");
+});
+
+test("a script does not start where the policy forbids script jobs, and filling in does (#176)", async () => {
+  policy.view = {
+    report: { settings: [{ setting: "script_jobs", rule: "forbidden" }] },
+    preferences: [],
+    settings: [],
+  } as unknown as PolicyView;
+  python.view = { status: { kind: "ready" } } as unknown as PythonView;
+  shell.answer("python_status", () => python.view);
+  const show = async (kind: JobKind, step: JobStep) => {
+    const subject = addDraft({
+      workspace: rootAt("/ws"),
+      kind,
+      target: { kind: "folder", path: "" },
+      label: "lab",
+      planned: planned(1, step, true),
+    });
+    if (component) await unmount(component);
+    component = mount(JobTab, {
+      target: document.body.appendChild(document.createElement("div")),
+      props: { subject, onclose: () => {} },
+    });
+    await settle();
+  };
+  const note = () => document.querySelector("[data-held=script_jobs]");
+
+  await show("script", { kind: "script", path: "show.py" });
+  expect(note()?.textContent).toContain(
+    "Your organisation does not allow jobs that run a script",
+  );
+  expect(start().disabled).toBe(true);
+
+  await show("enrich", { kind: "enrich" });
+  expect(note()).toBeNull();
+  expect(start().disabled).toBe(false);
+
+  python.view = null;
+  policy.view = null;
 });

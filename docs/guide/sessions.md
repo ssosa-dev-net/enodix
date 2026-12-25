@@ -1458,8 +1458,8 @@ command's approval and the key or certificate it logged in with.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
   Preferences, **Share jump host logins**: never, only while something uses
   it, or 1 to 60 minutes after.
-- **12 hours at most.** A login serves new sessions for 12 hours, however much
-  the connection is used. The next session after that logs in again, and
+- **12 hours at most**, or less if [a policy](policy.md) says so. A login serves
+  new sessions for 12 hours, however much the connection is used. The next session after that logs in again, and
   answers the code or touches the key again. Nothing that is open is cut off:
   the old connection closes with its last session, and a job that was running
   goes on over it to its other hosts.
@@ -1586,6 +1586,10 @@ for `%h`, `%p` or `%r` must be plain ASCII (a host: letters, digits and
 `. _ : [ ] -`; a port: digits; a user: letters, digits and `. _ @ -`) and
 must not start an argument with `-`; any other is refused rather than
 passed on.
+
+Your organisation can forbid proxy commands with a
+[policy](policy.md#what-a-workspace-may-do): a host behind one is then not
+reached, and never connected to directly instead.
 
 The app reads a path from an argument's text alone, so a few arguments that
 are not meant as paths are refused as relative ones:

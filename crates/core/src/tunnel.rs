@@ -70,6 +70,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
+use crate::policy::{self, Forbidden, ScriptTunnels};
 use crate::session::{
     open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
     JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
@@ -181,6 +182,13 @@ fn plan_those(
     ports: &[u16],
     may: impl Fn(&ResolvedHost) -> Result<(), String>,
 ) -> TunnelPlan {
+    let allowed = policy::in_force().script_tunnels();
+    let may = |host: &ResolvedHost| {
+        allowed
+            .as_ref()
+            .map_err(ToString::to_string)
+            .and_then(|_| may(host))
+    };
     let ports: BTreeSet<u16> = ports.iter().copied().filter(|&port| port != 0).collect();
     let mut plan = TunnelPlan::default();
     for id in ids {
@@ -541,6 +549,10 @@ impl Tunnels {
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> io::Result<Tunnels> {
         let report: Report = Arc::new(report);
+        let allowed = match policy::in_force().script_tunnels() {
+            Ok(allowed) => allowed,
+            Err(forbidden) => return Ok(Self::refused(plan, forbidden)),
+        };
         let mut chains: HashMap<Vec<String>, Arc<Chain>> = HashMap::new();
         // Each host's chain; the logins are the chains' alone.
         let mut keys: HashMap<HostId, Vec<String>> = HashMap::new();
@@ -612,8 +624,7 @@ impl Tunnels {
             // One listener for the SSH port, then one per extra port.
             let mut listeners = Vec::with_capacity(1 + request.ports.len());
             for device_port in std::iter::once(request.port).chain(request.ports.iter().copied()) {
-                let listener =
-                    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+                let listener = listen(&allowed).await?;
                 listeners.push((device_port, listener.local_addr()?, listener));
             }
             let address = listeners[0].1;
@@ -645,6 +656,25 @@ impl Tunnels {
         Ok(Tunnels { status, tasks })
     }
 
+    /// None open, as the policy allows none: a host refused already keeps
+    /// its own reason.
+    fn refused(plan: TunnelPlan, forbidden: Forbidden) -> Self {
+        let status = plan.hosts.into_iter().map(|planned| {
+            let (host, reason) = match planned {
+                Planned::Ready(request) => (request.host.clone(), forbidden.to_string()),
+                Planned::Refused { host, reason } => (host, reason),
+            };
+            TunnelStatus {
+                host,
+                state: TunnelState::Refused { reason },
+            }
+        });
+        Self {
+            status: status.collect(),
+            tasks: Vec::new(),
+        }
+    }
+
     /// Each planned host's tunnel, in the plan's order.
     pub fn status(&self) -> &[TunnelStatus] {
         &self.status
@@ -657,6 +687,11 @@ impl Drop for Tunnels {
             task.abort();
         }
     }
+}
+
+/// A port of this computer for one port of one host.
+async fn listen(_allowed: &ScriptTunnels) -> io::Result<TcpListener> {
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await
 }
 
 /// Accepts connections to one port of one host until aborted; aborting it
@@ -758,6 +793,10 @@ async fn carry(
     options: TunnelOptions,
     report: &Report,
 ) -> Result<(), String> {
+    // A tunnel that is open stays so, but carries no more (#176).
+    if let Err(forbidden) = policy::in_force().script_tunnels() {
+        return Err(forbidden.to_string());
+    }
     if chain.names.is_empty() {
         // Through the proxy alone (#127): never directly.
         let proxy = chain.logins()?.proxy;

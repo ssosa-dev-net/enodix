@@ -42,6 +42,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::ssh::DeviceConnection;
 use super::unread::{Unread, UnreadLimits};
+use crate::policy::{self, PortForwards};
 use crate::tunnel::pump;
 
 /// A port forward, as a host's settings define it.
@@ -577,8 +578,9 @@ impl Forwards {
     }
 
     /// Opens the forward `name`, unless it is open: a remote one with its
-    /// `target`, looked up and approved just before. Its state says how it
-    /// went, or that the device has yet to answer.
+    /// `target`, looked up and approved just before, and none that was found
+    /// just before not to open, as nobody was asked about that one. Its state
+    /// says how it went, or that the device has yet to answer.
     pub(super) async fn open(self: &Arc<Self>, name: &str, target: Option<Target>) {
         let (forward, device) = {
             let inner = self.inner();
@@ -590,14 +592,16 @@ impl Forwards {
                 _ => return,
             }
         };
-        let opened = if forward.is_remote() {
-            match target {
-                Some(Ok(target)) => return self.request(forward, target, device),
+        let opened = match policy::in_force().port_forwards() {
+            Err(forbidden) => Err(forbidden.to_string()),
+            Ok(allowed) => match target {
                 Some(Err(reason)) => Err(reason),
-                None => Err("its service was not looked up".into()),
-            }
-        } else {
-            self.listen(forward, device).await
+                Some(Ok(target)) if forward.is_remote() => {
+                    return self.request(allowed, forward, target, device)
+                }
+                None if forward.is_remote() => Err("its service was not looked up".into()),
+                _ => self.listen(allowed, forward, device).await,
+            },
         };
         let mut inner = self.inner();
         match inner.slots.iter_mut().find(|s| s.status.name == name) {
@@ -629,6 +633,7 @@ impl Forwards {
     /// where, and the task that carries its connections, or why it cannot.
     async fn listen(
         self: &Arc<Self>,
+        _allowed: PortForwards,
         forward: PortForward,
         device: DeviceConnection,
     ) -> Result<(ForwardState, JoinHandle<()>), String> {
@@ -660,6 +665,7 @@ impl Forwards {
     /// the first listed gets the port, however the tasks run.
     fn request(
         self: &Arc<Self>,
+        _allowed: PortForwards,
         forward: PortForward,
         target: Vec<SocketAddr>,
         device: DeviceConnection,
@@ -755,9 +761,9 @@ impl Forwards {
 
     /// A `forwarded-tcpip` channel the device opened for a connection it
     /// took on `address` port `port`: given to the remote forward listening
-    /// there, if this session requested one and it carries fewer than
-    /// [`REMOTE_CONNECTIONS_MAX`]; else handed back with the reason to
-    /// refuse it.
+    /// there, if this session requested one, it carries fewer than
+    /// [`REMOTE_CONNECTIONS_MAX`] and the policy still allows it; else handed
+    /// back with the reason to refuse it.
     pub(super) fn forwarded(
         &self,
         forwarded: Forwarded,
@@ -775,6 +781,14 @@ impl Forwards {
                 russh::ChannelOpenFailure::AdministrativelyProhibited,
             ));
         };
+        if let Err(forbidden) = policy::in_force().port_forwards() {
+            let name = requested.forward.name.clone();
+            Self::note_failure(&mut inner, &name, forbidden.to_string());
+            return Some((
+                forwarded,
+                russh::ChannelOpenFailure::AdministrativelyProhibited,
+            ));
+        }
         let Ok(place) = requested.places.clone().try_acquire_owned() else {
             let name = requested.forward.name.clone();
             let reason = format!(
@@ -1015,6 +1029,10 @@ async fn carry(
     device: &DeviceConnection,
     unread: Unread,
 ) -> Result<(), String> {
+    // A forward that is open stays so, but carries no more (#176).
+    if let Err(forbidden) = policy::in_force().port_forwards() {
+        return Err(forbidden.to_string());
+    }
     let channel = match &forward.kind {
         ForwardKind::Local { host, port } => device
             .direct_tcpip(host, *port, from)

@@ -105,7 +105,8 @@ export interface ServerLogLine {
 }
 
 /** Why a server stopped. */
-export type ServerEnd = "timeUp" | "stopped" | "failed" | "slept";
+export type ServerEnd =
+  "timeUp" | "stopped" | "failed" | "slept" | "notAllowed";
 
 /** Why a server ended, in words. */
 export const ENDED_TEXT: Record<ServerEnd, string> = {
@@ -113,6 +114,7 @@ export const ENDED_TEXT: Record<ServerEnd, string> = {
   stopped: "Stopped",
   failed: "Stopped: its port failed",
   slept: "Stopped: the computer slept, or its clock jumped",
+  notAllowed: "Stopped: your organisation does not allow it any more",
 };
 
 /** How a line of the log ended, or that it goes on. */

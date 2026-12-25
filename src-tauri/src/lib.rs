@@ -635,7 +635,7 @@ impl Shell {
     /// meanwhile is dropped, and loaded again if that edit did not read the
     /// changes noted (`Workspace::awaits_reload`).
     fn reload_from_disk(&self, app: &AppHandle, root: &std::path::Path, changed: &[String]) {
-        let mut revision = {
+        let (mut revision, opened) = {
             let mut guard = self.hold_workspace();
             // Asked before it is taken to be changed, which copies it: this
             // runs after each of the app's own saves.
@@ -649,10 +649,10 @@ impl Shell {
                 return;
             };
             workspace.expect_reload();
-            workspace.revision()
+            (workspace.revision(), workspace.opened_root())
         };
         let (mut guard, fresh) = loop {
-            let fresh = Workspace::open(root);
+            let fresh = Workspace::load_again(opened.clone());
             let guard = self.hold_workspace();
             let Some(workspace) = guard.as_ref().filter(|w| w.root() == root) else {
                 return;
@@ -7191,7 +7191,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let shared_jumps = app.state::<SessionManager>().shared_jumps();
             shared_jumps.set_sharing(preferences.jump_sharing());
             jumps::tell_windows(app.handle().clone(), shared_jumps.clone());
-            policy::tell_windows(app.handle().clone(), locker.clone());
+            policy::tell_windows(app.handle().clone(), locker.clone(), shared_jumps.clone());
             app.manage(UserPreferences::new(preferences));
             app.manage(VaultLock(locker.clone()));
             // The computer locking or going to sleep (#96): the core locks

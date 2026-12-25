@@ -1467,6 +1467,7 @@ dependencies = [
  "open",
  "portable-pty",
  "proptest",
+ "quick-xml",
  "rand",
  "rcgen",
  "regex",

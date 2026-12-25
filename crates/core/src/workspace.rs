@@ -44,6 +44,7 @@ use crate::highlight::{HighlightRule, Highlighter, ListedRule};
 use crate::import::netbox::{shared_ids, synced_as};
 use crate::names;
 use crate::platform::{ListedPlatform, PlatformDefinition, PlatformName};
+use crate::policy::{self, OpenWorkspace};
 use crate::session::{
     AntiIdle, AntiIdleText, BreakSequence, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute,
     ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
@@ -1020,13 +1021,53 @@ fn check_root(root: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
+/// Leave of the policy to open the workspace at `root`.
+fn may_open(root: &Path) -> Result<OpenWorkspace, OpenError> {
+    policy::in_force()
+        .open_workspace(root)
+        .map_err(|reason| OpenError {
+            path: root.to_path_buf(),
+            reason,
+        })
+}
+
+/// The folder of a workspace that was opened ([`Workspace::opened_root`]).
+#[derive(Debug, Clone)]
+pub struct OpenedRoot(PathBuf);
+
+impl OpenedRoot {
+    fn new(root: PathBuf, _allowed: OpenWorkspace) -> Self {
+        Self(root)
+    }
+}
+
 impl Workspace {
     /// Loads the workspace folder at `root`. Only a missing or unreadable
     /// root fails; bad files inside it are reported by [`Self::problems`].
+    ///
+    /// Refused where the policy (#176) says that workspaces are opened from
+    /// other folders.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, OpenError> {
         let root = root.as_ref().to_path_buf();
         check_root(&root)?;
+        let allowed = may_open(&root)?;
+        Ok(Self::load(OpenedRoot::new(root, allowed)))
+    }
 
+    /// The folder this workspace was opened from, to load it again from
+    /// there without holding it.
+    pub fn opened_root(&self) -> OpenedRoot {
+        OpenedRoot(self.root.clone())
+    }
+
+    /// [`Self::open`] for a workspace that is open: a policy that came since
+    /// does not take it away, as work in it could not be finished.
+    pub fn load_again(root: OpenedRoot) -> Result<Self, OpenError> {
+        check_root(&root.0)?;
+        Ok(Self::load(root))
+    }
+
+    fn load(OpenedRoot(root): OpenedRoot) -> Self {
         let name = root
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1046,7 +1087,7 @@ impl Workspace {
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
         problems.sort_by(|a, b| a.file.cmp(&b.file));
-        Ok(Self {
+        Self {
             root,
             id,
             tree,
@@ -1067,7 +1108,7 @@ impl Workspace {
             unwatched: false,
             recycle_bin: false,
             comments_let_go: Vec::new(),
-        })
+        }
     }
 
     /// Counts the reloads since the workspace was opened: every edit that
@@ -2526,12 +2567,12 @@ impl Workspace {
     /// ([`Self::unavailable`], a new revision when that changes) and every
     /// edit is refused with that reason until a refresh loads it again.
     pub fn refresh(&mut self) -> Result<bool, OpenError> {
-        let fresh = Self::open(&self.root);
+        let fresh = Self::load_again(self.opened_root());
         self.refresh_with(fresh)
     }
 
     /// [`Self::refresh`] with `fresh`, the workspace loaded again from this
-    /// one's root ([`Self::open`] of [`Self::root`]), so that the owner can
+    /// one's root ([`Self::load_again`]), so that the owner can
     /// load it without holding this one (loading 20 000 hosts takes
     /// seconds). `fresh` must have been loaded after the last edit of this
     /// one (compare [`Self::revision`]) and after the changes noted
@@ -2587,7 +2628,7 @@ impl Workspace {
     }
 
     fn reload(&mut self) -> Result<(), EditError> {
-        let fresh = Self::open(&self.root).map_err(|error| EditError::Io {
+        let fresh = Self::load_again(self.opened_root()).map_err(|error| EditError::Io {
             file: ".".into(),
             source: io::Error::other(error.reason),
         })?;
