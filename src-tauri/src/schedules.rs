@@ -200,7 +200,8 @@ fn plan_now(
         guard_outside_production: preferences.lock().guard_outside_production,
     };
     let (target, mut plan) = {
-        let guard = shell.workspace();
+        // Held: no change of a login comes in between.
+        let guard = shell.hold_workspace();
         let workspace = made_for.among(guard.as_ref())?;
         // Its run is another process's, which goes over none of the app's
         // connections (#125).

@@ -48,6 +48,7 @@
     unsavedEdits,
   } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
+  import { hostSavesDone } from "./lib/hostSaves";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
   import AddressCheck from "./lib/AddressCheck.svelte";
@@ -222,6 +223,7 @@
     reservedKeys,
     PANEL_WIDTHS,
     preferences,
+    preferencesSaved,
     zoomFont,
     type SideView,
   } from "./lib/preferences.svelte";
@@ -242,6 +244,7 @@
     layoutNames,
     layoutOffer,
     openLayoutWindows,
+    readLayout,
     panesOf,
     resetLayout,
     restoreLayout,
@@ -434,6 +437,9 @@
     edits: number;
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
+  /** Counts the workspaces chosen: a folder looked at for one is opened
+   * only if none was chosen since. */
+  let chosenLast = 0;
   /** A folder of other things waiting for the user's yes before it
    * becomes a workspace (#131). */
   let adopting = $state<{
@@ -1026,19 +1032,27 @@
     layoutOffered = null;
     savedLayouts = [];
     if (!root) return;
+    let last = true;
     void layoutOffer().then(
       (offer) => {
-        if (inventory.workspace?.root === root) layoutOffered = offer;
+        if (last) layoutOffered = offer;
       },
       () => {},
     );
-    void layoutNames().then(
-      (names) => {
-        if (inventory.workspace?.root === root) savedLayouts = names;
-      },
-      () => {},
-    );
+    void readSavedLayouts();
+    return () => (last = false);
   });
+
+  /** Counts the readings of `savedLayouts`: an earlier one can answer after
+   * a later one (#494). */
+  let namesRead = 0;
+  async function readSavedLayouts() {
+    const mine = ++namesRead;
+    const root = inventory.workspace?.root;
+    const names = await layoutNames().catch(() => null);
+    if (names && mine === namesRead && inventory.workspace?.root === root)
+      savedLayouts = names;
+  }
 
   /** The offer is for a window with nothing in it: a start, not a run
    * that has tabs to lose track of. */
@@ -1169,11 +1183,26 @@
     decide: (open: boolean) => void;
   } | null>(null);
 
+  /** Counts the layouts asked for: on a slow disk the user may pick another
+   * one, or the same again, while the first is read (#494). */
+  let layoutsAsked = 0;
+
   /** Brings a kept layout back, its tabs closed. What the tabs it replaces
    * would lose is asked about first, as on a switch of workspace (#538). */
   async function restoreKept(source: LayoutSource) {
     if (refusedBySessions()) return;
     const workspace = workspaceHere();
+    // Ahead of the questions: the layout then replaces the tabs without
+    // waiting for the disk it is kept on (#494).
+    const mine = ++layoutsAsked;
+    try {
+      await readLayout(workspace, source);
+    } catch (error) {
+      if (mine !== layoutsAsked) return;
+      inventory.editError = `The layout could not be opened: ${error}`;
+      return requestKeys();
+    }
+    if (mine !== layoutsAsked) return;
     // Session windows keep what they have open: only this window's tabs are
     // replaced, and windows of nothing but closed tabs.
     const losing = await beforeTabsClose("opening the layout", false);
@@ -1191,6 +1220,8 @@
       replacing = null;
       if (!go) return requestKeys();
     }
+    // Whether its tabs connect at once, and which of them are production.
+    await Promise.all([preferencesSaved(), hostSavesDone()]);
     // One may have started while the questions waited.
     if (refusedBySessions()) return requestKeys();
     let restored;
@@ -1248,7 +1279,7 @@
     }
     savingLayout = null;
     saveLayoutError = null;
-    savedLayouts = await layoutNames().catch(() => savedLayouts);
+    await readSavedLayouts();
     requestKeys();
   }
 
@@ -1258,7 +1289,7 @@
     } catch (error) {
       inventory.editError = `The layout could not be deleted: ${error}`;
     }
-    savedLayouts = await layoutNames().catch(() => savedLayouts);
+    await readSavedLayouts();
   }
 
   /** The vault's master password asked over the window: the status
@@ -2099,6 +2130,12 @@
     descriptions: string[];
   } | null>(null);
 
+  /** How long closing waits for the edits, and the changes of the
+   * preferences, not yet sent to the shell, which
+   * waits by itself for the ones it has: a save goes out once the one
+   * before is written (#494). */
+  const SAVES_WAIT_MS = 5000;
+
   // Closing the main window (its Close button, Alt+F4, the taskbar) closes
   // every window and every session, and cancels every job (#124): asked
   // once if a session is opening or connected in any window, a transfer or
@@ -2120,11 +2157,15 @@
     (document.activeElement as HTMLElement | null)?.blur?.();
     await tick();
     keys.giveBack();
-    // One that could not be saved keeps the window open, and the panel says
-    // why; so does one that asks about comments, however it is answered and
-    // however soon (#650).
+    // Waited for before anything is asked, so that "Close all" closes at
+    // once and Cancel leaves everything open. One that could not be saved
+    // keeps the window open, and the panel says why; so does one that asks
+    // about comments, however it is answered and however soon (#650).
     savingFields = true;
-    await leftFieldsSaved();
+    await Promise.all([
+      leftFieldsSaved(SAVES_WAIT_MS),
+      preferencesSaved(SAVES_WAIT_MS),
+    ]);
     savingFields = false;
     if (notSaved() || commentQuestions() !== askedBefore) return;
     const losing = await beforeTabsClose(`closing ${name}`, true);
@@ -2134,7 +2175,8 @@
     const live = liveSessions + elsewhere;
     // Jobs of every workspace: the shell keeps them all.
     const jobs = runningCount() + runningCount(true);
-    if (notSaved()) return;
+    // Asked to close twice while it waited: one question.
+    if (quitting || notSaved()) return;
     // One that changed on disk is the user's to choose: asked about, as the
     // choice may be out of sight.
     const descriptions = unsavedDescriptions();
@@ -2181,6 +2223,7 @@
   async function switchWorkspace(
     open: () => Promise<WorkspaceView>,
   ): Promise<string | null> {
+    chosenLast += 1;
     const current = inventory.workspace;
     // The keys go back to the terminal at the end unless moved meanwhile.
     let mark = keyMark();
@@ -2215,6 +2258,8 @@
     }
     let next;
     try {
+      // An edit of this one still waiting would be refused in the next.
+      await hostSavesDone();
       next = await open();
     } catch (error) {
       return String(error);
@@ -2304,12 +2349,15 @@
    * before the answer, nor after Cancel. Resolves as `switchWorkspace`.
    */
   async function openFolder(path: string): Promise<string | null> {
+    const mine = ++chosenLast;
     let kind;
     try {
       kind = await folderKind(path);
     } catch (error) {
       return String(error);
     }
+    // Another one was chosen while this folder was looked at (#494).
+    if (mine !== chosenLast) return null;
     if (kind === "other") {
       const yes = await new Promise<boolean>((decide) => {
         adopting = { path, decide };
@@ -2612,6 +2660,14 @@
     // Another workspace opened meanwhile: nothing is asked for a host it
     // does not have, or has as another device (#518).
     if (leftMeanwhile(workspace, host.name)) return false;
+    // Asked for while an edit was still being written that renamed, moved or
+    // deleted it (#494); several at once are counted.
+    const tree = inventory.workspace?.tree;
+    if (tree && !findHost(tree, host.id)) {
+      if (!quiet)
+        inventory.editError = `${host.name} was renamed, moved or deleted meanwhile. Open it from the list again.`;
+      return false;
+    }
     if (login.kind === "unreadable") {
       // Nothing to log in to (#620); several at once are counted.
       if (!quiet)
@@ -3977,6 +4033,7 @@
     <Dialog
       request={inventory.dialog}
       onclose={() => (inventory.dialog = null)}
+      onfailedlater={(error) => (inventory.editError = error)}
     />
   {/key}
 {/if}

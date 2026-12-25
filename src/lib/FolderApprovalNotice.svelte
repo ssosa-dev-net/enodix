@@ -34,16 +34,24 @@
   let dismissed = $state<string | null>(null);
   let message = $state("");
 
+  /** The answers asked for: one asked for earlier, or before the user's
+   * yes, can come after a later one. */
+  let asks = 0;
   $effect(() => {
     void revision;
     const asking = root;
+    const mine = ++asks;
     if (asking === null) {
       answer = null;
       return;
     }
     folderAccess().then(
-      (found) => (answer = { root: asking, access: found }),
-      () => (answer = null),
+      (found) => {
+        if (mine === asks) answer = { root: asking, access: found };
+      },
+      () => {
+        if (mine === asks) answer = null;
+      },
     );
   });
 
@@ -58,6 +66,7 @@
     if (asking === null) return;
     try {
       await approveFolder(asking);
+      asks += 1;
       answer = { root: asking, access: { kind: "approved" } };
       message = "";
       onapproved();

@@ -898,9 +898,9 @@ fn backspace_and_delete_send_what_the_host_wants_and_only_when_typed() {
     session.send(b"\x7f", "reply");
     session.send(b"|", "typed");
     session.output_showing("\x7f\x7f|");
-    // Typing goes through while the workspace is locked (an import or a
+    // Typing goes through while the workspace is held (an import or a
     // save holds it): it does not wait for it.
-    app.while_workspace_is_locked(|| {
+    app.while_workspace_is_held(|| {
         session.send(b"\x7f", "typed");
         session.send(b"\x1b[3~", "typed");
     });

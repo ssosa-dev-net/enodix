@@ -12,8 +12,11 @@ import {
 } from "./lib/hostDrafts.svelte";
 import {
   inventory,
+  newHost,
   openDetails,
   remove,
+  removeHostsOf,
+  rename,
   setWorkspace,
 } from "./lib/inventory.svelte";
 import { letNoneGo, lostComments } from "./lib/lostComments.svelte";
@@ -342,7 +345,7 @@ test("closing asks if a description's save does not end", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
     const closing = shell.emit("tauri://close-requested", null);
-    await vi.advanceTimersByTimeAsync(3000);
+    await vi.advanceTimersByTimeAsync(6000);
     await closing;
     flushSync();
   } finally {
@@ -368,6 +371,148 @@ test("a description that cannot be saved keeps the window open, saying why", asy
   await closeWindow();
   expect(shell.called("main_window_close")).toHaveLength(1);
 });
+
+test("a rename that fails as the window closes keeps it open, saying why", async () => {
+  setUnsavedEdit(HOST, false);
+  const renamed = pending();
+  shell.answer("host_rename", () => renamed.promise);
+  rename({ kind: "host", id: HOST });
+  await settled();
+  find("[role=dialog] [type=submit]")!.click();
+  await settled();
+
+  await closeWindow();
+  renamed.reject("cannot write r2.yaml: access is denied");
+  await settled();
+  expect(shell.called("main_window_close")).toEqual([]);
+  expect(find("[role=dialog] [role=alert]")!.textContent).toContain(
+    "access is denied",
+  );
+
+  // Said once: the next close is not held up.
+  await closeWindow();
+  expect(shell.called("main_window_close")).toHaveLength(1);
+});
+
+test("a rename in a dialog closed meanwhile keeps the window open as it fails", async () => {
+  setUnsavedEdit(HOST, false);
+  const renamed = pending();
+  shell.answer("host_rename", () => renamed.promise);
+  rename({ kind: "host", id: HOST });
+  await settled();
+  find("[role=dialog] [type=submit]")!.click();
+  await settled();
+  await press("Escape");
+  expect(find("[role=dialog]")).toBeNull();
+
+  await closeWindow();
+  renamed.reject("cannot write r2.yaml: access is denied");
+  await settled();
+  expect(shell.called("main_window_close")).toEqual([]);
+  expect(document.body.textContent).toContain("access is denied");
+});
+
+test.each(["fails", "succeeds"])(
+  "closing waits for a new host its dialog still makes, which %s",
+  async (end) => {
+    setUnsavedEdit(HOST, false);
+    const made = pending();
+    shell.answer("host_create", () => made.promise);
+    newHost("");
+    await settled();
+    find("[role=dialog] [type=submit]")!.click();
+    await settled();
+
+    await closeWindow();
+    expect(shell.called("main_window_close")).toEqual([]);
+    if (end === "fails") made.reject("a host with that name is there");
+    else made.resolve({ workspace: describedAs(null), result: HOST });
+    await settled();
+    if (end === "fails") {
+      expect(shell.called("main_window_close")).toEqual([]);
+      expect(find("[role=dialog] [role=alert]")!.textContent).toContain(
+        "a host with that name is there",
+      );
+    } else expect(shell.called("main_window_close")).toHaveLength(1);
+  },
+);
+
+test("hosts that could not be deleted keep the window open, saying which", async () => {
+  setUnsavedEdit(HOST, false);
+  const deleted = pending();
+  shell.answer("hosts_delete", () => deleted.promise);
+  removeHostsOf([HOST]);
+  await settled();
+  find("[role=dialog] [type=submit]")!.click();
+  await settled();
+
+  await closeWindow();
+  deleted.resolve({
+    workspace: describedAs(null),
+    result: { deleted: [], failed: [{ host: HOST, reason: "in use" }] },
+  });
+  await settled();
+  expect(shell.called("main_window_close")).toEqual([]);
+  expect(document.body.textContent).toContain(`${HOST} (in use)`);
+});
+
+test("a folder that asks before it goes keeps the window open", async () => {
+  const view = describedAs(null);
+  view.tree.folders.push({
+    ...workspaceView("/ws/Paris").tree,
+    path: "Paris",
+  });
+  setUnsavedEdit(HOST, false);
+  setWorkspace(view);
+  const asked = pending();
+  shell.answer("folder_delete", () => asked.promise);
+  remove({ kind: "folder", path: "Paris" });
+  await settled();
+
+  await closeWindow();
+  asked.resolve({
+    kind: "needsConfirmation",
+    contents: { files: 1, hosts: 1, unreadHosts: 0, seen: 7 },
+    holds: "1 host",
+  });
+  await settled();
+  expect(shell.called("main_window_close")).toEqual([]);
+  expect(find("[role=dialog]")!.textContent).toContain("Delete 1 file");
+});
+
+test.each(["Discard", "Save again"])(
+  "%s after a host could not be renamed closes the window",
+  async (then) => {
+    setUnsavedEdit(HOST, false);
+    let taken = true;
+    shell.answer("host_rename", () => {
+      if (taken) throw "there is a host r2 already";
+      return {
+        workspace: workspaceView("/ws", [{ id: "r2.yaml", name: "r2" }], 2),
+        result: "r2.yaml",
+        moved: [{ from: HOST, to: "r2.yaml" }],
+        notRewritten: [],
+        left: [],
+      };
+    });
+    edit(findHost(inventory.workspace!.tree, HOST)!, { name: "r2" });
+    await closeWindow();
+    find("[data-unsaved=save]")!.click();
+    await settled();
+    expect(find("[data-unsaved-error]")!.textContent).toContain(
+      "there is a host r2 already",
+    );
+    expect(shell.called("main_window_close")).toEqual([]);
+
+    taken = false;
+    find(`[data-unsaved=${then === "Discard" ? "discard" : "save"}]`)!.click();
+    await settled();
+    expect(shell.called("host_rename")).toHaveLength(
+      then === "Discard" ? 1 : 2,
+    );
+    expect(shell.called("main_window_close")).toHaveLength(1);
+  },
+);
 
 test.each([
   ["Cancel", "cancel"],

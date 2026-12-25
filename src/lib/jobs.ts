@@ -7,6 +7,8 @@ import { invoke } from "@tauri-apps/api/core";
 import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
+import { hostSavesDone } from "./hostSaves";
+import { preferencesSaved } from "./preferences.svelte";
 import type { WorkspaceRoot } from "./madeFor";
 
 /** Which hosts a job runs on. */
@@ -569,13 +571,14 @@ export interface ShownPlan extends JobPlan {
 
 /** Works out the pre-flight list (connects to nothing). `savedJob`: the one
  * it was opened from, whose run it stays while it does the same step. */
-export function planJob(
+export async function planJob(
   workspace: WorkspaceRoot,
   target: JobTarget,
   step: JobStep,
   settings: JobSettings = {},
   savedJob?: string,
 ) {
+  await hostSavesDone();
   return invoke<ShownPlan>("job_plan", {
     workspace,
     target,
@@ -614,7 +617,7 @@ export interface StartedJob {
  * every host is logged in to, also once one refused the password (#488).
  * Its progress reaches every window as events (`jobs.svelte.ts`).
  */
-export function startJob(
+export async function startJob(
   plan: number,
   confirmedProduction: string[],
   parallel: number,
@@ -623,6 +626,7 @@ export function startJob(
   confirmedGuarded = false,
   goOnAnyway = false,
 ) {
+  await preferencesSaved();
   return invoke<StartedJob>("job_start", {
     plan,
     previewed,
@@ -767,11 +771,12 @@ export function countOldRuns(days: number) {
  * Plans a kept run again on its target, as the workspace is now;
  * `notTried`: only on the hosts it did not try (#488).
  */
-export function planAgain(
+export async function planAgain(
   workspace: WorkspaceRoot,
   run: string,
   notTried = false,
 ) {
+  await hostSavesDone();
   return invoke<{ target: JobTarget; plan: ShownPlan }>("job_run_again", {
     workspace,
     run,
@@ -897,21 +902,23 @@ export function compareHostConfigs(
  * The text of a version as it leaves the app for the clipboard: with its
  * secrets masked when the preference "mask secrets in copies" is on.
  */
-export function configTextForExport(
+export async function configTextForExport(
   workspace: WorkspaceRoot,
   host: string,
   version: string,
 ) {
+  await preferencesSaved();
   return invoke<string>("config_text_for_export", { workspace, host, version });
 }
 
 /** Copies a version into `folder`; the copy's path (masked per the preference). */
-export function exportConfig(
+export async function exportConfig(
   workspace: WorkspaceRoot,
   host: string,
   version: string,
   folder: string,
 ) {
+  await preferencesSaved();
   return invoke<string>("config_export", { workspace, host, version, folder });
 }
 
@@ -966,7 +973,8 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */
-export function planSavedJob(workspace: WorkspaceRoot, name: string) {
+export async function planSavedJob(workspace: WorkspaceRoot, name: string) {
+  await hostSavesDone();
   return invoke<{ target: JobTarget; plan: ShownPlan }>("saved_job_plan", {
     workspace,
     name,

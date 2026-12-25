@@ -5,7 +5,8 @@
 
 use enodix_core::layout::{
     Layout, LayoutError, LayoutStore, Node, OwnButton, Restored, SavedLayout, SavedNode, SavedPane,
-    SavedProtocol, SavedTab, SavedWindow, Split, TabId, View, WindowId, WindowPlace, Windows,
+    SavedProtocol, SavedTab, SavedWindow, SavedWindows, Split, TabId, View, WindowId, WindowPlace,
+    Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::SessionId;
@@ -583,6 +584,30 @@ fn the_first_edit_of_a_new_run_does_not_replace_what_is_on_offer() {
     );
 }
 
+/// On a slow disk the last change of the workspace left is written after the
+/// next one opened (#494).
+#[test]
+fn what_is_kept_of_one_workspace_leaves_the_offer_of_another() {
+    let folder = TempDir::new().unwrap();
+    let before = LayoutStore::new(folder.path());
+    before.remember("ws-1", &three_panes()).unwrap();
+    before.remember("ws-2", &three_panes()).unwrap();
+    let mut small = Layout::new();
+    let tab = small.open_tab();
+    small.describe_tab(tab, Some(host_tab("lab/x"))).unwrap();
+
+    let next = LayoutStore::new(folder.path());
+    next.remember("ws-2", &small).unwrap();
+    next.remember("ws-1", &small).unwrap();
+    assert_eq!(next.offer("ws-2").unwrap().tabs, 3);
+    assert_eq!(next.offer("ws-1").unwrap().tabs, 3);
+
+    // Opened again in the same run: what it had when it was left.
+    next.offer_anew("ws-1");
+    assert_eq!(next.offer("ws-1").unwrap().tabs, 1);
+    assert_eq!(next.offer("ws-2").unwrap().tabs, 3);
+}
+
 #[test]
 fn a_layout_with_no_tab_does_not_replace_the_last_one() {
     let folder = TempDir::new().unwrap();
@@ -621,6 +646,29 @@ fn a_layout_is_saved_under_a_name_and_opened_again() {
     assert!(store.delete_named("ws-1", "Core routers").unwrap());
     assert!(!store.delete_named("ws-1", "Core routers").unwrap());
     assert_eq!(store.names("ws-1"), vec!["Access"]);
+}
+
+/// The file can be on a slow disk, so a layout is read ahead of the moment it
+/// replaces the tabs (#494).
+#[test]
+fn a_named_layout_read_ahead_is_taken_once_and_without_the_file() {
+    let (folder, store) = store();
+    store
+        .save_named("ws", "Core", &three_panes())
+        .expect("it is saved");
+    assert_eq!(store.take_named("ws", "Core"), None, "it was not read");
+    assert!(store.read_named("ws", " Core "));
+    std::fs::remove_file(folder.path().join("layouts.json")).unwrap();
+    assert_eq!(store.take_named("other", "Core"), None);
+    assert_eq!(store.take_named("ws", "Edge"), None);
+    assert_eq!(
+        store.take_named("ws", "Core"),
+        Some(SavedWindows::from(&three_panes()))
+    );
+    assert_eq!(store.take_named("ws", "Core"), None, "it was taken");
+
+    assert!(!store.read_named("ws", "Core"), "it is gone");
+    assert_eq!(store.take_named("ws", "Core"), None);
 }
 
 #[test]

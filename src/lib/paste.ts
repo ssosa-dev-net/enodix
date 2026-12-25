@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { TabId } from "./layout";
+import { preferencesSaved } from "./preferences.svelte";
 import type { Environment, PasteSafety } from "./workspace";
 
 export interface PastePlan {
@@ -184,11 +185,12 @@ export interface GroupPastePlan {
  * member's session and text. The core plans for the group's members and
  * revision as it has them (a member left out still counts for the
  * question) and takes each session's safety from its own record. */
-export function planGroupPaste(
+export async function planGroupPaste(
   tab: number,
   members: { session: number; text: string }[],
   key?: string,
 ): Promise<GroupPastePlan> {
+  await preferencesSaved();
   return invoke<GroupPastePlan>("paste_plan_group", { tab, members, key });
 }
 
@@ -197,9 +199,10 @@ export function planGroupPaste(
  * for every session's lines, each session's lines going out as a paste of
  * that session alone. The core takes each session's safety from its own
  * record. */
-export function planSessionsPaste(
+export async function planSessionsPaste(
   members: { session: number; text: string }[],
 ): Promise<GroupPastePlan> {
+  await preferencesSaved();
   return invoke<GroupPastePlan>("paste_plan_sessions", { members });
 }
 
@@ -273,12 +276,13 @@ export function joinConfirmations(
  * `key`: the chord of the mapped key that pastes `text` (#374, #375); the
  * core plans it as that key's only if the user's keymap maps it to this
  * very text. */
-export function planPaste(
+export async function planPaste(
   text: string,
   safety: PasteSafety,
   id: number,
   key?: string,
 ): Promise<PastePlan> {
+  await preferencesSaved();
   return invoke<PastePlan>("paste_plan", { id, text, safety, key });
 }
 

@@ -177,6 +177,7 @@
     fontStack,
     isDark,
     preferences,
+    preferencesSaved,
     terminalTheme,
     zoomFont,
     type Preferences,
@@ -565,6 +566,9 @@
   /** Set from a close by the user until the session opens again: a paste
    * sends no more lines (#353). */
   let closing = false;
+  /** The user closed it since its last reconnect was asked for. Unlike
+   * `closing`, which the new connection's first state clears. */
+  let closeAsked = false;
 
   /** The Stop button of a paste in flight. */
   function stopPaste() {
@@ -621,6 +625,8 @@
         };
       });
       if (!run) return null;
+      // Before Stop is offered: until the steps start, it would stop nothing.
+      await preferencesSaved();
       if (status.state !== "connected")
         return "the session is no longer connected";
     }
@@ -956,6 +962,7 @@
    * says how far it got. */
   async function closeSession() {
     closing = true;
+    closeAsked = true;
     stopOwnPaste();
     await session?.close();
   }
@@ -1047,6 +1054,7 @@
     if (!session || status.state !== "closed") return;
     const reconnecting = session;
     closing = false;
+    closeAsked = false;
     status = { state: "connecting" };
     prompt = null;
     hostKey = null;
@@ -1078,6 +1086,12 @@
       ({ note, record }) => {
         if (record) reconnecting.record = record;
         if (note) noteReconnect(note);
+        // Closed while it still waited for an edit (#494): that close found
+        // no connection.
+        if (closeAsked) {
+          void reconnecting.close();
+          return;
+        }
         // The terminal may have changed size while the shell was
         // reconnecting (the closed notice goes away at once): a resize
         // sent before the new connection existed reached the old one.
@@ -2740,7 +2754,8 @@
     const ticketAsked = async (): Promise<string | null | undefined> => {
       if (source.kind !== "target") return null;
       const needed = await logTicketNeeded(source.target).catch(() => false);
-      if (!needed || disposed) return null;
+      if (disposed) return undefined;
+      if (!needed) return null;
       return new Promise((resolve) => {
         ticketQuestion = {
           answer: (ticket) => {

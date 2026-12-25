@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
 use tauri::webview::InvokeRequest;
-use tauri::{Emitter, Listener, Manager};
+use tauri::{Emitter, Listener, Manager, Webview};
 use tempfile::TempDir;
 
 use crate::{with_app, Start, WebviewWindow, MAIN_WINDOW};
@@ -190,36 +190,40 @@ impl TestApp {
         &self,
         window: &WebviewWindow,
         command: &str,
-        mut args: Value,
+        args: Value,
     ) -> Receiver<InvokeResponse> {
-        self.say_made_for(command, &mut args);
-        let url = if cfg!(windows) {
-            "https://tauri.localhost/"
-        } else {
-            "tauri://localhost/"
-        };
-        let request = InvokeRequest {
-            cmd: command.into(),
-            callback: CallbackFn(0),
-            error: CallbackFn(1),
-            url: url.parse().unwrap(),
-            body: InvokeBody::Json(args),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.into(),
-        };
-        let (answer, answered) = mpsc::channel();
-        let webview = window.as_ref().clone();
+        let (sent, answered) = self.sending(window, command, args);
         // A command that is not `async` runs on the thread that calls it:
         // never the test's own, so that a deadlock cannot hold the test.
-        std::thread::spawn(move || {
-            webview.on_message(
-                request,
-                Box::new(move |_, _, response, _, _| {
-                    let _ = answer.send(response);
-                }),
-            );
-        });
+        std::thread::spawn(sent);
         answered
+    }
+
+    /// The app's main thread, as far as its commands go: one thread that
+    /// takes them as the windows send them, each once it is through with the
+    /// one before.
+    pub fn main_thread(&self) -> MainThread<'_> {
+        let (commands, sent) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::spawn(move || {
+            for command in sent {
+                command();
+            }
+        });
+        MainThread {
+            app: self,
+            commands,
+        }
+    }
+
+    /// [`sending`] from `window`.
+    fn sending(
+        &self,
+        window: &WebviewWindow,
+        command: &str,
+        mut args: Value,
+    ) -> (impl FnOnce() + Send + 'static, Receiver<InvokeResponse>) {
+        self.say_made_for(command, &mut args);
+        sending(window.as_ref().clone(), command, args)
     }
 
     /// What names something of a workspace says which one it was made for
@@ -268,27 +272,13 @@ impl TestApp {
         command: &str,
         args: Value,
     ) -> Result<Value, Value> {
-        let answered = self.invoke_later_in(window, command, args);
-        match answered.recv_timeout(COMMAND_WAIT) {
-            Ok(InvokeResponse::Ok(body)) => {
-                let answer = body.deserialize::<Value>().unwrap();
-                if command.starts_with("workspace_") {
-                    if let Some(root) = answer["root"].as_str() {
-                        *self.shown.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(root.into());
-                    }
-                }
-                Ok(answer)
-            }
-            Ok(InvokeResponse::Err(error)) => Err(error.0),
-            Err(RecvTimeoutError::Timeout) => panic!(
-                "{command} did not answer within {COMMAND_WAIT:?}: a lock it waits for is never \
-                 let go (a deadlock?)"
-            ),
-            Err(RecvTimeoutError::Disconnected) => {
-                panic!("{command} ended without an answer: it panicked (see above)")
+        let answer = answer_of(command, &self.invoke_later_in(window, command, args))?;
+        if command.starts_with("workspace_") {
+            if let Some(root) = answer["root"].as_str() {
+                *self.shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(root.into());
             }
         }
+        Ok(answer)
     }
 
     /// Calls `command` and returns its answer, which must not be an error.
@@ -427,13 +417,47 @@ impl TestApp {
         self._data.path()
     }
 
-    /// Runs `action` while the workspace is locked, as an import or a save
-    /// holds it. What `action` calls must not wait for the workspace (it
-    /// would never get it: the deadlock check of [`Self::invoke`] fails it).
-    pub fn while_workspace_is_locked<T>(&self, action: impl FnOnce() -> T) -> T {
+    /// Runs `action` while the workspace is held, as an import or a save
+    /// holds it for as long as the disk takes. What `action` calls must not
+    /// wait for the workspace (it would never get it: the deadlock check of
+    /// [`Self::invoke`] fails it).
+    pub fn while_workspace_is_held<T>(&self, action: impl FnOnce() -> T) -> T {
         let shell = self._app.state::<crate::Shell>();
-        let _held = shell.workspace();
+        let _held = shell.hold_workspace();
         action()
+    }
+
+    /// Runs `action` while a change of the preferences is being saved, as
+    /// another one does for as long as the disk takes.
+    #[cfg(unix)]
+    pub fn while_preferences_are_saved<T>(&self, action: impl FnOnce() -> T) -> T {
+        let preferred = self._app.state::<crate::preferences::UserPreferences>();
+        let _saving = preferred.saving();
+        action()
+    }
+
+    /// Changes the workspace as an edit does, holding it meanwhile.
+    pub fn change_workspace(&self, change: impl FnOnce(&mut Option<crate::Workspace>)) {
+        let shell = self._app.state::<crate::Shell>();
+        change(&mut shell.hold_workspace());
+    }
+
+    /// Waits until everything that was changed is written, the tabs kept for
+    /// the next start too.
+    pub fn all_written(&self) {
+        self._app.state::<crate::InOrder>().finish_with_the_app();
+    }
+
+    /// The app quits: what it finishes first (`end_with_the_app`), on a
+    /// thread of its own. Told once it is done.
+    pub fn quit(&self) -> Receiver<()> {
+        let app = self._app.handle().clone();
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            crate::end_with_the_app(&app);
+            let _ = done.send(());
+        });
+        ended
     }
 
     /// Opens the workspace folder `root`, as the workspace switcher does.
@@ -445,7 +469,7 @@ impl TestApp {
     /// changed.
     pub fn reload_workspace(&self) {
         let shell = self._app.state::<crate::Shell>();
-        let mut workspace = shell.workspace();
+        let mut workspace = shell.hold_workspace();
         let workspace = workspace.as_mut().expect("a workspace is open");
         workspace.refresh().expect("the workspace can be read");
     }
@@ -529,7 +553,7 @@ impl TestApp {
 
     /// The size and the eight channels a terminal passes to
     /// `session_open` and `session_reconnect`, and the ones a test reads.
-    fn session_channels(&self) -> (Value, Channels) {
+    pub fn session_channels(&self) -> (Value, Channels) {
         let (on_output, output) = self.channel();
         let (on_state, states) = self.channel();
         let (on_prompt, prompts) = self.channel();
@@ -562,6 +586,80 @@ impl TestApp {
     }
 }
 
+/// What sends `command` from the page in `webview`, and where its answer will
+/// arrive.
+pub fn sending(
+    webview: Webview<MockRuntime>,
+    command: &str,
+    args: Value,
+) -> (impl FnOnce() + Send + 'static, Receiver<InvokeResponse>) {
+    let url = if cfg!(windows) {
+        "https://tauri.localhost/"
+    } else {
+        "tauri://localhost/"
+    };
+    let request = InvokeRequest {
+        cmd: command.into(),
+        callback: CallbackFn(0),
+        error: CallbackFn(1),
+        url: url.parse().unwrap(),
+        body: InvokeBody::Json(args),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.into(),
+    };
+    let (answer, answered) = mpsc::channel();
+    let send = move || {
+        webview.on_message(
+            request,
+            Box::new(move |_, _, response, _, _| {
+                let _ = answer.send(response);
+            }),
+        );
+    };
+    (send, answered)
+}
+
+/// What `command` answered, once it arrives on `answered`. Panics if it has
+/// not within [`COMMAND_WAIT`], or the command ended without answering (it
+/// panicked).
+pub fn answer_of(command: &str, answered: &Receiver<InvokeResponse>) -> Result<Value, Value> {
+    match answered.recv_timeout(COMMAND_WAIT) {
+        Ok(InvokeResponse::Ok(body)) => Ok(body.deserialize::<Value>().unwrap()),
+        Ok(InvokeResponse::Err(error)) => Err(error.0),
+        Err(RecvTimeoutError::Timeout) => panic!(
+            "{command} did not answer within {COMMAND_WAIT:?}: a lock it waits for is never let \
+             go (a deadlock?)"
+        ),
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("{command} ended without an answer: it panicked (see above)")
+        }
+    }
+}
+
+/// [`TestApp::main_thread`].
+pub struct MainThread<'a> {
+    app: &'a TestApp,
+    commands: Sender<Box<dyn FnOnce() + Send>>,
+}
+
+impl MainThread<'_> {
+    /// Sends `command` from the main window: it is taken once the ones sent
+    /// before are through. Returns where its answer will arrive.
+    pub fn send(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
+        let (send, answered) = self.app.sending(&self.app.main, command, args);
+        self.commands
+            .send(Box::new(send))
+            .expect("the main thread runs");
+        answered
+    }
+
+    /// Sends `command` and returns its answer, which must not be an error.
+    pub fn call(&self, command: &str, args: Value) -> Value {
+        answer_of(command, &self.send(command, args))
+            .unwrap_or_else(|error| panic!("{command} failed: {error}"))
+    }
+}
+
 /// The main window's tab that shows the session `id`.
 fn tab_showing(windows: &enodix_core::layout::Windows, id: u64) -> enodix_core::layout::TabId {
     windows
@@ -573,7 +671,7 @@ fn tab_showing(windows: &enodix_core::layout::Windows, id: u64) -> enodix_core::
 }
 
 /// The channels of a session a test reads.
-struct Channels {
+pub struct Channels {
     output: Receiver<InvokeResponseBody>,
     states: Receiver<InvokeResponseBody>,
     prompts: Receiver<InvokeResponseBody>,

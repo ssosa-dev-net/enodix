@@ -400,6 +400,9 @@ pub enum ResultsError {
     /// The run is still being kept by its job: cancel it first.
     #[error("the job run {0} is still running: cancel it first")]
     Running(String),
+    /// The run is being copied to a folder ([`RunStore::export`]).
+    #[error("the job run {0} is still being copied to a folder: delete it once that is done")]
+    BeingCopied(String),
     #[error("{}: {error}", .path.display())]
     Io { path: PathBuf, error: io::Error },
 }
@@ -423,11 +426,45 @@ pub struct RunStore {
     /// Where the runs are recorded (#495).
     record: ActionRecord,
     active: Active,
+    copied: Copied,
     listed: Listed,
 }
 
 /// The runs being recorded: (workspace id, run id).
 type Active = Arc<Mutex<BTreeSet<(String, String)>>>;
+
+/// The runs being copied ([`RunStore::export`]), as [`Active`], and how often
+/// each: those are not deleted. One starts being copied, and is deleted, with
+/// [`Active`] held. Shared by clones.
+type Copied = Arc<Mutex<BTreeMap<(String, String), usize>>>;
+
+/// One copy of a run being made, until this is dropped.
+struct Copying {
+    copied: Copied,
+    run: (String, String),
+}
+
+impl Copying {
+    fn of(copied: &Copied, run: (String, String)) -> Self {
+        *lock(copied).entry(run.clone()).or_default() += 1;
+        Self {
+            copied: copied.clone(),
+            run,
+        }
+    }
+}
+
+impl Drop for Copying {
+    fn drop(&mut self) {
+        let mut copied = lock(&self.copied);
+        if let Some(left) = copied.get_mut(&self.run) {
+            *left -= 1;
+            if *left == 0 {
+                copied.remove(&self.run);
+            }
+        }
+    }
+}
 
 /// What [`RunStore::list`] last read of each run's description, by its
 /// file, with the file's size and time then (#137): a later list reads
@@ -477,7 +514,11 @@ impl Stamp {
 }
 
 fn held(active: &Active) -> MutexGuard<'_, BTreeSet<(String, String)>> {
-    active.lock().unwrap_or_else(PoisonError::into_inner)
+    lock(active)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl RunStore {
@@ -489,6 +530,7 @@ impl RunStore {
             schedule: None,
             record: ActionRecord::default(),
             active: Active::default(),
+            copied: Copied::default(),
             listed: Listed::default(),
         }
     }
@@ -1042,23 +1084,37 @@ impl RunStore {
 
     /// Copies the run `run` (its description and output files) into the
     /// folder `to`, as a folder named after the run (`_2`... if taken);
-    /// the copy's path.
+    /// the copy's path. The run is not deleted meanwhile, and nothing else
+    /// waits for the copy: `to` can be on a slow disk (#494).
     pub fn export(&self, workspace: &str, run: &str, to: &Path) -> Result<PathBuf, ResultsError> {
         let folder = self.run_folder(workspace, run)?;
-        let active = held(&self.active);
-        self.refuse_running(&active, workspace, run)?;
+        let _copying = {
+            let active = held(&self.active);
+            self.refuse_running(&active, workspace, run)?;
+            Copying::of(&self.copied, (workspace.to_string(), run.to_string()))
+        };
         read_run(&folder, run)?;
         if !to.is_dir() {
             return Err(ResultsError::NotAFolder(to.to_path_buf()));
         }
         let (_, copy) = create_unused(to, run).map_err(io_error(to))?;
-        copy_folder(&folder, &copy)?;
         // A run not cleaned yet is not handed out with its secrets.
-        if let Err(error) = clean_run_file(&copy.join(RUN_FILE)) {
+        let copied = copy_folder(&folder, &copy)
+            .and_then(|()| clean_run_file(&copy.join(RUN_FILE)).map_err(io_error(&copy)));
+        if let Err(error) = copied {
             let _ = fs::remove_dir_all(&copy);
-            return Err(io_error(&copy)(error));
+            return Err(error);
         }
         Ok(copy)
+    }
+
+    /// Refuses to delete a run while it is copied; asked with [`Active`]
+    /// held.
+    fn refuse_copied(&self, workspace: &str, run: &str) -> Result<(), ResultsError> {
+        if lock(&self.copied).contains_key(&(workspace.to_string(), run.to_string())) {
+            return Err(ResultsError::BeingCopied(run.to_string()));
+        }
+        Ok(())
     }
 
     fn refuse_running(

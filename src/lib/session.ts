@@ -6,6 +6,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { AddressChange, AddressChanges } from "./credentials";
 import type { GitOutcome, Shrunk } from "./jobs";
+import { hostSavesDone } from "./hostSaves";
+import { preferencesSaved } from "./preferences.svelte";
 import {
   adoptSessionJumps,
   sessionJumpsFollowed,
@@ -1021,11 +1023,18 @@ function stopSession(id: number, command: string): Promise<void> {
   return Promise.all([told, writing.get(id)]).then(stop);
 }
 
+/** What a session goes by is saved: its host, and the preferences (where it
+ * is logged, #494). */
+async function savedFirst() {
+  await Promise.all([hostSavesDone(), preferencesSaved()]);
+}
+
 /**
  * Whether a session to `target` is logged to a file named with a
  * `{ticket}` (#151): the window asks for one before it opens the session.
  */
-export function logTicketNeeded(target: ConnectTarget): Promise<boolean> {
+export async function logTicketNeeded(target: ConnectTarget): Promise<boolean> {
+  await savedFirst();
   return invoke<boolean>("log_ticket_needed", { target });
 }
 
@@ -1078,6 +1087,7 @@ export async function openSession(
     };
     record = (await sessionRecord(id)) ?? NO_RECORD;
   } else {
+    await savedFirst();
     current = channels(handlers);
     const opened =
       source.kind === "target"
@@ -1169,6 +1179,9 @@ export async function openSession(
       // has been answered before the new one starts (#220).
       connections.set(id, (connections.get(id) ?? 0) + 1);
       await writing.get(id);
+      // The one that comes by itself waits for no save: one may wait for the
+      // user, who may be away.
+      if (!automatic) await savedFirst();
       const lost = droppedPasted.get(id) ?? 0;
       droppedPasted.delete(id);
       // New channels: the old ones ended with the old connection.

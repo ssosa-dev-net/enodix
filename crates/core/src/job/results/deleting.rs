@@ -83,7 +83,7 @@ pub(super) struct Aside {
 
 impl RunStore {
     /// Deletes the run `run` from disk, output and all; refused while it
-    /// runs. It is no run any more once this began to delete it, so an error
+    /// runs or is copied. It is no run any more once this began to delete it, so an error
     /// after that says what is left of it; the next deletion by age finishes
     /// it ([`Self::delete_older_than`]).
     pub fn delete(&self, workspace: &str, run: &str) -> Result<(), ResultsError> {
@@ -105,6 +105,7 @@ impl RunStore {
         let note = self.note(workspace, run, &folder, why);
         let active = held(&self.active);
         self.refuse_running(&active, workspace, run)?;
+        self.refuse_copied(workspace, run)?;
         // A full disk is no reason not to delete.
         let noted = note
             .as_ref()
