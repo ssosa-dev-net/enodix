@@ -28,6 +28,7 @@ import {
   pressIn,
   reachable,
   readClipboard,
+  reloadPage,
   restartApp,
   screenOf,
   sessionAction,
@@ -1955,9 +1956,8 @@ export async function sessionWindows({ evaluate, devtools, screenshot, step }) {
   step("a closed session moved, and Enter reconnected it in its window");
 
   // A reload keeps the session, saying its earlier output was lost.
-  await window.devtools.send("Page.reload");
+  await reloadPage(window);
   window.devtools.close();
-  await sleep(500);
   window = await openWindow("session-3");
   await until("the lost-output line", async () =>
     (await screenOf(window.evaluate, shown)).includes(

@@ -1032,9 +1032,17 @@ export async function telnet({
     hostFile,
     `name: console-sw\naddress: 127.0.0.1\nport: ${TELNET_PORT}\nprotocol: telnet\n`,
   );
-  // The live reload takes the file in (a burst waits at most 1.5 s).
-  await sleep(2000);
-  await until("the telnet host in the tree", () => exists(hostRow));
+  // The live reload takes the file in with one written after it, whose row
+  // says that it has.
+  const after = join(workspace, "Lab", "written-after.yaml");
+  const afterRow = 'nav [data-host="Lab/written-after.yaml"]';
+  writeFileSync(after, "address: 192.0.2.99\n");
+  await until("the telnet host read again", () => exists(afterRow));
+  rmSync(after);
+  await until(
+    "only the telnet host left",
+    async () => !(await exists(afterRow)) && (await exists(hostRow)),
+  );
 
   // Double-click: no credentials prompt; the device asks in the terminal.
   await doubleClick(hostRow);

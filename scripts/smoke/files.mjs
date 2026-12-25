@@ -2258,9 +2258,12 @@ export async function fileTransfers({
       "the cancelled upload's file removed",
       async () => !existsSync(remote("xfer/big.bin")),
     );
-    // Its connection goes once the file is removed.
-    await sleep(1000);
-    await terminal("show sftp", "sftp connections: 0");
+    // Its connection goes once the file is removed: asked until it has.
+    await until("no SFTP connection left", async () => {
+      await terminal("show sftp", "sftp connections: ");
+      const said = [...(await screen()).matchAll(/sftp connections: (\d+)/g)];
+      return said.at(-1)?.[1] === "0";
+    });
     step(
       "closing a Files tab or the main window while a transfer runs asks first (the app's question names it); Cancel keeps it running, Close tab cancels it",
     );

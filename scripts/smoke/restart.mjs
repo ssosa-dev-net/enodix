@@ -8,6 +8,7 @@ import {
   RELEASE_PAGE,
   SIDE_PANEL_WIDTH,
   SIDE_VIEW_KEPT,
+  browserEnded,
   connectDevTools,
   evaluateIn,
   fail,
@@ -49,7 +50,7 @@ export async function restart({
   await new Promise((resolve) =>
     app.exitCode === null ? app.once("exit", resolve) : resolve(),
   );
-  await sleep(1500);
+  await browserEnded();
   const restartedApp = startApp();
   const restarted = await connectDevTools();
   const evaluateAgain = evaluateIn(restarted);

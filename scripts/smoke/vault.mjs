@@ -22,6 +22,7 @@ import {
   SSH_PORT,
   USERNAME,
   appData,
+  browserEnded,
   checkContrast,
   checkOwnFrame,
   clickButton,
@@ -47,6 +48,7 @@ import {
   sendWaitingLogins,
   showSideView,
   startApp,
+  still,
   until,
   workspace,
 } from "./helpers.mjs";
@@ -119,7 +121,7 @@ async function bottomNoticesClear(evaluate, where, need, widths) {
         async () =>
           Math.abs((await evaluate("window.innerWidth")) - width) <= 1,
       );
-      await sleep(300);
+      await still(evaluate, "[data-bottom-notices]", `the notices ${where}`);
       const seen = await evaluate(`(() => {
         const column = document.querySelector("[data-bottom-notices]");
         if (!column) return null;
@@ -855,7 +857,7 @@ export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
   } catch {
     // Gone with the app.
   }
-  await sleep(1500);
+  await browserEnded();
   {
     const app = startApp();
     const devtools = await connectDevTools();

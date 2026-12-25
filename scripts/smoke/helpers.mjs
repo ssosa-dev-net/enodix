@@ -1961,7 +1961,7 @@ export async function narrowFrame(evaluate, where, least) {
     return now >= least - 1 && now <= least + 1 && now;
   });
   // The bar folds its tools once it has measured itself.
-  await sleep(300);
+  await still(evaluate, "[data-window-bar]", `the bar of ${where}`);
   const measure = () =>
     evaluate(`(() => {
       const controls = document.querySelector("[data-window-controls]");
@@ -2397,6 +2397,65 @@ export async function openRoot(evaluate) {
   return (await invokeShell(evaluate, "workspace_current")).root;
 }
 
+/**
+ * WebView2's own processes gone after the app that started them: they end a
+ * moment later, and a copy started before that would get the old ones. Its
+ * DevTools port answers no more, and the browser has let go of the lock it
+ * keeps on its data folder (the file goes with the process).
+ */
+export async function browserEnded() {
+  const lock = join(userData, "EBWebView", "lockfile");
+  await until(
+    "the browser of the app that ended gone too",
+    async () => {
+      if (existsSync(lock)) return false;
+      const answers = await fetch(
+        `http://127.0.0.1:${DEVTOOLS_PORT}/json/version`,
+      ).then(
+        () => true,
+        () => false,
+      );
+      return !answers;
+    },
+    30_000,
+  );
+}
+
+/**
+ * What `selector` matches, and all in it, in the same place at four looks in
+ * a row, 50 ms apart: a layout that measures itself has done so.
+ */
+export async function still(evaluate, selector, what) {
+  const places = () =>
+    evaluate(`(() => {
+      const all = [...document.querySelectorAll(${JSON.stringify(selector)})];
+      return JSON.stringify(all.flatMap((each) => [each, ...each.querySelectorAll("*")]).map((each) => {
+        const { x, y, width, height } = each.getBoundingClientRect();
+        return [x, y, width, height];
+      }));
+    })()`);
+  let last = await places();
+  let same = 0;
+  await until(`${what} still`, async () => {
+    const now = await places();
+    same = now === last ? same + 1 : 0;
+    last = now;
+    return same >= 3;
+  });
+}
+
+/** Reloads the page of `window` ({ devtools, evaluate }): resolves once the
+ * page asked is the new one, not the one before the reload. */
+export async function reloadPage(window) {
+  await window.evaluate("void (window.smokeBeforeReload = true)");
+  await window.devtools.send("Page.reload");
+  await until("the page loaded again", () =>
+    window.evaluate(
+      `!window.smokeBeforeReload && document.readyState === "complete"`,
+    ),
+  );
+}
+
 /** Ends `app` and starts it again (with `env` added to its environment);
  * resolves to the new one and its page. */
 export async function restartApp(app, devtools, env = {}) {
@@ -2405,7 +2464,7 @@ export async function restartApp(app, devtools, env = {}) {
   await new Promise((resolve) =>
     app.exitCode === null ? app.once("exit", resolve) : resolve(),
   );
-  await sleep(1500);
+  await browserEnded();
   const next = startApp(env);
   const page = await connectDevTools();
   return { app: next, devtools: page, evaluate: evaluateIn(page) };

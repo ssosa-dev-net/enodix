@@ -54,6 +54,7 @@ import {
   pageTargets,
   paneTool,
   readClipboard,
+  reloadPage,
   saveHostEdits,
   sendWaitingLogins,
   sessionAction,
@@ -162,8 +163,7 @@ async function detachedRunWindow({ evaluate, exists, clickOn, run, step }) {
   );
 
   // A reload forgets nothing: the shell keeps the job.
-  await window.devtools.send("Page.reload");
-  await sleep(500);
+  await reloadPage(window);
   await showing(window, "reloaded");
   step("the run's window, reloaded, still shows the running job");
 
