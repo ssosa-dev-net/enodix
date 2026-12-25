@@ -16,6 +16,8 @@
 //! is a problem too, but stays listed (with why), so it can be fixed in the
 //! app; it highlights nothing and the other rules are not affected.
 
+use std::collections::HashSet;
+
 use serde_norway::{Mapping, Value};
 
 use super::scalar_text;
@@ -35,6 +37,7 @@ const ENABLED: &str = "enabled";
 /// order, and a message for each problem in it (file order).
 pub(super) fn load(document: &Mapping) -> (Vec<ListedRule>, Vec<String>) {
     let mut own = Vec::new();
+    let mut seen = HashSet::new();
     let mut built: Vec<ListedRule> = built_in_rules();
     let mut errors = Vec::new();
     for (key, definition) in document {
@@ -75,10 +78,7 @@ pub(super) fn load(document: &Mapping) -> (Vec<ListedRule>, Vec<String>) {
                 source: HighlightSource::Changed,
                 error,
             };
-        } else if own
-            .iter()
-            .any(|listed: &ListedRule| same(&listed.rule.name, &name))
-        {
+        } else if !seen.insert(crate::names::trimmed_key(&name)) {
             errors.push(format!("highlight rule `{name}` is defined twice"));
         } else {
             own.push(ListedRule {

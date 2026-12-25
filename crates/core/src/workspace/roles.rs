@@ -16,6 +16,9 @@
 //! workspace does not define shows as a neutral one
 //! ([`RoleSource::Undefined`]).
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
 use serde::Serialize;
 use serde_norway::{Mapping, Value};
 
@@ -179,6 +182,12 @@ pub(super) fn built_in() -> Vec<Role> {
 /// and a message for each role it defines badly (that role is left out).
 pub(super) fn with_workspace_roles(document: &Mapping) -> (Vec<Role>, Vec<String>) {
     let mut roles = built_in();
+    // Where each role is in the list; ids are the same ignoring case.
+    let mut known: HashMap<String, usize> = roles
+        .iter()
+        .enumerate()
+        .map(|(at, role)| (role.id.to_ascii_lowercase(), at))
+        .collect();
     let mut errors = Vec::new();
     for (key, definition) in document {
         let Some(id) = scalar_text(key).map(|id| id.trim().to_string()) else {
@@ -196,13 +205,15 @@ pub(super) fn with_workspace_roles(document: &Mapping) -> (Vec<Role>, Vec<String
                 continue;
             }
         };
-        match roles
-            .iter_mut()
-            .find(|known| known.id.eq_ignore_ascii_case(&id))
-        {
-            Some(known) if known.source == RoleSource::BuiltIn => *known = role,
-            Some(_) => errors.push(format!("role `{id}` is defined twice")),
-            None => roles.push(role),
+        match known.entry(id.to_ascii_lowercase()) {
+            Entry::Occupied(at) if roles[*at.get()].source == RoleSource::BuiltIn => {
+                roles[*at.get()] = role;
+            }
+            Entry::Occupied(_) => errors.push(format!("role `{id}` is defined twice")),
+            Entry::Vacant(at) => {
+                at.insert(roles.len());
+                roles.push(role);
+            }
         }
     }
     (roles, errors)
