@@ -2337,6 +2337,9 @@ enum LoginView {
     /// The host or a jump host is at another address than its stored
     /// password last went to (#93): asked before anything is sent.
     Moved(AddressChanges),
+    /// Its jump host or proxy is set but cannot be read (#620): nothing
+    /// connects, so no login is asked for. `reason` says which file.
+    Unreadable { reason: String },
 }
 
 /// How the host `id` logs in over `protocol`, or over its own protocol
@@ -2360,7 +2363,24 @@ fn host_login_now(
     id: HostId,
     protocol: Option<Protocol>,
 ) -> Result<LoginView, String> {
-    Ok(match profile_login(&shell, workspace, &id, protocol)? {
+    let guard = shell.workspace();
+    let login = {
+        let profiles = shell.profiles(workspace.among(guard.as_ref())?);
+        match protocol {
+            Some(protocol) => profiles.login_with(&id, protocol),
+            None => profiles.login(&id),
+        }
+    };
+    let login = match login {
+        Ok(login) => login,
+        Err(ProfileError::JumpChain(error)) if error.is_unreadable() => {
+            return Ok(LoginView::Unreadable {
+                reason: error.to_string(),
+            })
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(match login {
         HostLogin::Profile { profile, target } => LoginView::Profile {
             profile,
             username: target.username,
@@ -2466,18 +2486,6 @@ fn workspace_folder_approve(
     }
     let _ = app.emit(PROFILES_CHANGED_EVENT, ());
     Ok(())
-}
-
-fn profile_login(
-    shell: &Shell,
-    made_for: &MadeFor,
-    id: &HostId,
-    protocol: Option<Protocol>,
-) -> Result<HostLogin, String> {
-    with_profiles_of(shell, made_for, |profiles| match protocol {
-        Some(protocol) => profiles.login_with(id, protocol),
-        None => profiles.login(id),
-    })
 }
 
 /// Asks the credential profiles of the workspace `made_for` something, if

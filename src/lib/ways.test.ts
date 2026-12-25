@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { otherWays, ownWayBlocked, throughJumpHost } from "./ways";
+import {
+  otherWays,
+  ownWayBlocked,
+  throughJumpHost,
+  unreadableWay,
+} from "./ways";
 import type { EffectiveSettings } from "./workspace";
 import { rootAt } from "../test/workspace";
 
@@ -75,5 +80,45 @@ describe("which tabs name the host's jump host in their header", () => {
       }),
     ).toBe(false);
     expect(throughJumpHost({ kind: "local", shell: null })).toBe(false);
+  });
+});
+
+describe("a jump host or proxy that cannot be read (#620)", () => {
+  const reached = (protocol: string, fields: Partial<EffectiveSettings>) => ({
+    ...settings(protocol, 7001, "COM1"),
+    ...fields,
+  });
+  const site = { kind: "folder", path: "Site" } as const;
+  const blocked = (effective: EffectiveSettings) =>
+    otherWays(effective)
+      .filter((way) => way.blocked)
+      .map((way) => way.protocol);
+
+  it("closes every way in over the network, and says which file", () => {
+    for (const protocol of ["ssh", "telnet", "raw"]) {
+      const effective = reached(protocol, { unusable_jump_host: site });
+      expect(ownWayBlocked(effective)).toBe(
+        "Its jump host cannot be read from Site/_folder.yaml: put that file right first",
+      );
+      expect(blocked(effective)).not.toContain("serial");
+      expect(blocked(effective)).toHaveLength(protocol === "raw" ? 2 : 1);
+    }
+    const root = { kind: "folder", path: "" } as const;
+    expect(ownWayBlocked(reached("ssh", { unusable_proxy: root }))).toBe(
+      "Its proxy cannot be read from _folder.yaml: put that file right first",
+    );
+  });
+
+  it("leaves the serial console", () => {
+    const effective = reached("serial", { unusable_proxy: site });
+    expect(ownWayBlocked(effective)).toBeNull();
+    expect(blocked(effective)).toEqual(["ssh", "telnet"]);
+  });
+
+  it("does not ask for the host's own proxy behind a jump host", () => {
+    const jump_host = { value: "gw.yaml", origin: site };
+    const effective = reached("ssh", { jump_host, unusable_proxy: site });
+    expect(unreadableWay(effective)).toBeNull();
+    expect(ownWayBlocked(effective)).toBeNull();
   });
 });

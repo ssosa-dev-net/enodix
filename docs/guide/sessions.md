@@ -1431,7 +1431,9 @@ A proxy that fails says so, naming the proxy: it could not be reached or
 refused the connection, refused the login, asked for a login and none is
 set, could not reach the device (with the proxy's reason), or answered as
 no SOCKS5 or HTTP proxy does. A proxy that does not answer waits the
-host's **Connect timeout**, as a device would. HTTPS proxies (TLS to the
+host's **Connect timeout**, as a device would. A proxy or proxy command that
+is set but [cannot be read](inventory.md#problems-in-files) keeps the host
+from being connected to: it is never reached directly instead. HTTPS proxies (TLS to the
 proxy) are not supported yet.
 
 ### Proxy commands

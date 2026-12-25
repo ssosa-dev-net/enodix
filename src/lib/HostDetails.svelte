@@ -27,6 +27,7 @@
     jumpHostOf,
     otherWays as waysBesides,
     ownWayBlocked,
+    unreadableWay,
     PROTOCOL_NAMES,
   } from "./ways";
   import {
@@ -112,6 +113,7 @@
   // Behind a jump host, the jump host's own proxy carries the way (#127):
   // the host's own is said only when it is reached directly.
   const proxy = $derived(jumpHost ? null : proxyOf(effective.current));
+  const unreadable = $derived(unreadableWay(effective.current));
   const environment = $derived(effective.current?.environment?.value ?? null);
 
   const target = $derived({ kind: "hosts" as const, ids: [host.id] });
@@ -416,6 +418,11 @@
           class="via"
           data-details-proxy={proxy}
           title="Reached through this proxy">via proxy {proxy}</span
+        >
+      {/if}
+      {#if unreadable}
+        <span class="unreadable" data-details-unreadable={unreadable.what}
+          >{unreadable.what} cannot be read</span
         >
       {/if}
     </span>
@@ -781,6 +788,10 @@
     gap: var(--space-1-5);
     font-size: var(--text-xs);
     color: var(--muted);
+  }
+
+  .facts .unreadable {
+    color: var(--warning);
   }
 
   .facts .address {

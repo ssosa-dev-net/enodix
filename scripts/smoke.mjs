@@ -16764,6 +16764,47 @@ async function twoPreflights({ evaluate, screenshot, step }) {
     );
     await clickOn(`${dialog} [data-job=dismiss]`);
     await until("the job tab closed", async () => !(await exists(dialog)));
+
+    // A jump host that cannot be read (#620): the host is not offered to
+    // connect to, around it. A misspelt key is named as a problem.
+    writeFileSync(
+      join(folder, "_folder.yaml"),
+      "jump_host: [jobs-r1.yaml]\nenviroment: lab\n",
+    );
+    await until("the unreadable jump host and the misspelt key", async () => {
+      const view = await invokeShell(evaluate, "workspace_current");
+      const said = view.problems
+        .filter((each) => each.file === "TwoJobs/_folder.yaml")
+        .map((each) => each.message);
+      return (
+        said.some((message) => message.includes("`jump_host`")) &&
+        said.some((message) => message.includes("if `environment` was meant"))
+      );
+    });
+    await showSideView(evaluate, "hosts");
+    await expandFolder(
+      evaluate,
+      'nav button[data-item=folder][data-path="TwoJobs"]',
+    );
+    await until("the lab host's row", () =>
+      exists(`nav [data-host="${labHost}"]`),
+    );
+    await clickOn(`nav [data-host="${labHost}"]`);
+    await showDetails(evaluate);
+    await until("the jump host said to be unreadable", () =>
+      exists('.side [data-details-unreadable="jump host"]'),
+    );
+    if (
+      !(await evaluate(
+        `document.querySelector(".side [data-connect=default]").disabled`,
+      ))
+    ) {
+      fail("a host whose jump host cannot be read can be connected to");
+    }
+    await screenshot("unreadable-jump-host");
+    step(
+      "a host whose jump host cannot be read is not connected to, and a misspelt key is named",
+    );
   } finally {
     rmSync(folder, { recursive: true, force: true });
     if (savedSnippets === null) rmSync(snippetsFile, { force: true });

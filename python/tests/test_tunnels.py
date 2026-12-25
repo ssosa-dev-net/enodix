@@ -654,6 +654,31 @@ class ProxyTunnels(JumpHostsTest):
             enodix.endpoint(exported["proxied/t9.yaml"], 23)
         self.assertIn("through a proxy, and only SSH is tunnelled", str(refused.exception))
 
+    def test_a_host_whose_jump_host_or_proxy_cannot_be_read_is_never_reached_directly(self) -> None:
+        device = self.server.device_port
+        hosts = ["unread/r1.yaml", "unread/t1.yaml"]
+        self.workspace.write("unread/r1.yaml", f"address: 127.0.0.1\nport: {device}\ncredential_profile: lab\n")
+        self.workspace.write("unread/t1.yaml", "address: 127.0.0.1\nprotocol: telnet\n")
+        for bad, what in (("jump_host: [bastion.yaml]", "jump host"), ("proxy: 7", "proxy")):
+            self.workspace.write("unread/_folder.yaml", f"{bad}\n")
+            exported = {host["id"]: host for host in enodix.inventory(self.workspace.root, hosts=hosts)["hosts"]}
+            for tunnels in (True, False):
+                loader = EnodixInventory(str(self.workspace.root), hosts=hosts, tunnels=tunnels)
+                inventory = loader.load()
+                if loader.opened is not None:
+                    self.addCleanup(loader.opened.close)
+                for name in hosts:
+                    with self.subTest(bad=bad, tunnels=tunnels, host=name):
+                        reason = f"the {what} of {name} cannot be read from unread/_folder.yaml"
+                        self.assertIn(reason, self.cut_off(inventory.hosts[name]))
+                        with self.assertRaises(enodix.Unreachable) as refused:
+                            enodix.endpoint(exported[name], device, loader.opened)
+                        self.assertIn(reason, str(refused.exception))
+        # Put right, it is reached at its own address again.
+        self.workspace.write("unread/_folder.yaml", "description: lab\n")
+        inventory = EnodixInventory(str(self.workspace.root), hosts=hosts, tunnels=False).load()
+        self.assertEqual(inventory.hosts["unread/r1.yaml"].hostname, "127.0.0.1")
+
     def cut_off(self, host: Any) -> str:
         """Checks that the proxied ``host`` is never connected to directly
         (no address, no port, no login) and returns why it has no tunnel."""
