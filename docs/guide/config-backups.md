@@ -296,8 +296,9 @@ device. Look through the first masked file of each with care.
 | MikroTik RouterOS | the parameters that MikroTik lists as sensitive (`password=`, `secret=`, `passphrase=`, `private-key=`, `auth-key=`, `pin=` and more), the names under `/snmp community`. A line broken with `\` that holds a secret becomes one line |
 
 Not covered on them: a secret inside a RouterOS script (`source=`) unless it is
-written as `password=...`, and a FortiOS or PAN-OS value in clear text after a
-word this page does not name.
+written as `password=...`, a FortiOS or PAN-OS value in clear text after a word
+this page does not name, and the XML form of a PAN-OS configuration, where only
+hashes and values that start with `-AQ==` are masked.
 
 Any other platform you add is masked only where it uses the forms on this
 page. `secret_patterns` in its definition covers the rest.

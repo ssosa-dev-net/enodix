@@ -77,11 +77,12 @@ const NAMED: &str = "(?:password|passwd|passphrase|secret|pre-shared-key|psk|com
 /// The other names of a secret in RouterOS's `name=value`, from its list of
 /// menus with sensitive parameters. `public-key` and `static-transmit-key`
 /// are none.
-const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-9]+-)*(?:auth|enc|encryption|private|preshared|protection|md5)-key|static-key-\d)";
+const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-9]+-)*(?:auth|authentication|enc|encryption|private|preshared|protection|md5)-key|static-key-\d)";
 
 /// A value after `name=`: a word, or what is quoted, where `\"` does not end
-/// it. A quote with no end takes the rest of the line.
-const NAMED_VALUE: &str = r#"(?:"(?:[^"\\]|\\.)*(?:"\S*|\\?$)|'[^']*(?:'\S*|$)|\S+)"#;
+/// it, or, in a script that is itself quoted, what stands between two `\"`.
+/// A quote with no end takes the rest of the line.
+const NAMED_VALUE: &str = r#"(?:\\"(?:[^"\\]|\\[^"])*(?:\\?"\S*|\\?$)|"(?:[^"\\]|\\.)*(?:"\S*|\\?$)|'[^']*(?:'\S*|$)|\S+)"#;
 
 /// The words of [`TYPES`] that describe a secret (#489): FRR and IOS-XR
 /// `clear` and `password6`, FortiOS `ENC`, AOS-CX `ciphertext`, PAN-OS `key`.
@@ -207,10 +208,20 @@ pub struct Masked {
 struct Rule {
     pattern: Regex,
     only: fn(&str) -> bool,
+    after: After,
+}
+
+/// What a rule says about the rest of the line after its secret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    /// Only words known to follow a secret stay ([`tail`]).
+    Known,
     /// The secret is whole by its own form (a hash, a URL's password,
-    /// `name=value`), so what follows it says nothing about it. After any
-    /// other rule's secret, only known words stay ([`tail`]).
-    whole: bool,
+    /// `name=value`), so what follows it says nothing about it.
+    Any,
+    /// It is whole where the next setting (`name=value`) or nothing follows;
+    /// else as [`After::Known`].
+    Settings,
 }
 
 fn always(_: &str) -> bool {
@@ -259,7 +270,11 @@ fn names_its_community(line: &str) -> bool {
         .split_whitespace()
         .skip_while(|word| !word.eq_ignore_ascii_case("host"))
         .skip(2);
-    words.any(|word| word.eq_ignore_ascii_case("community")) && words.next().is_some()
+    words.any(|word| word.eq_ignore_ascii_case("community"))
+        // `version 2c community udp-port 162`: the community is `community`.
+        && words
+            .next()
+            .is_some_and(|word| !word.eq_ignore_ascii_case("udp-port"))
 }
 
 fn names_a_server(line: &str) -> bool {
@@ -389,13 +404,13 @@ fn rules() -> &'static [Rule] {
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
     RULES.get_or_init(|| {
         let (v, t, named) = (VALUE, TYPES, NAMED_VALUE);
-        let make = |pattern: String, only: fn(&str) -> bool, whole: bool| Rule {
+        let make = |pattern: String, only: fn(&str) -> bool, after: After| Rule {
             pattern: Regex::new(&pattern).expect("a masking rule is a valid pattern"),
             only,
-            whole,
+            after,
         };
-        let rule = |pattern, only| make(pattern, only, false);
-        let whole = |pattern| make(pattern, always, true);
+        let rule = |pattern, only| make(pattern, only, After::Known);
+        let whole = |pattern| make(pattern, always, After::Any);
         vec![
             // `name = value`, as a settings file has it: the rest of the
             // line. `name=value` (RouterOS `password=x`,
@@ -406,9 +421,11 @@ fn rules() -> &'static [Rule] {
             whole(format!(
                 r"(?i)((?:^|[\s,;?&(])[\w.-]*{NAMED}=)({named})"
             )),
-            whole(format!(
-                r"(?i)((?:^|\s)(?:[\w-]+\.)*{ROUTEROS_NAMED}=)({named})"
-            )),
+            make(
+                format!(r"(?i)((?:^|\s)(?:[\w-]+\.)*{ROUTEROS_NAMED}=)({named})"),
+                always,
+                After::Settings,
+            ),
             // What only the line's place tells (`mask/place.rs`): RouterOS
             // `/snmp community` `name=x`, FortiOS `set name "x"`, ZeroTier.
             whole(format!(
@@ -718,6 +735,11 @@ fn is_free_text(line: &str) -> bool {
                     "psk",
                     "cak",
                     "pwd",
+                    "auth",
+                    "phash",
+                    "://",
+                    "$",
+                    "-aq==",
                 ]
                 .iter()
                 .any(|word| lower.contains(word))
@@ -838,7 +860,7 @@ fn exempt(whole: &Whole, captures: &Captures) -> bool {
     if value == MASK && captures[1].ends_with('=') {
         return true;
     }
-    if is_a_setting_s_value(whole.text, captures) {
+    if is_a_setting_s_value(whole.text, captures, value) {
         return true;
     }
     let last = captures[1]
@@ -865,21 +887,25 @@ fn exempt(whole: &Whole, captures: &Captures) -> bool {
 /// Whether a rule's keyword is itself the value of a RouterOS setting
 /// (`auth-method=pre-shared-key peer=x`, `authentication-types=wpa2-psk
 /// name=x`): what follows it is the next setting.
-fn is_a_setting_s_value(text: &str, captures: &Captures) -> bool {
+fn is_a_setting_s_value(text: &str, captures: &Captures, next: &str) -> bool {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    };
     let start = captures.get(0).expect("a match").start();
     let word = text[..start]
         .rfind(char::is_whitespace)
         .map_or(&text[..start], |at| text[at..start].trim_start());
     !captures[0].starts_with(char::is_whitespace)
         && word.split_once('=').is_some_and(|(name, value)| {
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            is_name(name)
                 && value
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b','))
         })
+        && next.split_once('=').is_some_and(|(name, _)| is_name(name))
 }
 
 /// What a key chain's name may follow in place of a key.
@@ -936,7 +962,11 @@ fn mask_line(line: &str) -> (String, bool) {
                 return captures[0].to_string();
             }
             let after = captures.get(3).map_or("", |m| m.as_str());
-            if rule.whole {
+            let next = captures.get(0).map_or("", |all| &whole.text[all.end()..]);
+            let next = next.split_whitespace().next();
+            if rule.after == After::Any
+                || (rule.after == After::Settings && next.is_none_or(|word| word.contains('=')))
+            {
                 return format!("{}{MASK}{after}", &captures[1]);
             }
             let before = without_a_doubtful_type(&whole, captures);
@@ -1258,6 +1288,15 @@ fn pem_end() -> &'static Regex {
     PATTERN.get_or_init(|| Regex::new(r"-----END [A-Za-z0-9 ]+-----").expect("a valid pattern"))
 }
 
+/// From the first `-----BEGIN` to the last `-----END` of a text.
+fn pem_whole() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"(?s)(-----BEGIN [A-Za-z0-9 ]+-----).*(-----END [A-Za-z0-9 ]+-----)")
+            .expect("a valid pattern")
+    })
+}
+
 /// Whether `line` is nothing but hexadecimal groups: with `starts`, at
 /// least two of eight digits (an IOS certificate's line); else any.
 fn is_hex_line(line: &str, starts: bool) -> bool {
@@ -1324,8 +1363,9 @@ impl Output<'_> {
     }
 
     /// The lines of a RouterOS export that are one, broken with `\`: masked
-    /// as one, since a break may stand inside a secret. They stay as they
-    /// are when nothing in them is masked, and become one line otherwise.
+    /// as one, since a break may stand inside a secret, and one line from
+    /// then on. When nothing in them is masked so, each is masked by itself
+    /// (they may be another platform's).
     fn push_joined(&mut self, broken: &[&str]) {
         let mut joined = String::new();
         for (index, line) in broken.iter().enumerate() {
@@ -1338,10 +1378,15 @@ impl Output<'_> {
                 line
             });
         }
-        let (text, flagged) = self.mask(&joined);
+        // A key in a script's text is on this one line.
+        let without_keys = pem_whole()
+            .replace_all(&joined, format!("$1{MASK}$2"))
+            .into_owned();
+        let (text, flagged) = self.mask(&without_keys);
         if text == joined {
             for line in broken {
-                self.lines.push((*line).to_string());
+                let (line, cr) = split_cr(line);
+                self.push_masked(line, cr);
             }
         } else {
             let cr = split_cr(broken[broken.len() - 1]).1;
@@ -1448,6 +1493,16 @@ pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
             && split_cr(lines[index - 1]).0.ends_with('\\')
         {
             index += 1;
+        }
+        // A block that begins in one of them and ends after them is no part
+        // of a broken line: the pass over blocks takes it.
+        if let Some(begin) = (first..index).find(|at| pem_begin().is_match(lines[*at])) {
+            if !lines[begin..index]
+                .iter()
+                .any(|line| pem_end().is_match(line))
+            {
+                index = begin;
+            }
         }
         if index > first + 1 {
             out.push_joined(&lines[first..index]);

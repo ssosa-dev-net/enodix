@@ -1137,6 +1137,64 @@ fn lines_of_platforms_not_built_in_keep_what_is_no_secret() {
     }
 }
 
+/// What the review of #160 found the first version to leave.
+#[test]
+fn what_is_known_of_routeros_uncovers_no_other_secret() {
+    for (line, expected, reported) in [
+        (
+            "exec foo --mode=psk Pr0be",
+            "exec foo --mode=psk <masked>",
+            false,
+        ),
+        ("auth=password Pr0be", "auth=password <masked>", false),
+        ("private-key=my Pr0be", "private-key=<masked>", true),
+        (
+            "set url ftp://u:Pr0be@192.0.2.1/ comment hello",
+            "set url ftp://u:<masked>@192.0.2.1/ comment hello",
+            false,
+        ),
+        (
+            "set mgt-config users a phash $1$abc$Pr0be comment hello",
+            "set mgt-config users a phash <masked> comment hello",
+            false,
+        ),
+        (
+            "add source=\"/tool fetch password=\\\"my Pr0be pw\\\" mode=ftp\"",
+            "add source=\"/tool fetch password=<masked> mode=ftp\"",
+            false,
+        ),
+        (
+            "/snmp/community add name=Pr0be security=none",
+            "/snmp/community add name=<masked> security=none",
+            false,
+        ),
+        (
+            "/zerotier set zt1 identity=\"1:0:a:Pr0be\"",
+            "/zerotier set zt1 identity=<masked>",
+            false,
+        ),
+    ] {
+        hides(line, expected, reported);
+    }
+    // The community is named `community`.
+    let masked = mask_secrets("snmp-server host 10.0.0.1 version 2c community udp-port 162");
+    assert_eq!(
+        masked,
+        "snmp-server host 10.0.0.1 version 2c <masked> udp-port 162"
+    );
+    // Lines that only look broken by RouterOS.
+    hides(
+        "set foo\\\n    secret Pr0be\nadd x \\\n    description\\\n    password Pr0be\n",
+        "set foo\\\n    secret <masked>\nadd x \\\n    description\\\n    password <masked>\n",
+        false,
+    );
+    hides(
+        "/foo \\\n    -----BEGIN RSA PRIVATE KEY-----\nPr0beKey\n-----END RSA PRIVATE KEY-----\nend\n",
+        "/foo \\\n    -----BEGIN RSA PRIVATE KEY-----\n<masked>\n-----END RSA PRIVATE KEY-----\nend\n",
+        false,
+    );
+}
+
 /// Where only the lines above tell what a line holds.
 #[test]
 fn a_secret_is_known_by_where_its_line_stands() {

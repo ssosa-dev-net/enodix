@@ -33,12 +33,7 @@ impl Places {
             self.parents.pop();
         }
         if line.starts_with('/') && !line.contains('=') {
-            self.menu = line
-                .split(|c: char| c == '/' || c.is_whitespace())
-                .filter(|word| !word.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
+            self.menu = menu_of(line);
         }
         let before = self.before(indent, words);
         if !words.starts_with(['!', '#']) {
@@ -51,6 +46,14 @@ impl Places {
         let first = words.split_whitespace().next().unwrap_or("");
         let is = |word: &str| first.eq_ignore_ascii_case(word);
         if indent == 0 {
+            // `/snmp/community add name=x`, on one line.
+            let menu = menu_of(words.split(" add ").next().unwrap_or(""));
+            let menu = menu.split(" set ").next().unwrap_or("");
+            match menu {
+                "snmp community" => return COMMUNITY_NAME,
+                "zerotier" => return ZEROTIER,
+                _ => {}
+            }
             return match self.menu.as_str() {
                 "snmp community" if is("add") || is("set") => COMMUNITY_NAME,
                 "zerotier" if is("add") || is("set") => ZEROTIER,
@@ -86,6 +89,19 @@ impl Places {
             ""
         }
     }
+}
+
+/// The menu `line` names, `/snmp/community` as `snmp community`; nothing for
+/// a line that names none.
+fn menu_of(line: &str) -> String {
+    if !line.starts_with('/') {
+        return String::new();
+    }
+    line.split(|c: char| c == '/' || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 /// Whether `line` is one of a RouterOS export that goes on in the next one:
