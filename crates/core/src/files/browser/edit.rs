@@ -522,6 +522,7 @@ impl FileBrowsers {
                 error:
                     error @ (TransferError::OnlyInPlace { .. }
                     | TransferError::LinkInPlace { .. }
+                    | TransferError::NoCopyBehindLink { .. }
                     | TransferError::NoRoomForCopy { .. }),
                 ..
             } => Ok(SaveOutcome::DirectOnly {

@@ -361,7 +361,7 @@ pub(super) async fn files_send(
 }
 
 /// Sends the local file `local` to the device path `remote`, overwriting a
-/// file there in place if the device cannot rename (#168).
+/// file there in place: it failed with `inPlaceOnly` before (#168).
 #[tauri::command]
 pub(super) async fn files_send_in_place(
     files: State<'_, FileTabs>,

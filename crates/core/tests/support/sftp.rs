@@ -113,6 +113,9 @@ pub struct SftpQuirks {
     stat_without_type: AtomicBool,
     /// `realpath` only tidies the path up and follows no link (#594).
     realpath_keeps_links: AtomicBool,
+    /// No file is made in the folder of this name (#639): one that belongs
+    /// to somebody else.
+    closed_folder: Mutex<Option<String>>,
 }
 
 impl Default for SftpQuirks {
@@ -139,6 +142,7 @@ impl Default for SftpQuirks {
             change_after_stat: Mutex::new(None),
             stat_without_type: AtomicBool::new(false),
             realpath_keeps_links: AtomicBool::new(false),
+            closed_folder: Mutex::new(None),
         }
     }
 }
@@ -183,6 +187,12 @@ impl SftpQuirks {
     /// From now on `realpath` does not say where a link leads.
     pub fn realpath_keeps_links(&self) {
         self.realpath_keeps_links.store(true, Ordering::SeqCst);
+    }
+
+    /// No file is made in the folder called `name`; the files that are there
+    /// are written.
+    pub fn close_folder(&self, name: &str) {
+        *self.closed_folder.lock().unwrap() = Some(name.to_owned());
     }
 
     /// The file called `name` is changed to hold `contents` right after its
@@ -464,8 +474,11 @@ fn attributes(metadata: &fs::Metadata) -> FileAttributes {
         0o120000
     } else if file_type.is_dir() {
         0o040000
-    } else {
+    } else if file_type.is_file() {
         0o100000
+    } else {
+        // Nothing but a pipe is made by the tests.
+        0o010000
     };
     #[cfg(unix)]
     let permissions = {
@@ -789,6 +802,11 @@ impl russh_sftp::server::Handler for FolderServer {
         let path = self.local(&filename)?;
         if path.is_dir() {
             return Err(StatusCode::Failure.into());
+        }
+        let closed = self.quirks.closed_folder.lock().unwrap().clone();
+        let folder = path.parent().and_then(Path::file_name);
+        if closed.is_some_and(|name| folder == Some(name.as_ref())) && !path.exists() {
+            return Err(StatusCode::PermissionDenied.into());
         }
         let options: fs::OpenOptions = pflags.into();
         let file = options.open(path).map_err(|e| refusal(&e))?;

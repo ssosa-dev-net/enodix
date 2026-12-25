@@ -113,8 +113,9 @@ pub struct Transfer {
     pub local: PathBuf,
     pub remote: String,
     /// An upload may overwrite a file in place when the device cannot
-    /// rename (a failure part-way then leaves a partial file in the old
-    /// one's place). Without it such an upload to an existing file is
+    /// rename, or when the file is behind a link and can be replaced in no
+    /// other way (#639); a failure part-way then leaves a partial file in
+    /// the old one's place. Without it such an upload to an existing file is
     /// refused before it sends a byte.
     pub in_place: bool,
     /// The user chose to write over the file in place, whatever the device
@@ -286,8 +287,8 @@ impl Transfer {
         self
     }
 
-    /// Lets an upload overwrite in place a file on a device that cannot
-    /// rename.
+    /// Lets an upload overwrite a file in place where nothing else goes
+    /// ([`Transfer::in_place`]).
     pub fn in_place(mut self, allowed: bool) -> Self {
         self.in_place = allowed;
         self
@@ -442,8 +443,7 @@ pub enum Placed {
     /// devices cannot either. A failure may leave a partial file where the
     /// old one was.
     InPlace,
-    /// It was written through the link at its name, as the device does not
-    /// say where the link leads (#639).
+    /// It was written in place, through the link at its name (#639).
     InPlaceThroughLink,
     /// As `InPlace`, and the rename probe's empty file could not be
     /// removed: it is kept under this name.
@@ -466,7 +466,7 @@ impl Placed {
                     .into(),
             ),
             Self::InPlaceThroughLink => Some(
-                "the device does not say where the link at that name leads: the file behind it was written in place, so a failure would have left a partial file there"
+                "the file behind the link at that name was written in place, so a failure would have left a partial file there"
                     .into(),
             ),
             Self::InPlaceLeaving { name } => Some(format!(
@@ -531,6 +531,10 @@ pub enum Partial {
     /// connection was lost).
     #[error("a partial file remains on the device; it could not be removed ({reason})")]
     RemainsOnDevice { reason: String },
+    /// Written in place through a link that does not say where it leads
+    /// (#639): a remove would take the link away, not the file.
+    #[error("a partial file remains on the device, where the link at that name leads: it was not removed, as that would have removed the link")]
+    RemainsBehindLink,
     /// SCP cannot remove a file; some devices (IOS) remove it themselves.
     #[error("a partial file may remain on the device (SCP cannot remove it)")]
     MayRemainOnDevice,
@@ -613,6 +617,20 @@ pub enum TransferError {
     /// ([`Transfer::in_place`]). Nothing was sent or changed.
     #[error("{path} is a link, and the device does not say where it leads, so the file behind it could only be overwritten in place: a failure part-way would leave a partial file there. Nothing was sent and the file is as it was")]
     LinkInPlace { path: String },
+    /// The device lets this login make no file in the folder of the file a
+    /// link leads to (#639), so that file could only be overwritten in
+    /// place, which the transfer was not allowed to
+    /// ([`Transfer::in_place`]). Nothing was sent or changed.
+    #[error("{path} leads to {target}, and the device refused a new file beside that one ({reason}), so it could only be overwritten in place: a failure part-way would leave a partial file there. Nothing was sent and the file is as it was")]
+    NoCopyBehindLink {
+        path: String,
+        target: String,
+        reason: String,
+    },
+    /// What a link leads to is a device, a pipe or a socket (#639):
+    /// `/dev/null`, say, which nothing may take the place of.
+    #[error("{path} is a link to something that is not a file. Nothing was sent")]
+    LinkToNoFile { path: String },
     /// The same, and nothing is behind the link, or the device does not let
     /// it be looked at.
     #[error("{path} is a link, and what it leads to is not there or the device does not let it be looked at. Nothing was sent")]
@@ -1405,6 +1423,9 @@ pub(super) struct Claims {
     /// One check at a time, so that two uploads starting together do not
     /// both see the same free room.
     gate: tokio::sync::Mutex<()>,
+    /// Held while an upload is put in place: a link and the file it leads to
+    /// are two names of one file (#639), which for a moment is at neither.
+    placing: tokio::sync::Mutex<()>,
     list: Mutex<Vec<Claim>>,
 }
 
@@ -2349,7 +2370,9 @@ async fn run(
     // A link at an upload's name stays, and the file it leads to is
     // replaced (#639).
     let resolved = match &link.inner {
-        LinkInner::Sftp { sftp, .. } => Box::pin(through_link(link, sftp, transfer)).await,
+        LinkInner::Sftp { sftp, .. } => {
+            Box::pin(through_link(link, sftp, transfer, &progress)).await
+        }
         LinkInner::Scp(_) => Ok(None),
     };
     let named = transfer.remote.as_str();
@@ -2490,24 +2513,40 @@ async fn through_link(
     link: &Link,
     sftp: &Sftp,
     transfer: &Transfer,
+    progress: &Progress<'_>,
 ) -> Result<Option<Transfer>, TransferError> {
     let synchronised = matches!(transfer.expect, Some(Expected::Absent | Expected::File(_)));
     if transfer.direction == Direction::Download || synchronised {
         return Ok(None);
     }
+    // Under way from here, however long the device takes to answer.
+    let local = tokio::fs::metadata(&transfer.local).await;
+    progress.total(local.ok().map(|metadata| metadata.len()));
     let path = transfer.remote.clone();
+    let mut behind = device_step(sftp, link.behind_link(&path)).await?;
+    if matches!(behind, Behind::Unsaid | Behind::Nothing) {
+        // Another upload may have been putting that file in place.
+        let _alone = progress.claims.0.placing.lock().await;
+        behind = device_step(sftp, link.behind_link(&path)).await?;
+    }
     let mut through = transfer.clone();
-    match device_step(sftp, link.behind_link(&path)).await? {
+    match behind {
         Behind::NoLink => return Ok(None),
         Behind::File(target) => {
+            // The part of the file the link led to is no other file's.
+            if let Some(part) = &transfer.resume {
+                let beside = |part: &str| part.rfind(".part-").map(|at| part[..at].to_owned());
+                if beside(part) != beside(&remote_temp(&target, 0)) {
+                    return Err(TransferError::LinkMoved { path });
+                }
+            }
             through.remote = target;
             through.through = Some(Through::To(path));
         }
-        Behind::Unsaid if transfer.in_place || transfer.write_in_place => {
-            through.write_in_place = true;
+        Behind::Unsaid => {
+            through.write_in_place |= through.in_place;
             through.through = Some(Through::Itself);
         }
-        Behind::Unsaid => return Err(TransferError::LinkInPlace { path }),
         Behind::Nothing => return Err(TransferError::LinkToNothing { path }),
     }
     Ok(Some(through))
@@ -2932,9 +2971,6 @@ async fn device_renames(
     first: &str,
     temp: &str,
 ) -> Result<(bool, Option<String>), Box<(TransferError, Partial)>> {
-    if sftp.renames_known() {
-        return Ok((true, None));
-    }
     let left = |partial: Partial| match partial {
         Partial::RemainsOnDevice { .. } => Some(first.to_owned()),
         _ => None,
@@ -3011,6 +3047,16 @@ async fn place_upload(
         Ok(()) => Ok(Placed::Renamed),
         Err(_) => Ok(Placed::OldKept { name: aside }),
     }
+}
+
+/// Whether `mode` says that it is a device, a pipe or a socket.
+fn is_special(mode: Option<u32>) -> bool {
+    mode.is_some_and(|mode| {
+        matches!(
+            mode & 0o170_000,
+            0o010_000 | 0o020_000 | 0o060_000 | 0o140_000
+        )
+    })
 }
 
 /// Whether `remote` is a folder on the device, or a link to one (#524). A
@@ -3307,6 +3353,11 @@ async fn sftp_upload(
     cancel: watch::Receiver<bool>,
 ) -> Outcome {
     let (allow_in_place, always_in_place) = (options.in_place, options.write_in_place);
+    // The upload's own name, where it goes through a link.
+    let named = match &options.through {
+        Some(Through::To(name)) => name,
+        _ => remote,
+    };
     let failed = |error| Outcome::Failed {
         error,
         partial: Partial::Nothing,
@@ -3385,12 +3436,33 @@ async fn sftp_upload(
         Some(part) => part.clone(),
         None => free_remote_temp(sftp, remote).await,
     };
-    let old_mode = match device_step(sftp, sftp.attributes(remote)).await {
+    let there = {
+        // Behind a link another upload may be putting that file in place.
+        let _alone = match options.through {
+            Some(_) => Some(progress.claims.0.placing.lock().await),
+            None => None,
+        };
+        device_step(sftp, sftp.attributes(remote)).await
+    };
+    let old_mode = match there {
         // Nothing is sent to a folder's name, which it could not take (#524).
         Ok(there) if there.is_dir() => {
             return Outcome::Failed {
                 error: TransferError::FolderThere {
                     path: remote.to_owned(),
+                },
+                partial: match resumed {
+                    Some(part) => Partial::Kept { part },
+                    None => Partial::Nothing,
+                },
+            }
+        }
+        // Nor does anything take the place of `/dev/null` (#639). A device
+        // that does not say what is there is believed to hold a file.
+        Ok(there) if options.through.is_some() && is_special(there.permissions) => {
+            return Outcome::Failed {
+                error: TransferError::LinkToNoFile {
+                    path: named.to_owned(),
                 },
                 partial: match resumed {
                     Some(part) => Partial::Kept { part },
@@ -3409,12 +3481,26 @@ async fn sftp_upload(
             return Outcome::Failed { error, partial };
         }
     };
-    // Gone since it was looked at: put at the link's name, the copy would
-    // replace the link (#594).
-    if old_mode.is_none() && options.through == Some(Through::Itself) {
-        return failed(TransferError::LinkToNothing {
-            path: remote.to_owned(),
-        });
+    // Put at the link's name, a copy would replace the link (#594): the file
+    // behind it is written in place, and only one that is still there.
+    if options.through == Some(Through::Itself) {
+        let path = remote.to_owned();
+        let error = if old_mode.is_none() {
+            Some(TransferError::LinkToNothing { path })
+        } else if !always_in_place || resumed.is_some() {
+            Some(TransferError::LinkInPlace { path })
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Outcome::Failed {
+                error,
+                partial: match resumed {
+                    Some(part) => Partial::Kept { part },
+                    None => Partial::Nothing,
+                },
+            };
+        }
     }
     // Free room, asked where the device can tell (#167): before anything is
     // written, so the user can cancel or send anyway. A device that does
@@ -3464,8 +3550,32 @@ async fn sftp_upload(
             }
         }
         let first = free_remote_temp(sftp, remote).await;
-        match device_renames(sftp, &first, &temp).await {
+        // Asked again behind a link: its folder may take no new files.
+        let known = sftp.renames_known() && options.through.is_none();
+        let renames = match known {
+            true => Ok((true, None)),
+            false => device_renames(sftp, &first, &temp).await,
+        };
+        match renames {
             Ok((true, _)) => {}
+            Err(failure)
+                if options.through.is_some()
+                    && old_mode.is_some()
+                    && matches!(
+                        failure.0,
+                        TransferError::Device(FileError::PermissionDenied { .. })
+                    ) =>
+            {
+                if !allow_in_place {
+                    return failed(TransferError::NoCopyBehindLink {
+                        path: named.to_owned(),
+                        target: remote.to_owned(),
+                        reason: failure.0.to_string(),
+                    });
+                }
+                in_place = true;
+                temp = remote.to_owned();
+            }
             Ok((false, left)) if old_mode.is_some() && !allow_in_place => {
                 return Outcome::Failed {
                     error: TransferError::OnlyInPlace {
@@ -3487,6 +3597,10 @@ async fn sftp_upload(
     }
     // Written over the file itself, there is no later moment to look: the
     // checks above took time, and opening it empties it (#525).
+    let alone = match in_place {
+        true => Some(progress.claims.0.placing.lock().await),
+        false => None,
+    };
     if in_place {
         if let Err(error) = still_as_expected(link, sftp, options).await {
             return Outcome::Failed {
@@ -3527,6 +3641,7 @@ async fn sftp_upload(
             }
         },
     };
+    drop(alone);
     let mut hasher = Hasher::new();
     let written = std::sync::atomic::AtomicU64::new(0);
     let copying = async {
@@ -3572,11 +3687,18 @@ async fn sftp_upload(
         copied = while_connected(sftp, copying) => Some(copied),
     };
     let worth_keeping = had > 0 || written.load(Ordering::Acquire) > 0;
+    // Removing the link's name would remove the link.
+    let link_itself = in_place && options.through == Some(Through::Itself);
     let keep = can_keep && progress.keeping();
     let sent = match copied {
         None if keep && worth_keeping => {
             return Outcome::Cancelled {
                 partial: Partial::Kept { part: temp },
+            }
+        }
+        None if link_itself => {
+            return Outcome::Cancelled {
+                partial: Partial::RemainsBehindLink,
             }
         }
         None => return cancelled_upload(sftp, &temp).await,
@@ -3595,12 +3717,20 @@ async fn sftp_upload(
             };
             return Outcome::Failed {
                 error,
-                partial: leave_upload(sftp, keep && keeps, &temp, worth_keeping).await,
+                partial: match link_itself {
+                    true => Partial::RemainsBehindLink,
+                    false => leave_upload(sftp, keep && keeps, &temp, worth_keeping).await,
+                },
             };
         }
         Some(Ok(sent)) => sent,
     };
     let stat = async {
+        // Behind a link another upload may be putting that file in place.
+        let _alone = match link_itself {
+            true => Some(progress.claims.0.placing.lock().await),
+            false => None,
+        };
         sftp.stat(&temp)
             .await
             .map_err(|error| device_error(sftp, error))
@@ -3611,19 +3741,30 @@ async fn sftp_upload(
         stat = while_connected(sftp, stat) => Some(stat),
     };
     let size = match stat {
+        None if link_itself => {
+            return Outcome::Cancelled {
+                partial: Partial::RemainsBehindLink,
+            }
+        }
         None => return cancelled_upload(sftp, &temp).await,
         Some(Ok(entry)) => entry.size,
         Some(Err(error)) => {
             return Outcome::Failed {
                 error,
-                partial: remove_remote(sftp, &temp).await,
+                partial: match link_itself {
+                    true => Partial::RemainsBehindLink,
+                    false => remove_remote(sftp, &temp).await,
+                },
             }
         }
     };
     match size {
         Some(found) if found != sent => Outcome::Failed {
             error: TransferError::SizeOnDevice { sent, found },
-            partial: remove_remote(sftp, &temp).await,
+            partial: match link_itself {
+                true => Partial::RemainsBehindLink,
+                false => remove_remote(sftp, &temp).await,
+            },
         },
         found => {
             let hashes = hasher.finish();
@@ -3677,10 +3818,11 @@ async fn sftp_upload(
             let placed = if in_place {
                 Ok(match probe_left {
                     Some(name) => Placed::InPlaceLeaving { name },
-                    None if options.through == Some(Through::Itself) => Placed::InPlaceThroughLink,
+                    None if options.through.is_some() => Placed::InPlaceThroughLink,
                     None => Placed::InPlace,
                 })
             } else {
+                let _alone = progress.claims.0.placing.lock().await;
                 if let Err(error) = still_as_expected(link, sftp, options).await {
                     return Outcome::Failed {
                         error,

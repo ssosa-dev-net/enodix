@@ -419,8 +419,10 @@ direction, name, progress and speed.
   the same way; the hidden copy is then in that file's folder. A link whose
   file is gone gets it back where the link leads, if that folder is there. If
   the link is turned to something else during the upload, the upload fails and
-  replaces nothing. If the device does not say where the link leads, the
-  file behind it can only be written in place: the transfer fails before a
+  replaces nothing. A link to something that is not a file (`/dev/null`)
+  fails the upload before a byte is sent. If the device does not say where
+  the link leads, or its folder takes no new file from your login, the file
+  behind the link can only be written in place: the transfer fails before a
   byte is sent, the Files tab offers **Overwrite in place**, and a file job
   does it when its **overwrite** box is ticked. A device that passes a link
   off as a plain file has the link replaced, as nothing shows that it is one.

@@ -1055,7 +1055,7 @@ async fn a_link_the_device_does_not_follow_is_asked_about_and_kept() {
     match saved(false, true).await.unwrap() {
         SaveOutcome::Saved { note, .. } => {
             let note = note.expect("the direct write is said");
-            assert!(note.contains("where the link at that name leads"), "{note}");
+            assert!(note.contains("behind the link at that name"), "{note}");
         }
         other => panic!("expected a save, got {other:?}"),
     }
