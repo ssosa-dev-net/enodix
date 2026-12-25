@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, FixedOffset, Local};
@@ -360,7 +360,11 @@ async fn kept(
     target: &JobTarget,
     options: JobOptions,
 ) -> Ran {
-    let plan = lab.plan(target, &snippet("Check"));
+    // As the app plans it: the logins of jump hosts have their profiles.
+    let profiles =
+        Profiles::new(&lab.store, &lab.workspace).with_shared_jumps(&manager.shared_jumps());
+    let plan =
+        enodix_core::job::plan(&lab.workspace, &profiles, target, &snippet("Check")).unwrap();
     let mut recorder = runs.begin(&lab.id(), target, &plan).unwrap();
     let job = enodix_core::job::start(manager, plan, options).unwrap();
     let mut ran =
@@ -390,7 +394,10 @@ async fn a_schedule_is_held_after_a_refusal_until_something_is_done_about_it() {
         )
     };
     let plan = lab.plan(&site, &snippet("Check"));
-    assert_eq!(plan.login_profiles(), BTreeSet::from(["lab".to_string()]));
+    assert_eq!(
+        plan.login_profiles(),
+        BTreeMap::from([("lab".to_string(), true)])
+    );
     assert_eq!(held(&plan), []);
 
     // The first night: one host finds out.
@@ -400,6 +407,7 @@ async fn a_schedule_is_held_after_a_refusal_until_something_is_done_about_it() {
     let [ProfileLogin {
         profile,
         refused: Some(login),
+        ..
     }] = &ran.report.logins[..]
     else {
         panic!("{:?}", ran.report.logins);
@@ -467,7 +475,7 @@ async fn a_schedule_goes_on_once_the_job_was_let_in_by_hand() {
             &lab.id(),
             &site,
             &snippet("Check"),
-            &BTreeSet::from(["lab".to_string()]),
+            &BTreeMap::from([("lab".to_string(), true)]),
             |_| None,
         )
     };
@@ -500,7 +508,7 @@ fn held_next(lab: &Lab, runs: &RunStore, changed: Option<DateTime<FixedOffset>>)
         &lab.id(),
         &folder("Site"),
         &snippet("Check"),
-        &BTreeSet::from(["lab".to_string()]),
+        &BTreeMap::from([("lab".to_string(), true)]),
         |_| changed,
     )
 }
@@ -669,6 +677,87 @@ async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
     };
     assert_eq!(devices.iter().filter(got_it).count(), 2);
     assert_eq!(held_next(&lab, &runs, None).len(), 1);
+}
+
+/// The refusal may stand on the line of the prompt itself (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_the_prompts_own_line_goes_to_no_other_console() {
+    let (devices, lab) = consoles(5, b"\r\n", b"Access denied. Retry>").await;
+    lab.put(with_password(USERNAME, WRONG));
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(5),
+        ..JobOptions::default()
+    };
+    let ran = run_check(&support::manager(), &lab, options).await;
+    assert_eq!(outcome(&ran).1.len(), 4, "{:?}", ran.report.hosts);
+    let sent = |device: &&RawDevice| {
+        let received = device.received();
+        received
+            .windows(WRONG.len())
+            .any(|bytes| bytes == WRONG.as_bytes())
+    };
+    assert_eq!(devices.iter().filter(sent).count(), 1);
+}
+
+/// A device that ends the connection as there were too many failures has
+/// refused the password, and not only hung up on it (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_authentication_failures_are_a_refusal() {
+    // The request that asks which methods there are is the one allowed.
+    let device = TestSshServer::start_tuned(|config| config.max_auth_attempts = 1).await;
+    let lab = site(&device, 4);
+    lab.put(with_password(USERNAME, WRONG));
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let options = JobOptions::default();
+    let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+    one_refused_and_the_rest_not_tried(&ran);
+    let refused = ran.report.hosts.iter().find_map(|host| match &host.state {
+        HostState::Failed { reason } => Some(reason.as_str()),
+        _ => None,
+    });
+    let refused = refused.expect("one failed");
+    assert!(
+        refused.contains("Too many authentication attempts"),
+        "{refused}"
+    );
+    let held = held_next(&lab, &runs, None);
+    assert_eq!(held.len(), 1);
+    assert!(!held[0].unanswered);
+}
+
+/// The jump host in front of a device that refused the password accepts it in
+/// a later run, in which the device says nothing of it (#658).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_host_that_lets_in_lets_go_no_schedule_a_device_holds() {
+    let bastion = TestSshServer::start().await;
+    let device = TestSshServer::start_device("r1").await;
+    device.quirks().refuse_password_method();
+    let jump = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+        bastion.port()
+    );
+    let lab = Lab::new(&[
+        ("_snippets.yaml", "Check: echo ok\n".to_string()),
+        ("b1.yaml", jump),
+        ("Site/r1.yaml", host(&device, "frr", "jump_host: b1.yaml\n")),
+    ]);
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let options = JobOptions::default();
+    let ran = kept(&support::manager(), &lab, &runs, &site, options.clone()).await;
+    assert_eq!(outcome(&ran).0, ["r1"], "{:?}", ran.report.hosts);
+    let held = held_next(&lab, &runs, None);
+    assert_eq!(held.len(), 1);
+    assert!(held[0].by_device);
+
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
+    // Another start of the app: no connection to the jump host is open yet.
+    let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+    assert!(ran.report.logins[0].by_jump_host, "{:?}", ran.report.logins);
+    assert_eq!(held_next(&lab, &runs, None), held);
 }
 
 #[tokio::test(flavor = "multi_thread")]

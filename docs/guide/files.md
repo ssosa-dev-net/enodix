@@ -196,11 +196,13 @@ hidden files included, each with its size, time and permissions.
   run (the dialog says so too). A mirror does not depend on it, except for
   the warning about replacing a newer file.
 
-  **Failed uploads.** A file on the device whose upload failed its checksum
+  **Failed uploads.** A file on the device whose upload failed its checksum,
+  or was cut short while it was written over the old one in place,
   is never copied from the device, whatever its time says. A mirror up sends
   it again. Both ways does too, unless the file was written to on the device
   since: then, as in a mirror down or when there is no local file, it is
-  listed as left alone. Send it again, or delete it on the device. A file
+  listed as left alone. Send it again, or delete it on the device. Not known
+  is a file that was cut short behind a link the device does not resolve. A file
   whose upload is still being checked is left alone too, in every direction,
   and so is one whose check was cut short because the app closed: send it
   again yourself, or delete it.
@@ -431,11 +433,12 @@ direction, name, progress and speed.
   off as a plain file has the link replaced, as nothing shows that it is one.
   **Synchronise** leaves links alone.
 - A device that cannot rename at all (rare) can only overwrite a file in
-  place, and a failure part-way then leaves a partial file where the old
-  one was. The app finds this out before it sends a byte: the transfer
+  place, and a failure or a cancel part-way then leaves a partial file where
+  the old one was: the app does not remove it, and the transfer says so. The app finds this out before it sends a byte: the transfer
   fails at once saying so, and the Files tab offers **Overwrite in place**.
   A file job overwrites in place when its **overwrite** box is ticked, and
-  **Synchronise** only a file whose last upload failed its checksum. A new
+  **Synchronise** only a file whose last upload failed its checksum or was cut
+  short in place. A new
   file needs no choice: nothing is there to lose. Over SCP, which cannot
   rename either, an upload always writes to the file's own name, and says
   so; a download over SCP uses a `.part` file like the others.

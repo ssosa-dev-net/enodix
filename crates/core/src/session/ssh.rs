@@ -516,6 +516,10 @@ impl client::Handler for Client {
         &mut self,
         reason: client::DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
+        let refused = matches!(
+            &reason,
+            client::DisconnectReason::ReceivedDisconnect(info) if refuses_the_login(info)
+        );
         let (lost, result) = match reason {
             client::DisconnectReason::ReceivedDisconnect(info) => (
                 Lost::Closed {
@@ -546,12 +550,15 @@ impl client::Handler for Client {
         *self
             .ended
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(if hung_up {
-            Lost::Closed {
-                message: String::new(),
-            }
-        } else {
-            lost.clone()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Farewell {
+            why: if hung_up {
+                Lost::Closed {
+                    message: String::new(),
+                }
+            } else {
+                lost.clone()
+            },
+            refused,
         });
         if let Some(followed) = &self.followed {
             followed.ended.send_replace(Some(lost));
@@ -3570,7 +3577,7 @@ async fn log_in_with(
         login => (hop.username, login),
     };
     let mut identity = None;
-    let password = authenticate(
+    let logged_in = authenticate(
         &mut connection,
         username,
         login,
@@ -3578,8 +3585,18 @@ async fn log_in_with(
         &ended,
         &mut identity,
     )
-    .await
-    .map_err(|error| match error {
+    .await;
+    let ended_by_refusal = || {
+        let ended = ended.lock();
+        let ended = ended.unwrap_or_else(std::sync::PoisonError::into_inner);
+        ended.as_ref().is_some_and(|ended| ended.refused)
+    };
+    if logged_in.is_err() && ended_by_refusal() {
+        if let Some(pass) = &mut prompter.pass {
+            pass.refused_if_sent();
+        }
+    }
+    let password = logged_in.map_err(|error| match error {
         // A request that could not be sent or answered (#118).
         OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
         error => error,
@@ -3613,8 +3630,34 @@ async fn log_in_with(
     })
 }
 
-/// Why a connection ended, once it has (told by its handler).
-type EndedWhy = Arc<std::sync::Mutex<Option<Lost>>>;
+/// How a connection ended.
+struct Farewell {
+    why: Lost,
+    /// The device ended it as it takes no more logins ([`refuses_the_login`]).
+    refused: bool,
+}
+
+/// How a connection ended, once it has (told by its handler).
+type EndedWhy = Arc<std::sync::Mutex<Option<Farewell>>>;
+
+/// Whether the device ends the connection because the login was refused too
+/// often, and not for a reason that says nothing of it (#658): by RFC 4253's
+/// code for it, or in OpenSSH's words ("Too many authentication failures"),
+/// which come with the code of a protocol error. Some servers say "password"
+/// or "login" there.
+fn refuses_the_login(info: &client::RemoteDisconnectInfo) -> bool {
+    let said = info.message.to_lowercase();
+    matches!(
+        info.reason_code,
+        russh::Disconnect::NoMoreAuthMethodsAvailable
+    ) || said.contains("too many authentication")
+        || said.contains("authentication fail")
+        || (said.contains("too many")
+            && said.contains("fail")
+            && ["password", "login", "logon"]
+                .iter()
+                .any(|word| said.contains(word)))
+}
 
 /// What a connection that ended while the session logged in reports, by
 /// why it ended (if russh said).
@@ -3622,7 +3665,8 @@ fn ended_during_login(ended: &EndedWhy) -> OpenError {
     let ended = ended
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+        .as_ref()
+        .map(|ended| ended.why.clone());
     OpenError::EndedDuringLogin(match ended {
         Some(Lost::Broken(reason)) => format!("the connection broke during the login ({reason})"),
         Some(Lost::NotAnswering) => "the device stopped answering during the login".into(),
@@ -4055,5 +4099,48 @@ impl Connected {
             close(&connection, jumps).await;
             drop(cut);
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_end_of_a_connection_that_speaks_of_failed_logins_is_a_refusal() {
+        use russh::Disconnect;
+        for (reason_code, message, refuses) in [
+            (
+                Disconnect::ProtocolError,
+                "Too many authentication failures",
+                true,
+            ),
+            (
+                Disconnect::ProtocolError,
+                "Too many authentication failures for admin",
+                true,
+            ),
+            (
+                Disconnect::ProtocolError,
+                "Too many password failures for admin",
+                true,
+            ),
+            (
+                Disconnect::ByApplication,
+                "Too many failed login attempts",
+                true,
+            ),
+            (Disconnect::NoMoreAuthMethodsAvailable, "", true),
+            (Disconnect::ByApplication, "Too many login sessions", false),
+            (Disconnect::TooManyConnections, "Too many users", false),
+            (Disconnect::ByApplication, "session timed out", false),
+        ] {
+            let info = client::RemoteDisconnectInfo {
+                reason_code,
+                message: message.into(),
+                lang_tag: String::new(),
+            };
+            assert_eq!(refuses_the_login(&info), refuses, "{message:?}");
+        }
     }
 }

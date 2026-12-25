@@ -31,7 +31,9 @@ use sha2::{Digest, Sha256};
 
 use super::{listed_name, remote_name, BrowseError, BrowserId, FileBrowsers};
 use crate::files::sftp::{EntryKind, FileError, RemoteEntry};
-use crate::files::transfer::{Expected, Outcome, Status, Transfer, TransferError, TransferWatch};
+use crate::files::transfer::{
+    Expected, Outcome, Partial, Status, Transfer, TransferError, TransferWatch,
+};
 use crate::files::Protocol;
 
 /// The largest file the editor opens, in bytes.
@@ -205,6 +207,15 @@ pub enum EditError {
     Transfer(String),
     #[error("{0}")]
     Browse(#[from] BrowseError),
+}
+
+/// Why a save failed, with what is left of the file where that is no longer
+/// the old one (#659).
+fn not_saved(why: &str, partial: &Partial) -> String {
+    match partial {
+        Partial::RemainsInPlace | Partial::RemainsBehindLink => format!("{why}: {partial}"),
+        _ => why.to_owned(),
+    }
 }
 
 /// Reads `bytes` as text: `\n` between lines, and how it was written.
@@ -543,8 +554,13 @@ impl FileBrowsers {
                 error: TransferError::NotReadAgain { reason },
                 ..
             } => Ok(SaveOutcome::Unread { reason }),
-            Outcome::Failed { error, .. } => Err(EditError::Transfer(error.to_string())),
-            Outcome::Cancelled { .. } => Err(EditError::Transfer("the save was cancelled".into())),
+            Outcome::Failed { error, partial } => {
+                Err(EditError::Transfer(not_saved(&error.to_string(), &partial)))
+            }
+            Outcome::Cancelled { partial } => Err(EditError::Transfer(not_saved(
+                "the save was cancelled",
+                &partial,
+            ))),
         }
     }
 

@@ -1658,6 +1658,63 @@ async fn a_device_that_cannot_rename_overwrites_in_place_when_allowed_or_for_a_n
     assert_eq!(leftovers(&remote), 0);
 }
 
+/// Written over in place, the old file is gone: what came of the new one
+/// stays, as the guide says, and nothing is removed (#659).
+#[tokio::test]
+async fn an_overwrite_in_place_that_fails_or_is_cancelled_leaves_the_partial_file() {
+    let whole = content(8 * MIB);
+    // What fails it: a cancel, or a device that is full.
+    for (cancelled, renames) in [(true, true), (true, false), (false, true), (false, false)] {
+        for new_file in [false, true] {
+            let (server, remote) = sftp_server().await;
+            let target = remote.path().join("image.bin");
+            if !new_file {
+                fs::write(&target, b"the old image").unwrap();
+            } else if renames {
+                // That one is written beside its name.
+                continue;
+            }
+            let quirks = server.sftp_quirks();
+            if !renames {
+                quirks.refuse_rename();
+            }
+            match cancelled {
+                true => quirks.hold_from(2 * MIB as u64),
+                false => quirks.full_after(2 * MIB as u64),
+            }
+            let local = TempDir::new().unwrap();
+            let path = local_file(&local, "image.bin", &whole);
+            let transfers = engine(&server).await;
+            let upload = Transfer::upload(&path, "/image.bin").keep_part(true);
+            let upload = match renames {
+                true => upload.write_in_place(true),
+                false => upload.in_place(true),
+            };
+            let (id, mut watch) = transfers.add(HOST, upload);
+            if cancelled {
+                moving(&mut watch).await;
+                transfers.cancel(id);
+                quirks.release();
+            }
+            let result = outcome(watch).await;
+            let case = format!("cancelled {cancelled}, renames {renames}, new {new_file}");
+            let (Outcome::Cancelled { partial } | Outcome::Failed { partial, .. }) = &result else {
+                panic!("{case}: {result:?}")
+            };
+            if new_file {
+                assert_eq!(partial, &Partial::RemovedFromDevice, "{case}");
+                assert!(!target.exists(), "{case}");
+                continue;
+            }
+            assert_eq!(partial, &Partial::RemainsInPlace, "{case}");
+            let left = fs::read(&target).unwrap();
+            assert!(left.len() < whole.len(), "{case}: {}", left.len());
+            assert_ne!(left, b"the old image", "{case}");
+            assert_eq!(leftovers(&remote), 0, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_probe_file_that_cannot_be_removed_is_named_in_the_outcome() {
     // A device that neither renames nor lets this login delete.

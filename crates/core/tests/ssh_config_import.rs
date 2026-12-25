@@ -306,6 +306,36 @@ fn thousands_of_names_on_one_host_line_are_read_at_once() {
     assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
+/// With a `Host` block for each host, every block was looked at for every
+/// name (#655). The first value of a keyword wins, whichever kind of block
+/// has it.
+#[test]
+fn thousands_of_host_blocks_are_read_at_once() {
+    let (_temp, _root, ws) = workspace();
+    let mut config = String::from("Host R7\n    Port 2007\nHost r?\n    Port 2222\n");
+    for name in 0..10_000 {
+        config.push_str(&format!(
+            "Host r{name}\n    HostName 10.0.0.1\n    Port 23\n"
+        ));
+    }
+    config.push_str("Host * !r9999\n    Port 24\n    ServerAliveInterval 7\n");
+    let started = Instant::now();
+    let preview = import(&config, "Empty").preview(&ws).unwrap();
+    let took = started.elapsed();
+    assert_eq!(preview.hosts.len(), 10_000);
+    let settings = |name: &str| {
+        let mut hosts = preview.hosts.iter();
+        let host = hosts.find(|host| host.name.eq_ignore_ascii_case(name));
+        let settings = &host.unwrap().host.as_ref().unwrap().settings;
+        (settings.port, settings.keepalive.is_some())
+    };
+    assert_eq!(settings("r7"), (Some(2007), true));
+    assert_eq!(settings("r8"), (Some(2222), true));
+    assert_eq!(settings("r80"), (Some(23), true));
+    assert_eq!(settings("r9999"), (Some(23), false));
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
 #[test]
 fn a_proxyjump_that_cannot_be_a_jump_host_is_reported_and_the_host_imported() {
     let (_temp, _root, mut ws) = workspace();

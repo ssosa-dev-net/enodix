@@ -459,8 +459,8 @@ These stay, whatever their age:
 - In a workspace that is not the open one, the newest run of each thing that
   was run on each target: the app does not know which jobs are saved there.
   The same goes while the open workspace's `_jobs.yaml` has an error.
-- A run in which a password was refused, until a later run logs in with that
-  credential profile: a [schedule](#schedules) is held by it.
+- A run in which a password was refused, until a device (or, where a jump host
+  refused it, a jump host) accepts it in a later run: a [schedule](#schedules) is held by it.
 - A run that is still going, and one whose description cannot be read.
 
 A run keeps the name of the saved job it was started from. The newest run that
@@ -559,12 +559,15 @@ How the app runs it:
   cannot see that change.
 - The same goes when two devices took the password in the last run and hung
   up or said nothing, and none accepted it: many devices do that with a wrong
-  password. An outage that breaks off the logins of two devices holds the
+  password. A device that ends the connection saying "too many authentication
+  failures" has refused it. An outage that breaks off the logins of two devices holds the
   schedule too: run the job yourself once it is over. One device alone holds
   nothing, as it may have trouble of its own, so a schedule for a single
-  device that hangs up on a wrong password sends it in each run. A jump host
-  that accepted the password in that run does not count here: it says nothing
-  of the devices behind it.
+  device that hangs up on a wrong password sends it in each run.
+- A jump host that accepts the password, in that run or in a later one, does
+  not let the schedule go on when it was a device that refused the password or
+  did not answer: it says nothing of the devices behind it. Where only the jump
+  host still uses that profile, it does.
 - Schedules are kept on this computer, in the app's data folder, by the
   workspace's id: never in the workspace, so a colleague's copy of it
   never runs anything on their computer.

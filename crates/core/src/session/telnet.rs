@@ -504,13 +504,19 @@ pub(super) async fn run(
             reason = jumps.why_ended().await.unwrap_or(reason);
         }
     }
-    files.end(&reason, &mut telnet, &to_device, link);
+    let cancelled = files.end(&reason, &mut telnet, &to_device, link);
 
     // Closing from this side lets queued input go out first, then ends the
     // connection; otherwise it is gone already.
     drop(to_device);
     if reason == CloseReason::ClosedLocally {
-        let _ = tokio::time::timeout(CLOSE_FLUSH, &mut writing).await;
+        // A connection dropped with something of the device's unread, or
+        // still to come, is reset, and the cancel of a transfer may be lost
+        // with it (#659): it is read on until the device closes too.
+        let hear_out =
+            async { while cancelled && matches!(reader.read(&mut buffer).await, Ok(1..)) {} };
+        let _ =
+            tokio::time::timeout(CLOSE_FLUSH, async { tokio::join!(&mut writing, hear_out) }).await;
     }
     writing.abort();
     // Disconnects the jump hosts, after the device.

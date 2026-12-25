@@ -2,15 +2,21 @@
 //! the known hosts ([`KnownHosts::failed_uploads`]), so that every Files
 //! tab, job and copy of the app that reaches a device sees them.
 //!
+//! So is one that was cut short where it was written over the old file in
+//! place (#659), as nothing there is a good copy either.
+//!
 //! Only a file at its own name is noted, first as being checked and then, if
 //! it is not what was sent, as failed. An SFTP upload checked under its
 //! temporary name is removed when it is not what was sent, and needs none.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::transfer::{Link, LinkInner, TransferError};
 use crate::known_hosts::{FailedUpload, KnownHosts, Sent};
 use crate::session::SshTarget;
+
+/// How long a transfer that failed waits for the device to say what it left.
+const LEFT_WAIT: Duration = Duration::from_secs(2);
 
 /// A device, as the known hosts name it.
 #[derive(Clone)]
@@ -141,8 +147,9 @@ impl Link {
                 size,
                 modified,
                 checking: true,
+                cut_short: false,
             }),
-            failed_before: unknown || before.as_ref().is_some_and(|note| !note.checking),
+            failed_before: unknown || before.as_ref().is_some_and(FailedUpload::failed_its_check),
             noted: before.is_some(),
         };
         if at_its_name {
@@ -179,6 +186,36 @@ impl Link {
             Err(_) if began.noted => Ok(()),
             saved => saved,
         }
+    }
+
+    /// The upload to `path`, written over the old file in place, was cut
+    /// short: what is there now is noted. Without an answer from the device,
+    /// the note says nothing of its size that would fit it.
+    pub(super) async fn note_cut_short(&self, path: &str) {
+        let until = tokio::time::Instant::now() + LEFT_WAIT;
+        let named = tokio::time::timeout_at(until, self.noted_path(path)).await;
+        let named = named.ok().and_then(Result::ok);
+        let there = tokio::time::timeout_at(until, self.stat(path)).await;
+        let there = there.ok().and_then(Result::ok).flatten();
+        let path = named.unwrap_or_else(|| path.to_owned());
+        let note = async {
+            // A file whose check failed before is known by that still.
+            let failed = self.failed_uploads().await.is_ok_and(|notes| {
+                let of_it = |note: &FailedUpload| note.path == path && note.failed_its_check();
+                notes.iter().any(of_it)
+            });
+            let sent = Sent {
+                path: path.clone(),
+                size: there.as_ref().and_then(|entry| entry.size).unwrap_or(0),
+                modified: there.and_then(|entry| entry.modified.and_then(seconds)),
+                checking: false,
+                cut_short: !failed,
+            };
+            self.note_upload(Some(sent)).await
+        };
+        // Another copy of the app may be saving: it is written once that is
+        // done, and the transfer does not wait for it.
+        let _ = tokio::time::timeout(LEFT_WAIT, note).await;
     }
 
     async fn note_upload(&self, sent: Option<Sent>) -> Result<(), String> {

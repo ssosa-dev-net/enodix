@@ -120,6 +120,7 @@ pub(crate) fn known_hosts(data: &[u8], folder: &Path) {
         size: 1,
         modified: None,
         checking: false,
+        cut_short: false,
     };
     hosts.note_failed_upload(device.0, port, sent).unwrap();
     let noted = hosts.failed_uploads(device.0, port).unwrap();

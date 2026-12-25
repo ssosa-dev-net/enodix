@@ -570,6 +570,50 @@ impl Direct {
 const FAILED: &str = "last upload failed its checksum";
 const CHECKING: &str = "is still being checked";
 
+/// #659: an upload over the file in place that is cut short leaves a part of
+/// it there, with the newer time. Synchronise never brings that back, and
+/// sends the file again.
+#[tokio::test]
+async fn synchronise_never_copies_back_a_file_cut_short_in_place() {
+    let whole = vec![b'n'; 3 * 1024 * 1024];
+    let device = Direct::new(Answer::Correct(Format::Coreutils), &whole).await;
+    fs::write(device.there(), b"the old one").unwrap();
+    device.server.sftp_quirks().full_after(1024 * 1024);
+    match last(device.send().1).await {
+        TransferState::Failed { partial, .. } => {
+            assert!(partial.contains("under the file's own name"), "{partial}")
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    let left = fs::metadata(device.there()).unwrap().len();
+    assert!(left < whole.len() as u64, "{left}");
+    device.left_alone(SyncMode::Down, "was cut short").await;
+    device.sent_again(SyncMode::Up).await;
+    device.sent_again(SyncMode::Both).await;
+
+    device.server.sftp_quirks().full_after(u64::MAX);
+    let plan = device.plan(SyncMode::Both).await;
+    assert_eq!(device.run(plan).await, (1, Vec::new()));
+    assert_eq!(fs::read(device.there()).unwrap(), whole);
+    assert_eq!(device.plan(SyncMode::Both).await.same, 1);
+
+    // Cut short once more: one that arrives whole settles it, also where the
+    // device gives no checksum.
+    device.server.sftp_quirks().full_after(1024 * 1024);
+    assert!(matches!(
+        last(device.send().1).await,
+        TransferState::Failed { .. }
+    ));
+    device.sent_again(SyncMode::Both).await;
+    device.server.sftp_quirks().full_after(u64::MAX);
+    device.answer(Answer::NoChecksum);
+    assert!(matches!(
+        last(device.send().1).await,
+        TransferState::Done { .. }
+    ));
+    assert_eq!(device.plan(SyncMode::Down).await.skipped_count, 0);
+}
+
 /// #522: while the device works out the checksum of a file that has its name
 /// already, nobody knows whether it is good: Synchronise leaves it alone, in
 /// every direction and from a plan made before.
@@ -691,7 +735,8 @@ async fn a_damaged_file_stays_known_until_it_is_sent_again_and_checked() {
     assert!(matches!(last(watch).await, TransferState::Failed { .. }));
     let left = fs::metadata(device.there()).unwrap().len();
     assert!(left < 600_000, "{left} bytes there");
-    device.left_alone(SyncMode::Both, FAILED).await;
+    // What is left is the app's own upload, cut short (#659).
+    device.sent_again(SyncMode::Both).await;
     device.left_alone(SyncMode::Down, FAILED).await;
     device.sent_again(SyncMode::Up).await;
 

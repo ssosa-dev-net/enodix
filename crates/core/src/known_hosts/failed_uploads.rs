@@ -1,6 +1,6 @@
 //! The uploads that failed their check on the device (#522), per host and
 //! port: files that are on a device under their own name but did not arrive
-//! as they were sent. Until such a file is sent again or found to be right,
+//! as they were sent, or only in part (#659). Until such a file is sent again or found to be right,
 //! nothing may take it for a good copy: a synchronisation never copies it
 //! back, and a file job never counts it as already there. A file at its own
 //! name whose check is still under way is noted too
@@ -41,15 +41,27 @@ pub(crate) struct FailedUpload {
     /// app.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) checking: bool,
+    /// It was cut short where it was written over the old file, and no upload
+    /// before it failed its check: once one arrives whole, all is well (#659).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) cut_short: bool,
 }
 
 impl FailedUpload {
+    /// Whether the device had another checksum for it than the one sent.
+    pub(crate) fn failed_its_check(&self) -> bool {
+        !self.checking && !self.cut_short
+    }
+
     /// Why a synchronisation leaves the file alone.
     pub(crate) fn why_left_alone(&self) -> &'static str {
         if self.checking {
             "its upload is still being checked on the device, or its check was cut short, so the \
              device's file may be damaged: it is not copied; compare again when the check is over, \
              or send the file again"
+        } else if self.cut_short {
+            "its last upload was cut short, so the device's file may be only a part of it: it is \
+             not copied from the device; send it again, or delete it there"
         } else {
             "its last upload failed its checksum, so the device's file may be damaged: it is not \
              copied from the device; send it again, or delete it there"
@@ -64,6 +76,7 @@ pub(crate) struct Sent {
     pub size: u64,
     pub modified: Option<u64>,
     pub checking: bool,
+    pub cut_short: bool,
 }
 
 fn entry(line: &str) -> Option<FailedUpload> {
@@ -101,6 +114,7 @@ impl KnownHosts {
             size: sent.size,
             modified: sent.modified,
             checking: sent.checking,
+            cut_short: sent.cut_short,
         };
         let line = serde_json::to_string(&upload).expect("a note is plain JSON");
         self.failed().change(|lines| {
@@ -152,6 +166,7 @@ mod tests {
                 size,
                 modified,
                 checking,
+                cut_short: false,
             };
             known().note_failed_upload(host, port, sent).unwrap();
         };
