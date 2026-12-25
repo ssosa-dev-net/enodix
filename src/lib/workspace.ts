@@ -909,8 +909,17 @@ export interface Relocated<T> extends Edited<T> {
 export type FolderDeleted =
   | { kind: "deleted"; workspace: WorkspaceView }
   /** Nothing was deleted; `holds` says what is in it ("12 files, 8 of them
-   * hosts that could not be read"). */
-  | { kind: "needsConfirmation"; files: number; holds: string };
+   * hosts that could not be read"), as `contents` counts it. */
+  | { kind: "needsConfirmation"; contents: FolderContents; holds: string };
+
+/** What a folder holds, as the question before its delete said. */
+export interface FolderContents {
+  files: number;
+  hosts: number;
+  unreadHosts: number;
+  /** Which files these are, for the core to compare. */
+  seen: number;
+}
 
 /** Asks the user for a folder (titled `title`); null if they cancel. */
 export async function pickWorkspaceFolder(
@@ -1112,8 +1121,16 @@ export function openLogFolder(
   return invoke("logs_open_folder", { workspace, id });
 }
 
-/** Why the core refused to save over an entry of a workspace-wide file: it is
- * not as the form was shown it any more (#521). */
+/** Whether both name the same entry, as the core tells: ignoring blanks
+ * around them, case and Unicode form. */
+export function sameName(a: string, b: string): boolean {
+  const plain = (name: string) => name.trim().normalize("NFC").toLowerCase();
+  return plain(a) === plain(b);
+}
+
+/** Why the core refused to save over or delete an entry of a workspace-wide
+ * file, or a folder's description: it is not as it was shown here any more
+ * (#521, #596). */
 export class ChangedOnDisk {
   constructor(
     readonly why: string,
@@ -1132,7 +1149,7 @@ export class ChangedOnDisk {
  * the same edit is made once they may go, or fails with nothing saved (#533).
  * It fails too if the workspace changed meanwhile (a git pull) or another was
  * opened: the edit holds what the window showed before that. A save over an
- * entry that changed on disk fails with `ChangedOnDisk`.
+ * entry that changed on disk, or its delete, fails with `ChangedOnDisk`.
  */
 async function editing<T>(
   command: string,
@@ -1192,52 +1209,67 @@ export function moveFolder(
 }
 
 /**
- * Deletes a folder. Unless `withContents`, a folder holding any file but
- * folder settings is not deleted, and the answer says what it holds (#516).
+ * Deletes a folder, as it was `shown`. One holding any file but folder
+ * settings is not deleted, and the answer says what it holds (#516), unless
+ * the user confirmed just that (`confirmed`).
  */
 export function deleteFolder(
   workspace: WorkspaceRoot,
-  path: string,
-  withContents: boolean,
+  shown: Folder,
+  confirmed: FolderContents | null,
 ) {
   return editing<FolderDeleted>("folder_delete", {
     workspace,
-    path,
-    deletion: withContents ? "withContents" : "ifEmpty",
+    shown,
+    deletion: confirmed === null ? "ifEmpty" : { withContents: confirmed },
   });
 }
 
+/** Saves a folder's description over `shown`, the one shown before. */
 export function setFolderDescription(
   workspace: WorkspaceRoot,
   path: string,
+  shown: string | null,
   description: string,
 ) {
   return editing<Edited<null>>("folder_set_description", {
     workspace,
     path,
+    shown,
     description: description.trim() === "" ? null : description,
   });
 }
 
-/** Saves the settings a folder sets for everything below it. */
+/** Saves the settings a folder sets for everything below it, made from
+ * `shown`: only those that differ are written. */
 export function saveFolderSettings(
   workspace: WorkspaceRoot,
   path: string,
+  shown: Settings,
   settings: Settings,
 ) {
   return editing<Edited<null>>("folder_save_settings", {
     workspace,
     path,
+    shown,
     settings,
   });
 }
 
+/** Adds and removes a folder's tags: what differs between `shown` and
+ * `tags`. */
 export function setFolderTags(
   workspace: WorkspaceRoot,
   path: string,
+  shown: string[],
   tags: string[],
 ) {
-  return editing<Edited<null>>("folder_set_tags", { workspace, path, tags });
+  return editing<Edited<null>>("folder_set_tags", {
+    workspace,
+    path,
+    shown,
+    tags,
+  });
 }
 
 /** The settings that apply to a host or folder, with their origins. */
@@ -1793,8 +1825,8 @@ export function moveHost(workspace: WorkspaceRoot, id: string, folder: string) {
   return editing<Relocated<string>>("host_move", { workspace, id, folder });
 }
 
-export function deleteHost(workspace: WorkspaceRoot, id: string) {
-  return editing<Edited<null>>("host_delete", { workspace, id });
+export function deleteHost(workspace: WorkspaceRoot, shown: Host) {
+  return editing<Edited<null>>("host_delete", { workspace, shown });
 }
 
 // --- Several hosts at once (#147; see `enodix_core::workspace::bulk`) ---
@@ -1887,8 +1919,8 @@ export function moveHosts(
   });
 }
 
-export function deleteHosts(workspace: WorkspaceRoot, ids: string[]) {
-  return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, ids });
+export function deleteHosts(workspace: WorkspaceRoot, shown: Host[]) {
+  return editing<Edited<HostsDeleted>>("hosts_delete", { workspace, shown });
 }
 
 /** Saves a host's fields (not its name or place: see rename and move) over
@@ -1924,13 +1956,18 @@ export function exportHostsTo(
   return invoke<HostsSaved>("hosts_export", { workspace, filter, path });
 }
 
-/** Saves a filter, replacing the one of the same name. */
-export function saveFilter(workspace: WorkspaceRoot, filter: SavedFilter) {
-  return editing<Edited<null>>("filter_save", { workspace, filter });
+/** Saves a filter in place of `shown`, the one listed before, or as a new
+ * one. */
+export function saveFilter(
+  workspace: WorkspaceRoot,
+  shown: SavedFilter | null,
+  filter: SavedFilter,
+) {
+  return editing<Edited<null>>("filter_save", { workspace, shown, filter });
 }
 
-export function deleteFilter(workspace: WorkspaceRoot, name: string) {
-  return editing<Edited<null>>("filter_delete", { workspace, name });
+export function deleteFilter(workspace: WorkspaceRoot, shown: SavedFilter) {
+  return editing<Edited<null>>("filter_delete", { workspace, shown });
 }
 
 /** What to highlight in each line, by the open workspace's rules. */
@@ -1958,8 +1995,11 @@ export function saveHighlightRule(
 }
 
 /** Deletes a workspace rule, or a built-in rule's changes. */
-export function deleteHighlightRule(workspace: WorkspaceRoot, name: string) {
-  return editing<Edited<null>>("highlight_rule_delete", { workspace, name });
+export function deleteHighlightRule(
+  workspace: WorkspaceRoot,
+  shown: HighlightRule,
+) {
+  return editing<Edited<null>>("highlight_rule_delete", { workspace, shown });
 }
 
 /**
@@ -1993,8 +2033,11 @@ export function savePlatform(
 }
 
 /** Deletes a workspace platform definition, or resets a built-in one. */
-export function deletePlatform(workspace: WorkspaceRoot, name: string) {
-  return editing<Edited<null>>("platform_delete", { workspace, name });
+export function deletePlatform(
+  workspace: WorkspaceRoot,
+  shown: PlatformDefinition,
+) {
+  return editing<Edited<null>>("platform_delete", { workspace, shown });
 }
 
 /** The snippets with every word of `query` in their name, group or text. */
@@ -2016,31 +2059,31 @@ export function saveSnippet(
   });
 }
 
-export function deleteSnippet(workspace: WorkspaceRoot, name: string) {
-  return editing<Edited<null>>("snippet_delete", { workspace, name });
+export function deleteSnippet(workspace: WorkspaceRoot, shown: Snippet) {
+  return editing<Edited<null>>("snippet_delete", { workspace, shown });
 }
 
 /**
- * Saves a job in place of the one called `previous`, or as a new one. The
+ * Saves a job in place of `shown`, the one listed before, or as a new one. The
  * result: what a rename did to the job's schedules (#329), if anything.
  */
 export function saveJob(
   workspace: WorkspaceRoot,
-  previous: string | null,
+  shown: SavedJob | null,
   job: SavedJob,
 ) {
   return editing<Edited<string | null>>("saved_job_save", {
     workspace,
-    previous,
+    shown,
     job,
   });
 }
 
 /** Deletes a saved job; the result: its schedules removed too (#329). */
-export function deleteJob(workspace: WorkspaceRoot, name: string) {
+export function deleteJob(workspace: WorkspaceRoot, shown: SavedJob) {
   return editing<Edited<string | null>>("saved_job_delete", {
     workspace,
-    name,
+    shown,
   });
 }
 

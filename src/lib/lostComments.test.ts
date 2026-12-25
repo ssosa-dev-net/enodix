@@ -27,6 +27,8 @@ const LOST: LostComments[] = [
   { file: "_snippets.yaml", comments: ["# ask Kim before using this"] },
 ];
 
+const listed = (name: string) => ({ name, group: null, text: `show ${name}` });
+
 const ASKED_AT = { root: WS, revision: 7 };
 
 let shell: FakeShell;
@@ -70,7 +72,7 @@ function show(lost: LostComments[]) {
 
 test("the edit is made again once the user lets the comments go", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet(WS, "vlan");
+  const deleted = deleteSnippet(WS, listed("vlan"));
   await vi.waitFor(() => expect(lostComments.current?.lost).toEqual(LOST));
   expect(shell.called("snippet_delete")).toHaveLength(1);
 
@@ -92,7 +94,7 @@ test("the edit is made again once the user lets the comments go", async () => {
 
 test("an edit refused after the yes is not made another time", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet(WS, "vlan");
+  const deleted = deleteSnippet(WS, listed("vlan"));
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
   shell.answer("snippet_delete", () => {
     throw "the workspace changed while you were asked, so nothing was saved";
@@ -107,7 +109,7 @@ test("an edit refused after the yes is not made another time", async () => {
 
 test("without a yes nothing is saved, and the edit says why", async () => {
   refuses(LOST);
-  const deleted = deleteSnippet(WS, "vlan");
+  const deleted = deleteSnippet(WS, listed("vlan"));
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
 
   lostComments.current!.answer(false);
@@ -128,7 +130,9 @@ test("a reason that says nothing was saved is not told twice", () => {
 
 test("a workspace left takes the questions that wait along too", async () => {
   refuses(LOST);
-  const edits = ["vlan", "version"].map((name) => deleteSnippet(WS, name));
+  const edits = ["vlan", "version"].map((name) =>
+    deleteSnippet(WS, listed(name)),
+  );
   const saved = Promise.allSettled(edits);
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
 
@@ -142,7 +146,7 @@ test("a workspace left takes the questions that wait along too", async () => {
   expect(shell.called("comments_let_go")).toEqual([]);
 
   // The workspace opened asks its own.
-  const asked = deleteSnippet(rootAt("C:/other"), "vlan");
+  const asked = deleteSnippet(rootAt("C:/other"), listed("vlan"));
   await vi.waitFor(() => expect(lostComments.current).not.toBeNull());
   lostComments.current!.answer(true);
   await asked;
@@ -209,7 +213,7 @@ test("an edit refused for another reason asks nothing", async () => {
     throw "cannot write Branch/_folder.yaml: access is denied";
   });
 
-  await expect(setFolderDescription(WS, "Branch", "x")).rejects.toBe(
+  await expect(setFolderDescription(WS, "Branch", null, "x")).rejects.toBe(
     "cannot write Branch/_folder.yaml: access is denied",
   );
   expect(lostComments.current).toBeNull();

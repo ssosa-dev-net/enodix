@@ -87,10 +87,10 @@ use enodix_core::template::Variables;
 use enodix_core::update::{InstallKind, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::{
     checked_forwards, folder_kind, workspace_id_at, ConnectPlan, EditError, EffectiveSettings,
-    EntryNow, ExpandError, FilterView, Folder, FolderDeletion, FolderKind, ForwardSetting, Host,
-    HostButton, HostFailure, HostId, HostMove, HostSelection, HostWebLink, HostsDeleted,
-    LostComments, MadeFor, Moved, NotItsWorkspace, Problem, Protocol, ResolvedHost, Role,
-    SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings,
+    EntryNow, ExpandError, FilterView, Folder, FolderContents, FolderDeletion, FolderKind,
+    ForwardSetting, Host, HostButton, HostFailure, HostId, HostMove, HostSelection, HostWebLink,
+    HostsDeleted, LostComments, MadeFor, Moved, NotItsWorkspace, Problem, Protocol, ResolvedHost,
+    Role, SavedFilter, SavedJob, SearchResults, SettingEdit, SettingPlan, SettingWritten, Settings,
     Snippet, Unavailable, WatchOptions, Workspace, WorkspaceWatcher, WORKSPACE_FILE,
 };
 use serde::{Deserialize, Serialize};
@@ -1458,9 +1458,10 @@ enum FolderDeleted {
         workspace: Box<WorkspaceView>,
     },
     /// Nothing was deleted: the folder holds files and the user must
-    /// confirm. `holds` says which, in words.
+    /// confirm. `holds` says which, in words; the delete that follows gives
+    /// `contents` back, as what the user confirmed.
     NeedsConfirmation {
-        files: usize,
+        contents: FolderContents,
         holds: String,
     },
 }
@@ -1612,15 +1613,16 @@ fn folder_move(
     })
 }
 
+/// Deletes the folder `shown`, as the window shows it.
 #[tauri::command]
 fn folder_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    path: String,
+    shown: Folder,
     deletion: FolderDeletion,
 ) -> Result<FolderDeleted, Refused> {
     match edit(&shell, &workspace, |workspace| {
-        match workspace.delete_folder(&path, deletion) {
+        match workspace.delete_folder(&shown, deletion) {
             Err(EditError::FolderNotEmpty { contents, .. }) => Ok(Some(contents)),
             other => other.map(|()| None),
         }
@@ -1629,7 +1631,7 @@ fn folder_delete(
             result: Some(contents),
             ..
         } => Ok(FolderDeleted::NeedsConfirmation {
-            files: contents.files,
+            contents,
             holds: contents.to_string(),
         }),
         Edited {
@@ -1646,37 +1648,37 @@ fn folder_set_description(
     shell: State<'_, Shell>,
     workspace: MadeFor,
     path: String,
+    shown: Option<String>,
     description: Option<String>,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.set_folder_description(&path, description.as_deref())
+        workspace.set_folder_description(&path, shown.as_deref(), description.as_deref())
     })
 }
 
-/// Saves the settings a folder sets for everything below it.
+/// Saves the settings a folder sets for everything below it, made from
+/// `shown`, those the window showed.
 #[tauri::command]
 fn folder_save_settings(
     shell: State<'_, Shell>,
     workspace: MadeFor,
     path: String,
+    shown: Settings,
     settings: Settings,
 ) -> Result<Edited<()>, Refused> {
     let below = |workspace: &Workspace| hosts_below(workspace, &path);
     // The folder's profile is chosen only when this save changes it: a
     // save of another setting re-stamps nothing, even for a host that
     // inherits it since an outside edit not yet shown.
-    let chosen = |workspace: &Workspace| {
-        let now = workspace
-            .folder(&path)
-            .and_then(|folder| folder.settings.credential_profile.clone());
+    let chosen = |_: &Workspace| {
         let written = settings.credential_profile.clone()?;
-        let same = now
-            .as_deref()
-            .is_some_and(|now| enodix_core::credentials::same_profile_name(now, &written));
+        let was = shown.credential_profile.as_deref();
+        let same =
+            was.is_some_and(|was| enodix_core::credentials::same_profile_name(was, &written));
         (!same).then_some(written)
     };
     edit_choosing_profiles(&shell, &workspace, below, chosen, |workspace| {
-        workspace.write_folder_settings(&path, &settings)
+        workspace.save_folder_settings(&path, &shown, &settings)
     })
 }
 
@@ -1685,10 +1687,11 @@ fn folder_set_tags(
     shell: State<'_, Shell>,
     workspace: MadeFor,
     path: String,
+    shown: Vec<String>,
     tags: Vec<String>,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.set_folder_tags(&path, &tags)
+        workspace.set_folder_tags(&path, &shown, &tags)
     })
 }
 
@@ -2549,14 +2552,17 @@ fn hosts_export(
     })?
 }
 
+/// Saves a filter in place of `shown`, the filter as the window shows it, or
+/// as a new one.
 #[tauri::command]
 fn filter_save(
     shell: State<'_, Shell>,
     workspace: MadeFor,
+    shown: Option<SavedFilter>,
     filter: SavedFilter,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.save_filter(&filter)
+        workspace.save_filter(shown.as_ref(), &filter)
     })
 }
 
@@ -2564,10 +2570,10 @@ fn filter_save(
 fn filter_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    name: String,
+    shown: SavedFilter,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.delete_filter(&name)
+        workspace.delete_filter(&shown)
     })
 }
 
@@ -2612,10 +2618,10 @@ fn highlight_rule_save(
 fn highlight_rule_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    name: String,
+    shown: HighlightRule,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.delete_highlight_rule(&name)
+        workspace.delete_highlight_rule(&shown)
     })
 }
 
@@ -2644,10 +2650,10 @@ fn platform_save(
 fn platform_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    name: String,
+    shown: PlatformDefinition,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.delete_platform(&name)
+        workspace.delete_platform(&shown)
     })
 }
 
@@ -2690,10 +2696,10 @@ fn snippet_save(
 fn snippet_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    name: String,
+    shown: Snippet,
 ) -> Result<Edited<()>, Refused> {
     edit(&shell, &workspace, |workspace| {
-        workspace.delete_snippet(&name)
+        workspace.delete_snippet(&shown)
     })
 }
 
@@ -2895,9 +2901,11 @@ fn host_move(
 fn host_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    id: HostId,
+    shown: Host,
 ) -> Result<Edited<()>, Refused> {
-    edit(&shell, &workspace, |workspace| workspace.delete_host(&id))
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_host(&shown)
+    })
 }
 
 /// What connecting to each host of a selection or a folder comes to: the
@@ -2960,14 +2968,16 @@ fn hosts_move(
     })
 }
 
-/// Deletes the files of the hosts `ids` (#147).
+/// Deletes the files of the hosts `shown`, as the window shows them (#147).
 #[tauri::command]
 fn hosts_delete(
     shell: State<'_, Shell>,
     workspace: MadeFor,
-    ids: Vec<HostId>,
+    shown: Vec<Host>,
 ) -> Result<Edited<HostsDeleted>, Refused> {
-    edit(&shell, &workspace, |workspace| workspace.delete_hosts(&ids))
+    edit(&shell, &workspace, |workspace| {
+        workspace.delete_hosts(&shown)
+    })
 }
 
 /// Saves a host from a quick connection (#132): what it used, never a
@@ -3702,6 +3712,8 @@ async fn job_plan(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    // The saved job it is a run of, planned again with other answers (#602).
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     off_app(app, move |app| {
         job_plan_now(
@@ -3712,11 +3724,13 @@ async fn job_plan(
             target,
             step,
             settings,
+            saved_job,
         )
     })
     .await?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn job_plan_now(
     shell: State<'_, Shell>,
     plans: State<'_, JobPlans>,
@@ -3725,6 +3739,7 @@ fn job_plan_now(
     target: JobTarget,
     step: JobStep,
     settings: Option<JobSettings>,
+    saved_job: Option<String>,
 ) -> Result<ShownPlan, String> {
     keep_plan(
         &shell,
@@ -3735,6 +3750,7 @@ fn job_plan_now(
         |workspace, profiles| {
             job::plan(workspace, profiles, &target, &step)
                 .and_then(|plan| plan.with_settings(&settings.unwrap_or_default()))
+                .map(|plan| plan.of_saved_job(workspace, saved_job.as_deref()))
                 .map_err(|error| error.to_string())
         },
     )
@@ -3810,15 +3826,15 @@ fn job_run_again_now(
     })
 }
 
-/// Saves a job under a name in the workspace's jobs file, in place of the
-/// one called `previous` (a rename or a change), or as a new one. A rename
+/// Saves a job under a name in the workspace's jobs file, in place of
+/// `shown`, the job as the window shows it, or as a new one. A rename
 /// takes the job's schedules in this folder along (#329), off the main
 /// thread; the result says so, or why it could not.
 #[tauri::command]
 async fn saved_job_save(
     app: AppHandle,
     workspace: MadeFor,
-    previous: Option<String>,
+    shown: Option<SavedJob>,
     job: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
@@ -3826,7 +3842,7 @@ async fn saved_job_save(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
             &workspace,
-            previous,
+            shown,
             job,
         )
     })
@@ -3837,18 +3853,16 @@ fn saved_job_save_now(
     shell: &Shell,
     schedules: &schedules::Schedules,
     workspace: &MadeFor,
-    previous: Option<String>,
+    shown: Option<SavedJob>,
     job: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
     let open = schedules::open_workspace(shell, workspace).ok();
     let edited = edit(shell, workspace, |workspace| {
-        workspace.save_job(previous.as_deref(), &job)
+        workspace.save_job(shown.as_ref(), &job)
     })?;
-    let result = previous
-        .filter(|previous| *previous != job.name)
-        .and_then(|previous| {
-            schedules::job_renamed(schedules, open.as_ref(), &previous, &job.name)
-        });
+    let result = shown
+        .filter(|shown| shown.name != job.name)
+        .and_then(|shown| schedules::job_renamed(schedules, open.as_ref(), &shown.name, &job.name));
     Ok(Edited {
         workspace: edited.workspace,
         result,
@@ -3862,21 +3876,21 @@ fn saved_job_secret_answers(step: JobStep) -> Vec<String> {
     enodix_core::workspace::secret_answers(&step)
 }
 
-/// Deletes the saved job `name` from the workspace's jobs file, and its
+/// Deletes the saved job `shown`, as the window shows it, from the workspace's jobs file, and its
 /// schedules in this folder (#329), off the main thread; the result says
 /// so, or why they could not go.
 #[tauri::command]
 async fn saved_job_delete(
     app: AppHandle,
     workspace: MadeFor,
-    name: String,
+    shown: SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
     off_app(app, move |app| {
         saved_job_delete_now(
             &app.state::<Shell>(),
             &app.state::<schedules::Schedules>(),
             &workspace,
-            &name,
+            &shown,
         )
     })
     .await?
@@ -3886,13 +3900,13 @@ fn saved_job_delete_now(
     shell: &Shell,
     schedules: &schedules::Schedules,
     workspace: &MadeFor,
-    name: &str,
+    shown: &SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
     let open = schedules::open_workspace(shell, workspace).ok();
-    let edited = edit(shell, workspace, |workspace| workspace.delete_job(name))?;
+    let edited = edit(shell, workspace, |workspace| workspace.delete_job(shown))?;
     Ok(Edited {
         workspace: edited.workspace,
-        result: schedules::job_deleted(schedules, open.as_ref(), name),
+        result: schedules::job_deleted(schedules, open.as_ref(), &shown.name),
     })
 }
 
@@ -4137,38 +4151,70 @@ struct RunsView {
     #[serde(flatten)]
     list: RunList,
     running: Vec<String>,
+    /// As of before they were read ([`RunStore::mark`]).
+    mark: String,
 }
 
 /// The open workspace's kept runs, newest first (none without an id).
 #[tauri::command]
-fn job_runs(shell: State<'_, Shell>, runs: State<'_, Runs>) -> Result<RunsView, String> {
+async fn job_runs(app: AppHandle) -> Result<RunsView, String> {
+    // Off the window's thread: read again every few seconds while a
+    // schedule's run goes on (#602).
+    off_app(app, move |app| {
+        job_runs_now(&app.state::<Shell>(), &app.state::<Runs>())
+    })
+    .await?
+}
+
+/// The id of the open workspace, if it has one.
+fn open_workspace_id(shell: &Shell) -> Result<Option<String>, String> {
     let guard = shell.workspace();
     let workspace = guard.as_ref().ok_or("no workspace is open")?;
-    let Some(id) = workspace.id() else {
+    Ok(workspace.id().map(str::to_string))
+}
+
+fn job_runs_now(shell: &Shell, runs: &Runs) -> Result<RunsView, String> {
+    let Some(id) = open_workspace_id(shell)? else {
         return Ok(RunsView {
             list: RunList {
                 runs: Vec::new(),
                 damaged: Vec::new(),
             },
             running: Vec::new(),
+            mark: String::new(),
         });
     };
     Ok(RunsView {
-        list: runs.0.list(id).map_err(|error| error.to_string())?,
-        running: runs.0.running(id),
+        mark: runs.0.mark(&id).map_err(|error| error.to_string())?,
+        list: runs.0.list(&id).map_err(|error| error.to_string())?,
+        running: runs.0.running(&id),
     })
+}
+
+/// The mark of the open workspace's kept runs as they are now (#602): once it
+/// is not the one the runs were listed with, another program (a schedule's)
+/// added one, or one it keeps went on or ended.
+#[tauri::command]
+async fn job_runs_mark(app: AppHandle) -> Result<String, String> {
+    off_app(app, move |app| {
+        open_workspace_id(&app.state::<Shell>())?.map_or(Ok(String::new()), |id| {
+            let runs = app.state::<Runs>();
+            runs.0.mark(&id).map_err(|error| error.to_string())
+        })
+    })
+    .await?
 }
 
 /// What was done on `day` (`YYYY-MM-DD`; none: today) from this computer,
 /// newest first: job runs, snippet steps and confirmed pastes (#153).
 #[tauri::command]
-fn activity_day(
-    activity: State<'_, ActivityLog>,
-    day: Option<String>,
-) -> Result<Vec<ActivityEntry>, String> {
-    activity
-        .day(&day.unwrap_or_else(ActivityLog::today))
-        .map_err(|error| error.to_string())
+async fn activity_day(app: AppHandle, day: Option<String>) -> Result<Vec<ActivityEntry>, String> {
+    off_app(app, move |app| {
+        app.state::<ActivityLog>()
+            .day(&day.unwrap_or_else(ActivityLog::today))
+            .map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// The preview last made of a "Fill in from devices" run: applying it
@@ -8603,6 +8649,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             schedules::schedule_remove,
             schedules::schedule_move_here,
             job_runs,
+            job_runs_mark,
             activity_day,
             job_run,
             job_run_output,

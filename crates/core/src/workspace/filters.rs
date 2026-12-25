@@ -344,25 +344,54 @@ pub(super) fn clean(filter: &SavedFilter) -> Result<SavedFilter, String> {
     })
 }
 
-/// Writes `filter` into the filters file's `document`: in place of the
-/// filter of the same name (ignoring case), else after the others.
-pub(super) fn upsert(document: &mut Mapping, filter: &SavedFilter) {
+/// Writes `filter` into the filters file's `document`: in place of the entry
+/// called `previous`, else after the others. Refused (with the name) when
+/// another entry has its name.
+pub(super) fn write(
+    document: &mut Mapping,
+    previous: Option<&str>,
+    filter: &SavedFilter,
+) -> Result<(), String> {
+    // An entry of that name that is not the one replaced (one defined badly,
+    // so not loaded) is never written over.
+    let taken = document.keys().any(|key| {
+        same_name(key, &filter.name) && previous.is_none_or(|previous| !same_name(key, previous))
+    });
+    if taken {
+        return Err(filter.name.clone());
+    }
     let name = Value::from(filter.name.as_str());
     let definition = to_value(filter);
-    if !document.keys().any(|key| same_name(key, &filter.name)) {
+    let Some(previous) =
+        previous.filter(|previous| document.keys().any(|key| same_name(key, previous)))
+    else {
         document.insert(name, definition);
-        return;
-    }
+        return Ok(());
+    };
     *document = std::mem::take(document)
         .into_iter()
         .map(|(key, value)| {
-            if same_name(&key, &filter.name) {
+            if same_name(&key, previous) {
                 (name.clone(), definition.clone())
             } else {
                 (key, value)
             }
         })
         .collect();
+    Ok(())
+}
+
+/// The filter called `name` in the filters file's `document`, as [`load`]
+/// lists it; `Err` if its entry cannot be read as one.
+pub(super) fn find(document: &Mapping, name: &str) -> Result<Option<SavedFilter>, ()> {
+    let filter = load(document)
+        .0
+        .into_iter()
+        .find(|filter| names::same_trimmed_name(&filter.name, name));
+    match filter {
+        None if document.keys().any(|key| same_name(key, name)) => Err(()),
+        found => Ok(found),
+    }
 }
 
 /// Removes the filter called `name` (ignoring case) from the filters

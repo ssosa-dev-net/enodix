@@ -431,7 +431,8 @@ struct Body {
     /// The vault's id (none in a vault written before #98: one is made at
     /// its next save).
     vault: Option<String>,
-    /// How many times the vault was saved (0 before #98).
+    /// How many times the vault was saved (0 before #98), without what was
+    /// moved into an older file unasked ([`Vault::change_unasked`]).
     generation: u64,
     /// The file this was read from, if it is still that one as long as it
     /// looks the same ([`Seen::settled`]).
@@ -955,10 +956,9 @@ impl Vault {
         let newer = fresh.generation > held.generation;
         if accepted || fresh.generation >= held.generation {
             Self::adopt(&mut held, fresh);
-        } else {
-            // Looked at: not read again until it is another one.
-            held.seen = fresh.seen;
         }
+        // An older one is read again each time: the user may take it as the
+        // current one in another copy, which changes only the record (#591).
         newer
     }
 
@@ -1063,14 +1063,45 @@ impl Vault {
         Ok(result)
     }
 
+    /// [`change_under`](Self::change_under) for a change that the user did
+    /// not ask for. If the file is older than the one last saved here it stays
+    /// so (#591): neither its counter nor the record changes, as only a change
+    /// of the user's takes such a file as the current one.
+    fn change_unasked(
+        &self,
+        lock: &WriteLock,
+        edit: impl FnOnce(&mut Body),
+    ) -> Result<(), StoreError> {
+        let mut fresh = self.reread_to_change(lock)?;
+        edit(&mut fresh);
+        let newer = |record: Record| record.generation > fresh.generation;
+        if self.recorded_here().is_some_and(newer) {
+            // The file it was read from is replaced, as by a save.
+            fresh.seen = None;
+            self.put_in_place(lock, fresh, Self::write_file)
+        } else {
+            self.save(lock, fresh)
+        }
+    }
+
     /// Writes `fresh`, the file's contents with a change made to them, and
     /// holds them from now on.
     fn save(&self, lock: &WriteLock, mut fresh: Body) -> Result<(), StoreError> {
+        fresh.advance();
+        self.put_in_place(lock, fresh, Self::write)
+    }
+
+    /// Writes `fresh` with `write`, and holds it from now on.
+    fn put_in_place(
+        &self,
+        lock: &WriteLock,
+        mut fresh: Body,
+        write: fn(&Self, &WriteLock, &Body) -> Result<(), VaultError>,
+    ) -> Result<(), StoreError> {
         if !fresh.moved.is_empty() && !self.is_turning_on() {
             fresh.moved = Names::default();
         }
-        fresh.advance();
-        self.write(lock, &fresh).map_err(store_error)?;
+        write(self, lock, &fresh).map_err(store_error)?;
         let mut held = self.body();
         if !self.is_closed() {
             Self::adopt(&mut held, fresh);
@@ -1203,8 +1234,19 @@ impl Vault {
         undecided
     }
 
-    /// Seals `body` and replaces the file with it. Only under the lock.
-    fn write(&self, _lock: &WriteLock, body: &Body) -> Result<(), VaultError> {
+    /// Seals `body` and replaces the file with it, which the record then says
+    /// is the one last saved. Only under the lock.
+    fn write(&self, lock: &WriteLock, body: &Body) -> Result<(), VaultError> {
+        self.write_file(lock, body)?;
+        if let Some(record) = &self.record {
+            let vault = body.vault.as_deref().unwrap_or_default();
+            record_save(record, vault, body.generation);
+        }
+        Ok(())
+    }
+
+    /// [`write`](Self::write) without the record.
+    fn write_file(&self, _lock: &WriteLock, body: &Body) -> Result<(), VaultError> {
         let contents = Wiping(body.contents());
         let vault = body.vault.as_deref().unwrap_or_default();
         let plain = super::encoded_exactly(&PlainOut {
@@ -1259,11 +1301,7 @@ impl Vault {
                 present(&self.path),
             )));
         }
-        write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))?;
-        if let Some(record) = &self.record {
-            record_save(record, vault, body.generation);
-        }
-        Ok(())
+        write_atomically(&self.path, &file).map_err(|error| VaultError::Io(error.to_string()))
     }
 
     /// This vault's record, if it has one here.
@@ -2854,7 +2892,7 @@ impl ActiveStore {
         let lock = lock.map_err(store_error)?;
         vault.note(|record| record.compared = Compared::leaving(to_choose));
         if !lacking.0.is_empty() {
-            vault.change_under(&lock, |body| body.take_lacking(&lacking.0))?;
+            vault.change_unasked(&lock, |body| body.take_lacking(&lacking.0))?;
         }
         Self::take_out(keychain, &settled.0)?;
         vault.note(|record| record.turning_on = false);

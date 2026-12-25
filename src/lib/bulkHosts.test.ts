@@ -556,7 +556,7 @@ describe("deleting several hosts", () => {
     expect(await dialog()!.onconfirm({})).toBeNull();
     expect(shell.called("hosts_delete")[0].args).toEqual({
       workspace: "C:/ws",
-      ids,
+      shown: TREE.folders.flatMap((each) => each.hosts),
     });
     expect(inventory.several).toEqual([]);
     expect(inventory.editError).toBeNull();
@@ -580,13 +580,15 @@ describe("deleting several hosts", () => {
 });
 
 describe("deleting a folder (#516)", () => {
+  const contents = { files: 12, hosts: 8, unreadHosts: 8, seen: 5 };
+
   test("asks when the core says there are files in it, and says which", async () => {
     shell.answer("folder_delete", ({ deletion }) =>
-      deletion === "withContents"
+      deletion !== "ifEmpty"
         ? { kind: "deleted", workspace: view(TREE, 2) }
         : {
             kind: "needsConfirmation",
-            files: 12,
+            contents,
             holds: "12 files, 8 of them hosts that could not be read",
           },
     );
@@ -603,14 +605,50 @@ describe("deleting a folder (#516)", () => {
     expect(request.danger).toBe(true);
     // Only asked about so far.
     expect(shell.called("folder_delete").map((call) => call.args)).toEqual([
-      { workspace: "C:/ws", path: "Paris", deletion: "ifEmpty" },
+      { workspace: "C:/ws", shown: TREE.folders[1], deletion: "ifEmpty" },
     ]);
 
     expect(await request.onconfirm({})).toBeNull();
     expect(shell.called("folder_delete")[1].args).toEqual({
       workspace: "C:/ws",
-      path: "Paris",
-      deletion: "withContents",
+      shown: TREE.folders[1],
+      deletion: { withContents: contents },
+    });
+  });
+
+  test("asks again when a pull put more files in it since the question (#596)", async () => {
+    let files = 1;
+    shell.answer("folder_delete", ({ deletion }) => {
+      const { withContents } = deletion as {
+        withContents?: { files: number };
+      };
+      return withContents?.files === files
+        ? { kind: "deleted", workspace: view(TREE, 2) }
+        : {
+            kind: "needsConfirmation",
+            contents: { files, hosts: files, unreadHosts: 0, seen: 7 },
+            holds: files === 1 ? "1 host" : `${files} hosts`,
+          };
+    });
+    show();
+    rightClick('[data-item="folder"][data-path="Paris"]');
+    choose("delete");
+    await settle();
+    expect(dialog()!.confirm).toBe("Delete 1 file");
+
+    files = 3;
+    expect(await dialog()!.onconfirm({})).toBeNull();
+    inventory.dialog = null;
+    await new Promise((done) => setTimeout(done, 1));
+    expect(dialog()!.message).toContain(
+      "Paris changed meanwhile: it now holds 3 hosts.",
+    );
+    expect(dialog()!.confirm).toBe("Delete 3 files");
+    expect(shell.called("folder_delete")).toHaveLength(2);
+
+    expect(await dialog()!.onconfirm({})).toBeNull();
+    expect(shell.called("folder_delete")[2].args.deletion).toEqual({
+      withContents: { files: 3, hosts: 3, unreadHosts: 0, seen: 7 },
     });
   });
 

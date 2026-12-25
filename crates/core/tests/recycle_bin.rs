@@ -5,10 +5,14 @@
 
 #![cfg(any(windows, target_os = "linux"))]
 
+#[path = "support/as_listed.rs"]
+mod as_listed;
+
+use as_listed::AsListed;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use enodix_core::workspace::{FolderDeletion, HostId, Workspace};
+use enodix_core::workspace::{HostId, Workspace};
 use tempfile::TempDir;
 
 /// The workspace's folder and the bin it uses, for as long as the test runs.
@@ -46,7 +50,7 @@ fn a_deleted_folder_is_in_the_bin_with_everything_in_it() {
     ]);
 
     workspace
-        .delete_folder("Bránch 1", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("Bránch 1")
         .unwrap();
 
     assert!(!root.join("Bránch 1").exists());
@@ -69,9 +73,11 @@ fn deleted_hosts_are_in_the_bin_and_two_of_one_name_both_stay() {
         ("B/r2.yaml", "address: 10.0.0.4\n"),
     ]);
 
-    workspace.delete_host(&HostId::new("r1.yaml")).unwrap();
+    workspace
+        .delete_listed_host(&HostId::new("r1.yaml"))
+        .unwrap();
     let deleted = workspace
-        .delete_hosts(&[HostId::new("A/r1.yaml"), HostId::new("B/r1.yaml")])
+        .delete_listed_hosts(&[HostId::new("A/r1.yaml"), HostId::new("B/r1.yaml")])
         .unwrap();
 
     assert_eq!(deleted.deleted.len(), 2);
@@ -95,7 +101,9 @@ fn a_reload_keeps_deleting_to_the_bin() {
     fs::write(root.join("r2.yaml"), "address: 10.0.0.2\n").unwrap();
     assert!(workspace.refresh().unwrap());
 
-    workspace.delete_host(&HostId::new("r2.yaml")).unwrap();
+    workspace
+        .delete_listed_host(&HostId::new("r2.yaml"))
+        .unwrap();
 
     assert_eq!(system::take_out(&root.join("r2.yaml")).len(), 1);
 }
@@ -105,7 +113,9 @@ fn a_workspace_not_told_to_use_the_bin_deletes_for_good() {
     let (_temp, root, mut workspace) = workspace(&[("r1.yaml", "address: 10.0.0.1\n")]);
     workspace.set_recycle_bin(false);
 
-    workspace.delete_host(&HostId::new("r1.yaml")).unwrap();
+    workspace
+        .delete_listed_host(&HostId::new("r1.yaml"))
+        .unwrap();
 
     assert!(!root.join("r1.yaml").exists());
     assert!(system::take_out(&root.join("r1.yaml")).is_empty());
@@ -120,7 +130,7 @@ fn a_folder_with_paths_too_long_for_the_bin_is_still_deleted() {
     let (_temp, root, mut workspace) = workspace(&[(&long, "deep")]);
 
     workspace
-        .delete_folder("Long", FolderDeletion::WithContents)
+        .delete_listed_folder_with_contents("Long")
         .unwrap();
 
     assert!(!root.join("Long").exists());
@@ -145,7 +155,7 @@ fn a_file_in_use_is_not_deleted_for_good_instead() {
         .unwrap();
 
     let deleted = workspace
-        .delete_hosts(&[HostId::new("r1.yaml"), HostId::new("r2.yaml")])
+        .delete_listed_hosts(&[HostId::new("r1.yaml"), HostId::new("r2.yaml")])
         .unwrap();
 
     drop(held);
@@ -165,7 +175,9 @@ fn a_host_stays_when_the_trash_cannot_take_it() {
     fs::create_dir(held.1.data().join("Trash")).unwrap();
     fs::write(held.1.data().join("Trash/info"), "not a folder").unwrap();
 
-    let error = workspace.delete_host(&HostId::new("r1.yaml")).unwrap_err();
+    let error = workspace
+        .delete_listed_host(&HostId::new("r1.yaml"))
+        .unwrap_err();
 
     assert!(error.to_string().contains("cannot be used"), "{error}");
     assert!(root.join("r1.yaml").exists());
@@ -186,7 +198,9 @@ fn a_host_on_another_volume_is_in_the_trash_of_that_volume() {
     let (held, root, mut workspace) =
         workspace_in(other, &[("A b/r1.yaml", "address: 10.0.0.1\n")]);
 
-    workspace.delete_host(&HostId::new("A b/r1.yaml")).unwrap();
+    workspace
+        .delete_listed_host(&HostId::new("A b/r1.yaml"))
+        .unwrap();
 
     assert!(!held.1.data().join("Trash/files").exists());
     let binned = system::take_out(&root.join("A b/r1.yaml"));

@@ -13,6 +13,7 @@
   import Trash from "@lucide/svelte/icons/trash";
   import IconButton from "./IconButton.svelte";
   import CopyButton from "./CopyButton.svelte";
+  import FolderDescription from "./FolderDescription.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
   import {
@@ -34,7 +35,6 @@
     remove,
     renameTo,
     saveFolderSettings,
-    setFolderDescription,
     setFolderTags,
     workspaceHere,
   } from "./inventory.svelte";
@@ -64,16 +64,6 @@
     );
   }
   const hosts = $derived(countHosts(folder));
-
-  /**
-   * Saves the description typed in `box`; afterwards that shows what the
-   * file holds, which is the old one if the edit was refused.
-   */
-  async function saveDescription(box: HTMLTextAreaElement) {
-    await setFolderDescription(workspace, folder.path, box.value);
-    // Another item may be shown by now, or none.
-    if (box.isConnected) box.value = folder.description ?? "";
-  }
 </script>
 
 <div class="details" aria-label="Folder details">
@@ -253,15 +243,13 @@
 
   <section aria-label="Description" data-details-section="description">
     <h3>Description</h3>
-    <span class="row">
-      <textarea
-        name="folder-description"
-        aria-label="Description"
-        rows="4"
-        value={folder.description ?? ""}
-        onchange={(event) => saveDescription(event.currentTarget)}></textarea>
-      <CopyButton value={folder.description ?? ""} what="description" />
-    </span>
+    {#key folder.path}
+      <FolderDescription
+        {workspace}
+        path={folder.path}
+        description={folder.description}
+      />
+    {/key}
   </section>
 </div>
 
@@ -335,13 +323,8 @@
     gap: var(--space-1);
   }
 
-  .row input,
-  .row textarea {
+  .row input {
     flex: 1;
     width: 100%;
-  }
-
-  textarea {
-    resize: vertical;
   }
 </style>

@@ -11,12 +11,13 @@
   } from "./inventory.svelte";
   import ChangedOnDisk from "./ChangedOnDisk.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { followOnDisk, sameName } from "./onDisk.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
   import { visible } from "./visible";
-  import type {
-    ListedPlatform,
-    PlatformDefinition,
-    SavedPlatform,
+  import {
+    sameName,
+    type ListedPlatform,
+    type PlatformDefinition,
+    type SavedPlatform,
   } from "./workspace";
 
   interface Props {
@@ -606,7 +607,7 @@
               <button
                 data-platform-action="delete"
                 onclick={() =>
-                  void run(() => deletePlatform(workspace, definition.name))}
+                  void run(() => deletePlatform(workspace, definition))}
                 >Delete</button
               >
             {:else if listed.source === "changed"}
@@ -614,7 +615,7 @@
                 data-platform-action="reset"
                 title="Back to the built-in definition"
                 onclick={() =>
-                  void run(() => deletePlatform(workspace, definition.name))}
+                  void run(() => deletePlatform(workspace, definition))}
                 >Reset</button
               >
             {/if}

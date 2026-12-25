@@ -4971,7 +4971,12 @@ async function scheduledRunNotRun(evaluate, step) {
   }
   await closeTabOf(evaluate, details);
   // A saved job that is gone (#532): the run is kept too, naming it, and
-  // there is nothing to run again.
+  // there is nothing to run again. The Jobs side view is open meanwhile, and
+  // lists the run as it comes (#602).
+  await showSideView(evaluate, "jobs");
+  await until("the runs listed before the next one", () =>
+    evaluate(`!!document.querySelector(${JSON.stringify(row)})`),
+  );
   const gone = spawnSync(
     join(APP_FOLDER, "enodix-cli.exe"),
     [
@@ -4997,9 +5002,6 @@ async function scheduledRunNotRun(evaluate, step) {
       `enodix-cli --scheduled for a job that is gone: ${gone.status} ${gone.stdout} ${gone.stderr} ${gone.error ?? ""}`,
     );
   }
-  // openRun went back to the hosts; the list of runs is read as the
-  // Jobs side view opens.
-  await showSideView(evaluate, "jobs");
   await until("the scheduled run of a job that is gone listed", () =>
     evaluate(
       `!!document.querySelector(${JSON.stringify(`${JOBS_SIDE} [data-run="${goneRun}"][data-run-not-run]`)})`,
@@ -5022,7 +5024,7 @@ async function scheduledRunNotRun(evaluate, step) {
   }
   await closeTabOf(evaluate, goneDetails);
   step(
-    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone",
+    "a scheduled run with the vault on ran nothing, asked nobody, and is listed as not run with its schedule and why, also when its saved job is gone, and as it comes in a Jobs view left open",
   );
 }
 
@@ -17069,6 +17071,10 @@ async function savedJobs({ evaluate, fillForm, text, screenshot, step }) {
     await until("the run in its tab", () =>
       exists(`${view} [data-run-details] [data-save-job=open]`),
     );
+    // It says which saved job it was (#602).
+    if (!(await exists(`${view} [data-run-saved-job="Jobs check"]`))) {
+      fail("the saved job's run does not name the job");
+    }
     await clickOn(`${view} [data-save-job=open]`);
     await until("the run tab's save form", () =>
       exists(`${view} [data-save-job-form]`),
@@ -24532,6 +24538,36 @@ async function editInventory({
     () => contents("Edge/_folder.yaml") === "description: Edge routers\n",
   );
   step("a folder description was written to its settings file");
+
+  // A git pull changes it while another is typed (#596): the details show
+  // both, and write nothing until told which to keep.
+  const bothDescriptions = ".side [data-changed-on-disk]";
+  for (const [typed, pulled, keep] of [
+    ["Core routers", "Pulled routers", "mine"],
+    ["Other routers", "Edge routers", "theirs"],
+  ]) {
+    const kept = keep === "mine" ? typed : pulled;
+    await evaluate(`(() => {
+      const box = document.querySelector(".side [name=folder-description]");
+      box.value = ${json(typed)};
+      box.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    writeFileSync(file("Edge/_folder.yaml"), `description: ${pulled}\n`);
+    await until("both descriptions shown", async () =>
+      ((await text(bothDescriptions)) ?? "").includes(pulled),
+    );
+    await clickOn(`${bothDescriptions} [data-changed-keep=${keep}]`);
+    await until(
+      `the description after "${keep}"`,
+      async () =>
+        !(await exists(bothDescriptions)) &&
+        contents("Edge/_folder.yaml") === `description: ${kept}\n` &&
+        (await evaluate(
+          `document.querySelector(".side [name=folder-description]").value`,
+        )) === kept,
+    );
+  }
+  step("a folder description changed on disk while typed was a choice");
 
   // A setting on a folder is written to its settings file.
   await changeFolderField("[name=setting-environment]", "lab");

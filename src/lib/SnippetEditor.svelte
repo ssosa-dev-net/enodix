@@ -16,7 +16,7 @@
     unregisterSnippet,
   } from "./snippetDrafts.svelte";
   import { notSaved } from "./lostComments.svelte";
-  import { followOnDisk, sameName } from "./onDisk.svelte";
+  import { followOnDisk } from "./onDisk.svelte";
   import { variablesOf } from "./snippets.svelte";
   import {
     forgetRecorded,
@@ -28,7 +28,7 @@
   import StepsEditor from "./StepsEditor.svelte";
   import { fromText, toDraft, toSteps, type DraftSteps } from "./stepsDraft";
   import { openView } from "./views";
-  import type { Snippet, SnippetSteps } from "./workspace";
+  import { sameName, type Snippet, type SnippetSteps } from "./workspace";
 
   interface Props {
     /** The tab that shows this editor, to be asked about when it closes. */
