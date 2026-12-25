@@ -2105,7 +2105,7 @@ impl Transfers {
         let cancel = Arc::new(cancel);
         let keep = Arc::new(AtomicBool::new(queued.transfer.keep_part));
         let seen = Arc::new(Mutex::new(None));
-        let wrote = Arc::new(OnceLock::new());
+        let wrote = Arc::new(Wrote::default());
         entry.running.push(Running {
             id: queued.id,
             remote: queued.transfer.remote.clone(),
@@ -2153,8 +2153,7 @@ impl Transfers {
                     state.runs_under(queued.id).map(|(host, _)| host.clone())
                 };
                 let host = under.as_ref().unwrap_or(&host);
-                let wrote = wrote.get().map(String::as_str);
-                record.transferred(host, &queued.transfer, wrote, &outcome);
+                record.transferred(host, &queued.transfer, &wrote, &outcome);
             }
             let protocol = link.protocol();
             let gone = matches!(&outcome, Outcome::Failed { error, .. } if error.connection_gone());
@@ -2404,8 +2403,7 @@ pub(super) async fn cancelled(mut cancel: watch::Receiver<bool>) {
     }
 }
 
-/// Runs one transfer to its outcome. `wrote` gets the path it goes to as it
-/// begins: that of the file behind a link, where one has its name (#639).
+/// Runs one transfer to its outcome.
 async fn run(
     link: &Link,
     transfer: &Transfer,
@@ -2413,7 +2411,7 @@ async fn run(
     cancel: watch::Receiver<bool>,
     keep: Arc<AtomicBool>,
     claims: (Arc<Claims>, TransferId),
-    (seen, wrote): (Arc<Mutex<Option<Seen>>>, Arc<OnceLock<String>>),
+    (seen, wrote): (Arc<Mutex<Option<Seen>>>, Arc<Wrote>),
 ) -> Outcome {
     let progress = Progress {
         status,
@@ -2421,6 +2419,7 @@ async fn run(
         keep,
         claims,
         seen,
+        wrote,
     };
     // A link at an upload's name stays, and the file it leads to is
     // replaced (#639).
@@ -2471,7 +2470,7 @@ async fn run(
             partial: Partial::Nothing,
         };
     }
-    let _ = wrote.set(remote.to_owned());
+    let _ = progress.wrote.path.set(remote.to_owned());
     let checking = cancel.clone();
     // Boxed: in a debug build their frames together all but fill a thread's
     // stack.
@@ -2765,6 +2764,18 @@ struct Progress<'a> {
     /// What the source was when the part being written was started
     /// (#359), recorded with a kept part.
     seen: Arc<Mutex<Option<Seen>>>,
+    wrote: Arc<Wrote>,
+}
+
+/// What the record of an upload is told besides its outcome (#616).
+#[derive(Default)]
+pub(super) struct Wrote {
+    /// The path it goes to: that of the file behind a link, where one has its
+    /// name (#639).
+    pub(super) path: OnceLock<String>,
+    /// Over SFTP, whether a file was opened on the device to send it to. A
+    /// part that is not gone on with is from before.
+    pub(super) began: AtomicBool,
 }
 
 impl Progress<'_> {
@@ -3718,6 +3729,7 @@ async fn sftp_upload(
         },
     };
     drop(placing);
+    progress.wrote.began.store(true, Ordering::Release);
     let mut hasher = Hasher::new();
     let written = std::sync::atomic::AtomicU64::new(0);
     let copying = async {
