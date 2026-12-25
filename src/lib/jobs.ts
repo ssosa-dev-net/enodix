@@ -523,6 +523,9 @@ export function gitOutcomeText(outcome: GitOutcome): string {
 
 export type JobEvent =
   | { kind: "state"; host: string; state: HostState }
+  /** What a host's login waits for before it goes on ("r1 to accept the
+   * same password", #622); null once that is over. */
+  | { kind: "waitsFor"; host: string; what: string | null }
   | { kind: "output"; host: string; text: string }
   | {
       kind: "backup";

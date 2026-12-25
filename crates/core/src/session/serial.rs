@@ -768,6 +768,9 @@ pub(super) async fn run(
             break CloseReason::ClosedLocally;
         }
     };
+    // What became of the login is known now, and not only once the port is
+    // closed: a job that closed the session does not wait for long (#622).
+    drop(login);
     // A transfer cut short by the session's end: the device is told, and
     // a file half received goes.
     if transfer.is_none() {

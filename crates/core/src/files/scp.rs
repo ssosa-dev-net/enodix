@@ -939,6 +939,7 @@ impl Scp {
             self.target(),
             self.known_hosts.clone(),
             self.jumps.clone().with_nobody_there(),
+            |_| (),
         )
         .await
     }

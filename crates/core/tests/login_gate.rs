@@ -9,20 +9,25 @@ mod support;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant, SystemTime};
 
+use chrono::{DateTime, FixedOffset, Local};
 use enodix_core::credentials::{
     AuthDraft, CredentialProfile, LoginPlaces, ProfileAuth, ProfileDraft, Profiles,
 };
 use enodix_core::job::results::RunStore;
-use enodix_core::job::{HostState, JobOptions, JobPlan, JobStep, JobTarget, ProfileLogin};
+use enodix_core::job::{
+    HostState, JobEvent, JobOptions, JobPlan, JobStep, JobTarget, ProfileLogin,
+};
 use enodix_core::session::{
-    CloseReason, JumpUse, LoginMethods, OpenError, OpenOptions, SessionEvent, SessionEvents,
-    SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
+    CloseReason, HeldLogin, JumpUse, LoginMethods, OpenError, OpenOptions, SessionEvent,
+    SessionEvents, SessionManager, SessionState, SessionTarget, SshAuth, SshTarget, TerminalSize,
 };
 use enodix_core::workspace::HostId;
 use support::jobs::{folder, host, host_at, run, snippet, Lab, Ran};
+use support::raw::RawDevice;
 use support::telnet::{TestTelnetServer, ENABLE_SECRET};
 use support::{
-    known_hosts, output_ending_with, Stage, TestSshServer, ASKED_USERNAME, PASSWORD, USERNAME,
+    known_hosts, output_ending_with, Misbehaviour, Stage, TestSshServer, ASKED_USERNAME, PASSWORD,
+    USERNAME,
 };
 
 /// Long enough for any of these jobs.
@@ -486,6 +491,219 @@ async fn a_schedule_goes_on_once_the_job_was_let_in_by_hand() {
     assert_eq!(outcome(&ran).0, ["r01"]);
     assert_eq!(outcome(&ran).2, ["r02", "r03"]);
     assert!(sent_to(&stranger) <= 4);
+}
+
+/// What holds the next scheduled run of `Check` on the folder `Site`, whose
+/// profile was changed at `changed`.
+fn held_next(lab: &Lab, runs: &RunStore, changed: Option<DateTime<FixedOffset>>) -> Vec<HeldLogin> {
+    runs.held_logins(
+        &lab.id(),
+        &folder("Site"),
+        &snippet("Check"),
+        &BTreeSet::from(["lab".to_string()]),
+        |_| changed,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_is_held_once_two_devices_hung_up_on_the_password() {
+    // #622: they drop the connection instead of refusing it.
+    let device = TestSshServer::start_device("r1").await;
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
+    let lab = site(&device, 4);
+    let runs = RunStore::new(lab.folder("runs"));
+    let manager = support::manager();
+    let site = folder("Site");
+    let before = Local::now().fixed_offset();
+
+    // The first night: two hosts find out.
+    let ran = kept(&manager, &lab, &runs, &site, JobOptions::default()).await;
+    let (failed, not_tried, _) = outcome(&ran);
+    assert_eq!(
+        (failed.len(), not_tried.len()),
+        (2, 2),
+        "{:?}",
+        ran.report.hosts
+    );
+    let of = |host: &str| format!("Site/{host}.yaml");
+    let HostState::NotTried { reason } = ran.state(&of(not_tried[0])) else {
+        unreachable!()
+    };
+    let hosts = reason
+        .strip_suffix(" did not say whether the password is right")
+        .unwrap_or_else(|| panic!("{reason}"));
+    for host in &failed {
+        assert!(hosts.contains(host), "{hosts}: {failed:?}");
+    }
+    assert_eq!(device.quirks().passwords_sent(), 2);
+
+    // The second and the third: no host is logged in to at all.
+    for _ in 0..2 {
+        let held = held_next(&lab, &runs, None);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].unanswered);
+        assert_eq!((held[0].profile.as_str(), &*held[0].host), ("lab", hosts));
+        let options = JobOptions {
+            held_logins: held,
+            ..JobOptions::default()
+        };
+        let ran = kept(&manager, &lab, &runs, &site, options).await;
+        assert_eq!(outcome(&ran).1.len(), 4, "{:?}", ran.report.hosts);
+        let HostState::NotTried { reason } = ran.state("Site/r01.yaml") else {
+            unreachable!()
+        };
+        assert!(
+            reason.starts_with(&format!("{hosts} did not say on 20"))
+                && reason.contains("the profile lab was not changed since"),
+            "{reason}"
+        );
+        assert_eq!(device.quirks().passwords_sent(), 2);
+    }
+
+    // A profile changed since lets it go on, and one changed before does not.
+    let now = Local::now().fixed_offset();
+    assert_eq!(held_next(&lab, &runs, Some(now)), []);
+    assert_eq!(held_next(&lab, &runs, Some(before)).len(), 1);
+
+    // So does a run by hand that is let in.
+    device
+        .quirks()
+        .pause_at(Stage::Login, Duration::from_millis(1));
+    let ran = kept(&manager, &lab, &runs, &site, JobOptions::default()).await;
+    assert_eq!(outcome(&ran).2.len(), 4, "{:?}", ran.report.hosts);
+    assert_eq!(held_next(&lab, &runs, None), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_device_that_hangs_up_holds_no_schedule() {
+    let device = TestSshServer::start_device("r1").await;
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Close);
+    let lab = site(&device, 1);
+    let runs = RunStore::new(lab.folder("runs"));
+    let manager = support::manager();
+    let ran = kept(
+        &manager,
+        &lab,
+        &runs,
+        &folder("Site"),
+        JobOptions::default(),
+    )
+    .await;
+    assert_eq!(outcome(&ran).0, ["r01"]);
+    assert_eq!(device.quirks().passwords_sent(), 1);
+    assert_eq!(ran.report.logins, []);
+    assert_eq!(held_next(&lab, &runs, None), []);
+}
+
+/// Consoles that ask for a login and answer it with `after`, and then each
+/// line with `prompt`; the workspace they are in, as `Site/r1`, `Site/r2`, …
+async fn consoles(count: usize, after: &[u8], prompt: &[u8]) -> (Vec<RawDevice>, Lab) {
+    let shown = [after, prompt].concat();
+    let next = [b"\r\n", prompt].concat();
+    let mut answers: Vec<&[u8]> = vec![b"\r\nPassword: ", &shown];
+    answers.extend([&next[..]; 6]);
+    let mut devices = Vec::new();
+    let mut files = vec![("_snippets.yaml".to_string(), "Check: size\n".to_string())];
+    for n in 1..=count {
+        let device = RawDevice::answering(b"\r\nUsername: ", &answers).await;
+        let more = "protocol: telnet\nanswer_login: true\n";
+        files.push((
+            format!("Site/r{n}.yaml"),
+            host_at(device.port(), "ios", more),
+        ));
+        devices.push(device);
+    }
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.clone()))
+        .collect();
+    (devices, Lab::new(&files))
+}
+
+/// Consoles that show so much after the password that the session no longer
+/// looks for their prompt, and the job still finds it (#622).
+#[tokio::test(flavor = "multi_thread")]
+async fn consoles_that_let_the_job_in_late_hold_no_schedule() {
+    let line = [&[b'='; 78][..], b"\r\n"].concat();
+    for prompt in [&b"r1#"[..], b"<HUAWEI>"] {
+        let (_devices, lab) = consoles(2, &line.repeat(500), prompt).await;
+        lab.put(with_password(USERNAME, PASSWORD));
+        let runs = RunStore::new(lab.folder("runs"));
+        let site = folder("Site");
+        let options = JobOptions::default();
+        let ran = kept(&support::manager(), &lab, &runs, &site, options).await;
+        assert_eq!(outcome(&ran).2.len(), 2, "{:?}", ran.report.hosts);
+        let logins = &ran.report.logins;
+        assert_eq!(logins.len(), 1, "{logins:?}");
+        assert_eq!(logins[0].refused, None);
+        assert_eq!(held_next(&lab, &runs, None), []);
+    }
+}
+
+/// The job goes on at a line that ends as a prompt does, but the device
+/// refused the password before it: that lets nobody else send it (#622).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_after_a_refusal_lets_no_other_console_try() {
+    let (devices, lab) = consoles(5, b"\r\nAccess denied\r\n", b"<HUAWEI>").await;
+    lab.put(with_password(USERNAME, WRONG));
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let ran = kept(
+        &support::manager(),
+        &lab,
+        &runs,
+        &site,
+        JobOptions::default(),
+    )
+    .await;
+    assert_eq!(outcome(&ran).1.len(), 3, "{:?}", ran.report.hosts);
+    let got_it = |device: &&RawDevice| {
+        let received = device.received();
+        received
+            .windows(WRONG.len())
+            .any(|bytes| bytes == WRONG.as_bytes())
+    };
+    assert_eq!(devices.iter().filter(got_it).count(), 2);
+    assert_eq!(held_next(&lab, &runs, None).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_run_holds_no_schedule() {
+    // Every host is tried, and none has answered yet.
+    let device = TestSshServer::start_device("r1").await;
+    device
+        .quirks()
+        .misbehave_at(Stage::Login, Misbehaviour::Stall);
+    let lab = site(&device, 3);
+    let runs = RunStore::new(lab.folder("runs"));
+    let site = folder("Site");
+    let plan = lab.plan(&site, &snippet("Check"));
+    let mut recorder = runs.begin(&lab.id(), &site, &plan).unwrap();
+    let options = JobOptions {
+        go_on_anyway: true,
+        ..JobOptions::default()
+    };
+    let mut job = enodix_core::job::start(&support::manager(), plan, options).unwrap();
+    let ended = async {
+        while device.quirks().passwords_sent() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        job.cancel();
+        loop {
+            let event = job.next().await.expect("the job goes on");
+            recorder.record(&event).unwrap();
+            if let JobEvent::Finished(report) = event {
+                return report;
+            }
+        }
+    };
+    let report = tokio::time::timeout(WITHIN, ended).await.expect("it ends");
+    assert_eq!(report.logins, []);
+    assert_eq!(held_next(&lab, &runs, None), []);
 }
 
 /// Follows a session until it is connected or closed.

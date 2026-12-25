@@ -260,11 +260,13 @@ pub(super) struct Ready {
 /// Connects to `host` over an unattended file connection and reaches its
 /// files (SFTP, or SCP where it has no SFTP); the line to put in its
 /// output (`doing` is "sending" or "fetching"), or why the host fails.
+/// `events` hear what its login waits for.
 pub(super) async fn open_link(
     host: &PlannedHost,
     logins: &JobLogins,
     (known_hosts, jumps): (&KnownHosts, &JumpUse),
     doing: &str,
+    events: &mpsc::UnboundedSender<JobEvent>,
 ) -> Result<(Ready, String), HostState> {
     let target = host
         .work
@@ -272,9 +274,14 @@ pub(super) async fn open_link(
         .clone()
         .ok_or_else(|| failed("there is nothing to connect it with".into()))?;
     let connection =
-        FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone())
-            .await
-            .map_err(|error| gated::not_opened(&error))?;
+        FileConnection::open_unattended_using(target, known_hosts.clone(), jumps.clone(), |what| {
+            let _ = events.send(JobEvent::WaitsFor {
+                host: host.id.clone(),
+                what,
+            });
+        })
+        .await
+        .map_err(|error| gated::not_opened(&error))?;
     // A lock while it logged in (#96): the connection is not the
     // manager's, so nothing refused it; it is closed before it is used.
     if logins.locked() {
@@ -466,8 +473,14 @@ impl Sender {
         cancel: watch::Receiver<bool>,
     ) -> Result<Ready, HostState> {
         let remote = remote(host);
-        let (ready, said) =
-            open_link(host, logins, (&self.known_hosts, &self.jumps), "sending").await?;
+        let (ready, said) = open_link(
+            host,
+            logins,
+            (&self.known_hosts, &self.jumps),
+            "sending",
+            &self.events,
+        )
+        .await?;
         self.line(&said);
         // The login took its time too: it may have asked a secret manager.
         if let Err(refused) = self.approved(host) {

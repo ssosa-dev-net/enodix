@@ -159,7 +159,7 @@ async fn follow(mut job: Job) -> Ran {
                 JobEvent::Progress { host, done, total } => {
                     progress.entry(host).or_default().push((done, total))
                 }
-                JobEvent::Output { .. } => {}
+                JobEvent::Output { .. } | JobEvent::WaitsFor { .. } => {}
                 JobEvent::Backup { host, .. } => panic!("a file job backed up {host}"),
                 JobEvent::GitStore { .. } => panic!("a file job wrote to the git store"),
                 JobEvent::Finished(report) => return report,

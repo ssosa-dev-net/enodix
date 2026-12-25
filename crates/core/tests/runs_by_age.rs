@@ -50,6 +50,19 @@ fn refused(profile: &str) -> ProfileLogin {
         refused: Some(RefusedLogin {
             host: "r1".into(),
             at: Local::now().to_rfc3339(),
+            unanswered: false,
+        }),
+    }
+}
+
+/// Two devices hung up on the password of `profile` (#622).
+fn unanswered(profile: &str) -> ProfileLogin {
+    ProfileLogin {
+        profile: profile.into(),
+        refused: Some(RefusedLogin {
+            host: "r1 and r2".into(),
+            at: Local::now().to_rfc3339(),
+            unanswered: true,
         }),
     }
 }
@@ -442,27 +455,51 @@ fn held(kept: &Kept, step: &JobStep) -> Vec<String> {
 
 /// A schedule held after a refused password adds runs that tried no login.
 /// The run that was refused stays, or the schedule would send the password
-/// again and lock the account.
+/// again and lock the account. The same for one that no device answered for.
 #[test]
 fn deleting_by_age_never_lets_a_held_schedule_log_in_again() {
-    let kept = Kept::new();
-    let known = kept.known("{}\n");
-    let step = JobStep::ConfigBackup;
-    let nightly = |days: i64, logins: Vec<ProfileLogin>| {
-        kept.run_in(WS, days, &step, |run| {
-            run.schedule = Some("Nightly".into());
-            run.logins = logins;
-        })
-    };
-    nightly(80, vec![refused("lab")]);
-    let refusal = nightly(70, vec![refused("lab")]);
-    nightly(60, vec![]);
-    let newest = nightly(50, vec![]);
-    assert_eq!(held(&kept, &step), ["lab"]);
+    for why in [refused, unanswered] {
+        let kept = Kept::new();
+        let known = kept.known("{}\n");
+        let step = JobStep::ConfigBackup;
+        let nightly = |days: i64, logins: Vec<ProfileLogin>| {
+            kept.run_in(WS, days, &step, |run| {
+                run.schedule = Some("Nightly".into());
+                run.logins = logins;
+            })
+        };
+        nightly(80, vec![why("lab")]);
+        let refusal = nightly(70, vec![why("lab")]);
+        nightly(60, vec![]);
+        let newest = nightly(50, vec![]);
+        assert_eq!(held(&kept, &step), ["lab"]);
 
-    assert_eq!(kept.delete(known.as_ref()), 2);
-    assert_eq!(kept.left(WS), set(&[&refusal, &newest]));
-    assert_eq!(held(&kept, &step), ["lab"]);
+        assert_eq!(kept.delete(known.as_ref()), 2);
+        assert_eq!(kept.left(WS), set(&[&refusal, &newest]));
+        assert_eq!(held(&kept, &step), ["lab"]);
+    }
+}
+
+/// Versions of the app from before #622 know refusals only: they must hold
+/// the schedule too, and what they kept must read as before.
+#[test]
+fn a_password_nobody_answered_for_is_kept_as_a_refusal_is() {
+    let text = |login: &ProfileLogin| serde_norway::to_string(login).unwrap();
+    let kept = text(&unanswered("lab"));
+    for line in [
+        "refused:\n",
+        "  host: r1 and r2\n",
+        "  at: ",
+        "  unanswered: true\n",
+    ] {
+        assert!(kept.contains(line), "{kept}");
+    }
+
+    let refusal = refused("lab");
+    let before = text(&refusal);
+    assert!(!before.contains("unanswered"), "{before}");
+    let read: ProfileLogin = serde_norway::from_str(&before).unwrap();
+    assert_eq!(read, refusal);
 }
 
 /// The other way round: a schedule whose last run was refused is let go by

@@ -107,13 +107,14 @@ pub use local::{
     CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
 pub(crate) use local::{own_name, read_own_shells};
+pub(crate) use login_answer::LoginHeard;
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,
     MAX_TIME as LOGIN_ANSWER_MAX_TIME, SETTLE as LOGIN_ANSWER_SETTLE,
 };
+pub(crate) use login_gate::{listed, LoginGate, LoginRun, ProfileOutcome};
 pub use login_gate::{HeldLogin, NotTried};
-pub(crate) use login_gate::{LoginGate, LoginRun, ProfileOutcome};
 pub use login_methods::{LoginMethods, FILE_NAME as LOGIN_METHODS_FILE};
 pub use modem::{
     Announced, ModemProtocol, ReceiveLimits, TransferAction, TransferDirection, TransferError,
@@ -4156,8 +4157,8 @@ struct Link {
     /// The shared ones it goes over that it did not log in to, for its log.
     used_again: Vec<SharedJumpUse>,
     /// A console's login question waits for another host's login (#488):
-    /// whether that was said yet.
-    login_waits: Option<bool>,
+    /// what was said of it last, if anything was yet.
+    login_waits: Option<Option<String>>,
     /// For a program that would not see its connection end (the system's
     /// ssh client, behind jump hosts): resolves once it did, which closes
     /// the session; `None` from then on.
@@ -4343,7 +4344,7 @@ impl Link {
         let answers = self.login_answers.as_ref()?;
         match self.console_pass(answers, host, port)?.look(false) {
             login_gate::Look::Held(why) => Some(CloseReason::Failed(OpenError::NotTried(why))),
-            login_gate::Look::Go | login_gate::Look::Wait(_) => None,
+            login_gate::Look::Go | login_gate::Look::Wait(_) | login_gate::Look::Cancelled => None,
         }
     }
 
@@ -4357,16 +4358,15 @@ impl Link {
             }
             return;
         };
-        let text = login_gate::waits_for(waits.host.as_deref());
+        let text = login_gate::waits_for(&waits.host);
+        let said = self.login_waits.get_or_insert(None);
         if self.jumps.unattended() {
-            if self.login_waits.replace(true).is_none() {
+            if said.as_ref() != Some(&text) {
+                *said = Some(text.clone());
                 self.report(SessionEvent::Waiting(Some(text)));
             }
-            return;
-        }
-        let said = self.login_waits.get_or_insert(false);
-        if !*said && waits.since.elapsed() >= LOGIN_WAIT_SAID_AFTER {
-            *said = true;
+        } else if said.is_none() && waits.since.elapsed() >= LOGIN_WAIT_SAID_AFTER {
+            *said = Some(text.clone());
             self.say(&format!("the login is answered later: it waits for {text}"));
         }
     }

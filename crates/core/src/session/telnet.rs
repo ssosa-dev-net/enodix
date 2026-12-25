@@ -487,6 +487,10 @@ pub(super) async fn run(
             () = to_device.written(), if files.busy() => {}
         }
     };
+    // What became of the login is known now, and not only once the rest is
+    // cleared up: a job that closed the session does not wait for long
+    // (#622).
+    drop(login);
     // The device closed it, unless a jump host's connection ended.
     if matches!(
         reason,
