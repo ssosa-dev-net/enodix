@@ -34,7 +34,9 @@
   for sites, settings inherited down the tree. Keep it in git, review changes
   in pull requests, edit it in the app or in any editor. Bring hosts in from
   CSV, Nornir, Ansible, SSH config, SecureCRT, PuTTY, KiTTY or MobaXterm, or
-  sync them from NetBox or Nautobot with `enodix-cli`.
+  sync them from NetBox or Nautobot with `enodix-cli`. What other
+  clients have and enodix does not is in
+  [Coming from another client](docs/guide/coming-from-another-client.md).
 - **Built for production networks.** Production devices are marked
   everywhere, ask before a paste or a multi-send reaches them, and a job lists
   every host it will skip, and why, before it starts.
@@ -194,6 +196,7 @@ is reached with the [Legacy crypto](docs/guide/legacy-crypto.md) setting.
   [snippets](docs/guide/snippets.md), [multi-send](docs/guide/multi-send.md),
   [jobs](docs/guide/jobs.md), [config backups](docs/guide/config-backups.md),
   [files](docs/guide/files.md), [credentials](docs/guide/credentials.md)
+- [Coming from another client](docs/guide/coming-from-another-client.md)
 - [The window and shortcuts](docs/guide/interface.md),
   [the headless `enodix-cli`](docs/guide/cli.md),
   [Python and Nornir](python/README.md)
