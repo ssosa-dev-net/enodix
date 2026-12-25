@@ -147,8 +147,9 @@ impl Link {
                 size,
                 modified,
                 checking: true,
+                cut_short: false,
             }),
-            failed_before: unknown || before.as_ref().is_some_and(|note| !note.checking),
+            failed_before: unknown || before.as_ref().is_some_and(FailedUpload::failed_its_check),
             noted: before.is_some(),
         };
         if at_its_name {
@@ -188,21 +189,33 @@ impl Link {
     }
 
     /// The upload to `path`, written over the old file in place, was cut
-    /// short: what is there now is noted as failed. Without an answer from the
-    /// device, the note says nothing of its size that would fit it.
+    /// short: what is there now is noted. Without an answer from the device,
+    /// the note says nothing of its size that would fit it.
     pub(super) async fn note_cut_short(&self, path: &str) {
-        let look = async { (self.noted_path(path).await, self.stat(path).await) };
-        let (named, there) = match tokio::time::timeout(LEFT_WAIT, look).await {
-            Ok((named, there)) => (named.ok(), there.ok().flatten()),
-            Err(_) => (None, None),
+        let until = tokio::time::Instant::now() + LEFT_WAIT;
+        let named = tokio::time::timeout_at(until, self.noted_path(path)).await;
+        let named = named.ok().and_then(Result::ok);
+        let there = tokio::time::timeout_at(until, self.stat(path)).await;
+        let there = there.ok().and_then(Result::ok).flatten();
+        let path = named.unwrap_or_else(|| path.to_owned());
+        let note = async {
+            // A file whose check failed before is known by that still.
+            let failed = self.failed_uploads().await.is_ok_and(|notes| {
+                let of_it = |note: &FailedUpload| note.path == path && note.failed_its_check();
+                notes.iter().any(of_it)
+            });
+            let sent = Sent {
+                path: path.clone(),
+                size: there.as_ref().and_then(|entry| entry.size).unwrap_or(0),
+                modified: there.and_then(|entry| entry.modified.and_then(seconds)),
+                checking: false,
+                cut_short: !failed,
+            };
+            self.note_upload(Some(sent)).await
         };
-        let sent = Sent {
-            path: named.unwrap_or_else(|| path.to_owned()),
-            size: there.as_ref().and_then(|entry| entry.size).unwrap_or(0),
-            modified: there.and_then(|entry| entry.modified.and_then(seconds)),
-            checking: false,
-        };
-        let _ = self.note_upload(Some(sent)).await;
+        // Another copy of the app may be saving: it is written once that is
+        // done, and the transfer does not wait for it.
+        let _ = tokio::time::timeout(LEFT_WAIT, note).await;
     }
 
     async fn note_upload(&self, sent: Option<Sent>) -> Result<(), String> {

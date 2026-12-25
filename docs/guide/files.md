@@ -201,7 +201,8 @@ hidden files included, each with its size, time and permissions.
   is never copied from the device, whatever its time says. A mirror up sends
   it again. Both ways does too, unless the file was written to on the device
   since: then, as in a mirror down or when there is no local file, it is
-  listed as left alone. Send it again, or delete it on the device. A file
+  listed as left alone. Send it again, or delete it on the device. Not known
+  is a file that was cut short behind a link the device does not resolve. A file
   whose upload is still being checked is left alone too, in every direction,
   and so is one whose check was cut short because the app closed: send it
   again yourself, or delete it.

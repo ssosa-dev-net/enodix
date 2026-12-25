@@ -587,7 +587,7 @@ async fn synchronise_never_copies_back_a_file_cut_short_in_place() {
     }
     let left = fs::metadata(device.there()).unwrap().len();
     assert!(left < whole.len() as u64, "{left}");
-    device.left_alone(SyncMode::Down, "or was cut short").await;
+    device.left_alone(SyncMode::Down, "was cut short").await;
     device.sent_again(SyncMode::Up).await;
     device.sent_again(SyncMode::Both).await;
 
@@ -596,6 +596,22 @@ async fn synchronise_never_copies_back_a_file_cut_short_in_place() {
     assert_eq!(device.run(plan).await, (1, Vec::new()));
     assert_eq!(fs::read(device.there()).unwrap(), whole);
     assert_eq!(device.plan(SyncMode::Both).await.same, 1);
+
+    // Cut short once more: one that arrives whole settles it, also where the
+    // device gives no checksum.
+    device.server.sftp_quirks().full_after(1024 * 1024);
+    assert!(matches!(
+        last(device.send().1).await,
+        TransferState::Failed { .. }
+    ));
+    device.sent_again(SyncMode::Both).await;
+    device.server.sftp_quirks().full_after(u64::MAX);
+    device.answer(Answer::NoChecksum);
+    assert!(matches!(
+        last(device.send().1).await,
+        TransferState::Done { .. }
+    ));
+    assert_eq!(device.plan(SyncMode::Down).await.skipped_count, 0);
 }
 
 /// #522: while the device works out the checksum of a file that has its name

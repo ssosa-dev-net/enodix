@@ -3188,10 +3188,20 @@ fn refused(error: &TransferError) -> bool {
 /// What a stop before the first byte leaves: the file the probe made at
 /// the temporary name. In place there is none, but opening the file empties
 /// it: `may_be_open` says that the device was asked to, and did not refuse.
-async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str, may_be_open: bool) -> Partial {
+async fn before_bytes(
+    link: &Link,
+    sftp: &Sftp,
+    in_place: bool,
+    temp: &str,
+    may_be_open: bool,
+) -> Partial {
     match (in_place, may_be_open) {
         (false, _) => remove_remote(sftp, temp).await,
-        (true, true) => Partial::MayBeReplaced,
+        (true, true) => {
+            // It may be empty now, with the newer time.
+            link.note_cut_short(temp).await;
+            Partial::MayBeReplaced
+        }
         (true, false) => Partial::Nothing,
     }
 }
@@ -3703,7 +3713,7 @@ async fn sftp_upload(
                 partial: if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    before_bytes(sftp, in_place, &temp, asked.load(Ordering::Acquire)).await
+                    before_bytes(link, sftp, in_place, &temp, asked.load(Ordering::Acquire)).await
                 },
             };
         }
@@ -3721,7 +3731,7 @@ async fn sftp_upload(
                     Partial::Kept { part: temp }
                 } else {
                     let may_be_open = asked.load(Ordering::Acquire) && !refused(&error);
-                    before_bytes(sftp, in_place, &temp, may_be_open).await
+                    before_bytes(link, sftp, in_place, &temp, may_be_open).await
                 };
                 return Outcome::Failed { error, partial };
             }

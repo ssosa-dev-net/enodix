@@ -230,7 +230,7 @@ export type SyncReason =
   | "size"
   | "newer"
   | "targetNewer"
-  /** Its last upload failed its checksum: sent again (#522). */
+  /** Its last upload failed its checksum or was cut short: sent again (#522, #659). */
   | "failedCheck";
 
 export interface SyncItem {
