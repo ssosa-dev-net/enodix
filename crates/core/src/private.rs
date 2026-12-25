@@ -85,7 +85,8 @@ pub fn make_folders(path: &Path) -> io::Result<()> {
 /// make folders (#176). One that somebody else made there first is refused:
 /// they could take away what is written in it, or keep this user out. The
 /// administrator, and whom the folder above it belongs to, may have made it.
-/// Nothing but making it on Windows.
+/// So may whoever a new file in it belongs to: a file server can give what
+/// this user makes to another account. Nothing but making it on Windows.
 pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
     make_folders(path)?;
     #[cfg(unix)]
@@ -98,7 +99,7 @@ pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
         }
         // The link too, if it is one.
         for owner in [fs::symlink_metadata(path)?.uid(), fs::metadata(path)?.uid()] {
-            if !trusted.contains(&owner) {
+            if !trusted.contains(&owner) && owner_of_a_new_file(path).ok() != Some(owner) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("the folder is there already and belongs to another account, with the number {owner}"),
@@ -107,6 +108,24 @@ pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whom a file belongs to that this user makes in `folder`; it is taken away
+/// again.
+#[cfg(unix)]
+fn owner_of_a_new_file(folder: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let name = format!(
+        ".owner-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    );
+    let path = folder.join(name);
+    let mut options = OpenOptions::new();
+    let new = new_file(options.write(true).create_new(true)).open(&path)?;
+    let owner = new.metadata().map(|metadata| metadata.uid());
+    fs::remove_file(&path)?;
+    owner
 }
 
 /// [`fs::create_dir`], the folder 0700 on Unix.

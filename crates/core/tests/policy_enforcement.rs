@@ -32,7 +32,7 @@ use enodix_core::policy::{self, Policy, Reading};
 use enodix_core::preferences::Preferences;
 use enodix_core::session::{
     system_ssh_target_asking, AlgorithmKind, CloseReason, HostWay, LocalTarget, NegotiationFailure,
-    OpenError, OpenOptions, SessionEvent, SessionEvents, SessionManager, SessionState,
+    OpenError, OpenOptions, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
     SessionTarget, SshAuth, SshTarget, TerminalSize, LEGACY_ALGORITHMS, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
@@ -47,7 +47,8 @@ use support::http::TestHttpServer;
 use support::jobs::{approved, folder, follow, run, snippet, Lab};
 use support::telnet::{TestTelnetServer, USERNAME_PROMPT};
 use support::{
-    known_hosts, manager, output_ending_with, output_until_closed, TestSshServer, PROMPT, WAIT,
+    known_hosts, manager, output_ending_with, output_until_closed, TestSshServer, PASSWORD, PROMPT,
+    USERNAME, WAIT,
 };
 use syslog::{kinds, SyslogServer};
 use tokio::io::AsyncReadExt;
@@ -815,17 +816,23 @@ async fn session_logs_required_holds_what_is_typed_until_the_log_is_there() {
     );
 }
 
-/// A stored login that the session types is sent once the log is there too.
-#[tokio::test]
-async fn session_logs_required_sends_no_stored_login_before_the_log_is_there() {
-    let _in_force = policy(LOGS);
-    let server = TestTelnetServer::start().await;
+/// A telnet host whose login questions are answered from its profile.
+fn answering(server: &TestTelnetServer) -> Lab {
     let file = format!(
         "address: 127.0.0.1\nport: {}\nprotocol: telnet\nanswer_login: true\ncredential_profile: lab\n",
         server.port()
     );
-    let lab = Lab::new(&[("r1.yaml", file)]);
-    let (id, disk) = (HostId::new("r1.yaml"), Held::default());
+    Lab::new(&[("r1.yaml", file)])
+}
+
+/// A session to that host, which asks for a username by now; `disk` holds its
+/// log.
+async fn opened_telnet(
+    manager: &SessionManager,
+    lab: &Lab,
+    disk: &Held,
+) -> (SessionId, SessionEvents) {
+    let id = HostId::new("r1.yaml");
     let logs = LogFolder::new(lab.temp.path().join("logs"));
     let log = logs.host_log(&lab.workspace, &id).unwrap();
     let session = Profiles::new(&lab.store, &lab.workspace).host_session(&id, HostWay::Telnet);
@@ -833,15 +840,15 @@ async fn session_logs_required_sends_no_stored_login_before_the_log_is_there() {
         log: Some(disk.holds(log)),
         ..OpenOptions::default()
     };
-    let manager = manager();
-    let (_id, mut events) = manager.open_host(session.unwrap(), SIZE, options);
+    let (id, mut events) = manager.open_host(session.unwrap(), SIZE, options);
     settled(&mut events).await.unwrap();
     output_ending_with(&mut events, USERNAME_PROMPT).await;
-    let meanwhile = tokio::time::timeout(3 * LOGIN_ANSWER_SETTLE, events.next()).await;
-    assert!(meanwhile.is_err(), "{meanwhile:?}");
+    (id, events)
+}
 
-    disk.let_go();
-    tokio::time::timeout(SOON, async {
+/// The first username and password the device got.
+async fn first_login(server: &TestTelnetServer, events: &mut SessionEvents) -> (String, String) {
+    let given = async {
         while server.logins().is_empty() {
             match events.next().await.expect("it goes on") {
                 SessionEvent::Output(bytes) => events.acknowledge(bytes.len()),
@@ -849,9 +856,47 @@ async fn session_logs_required_sends_no_stored_login_before_the_log_is_there() {
                 other => panic!("{other:?}"),
             }
         }
-    })
-    .await
-    .unwrap();
+        server.logins().remove(0)
+    };
+    tokio::time::timeout(SOON, given).await.unwrap()
+}
+
+/// A stored login that the session types is sent once the log is there too.
+#[tokio::test]
+async fn session_logs_required_sends_no_stored_login_before_the_log_is_there() {
+    let _in_force = policy(LOGS);
+    let (server, disk) = (TestTelnetServer::start().await, Held::default());
+    let lab = answering(&server);
+    let manager = manager();
+    let (_id, mut events) = opened_telnet(&manager, &lab, &disk).await;
+    let meanwhile = tokio::time::timeout(3 * LOGIN_ANSWER_SETTLE, events.next()).await;
+    assert!(meanwhile.is_err(), "{meanwhile:?}");
+
+    disk.let_go();
+    let login = first_login(&server, &mut events).await;
+    assert_eq!(login, (USERNAME.to_owned(), PASSWORD.to_owned()));
+}
+
+/// What the user typed meanwhile, as nothing seemed to happen, goes first and
+/// ends that login: it is no answer to the questions after a stored username.
+#[tokio::test]
+async fn session_logs_required_sends_what_was_typed_before_a_stored_login() {
+    let _in_force = policy(LOGS);
+    let typed = ("typed".to_owned(), "by hand".to_owned());
+    // Whichever comes first when the log is there, by chance.
+    for _ in 0..8 {
+        let (server, disk) = (TestTelnetServer::start().await, Held::default());
+        let lab = answering(&server);
+        let manager = manager();
+        let (id, mut events) = opened_telnet(&manager, &lab, &disk).await;
+        tokio::time::sleep(LOGIN_ANSWER_SETTLE).await;
+        for line in [&typed.0, &typed.1] {
+            manager.write(id, format!("{line}\r").into()).unwrap();
+        }
+        tokio::time::sleep(LOGIN_ANSWER_SETTLE).await;
+        disk.let_go();
+        assert_eq!(first_login(&server, &mut events).await, typed);
+    }
 }
 
 /// The log stops while the session is open (a full disk): the session stays

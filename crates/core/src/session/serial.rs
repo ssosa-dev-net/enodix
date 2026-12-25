@@ -635,6 +635,9 @@ pub(super) async fn run(
                 logged.await;
                 login_answer::answerable(login.as_ref()).await
             }, if login_due.is_some() && transfer.is_none() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Never an answer after a lock of the vault (#355), nor by
                 // a definition whose approval was taken back or cannot be
                 // read (#211).

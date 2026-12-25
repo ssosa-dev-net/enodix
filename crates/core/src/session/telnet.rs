@@ -332,6 +332,9 @@ pub(super) async fn run(
                 logged.await;
                 login_answer::answerable(login.as_ref()).await
             }, if login_due.is_some() => {
+                if link.typed_waits() {
+                    continue;
+                }
                 // Before the login goes on: its next question is hidden. One
                 // that goes on by the defaults, as nobody approved the
                 // definition, is answerable without any approval.

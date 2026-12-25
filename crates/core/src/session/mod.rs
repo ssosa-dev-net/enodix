@@ -4539,6 +4539,14 @@ impl Link {
         }
     }
 
+    /// Whether the user typed something that waits for the log: it goes to the
+    /// device before a stored login does, which it may put an end to.
+    fn typed_waits(&self) -> bool {
+        let typed = |command: &Command| matches!(command, Command::Write(_) | Command::Break);
+        let log = self.required_log.as_ref();
+        log.is_some_and(|log| log.held.iter().any(typed))
+    }
+
     /// The next command. Losing the session's owner counts as `Close`, and
     /// so does losing its events' reader: a session whose output is paused
     /// (flow control) sends nothing that would tell it otherwise (#118).
