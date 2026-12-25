@@ -8,7 +8,7 @@
 //! in its `webview2/mod.rs`): a change of wry's version means a look there.
 //!
 //! WebView2's objects belong to the app's own thread, where its messages are
-//! handled, and are used and counted only there.
+//! handled, and are used only there.
 //!
 //! Also here: the browser's own keys, which every window has off (#543).
 

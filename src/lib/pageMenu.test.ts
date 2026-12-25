@@ -39,9 +39,20 @@ test("a terminal keeps it: xterm.js puts its field under the pointer", () => {
   expect(shown("canvas")).toBe(true);
 });
 
-test("a tick box is no text", () => {
-  document.body.innerHTML = "<input type=checkbox>";
+test.each([
+  "<input type=checkbox>",
+  "<input type=color>",
+  "<input disabled>",
+  "<input readonly>",
+  "<fieldset disabled><input></fieldset>",
+])("%s is no field to type in: its menu would be the page's", (field) => {
+  document.body.innerHTML = field;
   expect(shown("input")).toBe(false);
+});
+
+test("nor is a disabled text area", () => {
+  document.body.innerHTML = "<textarea disabled></textarea>";
+  expect(shown("textarea")).toBe(false);
 });
 
 test("selected text keeps the engine's menu, for Copy, and only on it", () => {

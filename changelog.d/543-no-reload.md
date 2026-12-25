@@ -5,5 +5,5 @@ Fixed
   browser's other keys (find, print, zoom) are off too; in a terminal every
   key still goes to the device [543].
 - A right-click where the app has no menu of its own no longer shows the web
-  engine's, whose Reload did the same. Fields, selected text and terminals
-  keep their menu [543].
+  engine's, whose Reload did the same. Fields you can type in, selected
+  text and terminals keep their menu [543].

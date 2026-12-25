@@ -1,14 +1,15 @@
 // No menu of the web engine's own on the page (#543). A right-click where the
 // app has no menu shows the engine's (WebView2, WebKitGTK), and its Reload
 // loads the page anew, which in the main window ends every session. The
-// engine's menu stays where it is about text and has no Reload: in a field,
+// engine's menu stays where it is about text and has no Reload: in a field
+// that can be typed in (on a disabled one the engine shows the page's menu),
 // on selected text, and in a terminal, where xterm.js puts its field under
 // the pointer for it (a right-click that pastes is the terminal's own).
 
 const TEXT = [
-  "input:not([type=checkbox], [type=radio], [type=range], [type=button])",
-  "textarea",
-  "[contenteditable]",
+  "input:enabled:not([readonly], [type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=image], [type=button], [type=submit], [type=reset])",
+  "textarea:enabled:not([readonly])",
+  "[contenteditable]:not([contenteditable=false])",
   ".xterm",
 ].join(", ");
 
