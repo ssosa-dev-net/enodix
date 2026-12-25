@@ -212,7 +212,9 @@ Masking is a best effort: a list of known commands and forms, checked
 after the fact, not a guarantee. It covers every built-in platform (Cisco
 IOS and IOS XE, NX-OS, Arista EOS, Junos in `set` and braces form, Nokia
 SR Linux and FRR), whatever the host's platform says, plus the private keys
-of WireGuard and VyOS. What is masked:
+of WireGuard and VyOS. It also knows the forms of six platforms that are not
+built in, [from their manuals only](#platforms-that-are-not-built-in). What is
+masked:
 
 - the value after `password` and `secret` and their types (`0`, `5`, `7`,
   `8`, `8a`, `9`, `sha512`) or a word that describes it (`clear`, `md5`,
@@ -238,12 +240,16 @@ of WireGuard and VyOS. What is masked:
   and its `-----END ...-----` line (private keys, certificates, static keys)
   and an IOS certificate or key in hexadecimal (up to its `quit`) become one
   `<masked>` line. A block with no end is masked to the end of the file.
-  These are the only lines a masked file does not keep one for one;
+  These, and a line that a RouterOS export breaks into several, are the only
+  lines a masked file does not keep one for one;
+- the forms of [platforms that are not built
+  in](#platforms-that-are-not-built-in);
 - whatever a host's platform adds with `secret_patterns` (see
   [`_platforms.yaml`](inventory.md#_platformsyaml)).
 
 Description, remark and comment lines are left alone, and so are a
-neighbor's description and a Junos `set ... description`.
+neighbor's description, a Junos or PAN-OS `set ... description`, a FortiOS
+`set comments` and the description of an ASA `name`.
 
 After a secret, only words known to follow one there stay on the line (`RO` and
 its access list, `role network-admin`, `address 203.0.113.1`). From the
@@ -273,9 +279,29 @@ These are not covered, and a secret in them stays:
   word that may follow a password there comes before it (`username bob
   password my role x` keeps `role x`).
 
-A platform you added yourself is masked only where it uses the words above,
-as FortiOS (`ENC`), PAN-OS, IOS-XR, AOS-CX (`ciphertext`) and RouterOS
-(`password=`) often do. No whole configuration of those was tried.
+### Platforms that are not built in
+
+You can [add a platform yourself](inventory.md#_platformsyaml). For these six,
+the masking was checked against the vendors' manuals only: against sample
+configurations written from them, never against the configuration of a real
+device. Look through the first masked file of each with care.
+
+| Platform | Known, besides the forms above |
+| --- | --- |
+| Cisco ASA | `passwd`, `failover key`, the key of an `aaa-server ... host`, `radius-common-pw`, `ldap-login-password`, `ldap-dn`, `logging ftp-server`, `authentication key eigrp`, `snmp-server host ... community` |
+| Cisco IOS-XR | `password6`, the hosts under `snmp-server vrf`, HSRP `authentication` and VRRP `text-authentication`, `lsp-password` and `hello-password`, OSPFv3 `encryption ipsec` |
+| Fortinet FortiOS | every value after `ENC`, the community names under `config system snmp community` |
+| Palo Alto PAN-OS | every value its master key encrypts (`-AQ==...`), `phash`, `authpwd`, `privpwd`, `snmp-community-string`, trap communities; as `set` commands and with braces |
+| HPE Aruba AOS-CX | every value after `ciphertext` or `plaintext`, `auth-pass`, `priv-pass`, `snmp-server host ... community` |
+| MikroTik RouterOS | the parameters that MikroTik lists as sensitive (`password=`, `secret=`, `passphrase=`, `private-key=`, `auth-key=`, `pin=` and more), the names under `/snmp community`. A line broken with `\` that holds a secret becomes one line |
+
+Not covered on them: a secret inside a RouterOS script (`source=`) unless it is
+written as `password=...`, a FortiOS or PAN-OS value in clear text after a word
+this page does not name, and the XML form of a PAN-OS configuration, where only
+hashes and values that start with `-AQ==` are masked.
+
+Any other platform you add is masked only where it uses the forms on this
+page. `secret_patterns` in its definition covers the rest.
 
 Read a masked file before you share it. Export of a job run's output is not a
 configuration and is not masked.

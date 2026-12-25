@@ -32,6 +32,13 @@ const MINE = {
   source: "workspace",
   error: null,
 };
+/** A built-in one no real device was tried with (#86). */
+const UNTRIED = {
+  definition: { ...MINE.definition, name: "nxos", otherNames: [] },
+  source: "builtIn",
+  error: null,
+  unverified: true,
+};
 
 // jsdom lays nothing out: what is scrolled to is told by the calls.
 const scrolled = vi.fn<(this: Element) => void>();
@@ -46,7 +53,7 @@ beforeEach(async () => {
   scrolled.mockClear();
   const workspace = {
     root: "/w",
-    platforms: [MINE],
+    platforms: [MINE, UNTRIED],
   } as unknown as WorkspaceView;
   inventory.workspace = workspace;
   shell = fakeShell();
@@ -262,4 +269,13 @@ test("a form is unsaved once something in it was changed", async () => {
     await press("cancel");
     expect(unsavedForms()).toEqual([]);
   }
+});
+
+test("a platform tried on no real device says so in the list", () => {
+  const said = (name: string) =>
+    document.querySelector(
+      `[data-platform="${name}"] [data-platform-unverified]`,
+    )?.textContent;
+  expect(said("nxos")).toBe("not verified on a real device");
+  expect(said("mine")).toBeUndefined();
 });

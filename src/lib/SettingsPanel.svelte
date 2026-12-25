@@ -39,6 +39,7 @@
     MAX_KEEPALIVE_MAX,
     MAX_PASTE_LINE_DELAY_MS,
     MAX_PASTE_WAIT_PROMPT_SECS,
+    UNVERIFIED,
     approveRetention,
     deleteHeldRetention,
     retentionAsks,
@@ -218,6 +219,15 @@
       .sort((a, b) => a.localeCompare(b));
     return [...defined, ...others];
   });
+
+  /** The definitions no real device has been tried with (#86). */
+  const unverified = $derived(
+    new Set(
+      (inventory.workspace?.platforms ?? [])
+        .filter((listed) => listed.unverified)
+        .map((listed) => listed.definition.name),
+    ),
+  );
 
   /** The definition the platform that applies finds, if one applies. */
   const platformMatch = $derived.by(() => {
@@ -1494,6 +1504,9 @@
     >
       {#if platformMatch.definition}
         Platform definition: {platformMatch.definition}
+        {#if unverified.has(platformMatch.definition)}
+          <span data-platform-unverified>({UNVERIFIED})</span>
+        {/if}
       {:else if platformMatch.broken}
         The platform definition {platformMatch.broken} has a pattern that cannot be
         used, so it is not used.
@@ -1509,7 +1522,10 @@
   {/if}
   <datalist id="platforms">
     {#each platformNames as name (name)}
-      <option value={name}></option>
+      <option
+        value={name}
+        label={unverified.has(name) ? `${name}: ${UNVERIFIED}` : undefined}
+      ></option>
     {/each}
   </datalist>
 {:else}
