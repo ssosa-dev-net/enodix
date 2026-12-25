@@ -1882,7 +1882,7 @@ async fn flood(lines: usize, length: usize) -> SessionTarget {
 async fn a_syslog_server_that_does_not_answer_costs_bounded_memory_and_is_said() {
     let setup = setup();
     // A port nobody listens on, taken again below.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((support::own_loopback(), 0)).unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let target = format!("tcp://{address}").parse().unwrap();
@@ -2096,7 +2096,7 @@ async fn a_syslog_server_that_hangs_up_right_away_is_said_once_and_loses_nothing
 #[tokio::test(flavor = "multi_thread")]
 async fn a_syslog_server_nobody_answers_for_over_udp_is_said_once() {
     let setup = setup();
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = UdpSocket::bind((support::own_loopback(), 0)).unwrap();
     let address = format!("udp://{}", socket.local_addr().unwrap());
     drop(socket);
     setup.copies.set(None, Some(address.parse().unwrap()));
