@@ -100,11 +100,12 @@ These need hardware, devices or setups the project does not have.
   devices rarely need it, and it opens a way from the device to this
   computer's screen and keyboard. If it ever comes, it is off by default and
   asks on this computer first.
-- A FIPS mode, for 1.0: the cryptography comes from `ring` and the RustCrypto
+- A FIPS mode: the cryptography comes from `ring` and the RustCrypto
   packages, and we know of no validated module among them.
 - Importing from Termius
-  ([#141](https://github.com/ssosa-dev-net/enodix/issues/141)): it documents
-  no way to export its hosts.
+  ([#141](https://github.com/ssosa-dev-net/enodix/issues/141)): its
+  app documents no way to export hosts, and its command line tool, which has
+  one, is no longer maintained.
 
 What this means for somebody who moves from SecureCRT, MobaXterm, PuTTY or
 Termius is in

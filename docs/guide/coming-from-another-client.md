@@ -2,14 +2,14 @@
 
 enodix can bring your hosts over from SecureCRT, MobaXterm, PuTTY and KiTTY
 ([Import hosts](inventory.md#import-hosts)). Some things those programs and
-Termius do, it does not. This page lists them, so that you find out before
-you move and not on the day you need one.
+Termius do, it does not. This page lists the main ones, so that you find out
+before you move and not on the day you need one.
 
 You do not have to remove the old program. For most rows below the simplest
 answer is to keep it for that one thing.
 
-There is no import from Termius, because Termius documents no way to export
-its hosts. An SSH config or a CSV file you make from them can be imported.
+There is no import from Termius. Its app documents no way to export hosts, and
+its command line tool, which has one, is no longer maintained. An SSH config or a CSV file you make from them can be imported.
 
 ## What enodix does not have
 
@@ -17,12 +17,12 @@ its hosts. An SSH config or a CSV file you make from them can be imported.
 | --------------------------------------- | ------------------------------ | ------------------------------------------------------ | ------------------------------------------------------------------- |
 | Kerberos logins (GSSAPI)                | SecureCRT, PuTTY               | No. Waits until somebody asks                          | [Run `ssh` yourself](#run-ssh-yourself), or keep the old program    |
 | Smart cards (PIV, CAC, PKCS #11)        | SecureCRT                      | No. Waits until somebody asks                          | [Run `ssh` yourself](#run-ssh-yourself), or keep the old program    |
-| A FIPS mode                             | SecureCRT on Windows           | No. Not planned for 1.0                                 | Keep a program with a validated library where the rules ask for one |
+| A FIPS mode                             | SecureCRT on Windows           | No. Not planned                                        | Keep a program with a validated library where the rules ask for one |
 | SSH protocol 1                          | SecureCRT, PuTTY               | No. Not planned                                        | Telnet or the console port, or keep the old program                 |
 | The RC4 and Blowfish ciphers            | PuTTY                          | No. Not planned                                        | Telnet or the console port, or keep the old program                 |
 | X11 forwarding                          | SecureCRT, MobaXterm, PuTTY    | No. Not planned for 1.0                                | [Run `ssh` yourself](#run-ssh-yourself) with an X server of your own |
 | A built-in X server                     | MobaXterm                      | No. Not planned                                        | A separate X server, or keep the old program                        |
-| Remote desktops (RDP, VNC)              | MobaXterm                      | No. Not planned                                        | Your system's own remote desktop program                            |
+| Remote desktops (RDP, VNC)              | MobaXterm, SecureCRT (RDP, on Windows) | No. Not planned                                | Your system's own remote desktop program                            |
 | A macOS version                         | SecureCRT, Termius             | [Later](https://github.com/ssosa-dev-net/enodix/issues/171), no date | Keep the old program on the Mac                       |
 | A phone or tablet app                   | Termius, SecureCRT (iOS)       | Out of scope for now                                   | Keep the old program there                                          |
 | Shared vaults and single sign-on        | Termius                        | No, and no accounts or cloud service                   | [A team's own secret manager](#logins-a-team-shares)                |
@@ -41,8 +41,8 @@ and say what you connect to with it.
 ## Why not
 
 - **RDP, VNC and an X server** are for servers. enodix is for network
-  devices, which are managed from a terminal. The MobaXterm import lists RDP
-  and VNC sessions as not supported and leaves them out.
+  devices, which are managed from a terminal. The imports from MobaXterm and
+  SecureCRT list such sessions as not supported and leave them out.
 - **X11 forwarding** would also give the device a way to the screen and
   keyboard of your computer.
 - **FIPS.** enodix's cryptography comes from the `ring` library and the
@@ -63,7 +63,11 @@ computer. The `ssh` command you run in it is your system's, with your own
 library, `-X` for X11. Whether each works depends on how your client was
 built and on the device.
 
-It is then not a session of enodix: the host's credential profile, jump
+A smart card may also work in a session of enodix: a profile set to **SSH
+agent** uses whatever keys your agent holds, and OpenSSH's agent can load a
+card's (`ssh-add -s`). This has not been tested.
+
+A connection made with that `ssh` is not a session of enodix: the host's credential profile, jump
 hosts and trusted host keys are not used, it is not logged, and jobs and
 multi-send skip it.
 
