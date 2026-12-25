@@ -517,6 +517,12 @@ vault is unlocked, the app cannot know whether it has newer logins. The card
 says so, and no login of the vault is used until then. Unlock the keyring and
 press **Look again**, or press **Use the vault's** to use them as they are.
 
+A login that only Credential Manager has is moved into the vault. If the app
+says that the vault file is older than the one this computer last saw, the
+login stays in Credential Manager too, so that it is not lost when you put the
+newer file back. It is removed there once the vault has it for good: you chose
+**Use this file as it is**, you saved a change, or the newer file is back.
+
 ### Two copies of the app
 
 Two copies of the app can have the same vault unlocked. A password saved in one
