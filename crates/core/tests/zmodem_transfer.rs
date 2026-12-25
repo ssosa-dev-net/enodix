@@ -991,6 +991,57 @@ async fn a_device_flooding_requests_cannot_make_the_session_queue_without_end() 
     flooding.join().unwrap();
 }
 
+/// A refused file that the device offers once more is one skipped file, and
+/// the file after it comes: when a second ZRINIT crossed the offer (the
+/// device takes a second ZSKIP as the answer to the next file), and when our
+/// ZSKIP came damaged (the device waits for another).
+#[tokio::test]
+async fn a_refused_file_offered_twice_is_skipped_once() {
+    // The next file must come before the session takes its ZSKIP for lost:
+    // time enough for a busy machine.
+    let patient = TransferTimeouts {
+        reply: Duration::from_secs(10),
+        ..QUICK
+    };
+    for (faults, timeouts) in [
+        (
+            ZFaults {
+                offer_twice: Some("../b.txt".into()),
+                ..ZFaults::default()
+            },
+            patient,
+        ),
+        (
+            ZFaults {
+                lose_a_skip: true,
+                ..ZFaults::default()
+            },
+            QUICK,
+        ),
+    ] {
+        let mut console = console().await;
+        let inbox = console.inbox();
+        let device = console.device(
+            ZRole::Send(vec![
+                ("../b.txt".into(), b"b".to_vec()),
+                ("c.txt".into(), b"c".to_vec()),
+            ]),
+            faults,
+        );
+        console.offered().await;
+        console
+            .start(TransferAction::Receive(inbox.clone()), false, timeouts)
+            .await;
+        let statuses = until_ended(&mut console.events).await;
+        let last = statuses.last().unwrap();
+        assert_eq!(last.state, TransferState::Done, "{last:?}");
+        assert_eq!((last.files_done, last.files_skipped), (1, 1));
+        assert_eq!(last.announced.map(|announced| announced.files), Some(2));
+        assert_eq!(listing(&inbox), ["c.txt"]);
+        assert_eq!(device_saw(device).await.ended, ZEnded::Done(Vec::new()));
+    }
+}
+
 /// A receive takes so many files (skipped ones counted), then asks before
 /// more (#351): yes takes as many again, no ends it there. What the device
 /// announced of its batch is told.
