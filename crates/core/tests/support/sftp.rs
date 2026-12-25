@@ -96,6 +96,9 @@ pub struct SftpQuirks {
     /// A `stat` or `lstat` of a file of this name is never answered, while
     /// every other request is (#359): a device that drops one request.
     never_answer: Mutex<Option<String>>,
+    /// A file of this name is opened for writing, and another renamed to it, but
+    /// neither is ever answered (#616): a device whose answer is lost.
+    keep_quiet_about: Mutex<Option<String>>,
     /// A `stat` or `lstat` of a file of this name is answered this long
     /// after the answer is ready, while other answers go out meanwhile
     /// (#359): a device that answers one request late.
@@ -131,6 +134,7 @@ impl Default for SftpQuirks {
             mangle_next_listing: Arc::new(AtomicBool::new(false)),
             understate: Mutex::new(0),
             never_answer: Mutex::new(None),
+            keep_quiet_about: Mutex::new(None),
             answer_late: Mutex::new(None),
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
@@ -157,6 +161,17 @@ impl SftpQuirks {
     fn unanswered(&self, path: &str) -> bool {
         let name = path.rsplit('/').next().unwrap_or(path);
         self.never_answer.lock().unwrap().as_deref() == Some(name)
+    }
+
+    /// From now on a file called `name` is opened for writing, and another
+    /// renamed to it, without the answer ever going out.
+    pub fn keep_quiet_about(&self, name: &str) {
+        *self.keep_quiet_about.lock().unwrap() = Some(name.to_owned());
+    }
+
+    fn is_quiet_about(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        self.keep_quiet_about.lock().unwrap().as_deref() == Some(name)
     }
 
     /// From now on the answer to a `stat` or `lstat` of a file called
@@ -732,6 +747,9 @@ impl russh_sftp::server::Handler for FolderServer {
             return Err(StatusCode::Failure.into());
         }
         fs::rename(from, to).map_err(|e| refusal(&e))?;
+        if self.quirks.is_quiet_about(&newpath) {
+            return Err(unanswered());
+        }
         Ok(ok(id))
     }
 
@@ -770,8 +788,12 @@ impl russh_sftp::server::Handler for FolderServer {
         if path.is_dir() {
             return Err(StatusCode::Failure.into());
         }
+        let writes = pflags.contains(OpenFlags::WRITE);
         let options: fs::OpenOptions = pflags.into();
         let file = options.open(path).map_err(|e| refusal(&e))?;
+        if writes && self.quirks.is_quiet_about(&filename) {
+            return Err(unanswered());
+        }
         let handle = self.handle(Open::File(file));
         Ok(Handle { id, handle })
     }

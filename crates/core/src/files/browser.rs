@@ -23,6 +23,7 @@
 //! vault locks.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -191,18 +192,18 @@ impl Browser {
     /// Makes the folder `path`.
     async fn make_folder(&self, path: &str) -> Result<(), FileError> {
         let change = Change::of(FileChangeKind::NewFolder, path);
-        self.recorded(&change, self.sftp.make_folder(path).await)
+        self.recorded(&change, self.sftp.make_folder(path)).await
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
         let change = Change::renamed(from, to);
-        self.recorded(&change, self.sftp.rename(from, to).await)
+        self.recorded(&change, self.sftp.rename(from, to)).await
     }
 
     /// Deletes the empty folder `path`.
     async fn delete_folder(&self, path: &str) -> Result<(), FileError> {
         let change = Change::of(FileChangeKind::Delete, path);
-        self.recorded(&change, self.sftp.delete_folder(path).await)
+        self.recorded(&change, self.sftp.delete_folder(path)).await
     }
 
     /// Deletes the file or link at `path`, and the note that the file's upload
@@ -217,7 +218,7 @@ impl Browser {
             note = None;
         }
         let change = Change::of(FileChangeKind::Delete, path);
-        self.recorded(&change, self.sftp.delete_file(path).await)?;
+        self.recorded(&change, self.sftp.delete_file(path)).await?;
         if let Some(note) = note {
             link.forget_upload(&note.path).await;
         }
@@ -226,11 +227,22 @@ impl Browser {
 
     async fn set_mode(&self, path: &str, mode: u32) -> Result<(), FileError> {
         let change = Change::permissions(path, mode);
-        self.recorded(&change, self.sftp.set_mode(path, mode).await)
+        self.recorded(&change, self.sftp.set_mode(path, mode)).await
     }
 
-    fn recorded(&self, change: &Change, answer: Result<(), FileError>) -> Result<(), FileError> {
-        self.record.answered(&self.host.get(), change, &answer);
+    /// Records what `request`, which makes `change`, comes to.
+    async fn recorded(
+        &self,
+        change: &Change<'_>,
+        request: impl Future<Output = Result<(), FileError>>,
+    ) -> Result<(), FileError> {
+        // Nothing is sent any more then, and what is left of a folder or a
+        // synchronisation is asked for all the same.
+        let lost = self.sftp.lost_reason().is_some();
+        let answer = request.await;
+        if !lost {
+            self.record.answered(&self.host.get(), change, &answer);
+        }
         answer
     }
 }

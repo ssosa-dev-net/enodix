@@ -10,7 +10,8 @@
 //!
 //! What is not there: a download, which changes nothing, and what left the
 //! device as it was (it refused, or nothing was sent). A change that may have
-//! been made is there as failed.
+//! been made is there as failed. So is a file the device refused once its bytes
+//! had begun to go, or over SCP, where nobody can say what is left of it.
 
 use super::sftp::FileError;
 use super::transfer::{Direction, Outcome, Partial, Transfer};

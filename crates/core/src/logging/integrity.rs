@@ -261,14 +261,16 @@ pub(crate) enum Entry {
         /// When it began.
         started: String,
         /// The lines it was to be sent, with secrets hidden, as SHA-256
-        /// ([`Entry::JobHost`]); `None` for one that was sent none.
+        /// ([`Entry::JobHost`]); `None` for one that got no channel, and so was
+        /// sent none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sent_digest: Option<String>,
     },
     /// Something was changed on a device from the Files tab (#616), or was
     /// begun to be: `failed` if it may have come only halfway, or the device
     /// did not say. It is written once that ended; what the device refused is
-    /// not there.
+    /// not there, unless that may have left something (a file over SCP, or one
+    /// whose bytes had begun to go).
     FileChange {
         change: FileChangeKind,
         by: By,

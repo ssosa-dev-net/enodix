@@ -1110,7 +1110,8 @@ which computer did it, and with which version of the app:
   forward, and for a config backup on login whose answer could not be kept.
 - The **config backup made as you log in**
   ([back up on login](config-backups.md#back-up-on-login)): of which host, how
-  it ended, and the digest of what was sent.
+  it ended, and, if the app could begin on the device, the digest of the lines
+  for that host.
 - What the **Files tab** changed on a device: a file sent or saved in the
   editor, a file or folder deleted or renamed, a folder made, permissions set.
   It is one line for each, also for those of a folder or of **Synchronise**: the
@@ -1119,7 +1120,8 @@ which computer did it, and with which version of the app:
   hash. The line is written when the change ended. What the device refused is
   not there, nor what stopped before anything was sent. A change that was cut
   off, or that the device never answered for, is there as failed or cancelled:
-  it may have been made.
+  it may have been made. So is a file that the device refused over SCP, or once
+  its bytes had begun to go: the app cannot tell what is left of it.
 
 No line holds output, a line that was sent, what is in a file, or a secret. Why a
 host failed is left to `run.yaml`, as it can quote what the device said, and an
@@ -1175,9 +1177,10 @@ after the line you kept. It does not say that the device did what it was sent.
 Not in the record: a paste or a snippet without steps that was sent without a
 question (it is in the session's log, if that is on), a file you downloaded, a
 file sent through a terminal (ZMODEM, XMODEM, YMODEM) or taken from a
-[temporary server](files.md#a-tftp-server-for-devices-that-fetch-files), what was going on in the Files tab or in a backup
-on login when the app was ended, a no, and a yes for one session to any other
-question, such as a host key, a proxy command or a keepalive text.
+[temporary server](files.md#a-tftp-server-for-devices-that-fetch-files), what was
+going on in the Files tab or in a backup on login when the app was ended, a no,
+and a yes for one session to any other question, such as a host key, a proxy
+command or a keepalive text.
 
 ### Copies of the logs elsewhere
 

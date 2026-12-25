@@ -62,7 +62,7 @@ pub struct RunCheck {
     /// from before it told of runs, or recorded in another log folder.
     pub not_recorded: usize,
     /// How many other things it tells of: a snippet's steps, pastes, scripts
-    /// in sessions, approvals.
+    /// in sessions, files changed on devices, backups on login, approvals.
     pub actions: usize,
 }
 

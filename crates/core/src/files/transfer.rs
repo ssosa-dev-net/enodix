@@ -2825,7 +2825,17 @@ async fn place_upload(
     match device_step(sftp, sftp.rename(temp, remote)).await {
         Ok(()) => return Ok(Placed::Renamed),
         Err(TransferError::Device(FileError::AlreadyExists { .. })) => {}
-        Err(error) => return fail(error, remove_remote(sftp, temp).await),
+        Err(error) => {
+            let partial = match (remove_remote(sftp, temp).await, &error) {
+                // It is not at that name, and the device did not say that it
+                // did not rename it.
+                (Partial::Nothing, error) if !matches!(error, TransferError::Device(_)) => {
+                    Partial::Unknown
+                }
+                (partial, _) => partial,
+            };
+            return fail(error, partial);
+        }
     }
     // Only a file is moved aside: a folder stays where the device's own
     // programs look for it (#524).
@@ -2905,12 +2915,13 @@ async fn device_step<T>(
 }
 
 /// What a stop before the first byte leaves: the file the probe made at
-/// the temporary name (nothing, in place).
-async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str) -> Partial {
-    if in_place {
-        Partial::Nothing
-    } else {
-        remove_remote(sftp, temp).await
+/// the temporary name. In place there is none, but opening the file empties
+/// it: `may_be_open` says that the device was asked to, and did not refuse.
+async fn before_bytes(sftp: &Sftp, in_place: bool, temp: &str, may_be_open: bool) -> Partial {
+    match (in_place, may_be_open) {
+        (false, _) => remove_remote(sftp, temp).await,
+        (true, true) => Partial::Unknown,
+        (true, false) => Partial::Nothing,
     }
 }
 
@@ -3340,6 +3351,7 @@ async fn sftp_upload(
     // Only a temporary file beside the target is kept: never one written in
     // place, which is the target.
     let can_keep = !in_place;
+    let asked = std::sync::atomic::AtomicBool::new(false);
     let writer = tokio::select! {
         biased;
         () = cancelled(cancel.clone()) => {
@@ -3347,11 +3359,12 @@ async fn sftp_upload(
                 partial: if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    before_bytes(sftp, in_place, &temp).await
+                    before_bytes(sftp, in_place, &temp, asked.load(Ordering::Acquire)).await
                 },
             };
         }
         created = while_connected(sftp, within(sftp, async {
+            asked.store(true, Ordering::Release);
             let writer = match &resumed {
                 Some(_) => sftp.open_write_at(&temp, start).await,
                 None => sftp.create(&temp).await,
@@ -3363,7 +3376,9 @@ async fn sftp_upload(
                 let partial = if resumed.is_some() {
                     Partial::Kept { part: temp }
                 } else {
-                    before_bytes(sftp, in_place, &temp).await
+                    let refused = matches!(error, TransferError::Device(_));
+                    let may_be_open = asked.load(Ordering::Acquire) && !refused;
+                    before_bytes(sftp, in_place, &temp, may_be_open).await
                 };
                 return Outcome::Failed { error, partial };
             }

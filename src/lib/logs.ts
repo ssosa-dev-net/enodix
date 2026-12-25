@@ -93,7 +93,8 @@ export interface RunCheck {
   elsewhere: { computer: string | null; folder: string | null; runs: number }[];
   /** Kept here, and not in this record. */
   notRecorded: number;
-  /** What else was sent or allowed: steps, pastes, scripts, approvals. */
+  /** What else was done or allowed: steps, pastes, scripts, files changed on
+   * devices, backups on login, approvals. */
   actions: number;
 }
 

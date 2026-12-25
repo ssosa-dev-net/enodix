@@ -362,6 +362,77 @@ async fn an_upload_that_was_cut_off_is_recorded_as_failed() {
     assert_eq!(told(&lines), [("upload", "/a.bin", "failed")]);
 }
 
+/// The device did it, but its answer never comes: the file at the name is the
+/// new one, or is empty, though no other is left of it.
+#[tokio::test]
+async fn a_change_the_device_does_not_answer_for_is_recorded_as_failed() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "connect_timeout: 1\n");
+    let device = place.lab.folder("device");
+    write(&device, "b.txt", "old");
+    server.serve_sftp(&device);
+    let (browsers, id, _events) = place.browse().await;
+    let local = write(&place.lab.folder("local"), "a.txt", "new");
+
+    // The new file is renamed to its name.
+    server.sftp_quirks().keep_quiet_about("a.txt");
+    let (_, sent) = browsers.send(id, local.clone(), "/a.txt").unwrap();
+    let failed = outcome(sent).await;
+    assert!(matches!(failed, Outcome::Failed { .. }), "{failed:?}");
+    assert_eq!(fs::read_to_string(device.join("a.txt")).unwrap(), "new");
+
+    // Written in place, opening it empties it.
+    server.sftp_quirks().refuse_rename();
+    server.sftp_quirks().keep_quiet_about("b.txt");
+    let (added, sent) = browsers.send_in_place(id, local, "/b.txt").unwrap();
+    let emptied = async {
+        while fs::metadata(device.join("b.txt")).unwrap().len() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, emptied).await.unwrap();
+    assert!(browsers.cancel_transfer(added.id));
+    let cancelled = outcome(sent).await;
+    assert!(matches!(cancelled, Outcome::Cancelled { .. }));
+
+    let lines = place.lines("fileChange");
+    let expected = [
+        ("upload", "/a.txt", "failed"),
+        ("upload", "/b.txt", "cancelled"),
+    ];
+    assert_eq!(told(&lines), expected);
+}
+
+/// The rest of a folder is asked for though the connection is gone. Nothing of
+/// that is sent, so only the one that was under way may have been made.
+#[tokio::test]
+async fn what_is_asked_for_after_the_connection_was_lost_is_not_recorded() {
+    let server = TestSshServer::start().await;
+    let place = place(&server, "");
+    let device = place.lab.folder("device");
+    server.serve_sftp(&device);
+    let (browsers, id, _events) = place.browse().await;
+    let local = place.lab.folder("wide");
+    for n in 0..2000 {
+        fs::create_dir(local.join(format!("{n:04}"))).unwrap();
+    }
+    let plan = browsers.plan_upload_folder(id, &local, "/").await.unwrap();
+    let begun = async {
+        while !device.join("wide/0020").exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.cut_connections().await;
+    };
+    let (started, ()) = tokio::join!(browsers.start_folder(plan.id, false), begun);
+    drop(started);
+    assert!(!device.join("wide/1999").exists(), "all were made");
+
+    let lines = place.lines("fileChange");
+    let told = told(&lines);
+    let failed = told.iter().filter(|(_, _, result)| *result == "failed");
+    assert!(failed.count() <= 1, "{told:?}");
+}
+
 async fn half_way(watch: &TransferWatch) {
     let sending = async {
         while !matches!(watch.status(), Status::Running { done, .. } if done > 0) {

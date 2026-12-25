@@ -566,7 +566,9 @@ impl WhenConnected for LoginBackup {
             let masking = super::masking_of(&backup.host.work);
             let (store, workspace) = (backup.store.clone(), backup.workspace.clone());
             let approvals = backup.gate.approvals().clone();
-            let (record, key) = (backup.gate.record.clone(), backup.key.clone());
+            // The log folder of the moment it begins, as a job has: another
+            // workspace may be open by its end.
+            let (record, key) = (backup.gate.record.now(), backup.key.clone());
             let started = chrono::Local::now();
             let sent_digest = backup.host.sent_digest(false);
             let (result, opened) = super::run::back_up_on_login(
@@ -580,18 +582,20 @@ impl WhenConnected for LoginBackup {
             )
             .await;
             let ended = super::results::result_of(&result.state).unwrap_or(JobResult::Failed);
-            record.keep(|by| Entry::LoginBackup {
-                by,
-                device: Device {
-                    workspace: Some(key.workspace),
-                    host: key.host,
-                    address: key.address,
-                    port: key.port,
-                },
-                result: ended,
-                started: started.to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
-                sent_digest: sent_digest.filter(|_| opened && ended != JobResult::NotTried),
-            });
+            if let Some(record) = record {
+                record.keep([Entry::LoginBackup {
+                    by: record.by(),
+                    device: Device {
+                        workspace: Some(key.workspace),
+                        host: key.host,
+                        address: key.address,
+                        port: key.port,
+                    },
+                    result: ended,
+                    started: started.to_rfc3339_opts(chrono::SecondsFormat::Millis, false),
+                    sent_digest: sent_digest.filter(|_| opened && ended != JobResult::NotTried),
+                }]);
+            }
             let outcome = match (result.backup, result.state) {
                 (Some(outcome), _) => outcome.into(),
                 (None, super::HostState::Failed { reason }) => {
