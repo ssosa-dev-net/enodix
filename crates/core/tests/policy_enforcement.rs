@@ -23,7 +23,7 @@ use enodix_core::session::{
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::update::{InstallKind, InstallRefused, UpdateChecker, UpdateSource, UpdateStatus};
 use enodix_core::workspace::HostId;
-use russh::kex::dh::groups::DH_GROUP14;
+use russh::kex::dh::groups::{DH_GROUP1, DH_GROUP14};
 use russh::keys::Algorithm;
 use russh::{kex, Preferred};
 use support::algorithms::{old_device, FakeDevice, Offer};
@@ -227,6 +227,39 @@ async fn legacy_crypto_forbidden_takes_no_small_group() {
         "{text}"
     );
     no_way_out(&text);
+}
+
+/// Connecting again without the group exchange (#130) offers no more than
+/// the policy allows.
+#[tokio::test]
+async fn legacy_crypto_forbidden_takes_only_a_modern_fixed_group_instead() {
+    let _in_force = policy(NO_LEGACY);
+    let device = |fixed: Vec<kex::Name>| async {
+        let mut exchanges = vec![kex::DH_GEX_SHA256];
+        exchanges.extend(fixed);
+        let server = TestSshServer::start_with_algorithms(Preferred {
+            kex: exchanges.into(),
+            ..Preferred::default()
+        })
+        .await;
+        server.quirks().send_group(DH_GROUP1);
+        server
+    };
+
+    let old = device(vec![kex::DH_G14_SHA1]).await;
+    let failure = fails(asking_for_legacy(old.port())).await;
+    assert_eq!(failure.refused_group_size, Some(1024));
+    assert_eq!(old.connections(), 1, "not tried again");
+    let text = failure.to_string();
+    assert!(text.contains(NOT_ALLOWED), "{text}");
+    no_way_out(&text);
+
+    let newer = device(vec![kex::DH_G14_SHA256, kex::DH_G14_SHA1]).await;
+    opens(&manager(), asking_for_legacy(newer.port()))
+        .await
+        .unwrap();
+    assert_eq!(newer.connections(), 2);
+    assert!(!offered_legacy(&newer));
 }
 
 /// Files, a job's host, a tunnel's jump host, and a jump host on the way to

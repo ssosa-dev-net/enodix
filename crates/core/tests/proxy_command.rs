@@ -1006,6 +1006,43 @@ async fn the_command_ends_with_the_session() {
     );
 }
 
+/// A device connected to again without the group exchange (#130): the
+/// command that carried the first connection is ended, even one that would
+/// stay, and running it once is asked about once.
+#[tokio::test]
+async fn connecting_again_for_a_small_group_ends_the_first_command_and_asks_once() {
+    let server = TestSshServer::start_with_algorithms(russh::Preferred {
+        kex: vec![russh::kex::DH_GEX_SHA256, russh::kex::DH_G14_SHA256].into(),
+        ..russh::Preferred::default()
+    })
+    .await;
+    server
+        .quirks()
+        .send_group(russh::kex::dh::groups::DH_GROUP1);
+    trust(&server);
+    let mut target = support::target_at(DEVICE, server.port());
+    target.proxy = Some(Proxy::command(
+        ProxyCommandSpec::parse(&command("--linger")).unwrap(),
+    ));
+    let manager = manager(&Approvals::in_memory());
+    let (id, mut events) = open(&manager, target).await;
+    let question = next_host_key_question(&mut events).await;
+    assert!(question.proxy_command.is_some());
+    manager
+        .decide_host_key(id, HostKeyDecision::TrustOnce)
+        .unwrap();
+
+    // Another question would end this.
+    assert_eq!(next_state(&mut events).await, SessionState::Connected);
+    assert_eq!(server.connections(), 2);
+    let ended = tokio::time::timeout(WAIT, async {
+        while server.connections_alive() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert!(ended.await.is_ok(), "{}", server.connections_alive());
+}
+
 /// A command whose device never answers is ended at the connect timeout.
 #[tokio::test]
 async fn the_command_ends_at_the_connect_timeout() {
