@@ -1408,7 +1408,9 @@ fn a_lock_during_a_late_comparison_beside_an_older_file_loses_no_login() {
                 store.compare_again();
                 compared.store(true, Ordering::SeqCst);
             });
-            while !writing() && !compared.load(Ordering::SeqCst) {}
+            while !writing() && !compared.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
             store.lock().unwrap();
         });
         assert!(!computer.keychain.held().is_empty());
