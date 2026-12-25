@@ -272,7 +272,7 @@ pub(super) async fn run(
         // Never an answer into a transfer.
         let login_due = login
             .as_ref()
-            .filter(|_| !files.busy())
+            .filter(|_| !files.driver.has_the_line())
             .and_then(login_answer::LoginWatch::deadline);
         let logged = link.once_logged();
         tokio::select! {
@@ -284,7 +284,7 @@ pub(super) async fn run(
                 silence.as_mut().reset(tokio::time::Instant::now() + interval);
                 // While reading waits, an answer could not be read.
                 let reading =
-                    flow.has_room() && replies.has_room() && files.may_read(&to_device);
+                    flow.has_room() && replies.has_room() && files.driver.may_read();
                 match probes.quiet(reading, telnet.speaks_telnet) {
                     Probe::Ask => send(vec![IAC, DO, TIMING_MARK]),
                     Probe::Lost => break CloseReason::ConnectionLost,
@@ -297,7 +297,7 @@ pub(super) async fn run(
                     None if raw => {}
                     None => send(vec![IAC, NOP]),
                     // Nor into a transfer.
-                    Some(_) if files.busy() => {}
+                    Some(_) if files.driver.has_the_line() => {}
                     // Typed into the device (never echoed on the terminal):
                     // never into a group member.
                     Some(text) => {
@@ -394,13 +394,10 @@ pub(super) async fn run(
                 }
             }
             // What was typed during a transfer goes before anything else.
-            command = async {
-                match files.released() {
-                    Some(held) => held,
-                    None => link.command().await,
+            command = files.driver.command(link) => match command {
+                held @ (Command::Write(_) | Command::Break) if files.driver.busy() => {
+                    files.driver.hold(held);
                 }
-            } => match command {
-                held @ (Command::Write(_) | Command::Break) if files.busy() => files.hold(held),
                 Command::Write(input) => {
                     // The user is at work: the wait for anti-idle starts again.
                     AntiIdleTimer::reset(&mut idle);
@@ -440,12 +437,13 @@ pub(super) async fn run(
                 | Command::CancelTransfer
                 | Command::AnswerTransfer { .. }
                 | Command::RefuseZmodem) => {
-                    // A transfer writes to the device: what it shows next
-                    // may answer that.
-                    if let (Command::Transfer { .. }, Some(watch)) = (&about_files, &mut login) {
-                        watch.interrupted();
+                    if files.take(about_files, &mut telnet, &to_device, link) {
+                        // A transfer writes to the device: what it shows
+                        // next may answer that.
+                        if let Some(watch) = &mut login {
+                            watch.interrupted();
+                        }
                     }
-                    files.command(about_files, &mut telnet, &to_device, link);
                 }
                 Command::Close => break CloseReason::ClosedLocally,
             },
@@ -456,7 +454,7 @@ pub(super) async fn run(
                 flow.room_to_read().await;
                 replies.room().await;
                 reader.read(&mut buffer).await
-            }, if files.may_read(&to_device) => match read {
+            }, if files.driver.may_read() => match read {
                 Ok(0) => break CloseReason::RemoteExited { exit_status: None },
                 Ok(count) => {
                     let Received { data, replies: answers, marks } = telnet.receive(&buffer[..count]);
@@ -470,7 +468,7 @@ pub(super) async fn run(
                             held: super::input::Held::default(),
                         });
                     }
-                    let data = files.received(data);
+                    let data = files.driver.received(data);
                     if let Some(watch) = &mut login {
                         if !data.is_empty() {
                             watch.output(&link.text_of(&data), std::time::Instant::now());
@@ -480,18 +478,18 @@ pub(super) async fn run(
                         secret.output(&link.text_of(&data));
                     }
                     if !data.is_empty() {
-                        let offer = files.offer(&data);
+                        let offer = files.driver.offer(&data);
                         if !link.output(data) {
                             break CloseReason::ClosedLocally;
                         }
-                        files.tell(offer, link);
+                        files.driver.tell(offer, link);
                     }
                 }
                 Err(_) => break CloseReason::ConnectionLost,
             },
-            () = until(files_due), if files_due.is_some() => files.tick(link),
+            () = until(files_due), if files_due.is_some() => files.driver.tick(link),
             // The writer finished something: the transfer may go on.
-            () = to_device.written(), if files.busy() => {}
+            () = to_device.written(), if files.driver.busy() => {}
         }
     };
     // What became of the login is known now, and not only once the rest is

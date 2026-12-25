@@ -7,9 +7,10 @@
 //! name and size and sends several files in one batch.
 //!
 //! [`Transfer`] is the protocol engine. It does no input or output of its
-//! own on the line: the transport (`serial.rs`, `ssh.rs`,
-//! `telnet/files.rs`) gives it what the device sent ([`Transfer::received`]) and the time when its deadline
-//! passes ([`Transfer::tick`]), and writes out what it has to send
+//! own on the line: the session's [`Driver`] (`driver.rs`, the same for
+//! `serial.rs`, `ssh.rs` and `telnet.rs`) gives it what the device sent
+//! ([`Transfer::received`]) and the time when its deadline passes
+//! ([`Transfer::tick`]), and hands on what it has to send
 //! ([`Transfer::take_output`]). While a transfer runs the session's output
 //! belongs to it: nothing reaches the terminal, and typed input waits
 //! until it ends. It reads and writes the files itself, a block at a time.
@@ -29,11 +30,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{CloseReason, QuestionId, QuestionIds, SessionError};
 
+mod driver;
 #[cfg(any(test, fuzzing))]
 pub(super) mod fuzzed;
 mod zmodem;
 
-pub(super) use zmodem::OfferWatch;
+pub(super) use driver::{Driver, Line, Step};
 
 const SOH: u8 = 0x01;
 const STX: u8 = 0x02;
@@ -539,7 +541,7 @@ fn packet(number: u8, data: &[u8], crc: bool) -> Vec<u8> {
 }
 
 /// The cancel sequence: CAN bytes, then backspaces over them.
-pub(super) fn cancel_sequence() -> Vec<u8> {
+fn cancel_sequence() -> Vec<u8> {
     let mut bytes = vec![CAN; CANCEL_LENGTH];
     bytes.extend_from_slice(&[BS; CANCEL_LENGTH]);
     bytes
