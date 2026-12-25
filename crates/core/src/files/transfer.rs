@@ -547,6 +547,11 @@ pub enum Partial {
     /// (#639): a remove would take the link away, not the file.
     #[error("a partial file remains on the device, where the link at that name leads: it was not removed, as that would have removed the link")]
     RemainsBehindLink,
+    /// Written over the old file at its own name: that one is gone already,
+    /// and what came of the new one is not removed, as nothing would be left
+    /// there (#659).
+    #[error("a partial file remains on the device under the file's own name: it was written over the old one")]
+    RemainsInPlace,
     /// SCP cannot remove a file; some devices (IOS) remove it themselves.
     #[error("a partial file may remain on the device (SCP cannot remove it)")]
     MayRemainOnDevice,
@@ -3765,6 +3770,12 @@ async fn sftp_upload(
     let worth_keeping = had > 0 || written.load(Ordering::Acquire) > 0;
     // Removing the link's name would remove the link.
     let link_itself = in_place && options.through == Some(Through::Itself);
+    // What stays where it was written if this fails. A new file goes.
+    let stays = match (link_itself, in_place && old_mode.is_some()) {
+        (true, _) => Some(Partial::RemainsBehindLink),
+        (false, true) => Some(Partial::RemainsInPlace),
+        (false, false) => None,
+    };
     let keep = can_keep && progress.keeping();
     let sent = match copied {
         None if keep && worth_keeping => {
@@ -3772,12 +3783,12 @@ async fn sftp_upload(
                 partial: Partial::Kept { part: temp },
             }
         }
-        None if link_itself => {
-            return Outcome::Cancelled {
-                partial: Partial::RemainsBehindLink,
+        None => {
+            return match stays {
+                Some(partial) => Outcome::Cancelled { partial },
+                None => cancelled_upload(sftp, &temp).await,
             }
         }
-        None => return cancelled_upload(sftp, &temp).await,
         Some(Err(error)) => {
             // A write that fails on the copy beside a file that is there:
             // the device may have no room for the second copy.
@@ -3793,9 +3804,9 @@ async fn sftp_upload(
             };
             return Outcome::Failed {
                 error,
-                partial: match link_itself {
-                    true => Partial::RemainsBehindLink,
-                    false => leave_upload(sftp, keep && keeps, &temp, worth_keeping).await,
+                partial: match stays {
+                    Some(partial) => partial,
+                    None => leave_upload(sftp, keep && keeps, &temp, worth_keeping).await,
                 },
             };
         }
@@ -3817,19 +3828,19 @@ async fn sftp_upload(
         stat = while_connected(sftp, stat) => Some(stat),
     };
     let size = match stat {
-        None if link_itself => {
-            return Outcome::Cancelled {
-                partial: Partial::RemainsBehindLink,
+        None => {
+            return match stays {
+                Some(partial) => Outcome::Cancelled { partial },
+                None => cancelled_upload(sftp, &temp).await,
             }
         }
-        None => return cancelled_upload(sftp, &temp).await,
         Some(Ok(entry)) => entry.size,
         Some(Err(error)) => {
             return Outcome::Failed {
                 error,
-                partial: match link_itself {
-                    true => Partial::RemainsBehindLink,
-                    false => remove_remote(sftp, &temp).await,
+                partial: match stays {
+                    Some(partial) => partial,
+                    None => remove_remote(sftp, &temp).await,
                 },
             }
         }
@@ -3837,9 +3848,9 @@ async fn sftp_upload(
     match size {
         Some(found) if found != sent => Outcome::Failed {
             error: TransferError::SizeOnDevice { sent, found },
-            partial: match link_itself {
-                true => Partial::RemainsBehindLink,
-                false => remove_remote(sftp, &temp).await,
+            partial: match stays {
+                Some(partial) => partial,
+                None => remove_remote(sftp, &temp).await,
             },
         },
         found => {

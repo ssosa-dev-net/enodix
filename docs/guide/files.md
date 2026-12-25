@@ -429,8 +429,8 @@ direction, name, progress and speed.
   off as a plain file has the link replaced, as nothing shows that it is one.
   **Synchronise** leaves links alone.
 - A device that cannot rename at all (rare) can only overwrite a file in
-  place, and a failure part-way then leaves a partial file where the old
-  one was. The app finds this out before it sends a byte: the transfer
+  place, and a failure or a cancel part-way then leaves a partial file where
+  the old one was: the app does not remove it, and the transfer says so. The app finds this out before it sends a byte: the transfer
   fails at once saying so, and the Files tab offers **Overwrite in place**.
   A file job overwrites in place when its **overwrite** box is ticked, and
   **Synchronise** only a file whose last upload failed its checksum. A new
