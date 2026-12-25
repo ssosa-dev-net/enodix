@@ -106,8 +106,10 @@ Write one setting on each line, as `key: word`.
 `allowed` leaves the setting to the user, the same as leaving the line out.
 
 **RSA login keys** may still sign with SHA-1 on an old server that does not
-offer SHA-2, also while outdated algorithms are forbidden. Use Ed25519 or ECDSA
-login keys to rule that out.
+offer SHA-2, also while outdated algorithms are forbidden. A coming release will
+refuse those logins under this rule; until then a session warns about each
+([RSA login keys](legacy-crypto.md#rsa-login-keys)). Use Ed25519 or ECDSA login
+keys to rule SHA-1 out now and to be ready for the change.
 
 ### Python scripts
 

@@ -589,9 +589,62 @@ pub struct NegotiatedAlgorithms {
     /// The outdated algorithms among these ([`LEGACY_ALGORITHMS`]); empty
     /// when the connection is modern throughout.
     pub legacy: Vec<String>,
+    /// Set when an RSA key signed the login with SHA-1 (`ssh-rsa`), as the
+    /// server did not say that it accepts SHA-2 (#497).
+    pub sha1_login: Option<Sha1Login>,
+}
+
+/// What becomes of a login that an RSA key signed with SHA-1 (#497). Every
+/// one still works, whatever the legacy-crypto switch and the policy say;
+/// the release after the one that first warns refuses it with the switch
+/// off, as it does an `ssh-rsa` host key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Sha1Login {
+    /// The switch is on: it goes on working.
+    Allowed,
+    /// The switch is off: it will need it.
+    NeedsLegacyCrypto,
+    /// The policy allows no outdated algorithms: it will be refused.
+    NotAllowed,
+}
+
+impl Sha1Login {
+    pub(super) fn under(legacy_crypto: LegacyCrypto) -> Self {
+        if legacy_crypto.is_on() {
+            Self::Allowed
+        } else if legacy_crypto.is_forbidden() {
+            Self::NotAllowed
+        } else {
+            Self::NeedsLegacyCrypto
+        }
+    }
 }
 
 impl NegotiatedAlgorithms {
+    /// What the user is told about a login by an RSA key that a coming
+    /// release refuses; `None` when there is nothing to do.
+    pub fn sha1_login_warning(&self) -> Option<String> {
+        let what_to_do = match self.sha1_login? {
+            Sha1Login::Allowed => return None,
+            Sha1Login::NeedsLegacyCrypto => {
+                "unless Legacy crypto is on for it. Turn that on, or use an Ed25519 or ECDSA key"
+            }
+            Sha1Login::NotAllowed => {
+                "because your organisation does not allow outdated algorithms. Use an Ed25519 or \
+                 ECDSA key"
+            }
+        };
+        let server = match &self.jump_host {
+            Some(name) => format!("the jump host {name}"),
+            None => "this device".to_owned(),
+        };
+        Some(format!(
+            "{server} did not say that it accepts SHA-2 signatures, so your RSA key logged in \
+             with an outdated SHA-1 one. A coming release will refuse this login {what_to_do}"
+        ))
+    }
+
     pub(super) fn from_names(jump_host: Option<String>, names: &russh::Names) -> Self {
         let client_mac = names.client_mac.as_ref();
         let server_mac = names.server_mac.as_ref();
@@ -620,6 +673,7 @@ impl NegotiatedAlgorithms {
             cipher: names.cipher.as_ref().to_owned(),
             mac,
             legacy,
+            sha1_login: None,
         }
     }
 }

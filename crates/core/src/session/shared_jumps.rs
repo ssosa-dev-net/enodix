@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use russh::client::Handle;
-use russh::keys::{PublicKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::Disconnect;
 use tokio::sync::{mpsc, watch};
 
@@ -520,6 +520,8 @@ pub(super) struct Identity {
     /// Until when its certificate is valid, if it logged in with one
     /// (seconds since 1970).
     pub valid_until: Option<u64>,
+    /// It is an RSA key that signed the login with SHA-1 (#497).
+    pub signed_with_sha1: bool,
 }
 
 impl Identity {
@@ -527,13 +529,21 @@ impl Identity {
         Self {
             key,
             valid_until: None,
+            signed_with_sha1: false,
         }
+    }
+
+    /// The same, asked to sign with `hash`: for an RSA key, none is SHA-1.
+    pub(super) fn signing_with(mut self, hash: Option<HashAlg>) -> Self {
+        self.signed_with_sha1 = hash.is_none() && self.key.algorithm().is_rsa();
+        self
     }
 
     pub(super) fn of_certificate(certificate: &russh::keys::Certificate) -> Self {
         Self {
             key: PublicKey::from(certificate.public_key().clone()),
             valid_until: Some(certificate.valid_before()),
+            signed_with_sha1: false,
         }
     }
 }

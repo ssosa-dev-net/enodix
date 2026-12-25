@@ -81,7 +81,7 @@ pub use agent_approval::{
 pub(crate) use algorithms::outdated_algorithms;
 pub use algorithms::{
     is_legacy, offered_algorithms, AlgorithmKind, AlgorithmLists, NegotiatedAlgorithms,
-    NegotiationFailure, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
+    NegotiationFailure, Sha1Login, LEGACY_ALGORITHMS, UNSUPPORTED_ALGORITHMS,
 };
 pub use anti_idle::{
     AntiIdle, AntiIdleQuestion, AntiIdleText, Keepalive, MultiSendSessions, SessionSet,
@@ -871,7 +871,9 @@ pub enum SessionEvent {
     /// The algorithms each connection of the session agreed on, in connect
     /// order (jump hosts first, the device last). Sent once, just before
     /// [`SessionState::Connected`]; a session using any of the outdated
-    /// [`LEGACY_ALGORITHMS`] says so in [`NegotiatedAlgorithms::legacy`].
+    /// [`LEGACY_ALGORITHMS`] says so in [`NegotiatedAlgorithms::legacy`],
+    /// and one an RSA key logged in to with SHA-1 in
+    /// [`NegotiatedAlgorithms::sha1_login`].
     Algorithms(Vec<NegotiatedAlgorithms>),
     /// The session's log could not be written (a full disk, a folder that
     /// cannot be created, ...). The session goes on, no longer logged.

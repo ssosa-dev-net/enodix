@@ -519,7 +519,12 @@
         prompt = { prompt: event.prompt, key: ++questions };
         break;
       case "notice":
-        notice = event.text;
+        // A login may say more than one thing, such as which of its hosts
+        // took an RSA key with SHA-1 only (#497): none hides another.
+        notice =
+          phase.kind === "connecting" && notice && notice !== event.text
+            ? `${notice}; ${event.text}`
+            : event.text;
         // The device may have lowered how many run at once.
         if (browser !== null) void readParallel(browser);
         break;

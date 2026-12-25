@@ -21,7 +21,7 @@ use russh::{
     Disconnect, MethodKind, MethodSet, SshId,
 };
 
-use super::algorithms::{self, AlgorithmKind, NegotiationFailure};
+use super::algorithms::{self, AlgorithmKind, NegotiationFailure, Sha1Login};
 use super::anti_idle::AntiIdleTimer;
 use super::connection::Lost;
 use super::forward;
@@ -1659,7 +1659,7 @@ async fn authenticate(
             ask_after_refusal = true;
             let mut result = None;
             // The certificate first: a server that trusts its authority
-            // may not know the key itself.
+            // may not know the key itself. (russh signs with SHA-2 for one.)
             if let Some(certificate) = certificate {
                 let identity = Identity::of_certificate(&certificate);
                 let tried = connection
@@ -1675,7 +1675,7 @@ async fn authenticate(
                 Some(result) => result,
                 None => {
                     let hash = rsa_hash(connection, key.algorithm()).await?;
-                    let identity = Identity::of_key(key.public_key().clone());
+                    let identity = Identity::of_key(key.public_key().clone()).signing_with(hash);
                     let tried = connection
                         .authenticate_publickey(username, PrivateKeyWithHashAlg::new(key, hash))
                         .await
@@ -1860,7 +1860,8 @@ fn refused_outright(result: &AuthResult) -> bool {
 }
 
 /// The hash an RSA key signs with: the best SHA-2 one the server accepts,
-/// else SHA-1 (`ssh-rsa`). Other key types have one algorithm.
+/// else SHA-1 (`ssh-rsa`), which the user is told about ([`Sha1Login`]).
+/// Other key types have one algorithm.
 async fn rsa_hash(
     connection: &Handle<Client>,
     algorithm: Algorithm,
@@ -1944,7 +1945,8 @@ async fn with_agents(
             let tries = match &identity {
                 agent::Identity::Key(key) => Identity::of_key(key.clone()),
                 agent::Identity::Certificate(certificate) => Identity::of_certificate(certificate),
-            };
+            }
+            .signing_with(hash);
             let tried = match identity {
                 agent::Identity::Key(key) => {
                     connection
@@ -2603,6 +2605,9 @@ async fn connect_device_once(
         Ok(connected) => connected,
         Err(error) => return Err(blame_jump_hosts(&target.jump_hosts, &jumps.links, error).await),
     };
+    if access.has_a_reader() {
+        warn_of_sha1_logins([&logged_in.algorithms], prompter);
+    }
     let mut algorithms: Vec<_> = jumps
         .links
         .iter()
@@ -2618,6 +2623,20 @@ async fn connect_device_once(
         address,
         password,
     })
+}
+
+/// Tells the user which of `connections` a coming release refuses to log in
+/// to, as an RSA key signed the login with SHA-1 (#497).
+fn warn_of_sha1_logins<'a>(
+    connections: impl IntoIterator<Item = &'a NegotiatedAlgorithms>,
+    prompter: &Prompter,
+) {
+    for warning in connections
+        .into_iter()
+        .filter_map(NegotiatedAlgorithms::sha1_login_warning)
+    {
+        prompter.notice(&warning);
+    }
 }
 
 /// Why reaching the hop after `jumps` failed with `error`: a jump host's
@@ -2919,6 +2938,7 @@ async fn connect_jumps_once(
         for hop in &used_again {
             prompter.notice(&hop.told());
         }
+        warn_of_sha1_logins(links.iter().map(JumpLink::algorithms), prompter);
     }
     Ok(Jumps {
         names: jump_hosts.iter().map(|jump| jump.name.clone()).collect(),
@@ -3606,7 +3626,7 @@ async fn log_in_with(
     };
     progress.set(Step::At(ConnectStage::Login));
     prompter.login_begins();
-    let agreed = negotiated
+    let mut agreed = negotiated
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
@@ -3639,6 +3659,9 @@ async fn log_in_with(
         OpenError::Protocol(_) if connection.is_closed() => ended_during_login(&ended),
         error => error,
     })?;
+    if identity.as_ref().is_some_and(|key| key.signed_with_sha1) {
+        agreed.sha1_login = Some(Sha1Login::under(legacy_crypto));
+    }
     if hop.jump_host.is_some() {
         *opener
             .lock()

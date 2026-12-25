@@ -38,15 +38,36 @@ With the switch **on**, a session also offers these, after the modern ones
 | MAC          | `hmac-sha1-etm@openssh.com`, `hmac-sha1`                                                              |
 
 `ssh-rsa` host keys count as legacy, as in OpenSSH since 8.8: a device that
-can only sign with SHA-1 needs the switch. RSA _login_ keys are not
-affected: they sign with SHA-2 when the device supports it, and with SHA-1
-when it does not, whether the switch is on or off and also where your
-organisation forbids outdated algorithms. Use an Ed25519 or ECDSA login key
-to rule SHA-1 out.
+can only sign with SHA-1 needs the switch.
 
 A session that uses any of these algorithms shows a **Legacy crypto**
 marker in its header; hovering over it lists the algorithms, per jump host
 and for the device.
+
+### RSA login keys
+
+An RSA _login_ key signs with SHA-2 when the device says that it accepts it,
+and with SHA-1 when it does not. For now it does so whether the switch is on
+or off, and also where your organisation forbids outdated algorithms.
+
+**This will change.** A coming release will refuse a login that an RSA key
+can only sign with SHA-1, unless Legacy crypto is on for that host or jump
+host. Where your organisation forbids outdated algorithms, it will always be
+refused. Until then every such login still works, and enodix tells you which
+ones they are:
+
+- A session says so in its terminal while it connects, naming the device or
+  the jump host, and in its log. A **Files** tab says so too.
+- The **Legacy crypto** marker shows also with the switch off, and lists
+  `ssh-rsa (login key's signature)`.
+
+Nothing is said when the switch is on, except in the marker's list. Jobs and
+the tunnels of scripts do not say it either: to check a host that one of them
+logs in to with an RSA key, open a session to it.
+
+To be ready, use an Ed25519 or ECDSA login key, or turn on SHA-2 signatures
+(`rsa-sha2-256`, `rsa-sha2-512`) on the device by updating it. If neither is
+possible, turn on Legacy crypto for the host.
 
 ## Python scripts
 
