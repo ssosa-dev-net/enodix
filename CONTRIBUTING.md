@@ -71,11 +71,14 @@ screenshots in the documentation come from.
 
 What a device sends is read by parsers that must take any bytes: telnet
 options, XMODEM, YMODEM and ZMODEM, the answers to SCP and SFTP, and the
-terminal output that becomes a log's text. Each has a fuzz target in `fuzz/`,
-which feeds it inputs a fuzzer makes up. What the target runs, and the rules
-that must hold for every input (a bound on what is kept, no file outside the
-folder chosen, no wait without end), is in `crates/core/src/fuzzing.rs` and
-the `fuzzed.rs` beside each parser.
+terminal output that becomes a log's text. So are the answers of a proxy, the
+requests to the temporary TFTP and FTP servers, and files that somebody else
+may have written: those of a workspace, a file to import, and the known host
+keys and certificates. Each has a fuzz target in `fuzz/`, which feeds it
+inputs a fuzzer makes up. What the target runs, and the rules that must hold
+for every input (a bound on what is kept, no file outside the folder chosen,
+no wait without end), is in `crates/core/src/fuzzing.rs` and the `fuzzed.rs`
+beside each parser.
 
 The "Nightly" workflow runs each target for five minutes every night, and the
 property tests (`crates/core/tests/properties.rs`: a planted secret is never
@@ -113,8 +116,8 @@ a test of its own as well, on what the parser keeps or does. A property test
 that fails prints the shortest input that breaks its rule: add that one to the
 tests of masking or of the command guard.
 
-A new parser of bytes that somebody else sends gets a target of its own: a
-driver beside it, a line in `crates/core/src/fuzzing.rs`, a file in
+A new parser of bytes that somebody else sends or wrote gets a target of its
+own: a driver beside it, a line in `crates/core/src/fuzzing.rs`, a file in
 `fuzz/fuzz_targets/` with its entry in `fuzz/Cargo.toml`, and seeds from the
 inputs its tests use.
 

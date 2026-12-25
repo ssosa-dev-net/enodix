@@ -26,7 +26,8 @@
 //! no line ends are changed. `mail` is refused.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::future::Future;
+use std::io::{self, Read};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +44,9 @@ use super::names::{self, NameRefusal};
 use super::quota::Quota;
 use super::rates::{Rate, Rates};
 use super::{AllowedPeers, Peers, ServerEnd, ServerWatch};
+
+#[cfg(any(test, fuzzing))]
+pub(super) mod fuzzed;
 
 pub use super::{
     CLOCK_JUMP, DEFAULT_MAX_TOTAL_UPLOAD, DEFAULT_MAX_UPLOAD, DEFAULT_MAX_UPLOAD_FILES,
@@ -974,9 +978,25 @@ async fn transfer(
     }
 }
 
+/// Where a transfer's packets go and come from: its own port.
+trait Packets: Send + Sync {
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    fn recv(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+impl Packets for UdpSocket {
+    fn send(&self, packet: &[u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        self.send(packet)
+    }
+
+    fn recv(&self, buffer: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        self.recv(buffer)
+    }
+}
+
 /// A transfer's port, and what ends it from outside.
-struct Link {
-    socket: UdpSocket,
+struct Link<P> {
+    socket: P,
     timeout: Duration,
     stop: watch::Receiver<Option<ServerEnd>>,
     /// The server, whose end ends the transfer too (its time limit).
@@ -1004,7 +1024,7 @@ enum Heard {
     Gone(String),
 }
 
-impl Link {
+impl<P: Packets> Link<P> {
     fn server_ended(&self) -> bool {
         self.stop.borrow().is_some() || self.ended.life.ending()
     }
@@ -1166,7 +1186,7 @@ fn ack_of(packet: &[u8], block: u16) -> Answer<()> {
 /// Sends a file to the device.
 async fn send_file(
     shared: &Arc<Shared>,
-    link: &mut Link,
+    link: &mut Link<impl Packets>,
     request: &Request,
     id: u64,
 ) -> TftpOutcome {
@@ -1272,7 +1292,7 @@ fn read_block(file: &mut impl Read, size: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// Tells the device why its upload is refused, before anything was taken.
-async fn refuse_upload(link: &Link, code: u16, reason: String) -> TftpOutcome {
+async fn refuse_upload(link: &Link<impl Packets>, code: u16, reason: String) -> TftpOutcome {
     let _ = link.send(&error_packet(code, &reason)).await;
     TftpOutcome::Refused { reason }
 }
@@ -1280,7 +1300,7 @@ async fn refuse_upload(link: &Link, code: u16, reason: String) -> TftpOutcome {
 /// Takes a file from the device.
 async fn receive_file(
     shared: &Arc<Shared>,
-    link: &mut Link,
+    link: &mut Link<impl Packets>,
     request: &Request,
     id: u64,
 ) -> TftpOutcome {

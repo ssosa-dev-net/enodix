@@ -1,0 +1,16 @@
+U# an inventory
+r0 ansible_host=10.0.0.10
+
+[routers]
+r1 ansible_host=10.0.0.1 ansible_port=2222 ansible_user=admin ansible_password=MADE-UP-ANSIBLE-SECRET
+r2 ansible_host=10.0.0.2 ansible_network_os=ios site_note="two words"
+web[01:02].example.net
+
+[routers:vars]
+ansible_connection=ssh
+
+[site:children]
+routers
+
+[site:vars]
+site_name=Madrid

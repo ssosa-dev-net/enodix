@@ -55,6 +55,7 @@ mod unread;
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzzed {
     pub(crate) use super::modem::fuzzed::{xymodem, zmodem};
+    pub(crate) use super::proxy::fuzzed::proxy;
     pub(crate) use super::telnet::fuzzed::telnet;
 }
 

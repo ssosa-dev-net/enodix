@@ -42,6 +42,8 @@
 
 mod certificates;
 mod failed_uploads;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 
 pub use certificates::{
     entry_name as certificate_entry_name, CertificateFingerprint,
@@ -427,14 +429,7 @@ impl Store {
                 let Some(text) = text else {
                     return Ok(Vec::new());
                 };
-                // A byte-order mark some editors put at the start of a file
-                // is no part of its first line. It is not kept on a save.
-                Ok(text
-                    .strip_prefix('\u{feff}')
-                    .unwrap_or(&text)
-                    .lines()
-                    .map(Line::parse)
-                    .collect())
+                Ok(lines_of(&text).map(Line::parse).collect())
             }
         }
     }
@@ -483,6 +478,13 @@ impl Store {
             Self::Memory(_) => "memory".into(),
         }
     }
+}
+
+/// The lines of a file. A byte order mark, which some editors put at the
+/// start, is no part of the first line, nor of a later one where such files
+/// were put together (#601). None is kept on a save.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(|line| line.trim_start_matches('\u{feff}'))
 }
 
 /// The text of `file`, `None` if there is none. Windows can leave the name

@@ -6,6 +6,7 @@
 mod support;
 
 use std::fs;
+use std::time::{Duration, Instant};
 
 use enodix_core::import::nornir::{
     GroupFolder, NornirError, NornirFile, NornirImport, NornirImportError, NornirInventory,
@@ -1551,6 +1552,23 @@ in-group:
     assert_eq!(read(&root, "Empty/napalm-only.yaml"), "address: 10.0.0.4\n");
     // The host's own plugin port is more specific than its group's port.
     assert!(read(&root, "Empty/in-group.yaml").contains("port: 2222"));
+}
+
+#[test]
+fn an_inventory_nested_very_deep_is_refused_at_once() {
+    // The YAML library takes minutes to refuse these (#601).
+    let deep = format!("a:\n  {}", "{a: ".repeat(60_000));
+    let started = Instant::now();
+    for error in [
+        NornirInventory::parse(&deep, None, None).unwrap_err(),
+        NornirInventory::parse("r1:\n", Some(&deep), None).unwrap_err(),
+        NornirInventory::parse("r1:\n", None, Some(&deep)).unwrap_err(),
+        NornirInventory::parse_ansible(&deep).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("nested deeper"), "{error}");
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
 #[test]

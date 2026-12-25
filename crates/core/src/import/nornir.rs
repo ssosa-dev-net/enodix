@@ -34,6 +34,7 @@ use super::{
     Planned, PreviewOutcome, ReportEntry, PASSWORDS_SKIPPED,
 };
 use crate::names;
+use crate::workspace::depth::nested_deeper_than;
 use crate::workspace::import::check_import_name;
 use crate::workspace::written::{self, plain, without_marks};
 use crate::workspace::{bad_address, BadAddress};
@@ -156,17 +157,29 @@ impl NornirInventory {
 /// The top-level mapping of an inventory file (empty for an empty file), its
 /// numbers and booleans kept as they are written.
 pub(super) fn mapping(text: &str, file: NornirFile) -> Result<Mapping, NornirError> {
-    let yaml = |error: serde_norway::Error| NornirError::Yaml {
-        file,
-        reason: error.to_string(),
-    };
-    let mut value = written::parse(text).map_err(yaml)?;
-    value.apply_merge().map_err(yaml)?;
+    let yaml = |reason: String| NornirError::Yaml { file, reason };
+    let mut value = yaml_value(text).map_err(yaml)?;
+    value
+        .apply_merge()
+        .map_err(|error| yaml(error.to_string()))?;
     match value {
         Value::Null => Ok(Mapping::new()),
         Value::Mapping(mapping) => Ok(mapping),
         _ => Err(NornirError::NotAMapping { file }),
     }
+}
+
+/// How deep an inventory may be nested: as deep as the YAML library reads.
+const MAX_NESTING: usize = 128;
+
+/// Reads YAML text as [`written::parse`] does. Nested deeper than
+/// [`MAX_NESTING`] it is refused before the library reads it, which takes
+/// minutes to say so of a file of a few hundred kilobytes (#601).
+pub(super) fn yaml_value(text: &str) -> Result<Value, String> {
+    if nested_deeper_than(text, MAX_NESTING) {
+        return Err(format!("it is nested deeper than {MAX_NESTING} levels"));
+    }
+    written::parse(text).map_err(|error| error.to_string())
 }
 
 /// The named entries of a hosts or groups file, in file order.

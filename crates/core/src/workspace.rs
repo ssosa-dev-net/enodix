@@ -55,6 +55,8 @@ mod buttons;
 pub(crate) mod depth;
 mod discard;
 mod filters;
+#[cfg(any(test, fuzzing))]
+pub(crate) mod fuzzed;
 mod highlights;
 mod identity;
 pub(crate) mod import;
