@@ -1118,6 +1118,50 @@ async fn a_connection_opened_too_late_is_closed_on_the_jump_host() {
     assert_eq!(bastion.logins(), 1);
 }
 
+/// Tunnels dropped while the jump host has yet to answer for a connection
+/// end their login there at once, rather than wait for its answer (#626).
+#[tokio::test]
+async fn tunnels_dropped_while_a_connection_opens_end_their_login() {
+    let bastion = TestSshServer::start().await;
+    let router = TestSshServer::start_device("r1").await;
+    let (_temp, ws) = workspace(&[
+        ("_folder.yaml", "credential_profile: lab\n".into()),
+        ("bastion.yaml", host(bastion.port(), "")),
+        ("r1.yaml", host(router.port(), "jump_host: bastion.yaml\n")),
+    ]);
+    let store = store(&ws);
+    let (tunnels, _events) = open(
+        &ws,
+        &store,
+        support::known_hosts(),
+        &["r1.yaml"],
+        TunnelOptions::default(),
+    )
+    .await;
+    let quirks = bastion.quirks();
+    quirks.confirm_forwards_after(Duration::from_secs(600));
+    let _socket = TcpStream::connect(("127.0.0.1", port(&tunnels, "r1.yaml")))
+        .await
+        .unwrap();
+    tokio::time::timeout(support::WAIT, async {
+        while quirks.forwards_open() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the jump host was never asked for the connection");
+    assert_eq!(bastion.connections_alive(), 1);
+
+    drop(tunnels);
+    tokio::time::timeout(support::WAIT, async {
+        while bastion.connections_alive() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("still logged in to the jump host");
+}
+
 /// The jump host drops every connection: the extra port's connection
 /// closes with today's reason, naming the port, and the next connects the
 /// chain again.
