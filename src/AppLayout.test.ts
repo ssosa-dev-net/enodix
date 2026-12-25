@@ -223,6 +223,64 @@ test("text not saved in the file editor is asked about", async () => {
   expect(restores()).toBe(1);
 });
 
+test.each([
+  {
+    view: "platforms",
+    add: "[data-platform-action=new]",
+    field: "[name=platform-name]",
+    form: "The form for a new platform",
+  },
+  {
+    view: "highlights",
+    add: "[data-rule=new]",
+    field: "[name=rule-name]",
+    form: "The form for a new highlight rule",
+  },
+])(
+  "a form not saved in the $view tab is asked about",
+  async ({ view, add, field, form }) => {
+    shell.answer("platforms_list", () => ({ platforms: [], problems: [] }));
+    await start({ view, subject: null });
+    await expect.poll(() => find(add), { timeout: 10_000 }).not.toBeNull();
+    await click(add);
+    const name = find<HTMLInputElement>(field)!;
+    name.value = "mine";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    await settled();
+
+    await openLayout();
+    expect(text("[data-confirm-layout]")).toContain(
+      `${form} is not saved; opening the layout closes its tab and drops ` +
+        "what you typed.",
+    );
+    await click("[data-layout-confirm=cancel]");
+    expect(restores()).toBe(0);
+    expect(find<HTMLInputElement>(field)!.value).toBe("mine");
+
+    await openLayout();
+    await click("[data-layout-confirm=open]");
+    expect(restores()).toBe(1);
+    expect(find(field)).toBeNull();
+  },
+);
+
+test("a layout that waits long says so until it opens", async () => {
+  await start();
+  const read = pending<null>();
+  shell.answer("layout_read", () => read.promise);
+
+  await openLayout();
+  await expect
+    .poll(() => text("[data-layout-waits]"), { timeout: 5_000 })
+    .toContain("the changes under way, such as an import, are done");
+  expect(restores()).toBe(0);
+
+  read.resolve(null);
+  await settled();
+  expect(find("[data-layout-waits]")).toBeNull();
+  expect(restores()).toBe(1);
+});
+
 test("running transfers are asked about", async () => {
   await start();
   setActiveTransfers(HOST, 2);

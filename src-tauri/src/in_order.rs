@@ -105,6 +105,8 @@ pub(crate) const START: &[&str] = &[
     "schedule_plan",
     "schedule_set",
     "schedule_move_here",
+    // What opens a kept layout next, by which hosts are production then.
+    "layout_read",
     // What writes a file the user picked from the hosts as they are then:
     // that file's disk holds no edit up.
     "hosts_export",

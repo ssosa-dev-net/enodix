@@ -26,6 +26,13 @@
 //! [`WorkspaceWatcher::check_again`] lets the owner, whose refresh found the
 //! folder unreachable, have it watched anew at the next check.
 //!
+//! Linux starts to watch a new folder only after it has reported it. What is
+//! written into it in between is in no report, and if the owner refreshes
+//! before the system watches, nobody tells it of the rest. So the watcher
+//! lists a new folder as it reports it, and once more at the first check that
+//! is at least [`WatchOptions::check_every`] later, and reports what came in
+//! between.
+//!
 //! On a network share the system may not report what another computer
 //! writes: Linux never does (#543), and on Windows it is up to the server.
 //! There ([`share::is_on_share`]) the watcher also lists the folder's files
@@ -107,10 +114,27 @@ pub struct WatchError {
 /// What the watcher's thread is sent: changed files from the system's
 /// watch, or a word from the owner.
 enum Message {
-    Files(Vec<String>),
+    Files(Seen),
     CheckAgain,
     LookNow,
     Stop,
+}
+
+/// What the system reported.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The changed files, as [`Changes`] names them.
+    files: Vec<String>,
+    /// The folders that are new, which the system may not watch yet.
+    new_folders: Vec<NewFolder>,
+}
+
+/// A folder that is new in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NewFolder {
+    path: PathBuf,
+    /// The same, as the workspace's path.
+    name: String,
 }
 
 /// The system's watch, shared between the owner (who drops it at once when
@@ -164,6 +188,8 @@ impl WorkspaceWatcher {
             identity,
             check_again: false,
             look_now: false,
+            new_folders: Vec::new(),
+            look_again: None,
         };
         thread::Builder::new()
             .name("workspace-watcher".into())
@@ -221,16 +247,19 @@ fn system_watch(
         .collect();
     let sender = sender.clone();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        let files = match result {
+        let seen = match result {
             Ok(event) => match relevant_files(&event, &prefixes) {
-                Some(files) => files,
+                Some(files) => Seen {
+                    new_folders: new_folders(&event, &prefixes),
+                    files,
+                },
                 None => return,
             },
             // Something changed, but not known which files.
-            Err(_) => Vec::new(),
+            Err(_) => Seen::default(),
         };
         // The thread is gone only once the watcher is.
-        let _ = sender.send(Message::Files(files));
+        let _ = sender.send(Message::Files(seen));
     })
     .map_err(|e| e.to_string())?;
     watcher
@@ -256,6 +285,11 @@ struct WatchThread {
     compared: Option<Listing>,
     /// The owner asked for the files to be compared now.
     look_now: bool,
+    /// The new folders the system may not have watched when they were
+    /// reported, each with what it held just before the last report.
+    new_folders: Vec<(NewFolder, Listing)>,
+    /// When they are looked at again; `None` without any.
+    look_again: Option<Instant>,
 }
 
 impl WatchThread {
@@ -273,10 +307,11 @@ impl WatchThread {
                 .min(next_compare)
                 .saturating_duration_since(Instant::now());
             match receiver.recv_timeout(wait) {
-                Ok(Message::Files(files)) => {
-                    let Some(files) = self.gather(receiver, files) else {
+                Ok(Message::Files(seen)) => {
+                    let Some(seen) = self.gather(receiver, seen) else {
                         return;
                     };
+                    let files = self.with_new_folders(seen);
                     if self.stopped.load(Ordering::SeqCst) {
                         return;
                     }
@@ -297,6 +332,12 @@ impl WatchThread {
                         return;
                     }
                     on_change(Changes::default());
+                }
+                if let Some(files) = self.new_folders_again() {
+                    if self.stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    on_change(Changes { files });
                 }
             }
             if Instant::now() >= next_compare {
@@ -337,11 +378,7 @@ impl WatchThread {
 
     /// Gathers the batch `files` begins, until the folder is quiet or the
     /// batch is due; `None` once the watcher is stopped.
-    fn gather(
-        &mut self,
-        receiver: &mpsc::Receiver<Message>,
-        mut files: Vec<String>,
-    ) -> Option<Vec<String>> {
+    fn gather(&mut self, receiver: &mpsc::Receiver<Message>, mut seen: Seen) -> Option<Seen> {
         let deadline = Instant::now() + self.options.max_delay;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -349,16 +386,61 @@ impl WatchThread {
                 break;
             }
             match receiver.recv_timeout(self.options.quiet.min(left)) {
-                Ok(Message::Files(more)) => files.extend(more),
+                Ok(Message::Files(more)) => {
+                    seen.files.extend(more.files);
+                    seen.new_folders.extend(more.new_folders);
+                }
                 Ok(Message::CheckAgain) => self.check_again = true,
                 Ok(Message::LookNow) => self.look_now = true,
                 Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
                 Err(RecvTimeoutError::Timeout) => break,
             }
         }
+        Some(seen)
+    }
+
+    /// The files of a batch about to be reported, with what its new folders
+    /// hold by now. They are looked at again after it.
+    fn with_new_folders(&mut self, seen: Seen) -> Vec<String> {
+        let Seen {
+            mut files,
+            new_folders,
+        } = seen;
+        if !new_folders.is_empty() {
+            self.look_again = Some(Instant::now() + self.options.check_every);
+        }
+        let earlier = self.new_folders.drain(..).map(|(folder, _)| folder);
+        let mut folders: Vec<NewFolder> = earlier.chain(new_folders).collect();
+        folders.sort();
+        // One inside another is listed with it.
+        folders.dedup_by(|inner, outer| inner.path.starts_with(&outer.path));
+        for folder in folders {
+            // Gone again, which the system reports, or not to be read.
+            let Ok(listing) = Listing::of(&folder.path) else {
+                continue;
+            };
+            files.extend(listing.paths().map(|path| folder.holding(path)));
+            self.new_folders.push((folder, listing));
+        }
         files.sort();
         files.dedup();
-        Some(files)
+        files
+    }
+
+    /// Once it is time to look at the new folders again: what changed in
+    /// them since the last report, if anything. The system should watch them by
+    /// now.
+    fn new_folders_again(&mut self) -> Option<Vec<String>> {
+        self.look_again.take_if(|at| *at <= Instant::now())?;
+        let mut files = Vec::new();
+        for (folder, before) in self.new_folders.drain(..) {
+            if let Ok(now) = Listing::of(&folder.path) {
+                let changed = before.differences(&now);
+                files.extend(changed.iter().map(|path| folder.holding(path)));
+            }
+        }
+        files.sort();
+        (!files.is_empty()).then_some(files)
     }
 
     /// Checks the folder: whether it went, or came back (or another stands
@@ -400,6 +482,13 @@ impl WatchThread {
         self.identity = Some(identity);
         self.check_again = false;
         true
+    }
+}
+
+impl NewFolder {
+    /// The workspace's path of `path`, which is relative to the folder.
+    fn holding(&self, path: &str) -> String {
+        format!("{}/{path}", self.name)
     }
 }
 
@@ -504,6 +593,11 @@ impl Listing {
         Ok(())
     }
 
+    /// Everything listed, relative to the folder.
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
     /// The paths that are new, gone or changed in `after`, sorted.
     fn differences(&self, after: &Self) -> Vec<String> {
         let changed = after
@@ -588,40 +682,37 @@ fn relevant_files(event: &notify::Event, prefixes: &[PathBuf]) -> Option<Vec<Str
         event.kind,
         EventKind::Modify(kind) if !matches!(kind, notify::event::ModifyKind::Name(_))
     );
-    let mut files: Vec<String> = event
+    let files: Vec<String> = event
         .paths
         .iter()
         .filter(|path| !(folder_touched && path.is_dir()))
         .filter_map(|path| relative(path, prefixes))
         .collect();
-    // Some systems (Linux) start watching a new folder only once they
-    // report it, missing what was put in it before (a pull that adds a
-    // folder of hosts): what it holds counts as changed too.
-    if matches!(event.kind, EventKind::Create(_)) {
-        for path in &event.paths {
-            add_contents(path, prefixes, &mut files);
-        }
-    }
     (!files.is_empty()).then_some(files)
 }
 
-/// Adds everything in the folder `path` (not hidden, symlinked folders not
-/// followed, as the workspace reads it) to `files`; nothing if `path` is
-/// not a folder.
-fn add_contents(path: &Path, prefixes: &[PathBuf], files: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(file) = relative(&path, prefixes) else {
-            continue;
-        };
-        files.push(file);
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            add_contents(&path, prefixes, files);
-        }
+/// The folders an event reports as new: made, or moved here. What each holds
+/// counts as changed too (a pull that adds a folder of hosts): some systems
+/// (Linux) watch it only once they have reported it.
+fn new_folders(event: &notify::Event, prefixes: &[PathBuf]) -> Vec<NewFolder> {
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+    ) {
+        return Vec::new();
     }
+    let folders = event.paths.iter().filter(|path| {
+        // A link to one is not followed.
+        std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+    });
+    folders
+        .filter_map(|path| {
+            Some(NewFolder {
+                path: path.clone(),
+                name: relative(path, prefixes)?,
+            })
+        })
+        .collect()
 }
 
 /// `path` relative to the root, `/`-separated; `None` for the root itself
@@ -690,31 +781,126 @@ mod tests {
         assert_eq!(listing.0.keys().collect::<Vec<_>>(), ["r1.yaml"]);
     }
 
-    /// Not through a watcher: what of a new folder's files the system reports
-    /// by itself depends on when it starts to watch the folder (#255).
+    /// A watch thread on a folder, sent only what a test sends it: the
+    /// system's watch it has is of another folder, where nothing happens.
+    struct Alone {
+        root: tempfile::TempDir,
+        _elsewhere: tempfile::TempDir,
+        sender: mpsc::Sender<Message>,
+        changes: mpsc::Receiver<Changes>,
+    }
+
+    impl Alone {
+        fn start(options: WatchOptions) -> Self {
+            let [root, elsewhere] = [(); 2].map(|()| tempfile::TempDir::new().unwrap());
+            let (sender, receiver) = mpsc::channel();
+            let watch = system_watch(elsewhere.path(), &sender).unwrap();
+            let mut thread = WatchThread {
+                root: root.path().to_path_buf(),
+                options,
+                system: Arc::new(Mutex::new(Some(watch))),
+                sender: sender.clone(),
+                stopped: Arc::default(),
+                identity: folder_identity(root.path()).ok(),
+                check_again: false,
+                compared: None,
+                look_now: false,
+                new_folders: Vec::new(),
+                look_again: None,
+            };
+            let (changed, changes) = mpsc::channel();
+            thread::spawn(move || {
+                thread.run(&receiver, |change| {
+                    let _ = changed.send(change);
+                });
+            });
+            Self {
+                root,
+                _elsewhere: elsewhere,
+                sender,
+                changes,
+            }
+        }
+
+        fn write(&self, file: &str) {
+            std::fs::write(self.root.path().join(file), "a").unwrap();
+        }
+
+        /// The system reports the folder `name` as made.
+        fn made(&self, name: &str) {
+            let event = notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(self.root.path().join(name));
+            let prefixes = [self.root.path().to_path_buf()];
+            let seen = Seen {
+                files: relevant_files(&event, &prefixes).unwrap(),
+                new_folders: new_folders(&event, &prefixes),
+            };
+            self.sender.send(Message::Files(seen)).unwrap();
+        }
+
+        fn next(&self) -> Vec<String> {
+            let wait = Duration::from_secs(30);
+            self.changes.recv_timeout(wait).expect("a report").files
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            let _ = self.sender.send(Message::Stop);
+        }
+    }
+
+    /// Not through the system, as what it reports by itself of a new
+    /// folder's files depends on when it starts to watch the folder (#255).
     #[test]
-    fn a_new_folder_counts_with_everything_in_it() {
-        let root = tempfile::TempDir::new().unwrap();
-        let folder = root.path().join("Pulled");
+    fn a_new_folder_is_reported_with_everything_in_it() {
+        let watch = Alone::start(WatchOptions {
+            quiet: Duration::from_secs(1),
+            max_delay: Duration::from_secs(10),
+            ..WatchOptions::default()
+        });
+        let folder = watch.root.path().join("Pulled");
         std::fs::create_dir_all(folder.join("Core")).unwrap();
         std::fs::create_dir(folder.join(".git")).unwrap();
         for file in ["r1.yaml", "Core/r2.yaml", ".git/HEAD"] {
-            std::fs::write(folder.join(file), "").unwrap();
+            watch.write(&format!("Pulled/{file}"));
         }
-        let created = notify::Event::new(EventKind::Create(notify::event::CreateKind::Folder))
-            .add_path(folder);
 
-        let mut files = relevant_files(&created, &[root.path().to_path_buf()]).unwrap();
-        files.sort();
+        watch.made("Pulled/Core");
+        watch.made("Pulled");
 
         assert_eq!(
-            files,
+            watch.next(),
             [
                 "Pulled",
                 "Pulled/Core",
                 "Pulled/Core/r2.yaml",
                 "Pulled/r1.yaml"
             ]
+        );
+    }
+
+    #[test]
+    fn a_file_written_before_the_system_watches_a_new_folder_is_reported() {
+        let check_every = Duration::from_secs(2);
+        let watch = Alone::start(WatchOptions {
+            quiet: Duration::from_millis(20),
+            check_every,
+            ..WatchOptions::default()
+        });
+        std::fs::create_dir(watch.root.path().join("Pulled")).unwrap();
+        watch.made("Pulled");
+        assert_eq!(watch.next(), ["Pulled"]);
+
+        // The owner has read the folder by now, and the system says nothing.
+        watch.write("Pulled/r1.yaml");
+
+        assert_eq!(watch.next(), ["Pulled/r1.yaml"]);
+        // Once: from here on the system watches it.
+        watch.write("Pulled/r2.yaml");
+        assert_eq!(
+            watch.changes.recv_timeout(check_every * 5 / 2),
+            Err(RecvTimeoutError::Timeout)
         );
     }
 }

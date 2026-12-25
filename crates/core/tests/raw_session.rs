@@ -105,9 +105,13 @@ async fn a_raw_session_carries_a_file_transfer_as_it_is() {
         data: data.clone(),
         large: true,
     };
+    // The device answers only once a second transfer was refused: so small a
+    // file can be over before that is asked for.
+    let (refused, go) = std::sync::mpsc::channel();
     let peer = tokio::task::spawn_blocking(move || {
         let (socket, _) = listener.accept().unwrap();
         let again = socket.try_clone().unwrap();
+        go.recv().unwrap();
         let took = ModemDevice::play(socket, Role::ReceiveXmodem, Faults::default());
         ModemDevice::play(again, back, Faults::default());
         took
@@ -133,6 +137,7 @@ async fn a_raw_session_carries_a_file_transfer_as_it_is() {
         if let TransferAction::Send(_) = request.action {
             let second = manager.start_transfer(id, request).await;
             assert_eq!(second, Err(TransferError::Running));
+            refused.send(()).unwrap();
         }
         let ended = tokio::time::timeout(WAIT * 2, async {
             loop {

@@ -79,7 +79,9 @@ impl SecretManagers {
     pub fn calls(&self, manager: SecretManager) -> Vec<Value> {
         fs::read_to_string(self.folder().join(format!("{}.calls", manager.program())))
             .unwrap_or_default()
-            .lines()
+            .split_inclusive('\n')
+            // One being written can be read before all of it is there.
+            .filter(|line| line.ends_with('\n'))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     }

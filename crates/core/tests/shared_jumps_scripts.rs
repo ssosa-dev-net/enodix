@@ -401,11 +401,20 @@ async fn greeting(port: u16) -> Option<String> {
     .unwrap()
 }
 
+/// Waits until nobody listens on `port`. The tunnel lets go of it at once, but
+/// another test running beside this one can be given it right after, says
+/// nothing to who connects, and keeps it until it ends (#255).
 async fn closes(port: u16) {
     let until = Instant::now() + WITHIN;
-    while greeting(port).await.is_some() {
-        assert!(Instant::now() < until, "port {port} still answers");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut pause = Duration::from_millis(50);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_ok()
+    {
+        assert!(Instant::now() < until, "port {port} still listens");
+        tokio::time::sleep(pause).await;
+        // Seldom: that other test may count who connects to it.
+        pause = (pause * 4).min(Duration::from_secs(5));
     }
 }
 

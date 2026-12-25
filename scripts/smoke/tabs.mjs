@@ -712,6 +712,19 @@ export async function keptLayouts({
       area.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
     await until("the unsaved mark", () => exists(`${editor}[data-unsaved]`));
+    // And so is the form of a highlight rule with something typed (#678).
+    await runPalette("highlights", "Highlight rules");
+    const rules = ".slot.view:not([hidden]) [data-view=highlights]";
+    await until("the highlight rules", () =>
+      exists(`${rules} [data-rule=new]`),
+    );
+    await clickOn(`${rules} [data-rule=new]`);
+    await until("the rule form", () => exists("[data-rule-form]"));
+    await evaluate(`(() => {
+      const field = document.querySelector("[data-rule-form] [name=rule-name]");
+      field.value = "not saved";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
     for (const answer of ["cancel", "discard"]) {
       await runPalette(`layout-open-${name}`, "Open layout");
       await until("the unsaved-changes question", () =>
@@ -722,11 +735,24 @@ export async function keptLayouts({
         "the question answered",
         async () => !(await exists("[data-confirm-unsaved]")),
       );
-      if (answer === "cancel" && !(await exists(`${editor}[data-unsaved]`)))
+      if (
+        answer === "cancel" &&
+        !(await exists("[data-view=snippet][data-unsaved]"))
+      )
         fail("Cancel dropped the snippet editor");
     }
-    step("opening a layout asked about an unsaved snippet first");
-    await until("the tabs came back", async () => (await tabs()).length === 2);
+    await until("the question about the rule form", () =>
+      exists("[data-confirm-layout] [data-layout-forms='1']"),
+    );
+    await clickOn("[data-confirm-layout] [data-layout-confirm=open]");
+    step(
+      "opening a layout asked about an unsaved snippet first, then about a highlight rule form",
+    );
+    await until("the tabs came back", async () => {
+      // The two view tabs, which it replaces, have no state.
+      const open = await tabs();
+      return open.length === 2 && open.every((tab) => tab.state);
+    });
     const restored = await tabs();
     if (restored.some((tab) => tab.state !== "disconnected")) {
       fail(`a restored tab is not closed: ${json(restored)}`);

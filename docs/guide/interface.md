@@ -456,8 +456,8 @@ it, and the terminals in tabs and split panes.
   workspace switcher, the vault's forms, the unlock and start-over screen,
   whether to save changes to a host or a snippet before its tab closes,
   saving a layout, opening one over Files tabs with transfers or text not
-  saved, closing jump host connections that sessions share, closing the main
-  window, and closing a session window with live sessions (over that window).
+  saved or over a platform or highlight rule form not saved, closing jump host
+  connections that sessions share, closing the main window, and closing a session window with live sessions (over that window).
   So does "Remove a comment from …?": it shows the comments that a change
   would remove from a workspace file, and **Cancel** saves nothing (see
   [Comments, and keys the app does not know](inventory.md#comments-and-keys-the-app-does-not-know)).

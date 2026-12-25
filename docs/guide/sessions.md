@@ -351,9 +351,10 @@ A layout saved this way has its session windows too.
 Opening one replaces the tabs, so close the open sessions first. A session
 window with a session or a Files tab stays open beside those of the layout;
 one with nothing but closed tabs goes. It asks before
-it closes a host or snippet editor with unsaved changes, or a Files tab with
-unsaved text or a transfer running or waiting; **Cancel** keeps your tabs as
-they are. **Delete layout** forgets it.
+it closes a host or snippet editor with unsaved changes, a platform or highlight
+rule form that is not saved, or a Files tab with unsaved text or a transfer
+running or waiting; **Cancel** keeps your tabs as they are. It waits for an import
+that is still running. **Delete layout** forgets it.
 
 **Duplicate** in the session menu opens a second session to the same host.
 Closing a tab with a live session asks first.

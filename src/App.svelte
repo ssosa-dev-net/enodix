@@ -199,6 +199,7 @@
     openForms,
     unsavedFormIn,
     unsavedForms,
+    unsavedFormsInTabs,
   } from "./lib/leftBehind.svelte";
   import { leftFieldsSaved, unsavedDescriptions } from "./lib/leftFields";
   import LeftBehindNotice from "./lib/LeftBehindNotice.svelte";
@@ -1202,18 +1203,24 @@
   }
 
   /** A layout about to replace Files tabs with transfers or unsaved text
-   * (#538), waiting for the user's answer. */
+   * (#538), or a tab with a form not saved, waiting for the user's answer. */
   let replacing = $state<{
     /** The layout's name; null: the one of the last run. */
     layout: string | null;
     transfers: number;
     edits: number;
+    forms: string[];
     decide: (open: boolean) => void;
   } | null>(null);
 
   /** Counts the layouts asked for: on a slow disk the user may pick another
    * one, or the same again, while the first is read (#494). */
   let layoutsAsked = 0;
+
+  /** A layout waits for an import, or another change of the workspace, that
+   * takes long: said meanwhile. */
+  let layoutWaits = $state(false);
+  const LAYOUT_WAIT_SAID_MS = 700;
 
   /** Brings a kept layout back, its tabs closed. What the tabs it replaces
    * would lose is asked about first, as on a switch of workspace (#538). */
@@ -1223,12 +1230,18 @@
     // Ahead of the questions: the layout then replaces the tabs without
     // waiting for the disk it is kept on (#494).
     const mine = ++layoutsAsked;
+    const long = setTimeout(() => {
+      if (mine === layoutsAsked) layoutWaits = true;
+    }, LAYOUT_WAIT_SAID_MS);
     try {
       await readLayout(workspace, source);
     } catch (error) {
       if (mine !== layoutsAsked) return;
       inventory.editError = `The layout could not be opened: ${error}`;
       return requestKeys();
+    } finally {
+      clearTimeout(long);
+      if (mine === layoutsAsked) layoutWaits = false;
     }
     if (mine !== layoutsAsked) return;
     // Session windows keep what they have open: only this window's tabs are
@@ -1236,12 +1249,14 @@
     const losing = await beforeTabsClose("opening the layout", false);
     if (!losing) return requestKeys();
     const { transfers, edits } = losing;
-    if (transfers + edits > 0) {
+    const forms = unsavedFormsInTabs();
+    if (transfers + edits + forms.length > 0) {
       const go = await new Promise<boolean>((decide) => {
         replacing = {
           layout: source.kind === "named" ? source.name : null,
           transfers,
           edits,
+          forms,
           decide,
         };
       });
@@ -3916,6 +3931,14 @@
     </JobNotice>
   {/if}
   <LeftBehindNotice />
+  {#if layoutWaits}
+    <JobNotice role="status" data-layout-waits>
+      <span
+        >The layout opens once it is read and the changes under way, such as an
+        import, are done.</span
+      >
+    </JobNotice>
+  {/if}
   {#if inventory.editError && !(leftShown && (sideView === "hosts" || sideView === "snippets"))}
     <!-- Those two views show it themselves. -->
     <JobNotice role="alert" data-edit-error>
@@ -4095,11 +4118,12 @@
 {/if}
 
 {#if replacing}
-  {@const { layout, transfers, edits, decide } = replacing}
+  {@const { layout, transfers, edits, forms, decide } = replacing}
   <ConfirmOpenLayout
     {layout}
     {transfers}
     {edits}
+    {forms}
     onopen={() => decide(true)}
     oncancel={() => decide(false)}
   />
