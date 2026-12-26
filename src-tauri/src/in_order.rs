@@ -57,6 +57,7 @@ pub(crate) const RUN: &[&str] = &[
     // holds: for it as it is after the edits sent before.
     "workspace_folder_approve",
     "platform_approve",
+    "saved_job_approve",
     "log_folder_approve",
     "retention_approve",
     "retention_delete_held",

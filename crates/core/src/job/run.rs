@@ -798,6 +798,9 @@ struct HostRunner {
     /// A snippet's steps are sending the lines, or stopped with no prompt
     /// the device wrote past: `past` cannot tell, not knowing their lines.
     in_steps: bool,
+    /// Since when the last line shown is a pager, while steps run: they
+    /// answer it, not the job (#686).
+    paged: Option<Instant>,
     /// The host logs in by the session's answers to the device's own
     /// questions (telnet, #134): before the first prompt, a password
     /// question is the login's, the session's to answer, not the job's.
@@ -978,7 +981,7 @@ impl Patterns {
                 None => None,
             },
             pager: match &sources.pager {
-                Some(pattern) => Some(compile(format!(r"\A[ \t]*(?:{pattern})[ \t]*\z"), "pager")?),
+                Some(pattern) => Some(compile(crate::steps::pager_line(pattern), "pager")?),
                 None => None,
             },
         })
@@ -1212,6 +1215,7 @@ impl HostRunner {
             past: PastPrompt::default(),
             pressed_enter: false,
             in_steps: false,
+            paged: None,
             answered_login: false,
             login_heard: None,
             login_secret: None,
@@ -1678,6 +1682,12 @@ impl HostRunner {
         let mut plan = steps.plan.clone();
         if let Some(pattern) = &host.work.error_patterns {
             plan = match plan.stopping_at_error_lines(pattern) {
+                Ok(plan) => plan,
+                Err(reason) => return failed(format!("the platform {}: {reason}", host.platform)),
+            };
+        }
+        if let Some(pattern) = &host.work.pace.pager {
+            plan = match plan.answering_pager(pattern) {
                 Ok(plan) => plan,
                 Err(reason) => return failed(format!("the platform {}: {reason}", host.platform)),
             };
@@ -2435,6 +2445,15 @@ impl HostRunner {
     /// Takes output from the device: acknowledged at once, kept as text.
     fn take(&mut self, events: &SessionEvents, bytes: &[u8]) {
         events.acknowledge(bytes.len());
+        // The steps answered the pager (#686), which they may have seen a
+        // moment before this did: nothing of it is kept.
+        if self
+            .paged
+            .take()
+            .is_some_and(|since| since.elapsed() >= PAGER_SETTLE / 2)
+        {
+            self.text.clear_line();
+        }
         let shown = self.text.current_line_to_cursor();
         let lines = self.text.push(bytes);
         let now = self.text.current_line_to_cursor();
@@ -2458,6 +2477,9 @@ impl HostRunner {
             pattern.is_some_and(|patterns| patterns.prompt_line.is_match(line))
         });
         self.add_output(lines);
+        self.paged = (self.in_steps
+            && self.driven_by.as_ref().is_some_and(|p| self.pager_shown(p)))
+        .then(Instant::now);
     }
 
     fn add_output(&mut self, mut text: String) {

@@ -544,6 +544,17 @@ const PASSWORD_PROMPT: &str = r"(?i)password:\s*$";
 const PAGER: &str =
     r"(?i)(--+\s*more\s*--+(\(\d+%\))?|--+\s*\(more(\s+\d+%)?\)\s*--+|<-+\s*more\s*-+>)";
 
+/// Whether `line`, whole, is a pager as the built-in platforms' devices show
+/// it, whatever a definition's own pattern matches.
+pub(crate) fn is_a_usual_pager(line: &str) -> bool {
+    static USUAL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    USUAL
+        .get_or_init(|| {
+            regex::Regex::new(&crate::steps::pager_line(PAGER)).expect("a valid pattern")
+        })
+        .is_match(line)
+}
+
 /// IOS-style error lines: a `%` message that says the command was refused
 /// (`% Invalid input`, `% Incomplete command`, `% Ambiguous command`,
 /// `% Unknown command or computer name`, `% Bad IP address`), or a rejected

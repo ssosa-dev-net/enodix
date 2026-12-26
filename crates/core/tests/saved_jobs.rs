@@ -157,10 +157,10 @@ fn bad_entries_are_problems_on_the_jobs_file_and_are_left_out() {
     assert_eq!(
         problems(&workspace),
         [
-            "saved job `Just text`: expected `snippet` or `script`, and `folder`, `filter` or `host`",
-            "saved job `No step`: missing `snippet` or `script`",
+            "saved job `Just text`: expected `snippet`, `script`, `send_file` or `fetch_file`, and `folder`, `filter` or `host`",
+            "saved job `No step`: missing `snippet`, `script`, `send_file` or `fetch_file`",
             "saved job `No target`: missing `folder`, `filter` or `host`",
-            "saved job `Two steps`: give `snippet` or `script`, not both",
+            "saved job `Two steps`: give one of `snippet`, `script`, `send_file` or `fetch_file`, not several",
             "saved job `Two targets`: give one of `folder`, `filter` and `host`, not several",
             "saved job `Answers for a script`: `answers` only go with a `snippet`",
             "saved job `Unknown key`: unknown key `when`",
@@ -553,7 +553,7 @@ fn an_external_edit_of_the_jobs_file_is_picked_up_by_a_refresh() {
     assert_eq!(names(&workspace), ["Pulled"]);
     assert_eq!(
         problems(&workspace),
-        ["saved job `Broken`: missing `snippet` or `script`"]
+        ["saved job `Broken`: missing `snippet`, `script`, `send_file` or `fetch_file`"]
     );
 }
 

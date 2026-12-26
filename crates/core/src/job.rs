@@ -88,6 +88,7 @@ pub mod results;
 mod routes;
 mod run;
 mod running;
+mod saved_files;
 pub mod script;
 mod settings;
 mod unattended;
@@ -133,12 +134,14 @@ pub use run::{
     check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
     HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded, JobReport,
     SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
-    DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY,
+    DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PAGER_SETTLE, PROGRESS_EVERY,
     PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
 pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
+pub(crate) use saved_files::whole_path;
+pub use saved_files::{file_job_question, FileJobQuestion};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
 pub use unattended::{
@@ -1811,6 +1814,10 @@ pub enum PlanError {
     /// Fetching a file with no path typed.
     #[error("it names no file to fetch")]
     NoFetchPath,
+    /// A saved job that sends a file of this computer, or writes files on
+    /// it, which nobody approved here (#686).
+    #[error("the saved job {job} {does}, which was not approved here: run it from Saved jobs in the app, which shows what it does and asks")]
+    FileJobNotApproved { job: String, does: String },
     /// A job setting out of range (#157).
     #[error("{0}")]
     Settings(String),
@@ -2196,7 +2203,8 @@ pub fn saved_job_problem(workspace: &Workspace, job: &SavedJob) -> Option<PlanEr
 /// now: its target and pre-flight list, with the answers it keeps (a
 /// variable they do not fill is missing, to ask for). Refused, saying what
 /// is gone, if its snippet, script, folder, saved filter or host no longer
-/// exists.
+/// exists, and for one that moves a file and is not approved on this
+/// computer ([`file_job_question`]).
 pub fn plan_saved(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
@@ -2208,6 +2216,7 @@ pub fn plan_saved(
     if let Some(problem) = saved_job_problem(workspace, job) {
         return Err(problem);
     }
+    saved_files::may_plan(workspace, profiles.approvals(), job)?;
     let plan = plan(workspace, profiles, &job.target, &job.step)?
         .with_settings(&job.settings)?
         .of_saved_job(workspace, Some(&job.name));

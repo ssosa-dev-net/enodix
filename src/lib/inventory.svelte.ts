@@ -8,7 +8,10 @@ import { untrack } from "svelte";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   planAgain,
+  approveSavedJob,
   planSavedJob,
+  savedJobQuestion,
+  type FileJobQuestion,
   type JobSettings,
   type JobStep,
   type ShownPlan,
@@ -22,6 +25,8 @@ import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { hostSavesDone, queueSave } from "./hostSaves";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
+import { approvalsChanged } from "./approvals.svelte";
+import { visible } from "./visible";
 import * as api from "./workspace";
 import type {
   Edited,
@@ -309,10 +314,66 @@ export function removeJob(job: SavedJob) {
 /**
  * Plans the saved job `name` and opens a job tab at its pre-flight
  * (or the variables it still needs). Rejects, saying what is gone, if its
- * step or target no longer exists.
+ * step or target no longer exists. One that sends a file of this computer, or
+ * writes files on it, is asked about first unless that is approved (#686).
  */
 export async function runSavedJob(name: string) {
   const workspace = workspaceHere();
+  const kind = inventory.workspace?.saved_jobs.find((job) => job.name === name)
+    ?.step.kind;
+  if (kind === "sendFile" || kind === "fetchFile") {
+    const asked = keyMark();
+    const question = await savedJobQuestion(workspace, name);
+    if (question) {
+      askAboutFileJob(workspace, question, asked);
+      return;
+    }
+  }
+  await planAndOpen(workspace, name);
+}
+
+/** Shows what a saved job does with files of this computer; planned once the
+ * user says it may. */
+function askAboutFileJob(
+  workspace: WorkspaceRoot,
+  question: FileJobQuestion,
+  asked: number,
+) {
+  const sends = question.action === "send";
+  const target =
+    question.target.kind === "folder" && question.target.path === ""
+      ? "the whole workspace"
+      : jobTargetLabel(question.target);
+  inventory.dialog = {
+    title: sends
+      ? "Let this job send a file of this computer?"
+      : "Let this job write files on this computer?",
+    message:
+      `The saved job ${visible(question.job)} is part of the workspace, which others may have written. ` +
+      "This is what it does. Your yes covers exactly this, on this computer, also for a schedule and the command line; it is kept in Preferences, under Approvals.",
+    list: [
+      `${sends ? "Reads the file" : "Writes into the folder"} ${visible(question.local)}`,
+      sends
+        ? `Sends it to ${question.remote === "" ? "the file folder of each platform" : visible(question.remote)}`
+        : `Fetches ${visible(question.remote)} from each host`,
+      `Hosts: ${visible(target)}`,
+      question.overwrite
+        ? "Replaces a file of that name"
+        : "Replaces no file already there",
+    ],
+    fields: [],
+    confirm: "Approve and go on",
+    asked,
+    onconfirm: () =>
+      inDialog(async () => {
+        await approveSavedJob(workspace, question);
+        approvalsChanged();
+        await planAndOpen(workspace, question.job);
+      }),
+  };
+}
+
+async function planAndOpen(workspace: WorkspaceRoot, name: string) {
   const { target, plan } = await planSavedJob(workspace, name);
   openJob(target, jobTargetLabel(target), plan, workspace);
 }

@@ -1013,7 +1013,7 @@ async fn a_cancelled_run_knows_the_hashes_of_the_file_a_host_got() {
 }
 
 #[tokio::test]
-async fn the_kept_run_holds_the_file_its_hashes_and_each_host_and_cannot_be_saved() {
+async fn the_kept_run_holds_the_file_its_hashes_and_each_host_and_can_be_saved() {
     let temp = TempDir::new().unwrap();
     let local = TempDir::new().unwrap();
     let bytes = content(50_000);
@@ -1071,19 +1071,8 @@ async fn the_kept_run_holds_the_file_its_hashes_and_each_host_and_cannot_be_save
     assert_eq!(again.step, step);
     assert_eq!(again.hosts.len(), 2);
 
-    let refused = workspace.save_job(
-        None,
-        &SavedJob {
-            name: "Stage image".into(),
-            step,
-            target: folder("Site"),
-            ignored_answers: Vec::new(),
-            settings: Default::default(),
-        },
-    );
-    let message = refused.unwrap_err().to_string();
-    assert!(
-        message.contains("sending a file cannot be saved as a job"),
-        "{message}"
-    );
+    // And it can be saved as a job (#686).
+    let job = SavedJob::new("Stage image", step, folder("Site"));
+    workspace.save_job(None, &job).unwrap();
+    assert_eq!(workspace.saved_job("Stage image"), Some(&job));
 }

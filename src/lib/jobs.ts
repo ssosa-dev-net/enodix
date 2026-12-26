@@ -953,12 +953,6 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   if (step.kind === "enrich") {
     return "Filling in from devices cannot be saved as a job.";
   }
-  if (step.kind === "sendFile") {
-    return "Sending a file cannot be saved as a job: it names a file on this computer.";
-  }
-  if (step.kind === "fetchFile") {
-    return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
-  }
   if (step.kind === "goneJob") {
     return "The saved job is gone: there is nothing to save again.";
   }
@@ -966,6 +960,42 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
     return "Only a job on a folder, a saved filter or one host can be saved.";
   }
   return null;
+}
+
+/** What a saved job reads or writes on this computer, as the workspace says,
+ * before the user has said it may (#686). */
+export interface FileJobQuestion {
+  job: string;
+  action: "send" | "fetch";
+  /** The file it reads here, or the folder it writes into. */
+  local: string;
+  /** The folder on the devices ("": each platform's), or the file there. */
+  remote: string;
+  overwrite: boolean;
+  target: JobTarget;
+  /** What the yes is to: given back with it. */
+  digest: string;
+}
+
+/** What to ask before the saved job `name` runs here; null: nothing. */
+export async function savedJobQuestion(workspace: WorkspaceRoot, name: string) {
+  await hostSavesDone();
+  return invoke<FileJobQuestion | null>("saved_job_question", {
+    workspace,
+    name,
+  });
+}
+
+/** Approves the saved job of `question` on this computer, as shown. */
+export function approveSavedJob(
+  workspace: WorkspaceRoot,
+  question: FileJobQuestion,
+) {
+  return invoke("saved_job_approve", {
+    workspace,
+    name: question.job,
+    digest: question.digest,
+  });
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */

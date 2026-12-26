@@ -43,7 +43,7 @@ use crate::workspace::{Environment, HostId, SavedJob, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
-    check, plan_knowing, saved_job_problem, start, target_hosts, BackupWork, Console,
+    check, plan_knowing, saved_files, saved_job_problem, start, target_hosts, BackupWork, Console,
     ConsoleTarget, HostTimeouts, HostWork, JobEvent, JobOptions, JobPlan, JobReport, JobSettings,
     JobStep, JobSteps, JobTarget, KeyPlace, Pace, PlanError, PlannedFile, PlannedHost, PlannedLine,
     SkipReason, SkippedHost, StartError,
@@ -175,7 +175,8 @@ pub fn plan_unattended(
 /// ([`plan_unattended`]): the saved job called `name` on its own target
 /// ([`Limit::All`]) or on those of its hosts that `limit` also names, in
 /// the job's order (the target then lists them), with its answers and
-/// settings. Refused as `plan_saved` refuses, for a limit the workspace
+/// settings. Refused as `plan_saved` refuses (a job that moves a file and is
+/// not approved here included), for a limit the workspace
 /// lacks, and for one that leaves none of its hosts. The target, for the
 /// kept run, and the plan.
 pub fn plan_saved_within(
@@ -186,6 +187,7 @@ pub fn plan_saved_within(
     allowed: &Unattended,
 ) -> Result<(JobTarget, JobPlan), UnattendedError> {
     let (target, job) = saved_job_within(workspace, name, limit)?;
+    saved_files::may_plan(workspace, profiles.approvals(), job)?;
     let planned = plan_unattended(
         workspace,
         profiles,

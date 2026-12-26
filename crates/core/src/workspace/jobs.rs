@@ -21,13 +21,25 @@
 //! Check r1:
 //!   script: scripts/check.py  # a Python script, relative to the root
 //!   host: Madrid/r1.yaml      # one host, by id
+//! New image:
+//!   send_file: C:\images\ios.bin  # a file of the computer it runs on (#686)
+//!   destination: "flash:"     # optional: else each platform's file folder
+//!   overwrite: true           # optional: replace a file already there
+//!   folder: Madrid
+//! Crash files:
+//!   fetch_file: flash:crashinfo   # a file on each host
+//!   into: D:\crashes          # a folder of the computer it runs on
+//!   folder: Madrid
 //! ```
 //!
-//! Each entry has exactly one step (`snippet` or `script`) and one target
+//! Each entry has exactly one step (`snippet`, `script`, `send_file` or
+//! `fetch_file`) and one target
 //! (`folder`, `filter` or `host`). An entry defined badly is a problem on
 //! the file and is left out; one whose snippet, script, folder, filter or
 //! host is gone still loads, and says so when it is run (see
-//! [`crate::job::saved_job_problem`]).
+//! [`crate::job::saved_job_problem`]). One that sends or fetches a file runs
+//! only once it is approved on the computer it runs on
+//! ([`crate::job::file_job_question`]).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -42,6 +54,11 @@ pub const JOBS_FILE: &str = "_jobs.yaml";
 
 const SNIPPET: &str = "snippet";
 const SCRIPT: &str = "script";
+const SEND_FILE: &str = "send_file";
+const DESTINATION: &str = "destination";
+const FETCH_FILE: &str = "fetch_file";
+const INTO: &str = "into";
+const OVERWRITE: &str = "overwrite";
 const ANSWERS: &str = "answers";
 const CARRY_ON: &str = "carry_on";
 const QUIET_TIMEOUT: &str = "quiet_timeout";
@@ -51,13 +68,16 @@ const FOLDER: &str = "folder";
 const FILTER: &str = "filter";
 const HOST: &str = "host";
 
+/// The keys a job's step is one of, for the messages.
+const STEPS: &str = "`snippet`, `script`, `send_file` or `fetch_file`";
+
 /// A job saved under a name: what it does and on which hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedJob {
     /// Unique in the workspace, ignoring case.
     pub name: String,
-    /// A snippet (with the answers to keep, if any) or a script; never a
-    /// config backup.
+    /// A snippet (with the answers to keep, if any), a script, or a file to
+    /// send or fetch; never a config backup.
     pub step: JobStep,
     /// A folder, a saved filter or exactly one host.
     pub target: JobTarget,
@@ -168,13 +188,16 @@ pub(super) fn load(document: &Mapping) -> (Vec<SavedJob>, Vec<String>) {
 fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
     let Value::Mapping(fields) = definition else {
         return Err(format!(
-            "expected `{SNIPPET}` or `{SCRIPT}`, and `{FOLDER}`, `{FILTER}` or `{HOST}`"
+            "expected {STEPS}, and `{FOLDER}`, `{FILTER}` or `{HOST}`"
         ));
     };
     let mut steps = Vec::new();
     let mut targets = Vec::new();
     let mut answers = None;
     let mut carry_on = None;
+    let mut to = None;
+    let mut into = None;
+    let mut replaces = None;
     let mut settings = JobSettings::default();
     for (key, value) in fields {
         let key = scalar_text(key).ok_or("keys must be text")?;
@@ -185,13 +208,22 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
                 answers: BTreeMap::new(),
                 carry_on: false,
             }),
-            CARRY_ON => {
-                carry_on = Some(match plain(value) {
-                    Value::Bool(on) => *on,
-                    Value::Null => false,
-                    _ => return Err(format!("`{key}` must be true or false")),
-                })
+            SEND_FILE => steps.push(JobStep::SendFile {
+                file: text()?,
+                destination: String::new(),
+                overwrite: false,
+            }),
+            FETCH_FILE => steps.push(JobStep::FetchFile {
+                path: text()?,
+                folder: String::new(),
+                overwrite: false,
+            }),
+            DESTINATION => {
+                to = Some(folder_text(value).ok_or_else(|| format!("`{key}` must be text"))?)
             }
+            INTO => into = Some(text()?),
+            OVERWRITE => replaces = Some(yes_or_no(&key, value)?),
+            CARRY_ON => carry_on = Some(yes_or_no(&key, value)?),
             QUIET_TIMEOUT => settings.quiet_timeout = whole_number(&key, value)?,
             COMMAND_TIMEOUT => settings.command_timeout = whole_number(&key, value)?,
             PARALLEL => {
@@ -212,8 +244,8 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
     }
     let mut step = match <[JobStep; 1]>::try_from(steps) {
         Ok([step]) => step,
-        Err(steps) if steps.is_empty() => return Err(format!("missing `{SNIPPET}` or `{SCRIPT}`")),
-        Err(_) => return Err(format!("give `{SNIPPET}` or `{SCRIPT}`, not both")),
+        Err(steps) if steps.is_empty() => return Err(format!("missing {STEPS}")),
+        Err(_) => return Err(format!("give one of {STEPS}, not several")),
     };
     let target = match <[JobTarget; 1]>::try_from(targets) {
         Ok([target]) => target,
@@ -231,6 +263,32 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
             return Err(format!("`{CARRY_ON}` only goes with a `{SNIPPET}`"));
         };
         *carry_on = on;
+    }
+    if let Some(folder) = to {
+        let JobStep::SendFile { destination, .. } = &mut step else {
+            return Err(format!("`{DESTINATION}` only goes with a `{SEND_FILE}`"));
+        };
+        *destination = folder;
+    }
+    match (&mut step, into) {
+        (JobStep::FetchFile { folder, .. }, Some(into)) => *folder = into,
+        (JobStep::FetchFile { .. }, None) => {
+            return Err(format!(
+                "`{FETCH_FILE}` needs `{INTO}`, the folder to put it in"
+            ))
+        }
+        (_, Some(_)) => return Err(format!("`{INTO}` only goes with a `{FETCH_FILE}`")),
+        (_, None) => {}
+    }
+    if let Some(on) = replaces {
+        let (JobStep::SendFile { overwrite, .. } | JobStep::FetchFile { overwrite, .. }) =
+            &mut step
+        else {
+            return Err(format!(
+                "`{OVERWRITE}` only goes with a `{SEND_FILE}` or a `{FETCH_FILE}`"
+            ));
+        };
+        *overwrite = on;
     }
     let mut ignored_answers = Vec::new();
     if let Some(given) = answers {
@@ -253,6 +311,15 @@ fn parse(name: &str, definition: &Value) -> Result<SavedJob, String> {
         ignored_answers,
         settings,
     })
+}
+
+/// A choice written as true or false (false for null).
+fn yes_or_no(key: &str, value: &Value) -> Result<bool, String> {
+    match plain(value) {
+        Value::Bool(on) => Ok(*on),
+        Value::Null => Ok(false),
+        _ => Err(format!("`{key}` must be true or false")),
+    }
 }
 
 /// A setting written as a whole number (`None` for null).
@@ -375,16 +442,38 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
         JobStep::Enrich => {
             return Err("filling in from devices cannot be saved as a job".into());
         }
-        JobStep::SendFile { .. } => {
-            return Err(
-                "sending a file cannot be saved as a job (it names a file on this computer)".into(),
-            );
+        // Whether the path is a whole one is looked at where it is saved and
+        // run: `C:\images` is none on Linux, and loads there all the same.
+        JobStep::SendFile {
+            file,
+            destination,
+            overwrite,
+        } => {
+            if file.trim().is_empty() {
+                return Err("it names no file to send".into());
+            }
+            JobStep::SendFile {
+                file: file.trim().to_string(),
+                destination: destination.trim().to_string(),
+                overwrite: *overwrite,
+            }
         }
-        JobStep::FetchFile { .. } => {
-            return Err(
-                "fetching a file cannot be saved as a job (it names a folder on this computer)"
-                    .into(),
-            );
+        JobStep::FetchFile {
+            path,
+            folder,
+            overwrite,
+        } => {
+            if path.trim().is_empty() {
+                return Err("it names no file to fetch".into());
+            }
+            if folder.trim().is_empty() {
+                return Err("it names no folder to fetch into".into());
+            }
+            JobStep::FetchFile {
+                path: path.trim().to_string(),
+                folder: folder.trim().to_string(),
+                overwrite: *overwrite,
+            }
         }
         JobStep::GoneJob { name } => {
             return Err(format!("the saved job {name} it was is gone"));
@@ -449,12 +538,32 @@ fn to_value(job: &SavedJob) -> Value {
         JobStep::Script { path } => {
             definition.insert(SCRIPT.into(), path.as_str().into());
         }
+        JobStep::SendFile {
+            file,
+            destination,
+            overwrite,
+        } => {
+            definition.insert(SEND_FILE.into(), file.as_str().into());
+            if !destination.is_empty() {
+                definition.insert(DESTINATION.into(), destination.as_str().into());
+            }
+            if *overwrite {
+                definition.insert(OVERWRITE.into(), Value::Bool(true));
+            }
+        }
+        JobStep::FetchFile {
+            path,
+            folder,
+            overwrite,
+        } => {
+            definition.insert(FETCH_FILE.into(), path.as_str().into());
+            definition.insert(INTO.into(), folder.as_str().into());
+            if *overwrite {
+                definition.insert(OVERWRITE.into(), Value::Bool(true));
+            }
+        }
         // Refused by `clean`.
-        JobStep::ConfigBackup
-        | JobStep::Enrich
-        | JobStep::SendFile { .. }
-        | JobStep::FetchFile { .. }
-        | JobStep::GoneJob { .. } => {}
+        JobStep::ConfigBackup | JobStep::Enrich | JobStep::GoneJob { .. } => {}
     }
     for (key, value) in [
         (QUIET_TIMEOUT, job.settings.quiet_timeout),

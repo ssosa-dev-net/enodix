@@ -13,6 +13,7 @@ export type ApprovalKind =
   | "antiIdleText"
   | "breakSequence"
   | "retention"
+  | "fileJob"
   | "agentForwarding"
   | "portForward";
 
