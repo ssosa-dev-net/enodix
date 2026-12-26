@@ -40,6 +40,8 @@ screenshots in the documentation come from.
    Python bridge and `npm run test:linux` the Linux checks. CI runs the
    same checks on Linux and Windows for every pull request
    (`.github/workflows/ci.yml`); a pull request is merged once they pass.
+   When it changes documentation only (`scripts/docs-only.mjs` says what
+   counts), CI checks the documents and leaves out the build and the tests.
    The end-to-end smoke test (`scripts/smoke.mjs`) runs there too, as the
    "Smoke test (Windows)" job, and must pass. A pull request that adds or
    changes a screen adds its smoke steps in the same pull request, in the
