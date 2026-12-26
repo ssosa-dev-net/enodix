@@ -1343,6 +1343,9 @@
     z-index: 25;
     display: grid;
     min-width: 10rem;
+    /* Longer than a small window: it scrolls. */
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
     padding: var(--space-1);
     background: var(--dialog);
     border: 1px solid var(--border-strong);
