@@ -42,6 +42,7 @@ const NAMES_NOTHING: [&str; 28] = [
     "TransferId",
     "ForwardConnectionId",
     "PasteToken",
+    "ProbeId",
     "InputOrigin",
     "HostKeyDecision",
     "AgentForwardingDecision",
@@ -55,7 +56,7 @@ const NAMES_NOTHING: [&str; 28] = [
 
 /// The commands with other arguments that say no workspace, and why each
 /// is safe without.
-const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
+const SAY_NO_WORKSPACE: [(&str, &[&str]); 10] = [
     (
         "their argument says it: `ConnectTarget`, `LayoutEdit`",
         &["session_open", "log_ticket_needed", "layout_edit"],
@@ -170,6 +171,15 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
             "policy_held_settings",
             "saved_job_secret_answers",
             "steps_check",
+        ],
+    ),
+    (
+        "about what is typed in the Network tools tab: an address, a network, a text",
+        &[
+            "probe_start",
+            "subnet_describe",
+            "subnet_split",
+            "mac_look_up",
         ],
     ),
 ];
