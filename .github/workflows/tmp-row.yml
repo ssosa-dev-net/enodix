@@ -1,0 +1,45 @@
+name: Whole smoke row (temporary)
+on:
+  push:
+    branches: [ssosa/project-thread-ywhhu6]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  row:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: smoke-app
+          path: target/smoke-app
+          run-id: 51889411831
+          github-token: ${{ github.token }}
+      - shell: bash
+        run: |
+          mkdir -p target/smoke-net-logs target/smoke-pictures
+          set -o pipefail
+          node scripts/smoke.mjs 2>&1 | tee target/smoke.log
+        env:
+          SMOKE_APP_FOLDER: target/smoke-app
+          SMOKE_TEST_SERVER: target/smoke-app/test_ssh_server.exe
+          SMOKE_PYTHON: ${{ steps.python.outputs.python-path }}
+          SMOKE_WEBVIEW2_POLICY: "1"
+          SMOKE_SCREENSHOTS: ${{ github.workspace }}/target/smoke-pictures
+          SMOKE_NET_LOGS: ${{ github.workspace }}/target/smoke-net-logs
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: row-failure
+          path: target/smoke-pictures
