@@ -1,10 +1,14 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import Calculator from "@lucide/svelte/icons/calculator";
+  import EthernetPort from "@lucide/svelte/icons/ethernet-port";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Radar from "@lucide/svelte/icons/radar";
+  import Route from "@lucide/svelte/icons/route";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Unlink from "@lucide/svelte/icons/unlink";
@@ -194,6 +198,7 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
+  import { openTool } from "./lib/networkTools.svelte";
   import {
     leftBehind,
     openForms,
@@ -702,6 +707,7 @@
           if (
             (item.view !== "configs" &&
               item.view !== "forwards" &&
+              item.view !== "tools" &&
               item.view !== "host") ||
             item.subject === null
           )
@@ -1400,6 +1406,22 @@
         icon: VIEWS.forwards.icon,
         run: () => openForwards(host.id),
       },
+      {
+        id: "ping-host",
+        label: `Ping ${host.name}`,
+        words: "network tools icmp reachable",
+        detail: "From this computer",
+        icon: Radar,
+        run: () => openTool("ping", host.id),
+      },
+      {
+        id: "trace-host",
+        label: `Traceroute to ${host.name}`,
+        words: "network tools tracert hops path",
+        detail: "From this computer",
+        icon: Route,
+        run: () => openTool("trace", host.id),
+      },
     ];
   });
 
@@ -1519,10 +1541,12 @@
           name,
           title: name,
           role: null,
-          // A host's Files and Port forwards tabs are coloured as its
+          // A host's Files, Port forwards and Network tools tabs are coloured as its
           // sessions are (#103, #126).
           environment:
-            (shows.view === "files" || shows.view === "forwards") &&
+            (shows.view === "files" ||
+              shows.view === "forwards" ||
+              shows.view === "tools") &&
             shows.subject
               ? (hostSafety(shows.subject)?.environment ?? null)
               : null,
@@ -1753,6 +1777,8 @@
             item.view === "configs" ||
             item.view === "files" ||
             item.view === "forwards" ||
+            // Those of no host go on: they are about no workspace.
+            (item.view === "tools" && item.subject !== null) ||
             item.view === "host" ||
             item.view === "snippet" ||
             item.view === "csv-import" ||
@@ -1921,6 +1947,38 @@
       detail: "A shell on this computer, in a new tab",
       icon: SquareTerminal,
       run: () => localShell(),
+    },
+    {
+      id: "ping",
+      label: "Ping an address",
+      words: "network tools icmp reachable",
+      detail: "From this computer",
+      icon: Radar,
+      run: () => openTool("ping"),
+    },
+    {
+      id: "trace",
+      label: "Traceroute to an address",
+      words: "network tools tracert hops path",
+      detail: "From this computer",
+      icon: Route,
+      run: () => openTool("trace"),
+    },
+    {
+      id: "subnet",
+      label: "Subnet calculator",
+      words: "network tools cidr mask wildcard prefix ip split",
+      detail: "Open in a tab",
+      icon: Calculator,
+      run: () => openTool("subnet"),
+    },
+    {
+      id: "mac",
+      label: "MAC vendor lookup",
+      words: "network tools oui maker address manufacturer",
+      detail: "Open in a tab",
+      icon: EthernetPort,
+      run: () => openTool("mac"),
     },
     {
       id: "new-host",
@@ -3559,6 +3617,11 @@
             {:else if item.view === "forwards" && item.subject && inventory.workspace}
               <Lazy
                 load={views.loadForwardsTab}
+                props={{ host: item.subject }}
+              />
+            {:else if item.view === "tools"}
+              <Lazy
+                load={views.loadNetworkTools}
                 props={{ host: item.subject }}
               />
             {:else if item.view === "csv-import" && inventory.workspace}
