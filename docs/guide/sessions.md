@@ -2379,5 +2379,6 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   SOCKS (`ssh -R port` alone) are not supported.
 - X11 forwarding is not supported, and not planned for 1.0
   ([Coming from another client](coming-from-another-client.md)).
-- Session windows have been checked on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- Session windows have been checked on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.

@@ -588,7 +588,8 @@ connection it can make are in [Trust and privacy](../trust.md).
 
 - The Windows 11 snap layouts menu on hovering Maximize is not available;
   Win+Z and the Win+arrow keys still work.
-- Session windows have been tried on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- Session windows have been tried on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.
 - A Files tab does not move to another window: close it and open it where
   you want it.
