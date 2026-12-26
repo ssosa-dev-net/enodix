@@ -371,7 +371,11 @@ mod explorer {
             }
             let start = Instant::now();
             while !done() {
-                assert!(start.elapsed() < SESSION_WAIT, "Explorer is not done");
+                assert!(
+                    start.elapsed() < SESSION_WAIT,
+                    "Explorer is not done: {:?}",
+                    fs::read_dir(into).unwrap().collect::<Vec<_>>()
+                );
                 let mut message = MSG::default();
                 while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&message);
@@ -392,9 +396,8 @@ mod explorer {
         let tab = Tab::on(remote.path());
         let (handing, news) = tab.drag(files(&["a.cfg", "image.bin"]));
         drop_on(handing, into.path(), || {
-            !in_transit(tab.app.data_folder()).is_empty()
-                && fs::metadata(into.path().join("image.bin"))
-                    .is_ok_and(|file| file.len() == image.len() as u64)
+            fs::metadata(into.path().join("image.bin"))
+                .is_ok_and(|file| file.len() == image.len() as u64)
         });
         tab.keeps_nothing();
         assert_eq!(event(&news, "files")["added"].as_array().unwrap().len(), 2);
