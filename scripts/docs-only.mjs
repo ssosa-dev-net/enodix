@@ -8,16 +8,18 @@
 // documentation, so a new kind of file, and anything unclear, gets every
 // check. A push to `main` always does (ci.yml does not ask then).
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// Plain names only: another could be one that Windows cannot check out.
+// Lower-case names of plain characters, as all of them have: another could be
+// one that Windows cannot check out or takes for a page already there.
+// README.md also goes into the portable zip, as it is: no check reads it.
 const DOCUMENTS = [
   /^(README|ROADMAP|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT)\.md$/,
-  /^changelog\.d\/[\w.-]+\.md$/,
-  /^docs\/(dev\/|guide\/)?[\w.-]+\.md$/,
-  /^docs\/images\/[\w.-]+\.(png|gif|svg)$/,
+  /^changelog\.d\/(README|[a-z\d.-]+)\.md$/,
+  /^docs\/(README|(dev\/|guide\/)?[a-z\d.-]+)\.md$/,
+  /^docs\/images\/[a-z\d.-]+\.(png|gif|svg)$/,
 ];
 
 // Pages the Rust tests read: `the_docs_name_the_identifier`
@@ -30,12 +32,13 @@ const READ_BY_TESTS = [
   "docs/guide/policy.md",
 ];
 
-// The first of those tests also looks for data folders under a former name of
-// the app, in every page.
+// The first of those tests also reads every page, and looks there for data
+// folders under a former name of the app.
 const APP_IDENTIFIER = "dev.enodix";
 
 /** Whether the tests have nothing to say about a change of these `files`;
- * `read` gives a file's new text, or null for one that is gone. */
+ * `read` gives a file's new text, or null for one that is gone. It throws for
+ * one that is no plain text file, as the tests would. */
 export function docsOnly(files, read) {
   return (
     files.length > 0 &&
@@ -70,8 +73,13 @@ function main() {
     .split("\0")
     .filter(Boolean);
   const read = (file) => {
-    const path = join(root, file);
-    return existsSync(path) ? readFileSync(path, "utf8") : null;
+    const entry = git("ls-tree", "HEAD", "--", file);
+    if (entry === "") return null;
+    if (!entry.startsWith("100644 "))
+      throw new Error(`${file} is no plain file`);
+    return new TextDecoder("utf-8", { fatal: true }).decode(
+      readFileSync(join(root, file)),
+    );
   };
   console.log(`docs_only=${docsOnly(files, read)}`);
 }

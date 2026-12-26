@@ -37,7 +37,9 @@ test("one other file among them asks for everything", () => {
     "src/README.md",
     // Windows cannot check this name out.
     "changelog.d/490-a:b.md",
-    // Read by the wheel, and by a release.
+    // The same file as another there.
+    "changelog.d/490-B.md",
+    // Read by the build of the wheel, and by the release workflow.
     "python/README.md",
     "CHANGELOG.md",
     "LICENSE",

@@ -40,7 +40,9 @@ jobs:
   # says whether only documentation changed (scripts/docs-only.mjs); then
   # `check-docs` reports under the names of `check`. A job left out by its own
   # `if` never makes its matrix, so it does not report under those names. If
-  # this job fails, or on a push to `main`, everything runs.
+  # this job fails, or on a push to `main`, everything runs. So it does for a
+  # pull request into another branch: moved to `main` later it brings that
+  # branch's code along, and no new run starts.
   changes:
     name: What changed
     runs-on: ubuntu-24.04
@@ -50,14 +52,14 @@ jobs:
     steps:
       # The merge of the pull request and its two parents.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         with:
           fetch-depth: 2
           persist-credentials: false
 
       - name: Only documentation?
         id: files
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         shell: bash
         run: node scripts/docs-only.mjs | tee -a "$GITHUB_OUTPUT"
 
