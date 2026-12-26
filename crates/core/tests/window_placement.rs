@@ -5,8 +5,8 @@
 //! layout brings back opens (#233): where it was, on a monitor there is.
 
 use enodix_core::layout::{
-    place_restored_window, place_session_window, Frame, PhysicalRect, Placement, Screen,
-    WindowPlace, SESSION_WINDOW_MIN_SIZE,
+    place_dropped_window, place_restored_window, place_session_window, Frame, PhysicalRect,
+    Placement, Screen, WindowPlace, SESSION_WINDOW_MIN_SIZE,
 };
 
 /// The invisible frame of a window with a shadow and no title bar at 150%.
@@ -368,4 +368,32 @@ fn a_maximized_window_keeps_the_place_it_goes_back_to() {
             ..there
         }
     );
+}
+
+#[test]
+fn a_window_for_a_dropped_tab_has_the_pointer_on_its_first_tab() {
+    let size = (900.0, 600.0);
+    // The inner area starts 60 left of and 19 above the pointer, at 150%
+    // 90 and 29, whatever the invisible frame.
+    assert_eq!(
+        place_dropped_window((4000, 500), 1.5, Some(LAPTOP), size, SHADOW_FRAME),
+        Placement {
+            x: 4000 - 90 - 11,
+            y: 500 - 29,
+            width: 900.0,
+            height: 600.0
+        }
+    );
+    // Dropped at the edge of a monitor, all of it is still on that one.
+    for (pointer, scale, area) in [
+        ((3439, 1399), 1.0, PRIMARY),
+        ((3441, 5), 1.5, LAPTOP),
+        ((-1919, 1200), 1.0, LEFT),
+    ] {
+        let placed = place_dropped_window(pointer, scale, Some(area), size, Frame::default());
+        assert!(inside(placed, scale, area), "{placed:?}");
+    }
+    // No monitor known: where it was dropped.
+    let placed = place_dropped_window((300, 200), 1.0, None, size, Frame::default());
+    assert_eq!((placed.x, placed.y), (240, 181));
 }
