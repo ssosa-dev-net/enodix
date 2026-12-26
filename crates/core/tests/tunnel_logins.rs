@@ -161,7 +161,12 @@ impl Open {
     }
 
     async fn failure(&self, wanted: &str) {
-        soon(|| self.failures().iter().any(|reason| reason.contains(wanted))).await;
+        let until = Instant::now() + SOON;
+        while !self.failures().iter().any(|reason| reason.contains(wanted)) {
+            let heard = self.failures();
+            assert!(Instant::now() < until, "no {wanted:?}, only {heard:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -694,12 +699,12 @@ async fn the_last_command_of_a_script_that_leaves_arrives() {
 
 /// The script goes while the device takes nothing more: the login does not stay
 /// open for ever, and what was lost is said.
-async fn leave_a_hung_device(sent: usize, said: &str) {
+async fn leave_a_hung_device(sent: usize, reset: bool) -> String {
     let router = TestSshServer::start_small_device("r1", old_device(), 4096).await;
     let world = World::new(&[("r1.yaml", host(&router, LEGACY))]);
     let options = TunnelOptions {
         unread: UnreadLimits {
-            stalled: Duration::from_millis(1500),
+            stalled: Duration::from_secs(1),
             ..UnreadLimits::default()
         },
         ..TunnelOptions::default()
@@ -711,7 +716,11 @@ async fn leave_a_hung_device(sent: usize, said: &str) {
     let script = tokio::spawn(async move {
         let (mut here, _) = listener.accept().await.unwrap();
         let there = tokio::net::TcpStream::connect(("127.0.0.1", tunnel));
-        let _ = tokio::io::copy_bidirectional(&mut here, &mut there.await.unwrap()).await;
+        let mut there = there.await.unwrap();
+        if reset {
+            there.set_zero_linger().unwrap();
+        }
+        let _ = tokio::io::copy_bidirectional(&mut here, &mut there).await;
     });
     let (_handle, channel) = door.shell().await;
     router.quirks().read_input_slowly(Duration::from_secs(12));
@@ -720,21 +729,36 @@ async fn leave_a_hung_device(sent: usize, said: &str) {
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
     script.abort();
-    open.failure(said).await;
+    open.failure("the device").await;
     soon(|| router.connections_alive() == 0).await;
-    assert_eq!(open.failures().len(), 1, "{:?}", open.failures());
+    let mut failures = open.failures();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    failures.remove(0)
 }
 
 #[tokio::test]
 async fn a_script_that_leaves_a_hung_device() {
-    leave_a_hung_device(100_000, "did not take all that it had sent").await;
+    let said = leave_a_hung_device(100_000, false).await;
+    assert!(said.contains("did not take all that it had sent"), "{said}");
 }
 
-/// The same with more under way than there is room for, when it does not even
-/// show that the script has gone.
+/// The same with more under way than there is room for. Whether it then shows
+/// that the script has gone is up to the system.
 #[tokio::test]
 async fn a_script_that_leaves_a_hung_device_in_an_upload() {
-    leave_a_hung_device(16_000_000, "the device took nothing more").await;
+    let said = leave_a_hung_device(16_000_000, false).await;
+    let either = [
+        "the device took nothing more",
+        "did not take all that it had sent",
+    ];
+    assert!(either.iter().any(|one| said.contains(one)), "{said}");
+}
+
+/// A connection that is reset, as by a script that is killed, shows even then.
+#[tokio::test]
+async fn a_script_that_is_cut_off_from_a_hung_device_in_an_upload() {
+    let said = leave_a_hung_device(16_000_000, true).await;
+    assert!(said.contains("did not take all that it had sent"), "{said}");
 }
 
 /// Whoever breaks off before it has shown the login is not kept: its sockets

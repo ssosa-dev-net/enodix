@@ -490,7 +490,8 @@ async fn connection(mut socket: TcpStream, device: Arc<Device>, place: OwnedSema
                             stays = None;
                         }
                     }
-                    () = &mut hung, if !said => {
+                    // Once the script has gone, `last_sent` sees to it.
+                    () = &mut hung, if !said && stays.is_some() => {
                         said = true;
                         hanging.failed(
                             "the device took nothing more of what the script sent, so the \
