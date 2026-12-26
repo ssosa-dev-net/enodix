@@ -16,7 +16,7 @@ const QUESTION: FileJobQuestion = {
   local: "C:\\Users\\me\\.ssh\\id_ed25519",
   remote: "",
   overwrite: true,
-  target: { kind: "folder", path: "Site" },
+  target: { kind: "folder", path: "Production/Core" },
   digest: "d1",
 };
 
@@ -75,7 +75,7 @@ test("it is asked about before it is planned, and approved as it was shown", asy
   expect(dialog.list).toEqual([
     "Reads the file C:\\Users\\me\\.ssh\\id_ed25519",
     "Sends it to the file folder of each platform",
-    expect.stringMatching(/^Hosts: .*Site/),
+    "Hosts: the folder Production/Core",
     "Replaces a file of that name",
   ]);
 
@@ -94,4 +94,14 @@ test("one that is approved, or moves no file, is planned at once", async () => {
   await settle();
   expect(inventory.dialog).toBeNull();
   expect(shell.called("saved_job_plan")).toHaveLength(1);
+});
+
+test("a host is named by its file, which its display name cannot hide", async () => {
+  shell.answer("saved_job_question", () => ({
+    ...QUESTION,
+    target: { kind: "hosts", ids: ["Production/core.yaml"] },
+  }));
+  await runSavedJob("Stage");
+  await settle();
+  expect(inventory.dialog!.list).toContain("Hosts: Production/core.yaml");
 });

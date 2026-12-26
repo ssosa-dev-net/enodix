@@ -11,11 +11,12 @@ use enodix_core::approvals::{
 };
 use enodix_core::credentials::Profiles;
 use enodix_core::inventory::Limit;
+use enodix_core::job::results::RunStore;
 use enodix_core::job::{
     self, FileJobQuestion, HostState, JobPlan, JobStep, JobTarget, PlanError, Unattended,
 };
 use enodix_core::session::{AgentApprovals, RemoteForwardApprovals};
-use enodix_core::workspace::{HostId, SavedJob, JOBS_FILE};
+use enodix_core::workspace::{HostId, SavedJob, Workspace, JOBS_FILE};
 use support::jobs::{folder, host, run, Lab};
 use support::{TestSshServer, WAIT};
 use tempfile::TempDir;
@@ -339,4 +340,56 @@ async fn an_approved_file_job_sends_its_file() {
     assert_eq!(ran.result("Site/r1.yaml").state, HostState::Done);
     let sent = fs::read_to_string(files.path().join("flash/image.bin")).unwrap();
     assert_eq!(sent, "image");
+}
+
+/// A schedule's run that was refused keeps the workspace's step: planning
+/// that run again is no way around the question.
+#[test]
+fn a_refused_run_is_not_planned_again_until_its_job_is_approved() {
+    let mut lab = lab("");
+    let secret = lab.temp.path().join("id_ed25519");
+    fs::write(&secret, "key").unwrap();
+    let jobs = format!(
+        "Pulled:\n  send_file: '{}'\n  destination: /tmp\n  folder: Site\n",
+        secret.display()
+    );
+    fs::write(lab.root().join(JOBS_FILE), jobs).unwrap();
+    lab.reload();
+    let step = lab.workspace.saved_job("Pulled").unwrap().step.clone();
+    let runs = RunStore::new(lab.temp.path().join("jobs"));
+    let id = runs
+        .keep_not_run("ws", &folder("Site"), &step, Some("Pulled"), "not approved")
+        .unwrap();
+    let kept = runs.run("ws", &id).unwrap();
+
+    let approvals = Approvals::in_memory();
+    let again = || {
+        let profiles = Profiles::new(&lab.store, &lab.workspace).with_approvals(approvals.clone());
+        job::plan_again(&lab.workspace, &profiles, &kept)
+    };
+    let refused = again().unwrap_err();
+    assert!(
+        matches!(refused, PlanError::FileJobNotApproved { .. }),
+        "{refused:?}"
+    );
+    let asked = question(&lab, &approvals, "Pulled").unwrap();
+    approvals
+        .approve_file_job(&lab.workspace, "Pulled", &asked.digest)
+        .unwrap();
+    assert_eq!(again().unwrap().step, step);
+}
+
+/// Such a path could change what a terminal shows of the refusal.
+#[test]
+fn a_path_with_a_control_character_is_no_job() {
+    let lab = Lab::new(&[("Site/r1.yaml", support::jobs::host_at(1, "frr", ""))]);
+    let jobs = "Sent:\n  send_file: \"/tmp/a\\e[2Jb\"\n  folder: Site\nFetched:\n  fetch_file: x\n  into: \"/tmp/a\\nb\"\n  folder: Site\n";
+    fs::write(lab.root().join(JOBS_FILE), jobs).unwrap();
+    let workspace = Workspace::open(lab.root()).unwrap();
+    assert!(workspace.saved_jobs().is_empty());
+    let problems = workspace.problems();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for problem in problems {
+        assert!(problem.message.contains("control character"), "{problem:?}");
+    }
 }

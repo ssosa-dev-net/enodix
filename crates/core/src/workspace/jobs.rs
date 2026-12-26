@@ -404,6 +404,18 @@ fn parse_answers(value: &Value) -> Result<BTreeMap<String, String>, String> {
         .collect()
 }
 
+/// Refuses paths with a control character: none is meant, and one could
+/// change what a terminal or a question shows of the path.
+fn printable(paths: [&String; 2]) -> Result<(), String> {
+    if paths
+        .iter()
+        .any(|path| path.trim().contains(char::is_control))
+    {
+        return Err("a path in it holds a control character".into());
+    }
+    Ok(())
+}
+
 /// `job` with its name, snippet name, script path and target trimmed (a
 /// folder path or script path with `/` separators), if it can be saved;
 /// else why not.
@@ -452,6 +464,7 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
             if file.trim().is_empty() {
                 return Err("it names no file to send".into());
             }
+            printable([file, destination])?;
             JobStep::SendFile {
                 file: file.trim().to_string(),
                 destination: destination.trim().to_string(),
@@ -469,6 +482,7 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
             if folder.trim().is_empty() {
                 return Err("it names no folder to fetch into".into());
             }
+            printable([path, folder])?;
             JobStep::FetchFile {
                 path: path.trim().to_string(),
                 folder: folder.trim().to_string(),

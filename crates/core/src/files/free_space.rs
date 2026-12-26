@@ -143,6 +143,10 @@ pub(crate) async fn free_space(link: &Link, remote: &str, how: &SpaceCheck) -> F
         let error = crate::session::device_text(&error, 200, false);
         return unknown(format!("the device answered {line} with an error: {error}"));
     }
+    // Its end is what says the free space: not taken from what came before.
+    if answer.cut {
+        return unknown(format!("the answer to {line} was too long to read whole"));
+    }
     let free = match dir_listing::free_bytes(&answer.text) {
         Ok(free) => free,
         Err(reason) => return unknown(format!("{reason} ({line})")),

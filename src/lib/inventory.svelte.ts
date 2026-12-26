@@ -332,6 +332,16 @@ export async function runSavedJob(name: string) {
   await planAndOpen(workspace, name);
 }
 
+/** What `target` is, by its whole path: a folder's last name or a host's
+ * display name could be another's, and this is what a yes covers. */
+function wholeTarget(target: JobTarget): string {
+  if (target.kind === "filter") return `the saved filter ${target.name}`;
+  if (target.kind === "hosts") return target.ids.join(", ");
+  return target.path === ""
+    ? "the whole workspace"
+    : `the folder ${target.path}`;
+}
+
 /** Shows what a saved job does with files of this computer; planned once the
  * user says it may. */
 function askAboutFileJob(
@@ -340,10 +350,6 @@ function askAboutFileJob(
   asked: number,
 ) {
   const sends = question.action === "send";
-  const target =
-    question.target.kind === "folder" && question.target.path === ""
-      ? "the whole workspace"
-      : jobTargetLabel(question.target);
   inventory.dialog = {
     title: sends
       ? "Let this job send a file of this computer?"
@@ -356,7 +362,7 @@ function askAboutFileJob(
       sends
         ? `Sends it to ${question.remote === "" ? "the file folder of each platform" : visible(question.remote)}`
         : `Fetches ${visible(question.remote)} from each host`,
-      `Hosts: ${visible(target)}`,
+      `Hosts: ${visible(wholeTarget(question.target))}`,
       question.overwrite
         ? "Replaces a file of that name"
         : "Replaces no file already there",

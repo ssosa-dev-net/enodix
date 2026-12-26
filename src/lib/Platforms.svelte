@@ -109,7 +109,7 @@
       label: "Pager",
       mono: true,
       placeholder: "optional, e.g. --More--",
-      note: "The whole last line of a pager waiting for a key. A job answers it with a space and keeps nothing of it; blank: pagers are not answered.",
+      note: "The whole last line of a pager waiting for a key. A job, and a snippet with steps, answers it with a space and keeps nothing of it; blank: pagers are not answered.",
     },
     {
       key: "quietTimeout",

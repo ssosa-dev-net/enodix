@@ -3072,7 +3072,7 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
     if (!fetchedRun.saveable) fail("the fetch run cannot be saved as a job");
     await screenshot("fetch-job-run");
     step(
-      "its kept run shows the folder and, for each host, the saved path and SHA-256; saving it as a job is refused with the reason",
+      "its kept run shows the folder and, for each host, the saved path and SHA-256, and can be saved as a job",
     );
 
     // Run again: nothing already there is replaced.

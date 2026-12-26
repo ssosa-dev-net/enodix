@@ -229,6 +229,24 @@ async fn a_device_that_cannot_say_is_sent_the_file_and_the_output_says_so() {
     );
 }
 
+/// Its last line, which has the free space, was not read.
+#[tokio::test]
+async fn an_answer_that_is_too_long_says_nothing_of_the_free_space() {
+    let server = TestSshServer::start().await;
+    let remote = TempDir::new().unwrap();
+    server.serve_scp(remote.path());
+    let files = "   12  -rw-   1   Nov 25 2026 19:03:40 +00:00  a.bin\r\n".repeat(6_000);
+    server.answer_command("dir flash:", &format!("99999999 bytes free\r\n{files}"));
+    let lab = Lab::new(&[("r1.yaml", host(&server, "ios", ""))]);
+    let file = image(&lab);
+    let plan = lab.plan(&folder(""), &send(&file, "", true));
+    let said = checked(&plan, &options(&plan)).await;
+    assert!(
+        matches!(&said["r1.yaml"], HostSpace::Unknown { reason } if reason.contains("too long")),
+        "{said:?}"
+    );
+}
+
 /// SCP writes over the file that is there, whose room it takes.
 #[tokio::test]
 async fn a_file_sent_again_needs_only_what_the_old_one_does_not_hold() {

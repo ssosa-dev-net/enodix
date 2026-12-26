@@ -2172,11 +2172,24 @@ fn plan_steps(
 /// no longer runnable are skipped, and the answers it was given are
 /// reused (a variable a new host lacks is missing again). It is still a run
 /// of the saved job it was one of, if that does the same.
+///
+/// A run that did not run (`not_run`) holds a step nobody here has seen, as
+/// the workspace had it: one that moves a file still needs its approval.
 pub fn plan_again(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     run: &results::StoredRun,
 ) -> Result<JobPlan, PlanError> {
+    if run.not_run.is_some() {
+        let job = SavedJob {
+            name: run.saved_job.clone().unwrap_or_default(),
+            step: run.step.clone(),
+            target: run.target.clone(),
+            ignored_answers: Vec::new(),
+            settings: Default::default(),
+        };
+        saved_files::may_plan(workspace, profiles.approvals(), &job)?;
+    }
     let plan = plan(workspace, profiles, &run.target, &run.step)?;
     Ok(plan.of_saved_job(workspace, run.saved_job.as_deref()))
 }
