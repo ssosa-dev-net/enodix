@@ -627,6 +627,10 @@ not on PyPI.
    fragments of `changelog.d/` under a new version heading in `CHANGELOG.md`
    (sections in a fixed order, entries by issue number) and deletes them;
    read the result (the gate refuses a tag while fragments are left). Between releases nobody edits `CHANGELOG.md`.
+   Renew the list of MAC vendors the app ships: `npm run mac-vendors`
+   downloads it from the IEEE and writes `crates/core/data/mac-vendors.txt`
+   with its date (`node scripts/mac-vendors.mjs age` says how old it is, and
+   fails after 60 days).
    Read `docs/trust.md` against the code of this version and correct what
    changed, since it says of itself that it was checked against the source
    code of the version it ships with.
