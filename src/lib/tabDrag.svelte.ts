@@ -146,7 +146,9 @@ export class TabDragOut {
     await this.#telling;
     const refusal = this.#mover.refusal(tab);
     if (refusal !== null) {
-      this.#look(tab, null);
+      // Whatever was last on its way: no window shows a place any longer.
+      this.#shown = false;
+      this.#ask(null);
       this.#mover.say(`The tab did not move: ${refusal}.`);
       return;
     }

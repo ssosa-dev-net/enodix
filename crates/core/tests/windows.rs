@@ -1308,6 +1308,28 @@ fn a_tab_dropped_on_a_pane_leaves_the_active_pane_as_it_was() {
     assert!(windows.layout(MAIN).unwrap().pane_of(last).is_some());
 }
 
+#[test]
+fn a_dropped_tab_leaves_no_pane_whose_own_tab_closed_meanwhile() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let moving = sessions_in(&mut windows, window, 1, 1)[0];
+    let first = open(&mut windows, MAIN, 1)[0];
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    let left = layout.active_pane();
+    let right = layout.split(left, Split::Right).unwrap();
+    let only = layout.open_tab();
+    assert_eq!(layout.pane_of(only), Some(right));
+    drop(layout);
+
+    let moved = windows.move_session(window, moving, MAIN).unwrap();
+    windows.layout_mut(MAIN).unwrap().close_tab(only).unwrap();
+    windows.place_arrived(MAIN, moved, left, 0).unwrap();
+
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.panes(), vec![left]);
+    assert_eq!(layout.pane(left).unwrap().tabs, vec![moved, first]);
+}
+
 // What reaches the group, and who may join it (#123).
 
 /// `count` tabs of `window` showing the sessions `first`, `first + 1`, ...

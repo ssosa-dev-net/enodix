@@ -596,11 +596,16 @@ impl Layout {
         if shown && showed.is_none_or(|before| left.tabs.contains(&before)) {
             left.active = showed;
         }
+        // Its own tab closed meanwhile: a pane left empty goes.
+        let emptied = left.tabs.is_empty() && showed.is_some();
         let target = self.pane_mut(pane).expect("found above");
         let at = index.min(target.tabs.len());
         target.tabs.insert(at, tab);
         target.active = Some(tab);
         self.active_pane = pane;
+        if emptied {
+            self.remove_pane_if_not_last(from);
+        }
         self.changed();
         Ok(())
     }
