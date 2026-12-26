@@ -10,6 +10,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::Profiles;
 use enodix_core::guard::CommandGuard;
 use enodix_core::job::{self, JobStep, JobTarget, LineKind};
@@ -2078,4 +2079,132 @@ async fn a_prompt_of_any_usual_kind_still_ends_the_wait_with_no_platform() {
     assert_eq!(end, RunEnd::Finished, "{}", shown.text());
     let text = shown.text();
     assert!(text.ends_with("done\r\nr1# "), "{text:?}");
+}
+
+// ---- A pager in the middle of a step (#686) ----
+
+/// A session at the prompt of a device that pages, and `steps` planned for
+/// the host on the platform `platform` of `platforms`, its pager answered as
+/// `approvals` allow.
+async fn paging(
+    steps: &str,
+    platforms: &str,
+    platform: &str,
+    approvals: &Approvals,
+) -> (
+    TestSshServer,
+    SessionManager,
+    SessionId,
+    Shown,
+    StepsPlan,
+    TempDir,
+) {
+    let (server, manager, id, shown) = device(false).await;
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::write(
+        root.join("r1.yaml"),
+        format!("address: 10.0.0.1\nplatform: {platform}\n"),
+    )
+    .unwrap();
+    fs::write(root.join("_platforms.yaml"), platforms).unwrap();
+    fs::write(root.join(SNIPPETS_FILE), steps).unwrap();
+    let workspace = Workspace::open(root).unwrap();
+    let plan = workspace
+        .plan_snippet_steps("Long", Some(&r1()), &Variables::new())
+        .unwrap()
+        .answering_pager_of(workspace.host_platform_listed(&r1()), approvals);
+    (server, manager, id, shown, plan, temp)
+}
+
+/// The page after page of a long answer is one step: the next line is
+/// typed at the prompt, and no space of an answer reaches it.
+#[tokio::test]
+async fn a_pager_is_answered_while_a_step_waits() {
+    for quirk in [false, true] {
+        let (server, manager, id, shown, plan, _temp) = paging(
+            "Long:\n  steps:\n    - send: lines 60\n      capture:\n        first: /line (1)\\s/\n        last: /line (60)/\n    - echo {{first}}-{{last}}\n",
+            "",
+            "frr",
+            &Approvals::in_memory(),
+        )
+        .await;
+        if quirk {
+            server.quirks().erase_like_ios();
+        }
+        assert!(
+            plan.preview()[0].contains("--More--"),
+            "{:?}",
+            plan.preview()
+        );
+        let mut events = start(&StepRuns::new(), &manager, id, plan);
+        let (told, end) = ended(&mut events).await;
+        assert_eq!(end, RunEnd::Finished, "{}", shown.text());
+        // A value of the first page and one of the last, both of one step.
+        assert_eq!(
+            told_steps(&told).2,
+            [("first".into(), "1".into()), ("last".into(), "60".into())]
+        );
+        let text = shown.text();
+        assert!(text.contains("r1# echo 1-60\r\n1-60\r\n"), "{text:?}");
+    }
+}
+
+/// A definition the workspace brought answers nothing until it is approved
+/// (it would make the app type by itself), and the digest tells the two
+/// plans apart: what was previewed is what runs.
+#[tokio::test]
+async fn a_workspaces_pager_is_answered_only_once_it_is_approved() {
+    let approvals = Approvals::in_memory();
+    let platforms = "mine:\n  prompt: '[\\w.\\-]+#'\n  pager_pattern: ' *--More-- *'\n";
+    let steps = "Long:\n  timeout: 2\n  steps: [lines 60]\n";
+    let (_server, manager, id, _shown, plan, temp) =
+        paging(steps, platforms, "mine", &approvals).await;
+    assert!(!plan.preview().join("\n").contains("--More--"));
+    let before = plan.digest();
+    let mut events = start(&StepRuns::new(), &manager, id, plan);
+    assert!(matches!(
+        ended(&mut events).await.1,
+        RunEnd::TimedOut { step: 0, .. }
+    ));
+
+    let workspace = Workspace::open(temp.path()).unwrap();
+    approvals
+        .approve_platform(workspace.host_platform(&r1()).unwrap())
+        .unwrap();
+    let (_server, manager, id, shown, plan, _temp) =
+        paging(steps, platforms, "mine", &approvals).await;
+    assert_ne!(plan.digest(), before);
+    let mut events = start(&StepRuns::new(), &manager, id, plan);
+    assert_eq!(
+        ended(&mut events).await.1,
+        RunEnd::Finished,
+        "{}",
+        shown.text()
+    );
+}
+
+/// A pattern written so wide that it matches the prompt too sends nothing
+/// there: a space must never be typed as input.
+#[tokio::test]
+async fn a_pager_pattern_that_matches_the_prompt_types_nothing_at_it() {
+    let approvals = Approvals::in_memory();
+    let platforms = "mine:\n  prompt: '#'\n  pager_pattern: '.*'\n";
+    // The second step waits, at the prompt, for what never comes.
+    let steps = "Long:\n  timeout: 2\n  steps:\n    - echo --More--\n    - wait: never\n";
+    let (_server, _manager, _id, _shown, _plan, temp) =
+        paging(steps, platforms, "mine", &approvals).await;
+    let workspace = Workspace::open(temp.path()).unwrap();
+    approvals
+        .approve_platform(workspace.host_platform(&r1()).unwrap())
+        .unwrap();
+    let (_server, manager, id, shown, plan, _temp) =
+        paging(steps, platforms, "mine", &approvals).await;
+    let mut events = start(&StepRuns::new(), &manager, id, plan);
+    assert!(matches!(
+        ended(&mut events).await.1,
+        RunEnd::TimedOut { step: 1, .. }
+    ));
+    let text = shown.text();
+    assert!(text.ends_with("--More--\r\nr1# "), "{text:?}");
 }

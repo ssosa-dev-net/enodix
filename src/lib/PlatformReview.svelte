@@ -34,6 +34,7 @@
     ["Username question", "usernamePrompt"],
     ["Password question", "passwordPrompt"],
     ["Logout command", "logoutCommand"],
+    ["Free space command", "freeSpaceCommand"],
     ["Secret patterns", "secretPatterns"],
     ["End of a configuration", "configEnd"],
     ["Least configuration lines", "configMinLines"],

@@ -132,7 +132,7 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 10] = [
     ),
     (
         "a planned job, forgotten when another workspace opens",
-        &["job_start"],
+        &["job_space_check", "job_start"],
     ),
     (
         "searches: what is typed names nothing yet, and the answer changes nothing",

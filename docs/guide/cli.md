@@ -272,7 +272,8 @@ enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.
 
 - `run` takes a saved job by name (the **Jobs** view saves them). It runs a
   job that holds a snippet, with lines or with steps; one that holds a
-  Python script is refused for now. Without a limit it runs on the job's
+  Python script is refused for now. One that sends or fetches a file runs once
+  you allowed it [in the app](jobs.md#saved-jobs-that-move-files). Without a limit it runs on the job's
   own folder, filter or host; `--folder`, `--filter` or `--host` narrow it
   to those of its hosts they also name.
 - `backup` backs up the hosts in `--folder`, `--filter` or `--host`, or

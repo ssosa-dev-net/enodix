@@ -14,7 +14,8 @@
 //!                                 #   checksum_command,
 //!                                 #   checksum_algorithm,
 //!                                 #   username_prompt, password_prompt,
-//!                                 #   logout_command, secret_patterns,
+//!                                 #   logout_command,
+//!                                 #   free_space_command, secret_patterns,
 //!                                 #   config_end, config_min_lines
 //!   file_folder: 'flash:'         # where files belong on the device
 //!   error_patterns: '^% '         # lines that mean a command was refused
@@ -27,6 +28,7 @@
 //!   username_prompt: 'Username:'  # telnet/serial login questions (#131)
 //!   password_prompt: 'Password:'  #   answered from the credential profile
 //!   logout_command: quit          # sent at the end of a job on a serial console (#134)
+//!   free_space_command: 'dir {folder}' # says how much is free there (#686)
 //!   secret_patterns: 'psk (\S+)'  # more secrets to mask (#346; group 1, or the match)
 //!   config_end: '^end$'           # the last line of a whole configuration (#512)
 //!   config_min_lines: 6           # the least lines a configuration has (#512)
@@ -55,17 +57,17 @@ use crate::names::trimmed_key;
 use crate::platform::{
     built_in_platform, built_in_platforms, same, BuiltInPlatform, ListedPlatform,
     PlatformDefinition, PlatformSource, CHECKSUM_ALGORITHM, CHECKSUM_COMMAND, COMMAND_TIMEOUT,
-    CONFIG_END, CONFIG_MIN_LINES, DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, GUARDED_COMMANDS,
-    IGNORED_LINES, LOGOUT_COMMAND, OTHER_NAMES, PAGER_PATTERN, PASSWORD_PROMPT_KEY,
-    PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT, SECRET_PATTERNS, SHOW_CONFIG,
-    USERNAME_PROMPT,
+    CONFIG_END, CONFIG_MIN_LINES, DISABLE_PAGING, ERROR_PATTERNS, FILE_FOLDER, FREE_SPACE_COMMAND,
+    GUARDED_COMMANDS, IGNORED_LINES, LOGOUT_COMMAND, OTHER_NAMES, PAGER_PATTERN,
+    PASSWORD_PROMPT_KEY, PRIVILEGE_COMMAND, PRIVILEGE_PROMPT, PROMPT, QUIET_TIMEOUT,
+    SECRET_PATTERNS, SHOW_CONFIG, USERNAME_PROMPT,
 };
 
 /// The file at the workspace root holding its platform definitions.
 pub const PLATFORMS_FILE: &str = "_platforms.yaml";
 
 /// The optional text values, in file order after the prompt.
-const OPTIONAL: [&str; 19] = [
+const OPTIONAL: [&str; 20] = [
     DISABLE_PAGING,
     PRIVILEGE_COMMAND,
     PRIVILEGE_PROMPT,
@@ -82,6 +84,7 @@ const OPTIONAL: [&str; 19] = [
     USERNAME_PROMPT,
     PASSWORD_PROMPT_KEY,
     LOGOUT_COMMAND,
+    FREE_SPACE_COMMAND,
     SECRET_PATTERNS,
     CONFIG_END,
     CONFIG_MIN_LINES,
@@ -231,9 +234,9 @@ fn optional(value: Option<String>) -> Option<String> {
 /// Optional value `key` as kept: none when blank; the file folder, a
 /// path, without surrounding blanks (never meant), whoever wrote it.
 fn optional_value(key: &str, value: Option<String>) -> Option<String> {
-    // An empty logout command clears the built-in default supplied in code
-    // (#134): kept, as nothing else would say so.
-    if key == LOGOUT_COMMAND {
+    // An empty logout (or free space) command clears the built-in default
+    // supplied in code (#134, #686): kept, as nothing else would say so.
+    if key == LOGOUT_COMMAND || key == FREE_SPACE_COMMAND {
         return value.map(|text| {
             if text.trim().is_empty() {
                 String::new()
@@ -251,7 +254,7 @@ fn optional_value(key: &str, value: Option<String>) -> Option<String> {
 }
 
 /// The optional values of `definition`, in [`OPTIONAL`] order.
-fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 19] {
+fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>; 20] {
     [
         &mut definition.disable_paging,
         &mut definition.privilege_command,
@@ -269,6 +272,7 @@ fn optional_values(definition: &mut PlatformDefinition) -> [&mut Option<String>;
         &mut definition.username_prompt,
         &mut definition.password_prompt,
         &mut definition.logout_command,
+        &mut definition.free_space_command,
         &mut definition.secret_patterns,
         &mut definition.config_end,
         &mut definition.config_min_lines,
@@ -299,6 +303,7 @@ fn own(name: &str, values: &Value) -> Result<PlatformDefinition, String> {
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         secret_patterns: None,
         config_end: None,
         config_min_lines: None,

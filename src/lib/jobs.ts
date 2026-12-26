@@ -3,7 +3,8 @@
 // a Python script of the workspace run once for the hosts. The interface
 // only shows the pre-flight list and the progress.
 
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { sizeTexts, sizeText } from "./files";
 import type { JobRoute } from "./jumps.svelte";
 import { guardedLines, type GuardHit, type GuardedLine } from "./paste";
 import type { Environment, PlatformInUse } from "./workspace";
@@ -203,6 +204,9 @@ export interface PlannedHost {
    * afterwards (#166), and with which command.
    */
   verification?: UploadVerification;
+  /** For sending a file: how the free space is read before it is sent, where
+   * SFTP does not say it (#686). */
+  spaceReading?: SpaceReading;
   /** For a snippet job: what happens to the host when its device prints an error. */
   onError?: ErrorRule;
   /**
@@ -301,6 +305,82 @@ export type UploadVerification =
   | { kind: "command"; command: string; algorithm: string }
   | { kind: "off" }
   | { kind: "unavailable"; reason: string };
+
+/** How a file job reads a host's free space where SFTP does not say (#686). */
+export type SpaceReading =
+  | { kind: "command"; command: string }
+  | { kind: "unavailable"; reason: string };
+
+/** What the check of the free space says of a host (#686). */
+export type HostSpace =
+  | { kind: "waiting" }
+  | { kind: "checking" }
+  | { kind: "enough"; free: number }
+  | { kind: "short"; free: number; needed: number }
+  /** The device does not say, or not in words the app reads. */
+  | { kind: "unknown"; reason: string }
+  | { kind: "alreadyThere" }
+  | { kind: "failed"; reason: string }
+  | { kind: "notTried"; reason: string }
+  | { kind: "cancelled" };
+
+/** What the check reports, `finished` last. */
+export type SpaceEvent =
+  | { kind: "host"; host: string; space: HostSpace }
+  | { kind: "waitsFor"; host: string; what: string | null }
+  | { kind: "finished" };
+
+/** What a host said of its free space, for the user. */
+export function spaceText(space: HostSpace): string {
+  switch (space.kind) {
+    case "waiting":
+      return "Waiting";
+    case "checking":
+      return "Asking for its free space";
+    case "enough":
+      return `${sizeText(space.free)} free`;
+    case "short": {
+      const [free, needed] = sizeTexts(space.free, space.needed);
+      return `the file does not fit: ${free} free, ${needed} needed`;
+    }
+    case "unknown":
+      return `free space not known: ${space.reason}`;
+    case "alreadyThere":
+      return "The file is there already";
+    case "failed":
+      return `could not be asked: ${space.reason}`;
+    case "notTried":
+      return `not asked: ${space.reason}`;
+    case "cancelled":
+      return "not asked: the check was stopped";
+  }
+}
+
+/**
+ * Asks every host of the plan shown how much room it has, sending no file
+ * (#686). Refused as its start would be. The check's number, to cancel it.
+ */
+export function checkSpace(
+  plan: ShownPlan,
+  ask: {
+    confirmedProduction: string[];
+    confirmedGuarded: boolean;
+    parallel: number;
+    goOnAnyway: boolean;
+  },
+  onEvent: (event: SpaceEvent) => void,
+): Promise<number> {
+  return invoke<number>("job_space_check", {
+    plan: plan.id,
+    previewed: plan.digest,
+    ...ask,
+    onEvent: new Channel<SpaceEvent>(onEvent),
+  });
+}
+
+export function cancelSpaceCheck(check: number) {
+  return invoke<void>("job_space_cancel", { check });
+}
 
 /** The rule a snippet job applies to a host's errors (#156). */
 export type ErrorRule =
@@ -647,6 +727,7 @@ export async function startJob(
   previewed: string,
   confirmedGuarded = false,
   goOnAnyway = false,
+  ignoreSpace = false,
 ) {
   await preferencesSaved();
   return invoke<StartedJob>("job_start", {
@@ -657,6 +738,7 @@ export async function startJob(
     parallel,
     label,
     goOnAnyway,
+    ignoreSpace,
   });
 }
 
@@ -980,12 +1062,6 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   if (step.kind === "neighbours") {
     return "A search for neighbours cannot be saved as a job.";
   }
-  if (step.kind === "sendFile") {
-    return "Sending a file cannot be saved as a job: it names a file on this computer.";
-  }
-  if (step.kind === "fetchFile") {
-    return "Fetching a file cannot be saved as a job: it names a folder on this computer.";
-  }
   if (step.kind === "goneJob") {
     return "The saved job is gone: there is nothing to save again.";
   }
@@ -993,6 +1069,42 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
     return "Only a job on a folder, a saved filter or one host can be saved.";
   }
   return null;
+}
+
+/** What a saved job reads or writes on this computer, as the workspace says,
+ * before the user has said it may (#686). */
+export interface FileJobQuestion {
+  job: string;
+  action: "send" | "fetch";
+  /** The file it reads here, or the folder it writes into. */
+  local: string;
+  /** The folder on the devices ("": each platform's), or the file there. */
+  remote: string;
+  overwrite: boolean;
+  target: JobTarget;
+  /** What the yes is to: given back with it. */
+  digest: string;
+}
+
+/** What to ask before the saved job `name` runs here; null: nothing. */
+export async function savedJobQuestion(workspace: WorkspaceRoot, name: string) {
+  await hostSavesDone();
+  return invoke<FileJobQuestion | null>("saved_job_question", {
+    workspace,
+    name,
+  });
+}
+
+/** Approves the saved job of `question` on this computer, as shown. */
+export function approveSavedJob(
+  workspace: WorkspaceRoot,
+  question: FileJobQuestion,
+) {
+  return invoke("saved_job_approve", {
+    workspace,
+    name: question.job,
+    digest: question.digest,
+  });
 }
 
 /** Plans the saved job `name` as the workspace is now; kept for `startJob`. */

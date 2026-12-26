@@ -230,16 +230,21 @@ fn safe_in_command(character: char) -> bool {
 /// space, a quote, `; $ ( )`, a backquote...) is refused, with why: no
 /// quoting is trusted to get through a device's command line.
 pub fn command_line(template: &str, path: &str) -> Result<String, String> {
-    let refused = path.is_empty()
-        || path.starts_with('-')
-        || path.len() > 1024
-        || !path.chars().all(safe_in_command);
-    if refused {
+    if !safe_path(path) {
         return Err(format!(
             "the path {path:?} holds characters the device's command line cannot be trusted with, so the file is not checked"
         ));
     }
     Ok(template.replace(PATH_PLACEHOLDER, path))
+}
+
+/// Whether `path` can go bare into a device's command line
+/// ([`command_line`]).
+pub(super) fn safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && path.len() <= 1024
+        && path.chars().all(safe_in_command)
 }
 
 /// What an upload's check said, once it went through.
@@ -428,7 +433,7 @@ pub(crate) async fn run_over(
 
 /// The first line of `text` the pattern `errors` matches, if it matches
 /// any.
-fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
+pub(super) fn error_line(text: &str, errors: Option<&str>) -> Option<String> {
     let pattern = Regex::new(errors?).ok()?;
     text.lines()
         .map(str::trim)

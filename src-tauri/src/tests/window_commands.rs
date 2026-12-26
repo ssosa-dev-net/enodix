@@ -31,6 +31,7 @@ fn a_job_run_window_is_refused_what_its_page_does_not_use() {
         "host_forwards_open",
         "job_plan",
         "job_start",
+        "job_space_check",
         "job_run_again",
         // Types into an open session.
         "session_input",

@@ -43,7 +43,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
     let base = eos();
     assert_eq!(base.digest(), eos().digest());
     assert_eq!(base.digest().len(), 64);
-    let changes: [fn(&mut PlatformDefinition); 23] = [
+    let changes: [fn(&mut PlatformDefinition); 24] = [
         |d| d.name = "eos2".into(),
         |d| d.other_names.push("mine".into()),
         |d| d.prompt.push('x'),
@@ -63,6 +63,7 @@ fn a_definition_s_digest_changes_with_any_of_its_fields() {
         |d| d.username_prompt = Some("another".into()),
         |d| d.password_prompt = Some("another".into()),
         |d| d.logout_command = Some("another".into()),
+        |d| d.free_space_command = Some("another".into()),
         |d| d.secret_patterns = Some("another".into()),
         |d| d.config_end = Some("another".into()),
         |d| d.config_min_lines = Some("another".into()),
@@ -106,6 +107,7 @@ fn a_definition_s_digest_stays_the_same_from_one_version_to_the_next() {
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         secret_patterns: None,
         config_end: None,
         config_min_lines: None,
@@ -135,6 +137,8 @@ fn a_definition_s_digest_stays_the_same_from_one_version_to_the_next() {
         username_prompt: set("username_prompt"),
         password_prompt: set("password_prompt"),
         logout_command: set("logout_command"),
+        // Came after 0.9.0: not set, it leaves the digest as it was (#686).
+        free_space_command: None,
         secret_patterns: set("secret_patterns"),
         config_end: set("config_end"),
         config_min_lines: set("config_min_lines"),

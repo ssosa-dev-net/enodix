@@ -88,8 +88,10 @@ pub mod results;
 mod routes;
 mod run;
 mod running;
+mod saved_files;
 pub mod script;
 mod settings;
+mod space;
 mod unattended;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,14 +136,17 @@ pub use run::{
     FoundNeighbours, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded,
     JobReport, NeighbourSearch, SentFile, StartError, DEFAULT_COMMAND_LIMIT,
     DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL, HIDDEN_SECRET,
-    JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE,
-    PROMPT_SETTLE,
+    JOB_TERMINAL_SIZE, MAX_PARALLEL, PAGER_SETTLE, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE,
+    PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
 pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
+pub(crate) use saved_files::whole_path;
+pub use saved_files::{file_job_question, FileJobQuestion};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
+pub use space::{check_space, HostSpace, SpaceEvent, SpaceReading, SpaceRun};
 pub use unattended::{
     plan_refresh, plan_saved_within, plan_unattended, run_unattended, saved_job_within, target_of,
     Unattended, UnattendedError, UnattendedOutcome, UnattendedRunError, INTERRUPTED,
@@ -472,6 +477,7 @@ impl JobPlan {
         for host in &mut self.hosts {
             host.platform_warning = None;
             host.verification = upload_verification(&host.work, Some(approvals));
+            host.space_reading = space::space_reading(&host.work, Some(approvals));
             let Some(platform) = &host.work.platform else {
                 continue;
             };
@@ -658,6 +664,10 @@ pub struct PlannedHost {
     /// [`JobPlan::check_platforms`], which knows what is approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<UploadVerification>,
+    /// For sending a file: how the host's free space is read before it is
+    /// sent (#686). Set again by [`JobPlan::check_platforms`] likewise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_reading: Option<SpaceReading>,
     /// For a snippet job: what happens to the host when its device prints
     /// an error (#156).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1846,6 +1856,10 @@ pub enum PlanError {
     /// Fetching a file with no path typed.
     #[error("it names no file to fetch")]
     NoFetchPath,
+    /// A saved job that sends a file of this computer, or writes files on
+    /// it, which nobody approved here (#686).
+    #[error("the saved job {job} {does}, which was not approved here: run it from Saved jobs in the app, which shows what it does and asks")]
+    FileJobNotApproved { job: String, does: String },
     /// A job setting out of range (#157).
     #[error("{0}")]
     Settings(String),
@@ -2013,6 +2027,7 @@ fn plan_hosts(
                     fetch_from: work.fetch.as_ref().map(|fetch| fetch.remote.clone()),
                     fetch_into: None,
                     verification: upload_verification(&work, None),
+                    space_reading: space::space_reading(&work, None),
                     host_keys: None,
                     lines: Vec::new(),
                     differs: false,
@@ -2192,11 +2207,31 @@ fn plan_steps(
 /// no longer runnable are skipped, and the answers it was given are
 /// reused (a variable a new host lacks is missing again). It is still a run
 /// of the saved job it was one of, if that does the same.
+///
+/// A run that did not run (`not_run`) holds a step nobody here has seen, as
+/// the workspace had it: one that moves a file still needs its approval.
 pub fn plan_again(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     run: &results::StoredRun,
 ) -> Result<JobPlan, PlanError> {
+    if run.not_run.is_some() {
+        // A schedule's limit left some of its job's hosts: the job's own
+        // approval covers those too.
+        let of_job = run
+            .saved_job
+            .as_deref()
+            .and_then(|name| workspace.saved_job(name))
+            .filter(|job| job.step == run.step && covers(workspace, &job.target, &run.target));
+        let own = SavedJob {
+            name: run.saved_job.clone().unwrap_or_default(),
+            step: run.step.clone(),
+            target: run.target.clone(),
+            ignored_answers: Vec::new(),
+            settings: Default::default(),
+        };
+        saved_files::may_plan(workspace, profiles.approvals(), of_job.unwrap_or(&own))?;
+    }
     let plan = plan(workspace, profiles, &run.target, &run.step)?;
     Ok(plan.of_saved_job(workspace, run.saved_job.as_deref()))
 }
@@ -2231,7 +2266,8 @@ pub fn saved_job_problem(workspace: &Workspace, job: &SavedJob) -> Option<PlanEr
 /// now: its target and pre-flight list, with the answers it keeps (a
 /// variable they do not fill is missing, to ask for). Refused, saying what
 /// is gone, if its snippet, script, folder, saved filter or host no longer
-/// exists.
+/// exists, and for one that moves a file and is not approved on this
+/// computer ([`file_job_question`]).
 pub fn plan_saved(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
@@ -2243,10 +2279,23 @@ pub fn plan_saved(
     if let Some(problem) = saved_job_problem(workspace, job) {
         return Err(problem);
     }
+    saved_files::may_plan(workspace, profiles.approvals(), job)?;
     let plan = plan(workspace, profiles, &job.target, &job.step)?
         .with_settings(&job.settings)?
         .of_saved_job(workspace, Some(&job.name));
     Ok((job.target.clone(), plan))
+}
+
+/// Whether `part` is `whole`, or some of its hosts by name.
+fn covers(workspace: &Workspace, whole: &JobTarget, part: &JobTarget) -> bool {
+    if part == whole {
+        return true;
+    }
+    let JobTarget::Hosts { ids } = part else {
+        return false;
+    };
+    target_hosts(workspace, whole)
+        .is_ok_and(|hosts| !ids.is_empty() && ids.iter().all(|id| hosts.contains(id)))
 }
 
 /// The hosts `target` names, each once, in order.

@@ -383,6 +383,7 @@ impl LoginBackup {
                 fetch_from: None,
                 fetch_into: None,
                 verification: None,
+                space_reading: None,
                 host_keys: None,
                 lines: Vec::new(),
                 differs: false,

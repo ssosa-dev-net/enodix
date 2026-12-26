@@ -1097,6 +1097,11 @@ impl<'a> Profiles<'a> {
         self
     }
 
+    /// The user's approvals, if these profiles have them.
+    pub(crate) fn approvals(&self) -> Option<&crate::approvals::Approvals> {
+        self.approvals.as_ref()
+    }
+
     /// These profiles as `enodix-cli` uses them (#344): a refusal that
     /// waits on the user (marking a secret as a proxy login, confirming
     /// where a login goes) names the app and the `enodix-cli` command that

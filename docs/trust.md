@@ -2170,7 +2170,8 @@ good is kept on this computer, and **Preferences → Approvals on this
 computer** lists all of it, for every workspace:
 
 - platform definitions, backup on login, proxy commands, anti-idle texts,
-  break sequences, CA files, log folders and retentions that delete (`approvals.json`);
+  break sequences, CA files, log folders, retentions that delete and saved
+  jobs that move files of this computer (`approvals.json`);
 - the hosts your SSH agent is always forwarded to
   (`agent_forwarding.json`);
 - the hosts whose programs always show their windows here, limited
@@ -2371,12 +2372,17 @@ taken as its first and use the logins without asking.
   have read and approved it on this computer: a job's pre-flight shows it
   and the job does not start until you approve it, and a backup on login
   asks first; so does a file job that would put the file in the
-  definition's file folder. Its **Back up on login** setting only asks too:
+  definition's file folder. Its **saved jobs that send or fetch a file** name
+  a file or folder of this computer: the first one that would run here asks,
+  with the path, the direction, the hosts and whether it replaces files, and
+  asks again when one of these changes; until then nothing looks at the path,
+  and the command line and schedules refuse the job. Its **Back up on login** setting only asks too:
   the first backup of a host on this computer names the lines it would send
   and sends nothing until you say so, and asks again if the host's address,
   port or credential profile changes. What it does not gate, because you
   see it happen: a snippet with steps waits on the definition's prompt
-  pattern in the session you are watching, after its preview, and the
+  pattern in the session you are watching, after its preview (a pager it
+  answers there only with a definition that is built in or approved), and the
   Files tab starts in the definition's file folder (SFTP lists it; over SCP
   it is the path the form offers you). These approvals are kept in the
   app's data folder (`approvals.json`), never in the workspace; a
@@ -2458,7 +2464,11 @@ taken as its first and use the logins without asking.
   the platform `ios`, **List files** also sends `dir` and the folder in its
   box, which starts as that file folder: only when you press it, and only a
   file system of the device with letters, digits and `/ . _ - + @ ~ ,` after
-  it. The command
+  it. A file job asks a device whose SFTP does not say how much room it has
+  with the platform's free space command (`dir` and the destination's folder
+  on the built-in `ios` and `nxos`): the pre-flight shows it, a definition of
+  the workspace needs your approval first, and a folder with a character that
+  could mean something else to the device is not asked about. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its

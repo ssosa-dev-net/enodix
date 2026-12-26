@@ -110,6 +110,8 @@ pub struct SftpQuirks {
     /// after the answer is ready, while other answers go out meanwhile
     /// (#359): a device that answers one request late.
     answer_late: Mutex<Option<(String, Duration)>>,
+    /// A folder of this name is opened for listing only after this long.
+    list_late: Mutex<Option<(String, Duration)>>,
     /// The request ids whose answers go out late.
     late_ids: Mutex<Vec<u32>>,
     /// Listings give no times, while `stat` and `lstat` do (#359): a
@@ -150,6 +152,7 @@ impl Default for SftpQuirks {
             quit_after: Mutex::new(None),
             claim_lost_at: Mutex::new(None),
             answer_late: Mutex::new(None),
+            list_late: Mutex::new(None),
             late_ids: Mutex::new(Vec::new()),
             listing_without_times: AtomicBool::new(false),
             change_after_stat: Mutex::new(None),
@@ -213,6 +216,21 @@ impl SftpQuirks {
     /// takes it along).
     pub fn answer_late(&self, name: &str, after: Duration) {
         *self.answer_late.lock().unwrap() = Some((name.to_owned(), after));
+    }
+
+    /// From now on a folder called `name` is opened for listing only `after`
+    /// this long, and nothing else is answered meanwhile.
+    pub fn list_late(&self, name: &str, after: Duration) {
+        *self.list_late.lock().unwrap() = Some((name.to_owned(), after));
+    }
+
+    /// How long to wait before the folder `path` is opened for listing.
+    fn listing_delay(&self, path: &str) -> Option<Duration> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let late = self.list_late.lock().unwrap();
+        late.as_ref()
+            .filter(|(late, _)| late == name)
+            .map(|(_, after)| *after)
     }
 
     /// From now on listings give no modification or access times.
@@ -674,6 +692,9 @@ impl russh_sftp::server::Handler for FolderServer {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        if let Some(delay) = self.quirks.listing_delay(&path) {
+            tokio::time::sleep(delay).await;
+        }
         let folder = self.local(&path)?;
         let mut files = Vec::new();
         for name in [".", ".."] {

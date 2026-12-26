@@ -384,7 +384,7 @@
     </p>
   {:else}
     <header>
-      <h2>{runTitle(run)}</h2>
+      <h2>{visible(runTitle(run))}</h2>
       <span class="meta"
         >{targetLabel(run)} · {when(run.started)} · {runState(run) === "running"
           ? "running"
@@ -415,7 +415,7 @@
       {/if}
       {#if run.not_run}
         <p class="note" data-run-not-run>
-          Did not run: {run.not_run}.
+          Did not run: {visible(run.not_run)}.
         </p>
       {/if}
       {#if run.git_store}
@@ -514,13 +514,17 @@
                   : "Plan the same snippet on the same target, as the workspace is now"}
             onclick={again}>Run again…</button
           >
-          {#key run.id}
-            <SaveJobForm
-              step={run.step}
-              target={run.target}
-              suggested={`${runTitle(run)} on ${targetLabel(run)}`}
-            />
-          {/key}
+          <!-- One that did not run holds the workspace's step, which the user
+               may never have seen: saving it would approve it (#686). -->
+          {#if !run.not_run || (run.step.kind !== "sendFile" && run.step.kind !== "fetchFile")}
+            {#key run.id}
+              <SaveJobForm
+                step={run.step}
+                target={run.target}
+                suggested={`${runTitle(run)} on ${targetLabel(run)}`}
+              />
+            {/key}
+          {/if}
         {/if}
         {#if !detached && !isRunning(run.id)}
           {#if confirmingDelete}
@@ -552,7 +556,7 @@
         <dl class="file" data-run-file={file?.name ?? ""}>
           <dt>File</dt>
           <dd data-run-file-name>
-            {file?.name ?? run.step.file}{file
+            {visible(file?.name ?? run.step.file)}{file
               ? ` · ${sizeText(file.size)} (${file.size} bytes)`
               : ""}
           </dd>
@@ -574,9 +578,9 @@
       {#if run.step.kind === "fetchFile"}
         <dl class="file" data-run-fetch={run.step.path}>
           <dt>File</dt>
-          <dd data-run-fetch-path>{run.step.path}</dd>
+          <dd data-run-fetch-path>{visible(run.step.path)}</dd>
           <dt>Folder</dt>
-          <dd data-run-fetch-folder>{run.step.folder}</dd>
+          <dd data-run-fetch-folder>{visible(run.step.folder)}</dd>
           <dt>Already there</dt>
           <dd data-run-fetch-overwrite={run.step.overwrite ? "yes" : "no"}>
             {run.step.overwrite
