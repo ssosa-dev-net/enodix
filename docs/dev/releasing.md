@@ -510,8 +510,9 @@ repository's settings or offline:
    repositories: the steps are in [Signed Linux
    packages](linux-repositories.md#turn-it-on) (#174).
 6. **The ruleset for `main`** (Settings, Rules, Rulesets, main; #490): a pull
-   request, with no approval while there is one maintainer, since GitHub lets
-   nobody approve their own; and these checks, with nobody on the bypass list:
+   request, with no approval and "Require review from Code Owners" off while
+   there is one maintainer, since GitHub lets nobody approve their own; and
+   these checks, with nobody on the bypass list:
    `Check (ubuntu-24.04)`, `Check (ubuntu-24.04-arm)`,
    `Check (windows-latest)`, `Check (windows-11-arm)` and
    `Smoke test (Windows)`. Whoever renames one of them in
