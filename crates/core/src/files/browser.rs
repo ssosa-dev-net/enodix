@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 
 pub(super) mod edit;
 mod folder;
+mod hand_out;
 mod permissions;
 mod sync;
 pub use edit::{
@@ -44,6 +45,7 @@ pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
     FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
+pub use hand_out::{HandOut, HandOutError, HandedOut, OfferedFile, Piece, PIECE_NAME_MAX};
 pub use permissions::Permissions;
 pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
 
@@ -613,6 +615,8 @@ pub struct FileBrowsers {
     /// Where the editor's scratch folders go (#359): the app's private
     /// data folder; the system's temporary folder when none was given.
     scratch: Option<PathBuf>,
+    /// The folders made there for files handed to other programs (#167).
+    stages: Mutex<Vec<PathBuf>>,
     /// Where what is changed on the devices is recorded (#616).
     record: ActionRecord,
 }

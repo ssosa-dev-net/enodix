@@ -186,6 +186,11 @@ impl TestApp {
         }
     }
 
+    /// The app, for a part of the shell that a test drives itself.
+    pub fn handle(&self) -> crate::AppHandle {
+        self.main.app_handle().clone()
+    }
+
     /// Calls `command` and returns where its answer will arrive, without
     /// waiting for it: for a command that is meant to wait.
     pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {

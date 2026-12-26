@@ -98,6 +98,7 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
 mod computer_lock;
+mod drag_out;
 // The shell's tests have no webview.
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
@@ -7224,6 +7225,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 });
             }
             app.manage(files::FileTabs {
+                handing: Default::default(),
                 browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch)
                     .with_record(actions.clone()),
                 known_hosts,
@@ -7539,6 +7541,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_edit_save,
             files::files_resume_anyway,
             files::files_fetch,
+            drag_out::files_can_drag_out,
+            drag_out::files_drag_out,
+            drag_out::files_stop_drag_out,
             files::files_present,
             files::files_existing_locally,
             files::files_list_local,
@@ -7889,6 +7894,9 @@ fn end_with_the_app(app: &AppHandle) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
     }
+    // What Explorer has not read yet of files dragged out: a device's
+    // configurations do not stay.
+    app.state::<files::FileTabs>().browsers.remove_handed_out();
     // A rename moves logs, so before they are finished.
     app.state::<InOrder>().finish_with_the_app();
     // Last: what the devices still said while the rest ended is logged.
