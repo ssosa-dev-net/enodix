@@ -36,7 +36,7 @@ test("one other file among them asks for everything", () => {
     "crates/core/tests/fixtures/notes.md",
     "src/README.md",
     // Windows cannot check this name out.
-    "docs/guide/a:b.md",
+    "changelog.d/490-a:b.md",
     // Read by the wheel, and by a release.
     "python/README.md",
     "CHANGELOG.md",
