@@ -186,6 +186,11 @@ impl TestApp {
         }
     }
 
+    /// The app, for a part of the shell that a test drives itself.
+    pub fn handle(&self) -> crate::AppHandle {
+        self.main.app_handle().clone()
+    }
+
     /// Calls `command` and returns where its answer will arrive, without
     /// waiting for it: for a command that is meant to wait.
     pub fn invoke_later(&self, command: &str, args: Value) -> Receiver<InvokeResponse> {
@@ -508,6 +513,12 @@ impl TestApp {
             .uses_recycle_bin()
     }
 
+    /// Looks whether a refresh of the neighbour list is due and starts it,
+    /// as its clock does.
+    pub fn refresh_neighbours(&self) -> Result<bool, String> {
+        crate::neighbours::refresh_now(self._app.handle())
+    }
+
     /// Opens a tab in the main window and returns its id.
     pub fn open_tab(&self) -> u64 {
         let changed = self.call("layout_edit", json!({ "edit": { "kind": "openTab" } }));
@@ -574,7 +585,7 @@ impl TestApp {
         self.invoke_from(window, "session_open", args)
     }
 
-    /// The size and the eight channels a terminal passes to
+    /// The size and the channels a terminal passes to
     /// `session_open` and `session_reconnect`, and the ones a test reads.
     pub fn session_channels(&self) -> (Value, Channels) {
         let (on_output, output) = self.channel();
@@ -582,6 +593,7 @@ impl TestApp {
         let (on_prompt, prompts) = self.channel();
         let (on_host_key, host_keys) = self.channel();
         let (on_agent_forwarding, _) = self.channel();
+        let (on_x11_forwarding, _) = self.channel();
         let (on_remote_forward, remote_forwards) = self.channel();
         let (on_algorithms, _) = self.channel();
         let (on_log_failure, _) = self.channel();
@@ -593,6 +605,7 @@ impl TestApp {
             "onPrompt": on_prompt,
             "onHostKey": on_host_key,
             "onAgentForwarding": on_agent_forwarding,
+            "onX11Forwarding": on_x11_forwarding,
             "onRemoteForward": on_remote_forward,
             "onAlgorithms": on_algorithms,
             "onLogFailure": on_log_failure,

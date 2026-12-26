@@ -12,6 +12,7 @@ import { apply, liveJobs } from "./jobs.svelte";
 import { stateText, type JobStep, type ShownPlan } from "./jobs";
 import type { PlatformInUse, WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
+import { unsavedForms } from "./leftBehind.svelte";
 import { policy, type PolicyView } from "./policy.svelte";
 import { python, type PythonView } from "./python.svelte";
 import { fakeShell, settle, type FakeShell } from "../test/shell";
@@ -296,6 +297,45 @@ test("a saved job planned again with other answers stays that job (#602)", async
   expect(shell.called("job_plan")[0]?.args).toMatchObject({
     savedJob: "Nightly check",
   });
+});
+
+test("a job counts as not saved from the first change to its start", async () => {
+  shell.answer("jobs_live", () => []);
+  // The plan's own number of hosts at once is not the user's change.
+  shell.answer("job_plan", () => ({
+    ...planned(2, SNIPPET, true),
+    defaultParallel: 7,
+  }));
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "backup",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+  const parallel = document.querySelector<HTMLInputElement>(
+    '[name="job-parallel"]',
+  )!;
+  expect(parallel.value).toBe("7");
+  expect(unsavedForms()).toEqual([]);
+
+  parallel.value = "2";
+  parallel.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  expect(unsavedForms()).toEqual([
+    "what you entered for the job “Back up lab”",
+  ]);
+
+  start().click();
+  await settle();
+  expect(shell.called("job_start")).toHaveLength(1);
+  expect(unsavedForms()).toEqual([]);
 });
 
 test("hosts at once set on a new job survive a replan and are saved (#157)", async () => {
@@ -1057,25 +1097,36 @@ describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () 
     await settle();
   }
 
-  test("pre-flight names them and what reaches them", async () => {
+  const forbids = (setting: string) =>
+    (policy.view = {
+      report: { settings: [{ setting, rule: "forbidden" }] },
+      preferences: [],
+      settings: [],
+    } as unknown as PolicyView);
+
+  test("pre-flight names them and says who logs in to them (#667)", async () => {
     await preflight("script", SCRIPT, [true, false, true]);
     expect(text()).toContain("2 hosts have Legacy crypto on: r0, r2.");
-    expect(text()).toContain("cannot reach a device that has only SHA-1");
-    expect(text()).toContain("A snippet job reaches it");
+    expect(text()).toContain("enodix logs in to it for the script");
+    expect(text()).toContain("legacy_login");
   });
 
-  test("filling in says such a device reports nothing", async () => {
+  test("filling in says for which devices that works", async () => {
     await preflight("enrich", { kind: "enrich" }, [true]);
     expect(text()).toContain("1 host has Legacy crypto on: r0.");
-    expect(text()).toContain("reports nothing here");
+    expect(text()).toContain("works for Cisco IOS, for NX-OS over SSH");
+  });
+
+  test("where scripts get no tunnels, it says what reaches them", async () => {
+    forbids("script_tunnels");
+    await preflight("script", SCRIPT, [true]);
+    expect(text()).toContain("does not allow the tunnels");
+    expect(text()).toContain("A snippet job reaches it");
+    expect(text()).not.toContain("logs in to it for the script");
   });
 
   test("no other job is named where the organisation forbids it", async () => {
-    policy.view = {
-      report: { settings: [{ setting: "legacy_crypto", rule: "forbidden" }] },
-      preferences: [],
-      settings: [],
-    } as unknown as PolicyView;
+    forbids("legacy_crypto");
     await preflight("script", SCRIPT, [true]);
     expect(text()).toContain("Your organisation does not allow");
     expect(text()).not.toContain("snippet job");

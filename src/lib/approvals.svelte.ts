@@ -15,6 +15,7 @@ export type ApprovalKind =
   | "retention"
   | "gitFolder"
   | "agentForwarding"
+  | "x11Forwarding"
   | "portForward";
 
 export interface KeptApproval {

@@ -11,10 +11,12 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::credentials::{MemoryStore, Profiles};
-use enodix_core::session::{SessionState, SessionTarget, TerminalSize, DEFAULT_CONNECT_TIMEOUT};
+use enodix_core::session::{
+    SessionState, SessionTarget, TerminalSize, X11Kind, DEFAULT_CONNECT_TIMEOUT,
+};
 use enodix_core::workspace::{
     EditError, Effective, EffectiveSettings, Environment, FlowControl, HostId, Origin, Parity,
-    Protocol, ResolvedHost, Settings, WebLink, Workspace,
+    Protocol, ResolvedHost, Settings, WebLink, Workspace, X11Forwarding,
 };
 use support::workspaces::{fixture, fixture_copy, read};
 use support::{next_state, output_ending_with, TestSshServer, PASSWORD, PROMPT, USERNAME};
@@ -893,6 +895,56 @@ fn agent_forwarding_is_off_by_default_inherits_and_reaches_the_target() {
     workspace.write_host(&core).unwrap();
     assert!(read(&root, "Core/core-r1.yaml").ends_with("port: 22\nagent_forwarding: false\n"));
     assert_eq!(forwarding(&workspace), from(false, Origin::Host));
+}
+
+#[test]
+fn x11_forwarding_is_off_by_default_inherits_and_reaches_the_target() {
+    let (_temp, root) = fixture_copy("edit");
+    let mut workspace = Workspace::open(&root).unwrap();
+    let id = HostId::new("Core/core-r1.yaml");
+    let forwarding = |workspace: &Workspace| {
+        let target = Profiles::new(&MemoryStore::new(), workspace)
+            .prompted_target(&id, USERNAME.into(), PASSWORD.into())
+            .unwrap();
+        let settings = resolved(workspace, "Core/core-r1.yaml").settings;
+        (settings.x11_forwarding, target.x11_forwarding)
+    };
+    assert_eq!(
+        forwarding(&workspace),
+        (from(X11Forwarding::Off, Origin::Default), None)
+    );
+
+    let mut settings = workspace.folder("Core").unwrap().settings.clone();
+    settings.x11_forwarding = Some(X11Forwarding::Limited);
+    workspace.write_folder_settings("Core", &settings).unwrap();
+    assert_eq!(
+        read(&root, "Core/_folder.yaml"),
+        "description: Core layer\nx11_forwarding: limited\n"
+    );
+    assert_eq!(
+        forwarding(&workspace),
+        (
+            from(X11Forwarding::Limited, folder("Core")),
+            Some(X11Kind::Limited)
+        )
+    );
+
+    // A host turns it off for itself, in YAML's own word for it too.
+    let file = root.join("Core/core-r1.yaml");
+    let text = fs::read_to_string(&file).unwrap();
+    for (line, expected) in [
+        ("off", (X11Forwarding::Off, None)),
+        ("false", (X11Forwarding::Off, None)),
+        ("full", (X11Forwarding::Full, Some(X11Kind::Full))),
+    ] {
+        fs::write(&file, format!("{text}x11_forwarding: {line}\n")).unwrap();
+        let workspace = Workspace::open(&root).unwrap();
+        assert_eq!(
+            forwarding(&workspace),
+            (from(expected.0, Origin::Host), expected.1),
+            "{line}"
+        );
+    }
 }
 
 // --- One bad value in a folder's settings file (#514) ---

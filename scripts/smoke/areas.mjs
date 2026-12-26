@@ -12,6 +12,10 @@
 //           run of this area alone runs them first
 //   run     given what `pageTools` offers, and what earlier areas left there
 //
+// Pull requests run the groups side by side, `main` the whole row: there an
+// area meets what every area before it left. The Lab folder, say, is gone
+// after `editInventory`: an area's own hosts go at the top of the workspace.
+//
 // `npm run smoke:alone` runs each by itself, which is how a missing `needs`
 // shows; CI does so every night.
 
@@ -35,7 +39,7 @@ import {
   searchAndFilter,
   workspaces,
 } from "./inventory.mjs";
-import { jobs, savedJobs, twoPreflights } from "./jobs.mjs";
+import { jobs, neighbours, savedJobs, twoPreflights } from "./jobs.mjs";
 import {
   agentAndKeyboardInteractive,
   credentialProfiles,
@@ -53,6 +57,7 @@ import {
 import { restart } from "./restart.mjs";
 import { screensOf080 } from "./screens-of-080.mjs";
 import { ftpServer, sftpServer, tftpServer } from "./servers.mjs";
+import { networkTools } from "./tools.mjs";
 import {
   closingSessionWindows,
   crashedSessionWindow,
@@ -64,6 +69,7 @@ import {
   sessionWindows,
   severalInAWindow,
   systemSshFromSessionWindow,
+  tabsDraggedBetweenWindows,
 } from "./session-windows.mjs";
 import { hostSession, quickConnections, serial, telnet } from "./sessions.mjs";
 import { keptLayouts, multiSend, sidePanels, tabsAndPanes } from "./tabs.mjs";
@@ -265,6 +271,13 @@ export const AREAS = [
     run: hungSessionWindow,
   },
   {
+    name: "tabsDraggedBetweenWindows",
+    group: "terminals",
+    start: "session",
+    needs: ["pasteSafety"],
+    run: tabsDraggedBetweenWindows,
+  },
+  {
     name: "systemSshFromSessionWindow",
     group: "terminals",
     start: "session",
@@ -277,6 +290,7 @@ export const AREAS = [
   { name: "tftpServer", group: "jobs", start: "session", run: tftpServer },
   { name: "sftpServer", group: "jobs", start: "session", run: sftpServer },
   { name: "ftpServer", group: "jobs", start: "session", run: ftpServer },
+  { name: "networkTools", group: "jobs", start: "session", run: networkTools },
   {
     name: "secureCrtImport",
     group: "jobs",
@@ -329,6 +343,13 @@ export const AREAS = [
     start: "session",
     needs: ["jobs"],
     run: twoPreflights,
+  },
+  {
+    name: "neighbours",
+    group: "jobs",
+    start: "session",
+    needs: ["jobs"],
+    run: neighbours,
   },
   {
     name: "hostSelection",

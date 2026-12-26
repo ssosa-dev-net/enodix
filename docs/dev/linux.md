@@ -318,3 +318,10 @@ what it cannot (see the table above):
    a double click maximizes and restores it; Minimize, Maximize/Restore
    and Close work; the window resizes from every edge and corner, and the
    desktop's edge tiling still works (X11 and Wayland).
+10. Files dragged out of the Files tab (#167): `cargo run -p enodix-core
+    --example test_ssh_server` with `--sftp <folder>` is a device to try it
+    on. On X11 with Thunar, Nemo, Caja or PCManFM, and on Plasma (X11 and
+    Wayland) with Dolphin: drag a file, several ticked files and a folder
+    to the desktop and to a folder's window; let one go over a name that is
+    there (the app asks); give one up with Esc. On GNOME, and on Wayland
+    outside Plasma, no drag starts.

@@ -5,15 +5,18 @@
 //! closed with the main window. Each call adding transfers gives a
 //! `Channel` of their states.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 use enodix_core::credentials::AddressChange;
 use enodix_core::files::{
     follow, list_local, local_roots, local_start, Added, BrowseSettings, BrowserEvent, BrowserId,
-    EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan, FolderRunId,
-    FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId, ResumeOffer,
-    SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState, TransferWatch,
+    DirAnswer, EditFormat, EditOpened, EntryKind, FileBrowsers, FileVersion, FolderPlan,
+    FolderRunId, FolderStarted, FolderSummary, Listing, LocalListing, Permissions, PlanId,
+    ResumeOffer, SaveOptions, SaveOutcome, Space, SyncMode, SyncPlan, TransferId, TransferState,
+    TransferWatch,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::session::{HostKeyDecision, HostWay, QuestionId, TypedLogin};
@@ -22,6 +25,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, State};
 
+use super::drag_out::handing::Handing;
 use super::{calling_window, with_profiles_of, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
 /// The open browsers, and the trusted host keys they check against (the
@@ -29,6 +33,9 @@ use super::{calling_window, with_profiles_of, Prompted, ReconnectFailure, Shell,
 pub(super) struct FileTabs {
     pub(super) browsers: FileBrowsers,
     pub(super) known_hosts: KnownHosts,
+    /// The folder dragged out of each tab last (#167), for as long as the
+    /// other program has it.
+    pub(super) handing: Mutex<HashMap<BrowserId, Weak<Handing>>>,
 }
 
 /// Opens a browser on the open workspace's host `host`: with `credentials`
@@ -166,7 +173,10 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 
 /// Sends each transfer's states on `on_update` until it ends. The commands
 /// adding transfers are async: the engine starts them on the runtime.
-fn forward(added: Vec<(Added, TransferWatch)>, on_update: Channel<TransferUpdate>) -> Vec<Added> {
+pub(super) fn forward(
+    added: Vec<(Added, TransferWatch)>,
+    on_update: Channel<TransferUpdate>,
+) -> Vec<Added> {
     added
         .into_iter()
         .map(|(added, watch)| {
@@ -405,6 +415,20 @@ pub(super) async fn files_space(
     files
         .browsers
         .space(id, &folder)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Lists `path` on a device with no SFTP from what its `dir` prints (#689).
+#[tauri::command]
+pub(super) async fn files_list_by_command(
+    files: State<'_, FileTabs>,
+    id: BrowserId,
+    path: String,
+) -> Result<DirAnswer, String> {
+    files
+        .browsers
+        .list_by_command(id, &path)
         .await
         .map_err(|error| error.to_string())
 }

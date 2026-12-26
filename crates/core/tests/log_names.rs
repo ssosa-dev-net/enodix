@@ -19,7 +19,7 @@ use enodix_core::logging::{
 };
 use enodix_core::session::{
     AgentApprovals, CloseReason, RemoteForwardApprovals, SessionEvents, SessionState,
-    SessionTarget, TerminalSize,
+    SessionTarget, TerminalSize, X11Approvals,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::{
@@ -782,6 +782,7 @@ async fn a_suggested_folder_taken_back_is_not_used_by_the_tab_s_next_connection(
         let kept = KeptApprovals::new(
             &approvals,
             &AgentApprovals::in_memory(),
+            &X11Approvals::in_memory(),
             &RemoteForwardApprovals::in_memory(),
         );
         assert_eq!(kept.take_back_all().taken, 1);

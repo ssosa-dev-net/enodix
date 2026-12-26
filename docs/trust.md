@@ -27,8 +27,8 @@ name](#the-move-from-the-former-name).
 - Session logs, job results, config backups, the workspace, known host keys
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
-  session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server that you, or your organisation's
+  session, a Files tab, a job, a script, a Python setup you confirmed, the
+  refresh of the neighbour list if you turn it on, or a syslog server that you, or your organisation's
   [policy](guide/policy.md), set for copies of the session logs.
   `enodix-cli run` and `enodix-cli backup`, one of which a schedule runs,
   connect to that server too.
@@ -682,6 +682,7 @@ readable by anyone who can read your files:
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
+| The neighbour list: what each searched host told over LLDP and CDP, when, a digest of how it was reached, and why the last search failed | `<local folder>\neighbours` | No (names, addresses and ports of devices) |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
@@ -690,7 +691,7 @@ readable by anyone who can read your files:
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
-| Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
+| Approvals you gave on this computer (platform definitions, backup on login, agent, X11 and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `x11_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
 | Whether you were asked where logins should be kept | `<local folder>\vault-offer`          | No (it says only that)                  |
 | The names of a data folder's own logins in the keychain (an id, the folder, the workspaces used in it before it got them, a hash for each computer and user whose keychain has them) | `<data folder>\keychain-names.json` and its `.lock`, only in a data folder given with `ENODIX_DATA_DIR` | No (it holds no login) |
@@ -1099,17 +1100,20 @@ with other text, at most 1024 bytes at once).
 | A Port forwards tab                    | You, with **Port forwards** on a host                                 | The host over SSH, on a connection that opens no shell; its forwards as below |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
+| The [neighbour list](guide/neighbours.md) | You, with **Start** on a search; the app by itself only if you turn **Refresh by itself** on (off by default), for hosts you searched yourself, reached as they were then, and never production hosts | Each host of the search |
 | A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
 | NetBox or Nautobot sync                | You, with `enodix-cli netbox preview` or `apply`                      | The address you give (HTTPS; plain HTTP only to this computer), with the API token from a named secret; it only reads |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
-| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
+| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command; for a host with Legacy crypto on, [logs in to it](#tunnels-that-log-in-to-the-device) |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
+| X11 forwarding                         | You, with a host whose X11 forwarding is on, once approved            | The device's programs reach the X server of this computer, over `127.0.0.1` or its local socket |
 | A remote port forward (`R`)            | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
 | The FTP server                         | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 21 by default) and, while a device waits to make a passive transfer, on one of ports 28021 to 28036 there, for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start, in clear text. For an active transfer it connects to that device's own address, a port above 1023 |
+| A ping or a traceroute                 | You, with **Ping** or **Traceroute** on a host, or in the Network tools tab | The address you chose, straight from this computer (ICMP; UDP for a traceroute on a Linux that lets no program ping): small packets like those of the `ping` command, that say nothing of you or the host. A name is looked up on this computer first, also the name of a host behind a jump host or a proxy if you choose **Ping anyway** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
@@ -1120,7 +1124,8 @@ with other text, at most 1024 bytes at once).
 
 Only the name of the first machine this computer connects to (the host,
 its first jump host, or the proxy) is looked up here, through the system's
-resolver, when a connection is made. A jump host looks up the next hop's
+resolver, when a connection is made; a ping or a traceroute looks up the name
+it goes to. A jump host looks up the next hop's
 name itself, a proxy is sent the host's name to look up, and a proxy
 command gets it as `%h`. A remote forward's target is looked up on this
 computer once, when the forward opens, and those addresses are used for
@@ -1509,6 +1514,44 @@ holds for these tunnels: what is connected goes on, and the app does not log in
 for the script again. Each new connection to a port over a shared connection
 looks again at the jump host's key, as a new session does.
 
+### Tunnels that log in to the device
+
+The Python libraries no longer have the algorithms that very old devices need.
+For a host with [Legacy crypto](guide/legacy-crypto.md) on, a script can
+therefore have enodix log in to the device (the Nornir plugin and **Fill in from
+devices** do by themselves). The script's SSH connection then ends at enodix, on
+a port of `127.0.0.1`, and enodix has a second one to the device. It sees what passes, as it
+does in a terminal session, and keeps none of it.
+
+- **Which hosts.** Only those with Legacy crypto on, and only while your
+  organisation's policy allows both outdated algorithms and tunnels for scripts.
+  That is looked at again for each connection.
+- **The device's host key** is checked by enodix against the keys you trusted,
+  before any login is sent. With no trusted key, or another one, there is no login. Nothing
+  is asked, so a login that needs an answer (a one-time code) is not made.
+- **Who can use the port.** Whoever shows its username and password: 128 random
+  bits, made for that host and that run. The device hears nothing of anybody else. The
+  password goes to the script over the pipe that logins take already, never in an
+  argument, a variable or a file. The port also has a host key made for that run,
+  which the script's library checks, so that a program that takes the port
+  afterwards learns nothing.
+- **What goes through:** terminals, commands and subsystems such as SFTP. No
+  forward, no X11, no agent, and nothing that the device opens.
+- **The login.** One connection of the script is one login to the device, and ends
+  with it (once the device has taken what was sent last, or nothing for 5 seconds). A login that the device refuses is not tried again in that run, so a
+  script that repeats itself does not lock the account. A lock of the vault wipes the logins
+  that the app holds, as those of jump hosts. In a script job, a login that the
+  app refuses is not made by `enodix-cli` in its place.
+- **What it does not do.** It does not make the device's side safer: outdated
+  algorithms can be broken by someone on the way, as in a terminal session to
+  that host. It does not hide the device's own login from the script: a script
+  that may ask for it gets it as before, and the Nornir plugin still fetches it. And there is no
+  session log of what a script does there.
+
+The app lists these logins with the job's tunnels, under **Asked by programs**
+(`logged in to for the script when it connects`). The design and its reasons are in
+[Tunnels that log in for a script](dev/legacy-login.md).
+
 **A connection you logged in to with a one-time code or a touch can then stand
 behind a port that any program on this computer can connect to**, while the
 script runs. The script can ask for more ports of the job's hosts meanwhile. If
@@ -1594,6 +1637,51 @@ transfer. It goes to a new address only once you confirm that, and it is
 dropped once a device may have refused it, at the first connection or at a
 transfer. Closing the tab drops it too: a transfer that was logging in with
 it may finish, and no other starts to.
+
+### Windows of a device's programs
+
+[X11 forwarding](guide/sessions.md#x11-forwarding) lets programs on a device
+draw windows on this computer's X server. An X server does not keep programs
+apart, so a hacked device could use it to watch or control a desktop. What
+holds:
+
+- **Off, and asked here.** It is on only where a workspace's
+  `x11_forwarding` asks for it and you said yes on this computer before the
+  login. `limited` can be allowed for good, for one host at one address;
+  `full` is asked in every tab. An administrator can
+  [forbid](guide/policy.md) both, or `full`.
+- **Limited is proved for each program.** The app has the X server make a cookie
+  for untrusted programs, new for each connection, and connects the device's
+  program with it. Then it connects once more with the same cookie and checks that the
+  X server treats that connection as untrusted. If not, the program gets no
+  connection: some X servers let a program in with full rights when they do
+  not know its cookie. Nothing the program sent beside its first message
+  reaches the X server before that check.
+- **What limited leaves open.** The device can read and replace what you copy, take over
+  the keyboard while it holds it, cover the screen with a window, read window
+  titles and see the windows of other limited hosts. It cannot take
+  pictures of your other windows, read what is typed in them or type into them.
+- **Full has no limits.** On an X11 desktop the device can type into a
+  terminal of yours, which is running programs as you. That does not end
+  with the session.
+- **The X server's own cookie stays here.** The device gets a random one,
+  made for this connection. The app compares it without giving away by
+  timing how much was right, and puts the X server's in its place.
+- **Only when asked for.** An X11 channel from a device that this session
+  did not ask for X11 is refused, a jump host's always. So is every other
+  kind of channel that only a client may open.
+- **Only this computer's X server.** `DISPLAY` naming another computer, or a
+  display that another `ssh` forwards, is refused. On Linux the X server's
+  socket has to belong to you or to root.
+- **It can be ended.** **Stop** in the session's header, 32 programs per session,
+  and it stops by itself when the X server does not answer for ten seconds,
+  or is slow again and again, as when a program holds it. Stopped holds for
+  the tab: a device that drops the connection gets nothing by the reconnect.
+
+What it does not cover: on Windows any user of the same computer can reach an
+X server listening on `127.0.0.1`, or start one there first; the app cannot
+tell whose it is. On a Windows computer that several people use at once, do
+not use it.
 
 ### The TFTP server
 
@@ -1876,8 +1964,7 @@ connections showed it:
   window opens, whatever you do in it (see "The sign-in with your
   Windows account" below);
 - send a report to Microsoft when one of its own processes crashes (see
-  "Crash reports of the window's engine" below). This one is from
-  Microsoft's documents: it was not caught in the act.
+  "Crash reports of the window's engine" below).
 
 The app turns the first four off: WebView2 is started with
 `--disable-background-networking`, `--no-proxy-server` and
@@ -2035,11 +2122,17 @@ sends none of them either. The dumps stay on your computer, in the engine's
 folder `<local folder>\EBWebView`, below `Crashpad`. You can delete them
 while the app is closed.
 
-What this rests on is Microsoft's description and a test that the app asks
-for the setting. A connection to a Microsoft address on port 443 was seen
-with WebView2 159 at the moment the end-to-end test crashes a window on
-purpose. A crash report is the likely cause, but nobody has yet compared
-the two on the computer where it was seen (issue #447). This is only about the
+What this rests on is Microsoft's description, a test that the app asks
+for the setting, and a comparison. A connection to a Microsoft address on
+port 443 was first seen with WebView2 159.0.4402.72, at the moment the
+end-to-end test crashes a window on purpose. On the same computer, on
+25 December 2026, version 0.9.0 connected to a Microsoft address after such a
+crash, and the app with the setting connected nowhere in the 15 seconds after
+it (the version of WebView2 that day was not written down). The end-to-end
+test now watches for this on every change: with WebView2 158.0.4370.61, on
+26 December 2026, the app connected nowhere by itself in the 15 seconds after
+two crashes. What was sent before could not be read, as it is encrypted
+(issue #447). This is only about the
 crash of a WebView2 process: what Windows itself reports when any
 other program crashes is set in Windows.
 
@@ -2088,6 +2181,8 @@ computer** lists all of it, for every workspace:
   committed from (`approvals.json`);
 - the hosts your SSH agent is always forwarded to
   (`agent_forwarding.json`);
+- the hosts whose programs always show their windows here, limited
+  (`x11_forwarding.json`);
 - the port forwards of a workspace that always open
   (`remote_forwards.json`).
 
@@ -2192,7 +2287,11 @@ taken as its first and use the logins without asking.
   forwards tabs, and the
   one-connection port of a system ssh tab behind jump hosts (all on
   `127.0.0.1`; a forward may use another loopback address or `::1`).
-- It does not forward X11 to devices. It forwards ports from a device back
+- It gives a device no way to your screen unless a host's **X11
+  forwarding** setting asks for it (off by default) and you have said yes on
+  this computer, in the session's pane before it logs in: see
+  [Windows of a device's programs](#windows-of-a-devices-programs).
+- It forwards ports from a device back
   to this computer (`ssh -R`) only for a remote forward you approved on this
   computer, in the session's pane or the Port forwards tab before it logs in. It forwards your SSH agent only to a host whose
   **Agent forwarding** setting asks for it (off by default) and only once
@@ -2249,6 +2348,11 @@ taken as its first and use the logins without asking.
   on a roaming profile's server. So is a workspace in a shared folder or a
   git repository (it holds no passwords, but it does hold addresses, web
   links and jump hosts).
+- **What a neighbour says of itself.** LLDP and CDP prove nothing: anybody
+  with a cable to one of your devices can claim any name and address. The
+  neighbour list shows such text with its invisible characters taken out and
+  adds a host only as you confirm it, but the host you then add takes the
+  folder's login: check its address before you connect.
 - **A workspace from someone else.** Its web links can point anywhere and
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they
@@ -2358,7 +2462,11 @@ taken as its first and use the logins without asking.
   anything outside ASCII, a leading `-`: see
   [Files on a device](guide/files.md#a-device-with-scp-only)). A
   platform's file folder is held to that rule when the workspace is
-  loaded: a definition whose folder breaks it is not used at all. The command
+  loaded: a definition whose folder breaks it is not used at all. On a host of
+  the platform `ios`, **List files** also sends `dir` and the folder in its
+  box, which starts as that file folder: only when you press it, and only a
+  file system of the device with letters, digits and `/ . _ - + @ ~ ,` after
+  it. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its
@@ -2437,7 +2545,7 @@ taken as its first and use the logins without asking.
   have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's or a Port forwards tab's forward is open, anyone on this computer can use its ports
-  (see above). A system ssh tab behind jump hosts listens for one
+  (see above). A port where enodix logs in to the device asks for a login made for that run. A system ssh tab behind jump hosts listens for one
   connection only, for the moment before its client connects (see above).
 - **A device or jump host you trusted wrongly.** The first connection
   shows the host key's fingerprint and asks; trusting a key you did not

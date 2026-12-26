@@ -1,10 +1,14 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import Calculator from "@lucide/svelte/icons/calculator";
+  import EthernetPort from "@lucide/svelte/icons/ethernet-port";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import PanelLeft from "@lucide/svelte/icons/panel-left";
+  import Radar from "@lucide/svelte/icons/radar";
+  import Route from "@lucide/svelte/icons/route";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Unlink from "@lucide/svelte/icons/unlink";
@@ -103,8 +107,15 @@
     takeBackSessions,
     terminalUsed,
     type NotAnswering,
+    type Point,
     type SnippetTarget,
   } from "./lib/windows";
+  import {
+    dragRefusal,
+    dropPlace,
+    followTabDrags,
+    TabDragOut,
+  } from "./lib/tabDrag.svelte";
   import { refreshPython } from "./lib/python.svelte";
   import QuickConnect from "./lib/QuickConnect.svelte";
   import SnippetsView from "./lib/SnippetsView.svelte";
@@ -194,6 +205,7 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
+  import { openTool } from "./lib/probes.svelte";
   import {
     leftBehind,
     openForms,
@@ -454,6 +466,8 @@
     transfers: number;
     /** Files tabs with edited text not saved (#167). */
     edits: number;
+    /** The forms with something typed that is not saved. */
+    forms: string[];
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
   /** Counts the workspaces chosen: a folder looked at for one is opened
@@ -702,6 +716,7 @@
           if (
             (item.view !== "configs" &&
               item.view !== "forwards" &&
+              item.view !== "tools" &&
               item.view !== "host") ||
             item.subject === null
           )
@@ -1400,6 +1415,22 @@
         icon: VIEWS.forwards.icon,
         run: () => openForwards(host.id),
       },
+      {
+        id: "ping-host",
+        label: `Ping ${host.name}`,
+        words: "network tools icmp reachable",
+        detail: "From this computer",
+        icon: Radar,
+        run: () => openTool("ping", host.id),
+      },
+      {
+        id: "trace-host",
+        label: `Traceroute to ${host.name}`,
+        words: "network tools tracert hops path",
+        detail: "From this computer",
+        icon: Route,
+        run: () => openTool("trace", host.id),
+      },
     ];
   });
 
@@ -1519,10 +1550,12 @@
           name,
           title: name,
           role: null,
-          // A host's Files and Port forwards tabs are coloured as its
+          // A host's Files, Port forwards and Network tools tabs are coloured as its
           // sessions are (#103, #126).
           environment:
-            (shows.view === "files" || shows.view === "forwards") &&
+            (shows.view === "files" ||
+              shows.view === "forwards" ||
+              shows.view === "tools") &&
             shows.subject
               ? (hostSafety(shows.subject)?.environment ?? null)
               : null,
@@ -1554,6 +1587,8 @@
       requestKeys();
       void edit({ kind: "moveTab", tab, pane, index });
     },
+    dragOut: (tab, at) => dragOut.over(tab, at),
+    dropOut: (tab, at) => void dragOut.drop(tab, at),
     newTab: (pane) => {
       view = { kind: "quick" };
       void edit({ kind: "showConnectView", pane });
@@ -1737,8 +1772,8 @@
     void edit({ kind: "closeTab", tab });
   }
 
-  // Job, run, config history, Files, Port forwards, host editor, import and fill-in
-  // review tabs belong to the workspace they were opened in (host ids, run
+  // Job, run, config history, Files, Port forwards, host editor, import, fill-in
+  // review and neighbour tabs belong to the workspace they were opened in (host ids, run
   // ids and folders mean nothing elsewhere): switching closes them. Their
   // jobs go on running.
   let shownRoot: string | null | undefined = undefined;
@@ -1753,6 +1788,8 @@
             item.view === "configs" ||
             item.view === "files" ||
             item.view === "forwards" ||
+            // Those of no host go on: they are about no workspace.
+            (item.view === "tools" && item.subject !== null) ||
             item.view === "host" ||
             item.view === "snippet" ||
             item.view === "csv-import" ||
@@ -1761,7 +1798,8 @@
             item.view === "securecrt-import" ||
             item.view === "mobaxterm-import" ||
             item.view === "putty-import" ||
-            item.view === "enrich"
+            item.view === "enrich" ||
+            item.view === "neighbours"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
         }
@@ -1923,6 +1961,38 @@
       run: () => localShell(),
     },
     {
+      id: "ping",
+      label: "Ping an address",
+      words: "network tools icmp reachable",
+      detail: "From this computer",
+      icon: Radar,
+      run: () => openTool("ping"),
+    },
+    {
+      id: "trace",
+      label: "Traceroute to an address",
+      words: "network tools tracert hops path",
+      detail: "From this computer",
+      icon: Route,
+      run: () => openTool("trace"),
+    },
+    {
+      id: "subnet",
+      label: "Subnet calculator",
+      words: "network tools cidr mask wildcard prefix ip split",
+      detail: "Open in a tab",
+      icon: Calculator,
+      run: () => openTool("subnet"),
+    },
+    {
+      id: "mac",
+      label: "MAC vendor lookup",
+      words: "network tools oui maker address manufacturer",
+      detail: "Open in a tab",
+      icon: EthernetPort,
+      run: () => openTool("mac"),
+    },
+    {
       id: "new-host",
       label: "New host",
       words: "add create device",
@@ -2063,6 +2133,12 @@
           "Highlight rules",
           "highlighting keywords patterns colours colors",
           "Open in a tab",
+        ],
+        [
+          "neighbours",
+          "Neighbours",
+          "lldp cdp neighbors discovery topology ports cables connected",
+          "What is connected to which port",
         ],
         [
           "python-setup",
@@ -2331,7 +2407,11 @@
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
-    if (current && live.length + elsewhere + transfers + edits > 0) {
+    const forms = unsavedForms();
+    if (
+      current &&
+      live.length + elsewhere + transfers + edits + forms.length > 0
+    ) {
       choice = await new Promise((decide) => {
         switching = {
           from: current.tree.name,
@@ -2339,6 +2419,7 @@
           elsewhere,
           transfers,
           edits,
+          forms,
           decide,
         };
       });
@@ -2585,7 +2666,11 @@
    * question or a paste would be lost). A new window is sized so that its
    * terminal keeps its columns and rows.
    */
-  async function openInWindow(tab: TabId, into: number | null = null) {
+  async function openInWindow(
+    tab: TabId,
+    into: number | null = null,
+    at: Point | null = null,
+  ) {
     const terminal = terminals[tab];
     const place = placement.get(tab);
     const rect = place ? rects[place.pane] : undefined;
@@ -2600,6 +2685,7 @@
         given.snapshot,
         sessionWindowSize(rect),
         into,
+        at,
       );
       if (shown) adopt(shown);
       forgetClosedTabs();
@@ -2608,6 +2694,18 @@
       inventory.editError = `The session could not move to a window of its own: ${error}`;
     }
   }
+
+  /** Tabs dragged out of this window (#209): the same move. */
+  const dragOut = new TabDragOut({
+    refusal: (tab) =>
+      dragRefusal(
+        sessions[tab] && { closed: !!sessions[tab].restored },
+        terminals[tab],
+      ),
+    move: (tab, into, at) => void openInWindow(tab, into, at),
+    say: (why) => (inventory.editError = why),
+  });
+  followTabDrags();
 
   /** What the window holds about `tab`'s session that a move would lose. */
   function windowQuestionOf(tab: TabId): string | null {
@@ -2639,8 +2737,11 @@
       safety: record?.safety ?? NO_SAFETY,
       role: record?.role ?? null,
     };
+    const place = arrived.at && dropPlace(arrived.at, null);
     adopt(arrived.layout);
     requestKeys();
+    // Dragged here (#209): to the pane and place it was dropped at.
+    if (place) void edit({ kind: "placeArrived", tab: arrived.tab, ...place });
   });
 
   // The closed tabs of a session window that died, or that could not be
@@ -3561,6 +3662,11 @@
                 load={views.loadForwardsTab}
                 props={{ host: item.subject }}
               />
+            {:else if item.view === "tools"}
+              <Lazy
+                load={views.loadNetworkTools}
+                props={{ host: item.subject }}
+              />
             {:else if item.view === "csv-import" && inventory.workspace}
               <Lazy
                 load={views.loadCsvImport}
@@ -3618,6 +3724,8 @@
                   onclose: () => closeViewTab(item.tab, true),
                 }}
               />
+            {:else if item.view === "neighbours" && inventory.workspace}
+              <Lazy load={views.loadNeighbours} props={{}} />
             {:else if item.view === "host" && inventory.workspace}
               <HostEditor
                 subject={item.subject}
@@ -4104,13 +4212,15 @@
 {/if}
 
 {#if switching}
-  {@const { from, live, elsewhere, transfers, edits, decide } = switching}
+  {@const { from, live, elsewhere, transfers, edits, forms, decide } =
+    switching}
   <ConfirmSwitch
     {from}
     {live}
     {elsewhere}
     {transfers}
     {edits}
+    {forms}
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}

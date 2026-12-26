@@ -15,6 +15,7 @@ workspace, add a host and connect, in about ten minutes.
 | [Multi-send](guide/multi-send.md)             | Typing into a group of terminals at once                                       |
 | [Jobs](guide/jobs.md)                         | Running snippets, scripts and file transfers on many devices                   |
 | [Config backups](guide/config-backups.md)     | Backing up configurations, history and comparing versions                      |
+| [Neighbours](guide/neighbours.md)             | What is connected to which port (LLDP and CDP), adding missing devices as hosts |
 | [Files](guide/files.md)                       | SFTP and SCP, the Files tab, sending a file to many devices                    |
 | [Credentials](guide/credentials.md)           | Credential profiles, named secrets, the vault and Windows Credential Manager   |
 | [Legacy crypto](guide/legacy-crypto.md)       | Reaching old devices that only speak outdated SSH algorithms                    |
@@ -47,5 +48,7 @@ who changes the code, the others are for maintainers:
   copies can trust, how to make it and when to use it.
 - [Signed Linux packages, and the apt and dnf repositories](dev/linux-repositories.md):
   how to turn them on, and what to do when the key is lost.
+- [Tunnels that log in for a script](dev/legacy-login.md): how scripts reach
+  devices with outdated algorithms, and what each part protects.
 - [For an outside security reviewer](dev/security-review.md): who is trusted
   with what, where to look first, and what is known already.

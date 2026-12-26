@@ -16,7 +16,7 @@ use enodix_core::policy::{
     Rule, Setting, Timing, Watcher, Writers, FILE_NAME, MAX_FILE_BYTES,
 };
 use enodix_core::preferences::Preferences;
-use enodix_core::workspace::{ForwardSetting, Settings};
+use enodix_core::workspace::{ForwardSetting, Settings, X11Forwarding};
 use tempfile::TempDir;
 
 /// How long anything here may take.
@@ -113,10 +113,10 @@ const BOTH: &str = "legacy_crypto: forbidden\nupdate_check: required\n";
 #[test]
 fn each_word_a_setting_can_have() {
     use Setting::{
-        AgentForwarding, LegacyCrypto, LogFolder, LogSyslog, PortForwards, ProxyCommands,
-        ScriptJobs, ScriptTunnels, SessionLogs, SharedJumpLoginMinutes, SharedJumpLogins,
-        TemporaryServers, UpdateCheck, Vault, VaultLockMinutes, VaultLockWithComputer,
-        WorkspaceFolders,
+        AgentForwarding, FullX11Forwarding, LegacyCrypto, LogFolder, LogSyslog, PortForwards,
+        ProxyCommands, ScriptJobs, ScriptTunnels, SessionLogs, SharedJumpLoginMinutes,
+        SharedJumpLogins, TemporaryServers, UpdateCheck, Vault, VaultLockMinutes,
+        VaultLockWithComputer, WorkspaceFolders, X11Forwarding,
     };
     let forbidden = Some(Rule::Forbidden);
     let set = |value: &str| Some(Rule::Set(value.into()));
@@ -177,6 +177,17 @@ fn each_word_a_setting_can_have() {
             forbidden.clone(),
         ),
         ("agent_forwarding: allowed", AgentForwarding, None),
+        (
+            "x11_forwarding: forbidden",
+            X11Forwarding,
+            forbidden.clone(),
+        ),
+        ("x11_forwarding: allowed", X11Forwarding, None),
+        (
+            "full_x11_forwarding: forbidden",
+            FullX11Forwarding,
+            forbidden.clone(),
+        ),
         ("port_forwards: forbidden", PortForwards, forbidden.clone()),
         (
             "script_tunnels: forbidden",
@@ -645,6 +656,8 @@ fn a_policy_kept_from_being_read_forbids_what_it_might() {
                 Setting::LegacyCrypto
                 | Setting::UpdateCheck
                 | Setting::AgentForwarding
+                | Setting::X11Forwarding
+                | Setting::FullX11Forwarding
                 | Setting::PortForwards
                 | Setting::ScriptTunnels
                 | Setting::TemporaryServers
@@ -1915,7 +1928,30 @@ fn the_controls_for_the_ways_around_are_held() {
             ]
         );
     }
+    let held = |policy: &str, chosen| {
+        let settings = Settings {
+            x11_forwarding: chosen,
+            ..Settings::default()
+        };
+        let held = Policy::for_tests(policy).held_settings(&settings);
+        held.into_iter()
+            .map(|held| {
+                assert_eq!(held.field, "x11_forwarding");
+                assert_eq!(held.value, HeldValue::Switch(false));
+                held.overrides
+            })
+            .collect::<Vec<_>>()
+    };
+    let limited = X11Forwarding::Limited;
+    let none = "x11_forwarding: forbidden\n";
+    assert_eq!(held(none, None), [false]);
+    assert_eq!(held(none, Some(limited)), [true]);
+    // Without full, a host has a choice left.
+    let not_full = "full_x11_forwarding: forbidden\n";
+    assert!(held(not_full, Some(X11Forwarding::Full)).is_empty());
+
     let settings = serde_json::to_value(Settings::default()).unwrap();
+    assert!(settings.get("x11_forwarding").is_some());
     assert!(settings.get("agent_forwarding").is_some() && settings.get("forwards").is_some());
 
     let sharing = |policy: &str, share: bool, grace: u32| {

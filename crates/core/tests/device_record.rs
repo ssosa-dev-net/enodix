@@ -29,13 +29,15 @@ use enodix_core::logging::{
 use enodix_core::session::{
     AgentApprovals, AgentForwardingDecision, HostSession, HostWay, OpenOptions,
     RemoteForwardApprovals, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, TerminalSize,
+    SessionManager, SessionState, SessionTarget, SshAgent, SshAuth, TerminalSize, X11Approvals,
+    X11Decision,
 };
 use enodix_core::workspace::{HostId, HostMove, Workspace};
 use log_world::{records, sha256};
 use serde_json::{json, Value};
 use support::agent::TestAgent;
 use support::jobs::{host, Lab};
+use support::x_server::XServer;
 use support::{known_hosts, TestSshServer, PASSWORD, WAIT};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -897,6 +899,44 @@ async fn a_yes_for_one_session_is_recorded() {
     assert_eq!(lines[1]["approval"], "portForward");
     let forward = lines[1]["covers"]["forward"].as_str().unwrap();
     assert!(forward.contains("10.0.0.1:443"), "{forward}");
+}
+
+/// The same for X11 (#687): how much was allowed is recorded too.
+#[tokio::test]
+async fn a_yes_to_x11_is_recorded_with_its_kind() {
+    let server = TestSshServer::start().await;
+    let display = XServer::start().await;
+    for (kind, decision, once) in [
+        ("limited", X11Decision::ForwardThisSession, true),
+        ("full", X11Decision::ForwardThisSession, true),
+        ("limited", X11Decision::AlwaysForward, false),
+        ("limited", X11Decision::WithoutForwarding, false),
+    ] {
+        let place = place(&server, &format!("x11_forwarding: {kind}\n"));
+        let approvals = X11Approvals::in_data_folder(&place.data).with_record(place.record.clone());
+        let manager = support::manager().with_x11_approvals(approvals);
+        let options = OpenOptions {
+            x11_display: display.display(),
+            ..OpenOptions::default()
+        };
+        let (id, mut events) = manager.open_host(place.session(), SIZE, options);
+        while !matches!(next(&mut events).await, SessionEvent::X11Forwarding(_)) {}
+        manager.decide_x11_forwarding(id, decision).unwrap();
+        while !matches!(next(&mut events).await, SessionEvent::Output(_)) {}
+
+        if decision == X11Decision::WithoutForwarding {
+            assert!(!place.logs.exists(), "a no was recorded");
+            continue;
+        }
+        let lines = place.lines("approval");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["approval"], "x11Forwarding");
+        assert_eq!(lines[0]["covers"]["host"], "r1.yaml");
+        if once {
+            assert_eq!(lines[0]["once"], json!(true));
+            assert_eq!(lines[0]["covers"]["kind"], kind);
+        }
+    }
 }
 
 /// Answers what a session asks until it is connected; how much that was.

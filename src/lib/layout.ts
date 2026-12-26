@@ -55,9 +55,11 @@ export type ViewName =
   | "platforms"
   | "highlights"
   | "enrich"
+  | "neighbours"
   | "python-setup"
   | "files"
   | "forwards"
+  | "tools"
   | "host"
   | "snippet";
 
@@ -270,6 +272,8 @@ export type LayoutEdit =
   | { kind: "moveTabBy"; tab: TabId; offset: number }
   /** `index` counts the target pane's other tabs. */
   | { kind: "moveTab"; tab: TabId; pane: PaneId; index: number }
+  /** The same for a tab just dragged here from another window (#209). */
+  | { kind: "placeArrived"; tab: TabId; pane: PaneId; index: number }
   /** Gives a session tab a name of its own; null or empty gives the host's
    * back (#106). */
   | { kind: "renameTab"; tab: TabId; label: string | null }

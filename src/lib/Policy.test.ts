@@ -404,6 +404,19 @@ test("a host's agent forwarding is locked in the same way", async () => {
   expect(text(`${row} [data-held=agent_forwarding]`)).toBe(TURNED_ON);
 });
 
+test("a host's X11 forwarding is locked at off, whichever kind it asks for", async () => {
+  const forbidden = view({ legacy: "forbidden" });
+  forbidden.settings[0].field = "x11_forwarding";
+  forbidden.settings[0].setting = "x11_forwarding";
+  await under(forbidden);
+  await settingsOf({ x11_forwarding: "full" }, {});
+  const row = "[data-setting=x11_forwarding]";
+  const select = find<HTMLSelectElement>(`${row} select`)!;
+  expect(select.disabled).toBe(true);
+  expect(select.selectedOptions[0].textContent).toBe("Off");
+  expect(text(`${row} [data-held=x11_forwarding]`)).toBe(NOTE);
+});
+
 test("a host that leaves legacy crypto off is locked with the plain note", async () => {
   await under(view({ legacy: "forbidden" }));
   await settingsOf(

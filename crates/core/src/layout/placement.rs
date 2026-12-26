@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 /// right and down, in logical pixels.
 const OPEN_OFFSET: f64 = 40.0;
 
+/// How far right of and below its inner corner a window opened for a dropped
+/// tab (#209) has the pointer, in logical pixels: on its first tab.
+const DROP_OFFSET: (f64, f64) = (60.0, 19.0);
+
 /// The smallest inner size of a session window, in logical pixels.
 pub const SESSION_WINDOW_MIN_SIZE: (f64, f64) = (420.0, 320.0);
 
@@ -59,17 +63,47 @@ pub fn place_session_window(
     from: Option<(i32, i32)>,
     scale: f64,
     work_area: Option<PhysicalRect>,
+    size: (f64, f64),
+    frame: Frame,
+) -> Placement {
+    let offset = (OPEN_OFFSET * scale).round() as i64;
+    let (from_x, from_y) = from
+        .or_else(|| work_area.map(|area| (area.x, area.y)))
+        .unwrap_or((0, 0));
+    let corner = (i64::from(from_x) + offset, i64::from(from_y) + offset);
+    fitted(corner, scale, work_area, size, frame)
+}
+
+/// Places a session window for a tab dropped outside every window (#209):
+/// its first tab under `pointer` (physical), which is on a monitor at
+/// `scale` with `work_area`, fitted there as [`place_session_window`] does.
+pub fn place_dropped_window(
+    pointer: (i32, i32),
+    scale: f64,
+    work_area: Option<PhysicalRect>,
+    size: (f64, f64),
+    frame: Frame,
+) -> Placement {
+    let right = (DROP_OFFSET.0 * scale).round() as i64;
+    let down = (DROP_OFFSET.1 * scale).round() as i64;
+    let corner = (
+        i64::from(pointer.0) - right - i64::from(frame.left),
+        i64::from(pointer.1) - down - i64::from(frame.top),
+    );
+    fitted(corner, scale, work_area, size, frame)
+}
+
+/// A session window `size` whose outer corner is at `x`, `y`, shrunk and
+/// moved so that its inner area is inside `work_area`.
+fn fitted(
+    (mut x, mut y): (i64, i64),
+    scale: f64,
+    work_area: Option<PhysicalRect>,
     (mut width, mut height): (f64, f64),
     frame: Frame,
 ) -> Placement {
     width = width.max(SESSION_WINDOW_MIN_SIZE.0);
     height = height.max(SESSION_WINDOW_MIN_SIZE.1);
-    let offset = (OPEN_OFFSET * scale).round() as i64;
-    let (from_x, from_y) = from
-        .or_else(|| work_area.map(|area| (area.x, area.y)))
-        .unwrap_or((0, 0));
-    let mut x = i64::from(from_x) + offset;
-    let mut y = i64::from(from_y) + offset;
     if let Some(area) = work_area {
         width = width.min(f64::from(area.width) / scale);
         height = height.min(f64::from(area.height) / scale);

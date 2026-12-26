@@ -122,7 +122,7 @@ fn status<'a>(tunnels: &'a Tunnels, host: &str) -> &'a TunnelStatus {
 fn port(tunnels: &Tunnels, host: &str) -> u16 {
     match &status(tunnels, host).state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("{host} was refused: {reason}"),
+        other => panic!("{host} has no tunnel: {other:?}"),
     }
 }
 
@@ -130,7 +130,7 @@ fn port(tunnels: &Tunnels, host: &str) -> u16 {
 fn extra_ports(tunnels: &Tunnels, host: &str) -> BTreeMap<u16, u16> {
     match &status(tunnels, host).state {
         TunnelState::Listening { extra_ports, .. } => extra_ports.clone(),
-        TunnelState::Refused { reason } => panic!("{host} was refused: {reason}"),
+        other => panic!("{host} has no tunnel: {other:?}"),
     }
 }
 

@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--old-router] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -15,7 +15,9 @@
 //! profile. With `--old-device`, a second server with the same login
 //! listens on the given port, restricted to an old device's algorithms
 //! (`support::algorithms::old_device`): it is reached only with the
-//! legacy-crypto switch on. With `--telnet`, the in-process telnet server
+//! legacy-crypto switch on; with `--old-router`, one so restricted whose shell
+//! runs in device mode (see `--device`) listens on a free port, and its host key
+//! is printed too (#667). With `--telnet`, the in-process telnet server
 //! (`tests/support/telnet.rs`, same username and password, asked for in
 //! the terminal) listens on the given port; with `--telnet-tls`, the same
 //! device over TLS (#133), with a self-signed certificate made at start
@@ -25,7 +27,8 @@
 //! certificate it writes to the CA file given (PEM). With `--device`, a server with
 //! the same login whose shell runs in device mode as `lab-r1` (prompt
 //! `lab-r1# `, for jobs: the built-in `frr` platform's prompt matches it)
-//! listens on the given port. With `--credential-agent`, the app's
+//! listens on the given port; asked as an IOS device is, it tells of one
+//! LLDP neighbour, `lab-leaf1`. With `--credential-agent`, the app's
 //! credential agent (`enodix_core::credentials::AgentServer`) serves the
 //! data folder from memory, as a running app would, with test profiles
 //! for the workspace id: `lab` (password, with an enable secret), `keys`
@@ -46,7 +49,9 @@
 //! the given port,
 //! has no SFTP the way IOS-XE has none (it accepts the subsystem, closes
 //! the channel and then the whole connection) and serves the folder
-//! (created if missing) over SCP, as `/` (`tests/support/scp.rs`). With
+//! (created if missing) over SCP, as `/` (`tests/support/scp.rs`); it
+//! answers `dir flash:` and `dir flash:/images` as IOS-XE does, the second
+//! with a line the app does not know ([`DIR_ANSWERS`], #689). With
 //! `--banner`, a server with the same logins that sends [`LOGIN_BANNER`]
 //! before the login (an SSH login banner, #134) listens on the given port.
 //! With `--unsupported-device`, a stand-in device that offers only
@@ -86,19 +91,52 @@ This is the test server's login banner.
 
 /// The hostname of the `--device` server's shell.
 const DEVICE_HOSTNAME: &str = "lab-r1";
+/// What it hears over LLDP, asked as an IOS device is.
+const LLDP_NEIGHBOUR: &str = "\
+------------------------------------------------
+Local Intf: Gi1
+Chassis id: 001c.7300.aa01
+Port id: Ethernet3
+Port Description: to-lab-r1
+System Name: lab-leaf1.example
+
+System Description:
+Arista Networks EOS version 4.36.0.1F running on an Arista cEOSLab
+
+Time remaining: 97 seconds
+System Capabilities: B,R
+Enabled Capabilities: B,R
+Management Addresses:
+    IP: 192.0.2.41
+
+Total entries displayed: 1
+";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--old-router] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]"
     );
     std::process::exit(2);
 }
+
+/// What `dir` prints on the `--scp-only` device.
+const DIR_ANSWERS: [(&str, &str); 2] = [
+    (
+        "dir flash:",
+        "Directory of flash:/\r\n\r\n   11  drwx             4096   Nov 25 2026 19:02:11 +00:00  images\r\n   12  -rw-               21   Dec 25 2026 21:40:59 +00:00  crash.txt\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+    (
+        "dir flash:/images",
+        "Directory of flash:/images/\r\n\r\na line of a kind the app does not know\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+];
 
 #[tokio::main]
 async fn main() {
     let mut port = 2222;
     let mut agent_path = None;
     let mut old_device_port = None;
+    let mut wants_old_router = false;
     let mut telnet_port = None;
     let mut telnet_tls_port = None;
     let mut telnet_tls_ca: Option<(u16, std::path::PathBuf)> = None;
@@ -124,6 +162,8 @@ async fn main() {
         } else if arg == "--old-device" {
             let port = args.next().unwrap_or_else(|| usage());
             old_device_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--old-router" {
+            wants_old_router = true;
         } else if arg == "--device" {
             let port = args.next().unwrap_or_else(|| usage());
             device_port = Some(port.parse().unwrap_or_else(|_| usage()));
@@ -188,10 +228,22 @@ async fn main() {
         ),
         None => None,
     };
+    let old_router = if wants_old_router {
+        let algorithms = support::algorithms::old_device();
+        let hostname = DEVICE_HOSTNAME;
+        Some(support::TestSshServer::start_device_with_algorithms(hostname, algorithms).await)
+    } else {
+        None
+    };
     let device = match device_port {
         Some(port) => Some(support::TestSshServer::start_device_on(port, DEVICE_HOSTNAME).await),
         None => None,
     };
+    // One neighbour over LLDP and none over CDP, as an IOS device tells it.
+    if let Some(device) = &device {
+        device.set_answer("show lldp", LLDP_NEIGHBOUR);
+        device.set_answer("show cdp", "% CDP is not enabled\n");
+    }
     if let Some(folder) = &sftp_folder {
         std::fs::create_dir_all(folder).expect("the SFTP folder can be created");
         server.serve_sftp(folder);
@@ -222,6 +274,9 @@ async fn main() {
             // As IOS-XE: the SFTP channel is closed, and the connection
             // with it.
             scp.close_sftp_and_hang_up();
+            for (command, answer) in DIR_ANSWERS {
+                scp.answer_command(command, answer);
+            }
             Some(scp)
         }
         None => None,
@@ -346,6 +401,13 @@ async fn main() {
         "host key: {}",
         server.host_key().to_openssh().unwrap_or_default()
     );
+    if let Some(old_router) = &old_router {
+        println!(
+            "old router host key: {}",
+            old_router.host_key().to_openssh().unwrap()
+        );
+        println!("old router listening on 127.0.0.1:{}", old_router.port());
+    }
     if let Some(device) = &device {
         println!(
             "device host key: {}",

@@ -60,12 +60,9 @@ These need hardware, devices or setups the project does not have.
 
 ## Later, undated
 
-- Dragging tabs out of a window and between windows
-  ([#209](https://github.com/ssosa-dev-net/enodix/issues/209)); a tab's menu
-  moves it already.
 - Checking TLS certificates for ports a script reaches through a tunnel.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
-- A topology map from LLDP and CDP neighbours.
+- A drawn topology map from the [neighbour list](docs/guide/neighbours.md).
 - **Waiting until the app is further along:**
   - A macOS release
     ([#171](https://github.com/ssosa-dev-net/enodix/issues/171)).
@@ -82,7 +79,8 @@ These need hardware, devices or setups the project does not have.
 
 ## Not planned
 
-- Scanning subnets or discovering unknown devices.
+- Scanning subnets for devices. What your own devices hear over LLDP and CDP is
+  in the [neighbour list](docs/guide/neighbours.md).
 - A manual diagram editor.
 - Telemetry, crash reporting to third parties, AI features.
 - Hosted sync, accounts or any cloud service.
@@ -98,11 +96,6 @@ These need hardware, devices or setups the project does not have.
   with the Python libraries engineers already use.
 - Remote desktops (RDP, VNC) and a built-in X server: they are for servers,
   not for network devices.
-- X11 forwarding, for 1.0
-  ([#126](https://github.com/ssosa-dev-net/enodix/issues/126)): network
-  devices rarely need it, and it opens a way from the device to this
-  computer's screen and keyboard. If it ever comes, it is off by default and
-  asks on this computer first.
 - A FIPS mode: the cryptography comes from `ring` and the RustCrypto
   packages, and we know of no validated module among them.
 - Importing from Termius

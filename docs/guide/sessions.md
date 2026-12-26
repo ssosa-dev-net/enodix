@@ -310,6 +310,8 @@ Every session is a tab. Several sessions fit side by side:
   the arrow keys; a double click evens the two. The sizes stay while the
   window is open, whatever tab moves, and a session window has them too.
 - Drag a tab by its title to another pane, or along the bar to reorder it.
+  Dragged out of the window, a session's tab
+  [moves to another one](#a-terminal-in-its-own-window).
 - **New connection in this pane** (the + button) opens another session.
 - Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) switch
   tabs; Ctrl+Shift+PageUp and Ctrl+Shift+PageDown move the tab;
@@ -352,7 +354,8 @@ Opening one replaces the tabs, so close the open sessions first. A session
 window with a session or a Files tab stays open beside those of the layout;
 one with nothing but closed tabs goes. It asks before
 it closes a host or snippet editor with unsaved changes, a platform or highlight
-rule form that is not saved, or a Files tab with unsaved text or a transfer
+rule form that is not saved, an import past its file, a job you filled in and
+did not start, or a Files tab with unsaved text or a transfer
 running or waiting; **Cancel** keeps your tabs as they are. It waits for an import
 that is still running. **Delete layout** forgets it.
 
@@ -365,6 +368,21 @@ Choose **Open in new window** in the session menu (or press Ctrl+Shift+N) to
 move a live session to a window of its own, with its scrollback and screen
 intact. That is handy for a second monitor. **Open in the window of …** adds
 it as a tab to a session window that is already open.
+
+You can also drag the session's tab by its title:
+
+- Drop it outside every window of the app, on the desktop or over another
+  program, and it gets a window of its own there.
+- Drop it on another window, a session window or the main one, and it moves
+  there. Dropped on a pane's tabs it takes the place under the pointer;
+  dropped on a terminal it goes to the end of that pane's tabs. The tabs it
+  would join are outlined while you hold it there.
+- Press Escape before you let go, and it stays where it was.
+
+However it moves, the session stays connected, keeps its scrollback and what
+it prints on the way, and stays in the multi-send group if it was in it. A
+session window whose last tab leaves closes; its only tab dropped outside
+every window stays where it is.
 
 A session window has tabs and split panes like the main window. **Dock back**
 (Ctrl+Shift+N there) returns the session to a tab of the main window, and
@@ -2094,10 +2112,90 @@ never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.
 
+## X11 forwarding
+
+X11 forwarding shows the windows of graphical programs that run on a Linux
+or Unix server on your own screen: start `xeyes` or a vendor's setup tool in
+the session, and its window opens here. It works over SSH only and is off
+unless a workspace turns it on, with the **X11 forwarding** setting
+(`x11_forwarding: limited` or `full` in a host file or a folder's
+`_folder.yaml`, or "X11 forwarding" in the side panel).
+
+**You need an X server here**, the program that draws the windows. enodix has
+none of its own.
+
+- **Windows:** install one, such as [VcXsrv](https://github.com/marchaesen/vcxsrv),
+  and start it before you connect. enodix looks for the display `:0`, or the one the
+  environment variable `DISPLAY` names. Leave the X server's access control on
+  ("Disable access control" not ticked).
+- **Linux:** your desktop has one, and `DISPLAY` names it. On an X11 desktop
+  both kinds work. On most Wayland desktops only `full` does, because the X
+  server there (Xwayland) cannot set the limits.
+
+The server needs `X11Forwarding yes` in its `sshd_config` and `xauth`
+installed. When something is missing, the session opens all the same and says
+in the terminal what it was.
+
+### Limited or full
+
+Whoever has administrator rights on the server can use the forwarded display
+too, not only the program you started. How much they can do is what you choose:
+
+| While the session is open, the server can | `limited` | `full` |
+| ----------------------------------------- | --------- | ------ |
+| Open windows, also on top of all others   | Yes       | Yes    |
+| Read what you copy                        | Yes       | Yes    |
+| Take over the keyboard                    | Yes       | Yes    |
+| Read the titles of your windows           | Yes       | Yes    |
+| See windows of other limited hosts        | Yes       | Yes    |
+| Take pictures of your other windows       | No        | Yes    |
+| Read what you type in them                | No        | Yes    |
+| Type into them                            | No        | Yes    |
+
+"Your windows" are those the X server draws: on a Linux X11 desktop all of
+them, a terminal too, so with `full` the server can run programs as you, and
+what those change stays after the session. On Wayland it is the windows of
+older programs (those that use Xwayland), and on Windows the X server's own.
+Copied text is shared with Windows by most X servers.
+
+`limited` is `ssh -X` and `full` is `ssh -Y`. enodix checks for each program that the
+X server really limits it. Where it does not or cannot, no window opens:
+`limited` never becomes `full` by itself. Some programs do not work with
+`limited`, most often those that draw with OpenGL.
+
+### The question before it is on
+
+The setting only asks. A terminal session to a host with it asks you first,
+in its pane, before it logs in:
+
+- **Connect without windows** (the default; Escape answers it too).
+- **Allow for this session**: this tab and its reconnects, and for `limited`
+  its duplicates.
+- **Always allow for this host**, for `limited` only: kept in the app's data
+  folder (`x11_forwarding.json`), never in the workspace, for the same host,
+  address, port, workspace and folder as
+  [agent forwarding](#agent-forwarding) keeps it. Preferences lists it and
+  [takes it back](#taking-an-approval-back).
+
+`full` asks in every tab, a duplicate too.
+
+While it is on, the session's header shows **X11** or **X11 full**.
+**Stop** beside it closes the windows at once, and no more open in
+this tab, also after a reconnect; a new tab asks again. If the X server stops answering for ten
+seconds, or is slow three times in a row, because a program holds it or it
+hangs, enodix stops the forwarding by itself, in the same way.
+
+Only the device itself gets it, never a jump host, and only terminal
+sessions: jobs, file connections, scripts and quick connections do not.
+A session shows up to 32 programs at once. Only a display of this
+computer is used, not one of another computer that `DISPLAY` names. An administrator
+can [forbid it, or `full` alone](policy.md).
+
 ## Taking an approval back
 
 Everything you allowed for good because a workspace asked is listed in
-**Preferences → Approvals on this computer**: agents always forwarded, port
+**Preferences → Approvals on this computer**: agents always forwarded, limited
+X11 always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
 CA files, and with them log folders, platform definitions, backups on login and retentions
 that delete old history. Open a row to read exactly what it covers. Each
@@ -2359,7 +2457,17 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   device prints.
 - A session cannot move to another window while it is connecting, while a
   question is open on it, while a paste is still being sent or while a file
-  transfer runs on it.
+  transfer runs on it. A tab dragged then stays, and the app says why.
+- Only a session's tab can be dragged to another window, not a Files tab, an
+  editor or another view, nor a closed tab of a restored layout before you
+  connect it.
+- A tab is dragged out once the pointer is past the window's edge. A maximized
+  window on a single monitor leaves no such place, and another window of the
+  app lying on top of this one is not a place to drop on: use the tab's menu
+  there.
+- On Linux with Wayland, the desktop does not tell the app where the pointer
+  is while you drag. So the other window does not outline its tabs before
+  you let go, and the desktop chooses where a new window opens.
 - **Stop** on a paste holds back only the lines not yet handed to the
   connection. An SSH channel can take up to about 2 MiB before it waits for
   the device, and a TCP socket or a serial driver buffers some more, so a
@@ -2376,7 +2484,8 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   names them; a device that names its address differently than it was asked
   has its connections refused. Remote forwards to a Unix socket and remote
   SOCKS (`ssh -R port` alone) are not supported.
-- X11 forwarding is not supported, and not planned for 1.0
-  ([Coming from another client](coming-from-another-client.md)).
-- Session windows have been checked on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- [X11 forwarding](#x11-forwarding) has been tried on Linux; on Windows it is
+  built but not yet tried with an X server. There is no built-in X server.
+- Session windows have been checked on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.

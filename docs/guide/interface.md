@@ -98,7 +98,7 @@ it, and the terminals in tabs and split panes.
   Escape in the tree clears them too. The context menu on one of them
   offers Connect (a tab for each host; more than 5 ask first, production
   hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Fetch
-  file…, Back up configs, Fill in from devices), each on exactly those hosts, and
+  file…, Back up configs, Fill in from devices, Find neighbours), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. Of the hosts opened in one go, one tries
@@ -129,7 +129,7 @@ it, and the terminals in tabs and split panes.
   opens the steps as a new unsaved snippet in a snippet tab, and
   **Discard** (see [Snippets](snippets.md#record-the-steps-from-a-session)). While an SSH session forwards ports, its header
   shows **Forwarding n** (**Forwards waiting** while a remote one waits for the device and none is open, **Forwards not open** when none is and one failed); clicking it lists every open forward of every
-  session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
+  session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). While a device's programs may show their windows here, the header says **X11** or **X11 full** with **Stop** (see [X11 forwarding](sessions.md#x11-forwarding)); before that is on, the session's pane asks. With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
   buttons (new connection, multi-send, split right and down, close pane)
@@ -141,8 +141,9 @@ it, and the terminals in tabs and split panes.
   with its own closed tabs and **Connect all**.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
-  definitions, highlight rules, fill-in review, Python setup, Files
-  (one per host) and Port forwards (one per host). They have an icon and no connection dot, move, split
+  definitions, highlight rules, fill-in review, neighbours, Python setup, Files
+  (one per host), Port forwards (one per host) and Network tools (one per
+  host, and one for none). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job
   tabs can wait at pre-flight at once: each one's Start runs the hosts
   its own pre-flight lists, after its own production question. A
@@ -273,10 +274,13 @@ it, and the terminals in tabs and split panes.
   again shows the open tab. Its toolbar holds Upload, Upload folder,
   Synchronise… (a dialog over the tab that compares a local folder with the
   folder shown), Download and Local pane (a folder of this computer beside
-  the device's listing, to upload from and download into). Edit on a file
+  the device's listing, to upload from and download into). A name can be
+  dragged from the listing to the desktop or a folder's window. Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
-  source's modification time. [Files on a device](files.md) covers all of it: what
+  source's modification time. On Cisco IOS, which has no file browser, the tab
+  sends and fetches by path and **List files** shows a folder when asked.
+  [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Port forwards tab**: an SSH host's port forwards on a connection of
   their own, with no terminal, titled "Forwards" and the host's name. Open it
@@ -286,6 +290,18 @@ it, and the terminals in tabs and split panes.
   **Connect again**; closing it closes the connection and every port. It
   opens in the main window only. See
   [Port forwards without a terminal](sessions.md#port-forwards-without-a-terminal).
+- **Neighbours tab**: what is connected to which port of the hosts you
+  searched with **Find neighbours…** (a host's or folder's menu and details
+  sheet), and whether the workspace has it. It opens from the end of a search
+  and from the palette. Neighbours the workspace lacks can be ticked and added
+  as hosts in a folder you choose. **Neighbour list** in Preferences lets the
+  list renew itself; it is off until you turn it on. See
+  [Neighbours](neighbours.md).
+- **Network tools tab**: ping, traceroute, a subnet calculator and a MAC
+  vendor lookup, titled "Tools" and the host's name, or "Network tools". Open
+  it with **Ping** or **Traceroute** in the tree's context menu or under
+  **Open** in the host's details sheet, or from the palette, which has all
+  four. It opens in the main window only. See [Network tools](network-tools.md).
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main
   window closes them; closing a run's window leaves its job running.
@@ -295,8 +311,9 @@ it, and the terminals in tabs and split panes.
   with it), and stops a Python setup under way; the run then says
   "Cancelled: the app was closed while the job ran." If a session is
   connecting or connected in any window, a Files transfer runs or waits,
-  a job runs, or the description you typed for a folder, or an open form
-  for a platform or a highlight rule, is not saved, you
+  a job runs, or something you typed is not saved (a folder's description,
+  the form of a platform, a highlight rule, a credential profile, a secret or
+  a schedule, an import past its file, a job you did not start), you
   are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
   Cancel, which has the focus); otherwise it closes at once. An edit still
@@ -308,7 +325,9 @@ it, and the terminals in tabs and split panes.
   own, live, with its scrollback and screen: "Open in new window" in its
   menu or its tab's context menu (or Ctrl+Shift+N), or "Open in the
   window of …" to add it as a tab to a session window already open
-  (from the main window or from another session window). A session
+  (from the main window or from another session window). Dragging its tab
+  does the same: onto another window's tabs or panes to move it there, or
+  outside every window for one of its own; Escape calls the drag off. A session
   window has tabs and split panes like the main window (split right or
   down, close pane, drag tabs between panes; the tab shortcuts work on
   its own tabs), each session with its header and terminal, and the
@@ -437,7 +456,8 @@ it, and the terminals in tabs and split panes.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell (the default, or any one by name), the imports (CSV, Nornir, SSH config,
-  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server, Lock
+  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server,
+  Ping, Traceroute, Subnet calculator, MAC vendor lookup, Lock
   or Unlock the vault, Close shared connections, Save layout as… and each saved layout's Open and
   Delete, switch workspace, Preferences, platform definitions, highlight
   rules, Python setup.
@@ -456,7 +476,8 @@ it, and the terminals in tabs and split panes.
   workspace switcher, the vault's forms, the unlock and start-over screen,
   whether to save changes to a host or a snippet before its tab closes,
   saving a layout, opening one over Files tabs with transfers or text not
-  saved or over a platform or highlight rule form not saved, closing jump host
+  saved, over a platform or highlight rule form not saved, over an import past
+  its file or over a job filled in and not started, closing jump host
   connections that sessions share, closing the main window, and closing a session window with live sessions (over that window).
   So does "Remove a comment from …?": it shows the comments that a change
   would remove from a workspace file, and **Cancel** saves nothing (see
@@ -586,7 +607,8 @@ connection it can make are in [Trust and privacy](../trust.md).
 
 - The Windows 11 snap layouts menu on hovering Maximize is not available;
   Win+Z and the Win+arrow keys still work.
-- Session windows have been tried on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- Session windows have been tried on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.
 - A Files tab does not move to another window: close it and open it where
   you want it.

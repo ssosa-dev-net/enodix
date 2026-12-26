@@ -370,6 +370,31 @@
         "session is open.",
     },
     {
+      key: "x11_forwarding",
+      label: "X11 forwarding",
+      input: {
+        kind: "choice",
+        options: [
+          ["off", "Off"],
+          ["limited", "Limited"],
+          ["full", "Full"],
+        ],
+      },
+      own: (s) => s.x11_forwarding ?? "",
+      set: (s, v) => ({
+        ...s,
+        x11_forwarding: (v || null) as Settings["x11_forwarding"],
+      }),
+      effective: (e) => e.x11_forwarding,
+      note:
+        "SSH sessions show the windows of the device's graphical programs on " +
+        "this computer, which needs an X server here (on Windows, one such " +
+        "as VcXsrv). Each computer asks its user before the login. Limited: " +
+        "the device cannot see your other windows or type into them, but it " +
+        "can read what you copy and take over the keyboard. Full: it can do " +
+        "all that a program you run here can.",
+    },
+    {
       key: "answer_login",
       label: "Answer the login (telnet, serial)",
       input: { kind: "choice", options: ON_OFF },
@@ -1045,7 +1070,11 @@
       return;
     }
     type Field =
-      "legacy_crypto" | "logging" | "agent_forwarding" | "proxy_command";
+      | "legacy_crypto"
+      | "logging"
+      | "agent_forwarding"
+      | "x11_forwarding"
+      | "proxy_command";
     const applying = Object.fromEntries(
       decided.map(({ field }) => [
         field,

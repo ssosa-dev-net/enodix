@@ -88,7 +88,9 @@ class Server:
     """The example test SSH server (a plain one and a device-mode one) and
     the credential agent for ``workspace``'s data folder."""
 
-    def __init__(self, workspace: Workspace, named_key_agent: bool = False) -> None:
+    def __init__(
+        self, workspace: Workspace, named_key_agent: bool = False, old_router: bool = False
+    ) -> None:
         program = required("ENODIX_TEST_SSH_SERVER")
         #: With ``named_key_agent`` (#262): the SSH agent holding a decoy key
         #: and then the device's key (point ``SSH_AUTH_SOCK`` at it), and the
@@ -103,6 +105,11 @@ class Server:
                 self.ssh_agent = str(workspace.data / "ssh-agent.sock")
             self.keys_tried_file = workspace.data / "keys-tried.txt"
             extra = ["--named-key-agent", self.ssh_agent, "--keys-tried", str(self.keys_tried_file)]
+        #: With ``old_router`` (#667): a device with outdated algorithms only.
+        self.old_router_port: Optional[int] = None
+        self.old_router_key: Optional[str] = None
+        if old_router:
+            extra.append("--old-router")
         self.process = subprocess.Popen(
             [
                 program,
@@ -132,6 +139,10 @@ class Server:
                 raise RuntimeError(f"the test server stopped: {self.process.stderr.read()}")
             if line.startswith("device host key: "):
                 self.device_key = key_text(line.removeprefix("device host key: "))
+            elif line.startswith("old router host key: "):
+                self.old_router_key = key_text(line.removeprefix("old router host key: "))
+            elif line.startswith("old router listening on "):
+                self.old_router_port = int(line.rpartition(":")[2])
             elif line.startswith("credential agent: "):
                 self.agent = json.loads(line.removeprefix("credential agent: "))
             elif match := re.match(r"test SSH server listening on 127\.0\.0\.1:(\d+)", line):
@@ -254,6 +265,8 @@ class BridgeTest(unittest.TestCase):
 
     #: Whether the server also runs the SSH agent of ``--named-key-agent``.
     NAMED_KEY_AGENT = False
+    #: Whether it also runs a device with outdated algorithms only.
+    OLD_ROUTER = False
 
     def setUp(self) -> None:
         required("ENODIX_CLI")
@@ -271,7 +284,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.workspace = Workspace()
         self.addCleanup(self.workspace.close)
-        self.server = Server(self.workspace, named_key_agent=self.NAMED_KEY_AGENT)
+        self.server = Server(self.workspace, self.NAMED_KEY_AGENT, self.OLD_ROUTER)
         self.addCleanup(self.server.close)
         self.workspace.write(
             "devices/_folder.yaml",

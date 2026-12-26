@@ -314,7 +314,7 @@ These are not covered, and a secret in them stays:
 
 ### Platforms that are not built in
 
-You can [add a platform yourself](inventory.md#_platformsyaml). For these six,
+You can [add a platform yourself](inventory.md#_platformsyaml). For these twelve,
 the masking was checked against the vendors' manuals only: against sample
 configurations written from them, never against the configuration of a real
 device. Look through the first masked file of each with care.
@@ -327,8 +327,15 @@ device. Look through the first masked file of each with care.
 | Palo Alto PAN-OS | every value its master key encrypts (`-AQ==...`), `phash`, `authpwd`, `privpwd`, `snmp-community-string`, trap communities; as `set` commands and with braces |
 | HPE Aruba AOS-CX | every value after `ciphertext` or `plaintext`, `auth-pass`, `priv-pass`, `snmp-server host ... community` |
 | MikroTik RouterOS | the parameters that MikroTik lists as sensitive (`password=`, `secret=`, `passphrase=`, `private-key=`, `auth-key=`, `pin=` and more), the names under `/snmp community`. A line broken with `\` that holds a secret becomes one line |
+| Check Point Gaia | `password-hash`, `grub2-password-hash`, `auth-pass-phrase` and `privacy-pass-phrase` (hashed or not), `authtype simple`, the communities of `snmp traps receiver` |
+| Huawei VRP | every value between `%^%#`, `%@%@` or `%$%$` marks, `irreversible-cipher`, `authentication-mode` and `privacy-mode` with their key, `snmp-agent community`, the community of a trap host (`securityname`), `md5-password`, `pass-phrase` |
+| HPE ArubaOS-Switch (ProCurve) | `encrypted-key`, `key-value`, `encrypted-authentication-key`, `password manager` and `operator`, `snmpv3 community`, `snmp-server host` |
+| VyOS | the `set` commands: quoted values after `password`, `key`, `md5-key`, `secret`, `passphrase`, `cak`, and SNMP communities |
+| NVIDIA Cumulus Linux (NVUE) | `nv set` commands and the YAML of `nv config show`: `password`, `secret`, `readonly-community`, `community-password`, `auth-md5`, `auth-sha`, `encrypt-aes`, `ntp key ... value` |
+| SONiC | `config_db.json` with a line for each value: `passkey`, `auth_password` and other names that end in `password` or `secret`, MACsec `primary_cak`, the names under `SNMP_COMMUNITY`, the values under `NTP_KEY` |
 
-Not covered on them: a secret inside a RouterOS script (`source=`) unless it is
+Not covered on them: a SONiC configuration printed on a single line, where the
+community names and the NTP keys stay, a secret inside a RouterOS script (`source=`) unless it is
 written as `password=...`, a FortiOS or PAN-OS value in clear text after a word
 this page does not name, and the XML form of a PAN-OS configuration, where only
 hashes and values that start with `-AQ==` are masked.

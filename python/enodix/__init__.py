@@ -173,6 +173,7 @@ def tunnels(
     filter: Optional[str] = None,
     hosts: Optional[Iterable[str]] = None,
     ports: Optional[Iterable[int]] = None,
+    legacy_login: bool = False,
 ) -> Tunnels:
     """Loopback tunnels to the hosts behind jump hosts among those
     :func:`inventory` gives with the same limit (``enodix-cli tunnel``):
@@ -185,9 +186,17 @@ def tunnels(
     such host (``[830, 443]``: NETCONF, an HTTPS API); each tunnelled
     host's entry then has ``extra_ports``, device port -> loopback port.
     :func:`endpoint` answers where to connect for any host and port. They
-    stay open until closed or this process ends."""
+    stay open until closed or this process ends.
+
+    ``legacy_login`` is for devices whose outdated algorithms the Python
+    libraries no longer have: each host with legacy crypto on (the export's
+    ``legacy_login``) gets a tunnel too, however it is reached, that logs in
+    to the device itself, with the host's stored login and the host keys the
+    app trusts. Connect there with :meth:`Tunnels.login` instead of the
+    device's login. ``Tunnels.legacy_login_errors`` says why a host has none.
+    An older ``enodix-cli`` refuses the option."""
     named = ports_of(ports)
-    return Tunnels(_workspace_and_limit(workspace, folder, filter, hosts), named)
+    return Tunnels(_workspace_and_limit(workspace, folder, filter, hosts), named, legacy_login)
 
 
 def credentials(workspace: Optional[Folder], host: str) -> Dict[str, Any]:

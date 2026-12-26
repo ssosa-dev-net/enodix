@@ -24,7 +24,7 @@ use enodix_core::quick::{quick_ssh_target, QuickLogin, QuickSsh};
 use enodix_core::session::{
     resolve_program, AgentApprovals, CloseReason, HostKeyDecision, OpenError, Proxy,
     ProxyCommandSpec, ProxyFailure, RemoteForwardApprovals, SessionEvents, SessionManager,
-    SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport,
+    SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport, X11Approvals,
     PROXY_COMMAND_ALGORITHM,
 };
 use enodix_core::tunnel::{self, TunnelEvent, TunnelOptions, TunnelState, Tunnels};
@@ -298,7 +298,7 @@ async fn an_unapproved_command_never_runs_where_nobody_is_asked() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -419,6 +419,7 @@ async fn run_once_holds_for_the_tab_and_always_run_is_kept() {
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept.take_back_all().taken, 1);
@@ -1108,7 +1109,7 @@ async fn a_tunnel_goes_through_an_approved_command() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1171,7 +1172,7 @@ async fn through_the_relay(
     .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     (tunnels, socket, events)

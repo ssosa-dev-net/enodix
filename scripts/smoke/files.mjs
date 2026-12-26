@@ -352,6 +352,46 @@ export async function filesTab({
       "with a stored profile the Files tab lists the platform's file folder without a question; the details and the context menu show one tab per host",
     );
 
+    // A name pulled with the button of the page only: the desktop's own button
+    // is up, so the shell sees a drag let go at once (#167). A real drag onto
+    // Explorer is tried by hand.
+    await until("names that can be dragged out", () =>
+      exists(`${tabOf(r1)}[data-files-drag-out]`),
+    );
+    const name = await evaluate(`(() => {
+      const r = document.querySelector(${json(`${tabOf(r1)} [data-files-entry="boot.bin"] .plain`)}).getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    const pointer = (type, x, y, buttons) =>
+      devtools.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y,
+        buttons,
+        button: type === "mouseMoved" && !buttons ? "none" : "left",
+        clickCount: type === "mouseMoved" ? 0 : 1,
+      });
+    await evaluate(
+      `void (window.smokePulled = false, new MutationObserver(() => (window.smokePulled = true)).observe(document.querySelector(${json(tabOf(r1))}), { attributeFilter: ["data-files-pulling"] }))`,
+    );
+    await pointer("mouseMoved", name.x, name.y, 0);
+    await pointer("mousePressed", name.x, name.y, 1);
+    for (const far of [4, 12, 24])
+      await pointer("mouseMoved", name.x + far, name.y + far, 1);
+    await pointer("mouseReleased", name.x + 24, name.y + 24, 0);
+    await until("a drag begun and ended", async () =>
+      evaluate(
+        `window.smokePulled && !document.querySelector(${json(tabOf(r1))}).dataset.filesPulling`,
+      ),
+    );
+    if (
+      await exists(
+        `${tabOf(r1)} [data-transfer], ${tabOf(r1)} [data-files-error]`,
+      )
+    )
+      fail("a drag let go at once started a transfer or failed");
+    step("a name can be dragged out; let go at once, it fetches nothing");
+
     // The path box, a folder clicked, Up and Refresh; a missing path.
     const bar = `${tabOf(r1)} form`;
     await fillForm({ "files-path": "/logs" }, bar);
@@ -1076,7 +1116,8 @@ export async function filesTab({
  * form, sent to and fetched from typed paths, a drop filling the file, the
  * line that an existing file is replaced, a refusal with its hint, and a
  * typed login whose one-time code each send asks again over the form
- * (#109), Cancel failing that send alone.
+ * (#109), Cancel failing that send alone; and an IOS host, whose files are
+ * listed with `dir` when asked and fetched from their row (#689).
  *
  * The system's file and folder dialogs are answered in the page, on the
  * IPC protocol (DevTools cannot click them); the buttons that open them
@@ -1108,6 +1149,7 @@ export async function fileTransfers({
   const r1 = "Transfers/xfer-r1.yaml";
   const prod = "Transfers/xfer-prod.yaml";
   const scp = "Transfers/xfer-scp.yaml";
+  const ios = "Transfers/xfer-ios.yaml";
   // On a built-in platform with a checksum command (#166).
   const verifyHost = "Transfers/xfer-verify.yaml";
   // At the top, out of the folder's profile: a typed login.
@@ -1291,6 +1333,10 @@ export async function fileTransfers({
     writeFileSync(
       join(folder, "xfer-scp.yaml"),
       `address: 127.0.0.1\nport: ${SCP_PORT}\nplatform: smoke-scp\n`,
+    );
+    writeFileSync(
+      join(folder, "xfer-ios.yaml"),
+      `address: 127.0.0.1\nport: ${SCP_PORT}\nplatform: ios\n`,
     );
     const folderRow = 'nav button[data-item=folder][data-path="Transfers"]';
     await until("the Transfers folder in the tree", () => exists(folderRow));
@@ -2427,6 +2473,52 @@ export async function fileTransfers({
       fail("the SCP fetch did not arrive");
     step(
       "a device with SCP only shows the form, says no connection is held and that an existing file is replaced; it sends a chosen or dropped file to the path filled in and fetches a typed path",
+    );
+
+    // IOS has no SFTP: its folders are read from `dir`, when asked (#689).
+    writeFileSync(join(scpFolder, "crash.txt"), "the device crashed\r\n!");
+    await openFiles(ios);
+    await until(
+      "the IOS host's SCP form",
+      async () => (await filesState(ios)) === "transfer-only",
+    );
+    const dirState = (state) =>
+      exists(`${tabOf(ios)} [data-files-dir=${state}]`);
+    if (!(await dirState("none")))
+      fail("a folder was listed before it was asked");
+    await clickOn(`${tabOf(ios)} [data-files-dir-action=list]`);
+    await until("the device's files listed", () => dirState("listed"));
+    if (
+      !(await exists(
+        `${tabOf(ios)} [data-files-dir-entry="crash.txt"][data-kind=file]`,
+      ))
+    )
+      fail("the list of the device's files has no crash.txt");
+    await screenshot("files-dir");
+    rmSync(join(fetched, "crash.txt"), { force: true });
+    await clickOn(`${tabOf(ios)} [data-files-dir-action=fetch]`);
+    await until("the listed file's path in the form", () =>
+      evaluate(
+        `document.querySelector(${json(`${tabOf(ios)} [name=files-fetch-remote]`)})?.value === "flash:/crash.txt"`,
+      ),
+    );
+    await fillForm(
+      { "files-fetch-local": fetched },
+      `${tabOf(ios)} [data-files-fetch]`,
+    );
+    await ended(ios, 0, "done");
+    if (
+      readFileSync(join(fetched, "crash.txt"), "utf8") !==
+      "the device crashed\r\n!"
+    )
+      fail("the listed file did not arrive");
+    await clickOn(`${tabOf(ios)} [data-files-dir-open="images"]`);
+    await until("the answer shown as text", () => dirState("unread"));
+    if (await exists(`${tabOf(ios)} [data-files-dir-entry]`))
+      fail("an answer that was not understood shows rows");
+    await closeTabOf(evaluate, tabOf(ios));
+    step(
+      "on IOS, with no SFTP, List files shows what dir prints only when asked, a file is fetched from its row, and an answer the app does not understand is shown as text",
     );
 
     // A refusal in the device's words, the hint under it.

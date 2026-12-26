@@ -82,17 +82,25 @@ possible, turn on Legacy crypto for the host.
 
 ## Python scripts
 
-The switch counts for what enodix connects itself: sessions, jobs, backups,
-files, and the jump hosts of a tunnel. It does not count for a Python script.
-A library such as Netmiko makes its own SSH connection to the device, and the
-Paramiko version enodix installs no longer has the SHA-1 key exchanges and
-`ssh-rsa` host keys at all. **Fill in from devices** uses the same libraries.
-
-Pre-flight of a script job names the hosts that have Legacy crypto on. Not
-every one of them is out of reach: a device that also has a modern key exchange
-and host key is reached. For the others, use a normal job, let the script type into a session
-you have open, or use a Python of your own with an older Paramiko
+The Python libraries (Netmiko, scrapli, NAPALM) make their own SSH connection,
+and the versions enodix installs no longer have the SHA-1 key exchanges and
+`ssh-rsa` host keys. So for a host with Legacy crypto on, enodix logs in to the
+device itself, as it does for a job, and carries the session between the script
+and the device. A script that uses the enodix inventory for Nornir needs no
+change, and **Fill in from devices** does the same for the drivers that go
+through Netmiko (Cisco IOS, NX-OS over SSH, and Arista EOS). Another script asks for it
 ([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
+
+It needs what a job needs: a saved login, and a host key you trusted once in
+enodix. Without them the host is left as it was, and the script's output says
+why. A device that asks a question at login, such as a one-time code, refuses the
+script's login. What enodix checks, and who can use the connection, is in
+[Security and trust](../trust.md#tunnels-that-log-in-to-the-device).
+
+The connection from enodix to the device uses the outdated algorithms, with all
+that means: someone on the way may be able to read or change it. The script's
+output names the algorithms that were used. A snippet job reaches such a device
+too, and so does a script that types into a session you have open.
 
 ## When negotiation fails
 

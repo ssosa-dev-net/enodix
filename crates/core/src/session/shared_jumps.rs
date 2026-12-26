@@ -335,6 +335,15 @@ impl JumpUse {
         }
     }
 
+    /// The same, whose logins ask `run` before they send a stored password
+    /// (#488).
+    pub(crate) fn with_logins(self, run: LoginRun) -> Self {
+        Self {
+            logins: Some(run),
+            ..self
+        }
+    }
+
     /// For a host of `job`.
     pub(crate) fn of_job(job: &JobJumps) -> Self {
         Self {

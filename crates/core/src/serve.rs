@@ -24,7 +24,7 @@ pub mod ftp;
 pub(crate) mod fuzzed;
 mod life;
 mod log;
-mod login;
+pub(crate) mod login;
 pub(crate) mod names;
 mod quota;
 mod rates;

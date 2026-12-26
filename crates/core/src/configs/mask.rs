@@ -25,7 +25,8 @@
 //!   NX-OS, Arista EOS, Junos (`set` and braces), Nokia SR Linux, FRR, and
 //!   the private keys of WireGuard and VyOS, whatever the host's platform
 //!   is, and Cisco ASA and IOS-XR, FortiOS, PAN-OS, AOS-CX and RouterOS
-//!   from their manuals only (#160). A platform definition adds its own
+//!   from their manuals only (#160), as well as Check Point
+//!   Gaia, Huawei VRP, ArubaOS-Switch, VyOS, Cumulus (NVUE) and SONiC. A platform definition adds its own
 //!   ([`MaskRules`]). Where only the lines above tell what a line holds,
 //!   it is read with a word before it that says so (`mask/place.rs`).
 //! - **The rest of the line** after a masked secret (`mask/tail.rs`): kept
@@ -69,7 +70,7 @@ const VALUE: &str = r#"(?:"[^"]*"|'[^']*'|[^\s;{]+|[;{][^\s;}]\S*)"#;
 /// `5`, `7`, `8a`, `9`, `sha512`, [`is_type`]) or a word that describes
 /// the secret ([`DESCRIBING`]). None, one or more, always followed by the
 /// value: the last word of a line is the value, whatever it reads.
-const TYPES: &str = r"(?:(?:\d{1,2}[a-z]?|sha-?\d{1,3}|scrypt|hmac-md5|md5|clear|cleartext|clear-text|encrypted|enc|password6|cipher|ciphertext|plain|plaintext|plain-text|text|string|key)\s+)*";
+const TYPES: &str = r"(?:(?:\d{1,2}[a-z]?|sha-?\d{1,3}|scrypt|hmac-md5|md5|clear|cleartext|clear-text|encrypted|enc|password6|cipher|irreversible-cipher|ciphertext|plain|plaintext|plain-text|text|string|key)\s+)*";
 
 /// How the name of a secret ends in `name=value`.
 const NAMED: &str = "(?:password|passwd|passphrase|secret|pre-shared-key|psk|community)";
@@ -85,7 +86,8 @@ const ROUTEROS_NAMED: &str = r"(?:secrets|(?:sim-)?pin|cak|key|key-val|(?:[a-z0-
 const NAMED_VALUE: &str = r#"(?:\\"(?:[^"\\]|\\[^"])*(?:\\?"\S*|\\?$)|"(?:[^"\\]|\\.)*(?:"\S*|\\?$)|'[^']*(?:'\S*|$)|\S+)"#;
 
 /// The words of [`TYPES`] that describe a secret (#489): FRR and IOS-XR
-/// `clear` and `password6`, FortiOS `ENC`, AOS-CX `ciphertext`, PAN-OS `key`.
+/// `clear` and `password6`, FortiOS `ENC`, AOS-CX `ciphertext`, PAN-OS `key`,
+/// VRP `irreversible-cipher`.
 const DESCRIBING: &[&str] = &[
     "hmac-md5",
     "md5",
@@ -96,6 +98,7 @@ const DESCRIBING: &[&str] = &[
     "enc",
     "password6",
     "cipher",
+    "irreversible-cipher",
     "ciphertext",
     "plain",
     "plaintext",
@@ -277,6 +280,26 @@ fn names_its_community(line: &str) -> bool {
             .is_some_and(|word| !word.eq_ignore_ascii_case("udp-port"))
 }
 
+/// VRP's `authentication-mode md5 x`, not ArubaOS-Switch's
+/// `authentication-mode md5 key-value x`.
+fn names_no_key_value(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    !line.contains(" key-value ") && !line.contains(" encrypted-key ")
+}
+
+/// A VRP trap host's `securityname` is its community, but for version 3.
+fn is_no_v3_host(line: &str) -> bool {
+    !line
+        .split_whitespace()
+        .any(|word| word.eq_ignore_ascii_case("v3"))
+}
+
+/// VyOS `... public-keys k key 'x'` is no secret, nor the number of a GRE
+/// tunnel's `parameters ip key`.
+fn names_no_public_key(line: &str) -> bool {
+    !line.contains(" public-keys ") && !line.contains(" parameters ip key ")
+}
+
 fn names_a_server(line: &str) -> bool {
     let line = line.to_ascii_lowercase();
     line.contains("tacacs") || line.contains("radius") || line.contains("server-private")
@@ -381,7 +404,8 @@ fn knows_no_auth(line: &str) -> bool {
 
 /// Settings of passwords that hold none, masked as a password otherwise:
 /// EOS `password minimum length 8`, `password encryption-key common`,
-/// NX-OS `password secure-mode`, AOS-CX `password complexity`, IOS-XR
+/// NX-OS `password secure-mode`, AOS-CX `password complexity`,
+/// ArubaOS-Switch `password complexity all`, IOS-XR
 /// `password inheritance-disable` and LDP's `10.0.0.1:0 password disable`.
 fn is_password_setting(line: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -390,7 +414,8 @@ fn is_password_setting(line: &str) -> bool {
             Regex::new(
                 r"(?ix)^\s*(?:
                     (?:no\s+)?password\s+(?:minimum\s+length\s+\d+|encryption-key\s+common
-                        |secure-mode|complexity|inheritance-disable)
+                        |secure-mode|complexity(?:\s+all)?|configuration-control
+                        |inheritance-disable)
                     | \d+\.\d+\.\d+\.\d+:\d+\s+password\s+disable
                 )\s*$",
             )
@@ -437,6 +462,44 @@ fn rules() -> &'static [Rule] {
             whole(format!(
                 r"(?i)(^{}(?:.*?\s)?identity=)({named})", place::ZEROTIER
             )),
+            // SONiC's `config_db.json`, and what NVUE prints as YAML.
+            whole(r#"(?i)("(?:[\w-]*[_-])?(?:password|password_hashed|passwd|passkey|secret|passphrase|cak|psk|community|bindpw|(?:authentication|md5|auth|private)[_-]key)"\s*:\s*)("(?:[^"\\]|\\.)*")"#.to_string()),
+            whole(r"(?i)(^\s*(?:- )?(?:[\w-]+-)?(?:password|passwd|passphrase|secret|md5-key|auth-(?:md5|sha\d*)|encrypt-(?:aes|des)\d*):\s+)(\S.*)".to_string()),
+            whole(format!(
+                r#"(?i)(^{}\s*)("(?:[^"\\]|\\.)*"|\S.*?)(\s*:(?:\s.*)?)$"#, place::SECRET_NAME
+            )),
+            whole(format!(
+                r#"(?i)(^{}\s*"value"\s*:\s*)("(?:[^"\\]|\\.)*")"#, place::KEY_VALUE
+            )),
+            whole(format!(
+                r"(?i)(^{}\s*value:\s+)(\S.*)", place::KEY_VALUE
+            )),
+            // Huawei VRP: its ciphers stand between two marks and may hold
+            // any other character; `irreversible-cipher x` is a hash.
+            whole(
+                r"()(%\^%#.*?%\^%#|%@%@.*?%@%@|%\$%\$.*?%\$%\$|%\+%#.*?%\+%#)".to_string(),
+            ),
+            whole(r"(?i)(\birreversible-cipher\s+)(\S+)".to_string()),
+            // Check Point Gaia `grub2-password-hash grub.pbkdf2...`,
+            // `password-hash x` (`*`: no login).
+            whole(r"(?i)()(\bgrub\.pbkdf2\.\S+)".to_string()),
+            whole(r"(?i)(\bpassword-hash\s+)([^\s*!]\S*)".to_string()),
+            whole(format!(
+                r"(?i)(\b(?:auth|privacy)-pass-phrase(?:-hashed)?\s+)({v})"
+            )),
+            // NVUE `auth-sha x encrypt-aes x`.
+            whole(format!(
+                r"(?i)(\ssnmp-server\s.*?\sauth-(?:md5|sha\d*)\s+)({v})"
+            )),
+            whole(format!(
+                r"(?i)(\ssnmp-server\s.*?\sencrypt-(?:aes|des)\d*\s+)({v})"
+            )),
+            // VyOS `set ... otp key 'x'`.
+            make(
+                r"(^\s*set\s(?:[^']*\s)?key\s+)('[^']*')\s*$".to_string(),
+                names_no_public_key,
+                After::Any,
+            ),
             // PAN-OS: whatever its master key encrypts starts this way.
             whole(r#"()("?-AQ==[^\s";<]+"?)"#.to_string()),
             // ASA's Cloud Web Security key.
@@ -512,6 +575,90 @@ fn rules() -> &'static [Rule] {
                 format!(r"(?i)(\bauthentication\s+key\s+eigrp\s+\d+\s+{t})({v})"),
                 always,
             ),
+            // VRP `ospf authentication-mode md5 1 cipher x`, `rip
+            // authentication-mode md5 usual x`, `privacy-mode aes128 x`.
+            rule(
+                format!(
+                    r"(?i)(\bauthentication-mode\s+(?:simple|md5|hmac-[\w-]+|sha[\w-]*)\s+(?:(?:usual|nonstandard)\s+)?(?:\d+\s+)?{t})({v})"
+                ),
+                names_no_key_value,
+            ),
+            rule(
+                format!(r"(?i)(\bprivacy-mode\s+(?:aes|des|3des)\S*\s+{t})({v})"),
+                always,
+            ),
+            rule(
+                format!(
+                    r"(?i)(\bvlink-peer\s+\S+\s(?:.*?\s)?(?:simple|md5|hmac-[\w-]+)\s+(?:\d+\s+)?{t})({v})"
+                ),
+                always,
+            ),
+            rule(
+                format!(
+                    r"(?i)(\bsa\s+(?:string-key|(?:authentication|encryption)-hex)\s+(?:inbound|outbound)\s+(?:ah|esp)\s+{t})({v})"
+                ),
+                always,
+            ),
+            // VRP `peer 10.0.0.3 password simple x`, `security wpa2 psk
+            // pass-phrase x aes`. The value may hold `;` or `{`: `settings`
+            // leaves every line of this form to this rule.
+            rule(
+                format!(
+                    r"(?i)(^\s*(?:(?:local-user|super|peer|ppp)\b.*?\s(?:password|key)|set\s+authentication(?:\s+password)?|pre-shared-key)(?:\s+level\s+\d+)?\s+simple\s+)({v}|\S+)\s*$"
+                ),
+                always,
+            ),
+            rule(
+                format!(r"(?i)(\bsecurity\s+wpa\S*\s+psk\s+pass-phrase\s+)({v})"),
+                always,
+            ),
+            // VyOS `set protocols nhrp tunnel t cisco-authentication x`.
+            rule(
+                format!(r"(?i)(^\s*set\s+protocols\s+nhrp\s.*?\s(?:cisco-)?authentication\s+)({v})"),
+                always,
+            ),
+            rule(
+                format!(r"(?i)(\bmd5-password\s+(?:plain|cipher)\s+\S+\s+)({v})"),
+                always,
+            ),
+            rule(
+                format!(r"(?i)(\bsnmp-agent\s+community\s+(?:(?:read|write)\s+)?(?:simple\s+)?{t})({v})"),
+                always,
+            ),
+            rule(
+                format!(r"(?i)(\bsnmp-agent\s+target-host\s.*?\ssecurityname\s+{t})({v})"),
+                is_no_v3_host,
+            ),
+            // Gaia `authtype simple x`, VyOS `domain-password
+            // plaintext-password x`, Gaia `snmp traps receiver 10.0.0.1
+            // version v2 community x`, VyOS `snmp trap-target 10.0.0.1
+            // community x`.
+            rule(format!(r"(?i)(\b(?:authtype\s+simple|domain-password\s+plaintext-password|area-password\s+plaintext-password)\s+)({v})"), always),
+            rule(
+                format!(
+                    r"(?i)(\bsnmp\s+(?:traps\s+receiver|trap-target)\s+\S+\s(?:.*?\s)?community\s+)({v})"
+                ),
+                always,
+            ),
+            // ArubaOS-Switch `encrypted-key x`, `key-value x`, VyOS
+            // `md5-key x`.
+            rule(
+                format!(
+                    r"(?i)(\b(?:encrypted-key|encryption-key|key-value|encrypted-authentication-key|md5-key)\s+{t})({v})"
+                ),
+                always,
+            ),
+            rule(
+                format!(r"(?i)(\bsnmpv3\s+community\s+index\s+{v}\s+name\s+)({v})"),
+                always,
+            ),
+            // NVUE `snmp-server readonly-community x access any`, `ntp key 1
+            // value x`.
+            rule(
+                format!(r"(?i)(\breadonly-community(?:-v6)?\s+)({v})"),
+                always,
+            ),
+            rule(format!(r"(?i)(\bntp\s+(?:\S+\s+)?key\s+\d+\s+value\s+)({v})"), always),
             // Junos `encrypted-password "..."`, `plain-text-password-value`,
             // and any `<word>-password`, `-secret`, `-passphrase` (SR Linux,
             // SNMP `auth-password`, VyOS).
@@ -761,7 +908,7 @@ fn free_text_later() -> &'static Regex {
             | name\s+\S+\s+\S+\s+description\s
             | set\s+(?:description|comments?)\s+(?:"(?:[^"\\]|\\.)*"|\S+)\s*$
             | (?:(?:ipv6\s+)?access-list\s+\S+\s+)?(?:(?:sequence\s+)?\d+\s+)?remark\s
-            | set\s(?P<before>[^"']*)\s(?:description|comment)\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
+            | (?:nv\s+)?set\s(?P<before>[^"']*)\s(?:description|comment)\s+(?:"[^"]*"|'[^']*'|\S+)\s*$
             )"#,
         )
         .expect("a valid pattern")
@@ -788,6 +935,20 @@ fn settings() -> &'static Regex {
             | \bauth\s+\S+\s+() auth-pass\s
             | \bpriv\s+\S+\s+() priv-pass\s
             | ^\s*aaa-server\s+\S+\s+(?:\([^)]*\)\s+)?host\s+\S+\s+() timeout\s+\d+\s*$
+            | \bmd5-password\s+(?:plain|cipher)\s+() \S+\s+\S
+            | ^\s*(?:(?:local-user|super|peer|ppp)\b.*?\s(?:password|key)
+                |set\s+authentication(?:\s+password)?|pre-shared-key)
+                (?:\s+level\s+\d+)?\s+() simple\s+\S+\s*$
+            | \bsecurity\s+wpa\S*\s+psk\s+() pass-phrase\s
+            | \bsnmp-agent\s+community\s+() (?:read|write)\s
+            | \bsnmpv3\s+community\s+() index\s
+            | \bprompt-secret\s+() \S
+            | password\s+() plaintext-password\s
+            | \bauthentication\s+psk\s+() \S+\s+(?:id|secret)\s
+            | \bopenvpn\s+shared-secret\s+() \S+\s+(?:key|version)\s
+            | \bpublic-keys\s+\S+\s+key\s+() \S
+            | \bparameters\s+ip\s+key\s+() \S
+            | \bauthorized-key\s+\S+\s+key\s+() \S
             | \bpassphrase\s+() (?:lifetime|warntime|gracetime)\s",
         )
         .expect("a valid pattern")
@@ -921,7 +1082,7 @@ fn is_a_setting_s_value(text: &str, captures: &Captures, next: &str) -> bool {
 fn may_name_a_chain() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
-        Regex::new(r"(?i)\bauthentication\s|\bldp\s+(?:vrf\s+\S+\s+)?password\s")
+        Regex::new(r"(?i)\bauthentication(?:-mode)?\s|\bldp\s+(?:vrf\s+\S+\s+)?password\s")
             .expect("a valid pattern")
     })
 }

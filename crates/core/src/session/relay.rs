@@ -123,6 +123,8 @@ impl Reported {
             | SessionEvent::Prompt(_)
             | SessionEvent::HostKey(_)
             | SessionEvent::AgentForwarding(_)
+            | SessionEvent::X11Forwarding(_)
+            | SessionEvent::X11(_)
             | SessionEvent::RemoteForward(_)
             | SessionEvent::Forwards(_)
             | SessionEvent::Transfer(_)

@@ -14,7 +14,7 @@ use super::job_records::lines_with;
 use super::support::{TestSshServer, PASSWORD, USERNAME};
 
 /// The next event of `kind`, whatever comes before it.
-fn event(events: &Receiver<InvokeResponseBody>, kind: &str) -> Value {
+pub(super) fn event(events: &Receiver<InvokeResponseBody>, kind: &str) -> Value {
     loop {
         let body = events
             .recv_timeout(SESSION_WAIT)
@@ -31,7 +31,7 @@ fn event(events: &Receiver<InvokeResponseBody>, kind: &str) -> Value {
 }
 
 /// Trusts the device's key; whether the listing says the login is kept.
-fn listed(app: &TestApp, id: &Value, events: &Receiver<InvokeResponseBody>) -> Value {
+pub(super) fn listed(app: &TestApp, id: &Value, events: &Receiver<InvokeResponseBody>) -> Value {
     let key = event(events, "hostKey");
     app.call(
         "files_decide_host_key",

@@ -34,6 +34,7 @@ use super::shared_jumps::{
     FullHop, Heard, Identity, JumpAccess, Lease, LoggedIn, SharedJumpUse, Turn, Way,
 };
 use super::unclaimed::Unclaimed;
+use super::x11;
 use super::PASSPHRASE_ATTEMPTS;
 use super::{
     agent, passphrase, security_key, AgentError, AntiIdle, CloseReason, Command, ConnectStage,
@@ -74,12 +75,8 @@ pub(super) struct Client {
     /// The agent the server may reach back to, when the session forwards
     /// one; without one, the server's agent channels are refused.
     forward_agent: Option<ForwardedAgent>,
-    /// The remote port forwards (#126) of the terminal session, or of the
-    /// connection without one, this is the device's connection of: the only
-    /// `forwarded-tcpip` channels its server may open are for one of those
-    /// it requested. `None` (a jump host, a file connection): every such
-    /// channel is refused.
-    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    /// What else its server may open channels for.
+    opens: ServerOpens,
     /// The certificate authorities trusted for this host (`@cert-authority`
     /// lines of the known hosts): host certificates are asked for only when
     /// there is one.
@@ -87,6 +84,21 @@ pub(super) struct Client {
     /// The keys revoked for this host (`@revoked` lines of the known
     /// hosts): refused outright, never asked about.
     revoked: Vec<PublicKey>,
+}
+
+/// What a server may open channels for, beside the forwarded agent. By
+/// default (a jump host, a file connection) nothing: every such channel is
+/// refused.
+#[derive(Clone, Default)]
+pub(super) struct ServerOpens {
+    /// The remote port forwards (#126) of the terminal session, or of the
+    /// connection without one, this is the device's connection of: the only
+    /// `forwarded-tcpip` channels its server may open are for one of those
+    /// it requested.
+    pub(super) remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    /// The X11 forwarding (#687) of the terminal session this is the
+    /// device's connection of.
+    pub(super) x11: Option<Arc<x11::Access>>,
 }
 
 /// Who opens a connection: whom its host key is asked about, and who is
@@ -331,6 +343,13 @@ impl From<russh::Error> for ClientError {
     }
 }
 
+/// Refuses a channel that nobody here asked for.
+async fn refuse(reply: client::ChannelOpenHandle) {
+    reply
+        .reject(ChannelOpenFailure::AdministrativelyProhibited)
+        .await;
+}
+
 impl client::Handler for Client {
     type Error = ClientError;
 
@@ -378,6 +397,7 @@ impl client::Handler for Client {
     ) -> Result<(), Self::Error> {
         let forwarded = forward::Forwarded { channel, reply };
         let refused = match self
+            .opens
             .remote_forwards
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
@@ -388,6 +408,72 @@ impl client::Handler for Client {
         if let Some((refused, reason)) = refused {
             refused.reply.reject(reason).await;
         }
+        Ok(())
+    }
+
+    /// A program on the device wants the X server: carried if this session
+    /// forwards X11 (#687), refused otherwise.
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        match &self.opens.x11 {
+            Some(x11) => x11.take(channel, reply).await,
+            None => refuse(reply).await,
+        }
+        Ok(())
+    }
+
+    // The channels below are for a client to open, never for a server.
+    // Without these, russh would take them, and what they send with them.
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await;
+        Ok(())
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await;
+        Ok(())
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: Channel<client::Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await;
         Ok(())
     }
 
@@ -648,14 +734,17 @@ pub(super) async fn run(
         drop(opening_tx);
     }
     let opened = {
-        let remote_forwards = Arc::downgrade(&link.forwards);
+        let opens = ServerOpens {
+            remote_forwards: Some(Arc::downgrade(&link.forwards)),
+            x11: link.x11.clone(),
+        };
         let opening_shell = open_shell(
             &target,
             known_hosts,
             asker,
             requested_size,
             &mut prompter,
-            remote_forwards,
+            opens,
         );
         tokio::pin!(opening_shell);
         loop {
@@ -701,13 +790,18 @@ pub(super) async fn run(
         timeout: target.connect_timeout,
     };
     link.start_forwards(device).await;
+    let x11 = link.x11.clone();
     let ended = pump(
         link,
         opened,
         requested_size,
         Some(connection.as_ref()),
         target.terminal_type,
-        target.agent_forwarding,
+        Asks {
+            agent: target.agent_forwarding,
+            x11: x11.as_deref(),
+            timeout: target.connect_timeout,
+        },
         target.anti_idle.as_ref(),
     )
     .await;
@@ -751,6 +845,23 @@ pub(super) struct DeviceConnection {
 }
 
 impl DeviceConnection {
+    /// A session channel. One opened once nobody waits for it, after the
+    /// connect timeout or because this was dropped, is closed
+    /// ([`Unclaimed`]).
+    pub(super) async fn session(&self) -> Result<Unclaimed, russh::ChannelOpenFailure> {
+        let connection = self.connection.clone();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opened = connection.channel_open_session().await;
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        match tokio::time::timeout(self.timeout, answered).await {
+            Ok(Ok(Ok(channel))) => Ok(channel),
+            Ok(Ok(Err(russh::Error::ChannelOpenFailure(reason)))) => Err(reason),
+            _ => Err(russh::ChannelOpenFailure::ConnectFailed),
+        }
+    }
+
     /// The device's connect timeout.
     pub(super) fn timeout(&self) -> Duration {
         self.timeout
@@ -875,12 +986,12 @@ impl DeviceConnection {
 
 /// Runs a second channel over `link`: asks the session it is on (through
 /// `parent`, its commands) for another shell, then carries it until it
-/// ends. Closing it closes only the channel. `forward_agent`: whether the
-/// channel asks for the agent, if that connection forwards it (a
-/// duplicated terminal does; a job's channel never does).
+/// ends. Closing it closes only the channel. `asks`: what the channel asks
+/// for beside the shell, if that connection forwards it (a duplicated
+/// terminal does; a job's channel never does).
 pub(super) async fn run_channel(
     parent: Option<mpsc::UnboundedSender<Command>>,
-    forward_agent: bool,
+    asks: ShellAsks,
     link: &mut Link,
 ) -> CloseReason {
     let not_open = || {
@@ -894,7 +1005,7 @@ pub(super) async fn run_channel(
         parent
             .send(Command::OpenChannel {
                 size: requested_size,
-                forward_agent,
+                asks,
                 reply,
             })
             .is_ok()
@@ -930,7 +1041,7 @@ pub(super) async fn run_channel(
         requested_size,
         None,
         TerminalType::default(),
-        false,
+        Asks::default(),
         None,
     )
     .await
@@ -977,7 +1088,7 @@ async fn pump(
     requested_size: TerminalSize,
     connection: Option<&Handle<Client>>,
     terminal_type: TerminalType,
-    forward_agent: bool,
+    forwards: Asks<'_>,
     anti_idle: Option<&AntiIdle>,
 ) -> Ended {
     let OpenedChannel {
@@ -1003,7 +1114,7 @@ async fn pump(
     let mut sending: Option<Sending<'_>> = None;
     // Second channels asked for, opened one at a time, each answering its
     // asker when done.
-    let mut asked: VecDeque<(TerminalSize, bool, ChannelReply)> = VecDeque::new();
+    let mut asked: VecDeque<(TerminalSize, ShellAsks, ChannelReply)> = VecDeque::new();
     let mut opening: Option<Opening<'_>> = None;
     let mut exit_status = None;
     let flow = link.flow();
@@ -1045,14 +1156,17 @@ async fn pump(
             }
         }
         if opening.is_none() {
-            if let (Some(connection), Some((size, agent, reply))) = (connection, asked.pop_front())
-            {
+            if let (Some(connection), Some((size, asks, reply))) = (connection, asked.pop_front()) {
                 // Only a channel that asks for it, on a connection that
-                // forwards the agent.
-                let agent = agent && forward_agent;
+                // forwards it.
+                let asks = Asks {
+                    agent: asks.agent && forwards.agent,
+                    x11: forwards.x11.filter(|_| asks.x11),
+                    timeout: forwards.timeout,
+                };
                 opening = Some(Box::pin(async move {
-                    let _ = reply
-                        .send(start_second_shell(connection, size, terminal_type, agent).await);
+                    let _ =
+                        reply.send(start_second_shell(connection, size, terminal_type, asks).await);
                 }));
             }
         }
@@ -1104,11 +1218,11 @@ async fn pump(
                 // says so).
                 Command::OpenChannel {
                     size,
-                    forward_agent: agent,
+                    asks,
                     reply,
                 } => {
                     if connection.is_some() {
-                        asked.push_back((size, agent, reply));
+                        asked.push_back((size, asks, reply));
                     }
                 }
                 // Logged in already: nothing asked for these.
@@ -1116,6 +1230,7 @@ async fn pump(
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::X11Forwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break => {}
                 about_files @ (Command::Transfer { .. }
@@ -2382,9 +2497,8 @@ struct Hop<'a> {
     followed: Option<Followed>,
     /// The agent the device may use, when the session forwards one.
     forward_agent: Option<SshAgent>,
-    /// The connection's forwards, whose remote ones the device may open
-    /// channels for (#126).
-    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    /// What the device may open channels for.
+    opens: ServerOpens,
     /// The proxy this computer's TCP connection to the hop goes through
     /// (#127): only ever the first hop's.
     proxy: Option<&'a super::Proxy>,
@@ -2427,7 +2541,7 @@ async fn connect_device(
     asker: HostKeyAsker,
     prompter: &mut Prompter,
     followed: Option<Followed>,
-    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    opens: ServerOpens,
 ) -> Result<Device, OpenError> {
     let asker = Arc::new(Mutex::new(asker));
     loop {
@@ -2437,7 +2551,7 @@ async fn connect_device(
             &asker,
             prompter,
             followed.clone(),
-            remote_forwards.clone(),
+            opens.clone(),
         )
         .await;
         if connected.is_ok() || !(prompter.jumps.try_again() || prompter.connect_again()) {
@@ -2453,7 +2567,7 @@ async fn connect_device_once(
     asker: &SharedAsker,
     prompter: &mut Prompter,
     followed: Option<Followed>,
-    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    opens: ServerOpens,
 ) -> Result<Device, OpenError> {
     // Not even its jump hosts are logged in to for a password that is not to
     // go (#488).
@@ -2496,7 +2610,7 @@ async fn connect_device_once(
             .then(|| forwarded_agent(target))
             .flatten(),
         followed,
-        remote_forwards,
+        opens,
         // Through the proxy only when no jump host comes first.
         proxy: target
             .proxy
@@ -2648,8 +2762,9 @@ async fn open_shell(
     asker: HostKeyAsker,
     size: TerminalSize,
     prompter: &mut Prompter,
-    remote_forwards: std::sync::Weak<forward::Forwards>,
+    opens: ServerOpens,
 ) -> Result<Shell, OpenError> {
+    let x11 = opens.x11.clone();
     let Device {
         connection,
         jumps,
@@ -2658,15 +2773,7 @@ async fn open_shell(
         cut,
         address,
         ..
-    } = connect_device(
-        target,
-        known_hosts,
-        asker,
-        prompter,
-        None,
-        Some(remote_forwards),
-    )
-    .await?;
+    } = connect_device(target, known_hosts, asker, prompter, None, opens).await?;
 
     let progress = Progress::new(Step::At(ConnectStage::Channel));
     let started = within(
@@ -2677,7 +2784,11 @@ async fn open_shell(
             &connection,
             size,
             target.terminal_type,
-            target.agent_forwarding,
+            Asks {
+                agent: target.agent_forwarding,
+                x11: x11.as_deref(),
+                timeout: target.connect_timeout,
+            },
             &progress,
         ),
     )
@@ -2784,7 +2895,7 @@ async fn connect_jumps_once(
             keepalive_max: KEEPALIVES_UNANSWERED,
             followed: None,
             forward_agent: None,
-            remote_forwards: None,
+            opens: ServerOpens::default(),
             proxy: proxy.filter(|_| index == 0),
         };
         prompter.jump_host = Some(jump.name.clone());
@@ -3017,7 +3128,7 @@ async fn start_shell(
     connection: &Handle<Client>,
     size: TerminalSize,
     terminal_type: TerminalType,
-    forward_agent: bool,
+    asks: Asks<'_>,
     progress: &Progress,
 ) -> Result<(Channel<client::Msg>, Vec<u8>), OpenError> {
     let channel = connection
@@ -3029,7 +3140,7 @@ async fn start_shell(
             error => protocol(error),
         })?;
     progress.set(Step::At(ConnectStage::Shell));
-    shell_on(channel, size, terminal_type, forward_agent)
+    shell_on(channel, size, terminal_type, asks)
         .await
         .map_err(|refusal| match refusal {
             ShellRefusal::Refused(reason) => OpenError::Protocol(reason),
@@ -3044,7 +3155,7 @@ async fn start_second_shell(
     connection: &Handle<Client>,
     size: TerminalSize,
     terminal_type: TerminalType,
-    forward_agent: bool,
+    asks: Asks<'_>,
 ) -> Result<OpenedChannel, OpenError> {
     let channel = match connection.channel_open_session().await {
         Ok(channel) => channel,
@@ -3055,7 +3166,7 @@ async fn start_second_shell(
         }
         Err(error) => return Err(protocol(error)),
     };
-    match shell_on(channel, size, terminal_type, forward_agent).await {
+    match shell_on(channel, size, terminal_type, asks).await {
         Ok((channel, early_output)) => Ok(OpenedChannel {
             channel,
             early_output,
@@ -3075,13 +3186,32 @@ enum ShellRefusal {
     Failed(OpenError),
 }
 
+/// What a second channel asks for beside its shell, where its connection
+/// forwards it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ShellAsks {
+    pub(super) agent: bool,
+    pub(super) x11: bool,
+}
+
+/// What a shell's channel asks for beside the shell.
+#[derive(Clone, Copy, Default)]
+struct Asks<'a> {
+    /// To forward the SSH agent.
+    agent: bool,
+    /// To forward X11, with this.
+    x11: Option<&'a x11::Access>,
+    /// How long the shell may take to start.
+    timeout: Duration,
+}
+
 /// Asks for a pty and a shell on `channel` and waits for the server to
 /// confirm the shell, keeping anything it prints in the meantime.
 async fn shell_on(
     mut channel: Channel<client::Msg>,
     size: TerminalSize,
     terminal_type: TerminalType,
-    forward_agent: bool,
+    asks: Asks<'_>,
 ) -> Result<(Channel<client::Msg>, Vec<u8>), ShellRefusal> {
     let failed = |error| ShellRefusal::Failed(protocol(error));
     channel
@@ -3096,17 +3226,66 @@ async fn shell_on(
         )
         .await
         .map_err(failed)?;
-    if forward_agent {
+    if asks.agent {
         // No reply asked: a server that does not forward agents says
         // nothing, and the shell starts all the same (as with OpenSSH).
         channel.agent_forward(false).await.map_err(failed)?;
     }
+    // Asked for with an answer, so that the user learns of a no. Devices
+    // answer in order: about X11 first, then about the shell.
+    let mut x11 = None;
+    if let Some((access, (protocol, cookie, screen))) = asks.x11.and_then(|x| Some((x, x.ask()?))) {
+        channel
+            .request_x11(true, false, protocol, cookie, screen)
+            .await
+            .map_err(failed)?;
+        x11 = Some(access);
+    }
     channel.request_shell(true).await.map_err(failed)?;
 
     let mut early_output = Vec::new();
+    // The answer about X11, until the one about the shell comes.
+    let mut first = None;
     loop {
-        match channel.wait().await {
-            Some(ChannelMsg::Success) => return Ok((channel, early_output)),
+        let message = match first {
+            None => channel.wait().await,
+            // Still only the no to X11, as far as can be told: the shell may
+            // take as long as any.
+            Some((_, None)) => channel.wait().await,
+            Some((yes, Some(by))) => match tokio::time::timeout_at(by, channel.wait()).await {
+                Ok(message) => message,
+                // One answer alone: the device passed over the X11 request,
+                // and it is about the shell.
+                Err(_) => {
+                    if let Some(access) = x11.take() {
+                        access.answered(x11::Answer::None);
+                    }
+                    Some(if yes {
+                        ChannelMsg::Success
+                    } else {
+                        ChannelMsg::Failure
+                    })
+                }
+            },
+        };
+        match message {
+            Some(answer @ (ChannelMsg::Success | ChannelMsg::Failure))
+                if x11.is_some() && first.is_none() =>
+            {
+                let yes = matches!(answer, ChannelMsg::Success);
+                let wait = x11::SECOND_ANSWER_WITHIN.min(asks.timeout / 2);
+                first = Some((yes, yes.then(|| tokio::time::Instant::now() + wait)));
+            }
+            Some(ChannelMsg::Success) => {
+                if let (Some(access), Some((yes, _))) = (x11, first) {
+                    access.answered(if yes {
+                        x11::Answer::Yes
+                    } else {
+                        x11::Answer::No
+                    });
+                }
+                return Ok((channel, early_output));
+            }
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                 // Kept whole until the shell is confirmed, so bounded (#98).
                 if early_output.len() + data.len() > super::MAX_OUTPUT_BEFORE_SHELL {
@@ -3455,7 +3634,7 @@ async fn log_in_with(
         followed: hop.followed.clone(),
         ended: Arc::clone(&ended),
         forward_agent: forward_agent.clone(),
-        remote_forwards: hop.remote_forwards.clone(),
+        opens: hop.opens.clone(),
         authorities,
         revoked,
     };
@@ -3942,7 +4121,7 @@ pub(super) async fn open_connection(
     known_hosts: KnownHosts,
     asker: HostKeyAsker,
     prompter: &mut Prompter,
-    remote_forwards: Option<std::sync::Weak<forward::Forwards>>,
+    opens: ServerOpens,
 ) -> Result<Connected, OpenError> {
     let (ended_tx, ended) = watch::channel(None);
     let channels_ended = ChannelsEnded::default();
@@ -3950,15 +4129,8 @@ pub(super) async fn open_connection(
         ended: ended_tx,
         channels_ended: channels_ended.clone(),
     };
-    let device = connect_device(
-        target,
-        known_hosts,
-        asker,
-        prompter,
-        Some(followed),
-        remote_forwards,
-    )
-    .await?;
+    let device =
+        connect_device(target, known_hosts, asker, prompter, Some(followed), opens).await?;
     Ok(Connected {
         connection: Arc::new(device.connection),
         jumps: device.jumps,

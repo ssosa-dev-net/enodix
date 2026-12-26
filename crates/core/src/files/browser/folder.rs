@@ -25,6 +25,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -162,6 +163,16 @@ struct PlannedFile {
     rel: String,
     local: PathBuf,
     remote: String,
+    /// None where the device did not say.
+    size: Option<u64>,
+    /// The device's word, for a download (`None` for an upload).
+    modified: Option<SystemTime>,
+}
+
+/// What a folder holds by its plan ([`FileBrowsers::plan_contents`]).
+pub(super) struct PlanContents {
+    pub(super) folders: Vec<String>,
+    pub(super) files: Vec<(String, Option<u64>, Option<SystemTime>)>,
 }
 
 pub(super) struct PlannedFolder {
@@ -226,14 +237,14 @@ impl Walk {
         Ok(())
     }
 
-    fn add_file(&mut self, file: PlannedFile, size: u64) -> Result<(), BrowseError> {
+    fn add_file(&mut self, file: PlannedFile) -> Result<(), BrowseError> {
         if self.files.len() >= FOLDER_MAX_FILES {
             return Err(bad_name(&format!(
                 "the folder holds more than {FOLDER_MAX_FILES} files: send it in parts"
             )));
         }
         // Sizes are the device's word: two of 2^63 bytes must not wrap (#349).
-        self.bytes = self.bytes.saturating_add(size);
+        self.bytes = self.bytes.saturating_add(file.size.unwrap_or(0));
         self.files.push(file);
         Ok(())
     }
@@ -329,14 +340,13 @@ fn walk_local(root: &Path, name: &str, remote: &str, flat: bool) -> Result<Walk,
                     subfolders.push((path, join_path(&remote, entry_name), shown, depth + 1));
                 }
             } else if kind.is_file() {
-                walk.add_file(
-                    PlannedFile {
-                        rel: shown,
-                        local: path,
-                        remote: join_path(&remote, entry_name),
-                    },
-                    metadata.len(),
-                )?;
+                walk.add_file(PlannedFile {
+                    rel: shown,
+                    local: path,
+                    remote: join_path(&remote, entry_name),
+                    size: Some(metadata.len()),
+                    modified: None,
+                })?;
             } else {
                 walk.skip(shown, "not a file or a folder");
             }
@@ -517,14 +527,13 @@ impl FileBrowsers {
                         })?;
                         subfolders.push((remote_path, path, shown, depth + 1));
                     }
-                    EntryKind::File => walk.add_file(
-                        PlannedFile {
-                            rel: shown,
-                            local: path,
-                            remote: remote_path,
-                        },
-                        entry.size.unwrap_or(0),
-                    )?,
+                    EntryKind::File => walk.add_file(PlannedFile {
+                        rel: shown,
+                        local: path,
+                        remote: remote_path,
+                        size: entry.size,
+                        modified: entry.modified,
+                    })?,
                 }
             }
             pending.extend(subfolders.into_iter().rev());
@@ -556,6 +565,52 @@ impl FileBrowsers {
             not_enough_space: None,
             note: None,
         }))
+    }
+
+    /// What the folder downloaded as `plan` holds, its folders first, each
+    /// before what is in it: the path in the folder with `/`, and for a file
+    /// its size and time on the device. Whatever `fits` says no to is taken out
+    /// of the plan, listed as skipped for `reason`, with all that is under it.
+    pub(super) fn plan_contents(
+        &self,
+        plan: PlanId,
+        fits: impl Fn(&str) -> bool,
+        reason: &str,
+    ) -> Option<PlanContents> {
+        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = plans.get_mut(&plan.0)?;
+        let mut left_out = Vec::new();
+        stored.folders.retain(|folder| {
+            let keep = fits(&folder.rel);
+            if !keep {
+                left_out.push(folder.rel.clone());
+            }
+            keep
+        });
+        stored.files.retain(|file| {
+            let keep = fits(&file.rel);
+            if !keep {
+                left_out.push(file.rel.clone());
+            }
+            keep
+        });
+        for path in left_out {
+            stored.skipped_count += 1;
+            if stored.skipped.len() < SHOWN_MAX {
+                stored.skipped.push(Skipped {
+                    path,
+                    reason: reason.to_owned(),
+                });
+            }
+        }
+        Some(PlanContents {
+            folders: stored.folders.iter().map(|each| each.rel.clone()).collect(),
+            files: stored
+                .files
+                .iter()
+                .map(|each| (each.rel.clone(), each.size, each.modified))
+                .collect(),
+        })
     }
 
     /// Drops a plan the user did not confirm.

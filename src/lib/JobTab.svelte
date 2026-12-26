@@ -15,6 +15,7 @@
     listScripts,
     MAX_PARALLEL,
     MAX_TIMEOUT_SECONDS,
+    foundText,
     gitOutcomeText,
     outcomeText,
     planJob,
@@ -45,7 +46,8 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
-  import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
+  import { draftTitle, jobDrafts, showPlan, started } from "./jobTabs.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
@@ -88,6 +90,10 @@
   const enriching = draft.kind === "enrich";
   /** Whether a Python process runs (a script, or filling in). */
   const usesPython = scripting || enriching;
+  /** Whether it asks the hosts for their neighbours (fixed too). */
+  const finding = draft.kind === "neighbours";
+  /** Whether there is nothing to choose before pre-flight. */
+  const fixed = backingUp || enriching || finding;
   /** Whether the job sends a file (fixed too). */
   const sending = draft.kind === "file";
   /** Whether it fetches a file from each host (fixed too). */
@@ -98,7 +104,7 @@
   const initialFile = initial?.step.kind === "sendFile" ? initial.step : null;
   const initialFetch = initial?.step.kind === "fetchFile" ? initial.step : null;
   let step = $state<Step>(
-    backingUp || enriching
+    fixed
       ? "preflight"
       : initial === null
         ? scripting
@@ -159,7 +165,7 @@
     listScripts()
       .then((found) => {
         scripts = found;
-        if (!scriptPath) scriptPath = found[0] ?? "";
+        if (!scriptPath) byItself(() => (scriptPath = found[0] ?? ""));
       })
       .catch((reason) => {
         scripts = [];
@@ -259,6 +265,32 @@
     live?.progress ?? {},
   );
 
+  /** What was chosen and typed for the job, to compare. */
+  const entered = () =>
+    JSON.stringify([
+      [filePath, destination, overwrite],
+      [fetchPath, fetchFolder, fetchOverwrite],
+      [scriptPath, snippet, carryOn],
+      // A value asked for is empty until it is typed.
+      Object.entries(answers).filter(([, value]) => value !== ""),
+      [parallel, quiet, longest],
+    ]);
+  /** What it was before the user changed anything. */
+  let enteredFirst = $state(untrack(entered));
+  const changed = $derived(live === null && entered() !== enteredFirst);
+  /** Runs what fills in something by itself: not the user's change. */
+  function byItself(fill: () => void) {
+    const before = changed;
+    fill();
+    if (!before) enteredFirst = entered();
+  }
+  closesWithWorkspace(
+    () =>
+      changed ? `what you entered for the job “${draftTitle(subject)}”` : null,
+    () => changed,
+    "tab",
+  );
+
   /** Closes the tab; a running job goes on (see the Jobs side view). */
   function close(quiet = false) {
     onclose(quiet);
@@ -296,6 +328,7 @@
   function jobStep(): JobStep {
     if (backingUp) return { kind: "configBackup" };
     if (enriching) return { kind: "enrich" };
+    if (finding) return { kind: "neighbours" };
     if (scripting) return { kind: "script", path: scriptPath };
     if (fetching) {
       return {
@@ -321,8 +354,8 @@
     };
   }
 
-  // A config backup has nothing to choose first: straight to pre-flight.
-  if ((backingUp || enriching) && initial === null) void preflight();
+  // Nothing to choose first: straight to pre-flight.
+  if (fixed && initial === null) void preflight();
 
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
@@ -338,7 +371,7 @@
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
       if (plan === null || parallel === plan.defaultParallel) {
-        parallel = planned.defaultParallel;
+        byItself(() => (parallel = planned.defaultParallel));
       }
       plan = planned;
       productionConfirmed = false;
@@ -448,7 +481,7 @@
     return "";
   }
 
-  /** The hosts a script's libraries may not reach, by name (#496). */
+  /** The hosts whose algorithms a script's libraries may lack, by name (#496). */
   const legacyHosts = $derived(
     (plan?.hosts ?? [])
       .filter((host) => host.legacyCrypto)
@@ -541,13 +574,15 @@
       ? `Back up configs of ${label}`
       : enriching
         ? `Fill in ${label} from devices`
-        : scripting
-          ? `Run a script for ${label}`
-          : sending
-            ? `Send a file to ${label}`
-            : fetching
-              ? `Fetch a file from ${label}`
-              : `Run a snippet on ${label}`}
+        : finding
+          ? `Find the neighbours of ${label}`
+          : scripting
+            ? `Run a script for ${label}`
+            : sending
+              ? `Send a file to ${label}`
+              : fetching
+                ? `Fetch a file from ${label}`
+                : `Run a snippet on ${label}`}
   </h2>
 
   {#if notAllowed && step !== "running"}
@@ -861,6 +896,14 @@
         report and choose what to fill in afterwards.
       </p>
     {/if}
+    {#if finding}
+      <p class="note" data-job-neighbours-note>
+        Each host logs in with its own credential profile and shows what it
+        heard over LLDP and CDP; nothing is configured on it. The answers go
+        into the neighbour list on this computer. No host is added to the
+        workspace: you choose from the list afterwards.
+      </p>
+    {/if}
     <p class="note" data-job-summary>
       {#if enriching}
         {plan.hosts.length === 1
@@ -909,17 +952,29 @@
           : `${legacyHosts.length} hosts have`} Legacy crypto on:
         <strong data-job-legacy-crypto-hosts
           >{visible(hostsBelowText(legacyHosts))}</strong
-        >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
-        over them) cannot reach a device that has only SHA-1 key exchanges or
-        <code>ssh-rsa</code> host keys.
+        >.
         {#if policyRule("legacy_crypto") === "forbidden"}
-          Your organisation does not allow those algorithms, so no other job
-          reaches it either.
+          The Python libraries cannot reach a device that has only SHA-1 key
+          exchanges or <code>ssh-rsa</code> host keys. Your organisation does not
+          allow those algorithms, so no other job reaches it either.
+        {:else if policyRule("script_tunnels") === "forbidden"}
+          The Python libraries cannot reach a device that has only SHA-1 key
+          exchanges or <code>ssh-rsa</code> host keys, and your organisation
+          does not allow the tunnels through which enodix would log in for them.
+          {#if enriching}
+            Such a device reports nothing here: fill in its fields by hand.
+          {:else}
+            A snippet job reaches it as a terminal does.
+          {/if}
         {:else if enriching}
-          Such a device reports nothing here: fill in its fields by hand.
+          The Python libraries lack the outdated algorithms such a device may
+          need, so enodix logs in to it for them, with its saved login. That
+          works for Cisco IOS, for NX-OS over SSH and for Arista EOS.
         {:else}
-          A snippet job reaches it as a terminal does, and so does a script that
-          types into a session you have open.
+          The Python libraries lack the outdated algorithms such a device may
+          need. With the enodix inventory for Nornir, enodix logs in to it for
+          the script, with its saved login. Any other script has to ask for that
+          (<code>legacy_login</code>).
         {/if}
       </p>
     {/if}
@@ -1003,7 +1058,7 @@
               class:production={host.environment === "production"}
             >
               <td class="outcome"
-                >{enriching
+                >{enriching || finding
                   ? "Asked"
                   : scripting
                     ? "In inventory"
@@ -1097,8 +1152,10 @@
                     {#each host.lines ?? [] as line, index (index)}
                       <li data-job-line-kind={line.kind}>
                         <code>{visible(line.text)}</code>
-                        {#if lineLabel(line.kind)}
-                          <span class="line-label">{lineLabel(line.kind)}</span>
+                        {#if lineLabel(line.kind, plan.step.kind)}
+                          <span class="line-label"
+                            >{lineLabel(line.kind, plan.step.kind)}</span
+                          >
                         {/if}
                       </li>
                     {/each}
@@ -1147,7 +1204,7 @@
           bind:checked={productionConfirmed}
         />
         <span>
-          {enriching
+          {enriching || finding
             ? "Ask"
             : scripting
               ? "Run the script for"
@@ -1235,7 +1292,7 @@
         </label>
       </div>
     {/if}
-    {#if !backingUp && !enriching}
+    {#if !fixed}
       <div class="save-row">
         <SaveJobForm
           {settings}
@@ -1246,7 +1303,7 @@
       </div>
     {/if}
     <div class="actions">
-      {#if !backingUp && !enriching}
+      {#if !fixed}
         <button type="button" onclick={() => (step = firstStep)}>Back</button>
       {/if}
       {#if refused}
@@ -1263,7 +1320,7 @@
         data-job="start"
         disabled={busy || !ready}
         onclick={start}
-        >{enriching
+        >{enriching || finding
           ? "Ask"
           : scripting
             ? "Run the script for"
@@ -1443,6 +1500,13 @@
                 data-version={outcome.version}>{outcomeText(outcome)}</span
               >
             {/if}
+            {#if live?.neighbours[host.id]}
+              <span
+                class="backup"
+                data-job-neighbours={live.neighbours[host.id].count}
+                >{visible(foundText(live.neighbours[host.id]))}</span
+              >
+            {/if}
             {#if filing && state.kind === "running" && progress[host.id]}
               {@const [done, total] = progress[host.id]}
               <span
@@ -1485,6 +1549,17 @@
           >Cancel job</button
         >
       {/if}
+      {#if finding && finished}
+        <button
+          type="button"
+          class="primary"
+          data-job="neighbours"
+          onclick={() => {
+            openView("neighbours");
+            close(true);
+          }}>Show the neighbours</button
+        >
+      {/if}
       {#if live !== null}
         {@const run = live.run}
         <button
@@ -1509,7 +1584,7 @@
       {/if}
       <button
         type="button"
-        class="primary"
+        class:primary={!(finding && finished)}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"

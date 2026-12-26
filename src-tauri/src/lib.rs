@@ -29,11 +29,11 @@ use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::ImportSetting;
-use enodix_core::job::results::RunStore;
+use enodix_core::job::results::{RunRecorder, RunStore};
 use enodix_core::job::{
-    self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
-    KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
-    LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
+    self, GuardAnswer, Job, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget,
+    KeptPlan, KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
+    LoginBackupOutcome, NeighbourSearch, NewLiveJob, PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -67,7 +67,8 @@ use enodix_core::session::{
     SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
     SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
     TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    TypedLogin, WhenConnected, X11Approvals, X11Decision, X11Display, X11Kind, X11Question,
+    SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -98,6 +99,7 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
 mod computer_lock;
+mod drag_out;
 // The shell's tests have no webview.
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
@@ -112,6 +114,8 @@ mod jumps;
 mod kept_layouts;
 mod layouts;
 mod logs;
+mod neighbours;
+mod nettools;
 mod page_watch;
 mod pages;
 mod paste_wait;
@@ -127,6 +131,7 @@ mod serve;
 mod session_windows;
 mod sftp;
 mod steps;
+mod tab_drag;
 #[cfg(test)]
 mod tests;
 mod tftp;
@@ -181,6 +186,9 @@ const CONFIG_SAVED_EVENT: &str = "config-saved";
 /// Told to every window when a session's port forwards change (#21): its
 /// header marker and the list of open forwards ask again.
 const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
+
+/// Sent when a session starts or stops forwarding X11 (#687).
+const X11_CHANGED_EVENT: &str = "x11-changed";
 /// Told to every window when the core changed a profile on its own, as a
 /// session saving a key's passphrase in it (#121): the Credentials view
 /// asks for the profiles again.
@@ -1376,6 +1384,7 @@ fn relocate<T>(
     if let Err(error) = shell.places.carry_hosts(workspace, &carried) {
         eprintln!("cannot carry where the moved hosts' logins went: {error}");
     }
+    neighbours::follow_moves(app, workspace, &moved.hosts);
     let records = app.state::<SessionRecords>();
     let carried = history::carry(
         workspace,
@@ -3667,8 +3676,7 @@ async fn job_start(
     plans: State<'_, JobPlans>,
     runs: State<'_, Runs>,
     configs: State<'_, Configs>,
-    jobs: State<'_, RunningJobs>,
-    live: State<'_, Arc<Live>>,
+    neighbours: State<'_, neighbours::Neighbours>,
     python: State<'_, Arc<python::PythonSetup>>,
     agent: State<'_, AgentRequests>,
     plan: PlanId,
@@ -3726,6 +3734,10 @@ async fn job_start(
     let mut options = JobOptions {
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
+        neighbours: Some(NeighbourSearch {
+            store: neighbours.0.clone(),
+            by_hand: true,
+        }),
         script,
         approvals: shell.approvals.clone(),
         // The lines the pre-flight showed: a plan that sends others is
@@ -3747,15 +3759,39 @@ async fn job_start(
     for host in &mut started.hosts {
         host.lines.clear();
     }
-    let mut job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
+    let job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
     // Started: the plan is used up (a refused start keeps it).
     plans.forget(plan);
     drop(plans);
     let plan = started;
+    Ok(follow_job(
+        &app,
+        job,
+        recorder,
+        root,
+        planned.target,
+        plan,
+        label,
+    ))
+}
+
+/// Follows `job`, which just started, to its end: keeps its run with
+/// `recorder` and tells the windows. `plan` is what it was started from, its
+/// hosts' lines left out.
+fn follow_job(
+    app: &AppHandle,
+    mut job: Job,
+    recorder: RunRecorder,
+    root: String,
+    target: JobTarget,
+    plan: JobPlan,
+    label: String,
+) -> StartedJob {
     // Running until its end is kept; closing the app ends it (#124).
-    let mut recorder = jobs.follow(job.canceller(), recorder);
+    let mut recorder = app.state::<RunningJobs>().follow(job.canceller(), recorder);
     let id = recorder.id();
     let run = recorder.run().to_string();
+    let live = Arc::clone(&app.state::<Arc<Live>>());
     let record = live
         .lock()
         .start(NewLiveJob {
@@ -3763,12 +3799,12 @@ async fn job_start(
             workspace: root,
             run: run.clone(),
             label,
-            target: planned.target,
+            target,
             plan,
         })
         .clone();
     let _ = app.emit(JOB_STARTED_EVENT, &record);
-    let live = Arc::clone(&live);
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut unkept = false;
         // The job keeps running whether or not a window listens.
@@ -3788,7 +3824,7 @@ async fn job_start(
         drop(recorder);
         delete_old_runs(&app);
     });
-    Ok(StartedJob { id, run })
+    StartedJob { id, run }
 }
 
 /// Cancels the running job `id`: its sessions close, unfinished hosts end
@@ -4093,6 +4129,7 @@ async fn session_open(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -4337,6 +4374,7 @@ async fn session_open(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -4511,6 +4549,8 @@ fn host_options(
         break_sequence: resolved.as_ref().and_then(|host| host.break_sequence()),
         // A host session asks the user first whatever this says.
         forward_agent_without_asking: false,
+        forward_x11_without_asking: false,
+        x11_display: X11Display::System,
         // A terminal opens the user's own forwards of the host, kept on
         // this computer (#126; the core reads and checks them).
         own_forwards: true,
@@ -4710,6 +4750,8 @@ struct Channels {
     host_key: Channel<HostKeyQuestion>,
     /// Whether to forward the SSH agent, asked before connecting.
     agent_forwarding: Channel<AgentForwardingQuestion>,
+    /// Whether to forward X11 (#687), asked before connecting.
+    x11_forwarding: Channel<X11Question>,
     /// Whether to open a remote forward (#126), asked before connecting.
     remote_forward: Channel<RemoteForwardQuestion>,
     algorithms: Channel<Vec<NegotiatedAlgorithms>>,
@@ -4755,6 +4797,13 @@ impl Consumer for Channels {
             SessionEvent::Prompt(prompt) => self.prompt.send(prompt),
             SessionEvent::HostKey(question) => self.host_key.send(question),
             SessionEvent::AgentForwarding(question) => self.agent_forwarding.send(question),
+            SessionEvent::X11Forwarding(question) => self.x11_forwarding.send(question),
+            // Read back with `session_x11`, by every terminal on the
+            // connection.
+            SessionEvent::X11(_) => {
+                let _ = self.app.emit(X11_CHANGED_EVENT, ());
+                Ok(())
+            }
             SessionEvent::RemoteForward(question) => self.remote_forward.send(question),
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
@@ -4916,6 +4965,7 @@ async fn session_reconnect(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -5017,6 +5067,7 @@ async fn session_reconnect(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -5051,6 +5102,7 @@ async fn session_duplicate(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -5074,6 +5126,7 @@ async fn session_duplicate(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -5192,6 +5245,12 @@ enum LayoutEdit {
         pane: PaneId,
         index: usize,
     },
+    /// Gives a tab dragged here from another window its place (#209).
+    PlaceArrived {
+        tab: TabId,
+        pane: PaneId,
+        index: usize,
+    },
     Split {
         pane: PaneId,
         direction: Split,
@@ -5260,6 +5319,7 @@ fn layout_reset(
     tabs: State<'_, Tabs>,
     files: State<'_, files::FileTabs>,
     port_forwards: State<'_, forwards::ForwardTabs>,
+    probes: State<'_, enodix_core::nettools::probe::Probes>,
     records: State<'_, SessionRecords>,
 ) -> Result<WindowView, String> {
     let window = calling_window(&window)?;
@@ -5274,6 +5334,8 @@ fn layout_reset(
     }
     // Nor a Port forwards tab (#126): their ports close.
     port_forwards.connections.close_all();
+    // Nor a Network tools tab (#685): its pings end.
+    probes.stop_all();
     // Nor a pre-flight whose jump hosts are being logged in to (#125).
     app.state::<jumps::JumpLogins>().give_up_all();
     let view = {
@@ -5356,6 +5418,11 @@ fn apply_layout_edit(
             windows.end_group();
             return Ok(None);
         }
+        LayoutEdit::PlaceArrived { tab, pane, index } => {
+            return windows
+                .place_arrived(window, tab, pane, index)
+                .map(|()| None)
+        }
         _ => {}
     }
     let mut layout = windows
@@ -5431,7 +5498,8 @@ fn apply_layout_edit(
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
         | LayoutEdit::LeaveMember { .. }
-        | LayoutEdit::EndGroup => unreachable!("group edits are applied above"),
+        | LayoutEdit::EndGroup
+        | LayoutEdit::PlaceArrived { .. } => unreachable!("applied above"),
     })
 }
 
@@ -5481,6 +5549,34 @@ fn session_decide_agent_forwarding(
 ) -> Result<(), String> {
     manager
         .decide_agent_forwarding_question(SessionId(id), question, decision)
+        .map_err(|error| error.to_string())
+}
+
+/// The same for forwarding X11 (#687).
+#[tauri::command]
+fn session_decide_x11_forwarding(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    question: QuestionId,
+    decision: X11Decision,
+) -> Result<(), String> {
+    manager
+        .decide_x11_forwarding_question(SessionId(id), question, decision)
+        .map_err(|error| error.to_string())
+}
+
+/// The kind of X11 forwarding session `id` has now, if any.
+#[tauri::command]
+fn session_x11(manager: State<'_, SessionManager>, id: u64) -> Option<X11Kind> {
+    manager.x11_forwarded(SessionId(id)).ok().flatten()
+}
+
+/// Closes the windows of session `id`'s programs, and shows no more of them
+/// until it connects again.
+#[tauri::command]
+fn session_x11_stop(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+    manager
+        .stop_x11(SessionId(id))
         .map_err(|error| error.to_string())
 }
 
@@ -7061,6 +7157,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .with_agent_approvals(
                     AgentApprovals::in_data_folder(&data_folder).with_record(actions.clone()),
                 )
+                // The hosts whose X11 is always forwarded, limited (#687).
+                .with_x11_approvals(
+                    X11Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
+                )
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
                 .with_remote_forward_approvals(
@@ -7138,6 +7238,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 });
             }
             app.manage(files::FileTabs {
+                handing: Default::default(),
                 browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch)
                     .with_record(actions.clone()),
                 known_hosts,
@@ -7174,6 +7275,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
             app.manage(Runs(runs));
+            app.manage(neighbours::Neighbours::in_folder(&local_folder));
             // Config backups likewise.
             // What the user approved of what a workspace sends out of
             // sight (#89): per user, never in a workspace.
@@ -7189,6 +7291,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(DataMove(settled));
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
+            app.manage(enodix_core::nettools::probe::Probes::default());
             app.manage(tftp::TftpServers::default());
             app.manage(sftp::SftpServers::default());
             app.manage(ftp::FtpServers::default());
@@ -7283,6 +7386,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 },
             )));
             schedules::check_at_start(app.handle().clone());
+            neighbours::refresh_in_time(app.handle().clone());
             app.manage(python::PythonSetup::new(
                 folders.clone(),
                 program_folder.clone(),
@@ -7356,6 +7460,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // windows' pages are asked whether they answer.
             session_windows::watch_main(&main);
             app.manage(session_windows::Answers::default());
+            app.manage(tab_drag::DraggedOver::default());
             session_windows::ask_pages(app.handle().clone());
             Ok(())
         })
@@ -7409,6 +7514,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             forwards::host_forwards_start,
             forwards::host_forwards_stop,
             forwards::host_forwards_close,
+            nettools::probe_host,
+            nettools::probe_start,
+            nettools::probe_stop,
+            nettools::subnet_describe,
+            nettools::subnet_split,
+            nettools::mac_look_up,
+            nettools::mac_list_date,
             jumps::shared_jumps_list,
             jumps::shared_jumps_in_use,
             jumps::shared_jumps_close,
@@ -7436,10 +7548,14 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_send_in_place,
             files::files_send_anyway,
             files::files_space,
+            files::files_list_by_command,
             files::files_edit_open,
             files::files_edit_save,
             files::files_resume_anyway,
             files::files_fetch,
+            drag_out::files_can_drag_out,
+            drag_out::files_drag_out,
+            drag_out::files_stop_drag_out,
             files::files_present,
             files::files_existing_locally,
             files::files_list_local,
@@ -7460,6 +7576,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             data_notices,
             runs_cleaned,
             enrich_preview,
+            neighbours::neighbours_list,
+            neighbours::neighbours_clear,
+            neighbours::neighbours_add_plan,
+            neighbours::neighbours_add,
             workspace_current,
             window_detach_run,
             window_detach_configs,
@@ -7477,6 +7597,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::session_window_take_back,
             session_windows::session_window_take_tab,
             session_windows::session_dock_all,
+            tab_drag::tab_drag_over,
+            tab_drag::tab_drag_left,
+            tab_drag::tab_drop,
             session_windows::session_windows_list,
             session_windows::snippet_target,
             session_windows::terminal_used,
@@ -7649,6 +7772,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_x11_forwarding,
+            session_x11,
+            session_x11_stop,
             session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,
@@ -7783,6 +7909,9 @@ fn end_with_the_app(app: &AppHandle) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
     }
+    // What Explorer has not read yet of files dragged out: a device's
+    // configurations do not stay.
+    app.state::<files::FileTabs>().browsers.remove_handed_out();
     // A rename moves logs, so before they are finished.
     app.state::<InOrder>().finish_with_the_app();
     // Last: what the devices still said while the rest ended is logged.

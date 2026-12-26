@@ -11,6 +11,7 @@ import {
   renameHostOrSay,
   setWorkspace,
 } from "./lib/inventory.svelte";
+import { addDraft } from "./lib/jobTabs.svelte";
 import type { Layout } from "./lib/layout";
 import { changePreferences, preferences } from "./lib/preferences.svelte";
 import {
@@ -151,6 +152,12 @@ async function openLayout() {
   await click('[data-palette-command="layout-open-Core"]');
 }
 
+function type(selector: string, value: string) {
+  const field = find<HTMLInputElement>(selector)!;
+  field.value = value;
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 const restores = () => shell.called("layout_restore").length;
 const text = (selector: string) =>
   find(selector)?.textContent?.replace(/\s+/g, " ").trim();
@@ -263,6 +270,79 @@ test.each([
     expect(find(field)).toBeNull();
   },
 );
+
+test("an import past its file is asked about, one on its file is not", async () => {
+  shell.answer("csv_import_read", () => ({
+    separator: "comma",
+    headers: ["name"],
+    rows: 1,
+    sample: [["r9"]],
+    suggested: [{ kind: "field", field: "name" }],
+  }));
+  await start({ view: "csv-import", subject: null });
+  const path = "[name=csv-file]";
+  await expect.poll(() => find(path), { timeout: 10_000 }).not.toBeNull();
+  type(path, "/tmp/hosts.csv");
+  await settled();
+  await openLayout();
+  expect(find("[data-confirm-layout]")).toBeNull();
+  expect(restores()).toBe(1);
+});
+
+test("a mapping made for a CSV file is asked about", async () => {
+  shell.answer("csv_import_read", () => ({
+    separator: "comma",
+    headers: ["name"],
+    rows: 1,
+    sample: [["r9"]],
+    suggested: [{ kind: "field", field: "name" }],
+  }));
+  await start({ view: "csv-import", subject: null });
+  const path = "[name=csv-file]";
+  await expect.poll(() => find(path), { timeout: 10_000 }).not.toBeNull();
+  type(path, "/tmp/hosts.csv");
+  await settled();
+  find<HTMLInputElement>(path)!.form!.requestSubmit();
+  await settled();
+  expect(find("[data-view=csv-import]")!.dataset.step).toBe("map");
+
+  await openLayout();
+  expect(text("[data-confirm-layout]")).toContain(
+    "What you chose for the import from CSV is not saved; opening the layout " +
+      "closes its tab and drops what you typed.",
+  );
+  await click("[data-layout-confirm=cancel]");
+  expect(restores()).toBe(0);
+  expect(find("[data-view=csv-import]")!.dataset.step).toBe("map");
+
+  await openLayout();
+  await click("[data-layout-confirm=open]");
+  expect(restores()).toBe(1);
+});
+
+test("a job filled in and not started is asked about", async () => {
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "file",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  await start({ view: "job", subject });
+  const path = "[data-view=job] [name=job-file]";
+  await expect.poll(() => find(path), { timeout: 10_000 }).not.toBeNull();
+  type(path, "/images/new.bin");
+  await settled();
+
+  await openLayout();
+  expect(text("[data-confirm-layout]")).toContain(
+    "What you entered for the job “Send file to lab” is not saved; opening " +
+      "the layout closes its tab and drops what you typed.",
+  );
+  await click("[data-layout-confirm=cancel]");
+  expect(restores()).toBe(0);
+  expect(find<HTMLInputElement>(path)!.value).toBe("/images/new.bin");
+});
 
 test("a layout that waits long says so until it opens", async () => {
   await start();
@@ -605,4 +685,55 @@ test("a closed tab leaves the keyboard where the user put it meanwhile", async (
   await settled();
   expect(document.activeElement).toBe(field);
   field.remove();
+});
+
+test("a view's tab dragged out of the main window stays, and says why", async () => {
+  Element.prototype.setPointerCapture = () => {};
+  await start({ view: "preferences", subject: null });
+  const tab = find("[role=tab][data-tab='1']")!;
+  const pointer = (type: string, clientX: number) =>
+    tab.dispatchEvent(
+      new MouseEvent(type, { clientX, clientY: 5, button: 0, bubbles: true }),
+    );
+  pointer("pointerdown", 10);
+  pointer("pointermove", innerWidth + 300);
+  await settled();
+  expect(shell.called("tab_drag_over")).toEqual([]);
+  pointer("pointerup", innerWidth + 300);
+  await settled();
+
+  expect(shell.called("tab_drop")).toEqual([]);
+  expect(inventory.editError).toBe(
+    "The tab did not move: Only a session's tab can go to another window.",
+  );
+});
+
+test("a session's tab dropped on the main window goes where it was dropped", async () => {
+  await start({ view: "preferences", subject: null });
+  document.elementFromPoint = () => find('[data-tab-bar="1"]');
+  const arrived = layout(2, [{ view: "preferences", subject: null }]);
+  const root = arrived.root as { tabs: number[]; active: number };
+  root.tabs.push(7);
+  root.active = 7;
+  arrived.kinds["7"] = { kind: "session" } as (typeof arrived.kinds)[string];
+  const session = {
+    tab: 7,
+    session: 107,
+    snapshot: "",
+    record: null,
+    layout: arrived,
+  };
+  await shell.emit("session-arrived", { ...session, at: { x: 0, y: 5 } });
+  await settled();
+
+  const placed = () =>
+    shell
+      .called("layout_edit")
+      .map(({ args }) => args.edit as { kind: string })
+      .filter(({ kind }) => kind === "placeArrived");
+  expect(placed()).toMatchObject([{ tab: 7, pane: 1 }]);
+  // Docked by its menu: where every docked tab goes.
+  await shell.emit("session-arrived", { ...session, at: null });
+  await settled();
+  expect(placed()).toHaveLength(1);
 });

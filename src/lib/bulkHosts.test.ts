@@ -176,6 +176,7 @@ describe("the menu of a selection of several hosts", () => {
       "fetch-file",
       "back-up",
       "enrich",
+      "neighbours",
       "edit-setting",
       "move",
       "delete",

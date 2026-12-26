@@ -206,6 +206,11 @@ fn a_restored_tab_holds_no_session_until_it_is_released() {
             Err(LayoutError::NotReleased(tab.tab)),
             "nothing connects by itself"
         );
+        // Nor does it leave its window when dragged out (#209).
+        assert_eq!(
+            windows.drop_of(WindowId::MAIN, tab.tab, None),
+            Err(LayoutError::NotReleased(tab.tab))
+        );
     }
     let every: Vec<_> = tabs.iter().map(|tab| tab.tab).collect();
     let released = windows

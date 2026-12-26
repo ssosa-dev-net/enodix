@@ -23,6 +23,9 @@
 //! back through the same engine ([`FileBrowsers::edit_open`],
 //! [`FileBrowsers::edit_save`]).
 //!
+//! IOS and IOS-XE have no SFTP to list a folder with: the browser reads what
+//! `dir` prints there ([`FileBrowsers::list_by_command`], [`DirAnswer`]).
+//!
 //! A file's permissions on the device are read and set over SFTP
 //! ([`FileBrowsers::permissions`], [`FileBrowsers::set_permissions`]); the
 //! browser's transfers keep the files' modification time
@@ -36,6 +39,7 @@
 //! what happened in the app's words.
 
 mod browser;
+pub(crate) mod dir_listing;
 mod failed_uploads;
 mod local;
 mod recorded;
@@ -57,12 +61,13 @@ pub use crate::session::connection::{
 pub use browser::{
     follow, join_path, parent_folder, resolve_path, sweep_edit_scratch, Added, BrowseError,
     BrowseSettings, BrowserEvent, BrowserId, EditError, EditFormat, EditOpened, FileBrowsers,
-    FileVersion, FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, LineEnding,
-    Listing, NotEnoughSpace, Permissions, PlanId, SaveOptions, SaveOutcome, Side, Skipped,
-    SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason, TextEncoding, TransferState,
-    EDIT_MAX_BYTES, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SCRATCH_KEPT, SHOWN_MAX,
-    VAULT_LOCKED_WHILE_LOGGING_IN,
+    FileVersion, FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, HandOut,
+    HandOutError, HandedOut, LineEnding, Listing, NotEnoughSpace, OfferedFile, Permissions, Piece,
+    PlanId, SaveOptions, SaveOutcome, Side, Skipped, SyncDelete, SyncItem, SyncMode, SyncPlan,
+    SyncReason, TextEncoding, TransferState, EDIT_MAX_BYTES, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS,
+    PIECE_NAME_MAX, SCRATCH_KEPT, SHOWN_MAX, VAULT_LOCKED_WHILE_LOGGING_IN,
 };
+pub use dir_listing::{DirAnswer, DirEntry, DirListing};
 pub use failed_uploads::Device;
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,

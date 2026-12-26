@@ -28,6 +28,7 @@ import {
   clickButton,
   closePreferences,
   closeTabOf,
+  connections,
   fail,
   menuEntries,
   mouseClick,
@@ -879,6 +880,69 @@ export async function screensOf080({
   await closeShown();
   await removeHost(agentHost);
   rmSync(agentFile, { force: true });
+
+  // ---- X11 forwarding (#687). Without an X server the session opens and says
+  // so; with one (a stand-in that lets every program in, at the display :0,
+  // where the app looks on Windows) it asks first, and Stop ends it.
+  const x11File = join(appData, "x11_forwarding.json");
+  rmSync(x11File, { force: true });
+  const x11Host = await labHost("x11-r1", "x11_forwarding: full\n");
+  const x11Marker = shown("[data-x11-forwarded=full]");
+  // The app looks for an X server there, also while none listens.
+  const X11_PORT = 6000;
+  connections.allow(X11_PORT);
+  await doubleClick(x11Host.row);
+  await connected();
+  await until("why X11 is not forwarded", async () =>
+    (await screen()).includes("X11 is not forwarded: no X server answers"),
+  );
+  if (await exists(x11Marker)) fail("X11 forwarded without an X server");
+  await closeShown();
+  const xServer = createTcpServer((socket) => {
+    socket.on("error", () => {});
+    socket.once("data", () =>
+      socket.write(Buffer.from([1, 0, 11, 0, 0, 0, 0, 0])),
+    );
+  });
+  await new Promise((resolve, reject) => {
+    xServer.once("error", reject);
+    xServer.listen(X11_PORT, "127.0.0.1", resolve);
+  });
+  try {
+    await doubleClick(x11Host.row);
+    await until("the X11 question", () =>
+      exists(
+        `${SHOWN_SESSION} [data-x11-question=full] [data-decision=withoutForwarding]:not(:disabled)`,
+      ),
+    );
+    if (await exists(`${SHOWN_SESSION} [data-decision=alwaysForward]`)) {
+      fail("full X11 forwarding can be allowed for good");
+    }
+    await reachable(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=forwardThisSession]`,
+    );
+    await screenshot("x11-question");
+    await mouseClick(
+      evaluate,
+      `${SHOWN_SESSION} [data-decision=forwardThisSession]`,
+    );
+    await connected();
+    await until("the X11 marker", () => exists(x11Marker));
+    await checkHeaderLine(evaluate, SHOWN_SESSION, ["[data-x11-forwarded]"]);
+    await screenshot("x11-forwarded");
+    await mouseClick(evaluate, `${SHOWN_SESSION} [data-x11-stop]`);
+    await until("the X11 marker gone", async () => !(await exists(x11Marker)));
+    if ((await status()) !== "Connected") fail("Stop ended the session");
+    if (existsSync(x11File)) fail("full X11 forwarding was written down");
+  } finally {
+    await new Promise((resolve) => xServer.close(resolve));
+  }
+  step(
+    "X11 forwarding said that no X server answers, asked first with one, and Stop ended it with the session still open",
+  );
+  await closeShown();
+  await removeHost(x11Host);
 
   // ---- A remote forward (#126): asked on this computer before the device
   // is asked to listen; once approved, a connection the device takes

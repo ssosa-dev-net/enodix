@@ -19,6 +19,7 @@ import FileSpreadsheet from "@lucide/svelte/icons/file-spreadsheet";
 import FolderOpen from "@lucide/svelte/icons/folder-open";
 import Highlighter from "@lucide/svelte/icons/highlighter";
 import ListChecks from "@lucide/svelte/icons/list-checks";
+import Network from "@lucide/svelte/icons/network";
 import Package from "@lucide/svelte/icons/package";
 import Settings from "@lucide/svelte/icons/settings";
 import SquarePen from "@lucide/svelte/icons/square-pen";
@@ -72,6 +73,8 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   highlights: { title: () => "Highlight rules", icon: Highlighter },
   /** The review of a "Fill in from devices" run (#73; subject: the run). */
   enrich: { title: () => "Fill in from devices", icon: ClipboardCheck },
+  /** What is on which port, as LLDP and CDP told (#684; one tab). */
+  neighbours: { title: () => "Neighbours", icon: Network },
   /** Setting up the app's Python environment (#73; one tab). */
   "python-setup": { title: () => "Python setup", icon: Package },
   /** A host's files over SFTP (#103; subject: the host; one per host,
@@ -82,6 +85,12 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   forwards: {
     title: (host) => `Forwards ${hostName(host)}`,
     icon: ArrowRightLeft,
+  },
+  /** Ping, traceroute and the calculators (#685; subject: the host they are
+   * for, null for none; one per host, main window only). */
+  tools: {
+    title: (host) => (host ? `Tools ${hostName(host)}` : "Network tools"),
+    icon: Network,
   },
   /** The host editor (#10): subject null follows the selected host;
    * a host's id keeps the tab on that host (pinned). */

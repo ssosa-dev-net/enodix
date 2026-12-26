@@ -54,6 +54,12 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Drag a name out of the tab** to download it where you let go: the
+  desktop, a folder's window or, on Windows, another program that takes
+  files. Dragging a ticked file takes every ticked file along, and a
+  folder's name takes the folder with everything in it, one folder at a
+  time. No file is fetched before you let go (on Windows a folder's list is
+  read as you drag it), and Esc gives the drag up. See [Dragging files out](#dragging-files-out).
 - **Edit** on a file opens it in a text editor in place of the listing
   (over SCP, where there is no listing, type the path in Fetch a file and
   press Edit). The editor opens text files up to 1 MiB and refuses a binary
@@ -246,8 +252,9 @@ hidden files included, each with its size, time and permissions.
   ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
   Only a device that offers OpenSSH's `statvfs` extension can say it; any
   other (a switch with SFTP that has no such extension) shows "Free space:
-  the device does not say". The app runs no command on a device to find
-  out, and never guesses.
+  the device does not say". The app runs no command of its own accord to find
+  out, and never guesses. On Cisco IOS and IOS-XE over SCP, **List files**
+  (below) shows the free space that `dir` prints.
 - An upload of a new file larger than the free space shown is not started:
   the row says how much is free and how large the file is, that nothing was
   written, and offers **Try anyway**. Leave the row as it is to cancel. A
@@ -282,6 +289,8 @@ falls back to SCP by itself. SCP can send one file and fetch one file; it
 cannot list a folder, rename or delete. So the tab shows a form in place
 of the listing, and says why:
 
+- **Files on the device** (Cisco IOS and IOS-XE only): see
+  [below](#listing-files-on-cisco-ios).
 - **Send a file**: a local file (chosen, or dropped on the tab) and the
   path on the device. The path starts as the platform's file folder
   (`flash:`) and gets the file's name once a file is chosen
@@ -302,6 +311,37 @@ the tab then says the vault is locked and offers **Unlock**, and it logs in
 again once the master password is typed. A login you typed in the tab is
 asked again. A profile with a [security key](credentials.md#security-keys)
 asks for a touch for each file.
+
+#### Listing files on Cisco IOS
+
+SCP cannot list a folder, so on a host whose platform is `ios` (IOS and
+IOS-XE) the tab can ask the device itself: **List files** runs `dir` on the
+folder in the box (`flash:` to begin with) and shows the names, sizes and
+dates and the free space. A folder opens with a click, and **Fetch** in a
+file's row fetches it into the local folder of the form.
+
+- **Only when you ask.** Nothing runs as the tab opens. Each list is one more
+  login, as a transfer is: it takes one of the device's lines for a moment,
+  shows up in AAA accounting, and a login that asks for a one-time code or a
+  touch asks again. The time over the list says how old it is.
+- **Nothing is changed on the device.** The list has no delete or rename: type
+  those in a terminal, where the device asks its own question.
+- **Never half read.** `dir` prints differently on some models and releases.
+  If any line of the answer is not one the app knows, its end is missing, or
+  it is longer than the app reads (256 KiB), the tab shows the device's own text instead of a list.
+- **Other file systems** are listed by their name: `nvram:`, `flash-2:` or
+  `flash2:` for a stack member, `stby-bootflash:` for a standby supervisor.
+- The folder goes into the command only if it begins with a file system of
+  the device and holds letters, digits and `/ . _ - + @ ~ ,`. A folder with
+  a space in its name cannot be opened. A name that stands for another
+  machine (`tftp:`, `ftp:`, `scp:` and the like) is refused.
+- An account that may not run `dir` gets the device's refusal, shown in its
+  own words.
+
+NX-OS does not need this: with `feature sftp-server` on, it offers SFTP and
+should get the usual file browser (not tried yet on a device).
+
+#### Paths over SCP
 
 SCP puts the path on a command line (`scp -t <path>`), which a device may
 hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows
@@ -489,6 +529,62 @@ direction, name, progress and speed.
   sent after it. A device may answer requests out of order: one answered
   late, but within that time, does not stall.
 - Finished transfers stay listed while the tab is open.
+
+### Dragging files out
+
+A file you drag out of the tab is a transfer like any other: it is one row
+below the listing, with its progress and **Cancel**, it is checked the same
+way, and a name this computer cannot have is refused. How it reaches the
+folder depends on the system.
+
+**On Windows** the app never learns which folder you chose: Explorer asks for
+the files, and the app hands them over.
+
+- The app downloads each file into a private folder of its own first and
+  hands it to Explorer once it is whole. Explorer's window shows its own
+  progress, which stands still while the device sends. A file that failed is
+  never handed over in part: Explorer says that it cannot read it.
+- Explorer asks about a file that is already there, in its own words, and
+  the file on your disk stays as it was until the new one is whole.
+- To stop, use **Cancel** in the Files tab, also while a folder is still being
+  read. Cancel in Explorer's window works
+  only once the file being fetched has ended.
+- The disk needs room for the files twice until Explorer has its copy; the
+  app's own copy is deleted right after, and one that a crash left behind
+  when the app starts next, once it is a day old.
+- Keep the app open until Explorer is done: closing it deletes that copy, and
+  the app asks before it closes only while it still downloads. A file that
+  failed cannot be resumed: drag it again.
+- A program takes the files only if it accepts them the way it accepts a
+  mail attachment dragged out of Outlook. One that takes only files already
+  on the disk shows the "not allowed" pointer: use Download.
+- Some programs stand still until they have the files (Explorer does not),
+  and the app's windows stand still with them. After 30 seconds the app stops
+  such a hand-over and says so: use Download for large files.
+- A path in a dragged folder longer than 259 characters is left out, and the
+  folder's row says so.
+
+**On Linux** the file manager tells the app the folder, and the app downloads
+into it as **Download** does, with the same questions about files that are
+already there and the same plan before a folder.
+
+| Desktop                                               | Dragging out                                   |
+| ----------------------------------------------------- | ---------------------------------------------- |
+| Xfce (Thunar), Cinnamon (Nemo), MATE (Caja), PCManFM  | Works on X11                                   |
+| KDE Plasma (Dolphin)                                  | Works                                          |
+| GNOME (Files)                                         | Not possible: use Download                     |
+| Xfce, Cinnamon or MATE on Wayland                     | Not offered: use Download                      |
+
+PCManFM gives a drag up when it passes over PCManFM's own side pane: come
+into its window from another side, or hide the pane.
+
+Names are dragged from the listing of a device with SFTP. The list that a
+Cisco device gives through `dir`, where there is only SCP, has a button to
+fetch a file instead.
+
+GNOME's file manager has no way to tell another program where files were
+dropped, and it reads what is dragged while the pointer only passes over it,
+which would start a download nobody asked for.
 
 ### Production hosts and existing files
 
@@ -679,7 +775,7 @@ file named for its own hash is not mistaken for it.
   its check is skipped.
 - A device that prints nothing for the platform's quiet time
   (`quiet_timeout`, 5 minutes unless set, since some devices print nothing until the hash is done) is Not verified, "the device did
-  not answer the check". An FRR login into `vtysh` answers `% Unknown
+  not answer the command". An FRR login into `vtysh` answers `% Unknown
   command`, which is Not verified too.
 - A Files tab reads the setting when it opens: after changing
   `verify_uploads` or a platform's command, open the tab again.
@@ -988,8 +1084,10 @@ Which device platforms and versions this was tried on is in the
 
 ## Limits
 
-- **SCP-only devices have no listing**, no rename and no delete. The app
-  runs no `dir` or other command on a device to make up for it.
+- **SCP-only devices have no rename and no delete**, and no listing but on
+  Cisco IOS and IOS-XE, where the app reads `dir` when you ask
+  ([Listing files on Cisco IOS](#listing-files-on-cisco-ios)). The dates in
+  that list are by the device's own clock.
 - **Over SCP some names cannot be used** (see "A device with SCP only"): a
   name with `'`, `\`, `!`, `" & | < > ^ %`, a control character, any
   character outside ASCII (`café.bin`, `设备.txt`) or a leading `-` is
@@ -1016,7 +1114,7 @@ Which device platforms and versions this was tried on is in the
 - **An IOS device with all its lines in use refuses the connection**
   before the login begins. The app says the device closed the connection
   and that its lines may all be in use.
-- **Not tried:** NX-OS and its `bootflash:`, the name of flash on
+- **Not tried:** `dir` on physical Catalyst switches and routers, NX-OS and its `bootflash:`, the name of flash on
   physical Catalyst switches, speeds on real hardware and a jump host that
   needs a typed login.
 - **Renaming onto an existing name fails** on every device tried, and is
@@ -1057,10 +1155,12 @@ Which device platforms and versions this was tried on is in the
   time before 1970 or after 2106 is not set. Typing up to three octal digits
   in Permissions keeps the setuid, setgid and sticky bits the device has;
   four digits set the whole mode.
-- **Free space is shown only where SFTP's `statvfs` extension answers.**
+- **Over SFTP, free space is shown only where `statvfs` answers.**
   Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
-  Junos were not tried; an SCP-only device cannot be asked at all) the tab
-  says the device does not say, and nothing checks an upload against it.
+  Junos were not tried) the tab says the device does not say, and nothing
+  checks an upload against it. On an SCP-only Cisco IOS or IOS-XE device,
+  **List files** shows what `dir` says is free, but no upload is checked
+  against that either.
   It is the figure for the folder shown, not the whole device: flash and
   bootflash are separate file systems. The check before an upload is only
   for a new file; a file that replaces another has its own check for the
@@ -1089,6 +1189,10 @@ Which device platforms and versions this was tried on is in the
   folder is opened. A whole folder goes with Upload folder and a folder's
   Download. Nothing is dragged between the panes, and only one folder of
   this computer is shown at a time.
+- **Dragging out works where the system allows it**: on Windows, and on Linux
+  with the file managers in [Dragging files out](#dragging-files-out), not on
+  GNOME. It takes files or one folder of the folder shown, and it needs the
+  listing, so there is none over SCP.
 - **The editor is for small text files**: up to 1 MiB, UTF-8 or UTF-16 with
   a BOM; a file in another encoding (Latin-1, for one) is refused rather
   than guessed. Over SCP the check for a change reads the file again, and

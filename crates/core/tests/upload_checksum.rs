@@ -24,7 +24,7 @@ use enodix_core::job::{
     UploadVerification,
 };
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
-use enodix_core::session::{AgentApprovals, HostKeyDecision, RemoteForwardApprovals};
+use enodix_core::session::{AgentApprovals, HostKeyDecision, RemoteForwardApprovals, X11Approvals};
 use enodix_core::workspace::{HostId, Workspace};
 use sha2::Digest;
 use support::checksum::{Answer, Format};
@@ -1029,7 +1029,7 @@ async fn a_device_that_stays_silent_is_not_verified_when_its_quiet_time_is_up() 
         TransferState::Done {
             verification: Verification::NotVerified { reason },
             ..
-        } => assert!(reason.contains("did not answer the check"), "{reason}"),
+        } => assert!(reason.contains("did not answer the command"), "{reason}"),
         other => panic!("expected not verified, got {other:?}"),
     }
     assert_eq!(fs::read(remote.path().join("a.bin")).unwrap(), BYTES);
@@ -1727,6 +1727,7 @@ async fn an_open_files_tab_runs_no_check_once_the_definition_is_taken_back() {
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept.take_back_all().taken, 1);

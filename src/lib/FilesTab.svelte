@@ -20,6 +20,12 @@
   // device's selection into the pane's folder; both ask what the tab's own
   // transfers ask.
   //
+  // A name pulled out of the window (#167) drags the file, the ticked files or
+  // the folder to the desktop or another program (`dragOut.ts`): where the
+  // system says which folder they were dropped in, that is a download into it
+  // like any other; on Windows the program asks for the files itself, and their
+  // transfers are listed here all the same.
+  //
   // Edit (#167) on a file opens it in a text editor in place of the panes
   // (`FileEditor`), and over SCP a path typed in the fetch form does; the
   // core reads and writes it through the transfer engine.
@@ -74,6 +80,15 @@
     setActiveTransfers,
     setUnsavedEdit,
   } from "./fileTransfers.svelte";
+  import {
+    canDragOut,
+    dragOut,
+    onPull,
+    stopDragOut,
+    type Dragged,
+    type DragNews,
+  } from "./dragOut";
+  import DirList from "./DirList.svelte";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import PermissionsDialog from "./PermissionsDialog.svelte";
@@ -132,6 +147,7 @@
     uploadFiles,
     type Added,
     type BrowserEvent,
+    type Dir,
     type FolderPlan,
     type FolderStarted,
     type SyncPlan,
@@ -188,6 +204,7 @@
         reason: string;
         hint: string | null;
         folder: string | null;
+        lists: boolean;
       }
     | { kind: "failed"; reason: string }
     | { kind: "lost"; reason: string };
@@ -314,6 +331,8 @@
     sample: { done: number; at: number } | null;
     /** Sent again with the overwrite in place allowed, or resumed. */
     retried?: boolean;
+    /** Dragged to another program, which puts it where it was dropped. */
+    handed?: boolean;
   }
 
   let transfers = $state<Row[]>([]);
@@ -323,6 +342,13 @@
   const early = new Map<number, TransferState>();
   /** The folder the last download went into. */
   let downloadFolder = $state<string | null>(null);
+  /** This desktop lets files be dragged out of the window (#167). */
+  let dragsOut = $state(false);
+  /** A name is being dragged out. */
+  let pulling = $state(false);
+  /** The press on a name became a drag: a click that still comes of it opens
+   * nothing. */
+  let pulled = false;
   /** Files are being dragged over this tab. */
   let dragging = $state(false);
   /** The local pane is shown beside the device's listing (#167), and the
@@ -339,6 +365,10 @@
   let filledRemote = "";
   let fetchRemote = $state("");
   let fetchInto = $state("");
+  let fetchIntoInput = $state<HTMLInputElement>();
+  /** The folder listed with `dir`, and what came of it (#689). */
+  let dirPath = $state("");
+  let dir = $state<Dir | null>(null);
 
   let unlistenDrops: (() => void) | null = null;
   let unlistenVault: (() => void) | null = null;
@@ -347,6 +377,9 @@
 
   onMount(() => {
     void start(null);
+    void canDragOut()
+      .then((can) => (dragsOut = can === true))
+      .catch(() => {});
     // The core drops the login typed here at a lock.
     void onVaultChanged((status) => {
       if (status !== "locked") return;
@@ -568,7 +601,11 @@
           reason: event.reason,
           hint: event.hint,
           folder: event.folder,
+          lists: event.lists,
         };
+        // What another connection listed may be out of date.
+        dir = null;
+        if (!dirPath) dirPath = event.folder ?? "flash:";
         void tick().then(() => giveToView(sendInput));
         break;
       case "failed":
@@ -881,13 +918,13 @@
   async function runStarted(
     label: string,
     total: number,
-    plan: number,
+    plan: number | null,
     kind: "folder" | "sync",
     start: (update: (each: TransferUpdate) => void) => Promise<FolderStarted>,
   ) {
     // One run at a time: its row is the one on screen.
     if (folderRunning(folderResult)) {
-      void discardFolderPlan(plan);
+      if (plan !== null) void discardFolderPlan(plan);
       return;
     }
     error = null;
@@ -940,22 +977,30 @@
     const folder = listing?.folder;
     if (id === null || folder === undefined) return;
     const into = await chooseFolder(`Download the folder ${entry.name} into`);
-    if (!into) return;
+    if (into) await downloadFolderInto(id, folder, entry.name, into);
+  }
+
+  async function downloadFolderInto(
+    id: number,
+    folder: string,
+    name: string,
+    into: string,
+  ) {
     downloadFolder = into;
     error = null;
     try {
-      askFolder(await planDownloadFolder(id, folder, entry.name, into));
+      askFolder(await planDownloadFolder(id, folder, name, into));
     } catch (reason) {
       error = String(reason);
     }
   }
 
   /** Lists transfers the core added, applying states that came first. */
-  function list(added: Added[]) {
+  function list(added: Added[], handed = false) {
     for (const each of added) {
       const state = early.get(each.id) ?? { kind: "waiting" };
       early.delete(each.id);
-      transfers.push({ added: each, state, speed: null, sample: null });
+      transfers.push({ added: each, state, speed: null, sample: null, handed });
       rowById.set(each.id, transfers[transfers.length - 1]);
     }
   }
@@ -1068,7 +1113,17 @@
       localOpen && localFolder
         ? localFolder
         : await chooseFolder(`Download ${filesText(names)} into`);
-    if (!into) return;
+    if (into) await downloadInto(id, folder, names, into);
+  }
+
+  /** Downloads `names` of `folder` into `into`, asking over local files of the
+   * same name. */
+  async function downloadInto(
+    id: number,
+    folder: string,
+    names: string[],
+    into: string,
+  ) {
     downloadFolder = into;
     error = null;
     let replaced: string[];
@@ -1247,6 +1302,159 @@
     });
   }
 
+  // ---- Files dragged out of the window ----
+
+  /** A press on the name of `entry`: a drag once the pointer pulls. */
+  function pressName(event: MouseEvent, entry: RemoteEntry) {
+    if (event.button !== 0) return;
+    pulled = false;
+    if (!canPull(entry)) return;
+    // No text is selected from here: the page sees no release after a drag, so
+    // it would go on selecting, and the next press on what is selected would
+    // drag that text instead.
+    event.preventDefault();
+    // What the press would have done besides.
+    (event.target as Element).closest("button")?.focus();
+    onPull(event, () => {
+      if (!canPull(entry)) return;
+      pulled = true;
+      void pull(entry);
+    });
+  }
+
+  const NOT_ASKED = "Not fetched: the program did not ask for the files";
+
+  const canPull = (entry: RemoteEntry) =>
+    dragsOut &&
+    !pulling &&
+    phase.kind === "connected" &&
+    (entry.kind === "file" ||
+      (entry.kind === "folder" && !folderRunning(folderResult)));
+
+  /** Stops a folder dragged out that has a row and no run yet. */
+  let stopPulled = $state<(() => void) | null>(null);
+
+  /** Drags `entry` out, with the other ticked files if it is one of them, and
+   * downloads into the folder it was dropped in. */
+  async function pull(entry: RemoteEntry) {
+    const id = browser;
+    const folder = listing?.folder;
+    if (id === null || folder === undefined) return;
+    const picked = selected.includes(entry.name)
+      ? files.filter((file) => selected.includes(file.name))
+      : [entry];
+    const what: Dragged =
+      entry.kind === "folder"
+        ? { kind: "folder", name: entry.name }
+        : {
+            kind: "files",
+            files: picked.map(({ name, size, modified }) => ({
+              name,
+              size,
+              modified,
+            })),
+          };
+    // A folder has its row from the drop on, while the device is still listing
+    // it: until its run is known, no other folder starts and closing asks.
+    let run: {
+      begin: (started: FolderStarted) => void;
+      fail: (reason: string) => void;
+    } | null = null;
+    let settled = false;
+    let unread = false;
+    // Its states may come before the news of its run.
+    const before: TransferUpdate[] = [];
+    let update = (each: TransferUpdate) => {
+      if (what.kind === "files") track(each);
+      else before.push(each);
+    };
+    const stop = () => void stopDragOut(id).catch(() => null);
+    const showRun = (label: string) => {
+      if (run || settled) return;
+      stopPulled = stop;
+      void runStarted(label, 0, null, "folder", (each) => {
+        update = each;
+        return new Promise((begin, fail) => (run = { begin, fail }));
+      });
+    };
+    const settle = () => {
+      settled = true;
+      // Not another drag's, which may still be waiting.
+      if (stopPulled === stop) stopPulled = null;
+    };
+    const failed = (reason: string) => {
+      if (run && !settled) run.fail(reason);
+      else error = reason;
+      settle();
+    };
+    const news = (news: DragNews) => {
+      switch (news.kind) {
+        case "files":
+          return list(news.added, true);
+        case "folder":
+          if (settled) {
+            // Said to have failed, just as its run began.
+            void cancelFolder(news.started.run);
+            void folderSummary(news.started.run).catch(() => null);
+            return;
+          }
+          showRun(news.name);
+          settle();
+          if (run) {
+            run.begin(news.started);
+            before.splice(0).forEach(update);
+          } else {
+            // Another folder began meanwhile, and the tab shows one.
+            void cancelFolder(news.started.run);
+            void folderSummary(news.started.run).catch(() => null);
+            error = `Not fetched: ${news.name}, because another folder is still on its way`;
+          }
+          return;
+        case "failed":
+          return failed(`Not fetched: ${news.reason}`);
+        case "unused":
+          // Before the drag's own end, it may be one let go over nothing.
+          if (settled) return;
+          if (run) failed(NOT_ASKED);
+          else unread = true;
+      }
+    };
+    pulling = true;
+    error = null;
+    try {
+      const end = await dragOut(id, folder, what, news, (each) => update(each));
+      if (end.kind === "handed" && what.kind === "folder") {
+        if (unread) failed(NOT_ASKED);
+        else showRun(what.name);
+      }
+      if (end.kind === "elsewhere")
+        error =
+          "Files can only be dropped in a folder of this computer. Use Download, then copy them there.";
+      if (end.kind !== "into" || browser !== id) return;
+      if (what.kind === "folder")
+        await downloadFolderInto(id, folder, what.name, end.folder);
+      else
+        await downloadInto(
+          id,
+          folder,
+          what.files.map((file) => file.name),
+          end.folder,
+        );
+    } catch (reason) {
+      error = String(reason);
+    } finally {
+      pulling = false;
+    }
+  }
+
+  /** Fetches a file of the device's `dir` list, into the local folder of
+   * the form; with none chosen yet, the form asks for it. */
+  function fetchListed(remote: string) {
+    fetchRemote = remote;
+    if (fetchInto.trim()) void fetchByPath();
+    else fetchIntoInput?.focus();
+  }
+
   // ---- Files dropped from Explorer ----
 
   type DragPayload =
@@ -1335,6 +1543,8 @@
   data-host={host}
   data-files-state={stateName}
   data-files-dragging={dragging || undefined}
+  data-files-drag-out={dragsOut || undefined}
+  data-files-pulling={pulling || undefined}
   data-environment={production ? "production" : undefined}
 >
   <header>
@@ -1636,20 +1846,23 @@
       {:else}
         <p data-files-folder-line>
           {result.kind === "sync" ? "Synchronise" : "Folder"}
-          {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
-          done, {result.failed} failed{result.skipped > 0
-            ? `, ${result.skipped} skipped`
-            : ""}, {folderLeft(result)} left)
+          {result.name}: {#if result.run === null && result.total === 0}reading
+            what is in it{:else}{folderEnded(result)} of {result.total} ended ({result.done}
+            done, {result.failed} failed{result.skipped > 0
+              ? `, ${result.skipped} skipped`
+              : ""}, {folderLeft(result)} left){/if}
         </p>
         <progress max={Math.max(1, result.total)} value={folderEnded(result)}
         ></progress>
         <button
           type="button"
           data-files-folder-action="cancel"
-          disabled={result.run === null}
+          disabled={result.run === null && !stopPulled}
           title="Stop this folder: files not begun never start"
-          onclick={() => result.run !== null && void cancelFolder(result.run)}
-          >Cancel folder</button
+          onclick={() =>
+            result.run === null
+              ? stopPulled?.()
+              : void cancelFolder(result.run)}>Cancel folder</button
         >
       {/if}
       {#if summary?.deletesHeld}
@@ -1719,8 +1932,9 @@
     <div class="scp" data-files-transfer-only>
       <div class="banner">
         <span
-          >This device cannot list its files; it can send and fetch a file by
-          its path.
+          >{phase.lists
+            ? "This device has no file browser of its own; it can send and fetch a file by its path, and list a folder when asked."
+            : "This device cannot list its files; it can send and fetch a file by its path."}
           <span class="muted" data-files-reason>({phase.reason})</span></span
         >
       </div>
@@ -1731,6 +1945,9 @@
         Permissions cannot be changed here: this device offers transfer only
         (SCP, no SFTP).
       </p>
+      {#if phase.lists}
+        <DirList {browser} bind:path={dirPath} bind:dir onfetch={fetchListed} />
+      {/if}
       <form
         class="scp-form"
         data-files-send
@@ -1806,6 +2023,7 @@
           <span class="row">
             <input
               name="files-fetch-local"
+              bind:this={fetchIntoInput}
               bind:value={fetchInto}
               autocomplete="off"
               spellcheck="false"
@@ -1901,7 +2119,12 @@
                       />
                     {/if}
                   </td>
-                  <td class="name">
+                  <td
+                    class="name"
+                    class:pulls={dragsOut &&
+                      (entry.kind === "file" || entry.kind === "folder")}
+                    onmousedown={(event) => pressName(event, entry)}
+                  >
                     {#if entry.kind === "folder" || entry.kind === "link"}
                       <button
                         class="link"
@@ -1910,7 +2133,10 @@
                           ? "A link: open what it points to"
                           : "Open this folder"}
                         disabled={busy || phase.kind !== "connected"}
-                        onclick={() => go(entry.name)}
+                        onclick={(event) => {
+                          // From the keyboard there is no press before it.
+                          if (!pulled || event.detail === 0) go(entry.name);
+                        }}
                       >
                         {#if entry.kind === "folder"}
                           <Folder size={14} aria-hidden="true" />
@@ -2013,8 +2239,10 @@
         </div>
         {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
           <p class="note hint">
-            Tick files to download them; drop files on the tab to upload them
-            here.
+            {dragsOut
+              ? "Tick files to download them, or drag a name to the desktop or a folder"
+              : "Tick files to download them"}; drop files on the tab to upload
+            them here.
           </p>
         {/if}
       </div>
@@ -2053,7 +2281,7 @@
                 class="transfer-name"
                 title={row.added.direction === "upload"
                   ? `${row.added.local} → ${row.added.remote}`
-                  : `${row.added.remote} → ${row.added.local}`}
+                  : `${row.added.remote} → ${row.handed ? "where it was dropped" : row.added.local}`}
                 >{row.added.name}{#if row.added.savedAs}<span
                     class="muted"
                     data-transfer-saved-as={row.added.savedAs}
@@ -2670,6 +2898,9 @@
     container: files-table / inline-size;
     /* Its sticky header stays under the forms over the tab. */
     isolation: isolate;
+    /* What scrolls into view (a click, Tab) stops below that header, not
+       under it. */
+    scroll-padding-top: var(--control-height);
   }
 
   table {
@@ -2730,6 +2961,15 @@
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Pulled, a name is dragged, not marked as text. */
+  .name.pulls {
+    user-select: none;
+  }
+
+  .name.pulls .plain {
+    cursor: grab;
   }
 
   button.link {

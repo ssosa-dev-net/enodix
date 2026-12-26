@@ -101,6 +101,9 @@ export interface Preferences {
   /** Days a job run is kept after its end (#510); 0: until it is deleted by
    * hand. */
   runKeepDays: number;
+  /** Hours after which the neighbour list is brought up to date by itself
+   * (#684); 0: never. It never changes the workspace. */
+  neighbourRefreshHours: number;
   /** The terminal's colour scheme (#24). */
   colorScheme: ColorScheme;
   /** What a terminal's bell does: nothing, mark a tab that is not shown, or
@@ -179,6 +182,7 @@ export const preferences = $state({
     configGitMaskSecrets: true,
     configExportMaskSecrets: false,
     runKeepDays: 0,
+    neighbourRefreshHours: 0,
     colorScheme: "default",
     bell: "mark",
     customColors: {},

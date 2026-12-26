@@ -32,6 +32,7 @@ pub(super) const CREDENTIAL_PROFILE: &str = "credential_profile";
 pub(super) const JUMP_HOST: &str = "jump_host";
 pub(super) const LEGACY_CRYPTO: &str = "legacy_crypto";
 pub(super) const AGENT_FORWARDING: &str = "agent_forwarding";
+pub(super) const X11_FORWARDING: &str = "x11_forwarding";
 pub(super) const ANSWER_LOGIN: &str = "answer_login";
 pub(super) const ENTER_ENABLE: &str = "enter_enable";
 pub(super) const CONNECT_TIMEOUT: &str = "connect_timeout";
@@ -192,6 +193,10 @@ pub struct Settings {
     /// Forward the SSH agent to the host (off unless set): see
     /// [`crate::session::SshTarget::agent_forwarding`].
     pub agent_forwarding: Option<bool>,
+    /// Show the windows of the host's programs on this computer's X server
+    /// (off unless set, #687): see
+    /// [`crate::session::SshTarget::x11_forwarding`].
+    pub x11_forwarding: Option<X11Forwarding>,
     /// Whether a telnet or serial session answers the device's own login
     /// questions from the credential profile (off unless set, #131): see
     /// `crate::session::LoginAnswers`.
@@ -508,6 +513,16 @@ choice!(
 );
 
 choice!(
+    /// What the host's programs may do to this computer's X server (#687):
+    /// nothing, what an untrusted program may, or all.
+    X11Forwarding {
+        Off = "off",
+        Limited = "limited",
+        Full = "full",
+    }
+);
+
+choice!(
     /// The terminal type a session announces to the device (SSH's pty
     /// request, telnet's terminal type). Some equipment draws its menus
     /// wrongly with the default.
@@ -688,6 +703,7 @@ pub struct EffectiveSettings {
     pub unusable_jump_host: Option<Origin>,
     pub legacy_crypto: Effective<bool>,
     pub agent_forwarding: Effective<bool>,
+    pub x11_forwarding: Effective<X11Forwarding>,
     /// Off by default (#131).
     pub answer_login: Effective<bool>,
     /// Off by default (#131).
@@ -941,6 +957,7 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         unusable_jump_host,
         legacy_crypto: or_default(nearest(levels, |s| s.legacy_crypto), false),
         agent_forwarding: or_default(nearest(levels, |s| s.agent_forwarding), false),
+        x11_forwarding: or_default(nearest(levels, |s| s.x11_forwarding), X11Forwarding::Off),
         answer_login: or_default(nearest(levels, |s| s.answer_login), false),
         enter_enable: or_default(nearest(levels, |s| s.enter_enable), false),
         connect_timeout: or_default(
@@ -1166,6 +1183,7 @@ fn read_each(document: &Mapping) -> ReadSettings {
         unusable_jump_host,
         legacy_crypto: usable(read_flag(document, LEGACY_CRYPTO), unusable),
         agent_forwarding: usable(read_flag(document, AGENT_FORWARDING), unusable),
+        x11_forwarding: usable(read_x11_forwarding(document), unusable),
         answer_login: usable(read_flag(document, ANSWER_LOGIN), unusable),
         enter_enable: usable(read_flag(document, ENTER_ENABLE), unusable),
         connect_timeout: usable(read_connect_timeout(document), unusable),
@@ -1279,6 +1297,20 @@ fn read_each(document: &Mapping) -> ReadSettings {
         unusable: errors,
         forwards: dropped,
     }
+}
+
+/// An `x11_forwarding` setting (#687); `false` is `off`, as some YAML
+/// readers turn an unquoted off into it.
+fn read_x11_forwarding(document: &Mapping) -> Result<Option<X11Forwarding>, String> {
+    if let Some(Value::Bool(false)) = document.get(X11_FORWARDING).map(plain) {
+        return Ok(Some(X11Forwarding::Off));
+    }
+    read_choice(
+        document,
+        X11_FORWARDING,
+        X11Forwarding::parse,
+        X11Forwarding::expected,
+    )
 }
 
 /// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML
@@ -2100,6 +2132,11 @@ pub(super) fn apply_settings(
         LOCAL_ECHO,
         text(current.local_echo.map(LocalEcho::as_str)),
         text(edit.local_echo.map(LocalEcho::as_str)),
+    );
+    update(
+        X11_FORWARDING,
+        text(current.x11_forwarding.map(X11Forwarding::as_str)),
+        text(edit.x11_forwarding.map(X11Forwarding::as_str)),
     );
     update(
         TERMINAL_TYPE,

@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 
 pub(super) mod edit;
 mod folder;
+mod hand_out;
 mod permissions;
 mod sync;
 pub use edit::{
@@ -44,9 +45,11 @@ pub use folder::{
     FolderFailure, FolderPlan, FolderRunId, FolderStarted, FolderSummary, PlanId, Skipped,
     FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SHOWN_MAX,
 };
+pub use hand_out::{HandOut, HandOutError, HandedOut, OfferedFile, Piece, PIECE_NAME_MAX};
 pub use permissions::Permissions;
 pub use sync::{Side, SyncDelete, SyncItem, SyncMode, SyncPlan, SyncReason};
 
+use super::dir_listing::{self, DirAnswer};
 use super::recorded::{Change, DeviceRecord};
 use super::sftp::{EntryKind, FileError, RemoteEntry, Sftp, Space, StartError};
 use super::transfer::{
@@ -54,16 +57,16 @@ use super::transfer::{
     ResumeError, ResumeOffer, SizeCheck, Status, Transfer, TransferError, TransferId,
     TransferWatch, Transfers, PARALLEL_DEFAULT,
 };
-use super::verify::{ChecksumMismatch, UploadCheck, Verification};
+use super::verify::{run_over, ChecksumMismatch, UploadCheck, Verification};
 use super::{Files, Protocol, Scp};
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
 use crate::logging::{ActionRecord, FileChangeKind};
-use crate::platform::PlatformDefinition;
+use crate::platform::{built_in_platform, PlatformDefinition};
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
 use crate::session::kept_login::KeptLogin;
 use crate::session::{
-    HostKeyDecision, HostKeyQuestion, HostSession, LockGate, LoginPrompt, QuestionId,
+    device_text, HostKeyDecision, HostKeyQuestion, HostSession, LockGate, LoginPrompt, QuestionId,
     ReconnectRefused, Reply, SessionTarget, SshTarget,
 };
 use crate::workspace::HostMove;
@@ -125,6 +128,9 @@ pub enum BrowserEvent {
         reason: String,
         hint: Option<String>,
         folder: Option<String>,
+        /// A folder can be read with the platform's `dir`, when the user
+        /// asks for it ([`FileBrowsers::list_by_command`], #689).
+        lists: bool,
         kept: bool,
     },
     /// It could not be opened (cancelled included): why. `kept`: the login
@@ -170,6 +176,23 @@ pub enum BrowseError {
     /// A folder the device says it has no room for (#165).
     #[error("the device has {free} bytes free and the folder is {needed} bytes: it may not fit. Nothing was sent")]
     NoRoom { free: u64, needed: u64 },
+    /// `dir` gave no answer to read (#689).
+    #[error("{folder} was not listed: {reason}")]
+    NotListed { folder: String, reason: String },
+}
+
+/// How long `dir` may take on the device, and how long the device may say
+/// nothing meanwhile (#689).
+const DIR_LIMIT: Duration = Duration::from_secs(120);
+const DIR_QUIET: Duration = Duration::from_secs(30);
+
+/// How much of an answer that was not understood the tab shows.
+const DIR_TEXT_MAX: usize = 64 * 1024;
+
+/// Whether hosts on `platform` answer `dir` as [`super::dir_listing`] reads
+/// it.
+fn has_dir(platform: Option<&PlatformDefinition>) -> bool {
+    platform.is_some_and(|platform| platform.name.eq_ignore_ascii_case("ios"))
 }
 
 enum Command {
@@ -272,6 +295,11 @@ struct Slot {
     asking: Arc<AtomicBool>,
     /// How the browser's uploads are checked on the device (#166).
     check: UploadCheck,
+    /// Its folders can be read with `dir` (#689).
+    dir: bool,
+    /// The browser is closed, though its slot may live on for a cancelled
+    /// transfer: a listing going on ends.
+    gone: tokio::sync::watch::Sender<bool>,
     /// Its transfers give the finished file its source's modification time
     /// (#167). On as it starts.
     keep_times: Arc<AtomicBool>,
@@ -587,6 +615,8 @@ pub struct FileBrowsers {
     /// Where the editor's scratch folders go (#359): the app's private
     /// data folder; the system's temporary folder when none was given.
     scratch: Option<PathBuf>,
+    /// The folders made there for files handed to other programs (#167).
+    stages: Mutex<Vec<PathBuf>>,
     /// Where what is changed on the devices is recorded (#616).
     record: ActionRecord,
 }
@@ -902,6 +932,8 @@ impl FileBrowsers {
                 open,
                 asking,
                 check: settings.check,
+                dir: has_dir(settings.platform),
+                gone: tokio::sync::watch::channel(false).0,
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
                 owner: None,
@@ -1659,6 +1691,65 @@ impl FileBrowsers {
         Ok(listing(&browser.sftp, &resolve_path(folder, path)).await?)
     }
 
+    /// Lists `path` (a file system or a folder of one, `flash:/images`) on a
+    /// device with no SFTP, from what its `dir` prints (#689): one more login,
+    /// as for a transfer, with its questions. Only where the browser said
+    /// `lists` ([`BrowserEvent::TransferOnly`]). An answer that is not
+    /// understood whole is given as it is, never half read.
+    pub async fn list_by_command(
+        &self,
+        id: BrowserId,
+        path: &str,
+    ) -> Result<DirAnswer, BrowseError> {
+        let (_, link) = self.link(id)?;
+        let gone = self
+            .slots()
+            .get(&id)
+            .filter(|slot| slot.dir)
+            .map(|slot| slot.gone.subscribe());
+        let (Protocol::Scp, Some(mut gone)) = (link.protocol(), gone) else {
+            return Err(FileError::TransferOnly {
+                action: "list a folder".into(),
+            }
+            .into());
+        };
+        let command = dir_listing::command(path).map_err(|reason| bad_name(&reason))?;
+        let refused = |reason: String| BrowseError::NotListed {
+            folder: path.trim().to_owned(),
+            reason,
+        };
+        // A closed tab takes its login with it: no line of the device is held
+        // for a list that nobody sees.
+        let output = tokio::select! {
+            biased;
+            _ = gone.wait_for(|gone| *gone) => return Err(BrowseError::NotConnected),
+            output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET) => output.map_err(refused)?,
+        };
+        if let Some(line) = dir_listing::refusal(&output.text) {
+            return Err(refused(device_text(line, 300, false)));
+        }
+        if output.text.trim().is_empty() {
+            return Err(refused("the device answered nothing".into()));
+        }
+        // The built-in definition's, never a workspace's: a pattern of its
+        // own could hide files from the list.
+        let ignored = built_in_platform("ios")
+            .and_then(|platform| platform.ignored_lines)
+            .and_then(|pattern| regex::Regex::new(pattern).ok());
+        let read = if output.cut {
+            Err("it is longer than the app reads".into())
+        } else {
+            dir_listing::parse(&output.text, ignored.as_ref())
+        };
+        Ok(match read {
+            Ok(listing) => DirAnswer::Listed { listing },
+            Err(reason) => DirAnswer::Unread {
+                reason,
+                text: plain_text(&output.text),
+            },
+        })
+    }
+
     /// Renames `from` in `folder` to `to` (never replacing anything), then
     /// lists `folder` again.
     pub async fn rename(
@@ -1717,6 +1808,7 @@ impl FileBrowsers {
 fn take(slots: &mut HashMap<BrowserId, Slot>, id: BrowserId) -> Option<Slot> {
     let slot = slots.remove(&id)?;
     slot.typed.let_go();
+    slot.gone.send_replace(true);
     Some(slot)
 }
 
@@ -1889,6 +1981,7 @@ async fn run(
                 reason,
                 hint,
                 folder: start,
+                lists: has_dir(platform.as_ref()),
                 kept: typed.is_kept(),
             });
             if locked_before {
@@ -2318,6 +2411,19 @@ async fn listing(sftp: &Sftp, path: &str) -> Result<Listing, FileError> {
         folder,
         entries,
     })
+}
+
+/// A device's lines as they are, to be read: no control or invisible
+/// character among them, and no more than [`DIR_TEXT_MAX`].
+fn plain_text(text: &str) -> String {
+    let shown = |c: &char| *c == '\n' || !(c.is_control() || crate::platform::invisible(*c));
+    let text = text.replace('\t', " ");
+    let mut chars = text.chars().filter(shown);
+    let mut kept: String = chars.by_ref().take(DIR_TEXT_MAX).collect();
+    if chars.next().is_some() {
+        kept.push('…');
+    }
+    kept
 }
 
 fn bad_name(reason: &str) -> BrowseError {

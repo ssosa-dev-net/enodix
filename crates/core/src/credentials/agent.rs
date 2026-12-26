@@ -63,7 +63,7 @@ const MAX_FOLDERS: usize = 16;
 /// ([`crate::script_sessions::READ_LIMIT`]) with room for its escapes.
 const MAX_ANSWER: u64 = 8 * 1024 * 1024;
 /// How many tunnels' reports may wait to be written.
-const TUNNEL_EVENTS: usize = 64;
+const TUNNEL_EVENTS: usize = 512;
 /// The version of what the binary prints ([`HostCredentials`],
 /// [`NamedSecret`]).
 const OUTPUT_FORMAT: u32 = 1;
@@ -213,6 +213,11 @@ enum Request {
         /// The ports of each to tunnel besides its SSH port.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ports: Vec<u16>,
+        /// To log in to those with legacy crypto on for the script
+        /// (#667, [`crate::tunnel::plan_logging_in`]). An app from before it
+        /// does not read it, and opens the tunnels it knows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        legacy_login: bool,
     },
 }
 
@@ -333,7 +338,17 @@ impl Answer {
             Self::Secret {
                 value: Some(value), ..
             } => value.wipe(),
+            Self::Tunnels { tunnels } => wipe_logins(tunnels),
             _ => {}
+        }
+    }
+}
+
+/// Wipes the passwords that a script's tunnels take (#667).
+fn wipe_logins(tunnels: &mut serde_json::Value) {
+    for tunnel in tunnels.as_array_mut().into_iter().flatten() {
+        if let Some(serde_json::Value::String(password)) = tunnel.pointer_mut("/login/password") {
+            password.zeroize();
         }
     }
 }
@@ -586,6 +601,7 @@ async fn answer_tunnels(
     token: Option<String>,
     hosts: Vec<HostId>,
     ports: Vec<u16>,
+    legacy_login: bool,
     events: tokio::sync::mpsc::Sender<TunnelEvent>,
 ) -> (Answer, Option<OpenTunnels>) {
     let token = token.map(AgentToken::from_text);
@@ -595,7 +611,7 @@ async fn answer_tunnels(
     };
     // What nobody reads in time is dropped, never piled up.
     let report = move |event| drop(events.try_send(event));
-    match tunnels.open(hosts, ports, report).await {
+    match tunnels.open(hosts, ports, legacy_login, report).await {
         Ok((status, open)) => {
             asked.opened(&tunnels, &status);
             let answer = Answer::Tunnels {
@@ -756,20 +772,26 @@ async fn serve_connection<S: AsyncRead + AsyncWrite>(
                 token,
                 hosts,
                 ports,
+                legacy_login,
             }) = request
             else {
                 return;
             };
             let (events, reports) = tokio::sync::mpsc::channel(TUNNEL_EVENTS);
             let mut byte = [0u8; 1];
-            let (answer, _open) = tokio::select! {
-                answered = answer_tunnels(&access, &asker, token, hosts, ports, events) => answered,
+            let answering =
+                answer_tunnels(&access, &asker, token, hosts, ports, legacy_login, events);
+            let (mut answer, _open) = tokio::select! {
+                answered = answering => answered,
                 // It went away while they were being opened.
                 _ = reader.read(&mut byte) => return,
             };
             let mut text = serde_json::to_vec(&answer).unwrap_or_default();
             text.push(b'\n');
-            if writer.write_all(&text).await.is_ok() && writer.flush().await.is_ok() {
+            answer.wipe();
+            let written = writer.write_all(&text).await.is_ok() && writer.flush().await.is_ok();
+            text.zeroize();
+            if written {
                 follow_tunnels(&mut reader, &mut writer, reports).await;
             }
             return;
@@ -1644,9 +1666,14 @@ pub struct AgentTunnels {
 
 impl fmt::Debug for AgentTunnels {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AgentTunnels")
-            .field("status", &self.status)
-            .finish_non_exhaustive()
+        // Its status holds the logins the tunnels take (#667).
+        f.debug_struct("AgentTunnels").finish_non_exhaustive()
+    }
+}
+
+impl Drop for AgentTunnels {
+    fn drop(&mut self) {
+        wipe_logins(&mut self.status);
     }
 }
 
@@ -1654,12 +1681,14 @@ impl AgentTunnels {
     /// Asks the app listening at `endpoint` for tunnels to `hosts`, and to
     /// `ports` of each besides its SSH port, showing `token`; `None` if no
     /// app listens there. Refused outside a script job, and by an app that
-    /// opens none.
+    /// opens none. With `legacy_login`, those with legacy crypto on are
+    /// logged in to for the script (#667).
     pub fn open(
         endpoint: &AgentEndpoint,
         token: &AgentToken,
         hosts: &[HostId],
         ports: &[u16],
+        legacy_login: bool,
     ) -> Result<Option<Self>, AgentError> {
         let Some(mut connection) = Connection::open(endpoint)? else {
             return Ok(None);
@@ -1668,6 +1697,7 @@ impl AgentTunnels {
             token: Some(token.as_str().to_string()),
             hosts: hosts.to_vec(),
             ports: ports.to_vec(),
+            legacy_login,
         })?;
         match answer {
             Answer::Tunnels { tunnels } => Ok(Some(Self {
@@ -2038,7 +2068,7 @@ mod tests {
         let (endpoint, token) = (app.endpoint.clone(), grant.token().clone());
         let tunnels = asks(move || {
             let hosts = [HostId::new("r1.yaml")];
-            let refused = AgentTunnels::open(&endpoint, &token, &hosts, &[]);
+            let refused = AgentTunnels::open(&endpoint, &token, &hosts, &[], false);
             refused.expect_err("there are none").to_string()
         });
         // One moment for them all: the wait has an end.

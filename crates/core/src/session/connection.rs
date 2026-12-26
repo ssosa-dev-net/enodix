@@ -200,7 +200,10 @@ impl FileConnection {
                         known_hosts.clone(),
                         asker,
                         &mut prompter,
-                        remote_forwards,
+                        ssh::ServerOpens {
+                            remote_forwards,
+                            x11: None,
+                        },
                     ),
                     |asked| {
                         let _ = events_tx.send(asked.into());
@@ -350,6 +353,15 @@ impl FileConnection {
         command: &str,
     ) -> Result<russh::Channel<russh::client::Msg>, String> {
         self.connected.exec(command).await
+    }
+
+    /// A session channel with nothing asked of it yet, for a script's
+    /// (#667): any number, beside the one channel it carries.
+    pub(crate) async fn session_channel(
+        &self,
+    ) -> Result<russh::Channel<russh::client::Msg>, russh::ChannelOpenFailure> {
+        let opened = self.connected.device().session().await;
+        opened.map(super::unclaimed::Unclaimed::take)
     }
 
     /// The target and known hosts it was opened with, and how it uses its

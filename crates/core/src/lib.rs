@@ -30,6 +30,8 @@ pub mod launch;
 pub mod layout;
 pub mod logging;
 mod names;
+pub mod neighbours;
+pub mod nettools;
 pub mod opener;
 mod past_prompt;
 pub mod paste;

@@ -25,6 +25,7 @@
 //! | `raw <hex>...` | sends each argument's bytes (hex) as a data message of its own, then the prompt |
 //! | `slowly <ms> <text>` | sends `<text>` a byte at a time, `<ms>` apart, then the prompt |
 //! | `burst <n>`  | prints `line 1` to `line <n>` and ends the shell (exit status 0) in the same breath |
+//! | `burst <n> bye` | the same, and then the whole connection        |
 //! | `sx`, `rx`, `sb`, `rb`, `sz`, `rz` ... | a file transfer program ([`transfer_programs`]), then the prompt |
 //! | `cooked <program>` | the same behind a PTY that changes CR and LF     |
 //!
@@ -135,6 +136,7 @@ pub mod tftp;
 pub mod tls;
 pub mod transfer_programs;
 pub mod workspaces;
+pub mod x_server;
 pub mod zmodem;
 
 use std::collections::HashMap;
@@ -571,8 +573,31 @@ pub struct ServerQuirks {
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
     asked_group_sizes: Mutex<Option<GroupSizes>>,
+    /// What its clients asked X11 forwarding with (#687), in order, and how
+    /// it answers.
+    x11_asked: Mutex<Vec<X11Asked>>,
+    x11_answer: Mutex<X11Answer>,
     /// What the shell's file transfer programs saw (#135, #136).
     transfers: Arc<transfer_programs::Record>,
+}
+
+/// What a client asked X11 forwarding with (`x11-req`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11Asked {
+    pub protocol: String,
+    /// In hexadecimal.
+    pub cookie: String,
+    pub screen: u32,
+}
+
+/// How a server answers that; see [`ServerQuirks::answer_x11`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum X11Answer {
+    #[default]
+    Yes,
+    No,
+    /// Not at all, as a device that knows nothing of it.
+    Nothing,
 }
 
 /// The group sizes a client asks for in a Diffie-Hellman group exchange,
@@ -585,6 +610,16 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// What clients asked X11 forwarding with, on any connection.
+    pub fn x11_asked(&self) -> Vec<X11Asked> {
+        self.x11_asked.lock().unwrap().clone()
+    }
+
+    /// From now on, a client asking for X11 forwarding is answered so.
+    pub fn answer_x11(&self, answer: X11Answer) {
+        *self.x11_answer.lock().unwrap() = answer;
+    }
+
     /// Whether `key` is one that [`Self::authorize`] lists.
     fn authorizes(&self, key: &PublicKey) -> bool {
         let keys = self.security_keys.lock().unwrap();
@@ -888,6 +923,18 @@ impl TestSshServer {
         Self::start_with(0, None, preferred, Some(Device::new(hostname, true))).await
     }
 
+    /// [`Self::start_device_with_algorithms`] that takes at most `window`
+    /// bytes on a channel before it has worked through them.
+    #[allow(dead_code)]
+    pub async fn start_small_device(hostname: &str, preferred: Preferred, window: u32) -> Self {
+        let device = Some(Device::new(hostname, true));
+        let tune: Tune = Box::new(move |config| {
+            config.window_size = window;
+            config.maximum_packet_size = window.min(config.maximum_packet_size);
+        });
+        Self::start_configured(0, None, preferred, device, Some(tune)).await
+    }
+
     /// [`Self::start_with_algorithms`] on the given loopback port.
     pub async fn start_on_with_algorithms(port: u16, preferred: Preferred) -> Self {
         Self::start_with(port, None, preferred, None).await
@@ -1006,6 +1053,11 @@ impl TestSshServer {
             // A small receive window, as on network devices: input larger
             // than this has to wait for the server to make room.
             window_size: 16 * 1024,
+            // russh reads a connection in one loop, which waits while a
+            // channel's queue is full. SFTP asks far ahead, so with two files
+            // on their way the usual 100 messages fill up, and the loop never
+            // reads that the client took the answers: both stand still.
+            channel_buffer_size: 100_000,
             keys: vec![host_key.clone()],
             preferred,
             ..defaults
@@ -1158,6 +1210,14 @@ impl TestSshServer {
         });
     }
 
+    /// From now on, the command line `command` prints `answer`, as IOS-XE
+    /// answers `dir` (#689). Call it after [`Self::serve_scp`].
+    pub fn answer_command(&self, command: &str, answer: &str) {
+        let mut mode = self.scp.lock().unwrap();
+        mode.answers.retain(|(line, _)| line != command);
+        mode.answers.push((command.into(), answer.into()));
+    }
+
     /// From now on, a fetch's header names the file `name`, whatever it
     /// is called (a device naming it as it likes).
     pub fn scp_header_name(&self, name: &str) {
@@ -1248,6 +1308,14 @@ impl TestSshServer {
         handle
             .channel_open_forwarded_tcpip(address, port, "198.51.100.7", 40123)
             .await
+    }
+
+    /// The client of its latest connection, to open channels to as a
+    /// device can: whether or not the client asked for any.
+    #[allow(dead_code)]
+    pub fn client(&self) -> russh::server::Handle {
+        let serving = self.serving.lock().unwrap();
+        serving.last().cloned().expect("a client is connected")
     }
 
     /// Opens an agent channel (`auth-agent@openssh.com`) to the client of
@@ -1633,6 +1701,7 @@ pub fn target_at(host: &str, port: u16) -> SshTarget {
         jump_hosts: Vec::new(),
         legacy_crypto: false,
         agent_forwarding: false,
+        x11_forwarding: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         keepalive: Keepalive::PerConnectTimeout,
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
@@ -2426,6 +2495,13 @@ impl ScriptedShell {
                 session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;
+                if words.next() == Some("bye") {
+                    let handle = session.handle();
+                    tokio::spawn(async move {
+                        let by = russh::Disconnect::ByApplication;
+                        let _ = handle.disconnect(by, String::new(), String::new()).await;
+                    });
+                }
                 return Ok(());
             }
             // Holds SFTP transfers from a byte offset on (the smoke test's
@@ -3284,6 +3360,29 @@ impl Handler for ScriptedShell {
         Ok(true)
     }
 
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        x11_auth_protocol: &str,
+        x11_auth_cookie: &str,
+        x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.quirks.x11_asked.lock().unwrap().push(X11Asked {
+            protocol: x11_auth_protocol.into(),
+            cookie: x11_auth_cookie.into(),
+            screen: x11_screen_number,
+        });
+        let answer = *self.quirks.x11_answer.lock().unwrap();
+        match answer {
+            X11Answer::Yes => session.channel_success(channel)?,
+            X11Answer::No => session.channel_failure(channel)?,
+            X11Answer::Nothing => {}
+        }
+        Ok(())
+    }
+
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -3446,6 +3545,15 @@ impl Handler for ScriptedShell {
                     session.handle(),
                     self.scp_running.clone(),
                 ));
+            }
+            (None, _, Some(claimed)) if mode.answers.iter().any(|(line, _)| *line == command) => {
+                self.channels.remove(&channel);
+                session.channel_success(channel)?;
+                let mut answers = mode.answers.into_iter();
+                let (_, text) = answers
+                    .find(|(line, _)| *line == command)
+                    .expect("checked above");
+                tokio::spawn(scp::print(claimed, text, session.handle()));
             }
             (None, _, Some(claimed))
                 if mode
@@ -3633,6 +3741,11 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::Waiting(_)) => {}
                 // The connections it shares: `shared_jumps.rs` reads them.
                 Some(SessionEvent::SharedJumps(_)) => {}
+                // X11 forwarding on or off: `x11_forwarding.rs` reads it.
+                Some(SessionEvent::X11(_)) => {}
+                Some(SessionEvent::X11Forwarding(question)) => {
+                    panic!("expected a state change, got the X11 question {question:?}")
+                }
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }
