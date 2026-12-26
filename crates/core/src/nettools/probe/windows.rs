@@ -16,7 +16,7 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
 
-use super::{refused, written, Answer, DATA, NO_HOST, NO_ROUTE};
+use super::{refused, written, Answer, DATA, NO_HOST, NO_ROUTE, REFUSED};
 
 const USUAL_HOPS: u8 = 128;
 
@@ -160,9 +160,7 @@ fn answer(from: Option<SocketAddr>, status: u32, ttl: Option<u8>, millis: f64) -
                 IP_DEST_NET_UNREACHABLE => NO_ROUTE.into(),
                 IP_DEST_HOST_UNREACHABLE => NO_HOST.into(),
                 // "Prohibited" and "protocol unreachable" are one number.
-                IP_DEST_PROHIBITED | IP_DEST_PORT_UNREACHABLE => {
-                    "refused there, probably by a firewall or an access list".into()
-                }
+                IP_DEST_PROHIBITED | IP_DEST_PORT_UNREACHABLE => REFUSED.into(),
                 status => format!("it cannot be delivered (Windows says {status})"),
             };
             match from {

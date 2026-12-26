@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ const DATA: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
 
 const NO_ROUTE: &str = "no route to that network";
 const NO_HOST: &str = "that address cannot be reached";
+const REFUSED: &str = "refused there, probably by a firewall";
+const FORBIDDEN: &str = "not allowed there (a firewall or an access list)";
 const NO_WAY_FROM_HERE: &str = "this computer found no way to that address";
 
 /// One run of [`Probes`].
@@ -476,10 +478,8 @@ fn trace_route(run: &Run, prober: &mut system::Prober, shown: &str) -> Result<St
 /// failures in the same way (nobody on the local network has the address),
 /// and is no device on the way.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-fn refused(mut from: SocketAddr, what: String) -> Answer {
-    from.set_port(0);
-    // Only an address of this computer's can be listened on.
-    if UdpSocket::bind(from).is_err() {
+fn refused(from: SocketAddr, what: String) -> Answer {
+    if !is_here(from) {
         return Answer::Refused {
             from: Some(written(&from)),
             what,
@@ -489,10 +489,33 @@ fn refused(mut from: SocketAddr, what: String) -> Answer {
         from: None,
         what: if what == NO_ROUTE || what == NO_HOST {
             NO_WAY_FROM_HERE.into()
-        } else {
+        } else if what == REFUSED || what == FORBIDDEN {
             "this computer does not let it out, probably its firewall".into()
+        } else {
+            what
         },
     }
+}
+
+/// Whether `address` is this computer's own: what it would send there from
+/// is then the same address. Nothing is sent.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn is_here(mut address: SocketAddr) -> bool {
+    if address.ip().is_unspecified() {
+        return true;
+    }
+    let any: IpAddr = if address.is_ipv4() {
+        Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        Ipv6Addr::UNSPECIFIED.into()
+    };
+    address.set_port(9);
+    UdpSocket::bind((any, 0))
+        .and_then(|socket| {
+            socket.connect(address)?;
+            socket.local_addr()
+        })
+        .is_ok_and(|from| from.ip() == address.ip())
 }
 
 /// What an ICMP error of `kind` and `code` about a packet to `target` says.
@@ -503,10 +526,8 @@ fn unreachable(target: IpAddr, kind: u8, code: u8) -> String {
         (true, 3, 1) | (false, 1, 3) => NO_HOST,
         // About a port, but a ping has none, and a UDP packet that reached
         // the target counts as an answer.
-        (true, 3, 3) | (false, 1, 4) => "refused there, probably by a firewall",
-        (true, 3, 9 | 10 | 13) | (false, 1, 1 | 5) => {
-            "not allowed there (a firewall or an access list)"
-        }
+        (true, 3, 3) | (false, 1, 4) => REFUSED,
+        (true, 3, 9 | 10 | 13) | (false, 1, 1 | 5) => FORBIDDEN,
         _ => "it cannot be delivered",
     }
     .into()
