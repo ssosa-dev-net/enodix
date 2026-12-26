@@ -102,6 +102,7 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
             "files_close_host",
             "files_delete",
             "files_download",
+            "files_drag_out",
             "files_edit_open",
             "files_edit_save",
             "files_fetch",

@@ -61,12 +61,17 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 webview2-com = "0.39"
 # The types its functions take (#447): the version it uses itself.
 windows-core = "0.62"
+# The drag of files out of the Files tab, whose objects Explorer calls (#167):
+# the version webview2-com uses.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Com_Marshal", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # The computer locking or going to sleep (#96): a hidden window's session
 # and power notifications. The engine's language and COM (#447).
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2.0"
+# The drag of files out of the Files tab (#167): the version webkit2gtk uses.
+gtk = "0.18"
 # logind's Lock and PrepareForSleep signals (#96). The same zbus 5 that
 # tauri-plugin-opener brings, with its default features: nothing new.
 zbus = "5"

@@ -166,7 +166,7 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 
 /// Sends each transfer's states on `on_update` until it ends. The commands
 /// adding transfers are async: the engine starts them on the runtime.
-fn forward(added: Vec<(Added, TransferWatch)>, on_update: Channel<TransferUpdate>) -> Vec<Added> {
+pub(super) fn forward(added: Vec<(Added, TransferWatch)>, on_update: Channel<TransferUpdate>) -> Vec<Added> {
     added
         .into_iter()
         .map(|(added, watch)| {

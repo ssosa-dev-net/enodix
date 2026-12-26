@@ -98,6 +98,7 @@ pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
 mod computer_lock;
+mod drag_out;
 // The shell's tests have no webview.
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
@@ -7438,6 +7439,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_edit_save,
             files::files_resume_anyway,
             files::files_fetch,
+            drag_out::files_can_drag_out,
+            drag_out::files_drag_out,
             files::files_present,
             files::files_existing_locally,
             files::files_list_local,

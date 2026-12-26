@@ -20,6 +20,12 @@
   // device's selection into the pane's folder; both ask what the tab's own
   // transfers ask.
   //
+  // A name pulled out of the window (#167) drags the file, the ticked files or
+  // the folder to the desktop or another program (`dragOut.ts`): where the
+  // system says which folder they were dropped in, that is a download into it
+  // like any other; on Windows the program asks for the files itself, and their
+  // transfers are listed here all the same.
+  //
   // Edit (#167) on a file opens it in a text editor in place of the panes
   // (`FileEditor`), and over SCP a path typed in the fetch form does; the
   // core reads and writes it through the transfer engine.
@@ -74,6 +80,7 @@
     setActiveTransfers,
     setUnsavedEdit,
   } from "./fileTransfers.svelte";
+  import { canDragOut, dragOut, onPull, type Dragged } from "./dragOut";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import PermissionsDialog from "./PermissionsDialog.svelte";
@@ -314,6 +321,8 @@
     sample: { done: number; at: number } | null;
     /** Sent again with the overwrite in place allowed, or resumed. */
     retried?: boolean;
+    /** Dragged to another program, which puts it where it was dropped. */
+    handed?: boolean;
   }
 
   let transfers = $state<Row[]>([]);
@@ -323,6 +332,13 @@
   const early = new Map<number, TransferState>();
   /** The folder the last download went into. */
   let downloadFolder = $state<string | null>(null);
+  /** This desktop lets files be dragged out of the window (#167). */
+  let dragsOut = $state(false);
+  /** A name is being dragged out. */
+  let pulling = $state(false);
+  /** The press on a name became a drag: a click that still comes of it opens
+   * nothing. */
+  let pulled = false;
   /** Files are being dragged over this tab. */
   let dragging = $state(false);
   /** The local pane is shown beside the device's listing (#167), and the
@@ -347,6 +363,9 @@
 
   onMount(() => {
     void start(null);
+    void canDragOut()
+      .then((can) => (dragsOut = can === true))
+      .catch(() => {});
     // The core drops the login typed here at a lock.
     void onVaultChanged((status) => {
       if (status !== "locked") return;
@@ -881,13 +900,13 @@
   async function runStarted(
     label: string,
     total: number,
-    plan: number,
+    plan: number | null,
     kind: "folder" | "sync",
     start: (update: (each: TransferUpdate) => void) => Promise<FolderStarted>,
   ) {
     // One run at a time: its row is the one on screen.
     if (folderRunning(folderResult)) {
-      void discardFolderPlan(plan);
+      if (plan !== null) void discardFolderPlan(plan);
       return;
     }
     error = null;
@@ -940,22 +959,30 @@
     const folder = listing?.folder;
     if (id === null || folder === undefined) return;
     const into = await chooseFolder(`Download the folder ${entry.name} into`);
-    if (!into) return;
+    if (into) await downloadFolderInto(id, folder, entry.name, into);
+  }
+
+  async function downloadFolderInto(
+    id: number,
+    folder: string,
+    name: string,
+    into: string,
+  ) {
     downloadFolder = into;
     error = null;
     try {
-      askFolder(await planDownloadFolder(id, folder, entry.name, into));
+      askFolder(await planDownloadFolder(id, folder, name, into));
     } catch (reason) {
       error = String(reason);
     }
   }
 
   /** Lists transfers the core added, applying states that came first. */
-  function list(added: Added[]) {
+  function list(added: Added[], handed = false) {
     for (const each of added) {
       const state = early.get(each.id) ?? { kind: "waiting" };
       early.delete(each.id);
-      transfers.push({ added: each, state, speed: null, sample: null });
+      transfers.push({ added: each, state, speed: null, sample: null, handed });
       rowById.set(each.id, transfers[transfers.length - 1]);
     }
   }
@@ -1068,7 +1095,17 @@
       localOpen && localFolder
         ? localFolder
         : await chooseFolder(`Download ${filesText(names)} into`);
-    if (!into) return;
+    if (into) await downloadInto(id, folder, names, into);
+  }
+
+  /** Downloads `names` of `folder` into `into`, asking over local files of the
+   * same name. */
+  async function downloadInto(
+    id: number,
+    folder: string,
+    names: string[],
+    into: string,
+  ) {
     downloadFolder = into;
     error = null;
     let replaced: string[];
@@ -1247,6 +1284,95 @@
     });
   }
 
+  // ---- Files dragged out of the window ----
+
+  /** A press on the name of `entry`: a drag once the pointer pulls. */
+  function pressName(event: PointerEvent, entry: RemoteEntry) {
+    if (event.button !== 0) return;
+    pulled = false;
+    if (!canPull(entry)) return;
+    onPull(event, () => {
+      if (!canPull(entry)) return;
+      pulled = true;
+      void pull(entry);
+    });
+  }
+
+  const canPull = (entry: RemoteEntry) =>
+    dragsOut &&
+    !pulling &&
+    phase.kind === "connected" &&
+    (entry.kind === "file" ||
+      (entry.kind === "folder" && !folderRunning(folderResult)));
+
+  /** Drags `entry` out, with the other ticked files if it is one of them, and
+   * downloads into the folder it was dropped in. */
+  async function pull(entry: RemoteEntry) {
+    const id = browser;
+    const folder = listing?.folder;
+    if (id === null || folder === undefined) return;
+    const picked = selected.includes(entry.name)
+      ? files.filter((file) => selected.includes(file.name))
+      : [entry];
+    const what: Dragged =
+      entry.kind === "folder"
+        ? { kind: "folder", name: entry.name }
+        : {
+            kind: "files",
+            files: picked.map(({ name, size, modified }) => ({
+              name,
+              size,
+              modified,
+            })),
+          };
+    // A folder's states may come before the news of its run.
+    const before: TransferUpdate[] = [];
+    let update = (each: TransferUpdate) => {
+      if (what.kind === "files") track(each);
+      else before.push(each);
+    };
+    pulling = true;
+    error = null;
+    try {
+      const end = await dragOut(
+        id,
+        folder,
+        what,
+        (news) => {
+          if (news.kind === "failed") error = `Not fetched: ${news.reason}`;
+          else if (news.kind === "files") list(news.added, true);
+          else {
+            const { started } = news;
+            const total = started.added.length + started.failureCount;
+            void runStarted(news.name, total, null, "folder", (each) => {
+              update = each;
+              before.splice(0).forEach(each);
+              return Promise.resolve(started);
+            });
+          }
+        },
+        (each) => update(each),
+      );
+      if (end.kind === "elsewhere")
+        error =
+          "Files can only be dropped in a folder of this computer. Use Download, then copy them there.";
+      if (end.kind !== "into" || browser !== id) return;
+      if (what.kind === "folder")
+        await downloadFolderInto(id, folder, what.name, end.folder);
+      else
+        await downloadInto(
+          id,
+          folder,
+          what.files.map((file) => file.name),
+          end.folder,
+        );
+    } catch (reason) {
+      error = String(reason);
+    } finally {
+      pulling = false;
+    }
+  }
+
   // ---- Files dropped from Explorer ----
 
   type DragPayload =
@@ -1335,6 +1461,7 @@
   data-host={host}
   data-files-state={stateName}
   data-files-dragging={dragging || undefined}
+  data-files-drag-out={dragsOut || undefined}
   data-environment={production ? "production" : undefined}
 >
   <header>
@@ -1901,7 +2028,12 @@
                       />
                     {/if}
                   </td>
-                  <td class="name">
+                  <td
+                    class="name"
+                    class:pulls={dragsOut &&
+                      (entry.kind === "file" || entry.kind === "folder")}
+                    onpointerdown={(event) => pressName(event, entry)}
+                  >
                     {#if entry.kind === "folder" || entry.kind === "link"}
                       <button
                         class="link"
@@ -1910,7 +2042,10 @@
                           ? "A link: open what it points to"
                           : "Open this folder"}
                         disabled={busy || phase.kind !== "connected"}
-                        onclick={() => go(entry.name)}
+                        onclick={(event) => {
+                          // From the keyboard there is no press before it.
+                          if (!pulled || event.detail === 0) go(entry.name);
+                        }}
                       >
                         {#if entry.kind === "folder"}
                           <Folder size={14} aria-hidden="true" />
@@ -2013,8 +2148,10 @@
         </div>
         {#if phase.kind === "connected" && files.length > 0 && selected.length === 0}
           <p class="note hint">
-            Tick files to download them; drop files on the tab to upload them
-            here.
+            {dragsOut
+              ? "Tick files to download them, or drag a name to the desktop or a folder"
+              : "Tick files to download them"}; drop files on the tab to upload
+            them here.
           </p>
         {/if}
       </div>
@@ -2053,7 +2190,7 @@
                 class="transfer-name"
                 title={row.added.direction === "upload"
                   ? `${row.added.local} → ${row.added.remote}`
-                  : `${row.added.remote} → ${row.added.local}`}
+                  : `${row.added.remote} → ${row.handed ? "where it was dropped" : row.added.local}`}
                 >{row.added.name}{#if row.added.savedAs}<span
                     class="muted"
                     data-transfer-saved-as={row.added.savedAs}
@@ -2730,6 +2867,15 @@
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Pulled, a name is dragged, not marked as text. */
+  .name.pulls {
+    user-select: none;
+  }
+
+  .name.pulls .plain {
+    cursor: grab;
   }
 
   button.link {

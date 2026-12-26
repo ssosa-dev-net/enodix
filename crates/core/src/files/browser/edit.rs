@@ -336,12 +336,16 @@ fn kind_name(kind: EntryKind) -> &'static str {
 /// How the editor's scratch folders are named: this, then a random id.
 const SCRATCH_PREFIX: &str = "enodix-edit-";
 
+/// The same, for the files on their way to where they were dragged to
+/// (`hand_out.rs`).
+pub(super) const HAND_OUT_PREFIX: &str = "enodix-drag-";
+
 /// How old a scratch folder must be before [`sweep_edit_scratch`] removes
 /// it: a day, so that one an editor still uses is never taken.
 pub const SCRATCH_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Removes the editor's scratch folders (`enodix-edit-<id>`) in `folder`
-/// last changed more than [`SCRATCH_KEPT`] before `now` (#359): a crash
+/// Removes the editor's scratch folders (`enodix-edit-<id>`), and those of
+/// files dragged out (`enodix-drag-<id>`, #167), in `folder` last changed more than [`SCRATCH_KEPT`] before `now` (#359): a crash
 /// between a download and the end of an edit leaves one, holding a
 /// device's file. Run at start on the app's scratch folder and on the
 /// system's temporary folder (where older versions made them). Nothing
@@ -356,7 +360,10 @@ pub fn sweep_edit_scratch(folder: &Path, now: std::time::SystemTime) -> usize {
         let name = entry.file_name();
         let Some(rest) = name
             .to_str()
-            .and_then(|name| name.strip_prefix(SCRATCH_PREFIX))
+            .and_then(|name| {
+                name.strip_prefix(SCRATCH_PREFIX)
+                    .or_else(|| name.strip_prefix(HAND_OUT_PREFIX))
+            })
         else {
             continue;
         };
@@ -381,19 +388,23 @@ pub fn sweep_edit_scratch(folder: &Path, now: std::time::SystemTime) -> usize {
     removed
 }
 
+/// Makes the folder `path` for a device's files in transit. Only its owner
+/// reaches them: 0700 on Unix; on Windows the folder above (the app's data
+/// folder, or the temp folder) is already in the user's profile.
+pub(super) fn make_private(path: &Path) -> std::io::Result<()> {
+    let mut folder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+    folder.recursive(true).create(path)
+}
+
 /// A scratch folder for the file in transit, removed when dropped.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(base: &Path) -> Result<Self, EditError> {
         let path = base.join(format!("{SCRATCH_PREFIX}{}", uuid::Uuid::new_v4()));
-        // Only its owner reaches the file in transit: 0700 on Unix; on
-        // Windows the base (the app's data folder, or the temp folder) is
-        // already in the user's profile.
-        let mut folder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
-        folder.recursive(true).create(&path).map_err(|error| {
+        make_private(&path).map_err(|error| {
             EditError::Transfer(format!("could not make a scratch folder: {error}"))
         })?;
         Ok(Self(path))
@@ -414,7 +425,7 @@ const DIRECT_NOTICE: &str = "This device offers SCP only, which cannot rename: S
 
 impl FileBrowsers {
     /// Where the editor's scratch folders are made.
-    fn scratch_base(&self) -> PathBuf {
+    pub(super) fn scratch_base(&self) -> PathBuf {
         self.scratch.clone().unwrap_or_else(std::env::temp_dir)
     }
 
