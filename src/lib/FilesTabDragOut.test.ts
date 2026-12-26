@@ -210,7 +210,9 @@ test("a press on a name that can be dragged selects no text; elsewhere it does",
   await show();
   const press = (on: Element) => {
     const init = { bubbles: true, cancelable: true, button: 0 };
-    return !on.dispatchEvent(new MouseEvent("mousedown", init));
+    const held = !on.dispatchEvent(new MouseEvent("mousedown", init));
+    mouse(window, "mouseup", 0, 0);
+    return held;
   };
   expect(press(nameOf("a.bin"))).toBe(true);
   expect(press(nameOf("logs"))).toBe(true);

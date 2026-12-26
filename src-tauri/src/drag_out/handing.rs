@@ -20,6 +20,7 @@ use crate::AppHandle;
 
 /// How long a program may wait for the files, listing and all, when it does
 /// nothing else meanwhile: the app's windows stand still as long as it does.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
 const TOO_SLOW: &str = "the program they were dropped on stands still until it has the files, and that took too long: use Download instead";
