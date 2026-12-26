@@ -23,6 +23,9 @@
 //! back through the same engine ([`FileBrowsers::edit_open`],
 //! [`FileBrowsers::edit_save`]).
 //!
+//! IOS and IOS-XE have no SFTP to list a folder with: the browser reads what
+//! `dir` prints there ([`FileBrowsers::list_by_command`], [`DirAnswer`]).
+//!
 //! A file's permissions on the device are read and set over SFTP
 //! ([`FileBrowsers::permissions`], [`FileBrowsers::set_permissions`]); the
 //! browser's transfers keep the files' modification time
@@ -36,6 +39,7 @@
 //! what happened in the app's words.
 
 mod browser;
+pub(crate) mod dir_listing;
 mod failed_uploads;
 mod local;
 mod recorded;
@@ -63,6 +67,7 @@ pub use browser::{
     EDIT_MAX_BYTES, FOLDER_MAX_FILES, FOLDER_MAX_FOLDERS, SCRATCH_KEPT, SHOWN_MAX,
     VAULT_LOCKED_WHILE_LOGGING_IN,
 };
+pub use dir_listing::{DirAnswer, DirEntry, DirListing};
 pub use failed_uploads::Device;
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,

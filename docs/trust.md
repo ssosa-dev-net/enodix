@@ -2359,7 +2359,11 @@ taken as its first and use the logins without asking.
   anything outside ASCII, a leading `-`: see
   [Files on a device](guide/files.md#a-device-with-scp-only)). A
   platform's file folder is held to that rule when the workspace is
-  loaded: a definition whose folder breaks it is not used at all. The command
+  loaded: a definition whose folder breaks it is not used at all. On a host of
+  the platform `ios`, **List files** also sends `dir` and the folder in its
+  box, which starts as that file folder: only when you press it, and only a
+  file system of the device with letters, digits and `/ . _ - + @ ~ ,` after
+  it. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its
