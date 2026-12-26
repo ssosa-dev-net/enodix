@@ -1,4 +1,4 @@
-# Trials for #543 and #505 on throwaway computers. Never merged.
+# Trials for #505 on throwaway computers. Never merged.
 name: Trials (not for main)
 on:
   push:
@@ -10,67 +10,6 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 jobs:
-  linux-shares:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: sudo apt-get update -q && sudo apt-get install -y -q libudev-dev nfs-kernel-server nfs-common samba cifs-utils
-      - run: rustup toolchain install --no-self-update
-      - run: cargo test -p enodix-core --test try_points --no-run
-      - name: Real NFS and SMB mounts
-        run: |
-          set -x
-          for kind in nfs smb; do
-            sudo mkdir -p /srv/$kind /mnt/$kind
-            for n in 0 1 2; do sudo mkdir /srv/$kind/ws$n; echo 'address: 10.0.0.1' | sudo tee /srv/$kind/ws$n/r1.yaml; done
-            sudo chown -R $USER /srv/$kind
-          done
-          echo '/srv/nfs 127.0.0.1(rw,sync,no_subtree_check,insecure)' | sudo tee /etc/exports
-          sudo systemctl restart nfs-kernel-server
-          sudo mount -t nfs4 127.0.0.1:/srv/nfs /mnt/nfs
-          printf '[global]\nmap to guest = Bad User\n[try]\npath=/srv/smb\nguest ok = yes\nread only = no\nforce user = %s\n' "$USER" | sudo tee /etc/samba/smb.conf
-          sudo systemctl restart smbd
-          sudo modprobe cifs || sudo apt-get install -y -q linux-modules-extra-$(uname -r)
-          sudo mount -t cifs //127.0.0.1/try /mnt/smb -o guest,uid=$(id -u) || true
-          mount | grep -E '/mnt/(nfs|smb)'
-      - name: Try NFS
-        if: always()
-        run: TRY_SHARE=/mnt/nfs TRY_BEHIND=/srv/nfs cargo test -p enodix-core --test try_points -- --ignored --nocapture share
-      - name: Try SMB
-        if: always()
-        run: mountpoint /mnt/smb && TRY_SHARE=/mnt/smb TRY_BEHIND=/srv/smb cargo test -p enodix-core --test try_points -- --ignored --nocapture share
-
-  windows-share-and-agents:
-    runs-on: windows-latest
-    timeout-minutes: 50
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - run: cargo test -p enodix-core --test try_points --no-run
-      - name: A real SMB share, changed on the server's own disk
-        shell: pwsh
-        run: |
-          foreach ($n in 0,1,2) { mkdir "C:\try\ws$n" | Out-Null; 'address: 10.0.0.1' | Set-Content "C:\try\ws$n\r1.yaml" }
-          New-SmbShare -Name try -Path C:\try -FullAccess "$env:USERDOMAIN\$env:USERNAME"
-          $env:TRY_SHARE = '\\localhost\try'; $env:TRY_BEHIND = 'C:\try'
-          cargo test -p enodix-core --test try_points -- --ignored --nocapture share
-      - name: The real OpenSSH agent without a key, the keys in the real Pageant
-        if: always()
-        shell: pwsh
-        run: |
-          choco install putty -y --no-progress | Select-Object -Last 5
-          Set-Service ssh-agent -StartupType Manual; Start-Service ssh-agent
-          ssh-add -l
-          Start-Process (Get-ChildItem 'C:\Program Files\PuTTY\pageant.exe','C:\ProgramData\chocolatey\bin\pageant.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-          Start-Sleep 5
-          Get-Process pageant, ssh-agent | Format-Table Name, Path, FileVersion
-          cargo test -p enodix-core --test try_points -- --ignored --nocapture real_agents
-
   slowed-build:
     runs-on: windows-latest
     timeout-minutes: 90
@@ -98,4 +37,4 @@ jobs:
       - name: Measure it against the other
         shell: bash
         run: |
-          node scripts/measure.mjs --runs 3 --parts hosts --against target/reference; echo "exit code $?"
+          node scripts/measure.mjs --parts hosts --against target/reference
