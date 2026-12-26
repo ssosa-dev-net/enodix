@@ -57,6 +57,7 @@
     workspaceHere,
     type Item,
   } from "./inventory.svelte";
+  import { openTool } from "./probes.svelte";
   import {
     allHosts,
     findHost,
@@ -478,6 +479,17 @@
               },
             ]
           : []),
+        // From this computer, whatever the host's protocol (#685).
+        {
+          id: "ping",
+          label: "Ping",
+          action: () => openTool("ping", item.id),
+        },
+        {
+          id: "traceroute",
+          label: "Traceroute",
+          action: () => openTool("trace", item.id),
+        },
         {
           id: "log-folder",
           label: "Open log folder",

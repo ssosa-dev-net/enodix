@@ -112,6 +112,7 @@ mod jumps;
 mod kept_layouts;
 mod layouts;
 mod logs;
+mod nettools;
 mod page_watch;
 mod pages;
 mod paste_wait;
@@ -5260,6 +5261,7 @@ fn layout_reset(
     tabs: State<'_, Tabs>,
     files: State<'_, files::FileTabs>,
     port_forwards: State<'_, forwards::ForwardTabs>,
+    probes: State<'_, enodix_core::nettools::probe::Probes>,
     records: State<'_, SessionRecords>,
 ) -> Result<WindowView, String> {
     let window = calling_window(&window)?;
@@ -5274,6 +5276,8 @@ fn layout_reset(
     }
     // Nor a Port forwards tab (#126): their ports close.
     port_forwards.connections.close_all();
+    // Nor a Network tools tab (#685): its pings end.
+    probes.stop_all();
     // Nor a pre-flight whose jump hosts are being logged in to (#125).
     app.state::<jumps::JumpLogins>().give_up_all();
     let view = {
@@ -7187,6 +7191,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             app.manage(DataMove(settled));
             app.manage(RunningJobs::new());
             app.manage(Arc::new(Live::default()));
+            app.manage(enodix_core::nettools::probe::Probes::default());
             app.manage(tftp::TftpServers::default());
             app.manage(sftp::SftpServers::default());
             app.manage(ftp::FtpServers::default());
@@ -7407,6 +7412,13 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             forwards::host_forwards_start,
             forwards::host_forwards_stop,
             forwards::host_forwards_close,
+            nettools::probe_host,
+            nettools::probe_start,
+            nettools::probe_stop,
+            nettools::subnet_describe,
+            nettools::subnet_split,
+            nettools::mac_look_up,
+            nettools::mac_list_date,
             jumps::shared_jumps_list,
             jumps::shared_jumps_in_use,
             jumps::shared_jumps_close,
