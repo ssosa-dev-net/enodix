@@ -512,9 +512,13 @@ repository's settings or offline:
 6. **Two rulesets for `main`** (Settings, Rules, Rulesets; #490). GitHub
    applies both to every merge:
    - "main": a pull request with one approval, and "Require review from Code
-     Owners", which makes it the maintainer's (`.github/CODEOWNERS`). GitHub
-     lets nobody approve their own pull request, so the repository admin is on
-     its bypass list. Give nobody else the admin role.
+     Owners", which makes it the maintainer's (`.github/CODEOWNERS`). "Dismiss
+     stale pull request approvals when new commits are pushed" is on, or code
+     added after the approval would go in with it. GitHub lets nobody approve
+     their own pull request, so the repository admin is on its bypass list, for
+     pull requests only. Give write access only to people you trust. A pull
+     request can change `ci.yml` and so its own checks: read such changes
+     closely before you approve them.
    - "main checks", with nobody on the bypass list: the status checks
      `Check (ubuntu-24.04)`, `Check (ubuntu-24.04-arm)`,
      `Check (windows-latest)`, `Check (windows-11-arm)` and
