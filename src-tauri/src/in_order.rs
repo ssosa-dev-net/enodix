@@ -53,6 +53,7 @@ pub(crate) const RUN: &[&str] = &[
     "snippet_delete",
     "nornir_import_run",
     "enrich_apply",
+    "neighbours_add",
     // What the user allows or keeps on this computer for what the workspace
     // holds: for it as it is after the edits sent before.
     "workspace_folder_approve",

@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    FetchedFile, HostState, JobEvent, JobPlan, JobRecorded, JobStep, JobTarget, ProfileLogin,
-    ScriptRun, SentFile, SCRIPT_OUTPUT,
+    FetchedFile, FoundNeighbours, HostState, JobEvent, JobPlan, JobRecorded, JobStep, JobTarget,
+    ProfileLogin, ScriptRun, SentFile, SCRIPT_OUTPUT,
 };
 use crate::activity::run_text;
 use crate::configs::{GitOutcome, SaveOutcome};
@@ -281,6 +281,9 @@ pub struct RunHost {
     /// (saved by this run, or found unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<SaveOutcome>,
+    /// For a search for neighbours: how many it told of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbours: Option<FoundNeighbours>,
     /// For a script: its exit status, once it exited with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_status: Option<i32>,
@@ -768,6 +771,7 @@ impl RunStore {
             state: HostState::Waiting,
             file: output_file(id),
             backup: None,
+            neighbours: None,
             exit_status: None,
             destination: None,
             bytes: None,
@@ -1368,6 +1372,13 @@ impl RunRecorder {
             JobEvent::Backup { host, outcome, .. } => {
                 if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
                     entry.backup = Some(outcome.clone());
+                    self.unsaved = true;
+                }
+                self.save_now_and_then()
+            }
+            JobEvent::Neighbours { host, found } => {
+                if let Some(entry) = self.run.hosts.iter_mut().find(|h| &h.id == host) {
+                    entry.neighbours = Some(found.clone());
                     self.unsaved = true;
                 }
                 self.save_now_and_then()

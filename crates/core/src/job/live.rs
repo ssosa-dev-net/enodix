@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use super::{FetchedFile, HostState, JobEvent, JobPlan, JobTarget, SentFile};
+use super::{FetchedFile, FoundNeighbours, HostState, JobEvent, JobPlan, JobTarget, SentFile};
 use crate::configs::{GitOutcome, SaveOutcome};
 use crate::workspace::HostId;
 
@@ -46,6 +46,8 @@ pub struct LiveJob {
     pub outputs: BTreeMap<HostId, String>,
     /// What a config backup kept, per host.
     pub backups: BTreeMap<HostId, SaveOutcome>,
+    /// How many neighbours each host told of, in a search for them.
+    pub neighbours: BTreeMap<HostId, FoundNeighbours>,
     /// What writing a config backup's run to the git store did, if a
     /// repository is named.
     pub git_store: Option<GitOutcome>,
@@ -81,6 +83,7 @@ impl LiveJob {
             waits: BTreeMap::new(),
             outputs: BTreeMap::new(),
             backups: BTreeMap::new(),
+            neighbours: BTreeMap::new(),
             git_store: None,
             exits: BTreeMap::new(),
             progress: BTreeMap::new(),
@@ -111,6 +114,9 @@ impl LiveJob {
             }
             JobEvent::Backup { host, outcome, .. } => {
                 self.backups.insert(host.clone(), outcome.clone());
+            }
+            JobEvent::Neighbours { host, found } => {
+                self.neighbours.insert(host.clone(), found.clone());
             }
             JobEvent::GitStore { outcome } => {
                 self.git_store = Some(outcome.clone());

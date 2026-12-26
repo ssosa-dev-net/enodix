@@ -44,6 +44,8 @@ pub const MIN_PANEL_WIDTH: u16 = 200;
 pub const MAX_PANEL_WIDTH: u16 = 800;
 /// The most days job runs can be kept before they are deleted (#510).
 pub const MAX_RUN_KEEP_DAYS: u32 = 3650;
+/// The longest [`Preferences::neighbour_refresh_hours`] can be: a week.
+pub const MAX_NEIGHBOUR_REFRESH_HOURS: u32 = 7 * 24;
 
 /// The app's colours.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +397,14 @@ pub struct Preferences {
     /// delete what this computer keeps.
     #[serde(default)]
     pub run_keep_days: u32,
+    /// Hours after which the neighbour list is brought up to date by itself
+    /// (#684), `0..=MAX_NEIGHBOUR_REFRESH_HOURS`; 0 (as it starts): never,
+    /// the user searches by hand. Only the hosts they searched by hand are
+    /// asked again ([`crate::job::plan_refresh`]), and only the list changes.
+    /// A preference, never a workspace setting: a shared workspace does not
+    /// make this computer log in to anything.
+    #[serde(default)]
+    pub neighbour_refresh_hours: u32,
     /// The terminal's colour scheme (#24).
     pub color_scheme: ColorScheme,
     /// What a terminal's bell does (#106).
@@ -454,6 +464,7 @@ impl Default for Preferences {
             config_git_mask_secrets: true,
             config_export_mask_secrets: false,
             run_keep_days: 0,
+            neighbour_refresh_hours: 0,
             color_scheme: ColorScheme::Default,
             bell: Bell::default(),
             custom_colors: BTreeMap::new(),
@@ -531,6 +542,8 @@ impl Preferences {
                 .unwrap_or(defaults.config_export_mask_secrets),
             run_keep_days: read_number(&mapping, "run_keep_days", u32::MAX)
                 .unwrap_or(defaults.run_keep_days),
+            neighbour_refresh_hours: read_number(&mapping, "neighbour_refresh_hours", u32::MAX)
+                .unwrap_or(defaults.neighbour_refresh_hours),
             color_scheme: read(&mapping, "color_scheme").unwrap_or(defaults.color_scheme),
             bell: read(&mapping, "bell").unwrap_or(defaults.bell),
             custom_colors: read::<BTreeMap<String, Value>>(&mapping, "custom_colors")
@@ -644,6 +657,10 @@ impl Preferences {
         );
         put("run_keep_days", preferences.run_keep_days.into());
         put(
+            "neighbour_refresh_hours",
+            preferences.neighbour_refresh_hours.into(),
+        );
+        put(
             "bell",
             serde_norway::to_value(preferences.bell).map_err(io::Error::other)?,
         );
@@ -723,6 +740,9 @@ impl Preferences {
             .vault_lock_minutes
             .min(crate::credentials::MAX_IDLE_LOCK_MINUTES);
         self.run_keep_days = self.run_keep_days.min(MAX_RUN_KEEP_DAYS);
+        self.neighbour_refresh_hours = self
+            .neighbour_refresh_hours
+            .min(MAX_NEIGHBOUR_REFRESH_HOURS);
         self.jump_host_grace_minutes = self.jump_host_grace_minutes.min(MAX_JUMP_GRACE_MINUTES);
         self.left_panel_width = self
             .left_panel_width

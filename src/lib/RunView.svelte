@@ -8,6 +8,7 @@
     compareOutputs,
     deleteRun,
     exportRun,
+    foundText,
     gitOutcomeText,
     isFinal,
     listRuns,
@@ -39,6 +40,7 @@
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
   import { openView } from "./views";
+  import { visible } from "./visible";
   import { detachRun, dockBack } from "./windows";
 
   interface Props {
@@ -490,6 +492,14 @@
             }}>Review…</button
           >
         {/if}
+        {#if !detached && run.step.kind === "neighbours"}
+          <button
+            type="button"
+            data-run-action="neighbours"
+            title="What is connected to which port"
+            onclick={() => openView("neighbours")}>Neighbours</button
+          >
+        {/if}
         {#if !detached && run.step.kind !== "goneJob"}
           <button
             type="button"
@@ -633,6 +643,12 @@
                 data-run-exit-status={live?.exits[entry.id] ??
                   entry.exit_status}
                 >exit status {live?.exits[entry.id] ?? entry.exit_status}</span
+              >
+            {/if}
+            {#if live?.neighbours[entry.id] ?? entry.neighbours}
+              {@const found = (live?.neighbours[entry.id] ?? entry.neighbours)!}
+              <span class="backup" data-run-neighbours={found.count}
+                >{visible(foundText(found))}</span
               >
             {/if}
             {#if live?.backups[entry.id] ?? entry.backup}

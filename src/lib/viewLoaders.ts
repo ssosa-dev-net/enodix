@@ -14,4 +14,5 @@ export const loadSshConfigImport = () => import("./SshConfigImport.svelte");
 export const loadSessionImport = () => import("./SessionImport.svelte");
 export const loadPlatforms = () => import("./Platforms.svelte");
 export const loadEnrichReview = () => import("./EnrichReview.svelte");
+export const loadNeighbours = () => import("./NeighboursView.svelte");
 export const loadPythonSetup = () => import("./PythonSetup.svelte");
