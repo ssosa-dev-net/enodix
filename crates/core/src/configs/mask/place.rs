@@ -109,7 +109,8 @@ impl Places {
             && (self.parents[self.parents.len() - 2].1 == "\"ntp_key\": {"
                 || (self.parents.len() > 2
                     && self.parents[self.parents.len() - 2].1 == "key:"
-                    && self.parents[self.parents.len() - 3].1 == "ntp:"))
+                    // `service: ntp: mgmt: key:` has the VRF between.
+                    && self.parents.iter().rev().skip(2).take(2).any(|(_, line)| line == "ntp:")))
         {
             KEY_VALUE
         } else {

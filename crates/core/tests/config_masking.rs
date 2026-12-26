@@ -1188,6 +1188,51 @@ fn words_of_the_platforms_added_last_let_nothing_stay_on_other_lines() {
     }
 }
 
+/// The words before the value are left to one rule, so that rule must take
+/// any value: a `;` or `{` ends one elsewhere.
+#[test]
+fn a_simple_password_is_masked_whatever_is_in_it() {
+    for value in [
+        "Pr;0be",
+        "Pr0be;1",
+        "Pr0be{",
+        ";Pr0be",
+        "{;Pr0be",
+        "\"Pr;0\"be",
+    ] {
+        for before in [
+            "peer 10.0.0.2 password simple",
+            "local-user bob password simple",
+            " ppp chap password simple",
+            " pre-shared-key simple",
+            "super password level 3 simple",
+            "set authentication password simple",
+        ] {
+            let masked = mask_config(&format!("{before} {value}"), &MaskRules::default());
+            assert_eq!(masked.text, format!("{before} <masked>"), "{value}");
+        }
+    }
+    let group = " peer simple group";
+    assert_eq!(mask_config(group, &MaskRules::default()).text, group);
+}
+
+/// NVUE's NTP keys with the VRF between, `service ntp mgmt key`.
+#[test]
+fn an_ntp_key_below_a_vrf_is_masked() {
+    hides(
+        "nv set service ntp mgmt key 1 value Pr0be",
+        "nv set service ntp mgmt key 1 value <masked>",
+        false,
+    );
+    let yaml = |value: &str| {
+        format!("    service:\n      ntp:\n        mgmt:\n          key:\n            '1':\n              value: {value}\n")
+    };
+    assert_eq!(
+        mask_config(&yaml("Pr0be"), &MaskRules::default()).text,
+        yaml("<masked>")
+    );
+}
+
 #[test]
 fn lines_of_platforms_not_built_in_keep_what_is_no_secret() {
     for (line, expected) in [

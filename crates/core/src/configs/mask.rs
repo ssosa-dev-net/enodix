@@ -600,10 +600,11 @@ fn rules() -> &'static [Rule] {
                 always,
             ),
             // VRP `peer 10.0.0.3 password simple x`, `security wpa2 psk
-            // pass-phrase x aes`.
+            // pass-phrase x aes`. The value may hold `;` or `{`: `settings`
+            // leaves every line of this form to this rule.
             rule(
                 format!(
-                    r"(?i)(^\s*(?:local-user|super|peer|ppp|set\s+authentication|pre-shared-key)\b(?:.*?\s(?:password|key))?(?:\s+level\s+\d+)?\s+simple\s+)({v})\s*$"
+                    r"(?i)(^\s*(?:(?:local-user|super|peer|ppp)\b.*?\s(?:password|key)|set\s+authentication(?:\s+password)?|pre-shared-key)(?:\s+level\s+\d+)?\s+simple\s+)({v}|\S+)\s*$"
                 ),
                 always,
             ),
@@ -657,7 +658,7 @@ fn rules() -> &'static [Rule] {
                 format!(r"(?i)(\breadonly-community(?:-v6)?\s+)({v})"),
                 always,
             ),
-            rule(format!(r"(?i)(\bntp\s+key\s+\d+\s+value\s+)({v})"), always),
+            rule(format!(r"(?i)(\bntp\s+(?:\S+\s+)?key\s+\d+\s+value\s+)({v})"), always),
             // Junos `encrypted-password "..."`, `plain-text-password-value`,
             // and any `<word>-password`, `-secret`, `-passphrase` (SR Linux,
             // SNMP `auth-password`, VyOS).
@@ -935,8 +936,9 @@ fn settings() -> &'static Regex {
             | \bpriv\s+\S+\s+() priv-pass\s
             | ^\s*aaa-server\s+\S+\s+(?:\([^)]*\)\s+)?host\s+\S+\s+() timeout\s+\d+\s*$
             | \bmd5-password\s+(?:plain|cipher)\s+() \S+\s+\S
-            | ^\s*(?:local-user|super|peer|ppp|set\s+authentication|pre-shared-key)\b
-                (?:.*?\s(?:password|key))?(?:\s+level\s+\d+)?\s+() simple\s+\S+\s*$
+            | ^\s*(?:(?:local-user|super|peer|ppp)\b.*?\s(?:password|key)
+                |set\s+authentication(?:\s+password)?|pre-shared-key)
+                (?:\s+level\s+\d+)?\s+() simple\s+\S+\s*$
             | \bsecurity\s+wpa\S*\s+psk\s+() pass-phrase\s
             | \bsnmp-agent\s+community\s+() (?:read|write)\s
             | \bsnmpv3\s+community\s+() index\s
