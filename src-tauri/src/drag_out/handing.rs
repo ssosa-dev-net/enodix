@@ -2,31 +2,42 @@
 //! names first, then each file once it is whole. Its calls come on the system's
 //! threads and may wait there; none comes on the app's own.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use enodix_core::files::{BrowserId, FolderStarted, HandOut, HandOutError, HandedOut, Piece};
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::{watch, OnceCell};
+use tokio::time::Instant;
 
 use super::{DragNews, Dragged};
 use crate::files::{forward, FileTabs, TransferUpdate};
 use crate::AppHandle;
+
+/// How long a program may wait for the files, listing and all, when it does
+/// nothing else meanwhile: the app's windows stand still as long as it does.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+
+const TOO_SLOW: &str = "the program they were dropped on stands still until it has the files, and that took too long: use Download instead";
 
 type Offer = Option<Result<Arc<HandOut>, String>>;
 
 pub(crate) struct Handing {
     app: AppHandle,
     /// What was picked, for as long as a folder is still being listed.
-    top: Vec<Piece>,
+    top: Arc<[Piece]>,
     folder: Option<String>,
     offer: watch::Receiver<Offer>,
     /// The button was let go: until then nothing is fetched, whoever asks.
     dropped: AtomicBool,
     finished: AtomicBool,
     begun: OnceCell<()>,
+    /// When a program that stands still first waited.
+    waited: OnceLock<Instant>,
     on_news: Channel<DragNews>,
     on_update: Channel<TransferUpdate>,
 }
@@ -49,17 +60,16 @@ impl Handing {
                     .browsers
                     .offer_files(id, &folder, files)
                     .map_err(|error| error.to_string())?;
-                let top = made.pieces().to_vec();
+                let top = made.pieces().clone();
                 offered.send_replace(Some(Ok(Arc::new(made))));
                 (top, None)
             }
             Dragged::Folder { name } => {
-                let top = Piece {
-                    path: name.clone(),
-                    folder: true,
-                    size: None,
-                    modified: None,
-                };
+                let top = app
+                    .state::<FileTabs>()
+                    .browsers
+                    .offer_folder_name(&name)
+                    .map_err(|error| error.to_string())?;
                 let (app, wanted) = (app.clone(), name.clone());
                 tauri::async_runtime::spawn(async move {
                     let tabs = app.state::<FileTabs>();
@@ -71,7 +81,7 @@ impl Handing {
                     let made = made.map(Arc::new).map_err(|error| error.to_string());
                     offered.send_replace(Some(made));
                 });
-                (vec![top], Some(name))
+                (Arc::from([top]), Some(name))
             }
         };
         Ok(Arc::new(Self {
@@ -82,6 +92,7 @@ impl Handing {
             dropped: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             begun: OnceCell::new(),
+            waited: OnceLock::new(),
             on_news,
             on_update,
         }))
@@ -98,22 +109,43 @@ impl Handing {
 
     /// What there is to have. As the pointer passes over a program, only what
     /// was picked, at once: a folder's listing may take long, and its window
-    /// would stand still. Once dropped, everything.
-    pub(crate) fn pieces(&self) -> Result<Vec<Piece>, String> {
+    /// would stand still. Once dropped, everything. `patience` is for a program
+    /// that stands still as it waits ([`PATIENCE`]).
+    pub(crate) fn pieces(&self, patience: Option<Duration>) -> Result<Arc<[Piece]>, String> {
         if !self.is_dropped() {
             return Ok(match &*self.offer.borrow() {
-                Some(Ok(offer)) => offer.pieces().to_vec(),
+                Some(Ok(offer)) => offer.pieces().clone(),
                 _ => self.top.clone(),
             });
         }
         tauri::async_runtime::block_on(async {
-            let offer = self.offered().await.inspect_err(|reason| {
-                let _ = self.on_news.send(DragNews::Failed {
-                    reason: reason.clone(),
-                });
-            })?;
-            Ok(offer.pieces().to_vec())
+            let offered = self.within(patience, self.offered()).await;
+            let offer = offered.unwrap_or_else(|| Err(TOO_SLOW.into()));
+            let offer = offer.inspect_err(|reason| self.failed(reason))?;
+            Ok(offer.pieces().clone())
         })
+    }
+
+    fn failed(&self, reason: &str) {
+        let _ = self.on_news.send(DragNews::Failed {
+            reason: reason.to_owned(),
+        });
+    }
+
+    /// What `waiting` comes to; none once `patience`, counted from the first
+    /// wait, is over.
+    async fn within<T>(
+        &self,
+        patience: Option<Duration>,
+        waiting: impl Future<Output = T>,
+    ) -> Option<T> {
+        match patience {
+            None => Some(waiting.await),
+            Some(patience) => {
+                let until = *self.waited.get_or_init(Instant::now) + patience;
+                tokio::time::timeout_at(until, waiting).await.ok()
+            }
+        }
     }
 
     async fn offered(&self) -> Result<Arc<HandOut>, String> {
@@ -126,15 +158,29 @@ impl Handing {
     }
 
     /// Waits until piece `at` is here whole; the first call starts fetching
-    /// them all. Refused before the drop, and once finished.
-    pub(crate) fn file(&self, at: usize) -> Result<PathBuf, HandOutError> {
+    /// them all. Refused before the drop, and once finished. When `patience`
+    /// is over, all of it stops.
+    pub(crate) fn file(
+        &self,
+        at: usize,
+        patience: Option<Duration>,
+    ) -> Result<PathBuf, HandOutError> {
         if !self.is_dropped() || self.finished.load(Ordering::Acquire) {
             return Err(HandOutError::Cancelled);
         }
-        tauri::async_runtime::block_on(async {
+        let had = tauri::async_runtime::block_on(self.within(patience, async {
             let offer = self.offered().await.map_err(HandOutError::Failed)?;
+            // Finished while the folder was still being listed.
+            if self.finished.load(Ordering::Acquire) {
+                return Err(HandOutError::Cancelled);
+            }
             self.begun.get_or_init(|| self.begin(&offer)).await;
             offer.file(at).await
+        }));
+        had.unwrap_or_else(|| {
+            self.failed(TOO_SLOW);
+            self.finish();
+            Err(HandOutError::Failed(TOO_SLOW.into()))
         })
     }
 
@@ -166,6 +212,9 @@ impl Handing {
     pub(crate) fn finish(&self) {
         if self.finished.swap(true, Ordering::AcqRel) {
             return;
+        }
+        if self.is_dropped() && !self.begun.initialized() {
+            let _ = self.on_news.send(DragNews::Unused);
         }
         // The core removes the files on the runtime.
         let runtime = tauri::async_runtime::handle();

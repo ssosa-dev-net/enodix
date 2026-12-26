@@ -56,7 +56,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
-use super::handing::Handing;
+use super::handing::{Handing, PATIENCE};
 use super::DragEnd;
 use crate::WebviewWindow;
 
@@ -234,9 +234,12 @@ impl IDataObject_Impl for Files_Impl {
         if asked.cfFormat == formats.effect {
             return memory(&DROPEFFECT_COPY.0.to_ne_bytes());
         }
+        // One that did not say so copies before it answers the drop, and the
+        // app's thread waits for that answer.
+        let patience = (!self.operating.load(Ordering::Acquire)).then_some(PATIENCE);
         let pieces = self
             .handing
-            .pieces()
+            .pieces(patience)
             .map_err(|_| ERROR_READ_FAULT.to_hresult())?;
         if asked.cfFormat == formats.names {
             return memory(&descriptors(&pieces));
@@ -247,11 +250,14 @@ impl IDataObject_Impl for Files_Impl {
             Err(_) if pieces.len() == 1 && !pieces[0].folder => 0,
             _ => return Err(DV_E_LINDEX.into()),
         };
-        let path = self.handing.file(at).map_err(|error| match error {
-            // Explorer stops without a word: the user knows.
-            HandOutError::Cancelled => ERROR_CANCELLED.to_hresult(),
-            HandOutError::Failed(_) => ERROR_READ_FAULT.to_hresult(),
-        })?;
+        let path = self
+            .handing
+            .file(at, patience)
+            .map_err(|error| match error {
+                // Explorer stops without a word: the user knows.
+                HandOutError::Cancelled => ERROR_CANCELLED.to_hresult(),
+                HandOutError::Failed(_) => ERROR_READ_FAULT.to_hresult(),
+            })?;
         let stream: IStream = Contents::open(path)
             .map_err(|_| ERROR_READ_FAULT.to_hresult())?
             .into();

@@ -120,17 +120,17 @@ fn files_are_fetched_once_dropped_and_not_before() {
     let tab = Tab::on(remote.path());
     let (handing, news) = tab.drag(files(&["a.cfg"]));
 
-    assert_eq!(handing.pieces().unwrap()[0].path, "a.cfg");
-    assert_eq!(handing.file(0), Err(HandOutError::Cancelled));
+    assert_eq!(handing.pieces(None).unwrap()[0].path, "a.cfg");
+    assert_eq!(handing.file(0, None), Err(HandOutError::Cancelled));
     assert!(news.try_recv().is_err(), "a transfer began before the drop");
     assert_eq!(in_transit(tab.app.data_folder()).len(), 0);
 
     handing.dropped();
-    assert_eq!(fs::read(handing.file(0).unwrap()).unwrap(), b"alpha");
+    assert_eq!(fs::read(handing.file(0, None).unwrap()).unwrap(), b"alpha");
     assert_eq!(event(&news, "files")["added"][0]["name"], "a.cfg");
     handing.finish();
     tab.keeps_nothing();
-    assert_eq!(handing.file(0), Err(HandOutError::Cancelled));
+    assert_eq!(handing.file(0, None), Err(HandOutError::Cancelled));
 }
 
 /// A folder is still being listed as the pointer passes over other programs:
@@ -143,17 +143,16 @@ fn a_folder_still_being_listed_keeps_no_program_waiting() {
     let tab = Tab::on(remote.path());
     tab.server
         .sftp_quirks()
-        .answer_late("top", Duration::from_secs(1));
+        .answer_late("top", Duration::from_secs(3));
     let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
 
-    let asked = Instant::now();
-    assert_eq!(handing.pieces().unwrap().len(), 1);
-    assert!(asked.elapsed() < Duration::from_millis(500));
+    // Its name alone: it did not wait for the rest.
+    assert_eq!(handing.pieces(None).unwrap().len(), 1);
     handing.dropped();
-    let pieces = handing.pieces().unwrap();
+    let pieces = handing.pieces(None).unwrap();
     let paths: Vec<_> = pieces.iter().map(|piece| piece.path.as_str()).collect();
     assert_eq!(paths, ["top", "top/sub", "top/sub/b.cfg"]);
-    assert_eq!(fs::read(handing.file(2).unwrap()).unwrap(), b"bravo");
+    assert_eq!(fs::read(handing.file(2, None).unwrap()).unwrap(), b"bravo");
     let started = event(&news, "folder");
     assert_eq!(started["name"], "top");
     let summary = tab.app.call(
@@ -165,6 +164,58 @@ fn a_folder_still_being_listed_keeps_no_program_waiting() {
     tab.keeps_nothing();
 }
 
+/// A program that stands still until it has the files holds the app's windows
+/// too: it is told no after a while, and the tab says why.
+#[test]
+fn a_program_that_stands_still_does_not_wait_for_ever() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("image.bin"), vec![7; 4_000_000]).unwrap();
+    let tab = Tab::on(remote.path());
+    tab.server.sftp_quirks().throttle(50_000);
+    let (handing, news) = tab.drag(files(&["image.bin"]));
+    handing.dropped();
+    let patience = Some(Duration::from_millis(500));
+    assert!(matches!(
+        handing.file(0, patience),
+        Err(HandOutError::Failed(_))
+    ));
+    let said = event(&news, "failed");
+    assert!(said["reason"].as_str().unwrap().contains("Download"));
+    tab.keeps_nothing();
+}
+
+/// A folder's name that no file here can have is refused before any program is
+/// told of it.
+#[test]
+fn a_folder_with_a_name_that_leads_elsewhere_is_not_offered() {
+    let remote = TempDir::new().unwrap();
+    let tab = Tab::on(remote.path());
+    for name in ["../up", "..", "a\\b", ""] {
+        let made = Handing::new(
+            tab.app.handle(),
+            tab.id,
+            "/".into(),
+            Dragged::Folder { name: name.into() },
+            Channel::new(|_| Ok(())),
+            Channel::new(|_| Ok(())),
+        );
+        assert!(made.is_err(), "{name:?} was offered");
+    }
+}
+
+/// A program that takes the drop and then asks for nothing is said to the tab,
+/// which has a row waiting.
+#[test]
+fn a_drop_nobody_reads_is_said() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("top")).unwrap();
+    let tab = Tab::on(remote.path());
+    let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
+    handing.dropped();
+    drop(handing);
+    event(&news, "unused");
+}
+
 /// A folder the device does not list says so in the tab.
 #[test]
 fn a_folder_that_cannot_be_listed_is_said_in_the_tab() {
@@ -174,7 +225,7 @@ fn a_folder_that_cannot_be_listed_is_said_in_the_tab() {
         name: "gone".into(),
     });
     handing.dropped();
-    assert!(handing.pieces().is_err());
+    assert!(handing.pieces(None).is_err());
     let failed: Value = match news.recv_timeout(SESSION_WAIT).unwrap() {
         InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
         InvokeResponseBody::Raw(_) => panic!("news as bytes"),
@@ -184,9 +235,11 @@ fn a_folder_that_cannot_be_listed_is_said_in_the_tab() {
 
 #[test]
 fn a_drag_is_offered_where_a_file_manager_can_take_it() {
-    // X11, whatever the desktop.
+    // X11, but for GNOME's file manager.
     assert!(takes_files("", "x11", "XFCE"));
+    assert!(takes_files("", "x11", "X-Cinnamon"));
     assert!(takes_files("", "", ""));
+    assert!(!takes_files("", "x11", "ubuntu:GNOME"));
     // Wayland: KDE's alone.
     assert!(takes_files("wayland-0", "wayland", "KDE"));
     assert!(!takes_files("wayland-0", "wayland", "ubuntu:GNOME"));

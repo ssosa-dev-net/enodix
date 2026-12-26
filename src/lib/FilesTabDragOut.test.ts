@@ -219,3 +219,74 @@ test("a press on a name that can be dragged selects no text; elsewhere it does",
     press(target.querySelector('[data-files-entry="a.bin"] td.number')!),
   ).toBe(false);
 });
+
+const newsOf = (call: number) =>
+  shell.called("files_drag_out")[call]!.args.onNews as Channel<DragNews>;
+
+const row = () =>
+  target.querySelector("[data-files-folder-summary]") as HTMLElement | null;
+
+const STARTED = {
+  run: 9,
+  added: [
+    {
+      id: 7,
+      name: "logs/a.log",
+      direction: "download",
+      local: "/private/a.log",
+      remote: "/flash/logs/a.log",
+    },
+  ],
+  failures: [],
+  failureCount: 0,
+};
+
+test("a folder another program takes has its row from the drop on, and no other folder goes meanwhile", async () => {
+  await show();
+  end = { kind: "handed" };
+  shell.answer("files_folder_summary", () => ({
+    done: 1,
+    bytes: 3,
+    failed: [],
+    failedCount: 0,
+    cancelled: 0,
+    skipped: [],
+    skippedCount: 0,
+    renamed: [],
+    renamedCount: 0,
+    deleted: 0,
+    deletesHeld: null,
+  }));
+  await pull("logs");
+  expect(row()?.dataset.filesFolderSummary).toBe("running");
+  expect(row()?.textContent).toContain("reading");
+  await pull("logs");
+  expect(dragged()).toHaveLength(1);
+  newsOf(0).onmessage({
+    kind: "folder",
+    name: "logs",
+    started: STARTED,
+  } as unknown as DragNews);
+  await settle();
+  flushSync();
+  expect(row()?.dataset.filesFolderSummary).toBe("done");
+  expect(row()?.textContent).toContain("1 file done");
+});
+
+test("a folder that fails, or that nobody reads, takes its row away and says why", async () => {
+  await show();
+  end = { kind: "handed" };
+  const told: [DragNews, string][] = [
+    [{ kind: "failed", reason: "no such folder" }, "no such folder"],
+    [{ kind: "unused" }, "did not ask for the files"],
+  ];
+  for (const [at, [news, words]] of told.entries()) {
+    await pull("logs");
+    expect(row()).not.toBeNull();
+    newsOf(at).onmessage(news);
+    await settle();
+    flushSync();
+    expect(row()).toBeNull();
+    expect(target.textContent).toContain(words);
+  }
+});

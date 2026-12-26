@@ -15,7 +15,6 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use gtk::gdk;
@@ -29,7 +28,6 @@ use crate::WebviewWindow;
 const DIRECT_SAVE: &str = "XdndDirectSave0";
 const ARK_SERVICE: &str = "application/x-kde-ark-dndextract-service";
 const ARK_PATH: &str = "application/x-kde-ark-dndextract-path";
-const BUS_PATH: &str = "/DragOut";
 
 /// How long the other side has to say the folder over D-Bus once it took the
 /// drop: it does so as it handles the drop, but after it said that it has it.
@@ -44,58 +42,56 @@ enum Asked {
     ArkPath,
 }
 
-/// The D-Bus side of a drag: one object for the app, whose calls count only
-/// while a drag waits for one.
-struct Bus {
-    connection: zbus::Connection,
-    waiting: std::sync::Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+/// The D-Bus side of one drag: an object of its own, at a path that only the
+/// program the drag is over is told, so that no other can name the folder.
+struct Address {
+    bus: &'static zbus::Connection,
+    path: String,
+    folder: mpsc::Receiver<String>,
 }
 
-struct Extract(std::sync::Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>);
+struct Extract(mpsc::Sender<String>);
 
 #[zbus::interface(name = "org.kde.ark.DndExtract")]
 impl Extract {
     #[zbus(name = "extractSelectedFilesTo")]
     fn extract_selected_files_to(&self, path: String) {
-        let waiting = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(waiting) = waiting.as_ref() {
-            let _ = waiting.send(path);
-        }
+        // The first word counts.
+        let _ = self.0.try_send(path);
     }
 }
 
-impl Bus {
-    /// The app's connection to the session's bus, made with the first drag;
-    /// none without a bus, and the drag then goes without this way.
-    async fn get() -> Option<&'static Self> {
-        static BUS: OnceCell<Option<Bus>> = OnceCell::const_new();
-        BUS.get_or_init(|| async {
-            let waiting = std::sync::Arc::new(Mutex::new(None));
-            let connecting = zbus::connection::Builder::session()
-                .ok()?
-                .serve_at(BUS_PATH, Extract(waiting.clone()))
-                .ok()?
-                .build();
-            // The button is down meanwhile.
-            let connection = tokio::time::timeout(Duration::from_secs(1), connecting)
-                .await
-                .ok()?
-                .ok()?;
-            Some(Bus {
-                connection,
-                waiting,
+impl Address {
+    /// None without a session bus: the drag then goes without this way.
+    async fn new() -> Option<Self> {
+        // One connection for the app, made with the first drag.
+        static BUS: OnceCell<Option<zbus::Connection>> = OnceCell::const_new();
+        let bus = BUS
+            .get_or_init(|| async {
+                // The button is down meanwhile.
+                tokio::time::timeout(Duration::from_secs(1), zbus::Connection::session())
+                    .await
+                    .ok()?
+                    .ok()
             })
-        })
-        .await
-        .as_ref()
+            .await
+            .as_ref()?;
+        let path = format!("/DragOut/{}", uuid::Uuid::new_v4().simple());
+        let (said, folder) = mpsc::channel(1);
+        bus.object_server()
+            .at(path.as_str(), Extract(said))
+            .await
+            .ok()?;
+        Some(Self { bus, path, folder })
     }
 
-    fn name(&self) -> Option<String> {
-        Some(self.connection.unique_name()?.to_string())
+    fn told(&self) -> Option<(String, String)> {
+        Some((self.bus.unique_name()?.to_string(), self.path.clone()))
     }
 
-    fn wait(&self, sender: Option<mpsc::UnboundedSender<String>>) {
-        *self.waiting.lock().unwrap_or_else(|e| e.into_inner()) = sender;
+    async fn close(self) {
+        let server = self.bus.object_server();
+        let _ = server.remove::<Extract, _>(self.path.as_str()).await;
     }
 }
 
@@ -109,27 +105,33 @@ enum Dropped {
 }
 
 pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEnd, String> {
-    let bus = Bus::get().await;
-    let service = bus.and_then(Bus::name);
-    let (sender, mut folders) = mpsc::unbounded_channel();
-    if let Some(bus) = bus {
-        bus.wait(Some(sender));
+    let mut address = Address::new().await;
+    let end = dragged(window, what, address.as_mut()).await;
+    if let Some(address) = address {
+        address.close().await;
     }
+    Ok(end)
+}
+
+async fn dragged(window: &WebviewWindow, what: Dragged, address: Option<&mut Address>) -> DragEnd {
+    let told = address.as_ref().and_then(|address| address.told());
     let (ended, end) = oneshot::channel();
     let begun = window.with_webview(move |platform| {
-        begin(platform.inner().upcast(), &what, service, ended);
+        begin(platform.inner().upcast(), &what, told, ended);
     });
     let ended = match begun {
         Ok(()) => end.await.unwrap_or(Dropped::Nowhere),
         Err(_) => Dropped::Nowhere,
     };
-    let folder = match ended {
-        Dropped::Nowhere => return Ok(quiet(bus, DragEnd::Nowhere)),
-        Dropped::Saved(uri) => folder_of_file(&uri),
-        Dropped::OnTheBus => match tokio::time::timeout(FOLDER_WAIT, folders.recv()).await {
-            Ok(Some(said)) => folder_said(&said),
-            _ => return Ok(quiet(bus, DragEnd::Nowhere)),
-        },
+    let folder = match (ended, address) {
+        (Dropped::Saved(uri), _) => folder_of_file(&uri),
+        (Dropped::OnTheBus, Some(address)) => {
+            match tokio::time::timeout(FOLDER_WAIT, address.folder.recv()).await {
+                Ok(Some(said)) => folder_said(&said),
+                _ => return DragEnd::Nowhere,
+            }
+        }
+        _ => return DragEnd::Nowhere,
     };
     let folder = match folder {
         // A look at the disk, which may be a slow share.
@@ -138,18 +140,7 @@ pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEn
             .unwrap_or(None),
         None => None,
     };
-    Ok(quiet(
-        bus,
-        folder.map_or(DragEnd::Elsewhere, |folder| DragEnd::Into { folder }),
-    ))
-}
-
-/// The bus is listened to no longer; `end` is how the drag ended.
-fn quiet(bus: Option<&Bus>, end: DragEnd) -> DragEnd {
-    if let Some(bus) = bus {
-        bus.wait(None);
-    }
-    end
+    folder.map_or(DragEnd::Elsewhere, |folder| DragEnd::Into { folder })
 }
 
 /// The folder of the file `uri`, where the other side would save it; none
@@ -213,7 +204,7 @@ fn release(page: &gtk::Widget) {
 fn begin(
     page: gtk::Widget,
     what: &Dragged,
-    service: Option<String>,
+    address: Option<(String, String)>,
     ended: oneshot::Sender<Dropped>,
 ) {
     if !pointer().is_some_and(|pointer| pulled(&page, &pointer)) {
@@ -230,7 +221,7 @@ fn begin(
     let source = gtk::Invisible::new();
     source.show();
     let targets = gtk::TargetList::new(&[]);
-    if service.is_some() {
+    if address.is_some() {
         for (name, asked) in [(ARK_SERVICE, Asked::ArkService), (ARK_PATH, Asked::ArkPath)] {
             targets.add(&gdk::Atom::intern(name), 0, asked as u32);
         }
@@ -255,9 +246,14 @@ fn begin(
                 }
             } else if info == Asked::ArkService as u32 {
                 *result.borrow_mut() = Dropped::OnTheBus;
-                answer(service.as_deref().unwrap_or_default().as_bytes());
+                answer(
+                    address
+                        .as_ref()
+                        .map_or("", |(service, _)| service)
+                        .as_bytes(),
+                );
             } else if info == Asked::ArkPath as u32 {
-                answer(BUS_PATH.as_bytes());
+                answer(address.as_ref().map_or("", |(_, path)| path).as_bytes());
             }
         }
     });
@@ -294,6 +290,9 @@ fn begin(
     let Some(context) =
         source.drag_begin_with_coordinates(&targets, gdk::DragAction::COPY, 1, None, -1, -1)
     else {
+        // Another program holds the pointer. The source has the sender, and
+        // stays until it is told to go.
+        unsafe { source.destroy() };
         return;
     };
     context.drag_set_icon_name(icon, 0, 0);

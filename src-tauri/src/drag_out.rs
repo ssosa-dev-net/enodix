@@ -69,11 +69,13 @@ pub(super) enum DragNews {
     },
     /// They could not be fetched.
     Failed { reason: String },
+    /// The other program is done with them and asked for none.
+    Unused,
 }
 
 /// Whether files can be dragged out of the app here at all: where no file
 /// manager would take them, the page starts no drag. Not under Wayland outside
-/// KDE: only KDE's programs have a way to say where files not yet on this
+/// KDE, nor on GNOME: only KDE's programs have a way to say where files not yet on this
 /// computer were dropped (the others read what is dragged as the pointer passes
 /// over them, before the button is let go).
 #[tauri::command]
@@ -93,7 +95,8 @@ pub(super) fn files_can_drag_out() -> bool {
 /// [`files_can_drag_out`] on Linux, by the session's own variables.
 pub(super) fn takes_files(wayland_display: &str, session: &str, desktop: &str) -> bool {
     let wayland = !wayland_display.is_empty() || session.eq_ignore_ascii_case("wayland");
-    !wayland || desktop.split(':').any(|name| name == "KDE")
+    let is = |wanted| desktop.split(':').any(|name| name == wanted);
+    is("KDE") || (!wayland && !is("GNOME"))
 }
 
 /// Drags `what` of `folder` on the device out of the window, while the button

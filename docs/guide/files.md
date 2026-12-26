@@ -517,11 +517,15 @@ the files, and the app hands them over.
 - The disk needs room for the files twice until Explorer has its copy; the
   app's own copy is deleted right after, and one that a crash left behind
   when the app starts next, once it is a day old.
-- Keep the app open until Explorer is done. A file that failed cannot be
+- Keep the app open until Explorer is done: closing it deletes that copy, and
+  the app asks before it closes only while it still downloads. A file that failed cannot be
   resumed: drag it again.
 - A program takes the files only if it accepts them the way it accepts a
   mail attachment dragged out of Outlook. One that takes only files already
   on the disk shows the "not allowed" pointer: use Download.
+- Some programs stand still until they have the files (Explorer does not),
+  and the app's windows stand still with them. After 30 seconds the app stops
+  such a hand-over and says so: use Download for large files.
 - A path in a dragged folder longer than 259 characters is left out, and the
   folder's row says so.
 

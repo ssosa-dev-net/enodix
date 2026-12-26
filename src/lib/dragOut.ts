@@ -27,7 +27,9 @@ export type DragEnd =
 export type DragNews =
   | { kind: "files"; added: Added[] }
   | { kind: "folder"; name: string; started: FolderStarted }
-  | { kind: "failed"; reason: string };
+  | { kind: "failed"; reason: string }
+  /** The program is done with them and asked for none. */
+  | { kind: "unused" };
 
 /** Whether files can be dragged out of the app on this desktop. */
 export const canDragOut = () => invoke<boolean>("files_can_drag_out");

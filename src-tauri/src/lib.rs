@@ -7782,6 +7782,9 @@ fn end_with_the_app(app: &AppHandle) {
             eprintln!("the Python setup had not stopped when the app closed");
         }
     }
+    // What Explorer has not read yet of files dragged out: a device's
+    // configurations do not stay.
+    app.state::<files::FileTabs>().browsers.remove_handed_out();
     // A rename moves logs, so before they are finished.
     app.state::<InOrder>().finish_with_the_app();
     // Last: what the devices still said while the rest ended is logged.

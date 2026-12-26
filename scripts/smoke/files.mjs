@@ -436,12 +436,19 @@ export async function filesTab({
         button: type === "mouseMoved" && !buttons ? "none" : "left",
         clickCount: type === "mouseMoved" ? 0 : 1,
       });
+    await evaluate(
+      `void (window.smokePulled = false, new MutationObserver(() => (window.smokePulled = true)).observe(document.querySelector(${json(tabOf(r1))}), { attributeFilter: ["data-files-pulling"] }))`,
+    );
     await pointer("mouseMoved", name.x, name.y, 0);
     await pointer("mousePressed", name.x, name.y, 1);
     for (const far of [4, 12, 24])
       await pointer("mouseMoved", name.x + far, name.y + far, 1);
     await pointer("mouseReleased", name.x + 24, name.y + 24, 0);
-    await sleep(500);
+    await until("a drag begun and ended", async () =>
+      evaluate(
+        `window.smokePulled && !document.querySelector(${json(tabOf(r1))}).dataset.filesPulling`,
+      ),
+    );
     if (
       await exists(
         `${tabOf(r1)} [data-transfer], ${tabOf(r1)} [data-files-error]`,

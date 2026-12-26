@@ -589,6 +589,8 @@ pub struct FileBrowsers {
     /// Where the editor's scratch folders go (#359): the app's private
     /// data folder; the system's temporary folder when none was given.
     scratch: Option<PathBuf>,
+    /// The folders made there for files handed to other programs (#167).
+    stages: Mutex<Vec<PathBuf>>,
     /// Where what is changed on the devices is recorded (#616).
     record: ActionRecord,
 }

@@ -163,7 +163,8 @@ struct PlannedFile {
     rel: String,
     local: PathBuf,
     remote: String,
-    size: u64,
+    /// None where the device did not say.
+    size: Option<u64>,
     /// The device's word, for a download (`None` for an upload).
     modified: Option<SystemTime>,
 }
@@ -171,7 +172,7 @@ struct PlannedFile {
 /// What a folder holds by its plan ([`FileBrowsers::plan_contents`]).
 pub(super) struct PlanContents {
     pub(super) folders: Vec<String>,
-    pub(super) files: Vec<(String, u64, Option<SystemTime>)>,
+    pub(super) files: Vec<(String, Option<u64>, Option<SystemTime>)>,
 }
 
 pub(super) struct PlannedFolder {
@@ -243,7 +244,7 @@ impl Walk {
             )));
         }
         // Sizes are the device's word: two of 2^63 bytes must not wrap (#349).
-        self.bytes = self.bytes.saturating_add(file.size);
+        self.bytes = self.bytes.saturating_add(file.size.unwrap_or(0));
         self.files.push(file);
         Ok(())
     }
@@ -343,7 +344,7 @@ fn walk_local(root: &Path, name: &str, remote: &str, flat: bool) -> Result<Walk,
                     rel: shown,
                     local: path,
                     remote: join_path(&remote, entry_name),
-                    size: metadata.len(),
+                    size: Some(metadata.len()),
                     modified: None,
                 })?;
             } else {
@@ -530,7 +531,7 @@ impl FileBrowsers {
                         rel: shown,
                         local: path,
                         remote: remote_path,
-                        size: entry.size.unwrap_or(0),
+                        size: entry.size,
                         modified: entry.modified,
                     })?,
                 }

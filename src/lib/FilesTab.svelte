@@ -80,7 +80,13 @@
     setActiveTransfers,
     setUnsavedEdit,
   } from "./fileTransfers.svelte";
-  import { canDragOut, dragOut, onPull, type Dragged } from "./dragOut";
+  import {
+    canDragOut,
+    dragOut,
+    onPull,
+    type Dragged,
+    type DragNews,
+  } from "./dragOut";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import PermissionsDialog from "./PermissionsDialog.svelte";
@@ -1331,34 +1337,60 @@
               modified,
             })),
           };
-    // A folder's states may come before the news of its run.
+    // A folder has its row from the drop on, while the device is still listing
+    // it: until its run is known, no other folder starts and closing asks.
+    let run: {
+      begin: (started: FolderStarted) => void;
+      fail: (reason: string) => void;
+    } | null = null;
+    let settled = false;
+    // Its states may come before the news of its run.
     const before: TransferUpdate[] = [];
     let update = (each: TransferUpdate) => {
       if (what.kind === "files") track(each);
       else before.push(each);
     };
+    const showRun = (label: string) => {
+      if (run || settled) return;
+      void runStarted(label, 0, null, "folder", (each) => {
+        update = each;
+        return new Promise((begin, fail) => (run = { begin, fail }));
+      });
+    };
+    const failed = (reason: string) => {
+      settled = true;
+      if (run) run.fail(reason);
+      else error = reason;
+    };
+    const news = (news: DragNews) => {
+      switch (news.kind) {
+        case "files":
+          return list(news.added, true);
+        case "folder":
+          showRun(news.name);
+          settled = true;
+          if (run) {
+            run.begin(news.started);
+            before.splice(0).forEach(update);
+          } else {
+            // Another folder began meanwhile, and the tab shows one.
+            void cancelFolder(news.started.run);
+            void folderSummary(news.started.run).catch(() => null);
+            error = `Not fetched: ${news.name}, because another folder is still on its way`;
+          }
+          return;
+        case "failed":
+          return failed(`Not fetched: ${news.reason}`);
+        case "unused":
+          if (run && !settled)
+            failed("Not fetched: the program did not ask for the files");
+      }
+    };
     pulling = true;
     error = null;
     try {
-      const end = await dragOut(
-        id,
-        folder,
-        what,
-        (news) => {
-          if (news.kind === "failed") error = `Not fetched: ${news.reason}`;
-          else if (news.kind === "files") list(news.added, true);
-          else {
-            const { started } = news;
-            const total = started.added.length + started.failureCount;
-            void runStarted(news.name, total, null, "folder", (each) => {
-              update = each;
-              before.splice(0).forEach(each);
-              return Promise.resolve(started);
-            });
-          }
-        },
-        (each) => update(each),
-      );
+      const end = await dragOut(id, folder, what, news, (each) => update(each));
+      if (end.kind === "handed" && what.kind === "folder") showRun(what.name);
       if (end.kind === "elsewhere")
         error =
           "Files can only be dropped in a folder of this computer. Use Download, then copy them there.";
@@ -1468,6 +1500,7 @@
   data-files-state={stateName}
   data-files-dragging={dragging || undefined}
   data-files-drag-out={dragsOut || undefined}
+  data-files-pulling={pulling || undefined}
   data-environment={production ? "production" : undefined}
 >
   <header>
@@ -1769,10 +1802,11 @@
       {:else}
         <p data-files-folder-line>
           {result.kind === "sync" ? "Synchronise" : "Folder"}
-          {result.name}: {folderEnded(result)} of {result.total} ended ({result.done}
-          done, {result.failed} failed{result.skipped > 0
-            ? `, ${result.skipped} skipped`
-            : ""}, {folderLeft(result)} left)
+          {result.name}: {#if result.run === null && result.total === 0}reading
+            what is in it{:else}{folderEnded(result)} of {result.total} ended ({result.done}
+            done, {result.failed} failed{result.skipped > 0
+              ? `, ${result.skipped} skipped`
+              : ""}, {folderLeft(result)} left){/if}
         </p>
         <progress max={Math.max(1, result.total)} value={folderEnded(result)}
         ></progress>

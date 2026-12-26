@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
@@ -89,7 +89,7 @@ enum What {
 pub struct HandOut {
     browser: BrowserId,
     what: What,
-    pieces: Vec<Piece>,
+    pieces: Arc<[Piece]>,
     stage: PathBuf,
     state: Mutex<State>,
 }
@@ -107,7 +107,7 @@ struct State {
 }
 
 impl HandOut {
-    pub fn pieces(&self) -> &[Piece] {
+    pub fn pieces(&self) -> &Arc<[Piece]> {
         &self.pieces
     }
 
@@ -133,7 +133,9 @@ impl HandOut {
                 .ok_or_else(|| HandOutError::Failed("there is no such file here".into()))?
         };
         match watch.outcome().await {
-            Outcome::Done(_) => Ok(path),
+            // Not always at the name it was to have: two names on the device may
+            // be one to this computer's disk.
+            Outcome::Done(done) => Ok(done.placed.at(&path).to_owned()),
             Outcome::Cancelled { .. } => Err(HandOutError::Cancelled),
             Outcome::Failed { error, .. } => Err(HandOutError::Failed(error.to_string())),
         }
@@ -206,6 +208,17 @@ fn remove(stage: &Path) -> bool {
     }
 }
 
+/// Whether another program may be told `name`: a plain name that a file here
+/// can have, with room for it.
+fn offerable(name: &str) -> Result<(), BrowseError> {
+    listed_name(name)?;
+    local_path(Path::new(""), name)?;
+    if !fits(name) {
+        return Err(bad_name(&format!("{name}: {NAME_TOO_LONG}")));
+    }
+    Ok(())
+}
+
 fn fits(path: &str) -> bool {
     path.encode_utf16().count() <= PIECE_NAME_MAX
 }
@@ -234,11 +247,7 @@ impl FileBrowsers {
         let mut names = Vec::new();
         let mut pieces = Vec::new();
         for file in files {
-            listed_name(&file.name)?;
-            local_path(Path::new(""), &file.name)?;
-            if !fits(&file.name) {
-                return Err(bad_name(&format!("{}: {NAME_TOO_LONG}", file.name)));
-            }
+            offerable(&file.name)?;
             pieces.push(Piece {
                 path: file.name.clone(),
                 folder: false,
@@ -256,10 +265,37 @@ impl FileBrowsers {
                 folder: folder.to_owned(),
                 names,
             },
-            pieces,
+            pieces: pieces.into(),
             stage: self.stage(),
             state: Mutex::default(),
         })
+    }
+
+    /// What can be said of the folder `name` before it is listed: its name, if
+    /// a folder on this computer can have it.
+    pub fn offer_folder_name(&self, name: &str) -> Result<Piece, BrowseError> {
+        offerable(name)?;
+        Ok(Piece {
+            path: name.to_owned(),
+            folder: true,
+            size: None,
+            modified: None,
+        })
+    }
+
+    /// Removes the files kept for other programs, whoever still wants them:
+    /// for the end of the app.
+    pub fn remove_handed_out(&self) {
+        let stages = std::mem::take(&mut *self.stages.lock().unwrap_or_else(|e| e.into_inner()));
+        for stage in stages {
+            // A transfer that is just stopping may still write there.
+            for _ in 0..10 {
+                if remove(&stage) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 
     /// Offers the folder `name` of `folder` on the device with everything in
@@ -286,7 +322,7 @@ impl FileBrowsers {
         let files = contents.files.into_iter().map(|(path, size, at)| Piece {
             path,
             folder: false,
-            size: Some(size),
+            size,
             modified: at.filter(|_| times),
         });
         Ok(HandOut {
@@ -364,6 +400,12 @@ impl FileBrowsers {
 
     async fn begin(&self, offer: &HandOut) -> Result<HandedOut, BrowseError> {
         let stage = offer.stage.clone();
+        {
+            let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+            // Those gone since need no removing.
+            stages.retain(|stage| stage.exists());
+            stages.push(stage.clone());
+        }
         tokio::task::spawn_blocking(move || make_private(&stage))
             .await
             .map_err(|error| bad_name(&error.to_string()))?
