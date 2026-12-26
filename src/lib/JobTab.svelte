@@ -1545,7 +1545,7 @@
       {/if}
       <button
         type="button"
-        class="primary"
+        class:primary={!(finding && finished)}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"

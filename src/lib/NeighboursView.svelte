@@ -812,6 +812,10 @@
     box-sizing: border-box;
   }
 
+  td button {
+    white-space: nowrap;
+  }
+
   .maybe,
   .warning {
     display: block;
