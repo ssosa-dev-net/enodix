@@ -93,7 +93,8 @@ export function thisSessionWindow(): number | null {
  * session window `into` (#85), or, when null, into a new session window,
  * whose inner size (CSS pixels) `size` keeps the terminal's columns and
  * rows. Resolves to this window's layout; null once this session window
- * closed, its last tab gone.
+ * closed, its last tab gone. `at`: where the tab was dropped (#209), as
+ * `dropTab` said.
  */
 export function openSessionWindow(
   tab: TabId,
@@ -101,6 +102,7 @@ export function openSessionWindow(
   snapshot: string,
   size: { width: number; height: number },
   into: number | null = null,
+  at: Point | null = null,
 ) {
   return invoke<Layout | null>("window_open_session", {
     tab,
@@ -108,7 +110,50 @@ export function openSessionWindow(
     snapshot,
     ...size,
     into,
+    at,
   });
+}
+
+/** A point of a page, in its pixels, or of the desktop, in physical ones. */
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** What becomes of a dropped tab (#209): nothing, a tab of the window
+ * `window` (0: the main one), or a window of its own. `at`: the point of
+ * that window's page, or of the desktop; null where that is not known. */
+export type Dropped = { at: Point | null } & (
+  { kind: "stays" } | { kind: "into"; window: number } | { kind: "newWindow" }
+);
+
+/** A tab is dragged outside this window, the pointer at `at` of its page:
+ * the window under it shows where the tab would go. */
+export function tabDraggedOver(at: Point) {
+  return invoke<void>("tab_drag_over", { ...at, ratio: devicePixelRatio });
+}
+
+/** The drag is over, or back in this window. */
+export function tabDragLeft() {
+  return invoke<void>("tab_drag_left");
+}
+
+/** This window's tab `tab` was dropped at `at` of its page, outside it: what
+ * becomes of it. Moves nothing. */
+export function dropTab(tab: TabId, at: Point) {
+  return invoke<Dropped>("tab_drop", { tab, ...at, ratio: devicePixelRatio });
+}
+
+/** Calls `handler` with where on this page a tab of another window is
+ * dragged; null once it is gone. */
+export function onTabDraggedOver(
+  handler: (at: Point | null) => void,
+): Promise<UnlistenFn> {
+  // This window's own: a plain `listen` hears every window's.
+  return getCurrentWebviewWindow().listen<Point | null>(
+    "tab-drag-over",
+    (event) => handler(event.payload),
+  );
 }
 
 /** A session a session window takes. */
@@ -139,14 +184,15 @@ export function takeTab(tab: TabId) {
   );
 }
 
-/** Calls `handler` with each tab moved into this open session window. */
+/** Calls `handler` with each tab moved into this open session window, and
+ * where on the page it was dropped, if it was dragged here (#209). */
 export function onTabArrived(
-  handler: (tab: TabId) => void,
+  handler: (tab: TabId, at: Point | null) => void,
 ): Promise<UnlistenFn> {
   // This window's own: a plain `listen` hears every window's.
-  return getCurrentWebviewWindow().listen<{ tab: TabId }>(
+  return getCurrentWebviewWindow().listen<{ tab: TabId; at: Point | null }>(
     "session-tab-arrived",
-    (event) => handler(event.payload.tab),
+    (event) => handler(event.payload.tab, event.payload.at),
   );
 }
 
@@ -178,9 +224,15 @@ export interface Docking {
 
 /** Docks this session window's tab back into the main window (its
  * session given up, `snapshot` its terminal). Resolves to this window's
- * layout; null once it closed, that being its last tab. */
-export function dockSession(tab: TabId, id: number, snapshot: string) {
-  return invoke<Layout | null>("session_dock", { tab, id, snapshot });
+ * layout; null once it closed, that being its last tab. `at`: where on the
+ * main window's page the tab was dropped (#209). */
+export function dockSession(
+  tab: TabId,
+  id: number,
+  snapshot: string,
+  at: Point | null = null,
+) {
+  return invoke<Layout | null>("session_dock", { tab, id, snapshot, at });
 }
 
 /** Docks every tab given back into the main window, in order (#85). */
@@ -268,6 +320,8 @@ export interface ArrivedSession {
   snapshot: string | null;
   record: SessionRecord | null;
   layout: Layout;
+  /** Where on this page it was dropped, if it was dragged here (#209). */
+  at?: Point | null;
 }
 
 /** Calls `handler` in the main window when it is given the restored tabs,

@@ -1398,6 +1398,7 @@ dependencies = [
  "bytes",
  "enodix-core",
  "futures",
+ "gtk",
  "libc",
  "md5",
  "proc-macro2",

@@ -67,6 +67,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globali
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "2.0"
+# Which window is under the pointer as a tab is dropped (#209): the version
+# Tauri uses.
+gtk = "0.18"
 # logind's Lock and PrepareForSleep signals (#96). The same zbus 5 that
 # tauri-plugin-opener brings, with its default features: nothing new.
 zbus = "5"
