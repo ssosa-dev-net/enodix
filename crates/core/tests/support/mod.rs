@@ -1019,6 +1019,11 @@ impl TestSshServer {
             // A small receive window, as on network devices: input larger
             // than this has to wait for the server to make room.
             window_size: 16 * 1024,
+            // russh reads a connection in one loop, which waits while a
+            // channel's queue is full. SFTP asks far ahead, so with two files
+            // on their way the usual 100 messages fill up, and the loop never
+            // reads that the client took the answers: both stand still.
+            channel_buffer_size: 100_000,
             keys: vec![host_key.clone()],
             preferred,
             ..defaults
