@@ -798,6 +798,30 @@ fn uninstalling_removes_every_task_and_keeps_the_schedules() {
     assert_eq!(memory.tasks().len(), 2);
 }
 
+/// The data folder is then as it was before the app was installed: anything
+/// in it would count as data, and keep an older version's from being moved.
+#[test]
+fn uninstalling_leaves_nothing_where_nothing_is_scheduled() {
+    let place = place();
+    let memory = MemoryScheduler::new();
+    let scheduling = Scheduling::new(&place.folder, systemd(None), memory.boxed());
+    assert_eq!(scheduling.unregister_all().unwrap(), Vec::<String>::new());
+    assert!(!place.folder.exists());
+
+    let set = set(
+        &scheduling,
+        &place,
+        new("One", ScheduledWork::Backup, Limit::All),
+    )
+    .unwrap();
+    // A record of an earlier build goes too, never the schedules beside it.
+    let record = place.folder.join(REGISTERED_FILE);
+    assert!(record.exists());
+    scheduling.unregister_all().unwrap();
+    assert!(!record.exists());
+    assert_eq!(scheduling.list(WS).unwrap(), [set]);
+}
+
 #[test]
 fn a_portable_copy_and_macos_cannot_set_a_schedule_and_a_test_run_writes_to_a_folder() {
     let data = tempfile::tempdir().unwrap();
