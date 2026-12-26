@@ -4,8 +4,8 @@
 //! window a member is in.
 
 use enodix_core::layout::{
-    GroupPasteRefused, InputOrigin, LayoutError, Member, PaneId, Split, TabId, Taken, Used, View,
-    WindowId, Windows,
+    GroupPasteRefused, InputOrigin, LayoutError, Member, PaneId, Split, TabDrop, TabId, Taken,
+    Used, View, WindowId, Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::{SessionId, Transport};
@@ -1262,6 +1262,74 @@ fn closing_a_member_in_a_session_window_drops_it_from_the_group() {
     assert!(windows.group_revision() > group);
 }
 
+#[test]
+fn a_tab_dropped_on_a_pane_leaves_the_active_pane_as_it_was() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let moving = sessions_in(&mut windows, window, 1, 3);
+    let first = windows.layout(MAIN).unwrap().active_pane();
+    let [a, b, c, d] = open(&mut windows, MAIN, 4)[..] else {
+        unreachable!()
+    };
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    // d in the second pane; the first, active, shows a of a, b and c.
+    let second = layout.split(first, Split::Right).unwrap();
+    layout.activate(a).unwrap();
+    drop(layout);
+
+    let moved = windows.move_session(window, moving[0], MAIN).unwrap();
+    windows.place_arrived(MAIN, moved, second, 0).unwrap();
+
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.pane(first).unwrap().tabs, vec![a, b, c]);
+    assert_eq!(layout.pane(first).unwrap().active, Some(a));
+    assert_eq!(layout.pane(second).unwrap().tabs, vec![moved, d]);
+    assert_eq!(layout.pane(second).unwrap().active, Some(moved));
+    assert_eq!(layout.active_pane(), second);
+
+    // An empty pane, active, stays.
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    layout.move_tab(moved, first, 0).unwrap();
+    let empty = layout.split(second, Split::Down).unwrap();
+    assert_eq!(layout.pane(empty).unwrap().tabs, vec![]);
+    drop(layout);
+    let next = windows.move_session(window, moving[1], MAIN).unwrap();
+    windows.place_arrived(MAIN, next, second, 9).unwrap();
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.pane(empty).unwrap().tabs, vec![]);
+    assert_eq!(layout.pane(second).unwrap().tabs, vec![d, next]);
+
+    // One whose pane is gone stays where it arrived.
+    let last = windows.move_session(window, moving[2], MAIN).unwrap();
+    assert_eq!(
+        windows.place_arrived(MAIN, last, PaneId(999), 0),
+        Err(LayoutError::NoSuchPane(PaneId(999)))
+    );
+    assert!(windows.layout(MAIN).unwrap().pane_of(last).is_some());
+}
+
+#[test]
+fn a_dropped_tab_leaves_no_pane_whose_own_tab_closed_meanwhile() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let moving = sessions_in(&mut windows, window, 1, 1)[0];
+    let first = open(&mut windows, MAIN, 1)[0];
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    let left = layout.active_pane();
+    let right = layout.split(left, Split::Right).unwrap();
+    let only = layout.open_tab();
+    assert_eq!(layout.pane_of(only), Some(right));
+    drop(layout);
+
+    let moved = windows.move_session(window, moving, MAIN).unwrap();
+    windows.layout_mut(MAIN).unwrap().close_tab(only).unwrap();
+    windows.place_arrived(MAIN, moved, left, 0).unwrap();
+
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.panes(), vec![left]);
+    assert_eq!(layout.pane(left).unwrap().tabs, vec![moved, first]);
+}
+
 // What reaches the group, and who may join it (#123).
 
 /// `count` tabs of `window` showing the sessions `first`, `first + 1`, ...
@@ -1796,5 +1864,69 @@ fn a_session_window_that_goes_away_hands_its_sessions_to_the_main_window_with_th
     assert_eq!(
         windows.layout(MAIN).unwrap().label_of(handed[0].tab),
         Some("core-1")
+    );
+}
+
+// A tab dragged out of its window (#209).
+
+#[test]
+fn a_dropped_tab_goes_where_it_was_dropped_and_deciding_moves_nothing() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let other = windows.open_session_window();
+    let a = open(&mut windows, MAIN, 1)[0];
+    let [b, _] = open(&mut windows, window, 2)[..] else {
+        unreachable!()
+    };
+    let c = open(&mut windows, other, 1)[0];
+    let revisions = [MAIN, window, other].map(|each| revision(&windows, each));
+
+    // Onto another window, whichever way.
+    for (from, tab, over) in [(MAIN, a, window), (window, b, MAIN), (other, c, window)] {
+        assert_eq!(
+            windows.drop_of(from, tab, Some(over)),
+            Ok(TabDrop::Into { window: over })
+        );
+    }
+    // Outside every window: one of its own, the main window's only tab too,
+    // but not a session window's, which is in one already.
+    assert_eq!(windows.drop_of(MAIN, a, None), Ok(TabDrop::NewWindow));
+    assert_eq!(windows.drop_of(window, b, None), Ok(TabDrop::NewWindow));
+    assert_eq!(windows.drop_of(other, c, None), Ok(TabDrop::Stays));
+    // Back on its own window.
+    assert_eq!(windows.drop_of(MAIN, a, Some(MAIN)), Ok(TabDrop::Stays));
+
+    assert_eq!(
+        [MAIN, window, other].map(|each| revision(&windows, each)),
+        revisions
+    );
+}
+
+#[test]
+fn a_tab_that_cannot_move_is_refused_wherever_it_is_dropped() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let view = windows
+        .layout_mut(MAIN)
+        .unwrap()
+        .open_view(preferences())
+        .unwrap();
+    let a = open(&mut windows, MAIN, 1)[0];
+
+    for over in [None, Some(window)] {
+        assert_eq!(
+            windows.drop_of(MAIN, view, over),
+            Err(LayoutError::NotASession(view))
+        );
+        assert_eq!(
+            windows.drop_of(window, a, over),
+            Err(LayoutError::NoSuchTab(a))
+        );
+    }
+    // Onto a window that closed meanwhile.
+    windows.close_window(window).unwrap();
+    assert_eq!(
+        windows.drop_of(MAIN, a, Some(window)),
+        Err(LayoutError::NoSuchWindow(window))
     );
 }
