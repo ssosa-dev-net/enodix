@@ -1717,8 +1717,9 @@ impl FileBrowsers {
         // A closed tab takes its login with it: no line of the device is held
         // for a list that nobody sees.
         let output = tokio::select! {
-            output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET) => output.map_err(refused)?,
+            biased;
             _ = gone.wait_for(|gone| *gone) => return Err(BrowseError::NotConnected),
+            output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET) => output.map_err(refused)?,
         };
         if let Some(line) = dir_listing::refusal(&output.text) {
             return Err(refused(device_text(line, 300, false)));

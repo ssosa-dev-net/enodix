@@ -1144,6 +1144,15 @@ async fn the_files_check_falls_back_to_scp_on_a_device_without_sftp() {
     let files = tempfile::TempDir::new().unwrap();
     ssh.close_sftp_and_hang_up();
     ssh.serve_scp(files.path());
+    // SCP cannot list: the check reads the file sent from `dir` (#689).
+    let size = lab::files::SIZE;
+    let name = lab::files::NAME;
+    ssh.answer_command(
+        "dir flash:",
+        &format!(
+            "Directory of flash:/\r\n\r\n   12  -rw-  {size}   Dec 25 2026 21:40:59 +00:00  {name}\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n"
+        ),
+    );
     let run = LabRun::new(files_lab(ssh.port(), Platform::Ios, "ios")).unwrap();
 
     let outcome = Check::Files.run(&run, &run.lab.devices[0]).await;
@@ -1151,7 +1160,13 @@ async fn the_files_check_falls_back_to_scp_on_a_device_without_sftp() {
     let Outcome::Passed(note) = &outcome else {
         panic!("{outcome:?}");
     };
-    for said in ["no SFTP", "SCP", "flash:", "fetched"] {
+    for said in [
+        "no SFTP",
+        "SCP",
+        "flash:",
+        "fetched",
+        "dir lists 1 entries in flash:",
+    ] {
         assert!(note.contains(said), "{note}");
     }
     // The test server reads the command as a shell does: the quoted name

@@ -1093,7 +1093,7 @@ Which device platforms and versions this was tried on is in the
   time before 1970 or after 2106 is not set. Typing up to three octal digits
   in Permissions keeps the setuid, setgid and sticky bits the device has;
   four digits set the whole mode.
-- **Free space is shown only where SFTP's `statvfs` extension answers.**
+- **Over SFTP, free space is shown only where `statvfs` answers.**
   Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
   Junos were not tried) the tab says the device does not say, and nothing
   checks an upload against it. On an SCP-only Cisco IOS or IOS-XE device,
