@@ -180,6 +180,7 @@ export const HOST_MENU_OF = {
   "data-host-fetch-file": "run",
   "data-host-back-up": "run",
   "data-host-enrich": "run",
+  "data-host-neighbours": "run",
   "data-host-move": "more",
   "data-host-delete": "more",
 };
