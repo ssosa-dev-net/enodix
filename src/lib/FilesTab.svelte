@@ -1357,9 +1357,10 @@
       if (what.kind === "files") track(each);
       else before.push(each);
     };
+    const stop = () => void stopDragOut(id).catch(() => null);
     const showRun = (label: string) => {
       if (run || settled) return;
-      stopPulled = () => void stopDragOut(id).catch(() => null);
+      stopPulled = stop;
       void runStarted(label, 0, null, "folder", (each) => {
         update = each;
         return new Promise((begin, fail) => (run = { begin, fail }));
@@ -1367,7 +1368,8 @@
     };
     const settle = () => {
       settled = true;
-      stopPulled = null;
+      // Not another drag's, which may still be waiting.
+      if (stopPulled === stop) stopPulled = null;
     };
     const failed = (reason: string) => {
       if (run && !settled) run.fail(reason);

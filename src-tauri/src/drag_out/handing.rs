@@ -170,6 +170,8 @@ impl Handing {
                     }
                 };
                 tokio::select! {
+                    // What is here already is given, however late.
+                    biased;
                     had = &mut waiting => return Some(had),
                     () = too_long => return None,
                     _ = stage.changed() => {}

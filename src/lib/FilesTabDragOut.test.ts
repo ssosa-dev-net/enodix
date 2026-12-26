@@ -301,6 +301,11 @@ test("Cancel stops a folder that has no run yet", async () => {
   const cancel = target.querySelector<HTMLButtonElement>(
     '[data-files-folder-action="cancel"]',
   )!;
+  // A file that fails meanwhile is another drag.
+  await pull("a.bin");
+  newsOf(1).onmessage({ kind: "failed", reason: "the disk is full" });
+  await settle();
+  flushSync();
   expect(cancel.disabled).toBe(false);
   cancel.click();
   expect(shell.called("files_stop_drag_out")[0]!.args.id).toBe(1);

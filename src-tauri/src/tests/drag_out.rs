@@ -180,6 +180,22 @@ fn a_program_that_stands_still_does_not_wait_for_ever() {
     tab.keeps_nothing();
 }
 
+/// The limit is for the device's part: a program that is slow with files it was
+/// given gets the ones already here.
+#[test]
+fn a_file_that_is_here_is_given_however_late() {
+    let remote = TempDir::new().unwrap();
+    fs::write(remote.path().join("a.cfg"), "alpha").unwrap();
+    let tab = Tab::on(remote.path());
+    let (handing, _news) = tab.drag(files(&["a.cfg"]));
+    handing.dropped(PATIENCE);
+    handing.file(0).unwrap();
+    handing.dropped(Duration::ZERO);
+    for _ in 0..20 {
+        assert_eq!(fs::read(handing.file(0).unwrap()).unwrap(), b"alpha");
+    }
+}
+
 /// One that answered the drop and copies afterwards holds nobody up, so it has
 /// all the time it needs, also when it waits already.
 #[test]

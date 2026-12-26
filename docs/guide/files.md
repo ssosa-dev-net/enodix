@@ -58,8 +58,8 @@ hidden files included, each with its size, time and permissions.
   desktop, a folder's window or, on Windows, another program that takes
   files. Dragging a ticked file takes every ticked file along, and a
   folder's name takes the folder with everything in it, one folder at a
-  time. Nothing is read from the device before you let go, and Esc gives the
-  drag up. See [Dragging files out](#dragging-files-out).
+  time. No file is fetched before you let go (on Windows a folder's list is
+  read as you drag it), and Esc gives the drag up. See [Dragging files out](#dragging-files-out).
 - **Edit** on a file opens it in a text editor in place of the listing
   (over SCP, where there is no listing, type the path in Fetch a file and
   press Edit). The editor opens text files up to 1 MiB and refuses a binary
