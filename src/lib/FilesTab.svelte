@@ -2898,6 +2898,9 @@
     container: files-table / inline-size;
     /* Its sticky header stays under the forms over the tab. */
     isolation: isolate;
+    /* What scrolls into view (a click, Tab) stops below that header, not
+       under it. */
+    scroll-padding-top: var(--control-height);
   }
 
   table {
