@@ -84,6 +84,7 @@ fn tab_window(label: &str) -> Option<WindowId> {
 
 /// A tab of the calling window is dragged, the pointer at `x`, `y` of its
 /// page and outside it: the page under the pointer shows where it would go.
+/// `ratio`: how many physical pixels one of the page's is.
 #[tauri::command]
 pub(super) async fn tab_drag_over(
     app: AppHandle,
@@ -91,9 +92,10 @@ pub(super) async fn tab_drag_over(
     dragged: State<'_, DraggedOver>,
     x: f64,
     y: f64,
+    ratio: f64,
 ) -> Result<(), String> {
     let from = calling_window(&window)?;
-    let under = platform::under(&app, &window, Point { x, y }).await?;
+    let under = platform::under(&app, &window, Point { x, y }, ratio).await?;
     dragged.tell(&app, under.window.filter(|(over, _)| *over != from));
     Ok(())
 }
@@ -117,6 +119,7 @@ pub(super) struct Dropped {
 
 /// The calling window's tab `tab` was dropped at `x`, `y` of its page,
 /// outside it: what becomes of it. Moves nothing.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn tab_drop(
     app: AppHandle,
@@ -126,10 +129,11 @@ pub(super) async fn tab_drop(
     tab: TabId,
     x: f64,
     y: f64,
+    ratio: f64,
 ) -> Result<Dropped, String> {
     let from = calling_window(&window)?;
     dragged.tell(&app, None);
-    let under = platform::dropped_on(&app, &window, from, Point { x, y }).await?;
+    let under = platform::dropped_on(&app, &window, from, Point { x, y }, ratio).await?;
     let drop = tabs
         .lock()
         .drop_of(from, tab, under.window.map(|(over, _)| over))
@@ -150,7 +154,8 @@ mod platform {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
 
-    /// Where the page of `window` starts on the desktop, and its scale.
+    /// Where the page of `window` starts on the desktop, and its monitor's
+    /// scale.
     fn page_of(window: &WebviewWindow) -> tauri::Result<(f64, f64, f64)> {
         let origin = window.inner_position()?;
         Ok((
@@ -164,14 +169,18 @@ mod platform {
         app: &AppHandle,
         from: &WebviewWindow,
         at: Point,
+        ratio: f64,
     ) -> Result<Under, String> {
         let (left, top, scale) = page_of(from).map_err(|error| error.to_string())?;
         // The page's own pixels: also right on a monitor of another scale,
         // as the page counts on in its window's.
         let desktop = Point {
-            x: left + at.x * scale,
-            y: top + at.y * scale,
+            x: left + at.x * ratio,
+            y: top + at.y * ratio,
         };
+        // Windows' "Text size" makes pages larger than the monitor's scale
+        // does, all by the same factor.
+        let text = ratio / scale;
         let point = POINT {
             x: desktop.x.round() as i32,
             y: desktop.y.round() as i32,
@@ -188,8 +197,8 @@ mod platform {
             Some((
                 tab_window(&label)?,
                 Point {
-                    x: (desktop.x - left) / scale,
-                    y: (desktop.y - top) / scale,
+                    x: (desktop.x - left) / (scale * text),
+                    y: (desktop.y - top) / (scale * text),
                 },
             ))
         });
@@ -204,8 +213,9 @@ mod platform {
         window: &WebviewWindow,
         _from: WindowId,
         at: Point,
+        ratio: f64,
     ) -> Result<Under, String> {
-        under(app, window, at).await
+        under(app, window, at, ratio).await
     }
 }
 
@@ -283,6 +293,7 @@ mod platform {
         app: &AppHandle,
         _from: &WebviewWindow,
         _at: Point,
+        _ratio: f64,
     ) -> Result<Under, String> {
         Ok(look(app).await?.under)
     }
@@ -292,6 +303,7 @@ mod platform {
         _window: &WebviewWindow,
         from: WindowId,
         _at: Point,
+        _ratio: f64,
     ) -> Result<Under, String> {
         let since = Instant::now();
         loop {
@@ -324,6 +336,7 @@ mod platform {
         _app: &AppHandle,
         _from: &WebviewWindow,
         _at: Point,
+        _ratio: f64,
     ) -> Result<Under, String> {
         Ok(NOWHERE)
     }
@@ -333,6 +346,7 @@ mod platform {
         _window: &WebviewWindow,
         _from: WindowId,
         _at: Point,
+        _ratio: f64,
     ) -> Result<Under, String> {
         Ok(NOWHERE)
     }

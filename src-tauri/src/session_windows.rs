@@ -548,7 +548,16 @@ struct Beside {
 
 impl Beside {
     fn of(window: &WebviewWindow, dropped: Option<Point>) -> Self {
-        let there = dropped.and_then(|at| window.monitor_from_point(at.x, at.y).ok().flatten());
+        // Compared in physical pixels: on Linux `monitor_from_point` wants
+        // logical ones.
+        let there = dropped.and_then(|at| {
+            let monitors = window.available_monitors().ok()?;
+            monitors.into_iter().find(|monitor| {
+                let (from, size) = (monitor.position(), monitor.size());
+                let (x, y) = (at.x - f64::from(from.x), at.y - f64::from(from.y));
+                x >= 0.0 && y >= 0.0 && x < size.width.into() && y < size.height.into()
+            })
+        });
         let monitor = there.or_else(|| window.current_monitor().ok().flatten());
         Self {
             from: window.outer_position().ok().map(|at| (at.x, at.y)),

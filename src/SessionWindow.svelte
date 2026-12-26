@@ -302,7 +302,7 @@
       requestKeys(mark);
       // Dragged here (#209): to the pane and place it was dropped at.
       if (place)
-        await edit({ kind: "moveTab", tab, ...place }, undefined, false);
+        await edit({ kind: "placeArrived", tab, ...place }, undefined, false);
     } catch (reason) {
       error = `A session could not move here: ${reason}`;
     }
@@ -737,10 +737,12 @@
   /** Tabs dragged out of this window (#209): the same moves. */
   const dragOut = new TabDragOut({
     refusal: (tab) =>
-      dragRefusal(
-        sessions[tab] && { closed: !!sessions[tab].restored },
-        terminals[tab],
-      ),
+      moving
+        ? "Not while another one is moving"
+        : dragRefusal(
+            sessions[tab] && { closed: !!sessions[tab].restored },
+            terminals[tab],
+          ),
     move: (tab, into, at) =>
       void (into === MAIN_WINDOW_ID ? dock(tab, at) : moveOut(tab, into, at)),
     say: (why) => (error = why),

@@ -2669,7 +2669,7 @@
     adopt(arrived.layout);
     requestKeys();
     // Dragged here (#209): to the pane and place it was dropped at.
-    if (place) void edit({ kind: "moveTab", tab: arrived.tab, ...place });
+    if (place) void edit({ kind: "placeArrived", tab: arrived.tab, ...place });
   });
 
   // The closed tabs of a session window that died, or that could not be

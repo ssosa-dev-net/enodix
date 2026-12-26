@@ -117,6 +117,9 @@ pub struct Windows {
     /// What a session tab moved to a session window showed (#84), until
     /// the window's page takes it.
     snapshots: HashMap<Member, String>,
+    /// The pane each session tab moved to a window arrived in, and the tab
+    /// that pane showed before (#209), until the tab is given its place.
+    arrivals: HashMap<Member, (PaneId, Option<TabId>)>,
     /// The session whose terminal was used last, in any window (#86).
     last_used: Option<SessionId>,
     /// Raised by every change to the group's members (#87).
@@ -317,6 +320,7 @@ impl Windows {
             group_revision: 0,
             shared: None,
             snapshots: HashMap::new(),
+            arrivals: HashMap::new(),
             last_used: None,
             files: HashMap::new(),
             places: HashMap::new(),
@@ -1050,6 +1054,7 @@ impl Windows {
         let made_for = source.made_for.get(&tab).cloned();
         let pending = source.pending.contains(&tab);
         let target = self.layouts.get_mut(&to).expect("checked above");
+        let came = (target.active_pane(), target.active_tab());
         let moved = target.open_tab();
         if let Some(label) = label {
             target.labels.insert(moved, label);
@@ -1063,6 +1068,15 @@ impl Windows {
         if pending {
             target.pending.insert(moved);
         }
+        // Only the last one to arrive in a window is placed by it.
+        self.arrivals.retain(|member, _| member.window != to);
+        self.arrivals.insert(
+            Member {
+                window: to,
+                tab: moved,
+            },
+            came,
+        );
         if let Some(session) = session {
             self.group.sessions.insert(
                 Member {
@@ -1089,6 +1103,27 @@ impl Windows {
         }
         self.publish_group();
         Ok(moved)
+    }
+
+    /// Gives the tab `tab`, dragged into `window` (#209), the place in it it
+    /// was dropped at, as [`Layout::move_tab`] does. The pane that
+    /// [`Windows::move_session`] put it in shows what it showed before, and
+    /// stays if it had no tab.
+    pub fn place_arrived(
+        &mut self,
+        window: WindowId,
+        tab: TabId,
+        pane: PaneId,
+        index: usize,
+    ) -> Result<(), LayoutError> {
+        let came = self.arrivals.remove(&Member { window, tab });
+        let mut layout = self
+            .layout_mut(window)
+            .ok_or(LayoutError::NoSuchWindow(window))?;
+        match came {
+            Some(came) => layout.place_arrived(tab, came, pane, index),
+            None => layout.move_tab(tab, pane, index),
+        }
     }
 
     /// What becomes of the tab `tab` of the window `from`, dropped over the
@@ -1419,6 +1454,7 @@ impl Windows {
     /// Drops every member and session of `window`.
     fn forget_window(&mut self, window: WindowId) {
         self.snapshots.retain(|member, _| member.window != window);
+        self.arrivals.retain(|member, _| member.window != window);
         self.files.retain(|member, _| member.window != window);
         if self.group.forget(|member| member.window == window) {
             self.group_changed();

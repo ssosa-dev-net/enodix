@@ -5193,6 +5193,12 @@ enum LayoutEdit {
         pane: PaneId,
         index: usize,
     },
+    /// Gives a tab dragged here from another window its place (#209).
+    PlaceArrived {
+        tab: TabId,
+        pane: PaneId,
+        index: usize,
+    },
     Split {
         pane: PaneId,
         direction: Split,
@@ -5357,6 +5363,11 @@ fn apply_layout_edit(
             windows.end_group();
             return Ok(None);
         }
+        LayoutEdit::PlaceArrived { tab, pane, index } => {
+            return windows
+                .place_arrived(window, tab, pane, index)
+                .map(|()| None)
+        }
         _ => {}
     }
     let mut layout = windows
@@ -5432,7 +5443,8 @@ fn apply_layout_edit(
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
         | LayoutEdit::LeaveMember { .. }
-        | LayoutEdit::EndGroup => unreachable!("group edits are applied above"),
+        | LayoutEdit::EndGroup
+        | LayoutEdit::PlaceArrived { .. } => unreachable!("applied above"),
     })
 }
 

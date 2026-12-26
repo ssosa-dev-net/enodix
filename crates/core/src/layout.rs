@@ -575,6 +575,36 @@ impl Layout {
         Ok(())
     }
 
+    /// Moves `tab`, which just arrived in the pane `came.0` (showing the tab
+    /// `came.1` before), as [`Layout::move_tab`] does, and leaves that pane
+    /// as it was: showing that tab, or without one.
+    fn place_arrived(
+        &mut self,
+        tab: TabId,
+        (from, showed): (PaneId, Option<TabId>),
+        pane: PaneId,
+        index: usize,
+    ) -> Result<(), LayoutError> {
+        self.find_pane(pane)?;
+        if from == pane || self.find_tab(tab)? != from {
+            return self.move_tab(tab, pane, index);
+        }
+        let left = self.pane_mut(from).expect("found above");
+        let shown = left.active == Some(tab);
+        take_tab(left, tab);
+        // Unless the tab it showed has gone since.
+        if shown && showed.is_none_or(|before| left.tabs.contains(&before)) {
+            left.active = showed;
+        }
+        let target = self.pane_mut(pane).expect("found above");
+        let at = index.min(target.tabs.len());
+        target.tabs.insert(at, tab);
+        target.active = Some(tab);
+        self.active_pane = pane;
+        self.changed();
+        Ok(())
+    }
+
     /// Adds a pane beside `pane` (on its right, or below it), which becomes
     /// active. If `pane` has more than one tab, the one it shows moves into
     /// the new pane; otherwise the new pane is empty, for a new connection.

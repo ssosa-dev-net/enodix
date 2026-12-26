@@ -1262,6 +1262,52 @@ fn closing_a_member_in_a_session_window_drops_it_from_the_group() {
     assert!(windows.group_revision() > group);
 }
 
+#[test]
+fn a_tab_dropped_on_a_pane_leaves_the_active_pane_as_it_was() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let moving = sessions_in(&mut windows, window, 1, 3);
+    let first = windows.layout(MAIN).unwrap().active_pane();
+    let [a, b, c, d] = open(&mut windows, MAIN, 4)[..] else {
+        unreachable!()
+    };
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    // d in the second pane; the first, active, shows a of a, b and c.
+    let second = layout.split(first, Split::Right).unwrap();
+    layout.activate(a).unwrap();
+    drop(layout);
+
+    let moved = windows.move_session(window, moving[0], MAIN).unwrap();
+    windows.place_arrived(MAIN, moved, second, 0).unwrap();
+
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.pane(first).unwrap().tabs, vec![a, b, c]);
+    assert_eq!(layout.pane(first).unwrap().active, Some(a));
+    assert_eq!(layout.pane(second).unwrap().tabs, vec![moved, d]);
+    assert_eq!(layout.pane(second).unwrap().active, Some(moved));
+    assert_eq!(layout.active_pane(), second);
+
+    // An empty pane, active, stays.
+    let mut layout = windows.layout_mut(MAIN).unwrap();
+    layout.move_tab(moved, first, 0).unwrap();
+    let empty = layout.split(second, Split::Down).unwrap();
+    assert_eq!(layout.pane(empty).unwrap().tabs, vec![]);
+    drop(layout);
+    let next = windows.move_session(window, moving[1], MAIN).unwrap();
+    windows.place_arrived(MAIN, next, second, 9).unwrap();
+    let layout = windows.layout(MAIN).unwrap();
+    assert_eq!(layout.pane(empty).unwrap().tabs, vec![]);
+    assert_eq!(layout.pane(second).unwrap().tabs, vec![d, next]);
+
+    // One whose pane is gone stays where it arrived.
+    let last = windows.move_session(window, moving[2], MAIN).unwrap();
+    assert_eq!(
+        windows.place_arrived(MAIN, last, PaneId(999), 0),
+        Err(LayoutError::NoSuchPane(PaneId(999)))
+    );
+    assert!(windows.layout(MAIN).unwrap().pane_of(last).is_some());
+}
+
 // What reaches the group, and who may join it (#123).
 
 /// `count` tabs of `window` showing the sessions `first`, `first + 1`, ...

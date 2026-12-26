@@ -300,6 +300,7 @@
     )
       return;
     (event.currentTarget as Element).setPointerCapture(event.pointerId);
+    dragged = false;
     drag = {
       tab,
       x: event.clientX,

@@ -130,7 +130,7 @@ export type Dropped = { at: Point | null } & (
 /** A tab is dragged outside this window, the pointer at `at` of its page:
  * the window under it shows where the tab would go. */
 export function tabDraggedOver(at: Point) {
-  return invoke<void>("tab_drag_over", { ...at });
+  return invoke<void>("tab_drag_over", { ...at, ratio: devicePixelRatio });
 }
 
 /** The drag is over, or back in this window. */
@@ -141,7 +141,7 @@ export function tabDragLeft() {
 /** This window's tab `tab` was dropped at `at` of its page, outside it: what
  * becomes of it. Moves nothing. */
 export function dropTab(tab: TabId, at: Point) {
-  return invoke<Dropped>("tab_drop", { tab, ...at });
+  return invoke<Dropped>("tab_drop", { tab, ...at, ratio: devicePixelRatio });
 }
 
 /** Calls `handler` with where on this page a tab of another window is

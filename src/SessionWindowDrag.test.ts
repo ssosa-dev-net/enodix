@@ -142,7 +142,11 @@ test("dropped on another session window, the tab goes there, at that point", asy
 
   dragTo(2, FAR);
   await settled();
-  expect(shell.called("tab_drag_over").at(-1)?.args).toEqual({ x: FAR, y: 5 });
+  expect(shell.called("tab_drag_over").at(-1)?.args).toEqual({
+    x: FAR,
+    y: 5,
+    ratio: 1,
+  });
   // Asked again while the pointer rests there: WebKitGTK says nothing of it.
   const asked = shell.called("tab_drag_over").length;
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -155,7 +159,7 @@ test("dropped on another session window, the tab goes there, at that point", asy
   expect(shell.called("tab_drag_over")).toHaveLength(done);
 
   expect(shell.called("tab_drop").map(({ args }) => args)).toEqual([
-    { tab: 2, x: FAR, y: 5 },
+    { tab: 2, x: FAR, y: 5, ratio: 1 },
   ]);
   expect(shell.called("window_open_session")).toHaveLength(1);
   const { args } = shell.called("window_open_session")[0];
@@ -322,7 +326,7 @@ test("a tab dropped here goes to the pane and place it was dropped at", async ()
 
   expect(tabOf(12)).not.toBeNull();
   expect(moves().map(({ args }) => args.edit)).toEqual([
-    { kind: "moveTab", tab: 12, pane: 2, index: 0 },
+    { kind: "placeArrived", tab: 12, pane: 2, index: 0 },
   ]);
 
   // Moved by the menu: at the end of the active pane, as ever.
@@ -333,4 +337,43 @@ test("a tab dropped here goes to the pane and place it was dropped at", async ()
   await shell.emit("session-tab-arrived", { tab: 13, at: null });
   await settled();
   expect(moves()).toHaveLength(1);
+});
+
+test("a drop the app cannot place keeps the session here and says why", async () => {
+  shell.answer("tab_drop", () => {
+    throw "the desktop has no pointer";
+  });
+  dragTo(2, FAR);
+  pointer(2, "pointerup", FAR);
+  await settled();
+
+  expect(moves()).toEqual([]);
+  expect(tabOf(2)).not.toBeNull();
+  expect(document.body.textContent).toContain(
+    "The tab did not move: the desktop has no pointer",
+  );
+});
+
+test("a tab dropped while another one moves stays and says why", async () => {
+  shell.answer("tab_drop", () => ({
+    kind: "into",
+    window: 4,
+    at: { x: 1, y: 1 },
+  }));
+  const answer = pending<Layout>();
+  shell.answer("window_open_session", () => answer.promise);
+  dragTo(2, FAR);
+  pointer(2, "pointerup", FAR);
+  await settled();
+  dragTo(3, FAR);
+  pointer(3, "pointerup", FAR);
+  await settled();
+
+  expect(shell.called("tab_drop")).toHaveLength(1);
+  expect(document.body.textContent).toContain(
+    "The tab did not move: Not while another one is moving.",
+  );
+  answer.resolve(layout(2, [3]));
+  await settled();
+  expect(tabOf(3)).not.toBeNull();
 });

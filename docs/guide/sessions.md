@@ -2380,6 +2380,10 @@ and a serial line send what the terminal does, the keypad included. The Backspac
 - Only a session's tab can be dragged to another window, not a Files tab, an
   editor or another view, nor a closed tab of a restored layout before you
   connect it.
+- A tab is dragged out once the pointer is past the window's edge. A maximized
+  window on a single monitor leaves no such place, and another window of the
+  app lying on top of this one is not a place to drop on: use the tab's menu
+  there.
 - On Linux with Wayland, the desktop does not tell the app where the pointer
   is while you drag. So the other window does not outline its tabs before
   you let go, and the desktop chooses where a new window opens.

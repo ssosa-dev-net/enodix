@@ -103,6 +103,8 @@ export class TabDragOut {
   #next: Point | null | undefined;
   #telling: Promise<void> | null = null;
   #looking: ReturnType<typeof setInterval> | undefined;
+  /** Whether the shell was last told of a place. */
+  #shown = false;
 
   constructor(mover: Mover) {
     this.#mover = mover;
@@ -110,11 +112,16 @@ export class TabDragOut {
 
   /** `tab` is dragged at `at`, outside this window; null: no longer. */
   over(tab: TabId, at: Point | null) {
-    // One that cannot move is shown no place to go.
-    if (at && this.#mover.refusal(tab) !== null) return;
     clearInterval(this.#looking);
-    if (at) this.#looking = setInterval(() => this.#ask(at), LOOK_EVERY);
-    this.#ask(at);
+    this.#look(tab, at);
+    if (at) this.#looking = setInterval(() => this.#look(tab, at), LOOK_EVERY);
+  }
+
+  /** One that cannot move (any longer) is shown no place to go. */
+  #look(tab: TabId, at: Point | null) {
+    const place = at && this.#mover.refusal(tab) === null ? at : null;
+    if (place || this.#shown) this.#ask(place);
+    this.#shown = place !== null;
   }
 
   #ask(at: Point | null) {
@@ -139,6 +146,7 @@ export class TabDragOut {
     await this.#telling;
     const refusal = this.#mover.refusal(tab);
     if (refusal !== null) {
+      this.#look(tab, null);
       this.#mover.say(`The tab did not move: ${refusal}.`);
       return;
     }

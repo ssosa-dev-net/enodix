@@ -837,7 +837,16 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
     `document.querySelector("[data-tab-bar]").dataset.tabBar`,
   );
   const barTabs = `[data-tab-bar="${bar}"] [data-tab]`;
+  await evaluate(
+    `document.querySelector(${json(barTabs)}).scrollIntoView({ inline: "start", block: "nearest" })`,
+  );
   const first = await boxOf(evaluate, barTabs);
+  if (
+    !(await evaluate(
+      `!!document.elementFromPoint(${first.left + 4}, ${first.top + first.height / 2})?.closest('[data-tab-bar="${bar}"]')`,
+    ))
+  )
+    fail(`the main window's first tab is not to be reached: ${json(first)}`);
   const home = await frameOf(evaluate);
   const away = await frameOf(window.evaluate);
   const target = {
