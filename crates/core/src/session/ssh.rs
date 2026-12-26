@@ -751,6 +751,23 @@ pub(super) struct DeviceConnection {
 }
 
 impl DeviceConnection {
+    /// A session channel. One opened once nobody waits for it, after the
+    /// connect timeout or because this was dropped, is closed
+    /// ([`Unclaimed`]).
+    pub(super) async fn session(&self) -> Result<Unclaimed, russh::ChannelOpenFailure> {
+        let connection = self.connection.clone();
+        let (answer, answered) = oneshot::channel();
+        tokio::spawn(async move {
+            let opened = connection.channel_open_session().await;
+            let _ = answer.send(opened.map(Unclaimed::new));
+        });
+        match tokio::time::timeout(self.timeout, answered).await {
+            Ok(Ok(Ok(channel))) => Ok(channel),
+            Ok(Ok(Err(russh::Error::ChannelOpenFailure(reason)))) => Err(reason),
+            _ => Err(russh::ChannelOpenFailure::ConnectFailed),
+        }
+    }
+
     /// The device's connect timeout.
     pub(super) fn timeout(&self) -> Duration {
         self.timeout

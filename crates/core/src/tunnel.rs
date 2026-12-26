@@ -42,6 +42,10 @@
 //! connection lost, the tunnels closed) resets it too, so that a program
 //! does not take what it got for all there was.
 //!
+//! For a host with legacy crypto on, a library lacks the algorithms: asked to
+//! ([`plan_logging_in`]), the host's tunnel logs in to the device itself and
+//! takes a login of its own from the script ([`login`], #667).
+//!
 //! The tunnels the app opens for its script jobs (#125) use connections it
 //! shares, so each new connection looks again at the chain it goes over
 //! ([`connected`]), and a lock of the vault takes the chains' logins
@@ -50,6 +54,7 @@
 //! the chains.
 
 mod job;
+mod login;
 mod way;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -72,7 +77,7 @@ use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
 use crate::policy::{self, Forbidden, ScriptTunnels};
 use crate::session::{
-    open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins,
+    open_first_hop_unattended, open_jump_chain_unattended, Carried, FullHops, HeldLogins, JobJumps,
     JumpConnections, JumpHost, JumpUse, LockGate, NegotiatedAlgorithms, Proxy, SessionManager,
     SshAuth, Unread, UnreadLimits,
 };
@@ -80,6 +85,8 @@ use crate::workspace::{HostId, Protocol, ResolvedHost, Workspace};
 
 pub(crate) use job::{JobTunnels, OpenTunnels};
 pub use job::{TunnelPlanner, TunnelsWanted};
+pub(crate) use login::DeviceLogins;
+pub use login::{DeviceLogin, TunnelLogin};
 pub use way::Way;
 
 /// How the tunnels behave.
@@ -128,6 +135,11 @@ pub struct TunnelRequest {
     /// How the workspace had it reached as this was planned: what a job
     /// compares with the way it was planned with (#125).
     pub way: Option<Way>,
+    /// How the tunnel logs in to the device itself, for a host with legacy
+    /// crypto on (#667); `None` for one whose library logs in.
+    pub login: Option<DeviceLogin>,
+    /// Why it does not, though it was asked to.
+    pub login_error: Option<String>,
 }
 
 /// What [`plan`] makes of a host behind jump hosts.
@@ -139,13 +151,31 @@ pub enum Planned {
         host: HostId,
         reason: String,
     },
+    /// It is reached directly, and a tunnel cannot log in to it (#667): the
+    /// script connects to it as it would without.
+    Direct {
+        host: HostId,
+        reason: String,
+    },
+}
+
+impl TunnelRequest {
+    /// What it is instead, not opened because of `reason`.
+    fn not_opened(&self, reason: String) -> Planned {
+        let host = self.host.clone();
+        if self.jump_hosts.is_empty() && self.proxy.is_none() {
+            Planned::Direct { host, reason }
+        } else {
+            Planned::Refused { host, reason }
+        }
+    }
 }
 
 impl Planned {
     pub fn host(&self) -> &HostId {
         match self {
             Self::Ready(request) => &request.host,
-            Self::Refused { host, .. } => host,
+            Self::Refused { host, .. } | Self::Direct { host, .. } => host,
         }
     }
 }
@@ -169,7 +199,36 @@ pub fn plan(
     ids: &[HostId],
     ports: &[u16],
 ) -> TunnelPlan {
-    plan_those(workspace, profiles, known_hosts, ids, ports, |_| Ok(()))
+    plan_those(workspace, profiles, known_hosts, ids, ports, false, |_| {
+        Ok(())
+    })
+}
+
+/// [`plan`], with the hosts among `ids` that have legacy crypto on (and a
+/// policy that lets them, [`logs_in`]): their tunnels log in to the device
+/// themselves (#667), those reached directly included. One that cannot be
+/// logged in to is [`Planned::Direct`]; behind jump hosts or a proxy it gets
+/// the tunnel it had without ([`TunnelRequest::login_error`]).
+pub fn plan_logging_in(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    known_hosts: &KnownHosts,
+    ids: &[HostId],
+    ports: &[u16],
+) -> TunnelPlan {
+    plan_those(workspace, profiles, known_hosts, ids, ports, true, |_| {
+        Ok(())
+    })
+}
+
+/// Whether a tunnel to `host` can log in to it for a script whose library
+/// lacks its algorithms: it is reached over SSH, has legacy crypto on, and
+/// the policy allows that.
+pub fn logs_in(host: &ResolvedHost) -> bool {
+    host.settings.protocol.value == Protocol::Ssh
+        && policy::in_force()
+            .legacy_crypto(host.settings.legacy_crypto.value)
+            .is_on()
 }
 
 /// [`plan`], refusing those that `may` gives a reason against before any
@@ -180,6 +239,7 @@ fn plan_those(
     known_hosts: &KnownHosts,
     ids: &[HostId],
     ports: &[u16],
+    logging_in: bool,
     may: impl Fn(&ResolvedHost) -> Result<(), String>,
 ) -> TunnelPlan {
     let allowed = policy::in_force().script_tunnels();
@@ -204,10 +264,11 @@ fn plan_those(
             reason,
         };
         let proxied = host.proxy_route().is_some();
+        let logs_in = logging_in && logs_in(&host);
         let planned = match workspace.jump_chain(&host) {
             // Whatever it is reached over: which way is not known (#620).
             Err(error) if error.is_unreadable() => refused(error.to_string()),
-            Ok(chain) if chain.is_empty() && !proxied => continue,
+            Ok(chain) if chain.is_empty() && !proxied && !logs_in => continue,
             Ok(chain)
                 if chain.is_empty() && matches!(protocol, Protocol::Telnet | Protocol::Raw) =>
             {
@@ -221,8 +282,17 @@ fn plan_those(
                 protocol.as_str()
             )),
             Err(error) => refused(format!("its jump hosts cannot be used: {error}")),
-            Ok(_) => {
-                match may(&host).and_then(|()| request(workspace, profiles, known_hosts, &host)) {
+            Ok(chain) => {
+                let direct = chain.is_empty() && !proxied;
+                let made = may(&host)
+                    .and_then(|()| request(workspace, profiles, known_hosts, &host))
+                    .and_then(|request| match logs_in {
+                        true => log_in(request, profiles, &host, direct),
+                        false => Ok(request),
+                    });
+                match made {
+                    // Its other ports need no tunnel.
+                    Ok(request) if direct => Planned::Ready(Box::new(request)),
                     Ok(mut request) => {
                         request.ports = ports
                             .iter()
@@ -231,6 +301,10 @@ fn plan_those(
                             .collect();
                         Planned::Ready(Box::new(request))
                     }
+                    Err(reason) if direct => Planned::Direct {
+                        host: id.clone(),
+                        reason,
+                    },
                     Err(reason) => refused(reason),
                 }
             }
@@ -238,6 +312,43 @@ fn plan_those(
         plan.hosts.push(planned);
     }
     plan
+}
+
+/// `request`, with the device's login. Without one, a host reached `direct`ly
+/// has no use for a tunnel.
+fn log_in(
+    mut request: TunnelRequest,
+    profiles: &Profiles<'_>,
+    host: &ResolvedHost,
+    direct: bool,
+) -> Result<TunnelRequest, String> {
+    match profiles.profile_target(&host.host.id) {
+        Ok(target) => {
+            let profile = host.settings.credential_profile.as_ref();
+            request.login = Some(DeviceLogin {
+                target,
+                profile: profile.map(|profile| profile.value.clone()),
+            });
+        }
+        Err(error) if direct => return Err(error.to_string()),
+        Err(error) => request.login_error = Some(error.to_string()),
+    }
+    Ok(request)
+}
+
+/// Those of `ids` that [`plan_logging_in`] would list, worked out without a
+/// credential store.
+pub fn tunnelled_logging_in(workspace: &Workspace, ids: &[HostId]) -> Vec<HostId> {
+    let behind = behind_jump_hosts(workspace, ids);
+    ids.iter()
+        .filter(|id| {
+            behind.contains(id)
+                || workspace
+                    .resolve_host(id)
+                    .is_some_and(|host| logs_in(&host))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Those of `ids` that [`plan`] would list (behind jump hosts, a broken
@@ -306,16 +417,7 @@ fn request(
             target.host, target.port
         ));
     }
-    let host_keys = keys
-        .iter()
-        .filter_map(|key| key.to_openssh().ok())
-        .map(|text| {
-            text.split_whitespace()
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect();
+    let host_keys = keys.iter().filter_map(key_text).collect();
     Ok(TunnelRequest {
         host: id.clone(),
         address: target.host,
@@ -326,7 +428,16 @@ fn request(
         host_keys,
         connect_timeout: target.connect_timeout,
         way: Way::of(workspace, host),
+        login: None,
+        login_error: None,
     })
+}
+
+/// `<type> <base64>`, as in a known-hosts file.
+fn key_text(key: &russh::keys::PublicKey) -> Option<String> {
+    let text = key.to_openssh().ok()?;
+    let parts: Vec<&str> = text.split_whitespace().take(2).collect();
+    Some(parts.join(" "))
 }
 
 /// A host's tunnel, once [`Tunnels::open`] has tried its chain.
@@ -345,15 +456,30 @@ pub enum TunnelState {
     Listening {
         address: String,
         port: u16,
-        /// [`TunnelRequest::host_keys`].
+        /// The keys to check by what listens at `port`:
+        /// [`TunnelRequest::host_keys`], or with a `login` the tunnel's own.
         host_keys: Vec<String>,
         /// For each of [`TunnelRequest::ports`], the port on `address`
         /// that reaches it; left out of the JSON when there are none.
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         extra_ports: BTreeMap<u16, u16>,
+        /// The tunnel logs in to the device itself (#667), and takes this
+        /// login from the script.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        login: Option<TunnelLogin>,
+        /// With a `login`: [`TunnelRequest::host_keys`], which the device
+        /// shows on its other ports.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        device_host_keys: Vec<String>,
+        /// [`TunnelRequest::login_error`].
+        #[serde(skip_serializing_if = "Option::is_none")]
+        legacy_login_error: Option<String>,
     },
     /// Not tunnelled, and why.
     Refused { reason: String },
+    /// Reached directly, and not logged in to for the script, for this
+    /// reason (#667): it connects by itself.
+    Direct { legacy_login_error: String },
 }
 
 /// What happens to the tunnels after they opened, for the owner to report.
@@ -366,6 +492,12 @@ pub enum TunnelEvent {
     /// A login to a jump host worked, but a coming release refuses it: what
     /// the user has to know (#497). Said once, as the tunnels open.
     LoginWarning { warning: String },
+    /// `host` was logged in to for the script with these outdated algorithms
+    /// (#667). Said once a host.
+    Outdated {
+        host: HostId,
+        algorithms: Vec<String>,
+    },
     /// A connection to `host` could not be carried through, or broke. The
     /// reason starts `port <n>: ` when it was to another port than SSH's.
     Failed { host: HostId, reason: String },
@@ -379,6 +511,12 @@ impl fmt::Display for TunnelEvent {
                 write!(f, "cannot connect through {}: {reason}", chain.join(" > "))
             }
             Self::LoginWarning { warning } => f.write_str(warning),
+            Self::Outdated { host, algorithms } => write!(
+                f,
+                "{host}: logged in for the script with outdated algorithms ({}): someone between \
+                 this computer and the device could read or change what passes",
+                algorithms.join(", ")
+            ),
             Self::Failed { host, reason } => write!(f, "{host}: {reason}"),
         }
     }
@@ -533,11 +671,32 @@ impl Tunnels {
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> io::Result<Tunnels> {
         let jumps = JumpUse::unattended();
-        Self::open_using(plan, known_hosts, options, jumps, None, report).await
+        let logins = DeviceLogins::alone();
+        Self::open_using(plan, known_hosts, options, jumps, logins, None, report).await
+    }
+
+    /// [`Self::open`] with the known hosts, the login gate (#488) and the
+    /// shared connections to jump hosts (#125) of `manager`, for a plan that
+    /// logs in to devices ([`plan_logging_in`]): each connection of a script
+    /// is a login to its device, and goes over one login to its jump hosts.
+    pub async fn open_with(
+        manager: &SessionManager,
+        plan: TunnelPlan,
+        options: TunnelOptions,
+        report: impl Fn(TunnelEvent) + Send + Sync + 'static,
+    ) -> io::Result<Tunnels> {
+        let logins = DeviceLogins::of(manager);
+        let job = JobJumps::new();
+        job.log_in_through(logins.run());
+        job.begin(&manager.shared_jumps());
+        let jumps = JumpUse::of_job(&job);
+        let known_hosts = manager.known_hosts();
+        Self::open_using(plan, known_hosts, options, jumps, logins, None, report).await
     }
 
     /// [`Self::open`], using the jump hosts' connections as `jumps` says
-    /// (#125): for a job's scripts, those the job holds. `vault`: the manager
+    /// (#125): for a job's scripts, those the job holds. The devices it logs
+    /// in to itself (#667), it does through `logins`. `vault`: the manager
     /// at whose next lock the logins of `plan` are dropped, and its
     /// [`SessionManager::logins_generation`] before `plan` was worked out.
     pub(crate) async fn open_using(
@@ -545,6 +704,7 @@ impl Tunnels {
         known_hosts: KnownHosts,
         options: TunnelOptions,
         jumps: JumpUse,
+        logins: DeviceLogins,
         vault: Option<(&SessionManager, u64)>,
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> io::Result<Tunnels> {
@@ -609,6 +769,15 @@ impl Tunnels {
                     });
                     continue;
                 }
+                Planned::Direct { host, reason } => {
+                    status.push(TunnelStatus {
+                        host,
+                        state: TunnelState::Direct {
+                            legacy_login_error: reason,
+                        },
+                    });
+                    continue;
+                }
                 Planned::Ready(request) => request,
             };
             let key = &keys[&request.host];
@@ -621,6 +790,22 @@ impl Tunnels {
                 });
                 continue;
             }
+            let mut request = request;
+            let device = match request.login.take() {
+                None => None,
+                Some(login) => {
+                    let using = login::Using {
+                        known_hosts: known_hosts.clone(),
+                        jumps: jumps.clone(),
+                        logins: logins.clone(),
+                        unread: options.unread,
+                        vault,
+                        report: report.clone(),
+                    };
+                    let host = request.host.clone();
+                    Some(login::Device::new(host, login, using).map_err(io::Error::other)?)
+                }
+            };
             // One listener for the SSH port, then one per extra port.
             let mut listeners = Vec::with_capacity(1 + request.ports.len());
             for device_port in std::iter::once(request.port).chain(request.ports.iter().copied()) {
@@ -633,14 +818,28 @@ impl Tunnels {
                 state: TunnelState::Listening {
                     address: address.ip().to_string(),
                     port: address.port(),
-                    host_keys: request.host_keys.clone(),
+                    host_keys: match &device {
+                        Some(device) => vec![device.host_key().to_owned()],
+                        None => request.host_keys.clone(),
+                    },
                     extra_ports: listeners[1..]
                         .iter()
                         .map(|(device_port, local, _)| (*device_port, local.port()))
                         .collect(),
+                    login: device.as_ref().map(|device| device.login()),
+                    device_host_keys: match &device {
+                        Some(_) => request.host_keys.clone(),
+                        None => Vec::new(),
+                    },
+                    legacy_login_error: request.login_error.clone(),
                 },
             });
             let request: Arc<TunnelRequest> = Arc::from(request);
+            let mut listeners = listeners.into_iter();
+            if let Some(device) = device {
+                let (_, _, listener) = listeners.next().expect("one for the SSH port");
+                tasks.push(tokio::spawn(login::serve(listener, device)));
+            }
             for (device_port, _, listener) in listeners {
                 tasks.push(tokio::spawn(serve(
                     listener,
@@ -660,14 +859,19 @@ impl Tunnels {
     /// its own reason.
     fn refused(plan: TunnelPlan, forbidden: Forbidden) -> Self {
         let status = plan.hosts.into_iter().map(|planned| {
-            let (host, reason) = match planned {
-                Planned::Ready(request) => (request.host.clone(), forbidden.to_string()),
-                Planned::Refused { host, reason } => (host, reason),
+            let planned = match planned {
+                Planned::Ready(request) => request.not_opened(forbidden.to_string()),
+                refused => refused,
             };
-            TunnelStatus {
-                host,
-                state: TunnelState::Refused { reason },
-            }
+            let host = planned.host().clone();
+            let state = match planned {
+                Planned::Direct { reason, .. } => TunnelState::Direct {
+                    legacy_login_error: reason,
+                },
+                Planned::Refused { reason, .. } => TunnelState::Refused { reason },
+                Planned::Ready(_) => unreachable!("refused above"),
+            };
+            TunnelStatus { host, state }
         });
         Self {
             status: status.collect(),
@@ -689,9 +893,17 @@ impl Drop for Tunnels {
     }
 }
 
-/// A port of this computer for one port of one host.
+/// A port of this computer for one port of one host, which no other program
+/// can take beside it.
 async fn listen(_allowed: &ScriptTunnels) -> io::Result<TcpListener> {
-    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+    #[cfg(windows)]
+    crate::session::exclusive_address_use(&socket)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
 }
 
 /// Accepts connections to one port of one host until aborted; aborting it

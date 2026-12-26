@@ -20,6 +20,8 @@ at most one of ``folder``
 from its credential profile; ``False`` reads no store); ``tunnels``
 (default: as ``credentials``; open loopback tunnels to the hosts behind
 jump hosts, logging in to the jump hosts with their stored profiles);
+``legacy_login`` (default: on when ``credentials`` and ``tunnels`` are; have
+enodix log in to the hosts with legacy crypto on, see below);
 ``tunnel_ports`` (other device ports the tunnels carry, such as
 ``[830, 443]``; default none); ``allow_unchecked_host_keys`` (default
 ``False``; see below).
@@ -116,6 +118,19 @@ tunnels off) is never connected to directly: its ``hostname`` and
 ``port`` are ``None`` and it gets no login, so its tasks fail, and
 ``enodix.tunnel_error`` says why. So does a host whose jump host or proxy is
 set in the workspace but cannot be read (the export's ``way_error``).
+
+Hosts with legacy crypto on (the export's ``legacy_login``) may need outdated
+algorithms that the libraries no longer have. enodix logs in to those itself,
+with the host's stored login and the host keys the app trusts, and carries the
+session (``enodix.legacy_login`` true, #667): the connection options of the
+plugins that check the host's key then hold the address, port and host key of
+a listener on this computer, with a username and password made for this run;
+the enable secret stays the device's. ``Host.hostname`` and ``Host.port`` stay
+the device's own where it is reached directly, for whatever else a script does
+with it; behind jump hosts they are the tunnel's, as above, and every plugin
+named in ``allow_unchecked_host_keys`` gets the tunnel's login there. Where
+enodix cannot log in, the host is left as it would be without, and
+``enodix.legacy_login_error`` and a warning say why.
 """
 
 from __future__ import annotations
@@ -138,6 +153,8 @@ from . import CliFailed, Folder, EnodixError, LoginsRefused, Tunnels, host_crede
 from ._algorithms import disabled_algorithms
 from ._agent_key import AgentKeyRefused, AgentKeys, login_options as _agent_login_options
 from ._tunnel import (
+    LEGACY_AUTH_TIMEOUT,
+    legacy_login as _legacy_login,
     no_chain_reason,
     Unreachable,
     _behind_any,
@@ -207,6 +224,7 @@ class EnodixInventory:
         tunnels: Optional[bool] = None,
         tunnel_ports: Optional[Iterable[int]] = None,
         allow_unchecked_host_keys: Union[bool, Iterable[str], Mapping[str, Iterable[str]]] = False,
+        legacy_login: Optional[bool] = None,
     ) -> None:
         self.workspace = workspace
         self.folder = folder
@@ -214,6 +232,10 @@ class EnodixInventory:
         self.hosts = hosts
         self.credentials = credentials
         self.tunnels = credentials if tunnels is None else tunnels
+        #: Whether enodix logs in to the hosts with legacy crypto on (#667).
+        self.legacy_login = (
+            self.credentials and self.tunnels if legacy_login is None else legacy_login
+        )
         #: Other device ports the tunnels carry (checked here, before
         #: anything is read).
         self.tunnel_ports = ports_of(tunnel_ports)
@@ -232,6 +254,16 @@ class EnodixInventory:
         )
         logins = _logins(exported) if self.credentials else {}
         tunnelled, failure = self._tunnel(exported)
+        one_time: Dict[str, Dict[str, str]] = {}
+        not_logged_in: Dict[str, str] = {}
+        for host in self._legacy(exported):
+            login = self.opened.login(host) if self.opened else None
+            if login:
+                one_time[host] = login
+            elif self.opened and host in self.opened.legacy_login_errors:
+                not_logged_in[host] = self.opened.legacy_login_errors[host]
+            elif failure:
+                not_logged_in[host] = failure
         return build_inventory(
             exported,
             logins,
@@ -239,13 +271,23 @@ class EnodixInventory:
             failure,
             self.tunnel_ports,
             self.allow_unchecked_host_keys,
+            one_time,
+            not_logged_in,
         )
+
+    def _legacy(self, exported: Mapping[str, Any]) -> List[str]:
+        """The hosts enodix is to log in to (#667); none from an
+        ``enodix-cli`` that cannot."""
+        if not (self.legacy_login and self.credentials and self.tunnels):
+            return []
+        return [host["id"] for host in exported["hosts"] if host.get("legacy_login")]
 
     def _tunnel(
         self, exported: Mapping[str, Any]
     ) -> Tuple[Mapping[str, Mapping[str, Any]], Optional[str]]:
         """The tunnels to the hosts behind jump hosts, or why there are none."""
-        if not any(_behind(host) for host in exported["hosts"]):
+        legacy = bool(self._legacy(exported))
+        if not legacy and not any(_behind(host) for host in exported["hosts"]):
             return {}, None
         if not self.tunnels:
             return {}, "no tunnel was opened: the inventory was loaded with tunnels off"
@@ -256,6 +298,7 @@ class EnodixInventory:
                 filter=self.filter,
                 hosts=self.hosts,
                 ports=self.tunnel_ports,
+                **({"legacy_login": True} if legacy else {}),
             )
         except EnodixError as error:
             return {}, f"the tunnels could not be opened: {error}"
@@ -345,6 +388,8 @@ def build_inventory(
     tunnel_failure: Optional[str] = None,
     tunnel_ports: Sequence[int] = (),
     allow_unchecked_host_keys: Any = False,
+    legacy_logins: Optional[Mapping[str, Mapping[str, str]]] = None,
+    legacy_login_errors: Optional[Mapping[str, str]] = None,
 ) -> Inventory:
     """The Nornir inventory of an export (:func:`enodix.inventory`) with
     the given logins (:func:`enodix.credentials`, by host id) and tunnels
@@ -354,10 +399,14 @@ def build_inventory(
     with, answered for every host in ``enodix.ports``. An SSH host whose key
     is not checked (``enodix.host_key_checked`` False), or a plugin that does
     not check the key, is given no login unless ``allow_unchecked_host_keys``
-    names it (see the module documentation)."""
+    names it (see the module documentation). ``legacy_logins`` are the logins
+    of the tunnels that log in to their host (:meth:`enodix.Tunnels.login`),
+    ``legacy_login_errors`` why others do not."""
     allow = _allowed(allow_unchecked_host_keys)
     logins = logins or {}
     tunnelled = tunnelled or {}
+    legacy_logins = legacy_logins or {}
+    legacy_login_errors = legacy_login_errors or {}
     defaults = Defaults()
     groups = Groups()
     for folder in exported["folders"]:
@@ -419,7 +468,9 @@ def build_inventory(
             allow.get("*", frozenset()) | allow.get(exported_host["id"], frozenset()),
             agent_keys,
             disabled,
+            legacy_logins.get(exported_host["id"]),
         )
+        host.data["enodix"]["legacy_login_error"] = legacy_login_errors.get(exported_host["id"])
         hosts[host.name] = host
         error = host.data["enodix"]["tunnel_error"]
         if error:
@@ -480,6 +531,13 @@ def build_inventory(
             len(napalm_withheld),
             ", ".join(napalm_withheld),
         )
+    if legacy_login_errors:
+        LOG.warning(
+            "%d host(s) with legacy crypto on are not logged in to by enodix, so a library that "
+            "lacks their algorithms cannot connect (enodix.legacy_login_error): %s",
+            len(legacy_login_errors),
+            "; ".join(f"{host} ({error})" for host, error in legacy_login_errors.items()),
+        )
     if refused:
         LOG.warning(
             "%d host(s) behind jump hosts or a proxy could not be tunnelled (enodix.tunnel_error); "
@@ -527,6 +585,7 @@ def _host(
     allowed: frozenset = frozenset(),
     agent_keys: Optional[AgentKeys] = None,
     disabled: Optional[Mapping[str, List[str]]] = None,
+    one_time: Optional[Mapping[str, str]] = None,
 ) -> Host:
     settings = exported["settings"]
     custom = dict(exported["custom"])
@@ -536,6 +595,12 @@ def _host(
         if exported.get(field) is not None:
             data[field] = exported[field]
     data["tags"] = list(exported["tags"])
+    # enodix logs in to it (#667): the plugins that check go to the tunnel
+    # with its login. One reached directly keeps its own address for the rest.
+    door = tunnel if one_time and login and "port" in tunnel else None
+    beside = door is not None and not _behind_any(exported)
+    if beside:
+        tunnel = {}
     listening = "port" in tunnel
     # Reached through a proxy and not tunnelled (#127): never connected to
     # directly, which would skip the proxy and look its name up here. It
@@ -557,6 +622,7 @@ def _host(
         ),
         "tunnel_error": tunnel.get("error"),
         "ports": ports,
+        "legacy_login": door is not None,
         "withheld": list(exported["withheld"]),
         "custom": custom,
     }
@@ -564,13 +630,18 @@ def _host(
     # host reached directly over SSH from the keys the app trusts for it.
     ssh = settings.get("protocol") == "ssh"
     checked: Optional[Mapping[str, Any]] = None
-    if listening:
+    if door is not None:
+        checked = door
+    elif listening:
         checked = tunnel
     elif not _behind_any(exported) and ssh:
         checked = direct_host_keys(exported)
     data["enodix"]["host_key_checked"] = checked is not None
     # "Only this key" with a key the agent does not hold: no login (#262).
     agent_refusal: Optional[str] = None
+    own_login = login
+    if door is not None and login is not None and one_time is not None:
+        login = _legacy_login(login, one_time)
     try:
         username, password, extras = _login(login, agent_keys, ssh)
     except AgentKeyRefused as error:
@@ -581,6 +652,9 @@ def _host(
     unchecked: List[str] = []
     # "Only this key": the plugins that cannot be held to it get no login.
     only_key = ssh and login is not None and _only_this_key(login)
+    if beside and own_login is not None:
+        # For those that go to the device themselves.
+        only_key = _only_this_key(own_login)
     only_key_withheld: List[str] = []
     host_username: Optional[str] = None
     host_password: Optional[str] = None
@@ -613,12 +687,27 @@ def _host(
                 # It would offer the agent's other keys (#262): no login.
                 only_key_withheld.append(plugin)
                 continue
+            if beside and not checks:
+                # It goes to the device itself, with the device's login.
+                try:
+                    theirs = _login(own_login, agent_keys, ssh)
+                except AgentKeyRefused as error:
+                    LOG.warning("%s: %s is given no login: %s", exported["id"], plugin, error)
+                    continue
+                options[plugin] = _plugin_options(plugin, theirs[0], theirs[1], theirs[2].get(plugin, {}))
+                unchecked.append(plugin)
+                granted.append(plugin)
+                continue
             values = dict(extras.get(plugin, {}))
             if checks:
                 values.update(key_options[plugin])
             else:
                 unchecked.append(plugin)
+            if door is not None and plugin in ("netmiko", "napalm"):
+                values["auth_timeout"] = LEGACY_AUTH_TIMEOUT
             options[plugin] = _plugin_options(plugin, username, password, values)
+            if beside and door is not None:
+                options[plugin].hostname, options[plugin].port = door["address"], door["port"]
             granted.append(plugin)
     if disabled and ssh:
         _leave_out(options, settings.get("platform"), disabled)

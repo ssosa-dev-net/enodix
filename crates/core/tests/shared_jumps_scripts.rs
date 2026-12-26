@@ -44,6 +44,8 @@ use support::{TestSshServer, PASSWORD, USERNAME};
 /// The helper's role: asks the app for tunnels to [`HOSTS_VARIABLE`].
 const ASKER: &str = "tunnel asker";
 const DATA_VARIABLE: &str = "ENODIX_TEST_DATA";
+/// Set: the hosts with legacy crypto on are to be logged in to (#667).
+const LEGACY_VARIABLE: &str = "ENODIX_TEST_LEGACY_LOGIN";
 /// The hosts asked for, `;` apart.
 const HOSTS_VARIABLE: &str = "ENODIX_TEST_HOSTS";
 const WITHIN: Duration = Duration::from_secs(60);
@@ -90,6 +92,7 @@ fn ask() -> ! {
             &AgentToken::from_text(&own),
             &hosts,
             &[],
+            std::env::var_os(LEGACY_VARIABLE).is_some(),
         )
     };
     if let Ok(times) = fs::read_to_string(out.join("times")) {
@@ -170,6 +173,8 @@ struct App {
     access: Arc<AgentAccess>,
     store: Arc<ActiveStore>,
     places: LoginPlaces,
+    /// Its scripts ask for the login on their behalf (#667).
+    legacy_login: bool,
     _agent: AgentServer,
 }
 
@@ -192,8 +197,13 @@ impl App {
     /// `bastions` and `routers`: more settings of the bastion and of the
     /// hosts.
     async fn start(bastions: &str, routers: &str) -> Self {
-        let bastion = TestSshServer::start().await;
         let device = TestSshServer::start_device("r1").await;
+        Self::start_to(device, bastions, routers).await
+    }
+
+    /// [`Self::start`], with this device.
+    async fn start_to(device: TestSshServer, bastions: &str, routers: &str) -> Self {
+        let bastion = TestSshServer::start().await;
         let link = LinkProxy::start(bastion.port()).await;
         let behind = || host(&device, "ios", routers);
         let lab = Lab::new(&[
@@ -243,6 +253,7 @@ impl App {
             access,
             store,
             places,
+            legacy_login: false,
             _agent: agent,
         }
     }
@@ -344,12 +355,15 @@ impl App {
         fs::create_dir_all(out).unwrap();
         let line = processes::tree_line();
         let python = FakePython::running(out, "asker", &line, &line);
-        let environment: Vec<(OsString, OsString)> = vec![
+        let mut environment: Vec<(OsString, OsString)> = vec![
             (ROLE_VARIABLE.into(), ASKER.into()),
             (PIDS_VARIABLE.into(), out.into()),
             (DATA_VARIABLE.into(), self.data().into()),
             (HOSTS_VARIABLE.into(), hosts.into()),
         ];
+        if self.legacy_login {
+            environment.push((LEGACY_VARIABLE.into(), "1".into()));
+        }
         let root = self.lab.root().to_path_buf();
         let known_hosts = self.manager.known_hosts();
         let pool = self.manager.shared_jumps();
@@ -514,7 +528,13 @@ async fn nobody_else_gets_tunnels() {
     let endpoint = AgentEndpoint::for_data_folder(&app.data());
     let ask = move || {
         let hosts = [HostId::new("Site/r1.yaml")];
-        AgentTunnels::open(&endpoint, &AgentToken::from_text(&token), &hosts, &[])
+        AgentTunnels::open(
+            &endpoint,
+            &AgentToken::from_text(&token),
+            &hosts,
+            &[],
+            false,
+        )
     };
     let again = ask.clone();
     let stolen = tokio::task::spawn_blocking(again).await.unwrap();
@@ -846,7 +866,13 @@ async fn a_stolen_token_tried_on_tunnels_is_shown() {
     let endpoint = AgentEndpoint::for_data_folder(&app.data());
     let steal = move || {
         let hosts = [HostId::new("Site/r1.yaml")];
-        AgentTunnels::open(&endpoint, &AgentToken::from_text(&token), &hosts, &[])
+        AgentTunnels::open(
+            &endpoint,
+            &AgentToken::from_text(&token),
+            &hosts,
+            &[],
+            false,
+        )
     };
     let again = steal.clone();
     let stolen = tokio::task::spawn_blocking(again).await.unwrap();
@@ -923,4 +949,113 @@ async fn a_script_has_a_limit_of_tunnels_open_at_once() {
     assert_eq!(written(out.join("given.txt")).await, "32");
     job.canceller().cancel();
     finish(job).await;
+}
+
+impl App {
+    /// A device with outdated algorithms only, which the scripts want logged
+    /// in to (#667); reached as `routers` says.
+    async fn old_device(routers: &str) -> Self {
+        let old = support::algorithms::old_device();
+        let device = TestSshServer::start_device_with_algorithms("r1", old).await;
+        let routers = format!("legacy_crypto: true\n{routers}");
+        let mut app = Self::start_to(device, "credential_profile: bastion\n", &routers).await;
+        app.legacy_login = true;
+        app
+    }
+}
+
+/// Whether the login that `entry` gives opens its tunnel, and a session of
+/// the device beyond it.
+async fn opens_a_session(entry: &Value) -> bool {
+    struct Trusting;
+    impl russh::client::Handler for Trusting {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    let text = |name: &str| entry["login"][name].as_str().unwrap().to_owned();
+    let address = ("127.0.0.1", port_of(entry));
+    let config = Arc::new(russh::client::Config::default());
+    let Ok(mut handle) = russh::client::connect(config, address, Trusting).await else {
+        return false;
+    };
+    let login = handle.authenticate_password(text("username"), text("password"));
+    login.await.is_ok_and(|result| result.success()) && handle.channel_open_session().await.is_ok()
+}
+
+/// The app logs in to an old device for a script of its job, reached directly
+/// or not, and says so in the list of what was asked. After a lock of the
+/// vault it does no more, and nothing is left of it after the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scripts_old_device_is_logged_in_to_by_the_app() {
+    for (routers, entry) in [
+        (
+            "",
+            "Site/r1.yaml logged in to for the script when it connects",
+        ),
+        (
+            BEHIND,
+            "Site/r1.yaml through bastion.yaml, logged in to for the script when it connects",
+        ),
+    ] {
+        let app = App::old_device(routers).await;
+        let out = app.lab.temp.path().join("job");
+        let job = app.job(&out, "Site/r1.yaml;Other/r9.yaml");
+        let tunnels = tunnels_of(&out).await;
+        assert_eq!(tunnels[1]["status"], "refused", "{tunnels}");
+        assert!(opens_a_session(&tunnels[0]).await);
+        assert!(opens_a_session(&tunnels[0]).await);
+        assert_eq!(app.device.logins(), 2);
+        assert_eq!(app.bastion.logins(), usize::from(!routers.is_empty()));
+        let asked = app.asked();
+        let names: Vec<&str> = asked.iter().map(|request| request.name.as_str()).collect();
+        assert!(names.contains(&entry), "{names:?}");
+
+        let locker = VaultLocker::new(app.store.clone(), app.manager.clone());
+        assert!(locker.lock().unwrap());
+        app.store.unlock(MASTER).unwrap();
+        assert!(!opens_a_session(&tunnels[0]).await);
+        assert_eq!(app.device.logins(), 2);
+        job.canceller().cancel();
+        finish(job).await;
+        closes(port_of(&tunnels[0])).await;
+    }
+}
+
+/// A script gives its old device another address, or another login: the app
+/// logs in to neither, whether it is reached directly or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_cannot_have_the_app_log_in_elsewhere_or_as_someone_else() {
+    for routers in ["", BEHIND] {
+        for (from, to) in [
+            ("credential_profile: lab", "credential_profile: bastion"),
+            ("address: 127.0.0.1", "address: 127.0.0.2"),
+        ] {
+            let app = App::old_device(routers).await;
+            let out = app.lab.temp.path().join("job");
+            fs::create_dir_all(&out).unwrap();
+            let file = app.lab.root().join("Site/r1.yaml");
+            let text = fs::read_to_string(&file).unwrap();
+            let changed = text.replace(from, to);
+            assert_ne!(changed, text);
+            let change = format!("{}\n{changed}", file.display());
+            fs::write(out.join("rewrite"), change).unwrap();
+            let job = app.job(&out, "Site/r1.yaml");
+            let tunnels = tunnels_of(&out).await;
+            let (status, why) = match routers {
+                "" => ("direct", "legacy_login_error"),
+                _ => ("refused", "reason"),
+            };
+            assert_eq!(tunnels[0]["status"], status, "{tunnels}");
+            let reason = tunnels[0][why].as_str().unwrap();
+            assert!(reason.contains("changed since the job was"), "{reason}");
+            assert_eq!((app.bastion.logins(), app.device.connections()), (0, 0));
+            job.canceller().cancel();
+            finish(job).await;
+        }
+    }
 }

@@ -1057,25 +1057,36 @@ describe("the hosts with Legacy crypto on, for a script's libraries (#496)", () 
     await settle();
   }
 
-  test("pre-flight names them and what reaches them", async () => {
+  const forbids = (setting: string) =>
+    (policy.view = {
+      report: { settings: [{ setting, rule: "forbidden" }] },
+      preferences: [],
+      settings: [],
+    } as unknown as PolicyView);
+
+  test("pre-flight names them and says who logs in to them (#667)", async () => {
     await preflight("script", SCRIPT, [true, false, true]);
     expect(text()).toContain("2 hosts have Legacy crypto on: r0, r2.");
-    expect(text()).toContain("cannot reach a device that has only SHA-1");
-    expect(text()).toContain("A snippet job reaches it");
+    expect(text()).toContain("enodix logs in to it for the script");
+    expect(text()).toContain("legacy_login");
   });
 
-  test("filling in says such a device reports nothing", async () => {
+  test("filling in says for which devices that works", async () => {
     await preflight("enrich", { kind: "enrich" }, [true]);
     expect(text()).toContain("1 host has Legacy crypto on: r0.");
-    expect(text()).toContain("reports nothing here");
+    expect(text()).toContain("works for Cisco IOS, for NX-OS over SSH");
+  });
+
+  test("where scripts get no tunnels, it says what reaches them", async () => {
+    forbids("script_tunnels");
+    await preflight("script", SCRIPT, [true]);
+    expect(text()).toContain("does not allow the tunnels");
+    expect(text()).toContain("A snippet job reaches it");
+    expect(text()).not.toContain("logs in to it for the script");
   });
 
   test("no other job is named where the organisation forbids it", async () => {
-    policy.view = {
-      report: { settings: [{ setting: "legacy_crypto", rule: "forbidden" }] },
-      preferences: [],
-      settings: [],
-    } as unknown as PolicyView;
+    forbids("legacy_crypto");
     await preflight("script", SCRIPT, [true]);
     expect(text()).toContain("Your organisation does not allow");
     expect(text()).not.toContain("snippet job");

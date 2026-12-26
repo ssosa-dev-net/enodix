@@ -2,7 +2,7 @@
 //! tried by hand without a real device:
 //!
 //! ```text
-//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]
+//! cargo run -p enodix-core --example test_ssh_server -- 2222 [--agent <pipe or socket>] [--old-device <port>] [--old-router] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]
 //! ```
 //!
 //! Port 0 (for any of them) takes a free one; the lines printed name it.
@@ -15,7 +15,9 @@
 //! profile. With `--old-device`, a second server with the same login
 //! listens on the given port, restricted to an old device's algorithms
 //! (`support::algorithms::old_device`): it is reached only with the
-//! legacy-crypto switch on. With `--telnet`, the in-process telnet server
+//! legacy-crypto switch on; with `--old-router`, one so restricted whose shell
+//! runs in device mode (see `--device`) listens on a free port, and its host key
+//! is printed too (#667). With `--telnet`, the in-process telnet server
 //! (`tests/support/telnet.rs`, same username and password, asked for in
 //! the terminal) listens on the given port; with `--telnet-tls`, the same
 //! device over TLS (#133), with a self-signed certificate made at start
@@ -89,7 +91,7 @@ const DEVICE_HOSTNAME: &str = "lab-r1";
 
 fn usage() -> ! {
     eprintln!(
-        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]"
+        "usage: test_ssh_server [port] [--agent <pipe or socket>] [--old-device <port>] [--old-router] [--telnet <port>] [--telnet-tls <port>] [--telnet-tls-ca <port> <CA file>] [--device <port>] [--credential-agent <data folder> <workspace id>] [--sftp <folder>] [--sftp-space <free> <total>] [--scp-only <port> <folder>] [--banner <port>] [--unsupported-device <port>] [--small-group-device <port>] [--encrypted-key <file>] [--named-key-agent <pipe or socket>] [--keys-tried <file>]"
     );
     std::process::exit(2);
 }
@@ -99,6 +101,7 @@ async fn main() {
     let mut port = 2222;
     let mut agent_path = None;
     let mut old_device_port = None;
+    let mut wants_old_router = false;
     let mut telnet_port = None;
     let mut telnet_tls_port = None;
     let mut telnet_tls_ca: Option<(u16, std::path::PathBuf)> = None;
@@ -124,6 +127,8 @@ async fn main() {
         } else if arg == "--old-device" {
             let port = args.next().unwrap_or_else(|| usage());
             old_device_port = Some(port.parse().unwrap_or_else(|_| usage()));
+        } else if arg == "--old-router" {
+            wants_old_router = true;
         } else if arg == "--device" {
             let port = args.next().unwrap_or_else(|| usage());
             device_port = Some(port.parse().unwrap_or_else(|_| usage()));
@@ -187,6 +192,13 @@ async fn main() {
             .await,
         ),
         None => None,
+    };
+    let old_router = if wants_old_router {
+        let algorithms = support::algorithms::old_device();
+        let hostname = DEVICE_HOSTNAME;
+        Some(support::TestSshServer::start_device_with_algorithms(hostname, algorithms).await)
+    } else {
+        None
     };
     let device = match device_port {
         Some(port) => Some(support::TestSshServer::start_device_on(port, DEVICE_HOSTNAME).await),
@@ -346,6 +358,13 @@ async fn main() {
         "host key: {}",
         server.host_key().to_openssh().unwrap_or_default()
     );
+    if let Some(old_router) = &old_router {
+        println!(
+            "old router host key: {}",
+            old_router.host_key().to_openssh().unwrap()
+        );
+        println!("old router listening on 127.0.0.1:{}", old_router.port());
+    }
     if let Some(device) = &device {
         println!(
             "device host key: {}",

@@ -42,7 +42,7 @@ Usage:
   {NAME} credentials <workspace folder> --host <id>...
   {NAME} secret <workspace folder> <name>
   {NAME} tunnel <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
-                [--port <number>...]
+                [--port <number>...] [--legacy-login]
   {NAME} netbox preview|apply <workspace folder> --url <address> --token-secret <name>
                 [--nautobot] [--site <slug>...] [--role <slug>...] [--tag <slug>...]
                 [--status <name>...] [--folder <path>] [--ca-file <pem file>]
@@ -105,7 +105,14 @@ tunnel      opens a loopback tunnel to each host behind jump hosts (in the
             443) is a device port tunnelled too, for every host, through
             the same jump hosts; a listening host then has \"extra_ports\",
             from device port to the 127.0.0.1 port that reaches it. Nothing
-            checks that the device listens on it.
+            checks that the device listens on it. With --legacy-login the
+            hosts with legacy crypto on, those reached directly included, are
+            logged in to by {PRODUCT} with their stored login, for SSH
+            libraries that lack the outdated algorithms they need: a
+            listening host then has \"login\", the username and password its
+            port takes instead, while \"host_keys\" is the tunnel's own key
+            and \"device_host_keys\" the device's; \"legacy_login_error\"
+            says why a host is not logged in to.
 netbox      reads the devices of a NetBox (or, with --nautobot, a Nautobot) at
             --url and writes them as host files into the workspace, one way:
             the site (Nautobot: the location) is the folder; the name, primary
