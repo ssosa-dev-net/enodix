@@ -120,10 +120,7 @@ pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEn
         let window = window.clone();
         move || {
             // The page's own window, to look at the pointer on.
-            let over = window
-                .gtk_window()
-                .ok()
-                .and_then(|window| window.window());
+            let over = window.gtk_window().ok().and_then(|window| window.window());
             begin(over, &what, service, ended);
         }
     });
@@ -134,12 +131,10 @@ pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEn
     let folder = match ended {
         Dropped::Nowhere => return Ok(quiet(bus, DragEnd::Nowhere)),
         Dropped::Saved(uri) => folder_of_file(&uri),
-        Dropped::OnTheBus => {
-            match tokio::time::timeout(FOLDER_WAIT, folders.recv()).await {
-                Ok(Some(said)) => folder_said(&said),
-                _ => return Ok(quiet(bus, DragEnd::Nowhere)),
-            }
-        }
+        Dropped::OnTheBus => match tokio::time::timeout(FOLDER_WAIT, folders.recv()).await {
+            Ok(Some(said)) => folder_said(&said),
+            _ => return Ok(quiet(bus, DragEnd::Nowhere)),
+        },
     };
     let folder = match folder {
         // A look at the disk, which may be a slow share.

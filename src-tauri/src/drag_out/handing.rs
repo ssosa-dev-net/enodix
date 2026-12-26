@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use enodix_core::files::{
-    BrowserId, FolderStarted, HandOut, HandOutError, HandedOut, Piece,
-};
+use enodix_core::files::{BrowserId, FolderStarted, HandOut, HandOutError, HandedOut, Piece};
 use tauri::ipc::Channel;
 use tauri::Manager;
 use tokio::sync::{watch, OnceCell};

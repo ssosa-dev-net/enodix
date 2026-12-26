@@ -319,7 +319,9 @@ impl FileBrowsers {
             Ok(HandedOut::Files(added)) => {
                 for (at, (added, watch)) in added.iter().enumerate() {
                     state.ids.push(added.id);
-                    state.coming.insert(at, (added.local.clone(), watch.clone()));
+                    state
+                        .coming
+                        .insert(at, (added.local.clone(), watch.clone()));
                 }
             }
             Ok(HandedOut::Folder(started, watches)) => {

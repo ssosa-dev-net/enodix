@@ -23,10 +23,10 @@ use tauri::{AppHandle, State};
 use super::files::{FileTabs, TransferUpdate};
 use super::WebviewWindow;
 
-#[cfg(target_os = "linux")]
-mod linux;
 #[cfg(any(windows, test))]
 pub(super) mod handing;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(windows)]
 pub(super) mod windows;
 

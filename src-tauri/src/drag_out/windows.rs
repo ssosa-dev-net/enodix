@@ -518,7 +518,9 @@ impl IStream_Impl for Contents_Impl {
         let mut buffer = vec![0u8; 64 * 1024];
         let (mut had, mut gave) = (0u64, 0u64);
         while count > 0 {
-            let part = buffer.len().min(usize::try_from(count).unwrap_or(usize::MAX));
+            let part = buffer
+                .len()
+                .min(usize::try_from(count).unwrap_or(usize::MAX));
             let got = self
                 .file()
                 .read(&mut buffer[..part])

@@ -170,7 +170,9 @@ fn a_folder_still_being_listed_keeps_no_program_waiting() {
 fn a_folder_that_cannot_be_listed_is_said_in_the_tab() {
     let remote = TempDir::new().unwrap();
     let tab = Tab::on(remote.path());
-    let (handing, news) = tab.drag(Dragged::Folder { name: "gone".into() });
+    let (handing, news) = tab.drag(Dragged::Folder {
+        name: "gone".into(),
+    });
     handing.dropped();
     assert!(handing.pieces().is_err());
     let failed: Value = match news.recv_timeout(SESSION_WAIT).unwrap() {

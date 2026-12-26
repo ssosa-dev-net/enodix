@@ -20,10 +20,7 @@ use tempfile::TempDir;
 
 /// A server serving `remote` and a browser on it, whose files in transit go
 /// through `scratch`.
-async fn connected(
-    remote: &Path,
-    scratch: &Path,
-) -> (TestSshServer, Arc<FileBrowsers>, BrowserId) {
+async fn connected(remote: &Path, scratch: &Path) -> (TestSshServer, Arc<FileBrowsers>, BrowserId) {
     let server = TestSshServer::start().await;
     server.serve_sftp(remote);
     let browsers = Arc::new(FileBrowsers::with_scratch_folder(scratch.to_owned()));

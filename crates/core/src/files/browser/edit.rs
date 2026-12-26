@@ -358,13 +358,10 @@ pub fn sweep_edit_scratch(folder: &Path, now: std::time::SystemTime) -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(rest) = name
-            .to_str()
-            .and_then(|name| {
-                name.strip_prefix(SCRATCH_PREFIX)
-                    .or_else(|| name.strip_prefix(HAND_OUT_PREFIX))
-            })
-        else {
+        let Some(rest) = name.to_str().and_then(|name| {
+            name.strip_prefix(SCRATCH_PREFIX)
+                .or_else(|| name.strip_prefix(HAND_OUT_PREFIX))
+        }) else {
             continue;
         };
         if uuid::Uuid::parse_str(rest).is_err() {
