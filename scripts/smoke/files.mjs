@@ -331,26 +331,58 @@ export async function filesTab({
     if (process.env.TRIAL_DRAG) {
       const { execFileSync } = await import("node:child_process");
       const ps = (...args) => {
-        const said = execFileSync("powershell", ["-ExecutionPolicy", "Bypass", "-File", "scripts/smoke/trial-drag.ps1", ...args], { encoding: "utf8" });
+        const said = execFileSync(
+          "powershell",
+          [
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "scripts/smoke/trial-drag.ps1",
+            ...args,
+          ],
+          { encoding: "utf8" },
+        );
         console.log(said);
         return said;
       };
-      await evaluate(`void (window.seen = [], ['mousedown','mousemove','mouseup','pointerdown','dragstart'].forEach((t) => window.addEventListener(t, (e) => { if (t !== 'mousemove' || !String(window.seen.at(-1)).startsWith('mousemove')) window.seen.push(t + ' ' + e.buttons + ' ' + e.clientX + ',' + e.clientY + ' ' + (e.target.tagName ?? '')); window.last = [e.clientX, e.clientY]; }, true)))`);
+      await evaluate(
+        `void (window.seen = [], ['mousedown','mousemove','mouseup','pointerdown','dragstart'].forEach((t) => window.addEventListener(t, (e) => { if (t !== 'mousemove' || !String(window.seen.at(-1)).startsWith('mousemove')) window.seen.push(t + ' ' + e.buttons + ' ' + e.clientX + ',' + e.clientY + ' ' + (e.target.tagName ?? '')); window.last = [e.clientX, e.clientY]; }, true)))`,
+      );
       const [, px, py] = /probe (\d+) (\d+)/.exec(ps("-Into", "probe"));
-      const last = JSON.parse(await evaluate("JSON.stringify([...window.last, devicePixelRatio])"));
+      const last = JSON.parse(
+        await evaluate("JSON.stringify([...window.last, devicePixelRatio])"),
+      );
       console.log("page saw", last);
       const pull = async (entry, into) => {
         mkdirSync(into, { recursive: true });
-        const at = JSON.parse(await evaluate(`(() => {
+        const at = JSON.parse(
+          await evaluate(`(() => {
           const it = document.querySelector(${json(tabOf(r1))} + ' [data-files-entry="${entry}"] td.name').firstElementChild;
           it.scrollIntoView({ block: "center" });
           const r = it.getBoundingClientRect();
           return JSON.stringify([r.x + Math.min(r.width / 2, 30), r.y + r.height / 2]);
-        })()`));
+        })()`),
+        );
         const x = Number(px) + (at[0] - last[0]) * last[2];
         const y = Number(py) + (at[1] - last[1]) * last[2];
-        ps("-Into", into, "-X", String(x), "-Y", String(y), "-Picture", join(process.env.SMOKE_SCREENSHOTS, "drag-" + entry + "-" + into.at(-1)));
-        console.log(await evaluate(`[...document.querySelectorAll('[data-transfer], [data-files-error], [role=dialog]')].map((e) => e.innerText).join(' | ')`));
+        ps(
+          "-Into",
+          into,
+          "-X",
+          String(x),
+          "-Y",
+          String(y),
+          "-Picture",
+          join(
+            process.env.SMOKE_SCREENSHOTS,
+            "drag-" + entry + "-" + into.at(-1),
+          ),
+        );
+        console.log(
+          await evaluate(
+            `[...document.querySelectorAll('[data-transfer], [data-files-error], [role=dialog]')].map((e) => e.innerText).join(' | ')`,
+          ),
+        );
         console.log(await evaluate("JSON.stringify(window.seen.splice(0))"));
       };
       await pull("boot.bin", "C:\\dragged1");
