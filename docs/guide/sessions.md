@@ -354,7 +354,8 @@ Opening one replaces the tabs, so close the open sessions first. A session
 window with a session or a Files tab stays open beside those of the layout;
 one with nothing but closed tabs goes. It asks before
 it closes a host or snippet editor with unsaved changes, a platform or highlight
-rule form that is not saved, or a Files tab with unsaved text or a transfer
+rule form that is not saved, an import past its file, a job you filled in and
+did not start, or a Files tab with unsaved text or a transfer
 running or waiting; **Cancel** keeps your tabs as they are. It waits for an import
 that is still running. **Delete layout** forgets it.
 
@@ -2485,5 +2486,6 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   SOCKS (`ssh -R port` alone) are not supported.
 - [X11 forwarding](#x11-forwarding) has been tried on Linux; on Windows it is
   built but not yet tried with an X server. There is no built-in X server.
-- Session windows have been checked on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- Session windows have been checked on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.

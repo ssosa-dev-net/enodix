@@ -4,6 +4,7 @@
   // in view beside it and updates when the import writes.
   import { untrack } from "svelte";
   import { giveToView } from "./keys";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { readAgain } from "./readAgain";
   import {
     inventory,
@@ -39,6 +40,17 @@
   type Step = "file" | "preview" | "report";
 
   let step = $state<Step>("file");
+  /** Whether the hosts are being written: nothing is lost then. */
+  let importing = $state(false);
+  /** Chosen for the file read, and not imported yet: asked about before
+   * something else closes the tab. */
+  const halfDone = $derived(!importing && step === "preview");
+  closesWithWorkspace(
+    () =>
+      halfDone ? "what you chose for the import from an SSH config file" : null,
+    () => halfDone,
+    "tab",
+  );
   let path = $state("");
   let target = $state(untrack(() => folder));
   let preview = $state<SshConfigPreview | null>(null);
@@ -172,9 +184,14 @@
 
   function run() {
     return attempt(async () => {
-      report = await runSshConfigImport(workspace, profiles(), confirmed);
-      if (target) reveal(target, true);
-      step = "report";
+      importing = true;
+      try {
+        report = await runSshConfigImport(workspace, profiles(), confirmed);
+        if (target) reveal(target, true);
+        step = "report";
+      } finally {
+        importing = false;
+      }
     });
   }
 

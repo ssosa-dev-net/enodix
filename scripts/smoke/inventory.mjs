@@ -12,6 +12,7 @@ import {
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  CREDENTIALS,
   CTRL,
   HOST_EDITOR,
   JOB_TAB,
@@ -636,6 +637,57 @@ export async function workspaces({
   step(
     "a new empty workspace was created and opened; the live sessions were kept, one in a session window",
   );
+
+  // A form with something typed is asked about before the switch (#683).
+  await showSideView(evaluate, "credentials");
+  await mouseClick(evaluate, `${CREDENTIALS} [data-profile-new]`);
+  const profileName = `${CREDENTIALS} [name=profile-name]`;
+  await until("the new profile form", () => exists(profileName));
+  await evaluate(`(() => {
+    const field = document.querySelector(${json(profileName)});
+    field.value = "not-saved";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  })()`);
+  // Its button is in the Hosts view.
+  await evaluate(
+    `window.dispatchEvent(new KeyboardEvent("keydown", { key: "O", code: "KeyO", ctrlKey: true, shiftKey: true, bubbles: true }))`,
+  );
+  await until("the workspace switcher", () =>
+    exists("[data-dialog=workspaces] [data-workspace]"),
+  );
+  await clickOn(`[data-workspace=${json(workspace)}]`);
+  await until("the question about the form", () =>
+    exists("[data-confirm-switch][data-switch-forms='1']"),
+  );
+  await screenshot("workspace-switch-unsaved-form");
+  await clickOn("[data-switch=cancel]");
+  await until(
+    "the question answered",
+    async () => !(await exists("[data-confirm-switch]")),
+  );
+  // The switcher is still there, to pick another or none. The name itself is
+  // in the Hosts view, not shown now.
+  if (!(await known()).includes(`${second} (open)`)) {
+    fail(`Cancel switched workspace: ${json(await known())}`);
+  }
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await until(
+    "the switcher closed",
+    async () => !(await exists("[data-dialog=workspaces]")),
+  );
+  if (
+    (await evaluate(`document.querySelector(${json(profileName)})?.value`)) !==
+    "not-saved"
+  )
+    fail("Cancel dropped what was typed in the profile form");
+  await clickButton(evaluate, "Cancel", CREDENTIALS);
+  await until(
+    "the profile form closed",
+    async () => !(await exists(profileName)),
+  );
+  await showSideView(evaluate, "hosts");
+  step("switching asked about a profile form with something typed first");
 
   // Back by typing in the switcher: nothing of customer-b is open, so
   // nothing is asked.

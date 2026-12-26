@@ -17,6 +17,9 @@
     /** How many of its Files tabs hold edited text not saved (#167): the
      * tabs close with the workspace, so the text is dropped. */
     edits?: number;
+    /** The forms with something typed that is not saved: they close with the
+     * workspace too. */
+    forms?: string[];
     onkeep: () => void;
     onclosesessions: () => void;
     oncancel: () => void;
@@ -28,6 +31,7 @@
     elsewhere = 0,
     transfers = 0,
     edits = 0,
+    forms = [],
     onkeep,
     onclosesessions,
     oncancel,
@@ -37,8 +41,14 @@
   let cancel: HTMLButtonElement;
 
   // Taken from the terminal and the switcher, which would keep the keys.
-  // With transfers to lose, Enter by reflex keeps them.
-  onMount(() => (transfers > 0 || edits > 0 ? cancel : keep).focus());
+  // With something to lose, Enter by reflex keeps it.
+  onMount(() => (transfers + edits + forms.length > 0 ? cancel : keep).focus());
+
+  const notSaved = $derived.by(() => {
+    const names = forms.join(" and ");
+    const closes = forms.length === 1 ? "closes it" : "closes them";
+    return `${names.slice(0, 1).toUpperCase()}${names.slice(1)} ${forms.length === 1 ? "is" : "are"} not saved; switching ${closes} and drops what you typed.`;
+  });
 
   const cancelled = $derived(
     `${transfersText(transfers)} in its Files tabs ${transfers === 1 ? "is" : "are"} running or waiting; switching closes those tabs and cancels ${transfers === 1 ? "it" : "them"}.`,
@@ -54,6 +64,7 @@
   data-confirm-switch
   data-switch-transfers={transfers || undefined}
   data-switch-edits={edits || undefined}
+  data-switch-forms={forms.length || undefined}
 >
   <form
     onsubmit={(event) => {
@@ -91,6 +102,9 @@
           text.
         </p>
       {/if}
+    {/if}
+    {#if forms.length > 0}
+      <p>{notSaved}</p>
     {/if}
     <div class="actions">
       <button

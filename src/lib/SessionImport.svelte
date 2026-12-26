@@ -5,6 +5,7 @@
   // writes.
   import { untrack } from "svelte";
   import { giveToView } from "./keys";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { readAgain } from "./readAgain";
   import {
     inventory,
@@ -64,6 +65,16 @@
   type Step = "file" | "preview" | "report";
 
   let step = $state<Step>("file");
+  /** Whether the hosts are being written: nothing is lost then. */
+  let importing = $state(false);
+  /** Chosen for the file read, and not imported yet: asked about before
+   * something else closes the tab. */
+  const halfDone = $derived(!importing && step === "preview");
+  closesWithWorkspace(
+    () => (halfDone ? `what you chose for the import from ${info.name}` : null),
+    () => halfDone,
+    "tab",
+  );
   let path = $state("");
   let target = $state(untrack(() => folder));
   let preview = $state<SessionPreview | null>(null);
@@ -170,15 +181,20 @@
 
   function run() {
     return attempt(async () => {
-      report = await runSessionImport(
-        workspace,
-        tool,
-        target,
-        profiles(),
-        confirmed,
-      );
-      if (target) reveal(target, true);
-      step = "report";
+      importing = true;
+      try {
+        report = await runSessionImport(
+          workspace,
+          tool,
+          target,
+          profiles(),
+          confirmed,
+        );
+        if (target) reveal(target, true);
+        step = "report";
+      } finally {
+        importing = false;
+      }
     });
   }
 
