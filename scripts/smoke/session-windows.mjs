@@ -728,13 +728,21 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
       const box = document.querySelector(${json(selector)}).getBoundingClientRect();
       return { left: box.left, top: box.top, width: box.width, height: box.height };
     })()`);
-  /** Where a page starts on the desktop, its size, and its scale. */
+  /** Where a page starts on the desktop, its scale, its size, and that of
+   * its window, which can be larger: the DevTools protocol made the page of
+   * the main window smaller, not the window. */
   const frameOf = async (page) => {
     const { x, y } = await windowCommand(page, "inner_position");
     const scale = await windowCommand(page, "scale_factor");
     const size = await page("({ width: innerWidth, height: innerHeight })");
-    return { x, y, scale, ...size };
+    const outer = await windowCommand(page, "outer_size");
+    return { x, y, scale, ...size, outer };
   };
+  /** What the app would do with a drop there (it moves nothing). */
+  const dropAt = (page, tab, { x, y }) =>
+    invokeIn(page, "tab_drop", { tab, x, y, ratio: 1 }).catch(
+      (error) => error.message,
+    );
   /** Takes `tab` by its title and holds it at `to` of the page. */
   const hold = async (window, tab, to) => {
     const selector = `[data-tab-bar] [data-tab="${tab}"] [data-tab-name]`;
@@ -751,6 +759,11 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
     await mouse("mouseMoved", from);
     await mouse("mousePressed", from, { ...held, clickCount: 1 });
     await mouse("mouseMoved", { x: from.x + 20, y: from.y }, held);
+    await until(`tab ${tab} dragged`, () =>
+      window.evaluate(
+        `!!document.querySelector('[data-tab-bar] [data-tab="${tab}"].dragging')`,
+      ),
+    );
     await mouse("mouseMoved", to, held);
     return () => mouse("mouseReleased", to, { button: "left", clickCount: 1 });
   };
@@ -805,7 +818,10 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
   // Right of the window and low: the new window opens there, clear of the
   // main window's tabs.
   const page = await frameOf(evaluate);
-  const beside = { x: page.width + 100, y: page.height - 20 };
+  const beside = {
+    x: Math.max(page.width, page.outer.width / page.scale) + 100,
+    y: page.height - 20,
+  };
   let release = await hold(main, before.id, beside);
   await pressIn(devtools, "Escape", "Escape", 27, 0);
   await release();
@@ -817,7 +833,14 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
 
   release = await hold(main, before.id, beside);
   await release();
-  const label = await until("a window for the tab dropped outside", opened);
+  const label = await until(
+    "a window for the tab dropped outside",
+    opened,
+  ).catch(async (error) =>
+    fail(
+      `${error.message}: ${json({ page, beside, drop: await dropAt(evaluate, before.id, beside) })}`,
+    ),
+  );
   const window = await connectWindow(label);
   const there = await until(`${NAME} connected there`, () =>
     lab(window.evaluate),
@@ -867,7 +890,9 @@ export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
       `!!document.querySelector('[data-tab-bar="${bar}"][data-arriving]')`,
     ),
   ).catch(async (error) =>
-    fail(`${error.message}: ${json({ home, away, target, over })}`),
+    fail(
+      `${error.message}: ${json({ home, away, target, over, drop: await dropAt(window.evaluate, there.id, over) })}`,
+    ),
   );
   await release();
   await until(
