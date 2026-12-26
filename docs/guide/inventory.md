@@ -45,7 +45,7 @@ Click the workspace name at the top of the **Hosts** view, or press **Ctrl+Shift
 - create a new empty workspace in a folder (the folder is created if it does not exist);
 - open an existing folder, such as a git clone of your team's inventory.
 
-Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules and platform definitions, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
+Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules and platform definitions, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). If something you typed in one of those forms, in an import past its file, or in a job you have not started is not saved, the app asks before it switches; **Cancel** keeps it all. A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
 
 **Remove** takes a workspace off the list; it never deletes the folder. On a first start, with no workspace open, the same choices are on the welcome screen.
 
@@ -451,7 +451,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 ### Selecting several hosts
 
-Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Fetch file…**, **Back up configs** and **Fill in from devices…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
+Click a host, then **Ctrl+click** (or **Cmd+click**) to add or remove hosts, or **Shift+click** to select a range. Right-click the selection for jobs on exactly those hosts: **Run snippet…**, **Run script…**, **Send file…**, **Fetch file…**, **Back up configs**, **Fill in from devices…** and **Find neighbours…**. **Escape** ends the selection. Dragging a host moves only that host and ends the selection.
 
 The same menu acts on the hosts themselves:
 

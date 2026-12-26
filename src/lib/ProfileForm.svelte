@@ -32,11 +32,20 @@
     confirm: string;
     /** Called with the profile's name once it is saved. */
     onsaved: (name: string) => void;
+    /** Called when a key file was picked: typing sends `input` by itself. */
+    onpicked?: () => void;
     oncancel: () => void;
   }
 
-  let { workspace, profile, fixedName, confirm, onsaved, oncancel }: Props =
-    $props();
+  let {
+    workspace,
+    profile,
+    fixedName,
+    confirm,
+    onsaved,
+    onpicked,
+    oncancel,
+  }: Props = $props();
 
   // The form's own copy, filled from the profile once.
   const initial = untrack(() => profile);
@@ -221,7 +230,9 @@
 
   async function browse() {
     const file = await pickKeyFile();
-    if (file !== null) keyFile = file;
+    if (file === null) return;
+    keyFile = file;
+    onpicked?.();
   }
 
   /** A password, passphrase or enable secret was typed, to be kept here. */

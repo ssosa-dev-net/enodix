@@ -35,6 +35,7 @@
     newHost,
     openBackup,
     openEnrich,
+    openNeighbourSearch,
     exportHosts,
     openCsvImport,
     openJob,
@@ -399,6 +400,11 @@
         action: () => openEnrich(target, label),
       },
       {
+        id: "neighbours",
+        label: "Find neighbours…",
+        action: () => openNeighbourSearch(target, label),
+      },
+      {
         id: "edit-setting",
         label: "Edit setting…",
         action: () => editSettingOf(ids),
@@ -457,6 +463,11 @@
           id: "enrich",
           label: "Fill in from device…",
           action: () => openEnrich(target, name),
+        },
+        {
+          id: "neighbours",
+          label: "Find neighbours…",
+          action: () => openNeighbourSearch(target, name),
         },
         {
           id: "config-history",
@@ -577,6 +588,11 @@
         id: "enrich",
         label: "Fill in from devices…",
         action: () => openEnrich(target, label),
+      },
+      {
+        id: "neighbours",
+        label: "Find neighbours…",
+        action: () => openNeighbourSearch(target, label),
       },
     ];
     if (item.path === "") return creating;
@@ -1327,6 +1343,9 @@
     z-index: 25;
     display: grid;
     min-width: 10rem;
+    /* Longer than a small window: it scrolls. */
+    max-height: calc(100vh - 8px);
+    overflow-y: auto;
     padding: var(--space-1);
     background: var(--dialog);
     border: 1px solid var(--border-strong);

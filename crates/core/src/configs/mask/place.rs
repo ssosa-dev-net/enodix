@@ -11,6 +11,14 @@ pub(super) const COMMUNITY_NAME: &str = "community-name: ";
 /// The same for ZeroTier's `identity=`, which holds its private key.
 pub(super) const ZEROTIER: &str = "zerotier-identity: ";
 
+/// What stands before a line whose own name is a secret: a community of
+/// SONiC's `SNMP_COMMUNITY` table or of NVUE's YAML.
+pub(super) const SECRET_NAME: &str = "secret-name: ";
+
+/// What stands before a line of a key in SONiC's `NTP_KEY` table, or of
+/// an NTP key in NVUE's YAML.
+pub(super) const KEY_VALUE: &str = "key-value: ";
+
 /// Where the line being read stands.
 #[derive(Default)]
 pub(super) struct Places {
@@ -88,6 +96,23 @@ impl Places {
         {
             // PAN-OS with braces.
             "snmptrap "
+        } else if matches!(
+            parent,
+            "\"snmp_community\": {"
+                | "readonly-community:"
+                | "readonly-community-v6:"
+                | "community-password:"
+        ) {
+            // SONiC and NVUE.
+            SECRET_NAME
+        } else if self.parents.len() > 1
+            && (self.parents[self.parents.len() - 2].1 == "\"ntp_key\": {"
+                || (self.parents.len() > 2
+                    && self.parents[self.parents.len() - 2].1 == "key:"
+                    // `service: ntp: mgmt: key:` has the VRF between.
+                    && self.parents.iter().rev().skip(2).take(2).any(|(_, line)| line == "ntp:")))
+        {
+            KEY_VALUE
         } else {
             ""
         }

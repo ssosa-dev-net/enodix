@@ -348,6 +348,7 @@ impl LoginBackup {
                 command,
                 super::retention_of(&host.settings),
             )),
+            neighbours: None,
             napalm_driver: None,
             remote: None,
             fetch: None,

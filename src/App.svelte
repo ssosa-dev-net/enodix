@@ -466,6 +466,8 @@
     transfers: number;
     /** Files tabs with edited text not saved (#167). */
     edits: number;
+    /** The forms with something typed that is not saved. */
+    forms: string[];
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
   /** Counts the workspaces chosen: a folder looked at for one is opened
@@ -1770,8 +1772,8 @@
     void edit({ kind: "closeTab", tab });
   }
 
-  // Job, run, config history, Files, Port forwards, host editor, import and fill-in
-  // review tabs belong to the workspace they were opened in (host ids, run
+  // Job, run, config history, Files, Port forwards, host editor, import, fill-in
+  // review and neighbour tabs belong to the workspace they were opened in (host ids, run
   // ids and folders mean nothing elsewhere): switching closes them. Their
   // jobs go on running.
   let shownRoot: string | null | undefined = undefined;
@@ -1796,7 +1798,8 @@
             item.view === "securecrt-import" ||
             item.view === "mobaxterm-import" ||
             item.view === "putty-import" ||
-            item.view === "enrich"
+            item.view === "enrich" ||
+            item.view === "neighbours"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
         }
@@ -2132,6 +2135,12 @@
           "Open in a tab",
         ],
         [
+          "neighbours",
+          "Neighbours",
+          "lldp cdp neighbors discovery topology ports cables connected",
+          "What is connected to which port",
+        ],
+        [
           "python-setup",
           "Python setup",
           "environment interpreter scripts nornir netmiko napalm",
@@ -2398,7 +2407,11 @@
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
-    if (current && live.length + elsewhere + transfers + edits > 0) {
+    const forms = unsavedForms();
+    if (
+      current &&
+      live.length + elsewhere + transfers + edits + forms.length > 0
+    ) {
       choice = await new Promise((decide) => {
         switching = {
           from: current.tree.name,
@@ -2406,6 +2419,7 @@
           elsewhere,
           transfers,
           edits,
+          forms,
           decide,
         };
       });
@@ -3710,6 +3724,8 @@
                   onclose: () => closeViewTab(item.tab, true),
                 }}
               />
+            {:else if item.view === "neighbours" && inventory.workspace}
+              <Lazy load={views.loadNeighbours} props={{}} />
             {:else if item.view === "host" && inventory.workspace}
               <HostEditor
                 subject={item.subject}
@@ -4196,13 +4212,15 @@
 {/if}
 
 {#if switching}
-  {@const { from, live, elsewhere, transfers, edits, decide } = switching}
+  {@const { from, live, elsewhere, transfers, edits, forms, decide } =
+    switching}
   <ConfirmSwitch
     {from}
     {live}
     {elsewhere}
     {transfers}
     {edits}
+    {forms}
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}

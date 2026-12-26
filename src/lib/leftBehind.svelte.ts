@@ -13,7 +13,7 @@ interface Form {
   words: Words;
   /** Whether closing it loses what was typed. */
   unsaved: () => boolean;
-  view: FormView | null;
+  view: FormView | "tab" | null;
 }
 
 /** The view tabs that ask before they close over a form not saved. There is
@@ -27,13 +27,15 @@ const open = new Set<Form>();
  * This component's form closes with the workspace it is for. `words` names
  * it as the notice does (`“Edit admin” in Credentials`), or is null
  * while none is open. `unsaved`: whether something typed in it is not saved,
- * which closing the main window asks about; `view`: the tab it fills, which
- * asks too as it is closed. Call during component setup.
+ * which closing the main window and a switch ask about; `view`: the tab it
+ * fills, which opening a layout asks about too, and the tab itself as it is
+ * closed (`"tab"`: any other tab, which closes without asking). Call during
+ * component setup.
  */
 export function closesWithWorkspace(
   words: Words,
   unsaved: () => boolean = () => false,
-  view: FormView | null = null,
+  view: FormView | "tab" | null = null,
 ) {
   const form = { words, unsaved, view };
   open.add(form);
@@ -45,11 +47,12 @@ export function openForms(): string[] {
   return [...open].flatMap(({ words }) => words() ?? []);
 }
 
+const named = (forms: Form[]) =>
+  forms.flatMap(({ words, unsaved }) => (unsaved() ? (words() ?? []) : []));
+
 /** Those of them with something typed that is not saved. */
 export function unsavedForms(): string[] {
-  return [...open].flatMap(({ words, unsaved }) =>
-    unsaved() ? (words() ?? []) : [],
-  );
+  return named([...open]);
 }
 
 /** The form in the tab of `view`, if something typed in it is not saved. */
@@ -59,9 +62,9 @@ export function unsavedFormIn(view: string): string | null {
   return null;
 }
 
-/** Those forms, of all such tabs. */
+/** Those of the unsaved forms that fill a tab. */
 export function unsavedFormsInTabs(): string[] {
-  return FORM_VIEWS.flatMap((view) => unsavedFormIn(view) ?? []);
+  return named([...open].filter(({ view }) => view !== null));
 }
 
 export const leftBehind = $state<{

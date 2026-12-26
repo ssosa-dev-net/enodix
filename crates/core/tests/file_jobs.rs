@@ -163,6 +163,9 @@ async fn follow(mut job: Job) -> Ran {
                 JobEvent::Output { .. } | JobEvent::WaitsFor { .. } => {}
                 JobEvent::Backup { host, .. } => panic!("a file job backed up {host}"),
                 JobEvent::GitStore { .. } => panic!("a file job wrote to the git store"),
+                JobEvent::Neighbours { host, .. } => {
+                    panic!("a file job asked {host} for neighbours")
+                }
                 JobEvent::Finished(report) => return report,
             }
         }

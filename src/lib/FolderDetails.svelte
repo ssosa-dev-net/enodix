@@ -7,6 +7,7 @@
   import FolderInput from "@lucide/svelte/icons/folder-input";
   import FolderPlus from "@lucide/svelte/icons/folder-plus";
   import Play from "@lucide/svelte/icons/play";
+  import Network from "@lucide/svelte/icons/network";
   import ScanSearch from "@lucide/svelte/icons/scan-search";
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import Table from "@lucide/svelte/icons/table";
@@ -24,6 +25,7 @@
     newHost,
     openBackup,
     openEnrich,
+    openNeighbourSearch,
     openCsvImport,
     openJob,
     openScript,
@@ -175,6 +177,17 @@
         title="Ask every host in this folder for its vendor, model, serial number and OS version (NAPALM), then review what to fill in"
         onclick={() =>
           openEnrich({ kind: "folder", path: folder.path }, folder.name)}
+      />
+      <IconButton
+        icon={Network}
+        label="Find neighbours…"
+        data-folder-neighbours
+        title="Ask every host in this folder what is connected to its ports, over LLDP and CDP; the workspace stays as it is"
+        onclick={() =>
+          openNeighbourSearch(
+            { kind: "folder", path: folder.path },
+            folder.name,
+          )}
       />
       {#if !isRoot}
         <button title="Move this folder" onclick={() => move(item)}

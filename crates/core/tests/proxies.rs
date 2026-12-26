@@ -620,7 +620,7 @@ async fn a_tunnel_connects_its_jump_host_through_the_proxy() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -857,7 +857,7 @@ async fn a_tunnel_to_a_host_behind_a_proxy_alone_goes_through_it() {
     }
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -938,7 +938,7 @@ async fn a_download_through_a_proxy_that_breaks_off_does_not_look_complete() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await

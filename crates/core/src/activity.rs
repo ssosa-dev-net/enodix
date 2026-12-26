@@ -510,6 +510,7 @@ pub(crate) fn run_text(step: &JobStep, target: &JobTarget) -> String {
         JobStep::ConfigBackup => "config backup".to_string(),
         JobStep::Script { path } => format!("script {path}"),
         JobStep::Enrich => "fill in from devices".to_string(),
+        JobStep::Neighbours => "find neighbours".to_string(),
         JobStep::SendFile { file, .. } => format!("send file {file}"),
         JobStep::FetchFile { path, .. } => format!("fetch file {path}"),
         JobStep::GoneJob { name } => format!("saved job {name}"),

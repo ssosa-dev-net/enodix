@@ -27,8 +27,8 @@ name](#the-move-from-the-former-name).
 - Session logs, job results, config backups, the workspace, known host keys
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
-  session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server that you, or your organisation's
+  session, a Files tab, a job, a script, a Python setup you confirmed, the
+  refresh of the neighbour list if you turn it on, or a syslog server that you, or your organisation's
   [policy](guide/policy.md), set for copies of the session logs.
   `enodix-cli run` and `enodix-cli backup`, one of which a schedule runs,
   connect to that server too.
@@ -682,6 +682,7 @@ readable by anyone who can read your files:
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
+| The neighbour list: what each searched host told over LLDP and CDP, when, a digest of how it was reached, and why the last search failed | `<local folder>\neighbours` | No (names, addresses and ports of devices) |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
@@ -1093,10 +1094,11 @@ with other text, at most 1024 bytes at once).
 | A Port forwards tab                    | You, with **Port forwards** on a host                                 | The host over SSH, on a connection that opens no shell; its forwards as below |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
+| The [neighbour list](guide/neighbours.md) | You, with **Start** on a search; the app by itself only if you turn **Refresh by itself** on (off by default), for hosts you searched yourself, reached as they were then, and never production hosts | Each host of the search |
 | A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
 | NetBox or Nautobot sync                | You, with `enodix-cli netbox preview` or `apply`                      | The address you give (HTTPS; plain HTTP only to this computer), with the API token from a named secret; it only reads |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
-| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
+| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command; for a host with Legacy crypto on, [logs in to it](#tunnels-that-log-in-to-the-device) |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
@@ -1505,6 +1507,44 @@ holds for these tunnels: what is connected goes on, and the app does not log in
 for the script again. Each new connection to a port over a shared connection
 looks again at the jump host's key, as a new session does.
 
+### Tunnels that log in to the device
+
+The Python libraries no longer have the algorithms that very old devices need.
+For a host with [Legacy crypto](guide/legacy-crypto.md) on, a script can
+therefore have enodix log in to the device (the Nornir plugin and **Fill in from
+devices** do by themselves). The script's SSH connection then ends at enodix, on
+a port of `127.0.0.1`, and enodix has a second one to the device. It sees what passes, as it
+does in a terminal session, and keeps none of it.
+
+- **Which hosts.** Only those with Legacy crypto on, and only while your
+  organisation's policy allows both outdated algorithms and tunnels for scripts.
+  That is looked at again for each connection.
+- **The device's host key** is checked by enodix against the keys you trusted,
+  before any login is sent. With no trusted key, or another one, there is no login. Nothing
+  is asked, so a login that needs an answer (a one-time code) is not made.
+- **Who can use the port.** Whoever shows its username and password: 128 random
+  bits, made for that host and that run. The device hears nothing of anybody else. The
+  password goes to the script over the pipe that logins take already, never in an
+  argument, a variable or a file. The port also has a host key made for that run,
+  which the script's library checks, so that a program that takes the port
+  afterwards learns nothing.
+- **What goes through:** terminals, commands and subsystems such as SFTP. No
+  forward, no X11, no agent, and nothing that the device opens.
+- **The login.** One connection of the script is one login to the device, and ends
+  with it (once the device has taken what was sent last, or nothing for 5 seconds). A login that the device refuses is not tried again in that run, so a
+  script that repeats itself does not lock the account. A lock of the vault wipes the logins
+  that the app holds, as those of jump hosts. In a script job, a login that the
+  app refuses is not made by `enodix-cli` in its place.
+- **What it does not do.** It does not make the device's side safer: outdated
+  algorithms can be broken by someone on the way, as in a terminal session to
+  that host. It does not hide the device's own login from the script: a script
+  that may ask for it gets it as before, and the Nornir plugin still fetches it. And there is no
+  session log of what a script does there.
+
+The app lists these logins with the job's tunnels, under **Asked by programs**
+(`logged in to for the script when it connects`). The design and its reasons are in
+[Tunnels that log in for a script](dev/legacy-login.md).
+
 **A connection you logged in to with a one-time code or a touch can then stand
 behind a port that any program on this computer can connect to**, while the
 script runs. The script can ask for more ports of the job's hosts meanwhile. If
@@ -1872,8 +1912,7 @@ connections showed it:
   window opens, whatever you do in it (see "The sign-in with your
   Windows account" below);
 - send a report to Microsoft when one of its own processes crashes (see
-  "Crash reports of the window's engine" below). This one is from
-  Microsoft's documents: it was not caught in the act.
+  "Crash reports of the window's engine" below).
 
 The app turns the first four off: WebView2 is started with
 `--disable-background-networking`, `--no-proxy-server` and
@@ -2031,11 +2070,17 @@ sends none of them either. The dumps stay on your computer, in the engine's
 folder `<local folder>\EBWebView`, below `Crashpad`. You can delete them
 while the app is closed.
 
-What this rests on is Microsoft's description and a test that the app asks
-for the setting. A connection to a Microsoft address on port 443 was seen
-with WebView2 159 at the moment the end-to-end test crashes a window on
-purpose. A crash report is the likely cause, but nobody has yet compared
-the two on the computer where it was seen (issue #447). This is only about the
+What this rests on is Microsoft's description, a test that the app asks
+for the setting, and a comparison. A connection to a Microsoft address on
+port 443 was first seen with WebView2 159.0.4402.72, at the moment the
+end-to-end test crashes a window on purpose. On the same computer, on
+25 December 2026, version 0.9.0 connected to a Microsoft address after such a
+crash, and the app with the setting connected nowhere in the 15 seconds after
+it (the version of WebView2 that day was not written down). The end-to-end
+test now watches for this on every change: with WebView2 158.0.4370.61, on
+26 December 2026, the app connected nowhere by itself in the 15 seconds after
+two crashes. What was sent before could not be read, as it is encrypted
+(issue #447). This is only about the
 crash of a WebView2 process: what Windows itself reports when any
 other program crashes is set in Windows.
 
@@ -2244,6 +2289,11 @@ taken as its first and use the logins without asking.
   on a roaming profile's server. So is a workspace in a shared folder or a
   git repository (it holds no passwords, but it does hold addresses, web
   links and jump hosts).
+- **What a neighbour says of itself.** LLDP and CDP prove nothing: anybody
+  with a cable to one of your devices can claim any name and address. The
+  neighbour list shows such text with its invisible characters taken out and
+  adds a host only as you confirm it, but the host you then add takes the
+  folder's login: check its address before you connect.
 - **A workspace from someone else.** Its web links can point anywhere and
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they
@@ -2445,7 +2495,7 @@ taken as its first and use the logins without asking.
   have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's or a Port forwards tab's forward is open, anyone on this computer can use its ports
-  (see above). A system ssh tab behind jump hosts listens for one
+  (see above). A port where enodix logs in to the device asks for a login made for that run. A system ssh tab behind jump hosts listens for one
   connection only, for the moment before its client connects (see above).
 - **A device or jump host you trusted wrongly.** The first connection
   shows the host key's fingerprint and asks; trusting a key you did not

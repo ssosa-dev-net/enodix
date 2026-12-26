@@ -23,6 +23,11 @@ import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { keyMark } from "./keys";
 import { NO_WORKSPACE, belongsElsewhere, type WorkspaceRoot } from "./madeFor";
 import { hostSavesDone, queueSave } from "./hostSaves";
+import {
+  addNeighbours as writeNeighbours,
+  type AddReport,
+  type NewHost,
+} from "./neighbours";
 import { heldSetting } from "./policy.svelte";
 import { openJobTab, openView } from "./views";
 import { approvalsChanged } from "./approvals.svelte";
@@ -213,6 +218,24 @@ export async function goOnAnyway(workspace: WorkspaceRoot, run: string) {
  */
 export function openEnrich(target: JobTarget, label: string) {
   openNewJob("enrich", target, label);
+}
+
+/** Opens a job tab asking `target`'s hosts for their neighbours. */
+export function openNeighbourSearch(target: JobTarget, label: string) {
+  openNewJob("neighbours", target, label);
+}
+
+/**
+ * Adds neighbours as hosts, as their plan showed (see `neighbours.ts`), and
+ * shows the reloaded workspace; returns the report. Errors propagate.
+ */
+export async function addNeighbours(
+  workspace: WorkspaceRoot,
+  folder: string,
+  devices: NewHost[],
+  shown: string,
+): Promise<AddReport> {
+  return apply(await writeNeighbours(workspace, folder, devices, shown));
 }
 
 /** Opens a job tab running a Python script for `target`'s hosts. */

@@ -55,6 +55,7 @@ export type ViewName =
   | "platforms"
   | "highlights"
   | "enrich"
+  | "neighbours"
   | "python-setup"
   | "files"
   | "forwards"

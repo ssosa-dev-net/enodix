@@ -27,13 +27,18 @@
 //! and the job cannot start, a workspace platform definition not approved
 //! on this computer refuses the start.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::time::Duration;
 
+use chrono::Utc;
+
+use crate::approvals::Approvals;
 use crate::configs::GitOutcome;
 use crate::credentials::{Profiles, SecretReference};
 use crate::guard::{self, GuardSource};
 use crate::inventory::{self, ExportError, Limit};
+use crate::neighbours::SearchedHost;
 use crate::session::{
     AgentKeyChoice, JumpHost, Keepalive, LineOptions, ManagedAuth, Passphrases, Proxy,
     SerialParameters, SerialTarget, SessionManager, SshAgent, SshAuth, SshTarget, TelnetTarget,
@@ -390,196 +395,282 @@ impl JobPlan {
             field(sha256.as_deref().unwrap_or("\0not pinned"));
         }
         for host in hosts {
-            let PlannedHost {
-                id,
-                address,
-                protocol,
-                tls,
-                serial_port,
-                destination,
-                fetch_from,
-                fetch_into,
-                verification,
-                space_reading,
-                timeouts,
-                lines,
-                work,
-                // Shown only: the id names the host.
-                name: _,
-                // In the console, below.
-                logout: _,
-                guard,
-                platform,
-                // Decides which hosts run, before this.
-                environment: _,
-                guarded: _,
-                // What it makes the run do is below.
-                platform_in_use: _,
-                // The step and the error patterns say it.
-                on_error: _,
-                // Advice, and how the lines are shown.
-                platform_warning: _,
-                host_keys: _,
-                legacy_crypto: _,
-                differs: _,
-            } = host;
-            let HostWork {
-                target,
-                profile,
-                enable_secret,
-                prompt,
-                privilege_prompt,
-                steps,
-                error_patterns,
-                pace,
-                keys,
-                console,
-                backup,
-                // In `lines`, secrets hidden.
-                privilege_command: _,
-                disable_paging: _,
-                lines: _,
-                shown_lines: _,
-                // For a script step only.
-                napalm_driver: _,
-                // `destination`, `fetch_from` and `fetch_into`.
-                remote: _,
-                fetch: _,
-                // For the hint after a fall back to SCP.
-                definition: _,
-                // `verification`.
-                upload_check: _,
-                // `verification` and `space_reading`, and for approvals,
-                // which the run asks itself. What a definition
-                // changes must be hashed even so: one taken away leaves the
-                // built-in one, which needs no approval.
-                listed: _,
-                platform: _,
-            } = work;
-            let Pace {
-                pager,
-                // In `timeouts`.
-                quiet: _,
-                longest: _,
-            } = pace;
-            field("\0host");
-            field(&id.to_string());
-            field(address);
-            for PlannedLine { kind, text } in lines {
-                field(kind.tag());
-                field(text);
-            }
-            // Where a file goes or comes from, and how an upload is
-            // checked: a file job sends no lines, and a host variable
-            // changes these.
-            field(destination.as_deref().unwrap_or("\0none"));
-            field(fetch_from.as_deref().unwrap_or("\0none"));
-            field(fetch_into.as_deref().unwrap_or("\0none"));
-            field(&serde_json::to_string(verification).expect("it serialises"));
-            // Only a file job has one, so no other job's digest changed
-            // when it came (#686).
-            if let Some(reading) = space_reading {
-                field("\0space");
-                field(&serde_json::to_string(reading).expect("it serialises"));
-            }
-            // How it is reached and logged in to.
-            field(&format!("{protocol:?}"));
-            field(if *tls { "tls" } else { "clear" });
-            field(serial_port.as_deref().unwrap_or("\0none"));
-            field(profile.as_deref().unwrap_or("\0none"));
-            let username = target.as_ref().map(|target| target.username.as_str());
-            field(username.unwrap_or("\0none"));
-            if let Some(super::EnableSecret::Managed(managed)) = enable_secret {
-                field("\0managed enable secret");
-                field(&reference_text(managed.reference()));
-            }
-            for KeyPlace {
-                jump_host,
-                host,
-                port,
-            } in keys
-            {
-                field("\0place");
-                field(jump_host.as_deref().unwrap_or("\0device"));
-                field(host);
-                field(&port.to_string());
-            }
-            // Every leg of the way exactly as the session opens it (#362):
-            // the device's port and TLS for telnet, the serial line, the
-            // proxy, the logins (never their secrets) and the timeouts.
-            match target {
-                Some(target) => ssh_target_fields(target, &mut field),
-                None => field("\0no ssh"),
-            }
-            match console {
-                Some(console) => console_fields(console, &mut field),
-                None => field("\0no console"),
-            }
-            match timeouts {
-                Some(HostTimeouts { quiet, longest }) => {
-                    field("\0timeouts");
-                    field(&quiet.seconds.to_string());
-                    field(&longest.seconds.to_string());
-                }
-                None => field("\0no timeouts"),
-            }
-            field(prompt);
-            field(privilege_prompt.as_deref().unwrap_or("\0none"));
-            field(error_patterns.as_deref().unwrap_or("\0none"));
-            field(pager.as_deref().unwrap_or("\0none"));
-            if let Some(backup) = backup {
-                let BackupWork {
-                    // What the git store commits masked (#346).
-                    secret_patterns,
-                    // In `lines`.
-                    command: _,
-                    // Which backups count as unchanged, and which lines are
-                    // trimmed from the end.
-                    ignored_lines: _,
-                    // Which answers are no configuration and keep nothing
-                    // (#512): they send nothing, and an update of the app
-                    // that knows one more refusal is no change to the job.
-                    error_patterns: _,
-                    config_end: _,
-                    config_min_lines: _,
-                    // Deleting versions has its own approval.
-                    retention: _,
-                } = backup;
-                field("\0backup");
-                field(secret_patterns.as_deref().unwrap_or("\0none"));
-            }
-            // A snippet's steps exactly as filled (#162): every wait,
-            // timeout, condition and kept value, and the prompt they wait
-            // for, the answers to secret-looking variables hidden.
-            if let Some(steps) = steps {
-                field("\0steps");
-                let JobSteps {
-                    shown,
-                    line_delay,
-                    // The same steps with the secret answers in place.
-                    plan: _,
-                    secrets: _,
-                } = steps;
-                field(&shown.digest());
-                field(&line_delay.as_millis().to_string());
-                // The run checks a line made with a value kept from the
-                // device against the guard: the platform's commands, by its
-                // name (an update of the app that adds one is no change to
-                // the job), and those the workspace adds.
-                field(platform);
-                for command in guard.commands() {
-                    if command.source == GuardSource::Workspace {
-                        field("\0guarded");
-                        field(&command.command);
-                    }
-                }
-            }
+            host_fields(host, host.timeouts.as_ref(), &mut field);
         }
         hash.finalize()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
     }
+}
+
+/// What [`JobPlan::review_digest`] takes of a host that runs, with the
+/// `timeouts` it has.
+fn host_fields(host: &PlannedHost, timeouts: Option<&HostTimeouts>, field: &mut impl FnMut(&str)) {
+    let PlannedHost {
+        id,
+        address,
+        protocol,
+        tls,
+        serial_port,
+        destination,
+        fetch_from,
+        fetch_into,
+        verification,
+        space_reading,
+        // Given beside it.
+        timeouts: _,
+        lines,
+        work,
+        // Shown only: the id names the host.
+        name: _,
+        // In the console, below.
+        logout: _,
+        guard,
+        platform,
+        // Decides which hosts run, before this.
+        environment: _,
+        guarded: _,
+        // What it makes the run do is below.
+        platform_in_use: _,
+        // The step and the error patterns say it.
+        on_error: _,
+        // Advice, and how the lines are shown.
+        platform_warning: _,
+        host_keys: _,
+        legacy_crypto: _,
+        differs: _,
+    } = host;
+    let HostWork {
+        target,
+        profile,
+        enable_secret,
+        prompt,
+        privilege_prompt,
+        steps,
+        error_patterns,
+        pace,
+        keys,
+        console,
+        backup,
+        // In `lines`, secrets hidden.
+        privilege_command: _,
+        disable_paging: _,
+        lines: _,
+        shown_lines: _,
+        // Its commands are in `lines`.
+        neighbours: _,
+        // For a script step only.
+        napalm_driver: _,
+        // `destination`, `fetch_from` and `fetch_into`.
+        remote: _,
+        fetch: _,
+        // For the hint after a fall back to SCP.
+        definition: _,
+        // `verification`.
+        upload_check: _,
+        // `verification` and `space_reading`, and for approvals, which the
+        // run asks itself. What a definition
+        // changes must be hashed even so: one taken away leaves the
+        // built-in one, which needs no approval.
+        listed: _,
+        platform: _,
+    } = work;
+    let Pace {
+        pager,
+        // In `timeouts`.
+        quiet: _,
+        longest: _,
+    } = pace;
+    field("\0host");
+    field(&id.to_string());
+    field(address);
+    for PlannedLine { kind, text } in lines {
+        field(kind.tag());
+        field(text);
+    }
+    // Where a file goes or comes from, and how an upload is
+    // checked: a file job sends no lines, and a host variable
+    // changes these.
+    field(destination.as_deref().unwrap_or("\0none"));
+    field(fetch_from.as_deref().unwrap_or("\0none"));
+    field(fetch_into.as_deref().unwrap_or("\0none"));
+    field(&serde_json::to_string(verification).expect("it serialises"));
+    // Only a file job has one, so no other job's digest changed when it
+    // came (#686).
+    if let Some(reading) = space_reading {
+        field("\0space");
+        field(&serde_json::to_string(reading).expect("it serialises"));
+    }
+    // How it is reached and logged in to.
+    field(&format!("{protocol:?}"));
+    field(if *tls { "tls" } else { "clear" });
+    field(serial_port.as_deref().unwrap_or("\0none"));
+    field(profile.as_deref().unwrap_or("\0none"));
+    let username = target.as_ref().map(|target| target.username.as_str());
+    field(username.unwrap_or("\0none"));
+    if let Some(super::EnableSecret::Managed(managed)) = enable_secret {
+        field("\0managed enable secret");
+        field(&reference_text(managed.reference()));
+    }
+    for KeyPlace {
+        jump_host,
+        host,
+        port,
+    } in keys
+    {
+        field("\0place");
+        field(jump_host.as_deref().unwrap_or("\0device"));
+        field(host);
+        field(&port.to_string());
+    }
+    // Every leg of the way exactly as the session opens it (#362):
+    // the device's port and TLS for telnet, the serial line, the
+    // proxy, the logins (never their secrets) and the timeouts.
+    match target {
+        Some(target) => ssh_target_fields(target, field),
+        None => field("\0no ssh"),
+    }
+    match console {
+        Some(console) => console_fields(console, field),
+        None => field("\0no console"),
+    }
+    match timeouts {
+        Some(HostTimeouts { quiet, longest }) => {
+            field("\0timeouts");
+            field(&quiet.seconds.to_string());
+            field(&longest.seconds.to_string());
+        }
+        None => field("\0no timeouts"),
+    }
+    field(prompt);
+    field(privilege_prompt.as_deref().unwrap_or("\0none"));
+    field(error_patterns.as_deref().unwrap_or("\0none"));
+    field(pager.as_deref().unwrap_or("\0none"));
+    if let Some(backup) = backup {
+        let BackupWork {
+            // What the git store commits masked (#346).
+            secret_patterns,
+            // In `lines`.
+            command: _,
+            // Which backups count as unchanged, and which lines are
+            // trimmed from the end.
+            ignored_lines: _,
+            // Which answers are no configuration and keep nothing
+            // (#512): they send nothing, and an update of the app
+            // that knows one more refusal is no change to the job.
+            error_patterns: _,
+            config_end: _,
+            config_min_lines: _,
+            // Deleting versions has its own approval.
+            retention: _,
+        } = backup;
+        field("\0backup");
+        field(secret_patterns.as_deref().unwrap_or("\0none"));
+    }
+    // A snippet's steps exactly as filled (#162): every wait,
+    // timeout, condition and kept value, and the prompt they wait
+    // for, the answers to secret-looking variables hidden.
+    if let Some(steps) = steps {
+        field("\0steps");
+        let JobSteps {
+            shown,
+            line_delay,
+            // The same steps with the secret answers in place.
+            plan: _,
+            secrets: _,
+        } = steps;
+        field(&shown.digest());
+        field(&line_delay.as_millis().to_string());
+        // The run checks a line made with a value kept from the
+        // device against the guard: the platform's commands, by its
+        // name (an update of the app that adds one is no change to
+        // the job), and those the workspace adds.
+        field(platform);
+        for command in guard.commands() {
+            if command.source == GuardSource::Workspace {
+                field("\0guarded");
+                field(&command.command);
+            }
+        }
+    }
+}
+
+impl PlannedHost {
+    /// How the host is reached and logged in to and what it is sent, as in
+    /// [`JobPlan::review_digest`] but for the timeouts, which a job can set
+    /// for itself. No secret goes into it.
+    pub(super) fn way_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        host_fields(self, None, &mut |text: &str| {
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        });
+        hash.finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+/// The search that brings the neighbour list up to date by itself, with
+/// nobody to ask: the hosts of `searched` that the user searched by hand,
+/// each only if it is reached, logged in to and asked as it was then. A
+/// workspace that somebody else changed since can so not send a login to
+/// another place. Production hosts are left out, and hosts whose platform
+/// definition is not approved. A host is due if it was last searched
+/// that long ago. `None`: no host is left to ask.
+pub fn plan_refresh(
+    workspace: &Workspace,
+    profiles: &Profiles<'_>,
+    searched: &BTreeMap<HostId, SearchedHost>,
+    older_than: Duration,
+    approvals: &Approvals,
+) -> Result<Option<(JobTarget, JobPlan)>, PlanError> {
+    let before = Utc::now() - older_than;
+    let ids: Vec<HostId> = searched
+        .iter()
+        .filter(|(_, searched)| searched.by_hand.is_some())
+        .filter(|(_, searched)| {
+            searched
+                .last_searched()
+                .is_none_or(|at| at.with_timezone(&Utc) <= before)
+        })
+        .filter(|(id, _)| workspace.host(id).is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let target = JobTarget::Hosts { ids };
+    let allowed = Unattended::default();
+    let mut planned = plan_unattended(
+        workspace,
+        profiles,
+        &target,
+        &JobStep::Neighbours,
+        None,
+        &allowed,
+    )?;
+    for host in std::mem::take(&mut planned.hosts) {
+        let by_hand = searched.get(&host.id).and_then(|s| s.by_hand.as_ref());
+        let why = if by_hand != Some(&host.way_digest()) {
+            Some("how it is reached or what it is sent has changed since you last searched it: search it by hand once".to_string())
+        } else {
+            super::refused_platform(approvals, &host.work, "it is not asked")
+        };
+        match why {
+            Some(why) => planned.skipped.push(SkippedHost {
+                message: why.clone(),
+                reason: SkipReason::NotRefreshed { why },
+                id: host.id,
+                name: host.name,
+            }),
+            None => planned.hosts.push(host),
+        }
+    }
+    Ok((!planned.hosts.is_empty()).then_some((target, planned)))
 }
 
 /// What [`JobPlan::review_digest`] takes of an SSH target: where the

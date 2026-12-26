@@ -454,6 +454,9 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
         JobStep::Enrich => {
             return Err("filling in from devices cannot be saved as a job".into());
         }
+        JobStep::Neighbours => {
+            return Err("finding neighbours cannot be saved as a job".into());
+        }
         // Whether the path is a whole one is looked at where it is saved and
         // run: `C:\images` is none on Linux, and loads there all the same.
         JobStep::SendFile {
@@ -577,7 +580,8 @@ fn to_value(job: &SavedJob) -> Value {
             }
         }
         // Refused by `clean`.
-        JobStep::ConfigBackup | JobStep::Enrich | JobStep::GoneJob { .. } => {}
+        JobStep::ConfigBackup | JobStep::Enrich | JobStep::Neighbours | JobStep::GoneJob { .. } => {
+        }
     }
     for (key, value) in [
         (QUIET_TIMEOUT, job.settings.quiet_timeout),

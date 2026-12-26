@@ -22,6 +22,7 @@ import {
   type GitOutcome,
   type SaveOutcome,
   type FetchedFile,
+  type FoundNeighbours,
   type SentFile,
   type ShownPlan,
 } from "./jobs";
@@ -57,6 +58,8 @@ export interface LiveJob {
   bytes: Record<string, number>;
   /** A fetch job's file per host, once it was fetched. */
   fetched: Record<string, FetchedFile>;
+  /** What each host told of in a search for neighbours. */
+  neighbours: Record<string, FoundNeighbours>;
   /** What there is to know of the hosts' logins, though they worked (#497),
    * once the job ended. */
   loginWarnings: Record<string, string[]>;
@@ -83,6 +86,9 @@ export const liveJobs = $state({
   /** +1 whenever a backup keeps or checks a configuration (a job's, or a
    * backup on login): the config views refetch. */
   configs: 0,
+  /** +1 whenever a search for neighbours keeps something: the neighbour
+   * list refetches. */
+  neighbours: 0,
 });
 
 /** Notes that a backup kept or checked a configuration. */
@@ -130,6 +136,9 @@ export function apply(job: LiveJob, event: JobEvent) {
     noteBackup();
   } else if (event.kind === "gitStore") {
     job.gitStore = event.outcome;
+  } else if (event.kind === "neighbours") {
+    job.neighbours[event.host] = event.found;
+    liveJobs.neighbours += 1;
   } else if (event.kind === "progress") {
     job.progress[event.host] = [event.done, event.total];
   } else {
@@ -146,6 +155,8 @@ export function apply(job: LiveJob, event: JobEvent) {
     job.file = event.file ?? null;
     job.finished = true;
     liveJobs.revision += 1;
+    // The hosts that told nothing of their neighbours are kept as such now.
+    liveJobs.neighbours += 1;
     noteBackup();
   }
 }
@@ -295,6 +306,7 @@ export async function launchJob(
       progress: {},
       bytes: {},
       fetched: {},
+      neighbours: {},
       loginWarnings: {},
       file: null,
       finished: false,

@@ -25,6 +25,7 @@
 //! | `raw <hex>...` | sends each argument's bytes (hex) as a data message of its own, then the prompt |
 //! | `slowly <ms> <text>` | sends `<text>` a byte at a time, `<ms>` apart, then the prompt |
 //! | `burst <n>`  | prints `line 1` to `line <n>` and ends the shell (exit status 0) in the same breath |
+//! | `burst <n> bye` | the same, and then the whole connection        |
 //! | `sx`, `rx`, `sb`, `rb`, `sz`, `rz` ... | a file transfer program ([`transfer_programs`]), then the prompt |
 //! | `cooked <program>` | the same behind a PTY that changes CR and LF     |
 //!
@@ -886,6 +887,18 @@ impl TestSshServer {
     /// device mode as `hostname`.
     pub async fn start_device_with_algorithms(hostname: &str, preferred: Preferred) -> Self {
         Self::start_with(0, None, preferred, Some(Device::new(hostname, true))).await
+    }
+
+    /// [`Self::start_device_with_algorithms`] that takes at most `window`
+    /// bytes on a channel before it has worked through them.
+    #[allow(dead_code)]
+    pub async fn start_small_device(hostname: &str, preferred: Preferred, window: u32) -> Self {
+        let device = Some(Device::new(hostname, true));
+        let tune: Tune = Box::new(move |config| {
+            config.window_size = window;
+            config.maximum_packet_size = window.min(config.maximum_packet_size);
+        });
+        Self::start_configured(0, None, preferred, device, Some(tune)).await
     }
 
     /// [`Self::start_with_algorithms`] on the given loopback port.
@@ -2434,6 +2447,13 @@ impl ScriptedShell {
                 session.exit_status_request(channel, 0)?;
                 session.eof(channel)?;
                 session.close(channel)?;
+                if words.next() == Some("bye") {
+                    let handle = session.handle();
+                    tokio::spawn(async move {
+                        let by = russh::Disconnect::ByApplication;
+                        let _ = handle.disconnect(by, String::new(), String::new()).await;
+                    });
+                }
                 return Ok(());
             }
             // Holds SFTP transfers from a byte offset on (the smoke test's

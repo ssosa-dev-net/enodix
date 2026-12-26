@@ -235,6 +235,7 @@ test("a run still going names the host that another's login waits for (#622)", a
       progress: {},
       bytes: {},
       fetched: {},
+      neighbours: {},
       loginWarnings: {},
       file: null,
       finished: false,

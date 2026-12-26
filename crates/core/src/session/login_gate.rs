@@ -269,7 +269,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl LoginGate {
-    pub(super) fn new(methods: LoginMethods) -> Self {
+    pub(crate) fn new(methods: LoginMethods) -> Self {
         let mut secret = [0u8; 32];
         getrandom::fill(&mut secret).expect("the system gives random bytes");
         Self(Arc::new(Inner {

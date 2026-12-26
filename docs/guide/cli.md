@@ -105,6 +105,17 @@ the script again. The output is the same, so your script does not change. If the
 meanwhile), the tunnels are opened by `enodix-cli` itself, as anywhere else,
 and standard error says so.
 
+With `--legacy-login`, `tunnel` also opens a port for each host with
+[Legacy crypto](legacy-crypto.md) on, however it is reached, and logs in to the
+device there itself, for programs that lack the outdated algorithms. Such an
+entry has a `login` (`username` and `password`), made for this run: the
+port takes that one and not the device's. Its `host_keys` are then the port's own, and
+`device_host_keys` the device's. A host that enodix cannot log in to keeps the
+entry it has without the option, with the reason as `legacy_login_error`; one
+reached directly has the `status` `direct` and no port. In a script job, a login
+that the app refuses is not made by `enodix-cli` either. The output holds a password:
+read it from a pipe, and do not write it to a file.
+
 `run` and `backup` log in to a jump host once for all the hosts of the run,
 unless Preferences says never to share. Nothing is shared between two runs, or
 with the app.

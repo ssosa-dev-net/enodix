@@ -264,7 +264,9 @@ impl RunStore {
         // Those that a jump host accepted in a run looked at already.
         let mut at_a_jump_host: BTreeSet<String> = BTreeSet::new();
         let mut look = |run: &StoredRun| {
-            let same = run.target == *target && same_work(&run.step, step);
+            // Whom the neighbour refresh asks changes with every search by hand.
+            let same = (run.target == *target || *step == JobStep::Neighbours)
+                && same_work(&run.step, step);
             open.retain(|(profile, of_devices)| {
                 let Some(login) = run
                     .logins
