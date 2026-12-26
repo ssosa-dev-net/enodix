@@ -3023,3 +3023,125 @@ export async function schedules({ evaluate, screenshot, step }) {
   step("removing the schedule removed its task");
   await showSideView(evaluate, "hosts");
 }
+
+/**
+ * The neighbour list (#684): a search shows its commands before it starts
+ * and changes no file; the list names what is on the host's port; the
+ * neighbour becomes a host only once it is chosen, with the file it gets
+ * shown first. The refresh is off as the app starts.
+ */
+export async function neighbours({ evaluate, screenshot, step }) {
+  const json = (value) => JSON.stringify(value);
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${json(selector)})`);
+  const clickOn = (selector) => mouseClick(evaluate, selector);
+  const view = ".slot.view:not([hidden]) [data-view=neighbours]";
+  const folder = join(workspace, "Neighbours");
+  const added = join(folder, "lab-leaf1.yaml");
+  const row = `${view} [data-neighbour][data-host="Neighbours/nb-r1.yaml"][data-port=Gi1]`;
+
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(
+    join(folder, "_folder.yaml"),
+    "platform: ios\ncredential_profile: jobs-login\nenvironment: lab\n",
+  );
+  writeFileSync(
+    join(folder, "nb-r1.yaml"),
+    `address: 127.0.0.1\nport: ${DEVICE_PORT}\n`,
+  );
+  try {
+    await until("the Neighbours folder in the tree", () =>
+      exists('nav button[data-item=folder][data-path="Neighbours"]'),
+    );
+    // Written on disk, so its stored login waits for a yes (#343).
+    await sendWaitingLogins(evaluate, "the Neighbours hosts");
+    const { neighbourRefreshHours } = await invokeShell(
+      evaluate,
+      "preferences_get",
+    );
+    if (neighbourRefreshHours !== 0)
+      fail(`the neighbour list refreshes itself: ${neighbourRefreshHours}`);
+
+    await showSideView(evaluate, "hosts");
+    await clickOn('nav button[data-item=folder][data-path="Neighbours"]');
+    await showDetails(evaluate);
+    await until("the folder's Find neighbours", () =>
+      exists(".side [data-folder-neighbours]"),
+    );
+    await clickOn(".side [data-folder-neighbours]");
+    await until("the pre-flight of the search", () =>
+      exists(`${JOB_TAB}[data-step=preflight][data-plan]`),
+    );
+    await clickOn(`${JOB_TAB} [data-job-lines-toggle="Neighbours/nb-r1.yaml"]`);
+    const sent = await until("the lines of the search", () =>
+      evaluate(
+        `document.querySelector(${json(`${JOB_TAB} [data-job-lines-text]`)})?.textContent ?? null`,
+      ),
+    );
+    for (const command of [
+      "show lldp neighbors detail",
+      "show cdp neighbors detail",
+    ]) {
+      if (!sent.includes(command)) fail(`the search sends: ${json(sent)}`);
+    }
+    await clickOn(`${JOB_TAB} [data-job=start]`);
+    await until("the search finished", () =>
+      exists(`${JOB_TAB} [data-job-progress][data-finished]`),
+    );
+    if (!(await exists(`${JOB_TAB} [data-job-neighbours="1"]`)))
+      fail("the search did not say that it found one neighbour");
+    if (existsSync(added)) fail("the search itself added a host");
+    await clickOn(`${JOB_TAB} [data-job=neighbours]`);
+    await until("the neighbour in the list", () =>
+      exists(`${row}[data-standing=missing]`),
+    );
+    await screenshot("neighbours");
+    step(
+      "a search showed its commands first, listed the neighbour on Gi1 as missing and changed no file; the refresh is off",
+    );
+
+    await clickOn(`${row} [data-neighbour-tick]`);
+    await clickOn(`${view} [data-neighbours=choose]`);
+    await until("the form to add it", () => exists(`${view}[data-step=add]`));
+    await evaluate(`(() => {
+      const select = document.querySelector(${json(`${view} [name=neighbours-folder]`)});
+      select.value = "Neighbours";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await until("the file it gets", () =>
+      evaluate(
+        `document.querySelector(${json(`${view} [data-neighbour-file]`)})?.textContent === "Neighbours/lab-leaf1.yaml"`,
+      ),
+    );
+    if (!(await exists(`${view} [data-neighbours-profile="jobs-login"]`)))
+      fail("the form does not name the login the host takes");
+    await screenshot("neighbours-add");
+    if (existsSync(added)) fail("the host was written before Add");
+    await clickOn(`${view} [data-neighbours=add]`);
+    await until("the neighbour known as a host", () =>
+      exists(`${row}[data-standing=known]`),
+    );
+    const written = readFileSync(added, "utf8");
+    if (!written.includes("192.0.2.41") || !written.includes("eos"))
+      fail(`the added host's file: ${json(written)}`);
+    step(
+      "the chosen neighbour was added as a host only after its file and login were shown, and the list knows it",
+    );
+
+    await clickOn(`${view} [data-neighbours=clear]`);
+    await clickOn(`${view} [data-neighbours=clear-yes]`);
+    await until("the list empty", () =>
+      exists(`${view} [data-neighbours-empty]`),
+    );
+    if (!existsSync(added)) fail("clearing the list removed a host");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+  await closeTabOf(evaluate, view);
+  await until(
+    "the Neighbours folder gone",
+    async () =>
+      !(await exists('nav button[data-item=folder][data-path="Neighbours"]')),
+  );
+  await showSideView(evaluate, "hosts");
+}

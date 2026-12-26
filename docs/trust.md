@@ -27,8 +27,8 @@ name](#the-move-from-the-former-name).
 - Session logs, job results, config backups, the workspace, known host keys
   and preferences are plain files. Nothing encrypts them.
 - With the update check off, the app connects only where you send it: a
-  session, a Files tab, a job, a script, a Python setup you confirmed, or a
-  syslog server that you, or your organisation's
+  session, a Files tab, a job, a script, a Python setup you confirmed, the
+  refresh of the neighbour list if you turn it on, or a syslog server that you, or your organisation's
   [policy](guide/policy.md), set for copies of the session logs.
   `enodix-cli run` and `enodix-cli backup`, one of which a schedule runs,
   connect to that server too.
@@ -682,6 +682,7 @@ readable by anyone who can read your files:
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
 | Config backups and their history          | `<local folder>\configs`                              | No                                      |
+| The neighbour list: what each searched host told over LLDP and CDP, when, a digest of how it was reached, and why the last search failed | `<local folder>\neighbours` | No (names, addresses and ports of devices) |
 | The workspace (hosts, folders, snippets, web links, jobs) | the folder you chose                  | No                                      |
 | Trusted host keys                         | `<data folder>\known_hosts`                           | No (public keys)                        |
 | The lock that saves of trusted keys take  | `<data folder>\known_hosts.lock`                      | No (it holds nothing)                   |
@@ -1093,6 +1094,7 @@ with other text, at most 1024 bytes at once).
 | A Port forwards tab                    | You, with **Port forwards** on a host                                 | The host over SSH, on a connection that opens no shell; its forwards as below |
 | A Files tab, a file job                | You                                                                   | The host over SSH (SFTP, or SCP)                               |
 | A job (snippet, config backup)         | You, with **Start**                                                   | Each host of the job                                           |
+| The [neighbour list](guide/neighbours.md) | You, with **Start** on a search; the app by itself only if you turn **Refresh by itself** on (off by default), for hosts you searched yourself, reached as they were then, and never production hosts | Each host of the search |
 | A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
 | NetBox or Nautobot sync                | You, with `enodix-cli netbox preview` or `apply`                      | The address you give (HTTPS; plain HTTP only to this computer), with the API token from a named secret; it only reads |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
@@ -2241,6 +2243,11 @@ taken as its first and use the logins without asking.
   on a roaming profile's server. So is a workspace in a shared folder or a
   git repository (it holds no passwords, but it does hold addresses, web
   links and jump hosts).
+- **What a neighbour says of itself.** LLDP and CDP prove nothing: anybody
+  with a cable to one of your devices can claim any name and address. The
+  neighbour list shows such text with its invisible characters taken out and
+  adds a host only as you confirm it, but the host you then add takes the
+  folder's login: check its address before you connect.
 - **A workspace from someone else.** Its web links can point anywhere and
   send a host's address and other fields to that address when you click
   them. Its jump hosts are machines your sessions pass through, and they

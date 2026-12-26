@@ -15,6 +15,7 @@ workspace, add a host and connect, in about ten minutes.
 | [Multi-send](guide/multi-send.md)             | Typing into a group of terminals at once                                       |
 | [Jobs](guide/jobs.md)                         | Running snippets, scripts and file transfers on many devices                   |
 | [Config backups](guide/config-backups.md)     | Backing up configurations, history and comparing versions                      |
+| [Neighbours](guide/neighbours.md)             | What is connected to which port (LLDP and CDP), adding missing devices as hosts |
 | [Files](guide/files.md)                       | SFTP and SCP, the Files tab, sending a file to many devices                    |
 | [Credentials](guide/credentials.md)           | Credential profiles, named secrets, the vault and Windows Credential Manager   |
 | [Legacy crypto](guide/legacy-crypto.md)       | Reaching old devices that only speak outdated SSH algorithms                    |

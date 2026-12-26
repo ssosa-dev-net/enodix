@@ -65,7 +65,7 @@ These need hardware, devices or setups the project does not have.
   moves it already.
 - Checking TLS certificates for ports a script reaches through a tunnel.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
-- A topology map from LLDP and CDP neighbours.
+- A drawn topology map from the [neighbour list](docs/guide/neighbours.md).
 - **Waiting until the app is further along:**
   - A macOS release
     ([#171](https://github.com/ssosa-dev-net/enodix/issues/171)).
@@ -82,7 +82,8 @@ These need hardware, devices or setups the project does not have.
 
 ## Not planned
 
-- Scanning subnets or discovering unknown devices.
+- Scanning subnets for devices. What your own devices hear over LLDP and CDP is
+  in the [neighbour list](docs/guide/neighbours.md).
 - A manual diagram editor.
 - Telemetry, crash reporting to third parties, AI features.
 - Hosted sync, accounts or any cloud service.

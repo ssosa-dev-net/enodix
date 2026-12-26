@@ -35,7 +35,7 @@ import {
   searchAndFilter,
   workspaces,
 } from "./inventory.mjs";
-import { jobs, savedJobs, twoPreflights } from "./jobs.mjs";
+import { jobs, neighbours, savedJobs, twoPreflights } from "./jobs.mjs";
 import {
   agentAndKeyboardInteractive,
   credentialProfiles,
@@ -329,6 +329,13 @@ export const AREAS = [
     start: "session",
     needs: ["jobs"],
     run: twoPreflights,
+  },
+  {
+    name: "neighbours",
+    group: "jobs",
+    start: "session",
+    needs: ["jobs"],
+    run: neighbours,
   },
   {
     name: "hostSelection",

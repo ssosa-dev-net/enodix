@@ -11,6 +11,7 @@
   import Logs from "@lucide/svelte/icons/logs";
   import Play from "@lucide/svelte/icons/play";
   import RotateCcwClock from "@lucide/svelte/icons/rotate-ccw-clock";
+  import Network from "@lucide/svelte/icons/network";
   import ScanSearch from "@lucide/svelte/icons/scan-search";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash from "@lucide/svelte/icons/trash";
@@ -37,6 +38,7 @@
     move,
     openBackup,
     openEnrich,
+    openNeighbourSearch,
     openConfigHistory,
     openFiles,
     openForwards,
@@ -205,6 +207,14 @@
         "Ask the device for its vendor, model, serial number and OS version (NAPALM), then review what to fill in",
       attributes: { "data-host-enrich": "" },
       run: () => openEnrich(target, host.name),
+    },
+    {
+      label: "Find neighbours…",
+      icon: Network,
+      title:
+        "Ask the device what is connected to its ports, over LLDP and CDP; the workspace stays as it is",
+      attributes: { "data-host-neighbours": "" },
+      run: () => openNeighbourSearch(target, host.name),
     },
   ]);
 

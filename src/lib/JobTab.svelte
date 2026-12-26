@@ -15,6 +15,7 @@
     listScripts,
     MAX_PARALLEL,
     MAX_TIMEOUT_SECONDS,
+    foundText,
     gitOutcomeText,
     outcomeText,
     planJob,
@@ -88,6 +89,10 @@
   const enriching = draft.kind === "enrich";
   /** Whether a Python process runs (a script, or filling in). */
   const usesPython = scripting || enriching;
+  /** Whether it asks the hosts for their neighbours (fixed too). */
+  const finding = draft.kind === "neighbours";
+  /** Whether there is nothing to choose before pre-flight. */
+  const fixed = backingUp || enriching || finding;
   /** Whether the job sends a file (fixed too). */
   const sending = draft.kind === "file";
   /** Whether it fetches a file from each host (fixed too). */
@@ -98,7 +103,7 @@
   const initialFile = initial?.step.kind === "sendFile" ? initial.step : null;
   const initialFetch = initial?.step.kind === "fetchFile" ? initial.step : null;
   let step = $state<Step>(
-    backingUp || enriching
+    fixed
       ? "preflight"
       : initial === null
         ? scripting
@@ -296,6 +301,7 @@
   function jobStep(): JobStep {
     if (backingUp) return { kind: "configBackup" };
     if (enriching) return { kind: "enrich" };
+    if (finding) return { kind: "neighbours" };
     if (scripting) return { kind: "script", path: scriptPath };
     if (fetching) {
       return {
@@ -321,8 +327,8 @@
     };
   }
 
-  // A config backup has nothing to choose first: straight to pre-flight.
-  if ((backingUp || enriching) && initial === null) void preflight();
+  // Nothing to choose first: straight to pre-flight.
+  if (fixed && initial === null) void preflight();
 
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
@@ -541,13 +547,15 @@
       ? `Back up configs of ${label}`
       : enriching
         ? `Fill in ${label} from devices`
-        : scripting
-          ? `Run a script for ${label}`
-          : sending
-            ? `Send a file to ${label}`
-            : fetching
-              ? `Fetch a file from ${label}`
-              : `Run a snippet on ${label}`}
+        : finding
+          ? `Find the neighbours of ${label}`
+          : scripting
+            ? `Run a script for ${label}`
+            : sending
+              ? `Send a file to ${label}`
+              : fetching
+                ? `Fetch a file from ${label}`
+                : `Run a snippet on ${label}`}
   </h2>
 
   {#if notAllowed && step !== "running"}
@@ -861,6 +869,14 @@
         report and choose what to fill in afterwards.
       </p>
     {/if}
+    {#if finding}
+      <p class="note" data-job-neighbours-note>
+        Each host logs in with its own credential profile and shows what it
+        heard over LLDP and CDP; nothing is configured on it. The answers go
+        into the neighbour list on this computer. No host is added to the
+        workspace: you choose from the list afterwards.
+      </p>
+    {/if}
     <p class="note" data-job-summary>
       {#if enriching}
         {plan.hosts.length === 1
@@ -1003,7 +1019,7 @@
               class:production={host.environment === "production"}
             >
               <td class="outcome"
-                >{enriching
+                >{enriching || finding
                   ? "Asked"
                   : scripting
                     ? "In inventory"
@@ -1097,8 +1113,10 @@
                     {#each host.lines ?? [] as line, index (index)}
                       <li data-job-line-kind={line.kind}>
                         <code>{visible(line.text)}</code>
-                        {#if lineLabel(line.kind)}
-                          <span class="line-label">{lineLabel(line.kind)}</span>
+                        {#if lineLabel(line.kind, plan.step.kind)}
+                          <span class="line-label"
+                            >{lineLabel(line.kind, plan.step.kind)}</span
+                          >
                         {/if}
                       </li>
                     {/each}
@@ -1147,7 +1165,7 @@
           bind:checked={productionConfirmed}
         />
         <span>
-          {enriching
+          {enriching || finding
             ? "Ask"
             : scripting
               ? "Run the script for"
@@ -1235,7 +1253,7 @@
         </label>
       </div>
     {/if}
-    {#if !backingUp && !enriching}
+    {#if !fixed}
       <div class="save-row">
         <SaveJobForm
           {settings}
@@ -1246,7 +1264,7 @@
       </div>
     {/if}
     <div class="actions">
-      {#if !backingUp && !enriching}
+      {#if !fixed}
         <button type="button" onclick={() => (step = firstStep)}>Back</button>
       {/if}
       {#if refused}
@@ -1263,7 +1281,7 @@
         data-job="start"
         disabled={busy || !ready}
         onclick={start}
-        >{enriching
+        >{enriching || finding
           ? "Ask"
           : scripting
             ? "Run the script for"
@@ -1443,6 +1461,13 @@
                 data-version={outcome.version}>{outcomeText(outcome)}</span
               >
             {/if}
+            {#if live?.neighbours[host.id]}
+              <span
+                class="backup"
+                data-job-neighbours={live.neighbours[host.id].count}
+                >{visible(foundText(live.neighbours[host.id]))}</span
+              >
+            {/if}
             {#if filing && state.kind === "running" && progress[host.id]}
               {@const [done, total] = progress[host.id]}
               <span
@@ -1483,6 +1508,17 @@
           data-job="cancel"
           onclick={() => cancelJob(id).catch((e) => (error = String(e)))}
           >Cancel job</button
+        >
+      {/if}
+      {#if finding && finished}
+        <button
+          type="button"
+          class="primary"
+          data-job="neighbours"
+          onclick={() => {
+            openView("neighbours");
+            close(true);
+          }}>Show the neighbours</button
         >
       {/if}
       {#if live !== null}

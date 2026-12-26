@@ -25,7 +25,8 @@
 //! certificate it writes to the CA file given (PEM). With `--device`, a server with
 //! the same login whose shell runs in device mode as `lab-r1` (prompt
 //! `lab-r1# `, for jobs: the built-in `frr` platform's prompt matches it)
-//! listens on the given port. With `--credential-agent`, the app's
+//! listens on the given port; asked as an IOS device is, it tells of one
+//! LLDP neighbour, `lab-leaf1`. With `--credential-agent`, the app's
 //! credential agent (`enodix_core::credentials::AgentServer`) serves the
 //! data folder from memory, as a running app would, with test profiles
 //! for the workspace id: `lab` (password, with an enable secret), `keys`
@@ -86,6 +87,26 @@ This is the test server's login banner.
 
 /// The hostname of the `--device` server's shell.
 const DEVICE_HOSTNAME: &str = "lab-r1";
+/// What it hears over LLDP, asked as an IOS device is.
+const LLDP_NEIGHBOUR: &str = "\
+------------------------------------------------
+Local Intf: Gi1
+Chassis id: 001c.7300.aa01
+Port id: Ethernet3
+Port Description: to-lab-r1
+System Name: lab-leaf1.example
+
+System Description:
+Arista Networks EOS version 4.36.0.1F running on an Arista cEOSLab
+
+Time remaining: 97 seconds
+System Capabilities: B,R
+Enabled Capabilities: B,R
+Management Addresses:
+    IP: 192.0.2.41
+
+Total entries displayed: 1
+";
 
 fn usage() -> ! {
     eprintln!(
@@ -192,6 +213,11 @@ async fn main() {
         Some(port) => Some(support::TestSshServer::start_device_on(port, DEVICE_HOSTNAME).await),
         None => None,
     };
+    // One neighbour over LLDP and none over CDP, as an IOS device tells it.
+    if let Some(device) = &device {
+        device.set_answer("show lldp", LLDP_NEIGHBOUR);
+        device.set_answer("show cdp", "% CDP is not enabled\n");
+    }
     if let Some(folder) = &sftp_folder {
         std::fs::create_dir_all(folder).expect("the SFTP folder can be created");
         server.serve_sftp(folder);

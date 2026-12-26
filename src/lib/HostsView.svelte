@@ -35,6 +35,7 @@
     newHost,
     openBackup,
     openEnrich,
+    openNeighbourSearch,
     exportHosts,
     openCsvImport,
     openJob,
@@ -398,6 +399,11 @@
         action: () => openEnrich(target, label),
       },
       {
+        id: "neighbours",
+        label: "Find neighbours…",
+        action: () => openNeighbourSearch(target, label),
+      },
+      {
         id: "edit-setting",
         label: "Edit setting…",
         action: () => editSettingOf(ids),
@@ -456,6 +462,11 @@
           id: "enrich",
           label: "Fill in from device…",
           action: () => openEnrich(target, name),
+        },
+        {
+          id: "neighbours",
+          label: "Find neighbours…",
+          action: () => openNeighbourSearch(target, name),
         },
         {
           id: "config-history",
@@ -565,6 +576,11 @@
         id: "enrich",
         label: "Fill in from devices…",
         action: () => openEnrich(target, label),
+      },
+      {
+        id: "neighbours",
+        label: "Find neighbours…",
+        action: () => openNeighbourSearch(target, label),
       },
     ];
     if (item.path === "") return creating;

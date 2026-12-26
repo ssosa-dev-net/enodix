@@ -508,6 +508,12 @@ impl TestApp {
             .uses_recycle_bin()
     }
 
+    /// Looks whether a refresh of the neighbour list is due and starts it,
+    /// as its clock does.
+    pub fn refresh_neighbours(&self) -> Result<bool, String> {
+        crate::neighbours::refresh_now(self._app.handle())
+    }
+
     /// Opens a tab in the main window and returns its id.
     pub fn open_tab(&self) -> u64 {
         let changed = self.call("layout_edit", json!({ "edit": { "kind": "openTab" } }));

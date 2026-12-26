@@ -215,7 +215,7 @@ Linux](docs/guide/linux.md) lists the limits.
 - [The inventory](docs/guide/inventory.md), [sessions](docs/guide/sessions.md),
   [snippets](docs/guide/snippets.md), [multi-send](docs/guide/multi-send.md),
   [jobs](docs/guide/jobs.md), [config backups](docs/guide/config-backups.md),
-  [files](docs/guide/files.md), [credentials](docs/guide/credentials.md)
+  [neighbours](docs/guide/neighbours.md), [files](docs/guide/files.md), [credentials](docs/guide/credentials.md)
 - [Coming from another client](docs/guide/coming-from-another-client.md)
 - [The window and shortcuts](docs/guide/interface.md),
   [the headless `enodix-cli`](docs/guide/cli.md),
