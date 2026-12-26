@@ -10,7 +10,8 @@
 //! of the same size is [`HostState::AlreadyThere`] once the platform's
 //! checksum command says it is the file (#522): another checksum fails, and
 //! where it cannot be checked the output says that it was not, unless its
-//! last upload failed its check, which fails the host too. Then the file is sent,
+//! last upload failed its check, which fails the host too. Then its free space
+//! is looked at (#686, `super::space`), and the file is sent,
 //! its progress reported as [`JobEvent::Progress`]. Every host gets the
 //! file pre-flight read (#137): its hashes are read once at the start, a
 //! host whose file changed (size or modification time) since pre-flight is
@@ -26,6 +27,7 @@ use tokio::time::Instant;
 
 use super::gated::{self, Place};
 use super::held::JobLogins;
+use super::space::{self, Room};
 use super::{
     HostResult, HostState, JobEvent, JobPlan, JobReport, PlannedFile, PlannedHost, SentFile,
     HOST_VAULT_LOCKED, PROGRESS_EVERY,
@@ -53,7 +55,7 @@ pub(super) fn spawn(
     parallel: usize,
     known_hosts: KnownHosts,
     jumps: &JobJumps,
-    approvals: Approvals,
+    (approvals, ignore_space): (Approvals, bool),
     events: mpsc::UnboundedSender<JobEvent>,
     cancel: watch::Receiver<bool>,
 ) {
@@ -94,6 +96,7 @@ pub(super) fn spawn(
                 output: String::new(),
                 login_warnings: Vec::new(),
                 approvals: approvals.clone(),
+                ignore_space,
             };
             (
                 index,
@@ -261,6 +264,8 @@ struct Sender {
     login_warnings: Vec<String>,
     /// What the user approved on this computer (#89).
     approvals: Approvals,
+    /// [`super::JobOptions::ignore_space`].
+    ignore_space: bool,
 }
 
 /// A host connected and ready to send to.
@@ -506,7 +511,7 @@ impl Sender {
             return Err(refused);
         }
         if self.overwrite {
-            return Ok(ready);
+            return self.with_room(host, ready).await;
         }
         let size = self.file.size;
         let ended = match ready.link.presence(remote).await {
@@ -526,12 +531,31 @@ impl Sender {
             ))),
         };
         match ended {
-            None => Ok(ready),
+            None => self.with_room(host, ready).await,
             Some(state) => {
                 close_connection(ready.connection).await;
                 Err(state)
             }
         }
+    }
+
+    /// `ready`, unless its device says that the file does not fit (#686).
+    /// One that cannot say is sent the file, and the output says so.
+    async fn with_room(&mut self, host: &PlannedHost, ready: Ready) -> Result<Ready, HostState> {
+        if self.ignore_space {
+            return Ok(ready);
+        }
+        match space::room(host, &ready, self.file.size, &self.approvals).await {
+            Room::Fine => {}
+            Room::Unknown(reason) => self.line(&format!(
+                "Whether the file fits is not known: {reason}. It is sent anyway."
+            )),
+            Room::Short(reason) => {
+                close_connection(ready.connection).await;
+                return Err(failed(reason));
+            }
+        }
+        Ok(ready)
     }
 
     /// What becomes of a host that has a file of that name and size: it
@@ -640,6 +664,7 @@ impl Sender {
             key,
             Transfer::upload(&self.file.path, remote)
                 .in_place(self.overwrite)
+                .ignore_space(self.ignore_space)
                 .checking(check),
         );
         let transfers = self.transfers.clone();
@@ -765,7 +790,7 @@ impl Sender {
 }
 
 /// The path the file gets on `host`.
-fn remote(host: &PlannedHost) -> &str {
+pub(super) fn remote(host: &PlannedHost) -> &str {
     host.work
         .remote
         .as_deref()

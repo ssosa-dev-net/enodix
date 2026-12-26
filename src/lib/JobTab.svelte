@@ -37,11 +37,13 @@
     notTriedText,
     stateReason,
     stateText,
+    type SpaceReading,
     type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
   import CopyButton from "./CopyButton.svelte";
   import JobRoutes from "./JobRoutes.svelte";
+  import JobSpace from "./JobSpace.svelte";
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
@@ -59,6 +61,7 @@
   import { detachRun } from "./windows";
   import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
+  import { SpaceCheck } from "./spaceCheck.svelte";
   import { stepsText } from "./steps";
 
   interface Props {
@@ -326,6 +329,7 @@
 
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
+    space.stop();
     return attempt(async () => {
       const planned = await planJob(
         workspace,
@@ -365,10 +369,50 @@
     if (step !== "preflight") untrack(() => jumpLogin.giveUp());
   });
 
+  /** "Check the free space of every device first" (#686). It keeps no run,
+   * so where the organisation wants a record of every job the job looks at
+   * each device itself, just before it sends. */
+  const canCheckSpace = $derived(
+    sending && policyRule("session_logs") !== "required",
+  );
+  let spaceFirst = $state(true);
+  const space = new SpaceCheck();
+  onDestroy(() => space.stop());
+  $effect(() => {
+    if (step !== "preflight") untrack(() => space.stop());
+  });
+  /** How many devices have too little room, as they said. */
+  const short = $derived(
+    Object.values(space.hosts).filter((said) => said.kind === "short").length,
+  );
+
+  /** Start, or first the check of the free space: a job whose file fits
+   * everywhere goes on by itself, and any other waits for the user. */
+  async function begin() {
+    const shown = plan;
+    if (!shown || !canCheckSpace || !spaceFirst) return start();
+    let goOn = false;
+    await attempt(async () => {
+      try {
+        goOn = await space.run(shown, {
+          confirmedProduction: productionConfirmed ? [...shown.production] : [],
+          confirmedGuarded: guardedConfirmed,
+          parallel: parallel ?? shown.defaultParallel,
+          goOnAnyway: anyway,
+        });
+      } catch (reason) {
+        refused = true;
+        throw reason;
+      }
+    });
+    if (goOn && plan === shown && step === "preflight") await start();
+  }
+
   /** The hosts whose lines are open in the pre-flight. */
   let openLines = $state<Record<string, boolean>>({});
 
-  function start() {
+  /** `ignoreSpace`: also to the devices that say they have no room. */
+  function start(ignoreSpace = false) {
     return attempt(async () => {
       if (!plan) return;
       try {
@@ -382,6 +426,7 @@
           parallel ?? plan.defaultParallel,
           guardedConfirmed,
           anyway,
+          ignoreSpace,
         );
       } catch (reason) {
         refused = true;
@@ -440,6 +485,14 @@
       return `Checked on the device with ${visible(verification.command)} (${verification.algorithm})`;
     if (verification.kind === "off") return "Upload not checked (switched off)";
     return `Upload not checked: ${visible(verification.reason)}`;
+  }
+
+  /** How a host's free space is read before the file is sent (#686). */
+  function spaceReadingText(reading: SpaceReading | undefined) {
+    if (!reading) return "";
+    if (reading.kind === "command")
+      return `Free space asked over SFTP, or with ${visible(reading.command)}`;
+    return `Free space only known if SFTP says it: ${visible(reading.reason)}`;
   }
 
   function sourceText(platform: PlatformInUse | undefined): string {
@@ -1019,6 +1072,7 @@
                 class="details"
                 data-job-destination={host.destination}
                 data-job-verification={host.verification?.kind}
+                data-job-space-reading={host.spaceReading?.kind}
               >
                 {[
                   host.destination ? `To ${host.destination}` : "",
@@ -1029,6 +1083,7 @@
                     : "",
                   errorRuleText(host.onError),
                   timesText(host.timeouts),
+                  spaceReadingText(host.spaceReading),
                   verificationText(host.verification),
                   host.environment === "production" ? "production" : "",
                 ]
@@ -1196,6 +1251,23 @@
         </label>
       {/if}
     {/if}
+    {#if canCheckSpace}
+      <label class="check" data-job-space-first>
+        <input
+          type="checkbox"
+          name="job-space-first"
+          bind:checked={spaceFirst}
+          disabled={space.running}
+        />
+        <span>
+          Check the free space of every device first
+          <span class="hint"
+            >nothing is sent until every device has answered; if the file does
+            not fit on one, or one cannot say, you decide</span
+          >
+        </span>
+      </label>
+    {/if}
     {#if timed}
       <div class="times" data-job-times>
         <label data-job-quiet>
@@ -1245,9 +1317,35 @@
         />
       </div>
     {/if}
+    {#if sending}
+      <JobSpace {plan} check={space} />
+    {/if}
     <div class="actions">
       {#if !backingUp && !enriching}
         <button type="button" onclick={() => (step = firstStep)}>Back</button>
+      {/if}
+      {#if space.running}
+        <button
+          type="button"
+          data-job="stop-space-check"
+          onclick={() => space.stop()}>Stop checking</button
+        >
+      {/if}
+      {#if space.done}
+        <button
+          type="button"
+          data-job="check-space"
+          disabled={busy || !ready}
+          onclick={begin}>Check again</button
+        >
+        {#if short > 0}
+          <button
+            type="button"
+            data-job="start-all"
+            disabled={busy || !ready}
+            onclick={() => start(true)}>Send to all of them anyway</button
+          >
+        {/if}
       {/if}
       {#if refused}
         <button
@@ -1261,8 +1359,8 @@
         type="button"
         class="primary"
         data-job="start"
-        disabled={busy || !ready}
-        onclick={start}
+        disabled={busy || !ready || (space.done && short === plan.hosts.length)}
+        onclick={() => (space.done ? start() : begin())}
         >{enriching
           ? "Ask"
           : scripting
@@ -1272,8 +1370,12 @@
               : fetching
                 ? "Fetch from"
                 : "Run on"}
-        {plan.hosts.length}
-        {plan.hosts.length === 1 ? "host" : "hosts"}</button
+        {plan.hosts.length - (space.done ? short : 0)}
+        {plan.hosts.length - (space.done ? short : 0) === 1
+          ? "host"
+          : "hosts"}{space.done && short > 0
+          ? `, not to the ${short} without room`
+          : ""}</button
       >
     </div>
   {:else if step === "running" && plan && usesPython}

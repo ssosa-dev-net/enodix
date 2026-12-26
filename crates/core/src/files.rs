@@ -41,6 +41,7 @@
 mod browser;
 pub(crate) mod dir_listing;
 mod failed_uploads;
+mod free_space;
 mod local;
 mod recorded;
 mod scp;
@@ -69,6 +70,8 @@ pub use browser::{
 };
 pub use dir_listing::{DirAnswer, DirEntry, DirListing};
 pub use failed_uploads::Device;
+pub use free_space::FOLDER_PLACEHOLDER;
+pub(crate) use free_space::{free_space, FreeSpace, SpaceCheck};
 pub use local::{
     list_local, local_roots, local_start, LocalEntry, LocalError, LocalListing, LOCAL_SHOWN_MAX,
 };

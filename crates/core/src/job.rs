@@ -91,6 +91,7 @@ mod running;
 mod saved_files;
 pub mod script;
 mod settings;
+mod space;
 mod unattended;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,6 +145,7 @@ pub(crate) use saved_files::whole_path;
 pub use saved_files::{file_job_question, FileJobQuestion};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
+pub use space::{check_space, HostSpace, SpaceEvent, SpaceReading, SpaceRun};
 pub use unattended::{
     plan_saved_within, plan_unattended, run_unattended, saved_job_within, target_of, Unattended,
     UnattendedError, UnattendedOutcome, UnattendedRunError, INTERRUPTED,
@@ -461,6 +463,7 @@ impl JobPlan {
         for host in &mut self.hosts {
             host.platform_warning = None;
             host.verification = upload_verification(&host.work, Some(approvals));
+            host.space_reading = space::space_reading(&host.work, Some(approvals));
             let Some(platform) = &host.work.platform else {
                 continue;
             };
@@ -647,6 +650,10 @@ pub struct PlannedHost {
     /// [`JobPlan::check_platforms`], which knows what is approved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification: Option<UploadVerification>,
+    /// For sending a file: how the host's free space is read before it is
+    /// sent (#686). Set again by [`JobPlan::check_platforms`] likewise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_reading: Option<SpaceReading>,
     /// For a snippet job: what happens to the host when its device prints
     /// an error (#156).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1986,6 +1993,7 @@ fn plan_hosts(
                     fetch_from: work.fetch.as_ref().map(|fetch| fetch.remote.clone()),
                     fetch_into: None,
                     verification: upload_verification(&work, None),
+                    space_reading: space::space_reading(&work, None),
                     host_keys: None,
                     lines: Vec::new(),
                     differs: false,

@@ -2099,8 +2099,8 @@ even to a host you always forward to. A quick connection never does.
 Everything you allowed for good because a workspace asked is listed in
 **Preferences → Approvals on this computer**: agents always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
-CA files, and with them log folders, platform definitions, backups on login and retentions
-that delete old history. Open a row to read exactly what it covers. Each
+CA files, and with them log folders, platform definitions, backups on login, retentions
+that delete old history and saved jobs that move files of this computer. Open a row to read exactly what it covers. Each
 says when you gave it, or "date not recorded" for one given before the app
 kept dates.
 

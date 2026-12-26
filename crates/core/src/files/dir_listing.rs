@@ -220,8 +220,6 @@ pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String
 /// (`... bytes total (N bytes free)`) and on NX-OS (`N bytes free`), or why
 /// they cannot be told. Read whatever the rest of the answer holds, and
 /// only when exactly one place says it.
-// A file job's check of the space asks it (#686).
-#[allow(dead_code)]
 pub(crate) fn free_bytes(answer: &str) -> Result<u64, String> {
     let mut found = FREE.captures_iter(answer);
     let Some(first) = found.next() else {

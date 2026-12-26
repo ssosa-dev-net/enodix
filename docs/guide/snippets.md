@@ -111,6 +111,10 @@ Save the configuration:
   line, and the line of output that matched.
 - **timeout** is how long each wait may take, in seconds; a step can have
   its own. A wait that runs out stops the run.
+- A **pager** (`--More--`) is answered with a space for the next page, when the
+  line is the platform's pager and nothing else. The preview says so. In a
+  terminal this needs a built-in platform, or one you approved on this
+  computer.
 - **Patterns** are plain text, matched as written (case counts). Write one
   between slashes for a regular expression: `/Proceed.*\?/`. They are
   looked for in what the device showed since the line was sent, not in the

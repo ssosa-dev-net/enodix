@@ -437,7 +437,19 @@ impl Approvals {
         if self.trusts(&platform) {
             return check.approved_by(PlatformApproval::new(platform, self.clone()));
         }
-        check.unavailable_for(&check_refusal(&platform))
+        check.unavailable_for(&command_refusal(&platform, CHECKSUM))
+    }
+
+    /// Why `what`, a command of the definition `listed` that is sent out of
+    /// sight, is not run: it comes from the workspace, and is not approved.
+    /// `None`: it may run now.
+    pub(crate) fn command_refused(
+        &self,
+        listed: &crate::platform::ListedPlatform,
+        what: &str,
+    ) -> Option<String> {
+        let platform = PlatformInUse::from(listed);
+        (!self.trusts(&platform)).then(|| command_refusal(&platform, what))
     }
 
     /// Whether the definition whose digest is `digest` is approved.
@@ -874,7 +886,7 @@ impl PlatformApproval {
 
     /// Why its checksum command is not run, once it may not be.
     pub(crate) fn check_refusal(&self) -> String {
-        check_refusal(&self.platform)
+        command_refusal(&self.platform, CHECKSUM)
     }
 }
 
@@ -894,14 +906,17 @@ impl PartialEq for PlatformApproval {
 
 impl Eq for PlatformApproval {}
 
-/// Why the checksum command of `platform`, not approved, is not run.
-fn check_refusal(platform: &PlatformInUse) -> String {
+/// The command that checks an upload, in a refusal.
+const CHECKSUM: &str = "its checksum command";
+
+/// Why `what`, a command of `platform`, not approved, is not run.
+fn command_refusal(platform: &PlatformInUse, what: &str) -> String {
     let whose = match platform.source {
         PlatformSource::Changed => "is a built-in one the workspace changes",
         _ => "comes from the workspace",
     };
     format!(
-        "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
+        "the platform definition {} {whose} and is not approved on this computer, so {what} was not run",
         platform.definition.name
     )
 }

@@ -2611,13 +2611,15 @@ export async function fileTransfers({
  * the example server's key trusted): a file sent from a folder's panel to
  * its two hosts over SFTP (a telnet one skipped, the production one
  * confirmed), checked on disk; its kept run opened with the file's name,
- * size and hashes, refused as a saved job; run again, both hosts already
- * there.
+ * size and hashes, which can be saved as a job; run again, both hosts
+ * already there.
  */
 export async function fileJob({ evaluate, fillForm, screenshot, step }) {
   const json = (value) => JSON.stringify(value);
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
+  const count = (selector) =>
+    evaluate(`document.querySelectorAll(${json(selector)}).length`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
   const folder = join(workspace, "Staging");
   const platformsFile = join(workspace, "_platforms.yaml");
@@ -2726,8 +2728,14 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
       fail(`the production host must be confirmed first: ${json(plan)}`);
     if (plan.parallel !== "3")
       fail(`hosts at once starts at ${plan.parallel}, not 3`);
-    if (await exists(`${JOB_TAB} [data-save-job=open]:not(:disabled)`))
-      fail("a file job can be saved as a job");
+    if (!(await exists(`${JOB_TAB} [data-save-job=open]:not(:disabled)`)))
+      fail("a file job cannot be saved as a job");
+    // Start asks the devices for their free space first (#686).
+    if (
+      !(await exists(`${JOB_TAB} [data-job-space-first] input:checked`)) ||
+      (await count(`${JOB_TAB} [data-job-space-reading]`)) !== 2
+    )
+      fail("pre-flight does not say how the free space is checked");
     await screenshot("file-job-preflight");
     step(
       "Send file… on a folder plans the file's name and size, each host's platform file folder, skips the telnet host, asks for production once and starts at 3 hosts at once",
@@ -2779,9 +2787,11 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
         fail(`the file did not reach /${each} byte for byte`);
     }
     await screenshot("file-job-sent");
-    step("the file job sends the file to each host, each ends Sent");
+    step(
+      "the file job asks each device for its free space, sends the file to each host, and each ends Sent",
+    );
 
-    // The kept run: the file, its hashes, the destination; not saveable.
+    // The kept run: the file, its hashes, the destination; saveable (#686).
     await clickOn(`${JOB_TAB} [data-job=view]`);
     await until("the file run's tab", () =>
       exists(`${RUN_TAB} [data-run-file-md5]`),
@@ -2797,7 +2807,6 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
         hosts: Object.fromEntries([...d.querySelectorAll("[data-run-host]")].map(
           (r) => [r.dataset.runHost, { state: r.dataset.hostState, bytes: r.querySelector("[data-run-bytes]")?.dataset.runBytes ?? "" }])),
         saveable: !!d.querySelector("[data-save-job=open]:not(:disabled)"),
-        saveTitle: d.querySelector("[data-save-job=open]")?.title ?? "",
       };
     })()`);
     if (kept.file !== "stage.bin") fail(`the run keeps the file ${kept.file}`);
@@ -2813,11 +2822,11 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
       if (entry?.state !== "done" || entry.bytes !== String(bytes.length))
         fail(`the run keeps ${host} as ${json(entry)}`);
     }
-    if (kept.saveable || !kept.saveTitle.includes("cannot be saved"))
-      fail(`the file run can be saved as a job: ${json(kept)}`);
+    if (!kept.saveable)
+      fail(`the file run cannot be saved as a job: ${json(kept)}`);
     await screenshot("file-job-run");
     step(
-      "its kept run shows the file's name, size, MD5 and SHA-256, the destination and each host's bytes; saving it as a job is refused with the reason",
+      "its kept run shows the file's name, size, MD5 and SHA-256, the destination and each host's bytes, and can be saved as a job",
     );
 
     // Opened later from the Jobs view, read back from disk.
@@ -2991,7 +3000,7 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
             path: r.querySelector("[data-run-fetched]")?.dataset.runFetched ?? "",
             sha256: r.querySelector("[data-run-fetched-sha256]")?.textContent.trim() ?? "",
           }])),
-        saveTitle: d.querySelector("[data-save-job=open]")?.title ?? "",
+        saveable: !!d.querySelector("[data-save-job=open]:not(:disabled)"),
       };
     })()`);
     if (fetchedRun.folder !== fetchedInto)
@@ -3008,8 +3017,7 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
       )
         fail(`the run keeps ${host} as ${json(entry)}`);
     }
-    if (!fetchedRun.saveTitle.includes("cannot be saved"))
-      fail(`the fetch run can be saved as a job: ${fetchedRun.saveTitle}`);
+    if (!fetchedRun.saveable) fail("the fetch run cannot be saved as a job");
     await screenshot("fetch-job-run");
     step(
       "its kept run shows the folder and, for each host, the saved path and SHA-256; saving it as a job is refused with the reason",

@@ -400,6 +400,7 @@ impl JobPlan {
                 fetch_from,
                 fetch_into,
                 verification,
+                space_reading,
                 timeouts,
                 lines,
                 work,
@@ -448,7 +449,8 @@ impl JobPlan {
                 definition: _,
                 // `verification`.
                 upload_check: _,
-                // For approvals, which the run asks itself. What a definition
+                // `verification` and `space_reading`, and for approvals,
+                // which the run asks itself. What a definition
                 // changes must be hashed even so: one taken away leaves the
                 // built-in one, which needs no approval.
                 listed: _,
@@ -474,6 +476,12 @@ impl JobPlan {
             field(fetch_from.as_deref().unwrap_or("\0none"));
             field(fetch_into.as_deref().unwrap_or("\0none"));
             field(&serde_json::to_string(verification).expect("it serialises"));
+            // Only a file job has one, so no other job's digest changed
+            // when it came (#686).
+            if let Some(reading) = space_reading {
+                field("\0space");
+                field(&serde_json::to_string(reading).expect("it serialises"));
+            }
             // How it is reached and logged in to.
             field(&format!("{protocol:?}"));
             field(if *tls { "tls" } else { "clear" });

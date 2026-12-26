@@ -117,6 +117,10 @@ pub struct JobOptions {
     /// Log in to every host even after one refused the password (#488): the
     /// user knows that some devices have an account of their own.
     pub go_on_anyway: bool,
+    /// For sending a file: send it also to a host that says it has less room
+    /// than the file needs (#686): the user was told, or knows better (a
+    /// device can count wrong).
+    pub ignore_space: bool,
     /// The credential profiles a schedule must not log in with
     /// ([`super::results::RunStore::held_logins`], #488): their hosts are
     /// [`HostState::NotTried`].
@@ -145,6 +149,7 @@ impl Default for JobOptions {
             previewed: None,
             logins_as_of: None,
             go_on_anyway: false,
+            ignore_space: false,
             held_logins: Vec::new(),
             recorded: None,
         }
@@ -381,6 +386,10 @@ impl Job {
 pub struct JobCanceller(Arc<watch::Sender<bool>>);
 
 impl JobCanceller {
+    pub(super) fn new(cancel: watch::Sender<bool>) -> Self {
+        Self(Arc::new(cancel))
+    }
+
     /// Closes every session of the job; hosts not finished yet end
     /// [`HostState::Cancelled`], keeping the output collected so far.
     pub fn cancel(&self) {
@@ -616,7 +625,7 @@ fn start_now(
             options.parallel,
             manager.known_hosts(),
             &jumps,
-            options.approvals.clone(),
+            (options.approvals.clone(), options.ignore_space),
             events_tx,
             cancel,
         );

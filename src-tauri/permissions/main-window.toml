@@ -140,6 +140,8 @@ commands.allow = [
     "job_runs",
     "job_runs_mark",
     "job_runs_older_than",
+    "job_space_cancel",
+    "job_space_check",
     "job_start",
     "jobs_forget_finished",
     "jobs_live",

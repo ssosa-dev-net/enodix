@@ -114,6 +114,14 @@ pub struct PlatformDefinition {
     /// console logged in ([`logout_command`]).
     #[serde(default)]
     pub logout_command: Option<String>,
+    /// The command that makes the device list a folder with the bytes free
+    /// there, with `{folder}` where the folder goes (`dir {folder}`): run
+    /// before a file is sent to a device whose SFTP does not say (#686).
+    /// Not set: the built-in platform's default, supplied in code as
+    /// [`Self::logout_command`]'s; an empty one clears that default
+    /// ([`free_space_command`]).
+    #[serde(default)]
+    pub free_space_command: Option<String>,
     /// A pattern for secrets the built-in masking rules do not know, on
     /// this platform's hosts (#346): on every line of a configuration that
     /// leaves the app masked (the git store, a masked copy), the text of
@@ -166,6 +174,7 @@ impl PlatformDefinition {
             username_prompt,
             password_prompt,
             logout_command,
+            free_space_command,
             secret_patterns,
             config_end,
             config_min_lines,
@@ -199,6 +208,7 @@ impl PlatformDefinition {
             (USERNAME_PROMPT, username_prompt),
             (PASSWORD_PROMPT_KEY, password_prompt),
             (LOGOUT_COMMAND, logout_command),
+            (FREE_SPACE_COMMAND, free_space_command),
             (SECRET_PATTERNS, secret_patterns),
             (CONFIG_END, config_end),
             (CONFIG_MIN_LINES, config_min_lines),
@@ -230,6 +240,7 @@ impl PlatformDefinition {
             (SHOW_CONFIG, &self.show_config),
             (CHECKSUM_COMMAND, &self.checksum_command),
             (LOGOUT_COMMAND, &self.logout_command),
+            (FREE_SPACE_COMMAND, &self.free_space_command),
         ] {
             if command
                 .as_ref()
@@ -254,6 +265,15 @@ impl PlatformDefinition {
                     crate::files::PATH_PLACEHOLDER
                 ));
             }
+        }
+        // An empty one clears a built-in default.
+        if self.free_space_command.as_ref().is_some_and(|command| {
+            !command.trim().is_empty() && !command.contains(crate::files::FOLDER_PLACEHOLDER)
+        }) {
+            errors.push(format!(
+                "`{FREE_SPACE_COMMAND}`: the command must hold {} where the folder goes",
+                crate::files::FOLDER_PLACEHOLDER
+            ));
         }
         if let Some(algorithm) = &self.checksum_algorithm {
             if crate::files::Algorithm::parse(algorithm).is_none() {
@@ -348,6 +368,7 @@ pub(crate) const GUARDED_COMMANDS: &str = "guarded_commands";
 pub(crate) const USERNAME_PROMPT: &str = "username_prompt";
 pub(crate) const PASSWORD_PROMPT_KEY: &str = "password_prompt";
 pub(crate) const LOGOUT_COMMAND: &str = "logout_command";
+pub(crate) const FREE_SPACE_COMMAND: &str = "free_space_command";
 pub(crate) const SECRET_PATTERNS: &str = "secret_patterns";
 pub(crate) const CONFIG_END: &str = "config_end";
 pub(crate) const CONFIG_MIN_LINES: &str = "config_min_lines";
@@ -495,6 +516,10 @@ pub struct BuiltInPlatform {
     /// `logout_command`. Not part of the definition (nor its digest), so
     /// that a workspace's changed definition is not asked about again.
     pub logout_command: Option<&'static str>,
+    /// The line that lists a folder with the bytes free there (#686), when
+    /// its answer is known to be read: the default of the definition's
+    /// `free_space_command`, kept out of the definition likewise.
+    pub free_space_command: Option<&'static str>,
     /// Written from the vendor's manuals only: the lab has no device of it.
     /// Shown where a platform is chosen (#86).
     pub unverified: bool,
@@ -528,6 +553,8 @@ impl BuiltInPlatform {
             password_prompt: text(self.password_prompt),
             // Supplied in code (`logout_command()`), never in the definition.
             logout_command: None,
+            // Likewise (`free_space_command()`).
+            free_space_command: None,
             secret_patterns: None,
             config_end: text(self.config_end),
             config_min_lines: text(self.config_min_lines),
@@ -599,6 +626,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         unverified: false,
         // `Parsing error: Unknown token 'x'`, `Error: ...` (a refused path or commit).
         error_patterns: Some(r"^(Parsing error:|Error:)"),
@@ -636,6 +664,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        free_space_command: None,
         unverified: false,
         // `% Invalid input`, `% Incomplete command`, `% Ambiguous command`.
         error_patterns: Some(PERCENT_ERRORS),
@@ -680,6 +709,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         unverified: false,
         // vtysh: `% Unknown command: x`, `% Command incomplete`.
         error_patterns: Some(
@@ -736,6 +766,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        free_space_command: Some("dir {folder}"),
         unverified: false,
         // `% Invalid input detected at '^' marker.` (the marker line above it is not matched: the `%` line is always there), `Command rejected: ...`.
         error_patterns: Some(PERCENT_ERRORS),
@@ -783,6 +814,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: Some("exit"),
+        free_space_command: Some("dir {folder}"),
         unverified: true,
         // `% Invalid command at '^' marker.`, `Syntax error while parsing`,
         // `ERROR: ...`; a command the role or the AAA server does not allow:
@@ -838,6 +870,7 @@ pub const BUILT_IN_PLATFORMS: [BuiltInPlatform; 6] = [
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         unverified: false,
         // `syntax error, expecting <command>.`, `unknown command.`, `error: ...`.
         error_patterns: Some(
@@ -899,6 +932,24 @@ pub fn logout_command(definition: &PlatformDefinition, source: PlatformSource) -
         None if source == PlatformSource::Workspace => None,
         None => built_in_platform(&definition.name)
             .and_then(|built| built.logout_command)
+            .map(str::to_string),
+    }
+}
+
+/// The command that says how much is free in a folder of a device of the
+/// platform `definition` from `source` (#686): its own
+/// `free_space_command`, an empty one meaning none; else, for a built-in
+/// platform (changed or not), its default. Only IOS and NX-OS have one: the
+/// others say it over SFTP, or in no form the app reads.
+pub fn free_space_command(
+    definition: &PlatformDefinition,
+    source: PlatformSource,
+) -> Option<String> {
+    match &definition.free_space_command {
+        Some(command) => Some(command.clone()).filter(|command| !command.trim().is_empty()),
+        None if source == PlatformSource::Workspace => None,
+        None => built_in_platform(&definition.name)
+            .and_then(|built| built.free_space_command)
             .map(str::to_string),
     }
 }

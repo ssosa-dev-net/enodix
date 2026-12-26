@@ -51,6 +51,7 @@
     | "usernamePrompt"
     | "passwordPrompt"
     | "logoutCommand"
+    | "freeSpaceCommand"
     | "secretPatterns"
     | "configEnd"
     | "configMinLines";
@@ -183,6 +184,14 @@
       note: "Sent at the end of a job on a host reached on a serial console: closing the port does not log out of the console. Left blank, the built-in platforms ios, eos and nxos use exit (to clear it, write logout_command: '' in the platforms file); with none, the job says it left the console logged in.",
     },
     {
+      key: "freeSpaceCommand",
+      id: "free-space-command",
+      label: "Free space command",
+      mono: true,
+      placeholder: "optional, built in: dir {folder} on ios and nxos",
+      note: "Lists a folder with the bytes free there, with {folder} where the folder goes: run before a job sends a file to a device whose SFTP does not say it. The answer must hold a line like 1234 bytes free. Left blank, the built-in platforms ios and nxos use dir {folder} (to clear it, write free_space_command: '' in the platforms file); with none, the job says that it does not know.",
+    },
+    {
       key: "secretPatterns",
       id: "secret-patterns",
       label: "Secret patterns",
@@ -299,6 +308,7 @@
         usernamePrompt: definition.usernamePrompt ?? "",
         passwordPrompt: definition.passwordPrompt ?? "",
         logoutCommand: definition.logoutCommand ?? "",
+        freeSpaceCommand: definition.freeSpaceCommand ?? "",
         secretPatterns: definition.secretPatterns ?? "",
         configEnd: definition.configEnd ?? "",
         configMinLines: definition.configMinLines ?? "",
@@ -331,6 +341,7 @@
       usernamePrompt: value(form.values.usernamePrompt),
       passwordPrompt: value(form.values.passwordPrompt),
       logoutCommand: value(form.values.logoutCommand),
+      freeSpaceCommand: value(form.values.freeSpaceCommand),
       secretPatterns: value(form.values.secretPatterns),
       configEnd: value(form.values.configEnd),
       configMinLines: value(form.values.configMinLines),

@@ -670,6 +670,12 @@ export interface PlatformDefinition {
    */
   logoutCommand?: string | null;
   /**
+   * The command that lists a folder with the bytes free there, with
+   * `{folder}` where it goes (`dir {folder}`): asked before a file is sent
+   * to a device whose SFTP does not say (#686).
+   */
+  freeSpaceCommand?: string | null;
+  /**
    * A pattern for secrets the built-in masking rules miss (#346): the text
    * of its first group, or the whole match, is masked on every line of a
    * configuration that leaves the app masked. Only adds.

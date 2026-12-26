@@ -126,6 +126,7 @@ mod secret_managers;
 mod serve;
 mod session_windows;
 mod sftp;
+mod space;
 mod steps;
 #[cfg(test)]
 mod tests;
@@ -3716,6 +3717,9 @@ async fn job_start(
     // Every host is logged in to, also after one refused the password
     // (#488). Absent: the others are not tried then.
     go_on_anyway: Option<bool>,
+    // The file goes also to a host that says it has no room for it (#686).
+    // Absent: such a host is sent nothing.
+    ignore_space: Option<bool>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -3766,6 +3770,7 @@ async fn job_start(
         previewed,
         logins_as_of: planned.logins_as_of,
         go_on_anyway: go_on_anyway.unwrap_or(false),
+        ignore_space: ignore_space.unwrap_or(false),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -5309,6 +5314,8 @@ fn layout_reset(
     port_forwards.connections.close_all();
     // Nor a pre-flight whose jump hosts are being logged in to (#125).
     app.state::<jumps::JumpLogins>().give_up_all();
+    // Nor one whose devices are being asked for their free space (#686).
+    app.state::<space::SpaceChecks>().cancel_all();
     let view = {
         let mut windows = tabs.lock();
         windows.reset(window).map_err(|error| error.to_string())?;
@@ -7177,6 +7184,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             app.manage(tabs);
             app.manage(jumps::JumpLogins::default());
+            app.manage(space::SpaceChecks::default());
             // The paste plans given out and not yet sent (#116).
             app.manage(PasteGate::new());
             app.manage(PasteStops::default());
@@ -7447,6 +7455,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             jumps::job_jumps_answer,
             jumps::job_jumps_decide_host_key,
             jumps::job_jumps_cancel,
+            space::job_space_check,
+            space::job_space_cancel,
             files::files_open,
             files::files_answer,
             files::files_decide_host_key,

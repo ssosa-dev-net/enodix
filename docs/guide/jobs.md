@@ -374,9 +374,8 @@ failure says at which step and after which line ("Stopped at step 2 (after
 "copy running-config startup-config"): ..."). A step's own timeout (30
 seconds unless the snippet says) is what a job waits for; the job's quiet
 time and longest command apply to the login, privileged mode and the paging
-command. A pager is not answered while steps run: the job turns paging off
-first, so on a platform with no paging command a `--More--` makes the step
-wait until its timeout, and the host fails there.
+command. A pager (`--More--`) is answered with a space while steps run too, as in
+[a job's other lines](#pagers), and is not kept in the output.
 
 A step that logs out (`exit`) ends the host as done when no step after it
 would run: there is none, or each has an **if** or **unless** that does not
@@ -480,7 +479,8 @@ whose snippet, script, folder, filter or host has since gone says so instead
 of running.
 
 Saved jobs live in `_jobs.yaml` at the root of the workspace, so the team
-shares them through git. Each entry has one step (`snippet` or `script`) and
+shares them through git. Each entry has one step (`snippet`, `script`,
+`send_file` or `fetch_file`) and
 one target (`folder`, `filter` or `host`):
 
 ```yaml
@@ -499,6 +499,15 @@ Core interfaces:
 Check one router:
   script: scripts/check.py  # a Python script, relative to the workspace root
   host: Europe/Madrid/mad-core-1.yaml   # one host, by its file
+Stage the image:
+  send_file: 'C:\Images\image.bin'   # a file of this computer, whole path
+  destination: 'flash:'     # optional: each platform's file folder if missing
+  overwrite: true           # optional: off if missing
+  folder: Europe/Madrid
+Collect crash files:
+  fetch_file: 'flash:crash.txt'       # the file on each device
+  into: 'C:\Crash files'    # a folder of this computer, whole path
+  folder: Europe/Madrid
 ```
 
 Variable answers are saved with the job, except for variables whose names
@@ -508,7 +517,28 @@ for them. If you put such an answer in the file by hand, the **Jobs** view
 tells you it is no longer used and asks you to remove it; the app never uses
 or shows it.
 
-A config backup and a file send cannot be saved as jobs.
+A config backup cannot be saved as a job.
+
+### Saved jobs that move files
+
+A saved job that sends or fetches a file names a path on a computer, and the
+workspace may come from somebody else: their job could send one of your files
+to a device, or write files on your disk. So the app asks before it runs such
+a job here for the first time. The question shows the file or folder on this
+computer, where it goes to or comes from, the hosts, and whether it replaces
+files. Until you say yes, the app does not even look whether the file is there.
+
+- Your yes covers exactly that, on this computer. If the job's path,
+  destination, hosts (another folder, filter or host) or overwrite changes, or
+  the folder or host it runs on gets another name, the app asks again.
+- A job you save yourself needs no question here. The others who use the
+  workspace are asked on their computers.
+- `enodix-cli run` and a schedule cannot ask: they refuse the job until you
+  said yes in the app.
+- **Preferences → Approvals on this computer** lists your yes and takes it
+  back.
+- The whole path goes into `_jobs.yaml`, which everybody who has the
+  workspace can read. A path that is not whole (`images\x.bin`) is refused.
 
 ## Schedules
 
@@ -873,17 +903,14 @@ Two things to know about the folders:
   Output beyond 32 MiB per device is read but not kept.
 - Kept runs are not encrypted, and are deleted by age only if you
   [ask for it](#deleting-old-runs).
-- A saved job takes a snippet or a script, never a config backup, a file
-  send or a file fetch.
-- A schedule runs a saved job that runs a snippet, or the config backup;
-  not a Python script. It runs only while you are logged on to this
+- A saved job takes a snippet, a script, a file send or a file fetch, never a
+  config backup.
+- A schedule runs a saved job, or the config backup, but not a Python
+  script. It runs only while you are logged on to this
   computer, and a run missed then (the computer was off or asleep) is not
   made up. On Linux a run that starts up to 10 minutes late still runs.
 - A job runs a snippet's steps on each host but does not show which step
   each host is at while it runs: the result says where a host stopped.
-- While a snippet's steps run, a pager (`--More--`) is not answered: on a
-  platform without a paging command, the step waits until its timeout and
-  the host fails.
-  Steps run in a job were tested only against devices simulated inside the
+- Steps run in a job were tested only against devices simulated inside the
   tests.
 - A script job needs a Python interpreter set in Preferences.

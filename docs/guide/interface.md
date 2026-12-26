@@ -200,6 +200,9 @@ it, and the terminals in tabs and split panes.
   with **Go on anyway if a host refuses the password** ticked, the same box
   that any pre-flight of several hosts has
   ([Jobs](jobs.md#a-wrong-password)).
+- **A saved job that moves files**: one click on it asks first, with what it
+  does with files of this computer, unless you saved it here or said yes
+  before ([Saved jobs that move files](jobs.md#saved-jobs-that-move-files)).
 - **Schedules** (the Jobs view, under Saved jobs): the workspace's
   schedules on this computer, each with what it runs, when, when it is
   next due and how its last run went (click it to open that run); **New…**
@@ -252,7 +255,10 @@ it, and the terminals in tabs and split panes.
 - **Send a file to many hosts**: **Send file…** sits beside Run snippet
   and Run script (a folder's or host's details sheet, the tree's context
   menu, a saved filter's actions) and opens a job tab with a pre-flight
-  list and a per-host result.
+  list and a per-host result. **Check the free space of every device first**
+  in the pre-flight asks each device before anything is sent, and lets you
+  decide when the file does not fit on one or one does not say
+  ([The free space of every device](files.md#the-free-space-of-every-device)).
 - **Fetch a file from many hosts**: **Fetch file…** sits beside Send file…
   in the same places and opens a job tab that asks for the path on the
   devices and a folder on this computer, then shows a pre-flight list and a
