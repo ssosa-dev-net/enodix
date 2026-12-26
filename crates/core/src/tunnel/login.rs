@@ -24,7 +24,8 @@
 //! the other, which could stop both for good.
 //!
 //! Whichever side ends first, what it sent before still goes: to a script that
-//! is slow to read, as long as it reads; to the device for [`LAST_SENT`].
+//! is slow to read, as long as it reads; to a device that is slow to take it,
+//! as long as it does not stop for [`LAST_SENT`].
 //!
 //! russh runs the server's side of a connection in a task of its own, which
 //! aborting ours does not end. [`connection`] holds the socket itself, and all
@@ -44,7 +45,7 @@ use russh::{
     Disconnect, MethodKind, MethodSet, Pty, Sig, SshId,
 };
 use serde::Serialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -76,6 +77,16 @@ const ANSWER_WAIT: Duration = Duration::from_secs(30);
 const FAREWELL: Duration = Duration::from_secs(1);
 /// How much may be on its way between a script's socket and russh.
 const CARRIED_AT_ONCE: usize = 256 * 1024;
+/// How much is given to the device at once: small, so that a slow one is seen
+/// to take something.
+const TAKEN_AT_ONCE: usize = 4 * 1024;
+/// How often a script that sends more than is taken is looked at, for whether
+/// it has gone. That shows only once its last bytes have room here.
+const LOOK_AFTER: Duration = Duration::from_millis(250);
+/// How many times [`UnreadLimits::stalled`] a device may take nothing while
+/// more than there is room for waits for it. Whether the script is still there
+/// does not show meanwhile.
+const HUNG: u32 = 5;
 
 /// The login that a tunnel takes from the script: made for it, worth nothing
 /// elsewhere, and nothing once the tunnel is closed.
@@ -347,6 +358,7 @@ fn refuses_the_login(error: &ConnectError) -> bool {
 pub(super) async fn serve(listener: TcpListener, device: Arc<Device>) {
     let waiting = Arc::new(Semaphore::new(MOST_WAITING));
     let mut said = false;
+    let mut said_full = false;
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -368,7 +380,12 @@ pub(super) async fn serve(listener: TcpListener, device: Arc<Device>) {
                     }
                 }
                 // Out of sockets, say: try again shortly.
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(error) => {
+                    if !std::mem::replace(&mut said_full, true) {
+                        device.failed(format!("a connection to its port waits: {error}"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             },
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
@@ -379,8 +396,48 @@ pub(super) async fn serve(listener: TcpListener, device: Arc<Device>) {
 enum Over {
     /// The device ended it: the script gets what came before.
     Ended,
+    /// The script's side of it ended, though its socket is still open.
+    Left,
     /// It is to be cut.
     Cut,
+}
+
+/// What one connection has carried, for whether it still moves.
+#[derive(Default)]
+struct Flow {
+    to_script: AtomicUsize,
+    to_device: AtomicUsize,
+    /// The channels on which something of the script's may still wait.
+    unsent: AtomicUsize,
+}
+
+/// One of [`Flow::unsent`], as long as it is there.
+struct Unsent(Arc<Flow>);
+
+impl Unsent {
+    fn on(flow: Arc<Flow>) -> Self {
+        flow.unsent.fetch_add(1, Ordering::Relaxed);
+        Self(flow)
+    }
+}
+
+impl Drop for Unsent {
+    fn drop(&mut self) {
+        self.0.unsent.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Returns once `count` has stood still for `limit`.
+async fn stands_still(count: &AtomicUsize, limit: Duration) {
+    let mut before = count.load(Ordering::Relaxed);
+    loop {
+        tokio::time::sleep(limit).await;
+        let now = count.load(Ordering::Relaxed);
+        if now == before {
+            return;
+        }
+        before = now;
+    }
 }
 
 /// One connection of the script, from its first byte to its end. russh reads
@@ -399,17 +456,51 @@ async fn connection(mut socket: TcpStream, device: Arc<Device>, place: OwnedSema
     // Closed once the script has gone.
     let (stays, left) = watch::channel(());
     let (over, mut is_over) = mpsc::unbounded_channel();
-    let moved = AtomicUsize::new(0);
+    let flow = Arc::new(Flow::default());
+    // Kept to the end by one that never shows the login.
+    let mut place = Some(place);
     let all_moved = AtomicBool::new(false);
 
+    let (sent, cut) = (flow.clone(), over.clone());
+    let hanging = &device;
     let leaving = async move {
+        let mut stays = Some(stays);
         let mut buffer = vec![0; 32 * 1024];
         let mut taken = true;
         while let Ok(read @ 1..) = from_script.read(&mut buffer).await {
             // Still read once russh takes no more: a socket closed with
             // something unread is reset, and what the script has not received
             // yet is lost.
-            taken = taken && to_russh.write_all(&buffer[..read]).await.is_ok();
+            if !taken {
+                continue;
+            }
+            let writing = to_russh.write_all(&buffer[..read]);
+            let hung = stands_still(&sent.to_device, hanging.unread.0.stalled * HUNG);
+            tokio::pin!(writing, hung);
+            let mut said = false;
+            taken = loop {
+                let look = async {
+                    tokio::time::sleep(LOOK_AFTER).await;
+                    from_script.ready(Interest::READABLE).await
+                };
+                tokio::select! {
+                    written = &mut writing => break written.is_ok(),
+                    ready = look, if stays.is_some() => {
+                        if ready.map_or(true, |ready| ready.is_read_closed()) {
+                            stays = None;
+                        }
+                    }
+                    () = &mut hung, if !said => {
+                        said = true;
+                        hanging.failed(
+                            "the device took nothing more of what the script sent, so the \
+                             script's connection was cut"
+                                .into(),
+                        );
+                        let _ = cut.send(Over::Cut);
+                    }
+                }
+            };
         }
         drop(stays);
         let _ = to_russh.shutdown().await;
@@ -421,42 +512,44 @@ async fn connection(mut socket: TcpStream, device: Arc<Device>, place: OwnedSema
             // Still taken from russh once the script has gone: it reads what
             // the script sent last only when it can write.
             taken = taken && to_script.write_all(&buffer[..read]).await.is_ok();
-            moved.fetch_add(read, Ordering::Relaxed);
+            flow.to_script.fetch_add(read, Ordering::Relaxed);
         }
         all_moved.store(true, Ordering::Relaxed);
         let _ = to_script.shutdown().await;
-        let _ = over.send(Over::Ended);
+        let _ = over.send(Over::Left);
     };
     let talking = async {
-        talk(there, device.clone(), place, left.clone(), &over).await;
+        let device = device.clone();
+        talk(there, device, &mut place, left.clone(), &over, flow.clone()).await;
         let _ = over.send(Over::Cut);
     };
+    // The device still gets what the script sent last.
+    let last_sent = async {
+        stands_still(&flow.to_device, LAST_SENT).await;
+        if flow.unsent.load(Ordering::Relaxed) > 0 {
+            device
+                .failed("the script left, and the device did not take all that it had sent".into());
+        }
+    };
     let long_enough = async {
-        tokio::select! {
+        let over = tokio::select! {
             biased;
-            // The device still gets what it sent last.
-            () = dropped(&left) => tokio::time::sleep(LAST_SENT).await,
-            Some(over) = is_over.recv() => match over {
-                Over::Cut => tokio::time::sleep(FAREWELL).await,
-                Over::Ended => {
-                    let stalled = device.unread.0.stalled;
-                    let mut before = None;
-                    loop {
-                        let now = moved.load(Ordering::Relaxed);
-                        if before.replace(now) == Some(now) {
-                            break;
-                        }
-                        tokio::time::sleep(stalled).await;
-                    }
-                    if !all_moved.load(Ordering::Relaxed) {
-                        device.failed(
-                            "the script did not read the end of its output in time, so it did \
-                             not get all of it"
-                                .into(),
-                        );
-                    }
+            () = dropped(&left) => Over::Left,
+            Some(over) = is_over.recv() => over,
+        };
+        match over {
+            Over::Left => last_sent.await,
+            Over::Cut => tokio::time::sleep(FAREWELL).await,
+            Over::Ended => {
+                stands_still(&flow.to_script, device.unread.0.stalled).await;
+                if !all_moved.load(Ordering::Relaxed) {
+                    device.failed(
+                        "the script did not read the end of its output in time, so it did not \
+                         get all of it"
+                            .into(),
+                    );
                 }
-            },
+            }
         }
     };
     tokio::select! {
@@ -467,13 +560,15 @@ async fn connection(mut socket: TcpStream, device: Arc<Device>, place: OwnedSema
 
 /// What russh does with one connection of the script, over `stream`.
 /// `left` is closed once the script has gone, and `over` told once the
-/// connection is, before the script hears of it.
+/// connection is, before the script hears of it. `place` is given up once the
+/// login is shown.
 async fn talk(
     stream: DuplexStream,
     device: Arc<Device>,
-    place: OwnedSemaphorePermit,
+    place: &mut Option<OwnedSemaphorePermit>,
     left: watch::Receiver<()>,
     over: &mpsc::UnboundedSender<Over>,
+    flow: Arc<Flow>,
 ) {
     let (_here, gone) = watch::channel(());
     let (shown, login_shown) = oneshot::channel();
@@ -488,6 +583,7 @@ async fn talk(
         connection: None,
         links: HashMap::new(),
         carried: carried.clone(),
+        flow,
         broken,
         left,
         gone,
@@ -508,7 +604,7 @@ async fn talk(
         () = &mut too_long => return,
         Ok(()) = login_shown => {}
     }
-    drop(place);
+    drop(place.take());
     let ended = async {
         let Ok(ended) = device_up.await else {
             // Never logged in: the script is told so, and ends it.
@@ -561,6 +657,7 @@ struct Script {
     links: HashMap<ChannelId, Link>,
     /// How many channels are being carried.
     carried: Arc<watch::Sender<usize>>,
+    flow: Arc<Flow>,
     /// Told why the connection is to be cut.
     broken: mpsc::UnboundedSender<String>,
     /// Closed once the script has gone.
@@ -717,6 +814,7 @@ impl server::Handler for Script {
             to_device,
             answered,
             unread: Unread::new(limits, total),
+            flow: self.flow.clone(),
             _connection: connection,
         };
         let (carried, broken) = (self.carried.clone(), self.broken.clone());
@@ -857,6 +955,7 @@ struct Carrying {
     /// The device's answers to requests.
     answered: mpsc::UnboundedSender<bool>,
     unread: Unread,
+    flow: Arc<Flow>,
     /// Kept until the device has what the script sent last.
     _connection: Arc<FileConnection>,
 }
@@ -880,8 +979,10 @@ impl Carrying {
             to_device,
             answered,
             unread,
+            flow,
             _connection,
         } = self;
+        let unsent = Unsent::on(flow.clone());
         let id = script.id();
         let unread = &unread;
         let (mut from_script, to_script) = script.split();
@@ -966,7 +1067,13 @@ impl Carrying {
         let sending = async {
             loop {
                 match from_script.wait().await {
-                    Some(ChannelMsg::Data { data }) => to_device.data_bytes(data).await?,
+                    Some(ChannelMsg::Data { mut data }) => {
+                        while !data.is_empty() {
+                            let some = data.split_to(data.len().min(TAKEN_AT_ONCE));
+                            to_device.data_bytes(some).await?;
+                            flow.to_device.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     Some(ChannelMsg::ExtendedData { data, ext }) => {
                         to_device.extended_data_bytes(ext, data).await?;
                     }
@@ -1030,6 +1137,7 @@ impl Carrying {
                 sent = sending => match sent {
                     // The device has it all once it closes the channel too.
                     Ok(()) => {
+                        drop(unsent);
                         let _ = to_device.close().await;
                         tokio::select! {
                             _ = to_the_script => {}

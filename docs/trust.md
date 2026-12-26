@@ -1527,7 +1527,7 @@ does in a terminal session, and keeps none of it.
 - **What goes through:** terminals, commands and subsystems such as SFTP. No
   forward, no X11, no agent, and nothing that the device opens.
 - **The login.** One connection of the script is one login to the device, and ends
-  with it (within 5 seconds, for what was sent last). A login that the device refuses is not tried again in that run, so a
+  with it (once the device has taken what was sent last, or nothing for 5 seconds). A login that the device refuses is not tried again in that run, so a
   script that repeats itself does not lock the account. A lock of the vault wipes the logins
   that the app holds, as those of jump hosts. In a script job, a login that the
   app refuses is not made by `enodix-cli` in its place.

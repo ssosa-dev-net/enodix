@@ -658,14 +658,17 @@ async fn a_slow_script_gets_all_that_a_device_said_before_it_left() {
 }
 
 /// The script goes as soon as it has typed its last command, though the
-/// device is slow to take it: the device gets it.
+/// device takes longer over what came before than a silent one is given: the
+/// device gets it.
 #[tokio::test]
 async fn the_last_command_of_a_script_that_leaves_arrives() {
     let router = TestSshServer::start_small_device("r1", old_device(), 4096).await;
     let world = World::new(&[("r1.yaml", host(&router, LEGACY))]);
     let open = world.open(&["r1.yaml"]).await;
     let door = open.door("r1.yaml");
-    router.quirks().read_input_slowly(Duration::from_millis(20));
+    router
+        .quirks()
+        .read_input_slowly(Duration::from_millis(250));
     let handle = door.log_in().await;
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_shell(false).await.unwrap();
@@ -687,6 +690,85 @@ async fn the_last_command_of_a_script_that_leaves_arrives() {
     type_line(&channel, "show running-config").await;
     let shown = until(&mut channel, "r1# ").await;
     assert!(shown.contains("ip domain-lookup"), "{shown}");
+}
+
+/// The script goes while the device takes nothing more: the login does not stay
+/// open for ever, and what was lost is said.
+async fn leave_a_hung_device(sent: usize, said: &str) {
+    let router = TestSshServer::start_small_device("r1", old_device(), 4096).await;
+    let world = World::new(&[("r1.yaml", host(&router, LEGACY))]);
+    let options = TunnelOptions {
+        unread: UnreadLimits {
+            stalled: Duration::from_millis(1500),
+            ..UnreadLimits::default()
+        },
+        ..TunnelOptions::default()
+    };
+    let open = world.open_with(&["r1.yaml"], &[], options).await;
+    let mut door = open.door("r1.yaml");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tunnel = std::mem::replace(&mut door.port, listener.local_addr().unwrap().port());
+    let script = tokio::spawn(async move {
+        let (mut here, _) = listener.accept().await.unwrap();
+        let there = tokio::net::TcpStream::connect(("127.0.0.1", tunnel));
+        let _ = tokio::io::copy_bidirectional(&mut here, &mut there.await.unwrap()).await;
+    });
+    let (_handle, channel) = door.shell().await;
+    router.quirks().read_input_slowly(Duration::from_secs(12));
+    tokio::spawn(async move {
+        let _ = channel.data_bytes(vec![b'x'; sent]).await;
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    script.abort();
+    open.failure(said).await;
+    soon(|| router.connections_alive() == 0).await;
+    assert_eq!(open.failures().len(), 1, "{:?}", open.failures());
+}
+
+#[tokio::test]
+async fn a_script_that_leaves_a_hung_device() {
+    leave_a_hung_device(100_000, "did not take all that it had sent").await;
+}
+
+/// The same with more under way than there is room for, when it does not even
+/// show that the script has gone.
+#[tokio::test]
+async fn a_script_that_leaves_a_hung_device_in_an_upload() {
+    leave_a_hung_device(16_000_000, "the device took nothing more").await;
+}
+
+/// Whoever breaks off before it has shown the login is not kept: its sockets
+/// are this computer's.
+#[tokio::test]
+async fn connections_that_never_log_in_are_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (router, _world, open) = one_device().await;
+    let door = open.door("r1.yaml");
+    let mut held = Vec::new();
+    for _ in 0..40 {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", door.port))
+            .await
+            .unwrap();
+        let _ = socket.write_all(b"SSH-2.0-x\r\n\xff\xff\xff\xffxxxx").await;
+        held.push(socket);
+    }
+    open.failure("had not shown the login").await;
+    // Each hears of its end; soon after, the server lets go of it too.
+    for socket in &mut held {
+        let read = async { while matches!(socket.read(&mut [0; 4096]).await, Ok(1..)) {} };
+        tokio::time::timeout(SOON, read).await.unwrap();
+    }
+    let gone = |socket: &tokio::net::TcpStream| {
+        let written = socket.try_write(b"x");
+        matches!(written, Err(error) if error.kind() != std::io::ErrorKind::WouldBlock)
+    };
+    let until = Instant::now() + SOON;
+    while !held.iter().all(gone) {
+        assert!(Instant::now() < until, "some are still held");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(router.connections(), 0);
+    door.shell().await;
 }
 
 /// A lot both ways at once: neither side's connection waits for the other's.

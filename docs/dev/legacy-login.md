@@ -46,7 +46,9 @@ plain text in memory.
   connected at a lock goes on, as in a session.
 - **What was sent still arrives.** When the device ends the connection, the script gets
   all that came before, however slowly it reads, unless it stops reading for a minute. When the script
-  leaves, the device has 5 seconds to take what it sent last.
+  leaves, the device gets what was sent last, until it has taken nothing for 5 seconds. What it did not take is
+  reported. So is a device that takes nothing for five minutes while more waits for it than there is
+  room for: the script's connection is cut then, as it may have left without that showing.
 - **Neither side can stop the other.** What the device sends is taken at once and
   counted. A script that does not read loses its connection when too much waits.
 - **Session channels only.** Forwards of every kind, X11, the agent and environment
@@ -72,7 +74,7 @@ plain text in memory.
    every script, and miss later security fixes.
 
 6. **When sockets run out**, hosts behind a jump host come first, as they have no other way.
-   The others are left to the script, with the reason, and some sockets are kept for
+   The others are left to the script, with the reason. Some sockets, up to 64, are kept for
    the connections.
 
 ## Limits

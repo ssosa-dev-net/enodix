@@ -815,7 +815,7 @@ impl Tunnels {
                 status.push(not_opened(request.host, reason.clone()));
                 continue;
             }
-            if let (Some(reason), true) = (&full, direct.contains(&request.host)) {
+            if let Some(reason) = &full {
                 status.push(not_opened(request.host, reason.clone()));
                 continue;
             }
@@ -850,10 +850,13 @@ impl Tunnels {
             }
             if let Some(reason) = failed {
                 drop(listeners);
-                // The connections need sockets too: some are given back.
-                for _ in 0..SPARE_SOCKETS {
-                    let last = doors.pop_if(|door| direct.contains(&door.request.host));
-                    let Some(door) = last else { break };
+                // The connections need sockets too: some are given back, first
+                // those of the hosts that came last.
+                let mut spare = 0;
+                let enough = doors.len().div_ceil(2);
+                while spare < SPARE_SOCKETS && doors.len() > enough {
+                    let Some(door) = doors.pop() else { break };
+                    spare += door.listeners.len();
                     status.push(not_opened(door.request.host.clone(), reason.clone()));
                 }
                 status.push(not_opened(request.host, reason.clone()));
@@ -991,6 +994,7 @@ async fn serve(
     report: Report,
 ) {
     let mut carried = JoinSet::new();
+    let mut said_full = false;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -1024,7 +1028,15 @@ async fn serve(
                     });
                 }
                 // Out of sockets, say: try again shortly.
-                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                Err(error) => {
+                    if !std::mem::replace(&mut said_full, true) {
+                        report(TunnelEvent::Failed {
+                            host: request.host.clone(),
+                            reason: format!("a connection to its port waits: {error}"),
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             },
             Some(_) = carried.join_next(), if !carried.is_empty() => {}
         }

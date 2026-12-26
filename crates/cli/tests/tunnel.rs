@@ -834,9 +834,80 @@ fn more_devices_than_sockets_leaves_some_as_they_were() {
     let setup = Setup::new(&files);
     setup.trust(&[device.port]);
     let _app = setup.serve();
+    let (mut child, answer) = with_few_sockets(&setup, &["--legacy-login"]);
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let entries = answer["tunnels"].as_array().unwrap();
+    assert_eq!(entries.len(), 151);
+    assert_eq!(entries[150]["host"], "z.yaml");
+    assert_eq!(entries[150]["status"], "listening", "{}", entries[150]);
+    let left = entries
+        .iter()
+        .filter(|entry| entry["status"] == "direct")
+        .collect::<Vec<_>>();
+    assert!((60..150).contains(&left.len()), "{}", left.len());
+    let why = left[0]["legacy_login_error"].as_str().unwrap();
+    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+}
+
+/// The same where all are behind a jump host: what is said to listen does.
+#[cfg(unix)]
+#[test]
+fn more_tunnels_than_sockets_leaves_some_for_the_connections() {
+    use std::io::Read;
+    let device = JumpHost::start();
+    let lab = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+        device.port
+    );
+    let mut files: Vec<(String, String)> = (0..150)
+        .map(|n| {
+            (
+                format!("r{n:03}.yaml"),
+                format!("{lab}jump_host: bastion.yaml\n"),
+            )
+        })
+        .collect();
+    files.push(("bastion.yaml".into(), lab));
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.clone()))
+        .collect();
+    let setup = Setup::new(&files);
+    setup.trust(&[device.port]);
+    let _app = setup.serve();
+    let (mut child, answer) = with_few_sockets(&setup, &[]);
+    let entries = answer["tunnels"].as_array().unwrap();
+    let is = |status: &'static str| {
+        entries
+            .iter()
+            .filter(move |entry| entry["status"] == status)
+    };
+    assert_eq!(entries.len(), 150);
+    assert!(is("listening").count() >= 30, "{answer}");
+    let refused = is("refused").next().unwrap();
+    let why = refused["reason"].as_str().unwrap();
+    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+    let last = is("listening").next_back().unwrap()["port"]
+        .as_u64()
+        .unwrap();
+    let mut script = std::net::TcpStream::connect(("127.0.0.1", last as u16)).unwrap();
+    let wait = Some(std::time::Duration::from_secs(20));
+    script.set_read_timeout(wait).unwrap();
+    let mut hello = [0; 4];
+    script.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"SSH-");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
+/// `tunnel` with room for 120 files and sockets, and its answer.
+#[cfg(unix)]
+fn with_few_sockets(setup: &Setup, more: &[&str]) -> (std::process::Child, Value) {
     let mut child = Command::new("sh")
         .args(["-c", "ulimit -n 120; exec \"$@\"", "sh", BINARY])
-        .args(["--test-run", "tunnel", setup.ws(), "--legacy-login"])
+        .args(["--test-run", "tunnel", setup.ws()])
+        .args(more)
         .env("ENODIX_DATA_DIR", &setup.data)
         .env("ENODIX_KEYCHAIN_PREFIX", "enodix-test-tunnel-never-used")
         .env_remove("ENODIX_JOB_TARGETS")
@@ -849,20 +920,7 @@ fn more_devices_than_sockets_leaves_some_as_they_were() {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     stdout.read_line(&mut line).unwrap();
     assert!(!line.is_empty(), "{}", rest(&mut child));
-    drop(child.stdin.take());
-    child.wait().unwrap();
-    let answer: Value = serde_json::from_str(&line).unwrap();
-    let entries = answer["tunnels"].as_array().unwrap();
-    assert_eq!(entries.len(), 151);
-    assert_eq!(entries[150]["host"], "z.yaml");
-    assert_eq!(entries[150]["status"], "listening", "{}", entries[150]);
-    let left = entries
-        .iter()
-        .filter(|entry| entry["status"] == "direct")
-        .collect::<Vec<_>>();
-    assert!((60..150).contains(&left.len()), "{}", left.len());
-    let why = left[0]["legacy_login_error"].as_str().unwrap();
-    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+    (child, serde_json::from_str(&line).unwrap())
 }
 
 /// The app refuses a script job's tunnels: the binary does not log in to
