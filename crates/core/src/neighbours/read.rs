@@ -2,10 +2,19 @@
 //!
 //! The two JSON answers and SR Linux's need no guessing. The Cisco ones are
 //! text: one block per neighbour, its lines `Key: value`, and a description
-//! of several lines that the neighbour wrote itself. The description ends
-//! only at the line that follows it on every version (`Time remaining:`,
-//! `advertisement version:`), so a neighbour that writes `Local Intf: Gi2` in
-//! it does not become an entry of its own.
+//! of several lines that the neighbour wrote itself, printed as it came. So
+//! nothing in it may count as the device's own words:
+//!
+//! - An entry starts only where the device starts one ([`blocks`]), and a
+//!   description ends at the last line of its entry that can end it
+//!   (`Time remaining:`, `advertisement version:`), not the first.
+//! - A neighbour can write even the line between two entries. The device
+//!   counts them in its last line, though: an answer with more entries than
+//!   that is refused whole, since nothing tells which one is made up.
+//!
+//! Not every version shows that count (CDP on NX-OS, for one). What is left
+//! there is little more than what a device can do anyway by sending the frames
+//! of others: name itself anything. It can only seem to be on another port too.
 
 use serde_json::Value;
 
@@ -126,10 +135,80 @@ fn some(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_string())
 }
 
-/// Whether the device counts what it listed, as it does for none too.
-fn counts_entries(line: &str) -> bool {
-    let line = line.to_lowercase();
-    line.starts_with("total") && line.contains("entries displayed")
+/// How many entries the device says it listed, in its last line.
+fn counted(answer: &str) -> Option<usize> {
+    let line = answer
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())?
+        .to_lowercase();
+    let (head, count) = line.rsplit_once(':')?;
+    (head.starts_with("total") && head.contains("entries displayed"))
+        .then(|| count.trim().parse().ok())
+        .flatten()
+}
+
+/// The entries of a Cisco `answer`, each its lines from the one that holds
+/// one of `starts` on. Where a line of dashes stands before the first, one
+/// stands before each, and nothing else starts an entry. Without them (NX-OS
+/// over LLDP) one starts after an empty line, once `end`, the line after the
+/// description, has come.
+fn blocks<'a>(answer: &'a str, starts: &[&str], end: &str) -> Result<Vec<Vec<&'a str>>, String> {
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut dashed = false;
+    let (mut before, mut empty) = ("", false);
+    for line in answer.lines().map(str::trim) {
+        if line.is_empty() {
+            empty = true;
+            continue;
+        }
+        let after_dashes = before.len() >= 10 && before.bytes().all(|byte| byte == b'-');
+        if starts.iter().any(|key| value_of(line, key).is_some()) {
+            let new = match blocks.last() {
+                None => {
+                    dashed = after_dashes;
+                    true
+                }
+                Some(_) if dashed => after_dashes,
+                Some(block) => empty && block.iter().any(|line| value_of(line, end).is_some()),
+            };
+            if new {
+                blocks.push(Vec::new());
+            }
+        }
+        if let Some(block) = blocks.last_mut() {
+            block.push(line);
+        }
+        (before, empty) = (line, false);
+    }
+    let counted = counted(answer);
+    if counted.is_some_and(|counted| blocks.len() > counted) {
+        return Err(
+            "it listed more neighbours than it counted: one of them describes itself in a text \
+             that looks like another neighbour"
+                .into(),
+        );
+    }
+    if blocks.is_empty() && counted.is_none() && !answer.trim().is_empty() {
+        return Err(NOT_KNOWN.into());
+    }
+    Ok(blocks)
+}
+
+/// Takes the description out of the lines of an entry: from the line that
+/// holds `start` to before the last one that holds `end`.
+fn take_description(block: &mut Vec<&str>, start: &str, end: &str) -> Option<String> {
+    let from = block
+        .iter()
+        .position(|line| value_of(line, start).is_some())?;
+    let to = block
+        .iter()
+        .rposition(|line| value_of(line, end).is_some())
+        .filter(|to| *to > from)
+        .unwrap_or(block.len());
+    let lines: Vec<&str> = block.drain(from..to).collect();
+    let first = value_of(lines[0], start).unwrap_or_default();
+    some([&[first], &lines[1..]].concat().join(" ").trim())
 }
 
 /// `B,R`, as LLDP's one-letter capabilities.
@@ -155,68 +234,43 @@ fn lldp_capabilities(letters: &str) -> Vec<String> {
 }
 
 fn cisco_lldp(answer: &str) -> Result<Vec<Neighbour>, String> {
-    let mut found: Vec<Neighbour> = Vec::new();
-    let mut now: Option<Neighbour> = None;
-    let mut description: Option<String> = None;
-    let mut counted = false;
-    for line in answer.lines().map(str::trim) {
-        if let Some(text) = &mut description {
-            if value_of(line, "Time remaining").is_none() {
-                text.push(' ');
-                text.push_str(line);
-                continue;
+    const END: &str = "Time remaining";
+    // The port on IOS, where it says it, else the chassis (older IOS, NX-OS).
+    let blocks = blocks(answer, &["Local Intf", "Chassis id"], END)?;
+    let mut found = Vec::new();
+    for mut block in blocks {
+        let mut now = Neighbour {
+            description: take_description(&mut block, "System Description", END),
+            ..Neighbour::default()
+        };
+        for line in block {
+            if let Some(port) =
+                value_of(line, "Local Intf").or_else(|| value_of(line, "Local Port id"))
+            {
+                now.local_port = port.to_string();
+            } else if let Some(chassis) = value_of(line, "Chassis id") {
+                now.chassis = some(chassis);
+            } else if let Some(port) = value_of(line, "Port id") {
+                now.port = some(port);
+            } else if let Some(text) = value_of(line, "Port Description") {
+                now.port_description = some(text);
+            } else if let Some(name) = value_of(line, "System Name") {
+                now.name = some(name);
+            } else if let Some(letters) = value_of(line, "Enabled Capabilities") {
+                if !letters.eq_ignore_ascii_case("not advertised") {
+                    now.capabilities = lldp_capabilities(letters);
+                }
+            } else if let Some(address) = ["IP", "IPv4", "IPV6", "Management Address"]
+                .iter()
+                .chain(&["Management Address IPV6"])
+                .find_map(|key| value_of(line, key))
+            {
+                now.addresses.push(address.to_string());
             }
-            if let Some(now) = &mut now {
-                now.description = description.take();
-            }
-            continue;
         }
-        if counts_entries(line) {
-            counted = true;
-            continue;
-        }
-        // The first line of an entry: the port on IOS, where it says it, else
-        // the chassis (older IOS, NX-OS).
-        let port_first = value_of(line, "Local Intf");
-        let chassis = value_of(line, "Chassis id");
-        if port_first.is_some()
-            || (chassis.is_some() && now.as_ref().is_none_or(|now| now.chassis.is_some()))
-        {
-            found.extend(now.replace(Neighbour::default()));
-        }
-        let Some(now) = &mut now else { continue };
-        if let Some(port) = port_first.or_else(|| value_of(line, "Local Port id")) {
-            now.local_port = port.to_string();
-        } else if let Some(chassis) = chassis {
-            now.chassis = some(chassis);
-        } else if let Some(port) = value_of(line, "Port id") {
-            now.port = some(port);
-        } else if let Some(text) = value_of(line, "Port Description") {
-            now.port_description = some(text);
-        } else if let Some(name) = value_of(line, "System Name") {
-            now.name = some(name);
-        } else if let Some(first) = value_of(line, "System Description") {
-            description = Some(first.to_string());
-        } else if let Some(letters) = value_of(line, "Enabled Capabilities") {
-            if !letters.eq_ignore_ascii_case("not advertised") {
-                now.capabilities = lldp_capabilities(letters);
-            }
-        } else if let Some(address) = ["IP", "IPv4", "IPV6", "Management Address"]
-            .iter()
-            .chain(&["Management Address IPV6"])
-            .find_map(|key| value_of(line, key))
-        {
-            now.addresses.push(address.to_string());
-        }
+        found.push(now);
     }
-    if let (Some(now), Some(text)) = (&mut now, description) {
-        now.description = some(&text);
-    }
-    found.extend(now);
     found.retain(|entry| entry.chassis.is_some() || entry.name.is_some());
-    if found.is_empty() && !counted && !answer.trim().is_empty() {
-        return Err(NOT_KNOWN.into());
-    }
     Ok(found)
 }
 
@@ -236,82 +290,53 @@ fn device_id(id: &str) -> (Option<String>, Option<String>) {
 }
 
 fn cisco_cdp(answer: &str) -> Result<Vec<Neighbour>, String> {
-    let mut found: Vec<Neighbour> = Vec::new();
-    let mut now: Option<Neighbour> = None;
-    let mut description: Option<String> = None;
-    // Its management addresses come after the port's: they go first.
-    let mut managed = 0;
-    let mut managing = false;
-    let mut counted = false;
-    for line in answer.lines().map(str::trim) {
-        if let Some(text) = &mut description {
-            if value_of(line, "advertisement version").is_none() {
-                text.push(' ');
-                text.push_str(line);
-                continue;
-            }
-            if let Some(now) = &mut now {
-                now.description = description.take();
-            }
-            continue;
-        }
-        if counts_entries(&line.replace("cdp ", "")) {
-            counted = true;
-            continue;
-        }
-        if let Some(id) = value_of(line, "Device ID") {
-            let (name, serial) = device_id(id);
-            let entry = Neighbour {
-                name,
-                serial,
-                ..Neighbour::default()
-            };
-            found.extend(now.replace(entry));
-            (managed, managing) = (0, false);
-            continue;
-        }
-        let Some(now) = &mut now else { continue };
-        if let Some(hardware) = value_of(line, "Platform") {
-            let (hardware, capabilities) = hardware
-                .split_once(',')
-                .map_or((hardware, ""), |(hardware, rest)| (hardware, rest.trim()));
-            now.hardware = some(hardware.trim());
-            now.capabilities = value_of(capabilities, "Capabilities")
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(str::to_string)
-                .collect();
-        } else if let Some(ports) = value_of(line, "Interface") {
-            let (local, remote) = ports.split_once(',').unwrap_or((ports, ""));
-            now.local_port = local.trim().to_string();
-            now.port = value_of(remote.trim(), "Port ID (outgoing port)").and_then(some);
-        } else if value_of(line, "Version").is_some() {
-            description = Some(String::new());
-        } else if ["Management address(es)", "Mgmt address(es)"]
-            .iter()
-            .any(|key| value_of(line, key).is_some())
-        {
-            managing = true;
-        } else if let Some(address) = ["IP address", "IPv4 address", "IPv6 address"]
-            .iter()
-            .find_map(|key| value_of(line, key))
-        {
-            if managing {
-                now.addresses.insert(managed, address.to_string());
-                managed += 1;
-            } else {
-                now.addresses.push(address.to_string());
+    const END: &str = "advertisement version";
+    let mut found = Vec::new();
+    for mut block in blocks(answer, &["Device ID"], END)? {
+        let mut now = Neighbour {
+            description: take_description(&mut block, "Version", END),
+            ..Neighbour::default()
+        };
+        // Its management addresses come after the port's: they go first.
+        let mut managed = 0;
+        let mut managing = false;
+        for line in block {
+            if let Some(id) = value_of(line, "Device ID") {
+                (now.name, now.serial) = device_id(id);
+            } else if let Some(hardware) = value_of(line, "Platform") {
+                let (hardware, capabilities) = hardware
+                    .split_once(',')
+                    .map_or((hardware, ""), |(hardware, rest)| (hardware, rest.trim()));
+                now.hardware = some(hardware.trim());
+                now.capabilities = value_of(capabilities, "Capabilities")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+            } else if let Some(ports) = value_of(line, "Interface") {
+                let (local, remote) = ports.split_once(',').unwrap_or((ports, ""));
+                now.local_port = local.trim().to_string();
+                now.port = value_of(remote.trim(), "Port ID (outgoing port)").and_then(some);
+            } else if ["Management address(es)", "Mgmt address(es)"]
+                .iter()
+                .any(|key| value_of(line, key).is_some())
+            {
+                managing = true;
+            } else if let Some(address) = ["IP address", "IPv4 address", "IPv6 address"]
+                .iter()
+                .find_map(|key| value_of(line, key))
+            {
+                if managing {
+                    now.addresses.insert(managed, address.to_string());
+                    managed += 1;
+                } else {
+                    now.addresses.push(address.to_string());
+                }
             }
         }
+        found.push(now);
     }
-    if let (Some(now), Some(text)) = (&mut now, description) {
-        now.description = some(&text);
-    }
-    found.extend(now);
     found.retain(|entry| entry.name.is_some() || entry.serial.is_some());
-    if found.is_empty() && !counted && !answer.trim().is_empty() {
-        return Err(NOT_KNOWN.into());
-    }
     Ok(found)
 }
 

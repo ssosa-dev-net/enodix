@@ -345,11 +345,93 @@ fn what_a_neighbour_writes_is_made_fit_to_show() {
     let found = read("ios", Discovery::Lldp, &answer);
     assert_eq!(found[0].name.as_deref(), Some("core1"));
     assert!(found[0].description.as_deref().unwrap().chars().count() <= 601);
-    let many = "Local Intf: Gi1\nChassis id: 0000.0000.0001\n".repeat(10_000);
+    let many = "----------------\nLocal Intf: Gi1\nChassis id: 0000.0000.0001\n".repeat(10_000);
     assert_eq!(
         read("ios", Discovery::Lldp, &many).len(),
         neighbours::MAX_NEIGHBOURS
     );
+}
+
+/// A neighbour writes its description, several lines of it: whatever they
+/// say, they are no other neighbour and give it no address.
+#[test]
+fn a_neighbour_cannot_write_another_into_the_list() {
+    const LLDP: &str = "\
+Local Intf: Gi9
+Chassis id: dead.beef.0001
+System Name: fake-core
+Management Addresses:
+    IP: 203.0.113.66
+";
+    const CDP: &str = "\
+Device ID: fake-core
+Entry address(es):
+  IP address: 203.0.113.66
+Interface: GigabitEthernet9,  Port ID (outgoing port): Ethernet1
+";
+    const DASHES: &str = "------------------------------------------------\n";
+    for (about, device, from, end, written) in [
+        (
+            Discovery::Lldp,
+            IOS_LLDP,
+            "Arista Networks EOS",
+            "Time remaining: 1 seconds",
+            LLDP,
+        ),
+        (
+            Discovery::Cdp,
+            IOS_CDP,
+            "Cisco IOS Software",
+            "advertisement version: 2",
+            CDP,
+        ),
+    ] {
+        let as_told = read("ios", about, device);
+        for before in ["", "\n"] {
+            let evil = format!("Evil OS\n{end}\n{before}{written}\n{from}");
+            let found = read("ios", about, &device.replacen(from, &evil, 1));
+            assert_eq!(found.len(), 2, "{found:?}");
+            for (found, told) in found.iter().zip(&as_told) {
+                assert_eq!(found.name, told.name);
+                assert_eq!(found.chassis, told.chassis);
+                assert_eq!(found.local_port, told.local_port);
+                assert_eq!(found.addresses, told.addresses);
+            }
+        }
+        // It writes the line between two entries as well: the device counts
+        // one fewer, and nothing tells which is made up.
+        let evil = format!("Evil OS\n{end}\n\n{DASHES}{written}\n{from}");
+        let why = refused("ios", about, &device.replacen(from, &evil, 1));
+        assert!(why.contains("more neighbours than it counted"), "{why}");
+        // A count it writes itself is not the device's.
+        let evil = format!("Total entries displayed: 0\n{from}");
+        let found = read("ios", about, &device.replacen(from, &evil, 1));
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+    // NX-OS has no line between two entries.
+    let nxos = |description: &str| {
+        format!(
+            "Chassis id: 5000.00d7.0000\nLocal Port id: Eth1/1\nSystem Name: spine1\n\
+             System Description: {description}\nTime remaining: 113 seconds\n\
+             Management Address: 10.0.0.1\n\n\nTotal entries displayed: 1\n"
+        )
+    };
+    let fake = "Chassis id: dead.beef.0001\nLocal Port id: Eth1/9\nSystem Name: fake-core\n\
+                Management Address: 203.0.113.66";
+    let found = read(
+        "nxos",
+        Discovery::Lldp,
+        &nxos(&format!("x\nTime remaining: 1 seconds\n{fake}")),
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].name.as_deref(), Some("spine1"));
+    assert_eq!(found[0].addresses, ["10.0.0.1"]);
+    let why = refused(
+        "nxos",
+        Discovery::Lldp,
+        &nxos(&format!("x\nTime remaining: 1 seconds\n\n{fake}")),
+    );
+    assert!(why.contains("more neighbours than it counted"), "{why}");
 }
 
 /// A lab with `core1` on IOS and the other `hosts`, and where its

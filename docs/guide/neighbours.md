@@ -83,7 +83,9 @@ seen it again.
 is speaking: anybody with a cable to one of your ports can claim any name and
 address. A host you add takes the folder's credential profile, so a connection
 to it sends that login to the address. The host key question at the first
-connection is where you can still tell.
+connection is where you can still tell. A Cisco device whose answer holds more
+neighbours than it counts itself is not believed at all: one of them wrote a
+text that looks like another.
 
 ## Refresh by itself
 
