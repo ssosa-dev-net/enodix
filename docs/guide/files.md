@@ -282,6 +282,8 @@ falls back to SCP by itself. SCP can send one file and fetch one file; it
 cannot list a folder, rename or delete. So the tab shows a form in place
 of the listing, and says why:
 
+- **Files on the device** (Cisco IOS and IOS-XE only): see
+  [below](#listing-files-on-cisco-ios).
 - **Send a file**: a local file (chosen, or dropped on the tab) and the
   path on the device. The path starts as the platform's file folder
   (`flash:`) and gets the file's name once a file is chosen
@@ -302,6 +304,36 @@ the tab then says the vault is locked and offers **Unlock**, and it logs in
 again once the master password is typed. A login you typed in the tab is
 asked again. A profile with a [security key](credentials.md#security-keys)
 asks for a touch for each file.
+
+#### Listing files on Cisco IOS
+
+SCP cannot list a folder, so on a host whose platform is `ios` (IOS and
+IOS-XE) the tab can ask the device itself: **List files** runs `dir` on the
+folder in the box (`flash:` to begin with) and shows the names, sizes and
+dates and the free space. A folder opens with a click, and **Fetch** in a
+file's row fetches it into the local folder of the form.
+
+- **Only when you ask.** Nothing runs as the tab opens. Each list is one more
+  login, as a transfer is: it takes one of the device's lines for a moment,
+  shows up in AAA accounting, and a login that asks for a one-time code or a
+  touch asks again. The time over the list says how old it is.
+- **Nothing is changed on the device.** The list has no delete or rename: type
+  those in a terminal, where the device asks its own question.
+- **Never half read.** `dir` prints differently on some models and releases.
+  If any line of the answer is not one the app knows, or its end is missing,
+  the tab shows the device's own text instead of a list.
+- **Other file systems** are listed by their name: `nvram:`, `flash-2:` or
+  `flash2:` for a stack member, `stby-bootflash:` for a standby supervisor.
+- The folder goes into the command only if it begins with a file system of
+  the device and holds letters, digits and `/ . _ - + @ ~ ,`. A folder with
+  a space in its name cannot be opened.
+- An account that may not run `dir` gets the device's refusal, shown in its
+  own words.
+
+NX-OS does not need this: with `feature sftp-server` on, it offers SFTP and
+should get the usual file browser (not tried yet on a device).
+
+#### Paths over SCP
 
 SCP puts the path on a command line (`scp -t <path>`), which a device may
 hand to a shell (Linux, FRR, the shells of EOS and Junos, a Windows
@@ -988,8 +1020,10 @@ Which device platforms and versions this was tried on is in the
 
 ## Limits
 
-- **SCP-only devices have no listing**, no rename and no delete. The app
-  runs no `dir` or other command on a device to make up for it.
+- **SCP-only devices have no rename and no delete**, and no listing but on
+  Cisco IOS and IOS-XE, where the app reads `dir` when you ask
+  ([Listing files on Cisco IOS](#listing-files-on-cisco-ios)). The dates in
+  that list are by the device's own clock.
 - **Over SCP some names cannot be used** (see "A device with SCP only"): a
   name with `'`, `\`, `!`, `" & | < > ^ %`, a control character, any
   character outside ASCII (`café.bin`, `设备.txt`) or a leading `-` is
@@ -1016,7 +1050,7 @@ Which device platforms and versions this was tried on is in the
 - **An IOS device with all its lines in use refuses the connection**
   before the login begins. The app says the device closed the connection
   and that its lines may all be in use.
-- **Not tried:** NX-OS and its `bootflash:`, the name of flash on
+- **Not tried:** `dir` on physical Catalyst switches and routers, NX-OS and its `bootflash:`, the name of flash on
   physical Catalyst switches, speeds on real hardware and a jump host that
   needs a typed login.
 - **Renaming onto an existing name fails** on every device tried, and is

@@ -77,6 +77,7 @@ test("the box shows the core's number when the browser is connected, and sends n
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
   });
   const box = target.querySelector<HTMLInputElement>("[data-files-parallel]")!;
   expect(box.value).toBe("1");

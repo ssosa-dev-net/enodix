@@ -118,6 +118,7 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 9] = [
             "files_send_in_place",
             "files_set_permissions",
             "files_space",
+            "files_list_by_command",
             "files_upload",
             "host_forwards_answer",
             "host_forwards_decide",

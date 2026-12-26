@@ -60,7 +60,7 @@ use super::{Files, Protocol, Scp};
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
 use crate::logging::{ActionRecord, FileChangeKind};
-use crate::platform::PlatformDefinition;
+use crate::platform::{built_in_platform, PlatformDefinition};
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
 use crate::session::kept_login::KeptLogin;
 use crate::session::{
@@ -293,8 +293,8 @@ struct Slot {
     asking: Arc<AtomicBool>,
     /// How the browser's uploads are checked on the device (#166).
     check: UploadCheck,
-    /// Its platform, when its folders can be read with `dir` (#689).
-    dir: Option<PlatformDefinition>,
+    /// Its folders can be read with `dir` (#689).
+    dir: bool,
     /// Its transfers give the finished file its source's modification time
     /// (#167). On as it starts.
     keep_times: Arc<AtomicBool>,
@@ -925,7 +925,7 @@ impl FileBrowsers {
                 open,
                 asking,
                 check: settings.check,
-                dir: settings.platform.filter(|p| has_dir(Some(p))).cloned(),
+                dir: has_dir(settings.platform),
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
                 owner: None,
@@ -1694,13 +1694,13 @@ impl FileBrowsers {
         path: &str,
     ) -> Result<DirAnswer, BrowseError> {
         let (_, link) = self.link(id)?;
-        let platform = self.slots().get(&id).and_then(|slot| slot.dir.clone());
-        let (Protocol::Scp, Some(platform)) = (link.protocol(), platform) else {
+        let dir = self.slots().get(&id).is_some_and(|slot| slot.dir);
+        if link.protocol() != Protocol::Scp || !dir {
             return Err(FileError::TransferOnly {
                 action: "list a folder".into(),
             }
             .into());
-        };
+        }
         let command = dir_listing::command(path).map_err(|reason| bad_name(&reason))?;
         let refused = |reason: String| BrowseError::NotListed {
             folder: path.trim().to_owned(),
@@ -1715,9 +1715,10 @@ impl FileBrowsers {
         if output.text.trim().is_empty() {
             return Err(refused("the device answered nothing".into()));
         }
-        let ignored = platform
-            .ignored_lines
-            .as_deref()
+        // The built-in definition's, never a workspace's: a pattern of its
+        // own could hide files from the list.
+        let ignored = built_in_platform("ios")
+            .and_then(|platform| platform.ignored_lines)
             .and_then(|pattern| regex::Regex::new(pattern).ok());
         Ok(match dir_listing::parse(&output.text, ignored.as_ref()) {
             Ok(listing) => DirAnswer::Listed { listing },

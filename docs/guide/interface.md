@@ -276,7 +276,9 @@ it, and the terminals in tabs and split panes.
   the device's listing, to upload from and download into). Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
-  source's modification time. [Files on a device](files.md) covers all of it: what
+  source's modification time. On Cisco IOS, which has no file browser, the tab
+  sends and fetches by path and **List files** shows a folder when asked.
+  [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Port forwards tab**: an SSH host's port forwards on a connection of
   their own, with no terminal, titled "Forwards" and the host's name. Open it
