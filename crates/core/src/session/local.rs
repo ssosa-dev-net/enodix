@@ -575,6 +575,7 @@ pub(super) async fn run(target: LocalTarget, link: &mut Link) -> CloseReason {
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::X11Forwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break
                 | Command::OpenChannel { .. }

@@ -188,7 +188,7 @@ fn system_user() -> Option<String> {
 
 /// The computer's host name.
 #[cfg(unix)]
-fn system_computer() -> Option<String> {
+pub(crate) fn system_computer() -> Option<String> {
     let mut buffer = vec![0u8; 256];
     // SAFETY: the buffer holds `buffer.len()` bytes.
     if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
@@ -283,7 +283,7 @@ pub(crate) fn system_user() -> Option<String> {
 
 /// The computer's NetBIOS name (what `COMPUTERNAME` usually holds).
 #[cfg(windows)]
-fn system_computer() -> Option<String> {
+pub(crate) fn system_computer() -> Option<String> {
     use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
     let mut buffer = vec![0u16; 256];
     let mut length = buffer.len() as u32;
@@ -300,7 +300,7 @@ fn system_user() -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn system_computer() -> Option<String> {
+pub(crate) fn system_computer() -> Option<String> {
     None
 }
 

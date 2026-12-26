@@ -20,7 +20,6 @@ its command line tool, which has one, is no longer maintained. An SSH config or 
 | A FIPS mode                             | SecureCRT on Windows           | No. Not planned                                        | Keep a program with a validated library where the rules ask for one |
 | SSH protocol 1                          | SecureCRT, PuTTY               | No. Not planned                                        | Telnet or the console port, or keep the old program                 |
 | The RC4 and Blowfish ciphers            | PuTTY                          | No. Not planned                                        | Telnet or the console port, or keep the old program                 |
-| X11 forwarding                          | SecureCRT, MobaXterm, PuTTY    | No. Not planned for 1.0                                | [Run `ssh` yourself](#run-ssh-yourself) with an X server of your own |
 | A built-in X server                     | MobaXterm                      | No. Not planned                                        | A separate X server, or keep the old program                        |
 | Remote desktops (RDP, VNC)              | MobaXterm, SecureCRT (RDP, on Windows) | No. Not planned                                | Your system's own remote desktop program                            |
 | A macOS version                         | SecureCRT, Termius             | [Later](https://github.com/ssosa-dev-net/enodix/issues/171), no date | Keep the old program on the Mac                       |
@@ -43,8 +42,6 @@ and say what you connect to with it.
 - **RDP, VNC and an X server** are for servers. enodix is for network
   devices, which are managed from a terminal. The imports from MobaXterm and
   SecureCRT list such sessions as not supported and leave them out.
-- **X11 forwarding** would also give the device a way to the screen and
-  keyboard of your computer.
 - **FIPS.** enodix's cryptography comes from the `ring` library and the
   RustCrypto packages. We know of no validated module among them, so enodix
   makes no FIPS claim. Turning off outdated algorithms, which

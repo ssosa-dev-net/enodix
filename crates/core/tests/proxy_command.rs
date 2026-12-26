@@ -24,7 +24,7 @@ use enodix_core::quick::{quick_ssh_target, QuickLogin, QuickSsh};
 use enodix_core::session::{
     resolve_program, AgentApprovals, CloseReason, HostKeyDecision, OpenError, Proxy,
     ProxyCommandSpec, ProxyFailure, RemoteForwardApprovals, SessionEvents, SessionManager,
-    SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport,
+    SessionRecord, SessionState, SessionTarget, SshTarget, TerminalSize, Transport, X11Approvals,
     PROXY_COMMAND_ALGORITHM,
 };
 use enodix_core::tunnel::{self, TunnelEvent, TunnelOptions, TunnelState, Tunnels};
@@ -419,6 +419,7 @@ async fn run_once_holds_for_the_tab_and_always_run_is_kept() {
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept.take_back_all().taken, 1);

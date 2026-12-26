@@ -22,7 +22,7 @@ use enodix_core::session::{
     AgentForwardingDecision, ForwardConnectionEvent, ForwardConnections, ForwardState,
     ForwardStatus, HostKeyDecision, HostSession, HostWay, JumpSharing, OpenOptions, PortForward,
     RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshAgent, SshAuth, TerminalSize,
+    SessionTarget, SshAgent, SshAuth, SshTarget, TerminalSize, X11Kind,
 };
 use enodix_core::tunnel::{self, Planned, TunnelOptions, TunnelPlan, TunnelState, Tunnels};
 use enodix_core::workspace::HostId;
@@ -31,6 +31,7 @@ use support::agent::TestAgent;
 use support::forwards::{banner, first_question, listening_port, logged_in, next_question};
 use support::jobs::{host, Lab};
 use support::tcp::TcpService;
+use support::x_server::XServer;
 use support::{known_hosts, manager, next_state, TestSshServer, AGENT_KEYS, PROMPT, WAIT};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +40,8 @@ use tokio::net::TcpStream;
 const SIZE: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
 const NO_AGENT: &str = "agent_forwarding: forbidden\n";
+const NO_X11: &str = "x11_forwarding: forbidden\n";
+const NO_FULL_X11: &str = "full_x11_forwarding: forbidden\n";
 const NO_FORWARDS: &str = "port_forwards: forbidden\n";
 const NO_TUNNELS: &str = "script_tunnels: forbidden\n";
 const NO_SERVERS: &str = "temporary_servers: forbidden\n";
@@ -86,7 +89,9 @@ async fn connected(events: &mut SessionEvents) -> String {
                 }
                 SessionEvent::State(SessionState::Connected) => {}
                 SessionEvent::State(state) => panic!("{state:?}"),
-                SessionEvent::AgentForwarding(_) => panic!("the user is asked"),
+                SessionEvent::AgentForwarding(_) | SessionEvent::X11Forwarding(_) => {
+                    panic!("the user is asked")
+                }
                 _ => {}
             }
         }
@@ -204,6 +209,81 @@ async fn agent_forwarding_forbidden_takes_it_from_an_open_session() {
     in_force.becomes("");
     let answer = asked_for_the_agent(&manager, id, &mut events).await;
     assert_eq!(answer, one_key);
+}
+
+// --- X11 ---
+
+#[tokio::test]
+async fn x11_forwarding_forbidden_asks_nobody_and_says_so() {
+    let in_force = policy(NO_X11);
+    let server = TestSshServer::start().await;
+    let display = XServer::start().await;
+    let manager = manager();
+    let options = || OpenOptions {
+        forward_x11_without_asking: true,
+        x11_display: display.display(),
+        ..OpenOptions::default()
+    };
+    let session = |kind: &str| {
+        let lab = Lab::new(&[(
+            "r1.yaml",
+            host(&server, "frr", &format!("x11_forwarding: {kind}\n")),
+        )]);
+        (session_to_r1(&lab).0, lab)
+    };
+
+    let (id, mut events) = manager.open_host(session("limited").0, SIZE, options());
+    let output = connected(&mut events).await;
+    assert!(
+        output.contains(
+            "--- X11 is not forwarded: your organisation does not allow X11 forwarding ---"
+        ),
+        "{output:?}"
+    );
+    assert_eq!(manager.x11_forwarded(id).unwrap(), None);
+
+    // Full alone forbidden: it is not made limited, and limited is asked.
+    in_force.becomes(NO_FULL_X11);
+    let (_id, mut events) = manager.open_with(session("full").0.target, SIZE, options());
+    let output = connected(&mut events).await;
+    assert!(
+        output.contains("allows limited X11 forwarding only"),
+        "{output:?}"
+    );
+    assert_eq!(server.quirks().x11_asked(), []);
+    let (_id, mut events) = manager.open_host(session("limited").0, SIZE, options());
+    assert_eq!(next_state(&mut events).await, SessionState::Connecting);
+    let question = tokio::time::timeout(WAIT, events.next()).await.unwrap();
+    assert!(matches!(question, Some(SessionEvent::X11Forwarding(_))));
+}
+
+#[tokio::test]
+async fn x11_forwarding_forbidden_takes_it_from_an_open_session() {
+    let in_force = policy("");
+    let server = TestSshServer::start().await;
+    let display = XServer::start().await;
+    let target = SshTarget {
+        x11_forwarding: Some(X11Kind::Full),
+        ..server.target()
+    };
+    let options = OpenOptions {
+        forward_x11_without_asking: true,
+        x11_display: display.display(),
+        ..OpenOptions::default()
+    };
+    let manager = manager();
+    let (_id, mut events) = manager.open_with(SessionTarget::Ssh(target), SIZE, options);
+    connected(&mut events).await;
+    let client = server.client();
+    assert!(client.channel_open_x11("127.0.0.1", 1).await.is_ok());
+
+    for forbidden in [NO_X11, NO_FULL_X11] {
+        in_force.becomes(forbidden);
+        assert!(client.channel_open_x11("127.0.0.1", 1).await.is_err());
+    }
+
+    in_force.becomes("");
+    assert!(client.channel_open_x11("127.0.0.1", 1).await.is_ok());
 }
 
 // --- Port forwards ---

@@ -98,11 +98,6 @@ These need hardware, devices or setups the project does not have.
   with the Python libraries engineers already use.
 - Remote desktops (RDP, VNC) and a built-in X server: they are for servers,
   not for network devices.
-- X11 forwarding, for 1.0
-  ([#126](https://github.com/ssosa-dev-net/enodix/issues/126)): network
-  devices rarely need it, and it opens a way from the device to this
-  computer's screen and keyboard. If it ever comes, it is off by default and
-  asks on this computer first.
 - A FIPS mode: the cryptography comes from `ring` and the RustCrypto
   packages, and we know of no validated module among them.
 - Importing from Termius

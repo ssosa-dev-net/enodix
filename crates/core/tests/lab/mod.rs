@@ -1969,6 +1969,8 @@ async fn second_channel(run: &LabRun, device: &Device) -> Result<String, String>
         encoding: Default::default(),
         break_sequence: None,
         forward_agent_without_asking: false,
+        forward_x11_without_asking: false,
+        x11_display: Default::default(),
         own_forwards: false,
         jumps: Default::default(),
         attended: false,
@@ -2330,6 +2332,8 @@ async fn login_banner(run: &LabRun, device: &Device) -> Result<String, String> {
             encoding: Default::default(),
             break_sequence: None,
             forward_agent_without_asking: false,
+            forward_x11_without_asking: false,
+            x11_display: Default::default(),
             own_forwards: false,
             jumps: Default::default(),
             attended: false,
@@ -3179,6 +3183,8 @@ impl<'a> Conversation<'a> {
             encoding: Default::default(),
             break_sequence: None,
             forward_agent_without_asking: false,
+            forward_x11_without_asking: false,
+            x11_display: Default::default(),
             own_forwards: false,
             jumps: Default::default(),
             attended: false,
@@ -3274,6 +3280,8 @@ impl<'a> Conversation<'a> {
                 | SessionEvent::Waiting(_)
                 | SessionEvent::SharedJumps(_)
                 | SessionEvent::AgentForwarding(_)
+                | SessionEvent::X11Forwarding(_)
+                | SessionEvent::X11(_)
                 | SessionEvent::RemoteForward(_) => {}
                 SessionEvent::Output(bytes) => session.received.extend_from_slice(&bytes),
                 SessionEvent::LogFailed(failure) => {

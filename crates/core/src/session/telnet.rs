@@ -430,6 +430,7 @@ pub(super) async fn run(
                 Command::Answer(_)
                 | Command::HostKey(_)
                 | Command::AgentForwarding(_)
+                | Command::X11Forwarding(_)
                 | Command::RemoteForward(_)
                 | Command::OpenChannel { .. } => {}
                 about_files @ (Command::Transfer { .. }

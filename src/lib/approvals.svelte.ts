@@ -14,6 +14,7 @@ export type ApprovalKind =
   | "breakSequence"
   | "retention"
   | "agentForwarding"
+  | "x11Forwarding"
   | "portForward";
 
 export interface KeptApproval {

@@ -27,6 +27,8 @@ export type DeleteKey = "vt220" | "delete" | "control-h";
 export type EnterSends = "crlf" | "cr";
 /** Whether telnet and raw sessions echo typed input themselves (#133). */
 export type LocalEcho = "auto" | "on" | "off";
+/** What the device's programs may do to this computer's X server (#687). */
+export type X11Forwarding = "off" | "limited" | "full";
 /** The zone of the times in a session log's lines (#150). */
 export type LogTimeZone = "local" | "offset" | "utc";
 /** How a device's bytes stand for characters. */
@@ -106,6 +108,8 @@ export interface Settings {
   legacy_crypto: boolean | null;
   /** Forward the SSH agent to the host (off unless set). */
   agent_forwarding: boolean | null;
+  /** The windows of the device's programs, shown here (#687). */
+  x11_forwarding: X11Forwarding | null;
   /** Telnet and serial sessions answer the device's login questions from
    * the credential profile (off unless set, #131). */
   answer_login: boolean | null;
@@ -337,6 +341,7 @@ export interface EffectiveSettings {
   legacy_crypto: Effective<boolean>;
   /** Off by default. */
   agent_forwarding: Effective<boolean>;
+  x11_forwarding: Effective<X11Forwarding>;
   /** Off by default (#131). */
   answer_login: Effective<boolean>;
   /** Off by default (#131). */

@@ -109,6 +109,7 @@ pub fn quick_ssh_target(
         legacy_crypto: quick.legacy_crypto,
         // A quick connection has no setting to switch it on.
         agent_forwarding: false,
+        x11_forwarding: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         keepalive: Keepalive::PerConnectTimeout,
         keepalive_max: DEFAULT_KEEPALIVE_MAX,

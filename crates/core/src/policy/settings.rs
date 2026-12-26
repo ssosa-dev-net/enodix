@@ -16,7 +16,7 @@ use crate::credentials::MAX_IDLE_LOCK_MINUTES;
 use crate::logging::SyslogAddress;
 use crate::preferences::Preferences;
 use crate::session::LONGEST_JUMP_LOGIN;
-use crate::workspace::Settings;
+use crate::workspace::{Settings, X11Forwarding};
 
 macro_rules! settings {
     ($($(#[$doc:meta])* $name:ident),+ $(,)?) => {
@@ -55,6 +55,11 @@ settings! {
     VaultLockWithComputer,
     /// Whether the user's SSH agent may be forwarded to a device.
     AgentForwarding,
+    /// Whether a device's programs may show their windows on this computer's X
+    /// server.
+    X11Forwarding,
+    /// Whether they may do so without the limits that server can set.
+    FullX11Forwarding,
     /// Whether port forwards open, of every kind.
     PortForwards,
     /// Whether this computer listens for scripts that reach a device through
@@ -184,6 +189,8 @@ impl Setting {
             Self::VaultLockMinutes => "vault_lock_minutes",
             Self::VaultLockWithComputer => "vault_lock_with_computer",
             Self::AgentForwarding => "agent_forwarding",
+            Self::X11Forwarding => "x11_forwarding",
+            Self::FullX11Forwarding => "full_x11_forwarding",
             Self::PortForwards => "port_forwards",
             Self::ScriptTunnels => "script_tunnels",
             Self::TemporaryServers => "temporary_servers",
@@ -215,6 +222,8 @@ impl Setting {
             Self::VaultLockMinutes => "Minutes until the vault locks",
             Self::VaultLockWithComputer => "Vault locks with the computer",
             Self::AgentForwarding => "Agent forwarding",
+            Self::X11Forwarding => "X11 forwarding",
+            Self::FullX11Forwarding => "Full X11 forwarding",
             Self::PortForwards => "Port forwards",
             Self::ScriptTunnels => "Tunnels for scripts",
             Self::TemporaryServers => "Temporary servers",
@@ -237,6 +246,8 @@ impl Setting {
             Self::Vault | Self::VaultLockWithComputer => vec![Rule::Required],
             Self::VaultLockMinutes => vec![Rule::Set(SOME_MINUTES.into())],
             Self::AgentForwarding
+            | Self::X11Forwarding
+            | Self::FullX11Forwarding
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
@@ -292,6 +303,14 @@ impl Setting {
             (Self::AgentForwarding, _) => {
                 "No session forwards the SSH agent to its device, whatever a workspace says."
             }
+            (Self::X11Forwarding, _) => {
+                "No session shows the windows of a device's programs on this computer, whatever a \
+                 workspace says."
+            }
+            (Self::FullX11Forwarding, _) => {
+                "Programs of a device show their windows on this computer only with the limits \
+                 its X server sets them. Where it cannot, they show none."
+            }
             (Self::PortForwards, _) => {
                 "No local, remote or dynamic port forward opens, neither a workspace's nor \
                  the user's own."
@@ -332,6 +351,8 @@ impl Setting {
             Self::LegacyCrypto
             | Self::UpdateCheck
             | Self::AgentForwarding
+            | Self::X11Forwarding
+            | Self::FullX11Forwarding
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
@@ -355,6 +376,8 @@ impl Setting {
             Self::LegacyCrypto
             | Self::UpdateCheck
             | Self::AgentForwarding
+            | Self::X11Forwarding
+            | Self::FullX11Forwarding
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
@@ -379,6 +402,8 @@ impl Setting {
             | Self::Vault
             | Self::VaultLockWithComputer
             | Self::AgentForwarding
+            | Self::X11Forwarding
+            | Self::FullX11Forwarding
             | Self::PortForwards
             | Self::ScriptTunnels
             | Self::TemporaryServers
@@ -657,6 +682,7 @@ impl Policy {
             legacy_crypto,
             logging,
             agent_forwarding,
+            x11_forwarding,
             forwards,
             proxy_command,
             unusable_forwards: _,
@@ -746,6 +772,22 @@ impl Policy {
             held.push(Held {
                 field: "agent_forwarding",
                 setting: Setting::AgentForwarding,
+                value: HeldValue::Switch(false),
+                overrides,
+                note: if overrides {
+                    "This workspace turns it on; your organisation does not allow it".into()
+                } else {
+                    SET_BY_ORGANISATION.into()
+                },
+                at_most: None,
+            });
+        }
+        // Not for full alone: which of the others it is stays the user's.
+        if self.rule(Setting::X11Forwarding).is_some() {
+            let overrides = x11_forwarding.is_some_and(|chosen| chosen != X11Forwarding::Off);
+            held.push(Held {
+                field: "x11_forwarding",
+                setting: Setting::X11Forwarding,
                 value: HeldValue::Switch(false),
                 overrides,
                 note: if overrides {

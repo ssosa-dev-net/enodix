@@ -48,7 +48,7 @@ use crate::policy::{self, OpenWorkspace};
 use crate::session::{
     AntiIdle, AntiIdleText, BreakSequence, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute,
     ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
-    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
+    X11Kind, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -120,9 +120,9 @@ pub use settings::{
     checked_forwards, BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings,
     Encoding, EnterSends, Environment, FlowControl, ForwardSetting, Interval, LocalEcho,
     LogTimeZone, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType, WebLink,
-    DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
-    FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES, MAX_CONNECT_TIMEOUT_SECONDS,
-    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    X11Forwarding, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
+    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES,
+    MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, CompareFiles, WatchError, WatchOptions, WorkspaceWatcher};
@@ -557,6 +557,7 @@ impl ResolvedHost {
             jump_hosts: Vec::new(),
             legacy_crypto: self.settings.legacy_crypto.value,
             agent_forwarding: self.settings.agent_forwarding.value,
+            x11_forwarding: X11Kind::of(self.settings.x11_forwarding.value),
             connect_timeout: self.connect_timeout(),
             keepalive: self.keepalive(),
             keepalive_max: self.settings.keepalive_max.value,

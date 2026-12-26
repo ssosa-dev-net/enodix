@@ -18,6 +18,8 @@ export type PolicySetting =
   | "vault_lock_minutes"
   | "vault_lock_with_computer"
   | "agent_forwarding"
+  | "x11_forwarding"
+  | "full_x11_forwarding"
   | "port_forwards"
   | "script_tunnels"
   | "temporary_servers"

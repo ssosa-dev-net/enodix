@@ -135,6 +135,7 @@ pub mod tftp;
 pub mod tls;
 pub mod transfer_programs;
 pub mod workspaces;
+pub mod x_server;
 pub mod zmodem;
 
 use std::collections::HashMap;
@@ -571,8 +572,31 @@ pub struct ServerQuirks {
     /// russh's own choice), and the sizes the last client asked for.
     group: Mutex<Option<DhGroup>>,
     asked_group_sizes: Mutex<Option<GroupSizes>>,
+    /// What its clients asked X11 forwarding with (#687), in order, and how
+    /// it answers.
+    x11_asked: Mutex<Vec<X11Asked>>,
+    x11_answer: Mutex<X11Answer>,
     /// What the shell's file transfer programs saw (#135, #136).
     transfers: Arc<transfer_programs::Record>,
+}
+
+/// What a client asked X11 forwarding with (`x11-req`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11Asked {
+    pub protocol: String,
+    /// In hexadecimal.
+    pub cookie: String,
+    pub screen: u32,
+}
+
+/// How a server answers that; see [`ServerQuirks::answer_x11`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum X11Answer {
+    #[default]
+    Yes,
+    No,
+    /// Not at all, as a device that knows nothing of it.
+    Nothing,
 }
 
 /// The group sizes a client asks for in a Diffie-Hellman group exchange,
@@ -585,6 +609,16 @@ pub struct GroupSizes {
 }
 
 impl ServerQuirks {
+    /// What clients asked X11 forwarding with, on any connection.
+    pub fn x11_asked(&self) -> Vec<X11Asked> {
+        self.x11_asked.lock().unwrap().clone()
+    }
+
+    /// From now on, a client asking for X11 forwarding is answered so.
+    pub fn answer_x11(&self, answer: X11Answer) {
+        *self.x11_answer.lock().unwrap() = answer;
+    }
+
     /// Whether `key` is one that [`Self::authorize`] lists.
     fn authorizes(&self, key: &PublicKey) -> bool {
         let keys = self.security_keys.lock().unwrap();
@@ -1250,6 +1284,14 @@ impl TestSshServer {
             .await
     }
 
+    /// The client of its latest connection, to open channels to as a
+    /// device can: whether or not the client asked for any.
+    #[allow(dead_code)]
+    pub fn client(&self) -> russh::server::Handle {
+        let serving = self.serving.lock().unwrap();
+        serving.last().cloned().expect("a client is connected")
+    }
+
     /// Opens an agent channel (`auth-agent@openssh.com`) to the client of
     /// its latest connection, as a device does to use the client's SSH
     /// agent: whether or not the client forwards one.
@@ -1633,6 +1675,7 @@ pub fn target_at(host: &str, port: u16) -> SshTarget {
         jump_hosts: Vec::new(),
         legacy_crypto: false,
         agent_forwarding: false,
+        x11_forwarding: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         keepalive: Keepalive::PerConnectTimeout,
         keepalive_max: DEFAULT_KEEPALIVE_MAX,
@@ -3284,6 +3327,29 @@ impl Handler for ScriptedShell {
         Ok(true)
     }
 
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        x11_auth_protocol: &str,
+        x11_auth_cookie: &str,
+        x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.quirks.x11_asked.lock().unwrap().push(X11Asked {
+            protocol: x11_auth_protocol.into(),
+            cookie: x11_auth_cookie.into(),
+            screen: x11_screen_number,
+        });
+        let answer = *self.quirks.x11_answer.lock().unwrap();
+        match answer {
+            X11Answer::Yes => session.channel_success(channel)?,
+            X11Answer::No => session.channel_failure(channel)?,
+            X11Answer::Nothing => {}
+        }
+        Ok(())
+    }
+
     async fn pty_request(
         &mut self,
         channel: ChannelId,
@@ -3633,6 +3699,11 @@ pub async fn next_state(events: &mut SessionEvents) -> SessionState {
                 Some(SessionEvent::Waiting(_)) => {}
                 // The connections it shares: `shared_jumps.rs` reads them.
                 Some(SessionEvent::SharedJumps(_)) => {}
+                // X11 forwarding on or off: `x11_forwarding.rs` reads it.
+                Some(SessionEvent::X11(_)) => {}
+                Some(SessionEvent::X11Forwarding(question)) => {
+                    panic!("expected a state change, got the X11 question {question:?}")
+                }
                 Some(SessionEvent::LogFailed(failure)) => {
                     panic!("expected a state change, got the log failure {failure:?}")
                 }

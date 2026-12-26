@@ -22,7 +22,7 @@ use enodix_core::session::{
     AgentApprovals, AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion,
     Keepalive, OpenOptions, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize,
-    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+    X11Approvals, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
 };
 use enodix_core::steps::{Permission, RunEnd, RunEvent, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
@@ -714,6 +714,7 @@ async fn an_approved_text_is_typed_without_asking_again_and_a_changed_one_asks()
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept.take_back_all().taken, 1);

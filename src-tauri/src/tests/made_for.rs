@@ -22,7 +22,7 @@ use super::workspace_lock::shell_sources;
 
 /// The types of what is not said by the interface, or cannot name anything
 /// of a workspace: numbers the app itself gave out, answers and sizes.
-const NAMES_NOTHING: [&str; 27] = [
+const NAMES_NOTHING: [&str; 28] = [
     "State",
     "AppHandle",
     "WebviewWindow",
@@ -45,6 +45,7 @@ const NAMES_NOTHING: [&str; 27] = [
     "InputOrigin",
     "HostKeyDecision",
     "AgentForwardingDecision",
+    "X11Decision",
     "RemoteForwardDecision",
     "LoginBackupDecision",
     "BreakApproval",

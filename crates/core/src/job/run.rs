@@ -31,7 +31,7 @@ use crate::session::{
     AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
     JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions,
     RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshTarget, TerminalSize,
+    SessionTarget, SshTarget, TerminalSize, X11Decision,
 };
 use crate::steps::JobRun;
 use crate::workspace::HostId;
@@ -2055,6 +2055,7 @@ impl HostRunner {
             // text (#111): only a terminal the user works in does.
             let target = SessionTarget::Ssh(SshTarget {
                 agent_forwarding: false,
+                x11_forwarding: None,
                 anti_idle: None,
                 ..target.clone()
             });
@@ -2208,6 +2209,11 @@ impl HostRunner {
                         .manager
                         .decide_agent_forwarding(id, AgentForwardingDecision::WithoutForwarding);
                 }
+                Some(SessionEvent::X11Forwarding(_)) => {
+                    let _ = self
+                        .manager
+                        .decide_x11_forwarding(id, X11Decision::WithoutForwarding);
+                }
                 // Nor does it open remote forwards (it opens no forwards).
                 Some(SessionEvent::RemoteForward(_)) => {
                     let _ = self
@@ -2225,7 +2231,8 @@ impl HostRunner {
                     | SessionEvent::ZmodemOffer(_)
                     | SessionEvent::ZmodemOfferClosed
                     | SessionEvent::LoginAnswered(_)
-                    | SessionEvent::SharedJumps(_),
+                    | SessionEvent::SharedJumps(_)
+                    | SessionEvent::X11(_),
                 ) => {}
                 Some(SessionEvent::Waiting(what)) => self.waits_for(what),
                 None => {

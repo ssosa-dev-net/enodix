@@ -29,6 +29,7 @@ use enodix_core::job::{
 use enodix_core::session::{
     AgentApprovals, CloseReason, HostWay, OpenError, OpenOptions, RemoteForwardApprovals,
     SessionEvent, SessionEvents, SessionId, SessionManager, SessionState, TerminalSize,
+    X11Approvals,
 };
 use enodix_core::tunnel::{self, TunnelOptions, TunnelState, Tunnels};
 use enodix_core::workspace::HostId;
@@ -642,6 +643,7 @@ async fn a_job_asks_the_manager_for_nothing_once_its_definition_is_taken_back() 
     let kept = KeptApprovals::new(
         &options.approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     let taking_back = async {
@@ -700,6 +702,7 @@ async fn a_job_sends_nothing_by_a_definition_taken_back_while_the_manager_is_ask
         let kept = KeptApprovals::new(
             &options.approvals,
             &AgentApprovals::in_memory(),
+            &X11Approvals::in_memory(),
             &RemoteForwardApprovals::in_memory(),
         );
         let taking_back = async {
@@ -752,6 +755,7 @@ async fn a_backup_on_login_taken_back_while_the_manager_is_asked_sends_nothing()
     let kept = KeptApprovals::new(
         gate.approvals(),
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     let options = OpenOptions {

@@ -21,7 +21,7 @@ use enodix_core::job::{
 };
 use enodix_core::session::{
     AgentApprovals, OutputOptions, RemoteForwardApprovals, SerialParameters, SerialTarget,
-    SessionManager, SessionState, SessionTarget,
+    SessionManager, SessionState, SessionTarget, X11Approvals,
 };
 use enodix_core::workspace::{HostId, Protocol};
 use support::console::{TestConsole, CLOCK, CONSOLE_CONFIG, ENABLE_SECRET, LOGGED_OUT};
@@ -209,6 +209,7 @@ async fn a_definition_taken_back_sends_nothing_more_to_a_console() {
         let kept = KeptApprovals::new(
             &options.approvals,
             &AgentApprovals::in_memory(),
+            &X11Approvals::in_memory(),
             &RemoteForwardApprovals::in_memory(),
         );
         let job = job::start(&serial_manager(&ports), plan, options).unwrap();
