@@ -183,11 +183,7 @@ impl Display {
         let mut text = Zeroizing::new(Vec::new());
         let file = std::fs::File::open(file).ok()?;
         io::Read::read_to_end(&mut io::Read::take(file, MAX_AUTHORITY_BYTES), &mut text).ok()?;
-        find_cookie(
-            &text,
-            &self.number,
-            crate::logging::system_computer().as_deref(),
-        )
+        find_cookie(&text, &self.number, &crate::logging::system_computers())
     }
 
     async fn connect(&self) -> Result<Box<dyn Stream>, Problem> {
@@ -449,13 +445,13 @@ pub(super) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// The cookie the authority file `text` has for the display `number` of
-/// this computer, called `computer`: entries of an address family, an
+/// this computer, called one of `computers`: entries of an address family, an
 /// address, a display number, a protocol and its data, each of these a
 /// length of two bytes and as many bytes.
 pub(crate) fn find_cookie(
     text: &[u8],
     number: &str,
-    computer: Option<&str>,
+    computers: &[String],
 ) -> Option<Zeroizing<Vec<u8>>> {
     /// Of a computer by its name, over its own sockets.
     const LOCAL: [u8; 2] = [1, 0];
@@ -478,7 +474,10 @@ pub(crate) fn find_cookie(
         let data = part(&mut rest)?;
         let here = match *family {
             WILD => true,
-            LOCAL => computer.is_some_and(|name| name.as_bytes() == address),
+            LOCAL => computers.iter().any(|name| {
+                let name = name.as_bytes();
+                name == address || cfg!(windows) && name.eq_ignore_ascii_case(address)
+            }),
             IPV4 => address == Ipv4Addr::LOCALHOST.octets(),
             IPV6 => address == Ipv6Addr::LOCALHOST.octets(),
             _ => false,
@@ -514,12 +513,26 @@ mod tests {
         file.extend(entry([1, 0], [b"here", b"0", name, &cookie(4)]));
         file.extend(entry([0xff, 0xff], [b"", b"", name, &cookie(5)]));
 
-        let found = |number, computer| find_cookie(&file, number, computer).map(|found| found[0]);
-        assert_eq!(found("0", Some("here")), Some(4));
-        assert_eq!(found("1", Some("here")), Some(2));
-        assert_eq!(found("0", None), Some(5));
+        let here = ["other".to_owned(), "here".to_owned()];
+        let found = |number, computers| find_cookie(&file, number, computers).map(|it| it[0]);
+        assert_eq!(found("0", &here[..]), Some(4));
+        assert_eq!(found("1", &here[..]), Some(2));
+        assert_eq!(found("0", &[]), Some(5));
+        let upper = find_cookie(&file, "1", &["HERE".to_owned()]).map(|it| it[0]);
+        assert_eq!(upper, Some(if cfg!(windows) { 2 } else { 5 }));
         for cut in 0..file.len() {
-            let _ = find_cookie(&file[..cut], "0", Some("here"));
+            let _ = find_cookie(&file[..cut], "0", &here);
+        }
+        // Any bytes at all come through: another program writes the file.
+        for _ in 0..20_000 {
+            let mut bytes = file.clone();
+            let mut at = [0; 8];
+            getrandom::fill(&mut at).unwrap();
+            for pair in at.chunks(2) {
+                let place = usize::from(pair[0]) % bytes.len();
+                bytes[place] = pair[1];
+            }
+            let _ = find_cookie(&bytes, "0", &here);
         }
     }
 

@@ -1626,8 +1626,9 @@ holds:
   display that another `ssh` forwards, is refused. On Linux the X server's
   socket has to belong to you or to root.
 - **It can be ended.** **Stop** in the session's header, 32 programs per session,
-  and an end by itself when the X server stops answering for ten seconds,
-  as when a program holds it.
+  and it stops by itself when the X server does not answer for ten seconds,
+  or is slow again and again, as when a program holds it. Stopped holds for
+  the tab: a device that drops the connection gets nothing by the reconnect.
 
 What it does not cover: on Windows any user of the same computer can reach an
 X server listening on `127.0.0.1`, or start one there first; the app cannot

@@ -69,16 +69,31 @@ test("the marker is there while the session forwards, and stops it", async () =>
   const shell = fakeShell();
   let kind: X11Kind | null = "full";
   shell.answer("session_x11", () => kind);
+  let refused = true;
   shell.answer("session_x11_stop", () => {
+    if (refused) throw new Error("no such session");
     kind = null;
   });
-  shown = mount(X11Marker, { target: document.body, props: { sessionId: 7 } });
+  const onstopped = vi.fn();
+  shown = mount(X11Marker, {
+    target: document.body,
+    props: { sessionId: 7, onstopped },
+  });
   await settle();
   flushSync();
   expect(find("[data-x11-forwarded]")!.dataset.x11Forwarded).toBe("full");
 
+  // A stop that failed is said, not only in a tooltip.
   find("[data-x11-stop]")!.click();
   await settle();
+  flushSync();
+  expect(find("[role=alert]")!.textContent).toContain("no such session");
+  expect(onstopped).not.toHaveBeenCalled();
+
+  refused = false;
+  find("[data-x11-stop]")!.click();
+  await settle();
+  expect(onstopped).toHaveBeenCalledOnce();
   expect(shell.called("session_x11_stop")[0].args).toEqual({ id: 7 });
   await shell.emit("x11-changed", null);
   await settle();

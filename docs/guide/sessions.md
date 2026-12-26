@@ -2151,19 +2151,21 @@ The setting only asks. A terminal session to a host with it asks you first,
 in its pane, before it logs in:
 
 - **Connect without windows** (the default; Escape answers it too).
-- **Allow for this session**: this tab, its reconnects and its duplicates.
+- **Allow for this session**: this tab and its reconnects, and for `limited`
+  its duplicates.
 - **Always allow for this host**, for `limited` only: kept in the app's data
   folder (`x11_forwarding.json`), never in the workspace, for the same host,
   address, port, workspace and folder as
   [agent forwarding](#agent-forwarding) keeps it. Preferences lists it and
   [takes it back](#taking-an-approval-back).
 
-`full` asks in every tab.
+`full` asks in every tab, a duplicate too.
 
 While it is on, the session's header shows **X11** or **X11 full**.
-**Stop** beside it closes the windows at once, and no more open until the
-session connects again. If the X server stops answering for ten seconds,
-because a program holds it or it hangs, enodix ends the forwarding by itself.
+**Stop** beside it closes the windows at once, and no more open in
+this tab, also after a reconnect; a new tab asks again. If the X server stops answering for ten
+seconds, or is slow three times in a row, because a program holds it or it
+hangs, enodix stops the forwarding by itself, in the same way.
 
 Only the device itself gets it, never a jump host, and only terminal
 sessions: jobs, file connections, scripts and quick connections do not.

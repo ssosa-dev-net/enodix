@@ -188,7 +188,7 @@ fn system_user() -> Option<String> {
 
 /// The computer's host name.
 #[cfg(unix)]
-pub(crate) fn system_computer() -> Option<String> {
+fn system_computer() -> Option<String> {
     let mut buffer = vec![0u8; 256];
     // SAFETY: the buffer holds `buffer.len()` bytes.
     if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
@@ -283,12 +283,31 @@ pub(crate) fn system_user() -> Option<String> {
 
 /// The computer's NetBIOS name (what `COMPUTERNAME` usually holds).
 #[cfg(windows)]
-pub(crate) fn system_computer() -> Option<String> {
-    use windows_sys::Win32::System::SystemInformation::{ComputerNameNetBIOS, GetComputerNameExW};
+fn system_computer() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::ComputerNameNetBIOS;
+    computer_name(ComputerNameNetBIOS)
+}
+
+/// The names this computer goes by: on Windows its short one, and the one
+/// it has in the network, which may be longer.
+pub(crate) fn system_computers() -> Vec<String> {
+    #[cfg(windows)]
+    let other =
+        computer_name(windows_sys::Win32::System::SystemInformation::ComputerNameDnsHostname);
+    #[cfg(not(windows))]
+    let other = None;
+    system_computer().into_iter().chain(other).collect()
+}
+
+#[cfg(windows)]
+fn computer_name(
+    which: windows_sys::Win32::System::SystemInformation::COMPUTER_NAME_FORMAT,
+) -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetComputerNameExW;
     let mut buffer = vec![0u16; 256];
     let mut length = buffer.len() as u32;
     // SAFETY: the buffer holds `length` characters.
-    if unsafe { GetComputerNameExW(ComputerNameNetBIOS, buffer.as_mut_ptr(), &mut length) } == 0 {
+    if unsafe { GetComputerNameExW(which, buffer.as_mut_ptr(), &mut length) } == 0 {
         return None;
     }
     Some(String::from_utf16_lossy(&buffer[..length as usize]))
@@ -300,7 +319,7 @@ fn system_user() -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn system_computer() -> Option<String> {
+fn system_computer() -> Option<String> {
     None
 }
 

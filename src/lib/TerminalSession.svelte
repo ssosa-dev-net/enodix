@@ -3068,7 +3068,7 @@
       </span>
     {/if}
     {#if session && status.state === "connected"}
-      <X11Marker sessionId={session.id} />
+      <X11Marker sessionId={session.id} onstopped={() => xterm?.focus()} />
     {/if}
     {#if loginAnswered && status.state === "connected"}
       <span

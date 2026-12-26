@@ -2106,6 +2106,8 @@ struct Entry {
     /// The tab's answer about X11, and what its connection carries X11 with.
     x11_answer: Arc<Mutex<Option<x11::TabAnswer>>>,
     x11_live: Arc<Mutex<Option<Arc<x11::Access>>>>,
+    /// X11 was stopped in this tab: its reconnects forward none.
+    x11_stopped: Arc<AtomicBool>,
     /// What the tab answered about its remote forwards, for its
     /// reconnects (#126).
     remote_answers: remote_approval::TabAnswers,
@@ -2657,6 +2659,7 @@ impl SessionManager {
                 agent_live: Arc::new(AtomicBool::new(false)),
                 x11_answer: Arc::new(Mutex::new(x11_answer)),
                 x11_live: Arc::default(),
+                x11_stopped: Arc::default(),
                 remote_answers: remote_approval::TabAnswers::default(),
                 proxy_answers: proxy_command::TabAnswers::default(),
                 anti_idle_answers: anti_idle::TabAnswers::default(),
@@ -2836,7 +2839,7 @@ impl SessionManager {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
             // It follows the answer the tab it copies gave about forwarding
-            // the agent, and about X11.
+            // the agent, and about limited X11, unless that was stopped.
             let copied = Copied {
                 agent_answer: entry
                     .agent_answer
@@ -2847,7 +2850,10 @@ impl SessionManager {
                     .x11_answer
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
+                    .clone()
+                    .filter(|answer| {
+                        answer.is_for_duplicates() && !entry.x11_stopped.load(Ordering::Acquire)
+                    }),
             };
             // A duplicate forwards nothing: the session it copies does.
             let options = OpenOptions {
@@ -3211,29 +3217,32 @@ impl SessionManager {
             _ => None,
         };
         let x11_leave = match (&entry.target, &entry.origin, x11_wanted) {
-            (SessionTarget::Ssh(ssh), Some(origin), Some(kind)) => x11::Leave::Asked(x11::Gate {
-                key: AgentForwardingKey {
-                    workspace: origin.workspace_identity(),
-                    folder: crate::app_state::resolved_path(origin.workspace()),
-                    host: origin.host().to_string(),
-                    address: ssh.host.clone(),
-                    port: ssh.port,
-                },
-                question: X11Question {
-                    id: QuestionId::default(),
-                    name: origin.name().to_owned(),
-                    host: ssh.host.clone(),
-                    port: ssh.port,
-                    kind,
-                },
-                approvals: self.inner.x11_approvals.clone(),
-                answer: entry.x11_answer.clone(),
-            }),
+            (SessionTarget::Ssh(ssh), Some(origin), Some(kind)) => {
+                x11::Leave::Asked(Box::new(x11::Gate {
+                    key: AgentForwardingKey {
+                        workspace: origin.workspace_identity(),
+                        folder: crate::app_state::resolved_path(origin.workspace()),
+                        host: origin.host().to_string(),
+                        address: ssh.host.clone(),
+                        port: ssh.port,
+                    },
+                    question: X11Question {
+                        id: QuestionId::default(),
+                        name: origin.name().to_owned(),
+                        host: ssh.host.clone(),
+                        port: ssh.port,
+                        kind,
+                    },
+                    approvals: self.inner.x11_approvals.clone(),
+                    answer: entry.x11_answer.clone(),
+                }))
+            }
             (_, None, Some(_)) if entry.options.forward_x11_without_asking => x11::Leave::Given,
             _ => x11::Leave::No,
         };
         let x11_display = entry.options.x11_display.clone();
         let x11_live = entry.x11_live.clone();
+        let x11_stopped = entry.x11_stopped.clone();
         *x11_live.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let channel_x11 = entry.channel_agent;
         let multi_send = self.inner.multi_send.clone();
@@ -3350,11 +3359,13 @@ impl SessionManager {
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
                     let Some(x11) =
-                        x11::settle(x11_wanted, x11_leave, &x11_display, &mut link).await
+                        x11::settle(x11_wanted, x11_leave, &x11_display, &x11_stopped, &mut link)
+                            .await
                     else {
                         break 'ssh CloseReason::ClosedLocally;
                     };
                     *x11_live.lock().unwrap_or_else(PoisonError::into_inner) = x11.clone();
+                    let _ends = x11.clone().map(x11::Access::ends_with_session);
                     link.x11 = x11;
                     let Some(settled) = remote_approval::settle_all(
                         remote_gates,
@@ -3786,7 +3797,7 @@ impl SessionManager {
     }
 
     /// Stops the X11 forwarding of the session `id`: its programs' windows
-    /// close, and the device gets no more until the session connects again.
+    /// close, and the device gets no more in this tab, its reconnects too.
     pub fn stop_x11(&self, id: SessionId) -> Result<(), SessionError> {
         if let Some(x11) = self.x11_of(id)? {
             x11.stop();

@@ -27,7 +27,10 @@ use support::jobs::{folder, host, profile, run, snippet, Lab};
 use support::x_server::{
     asks_for_security, no_operation, setup, XClient, XServer, COOKIE_PROTOCOL,
 };
-use support::{next_state, output_ending_with, TestSshServer, X11Answer, PROMPT, USERNAME, WAIT};
+use support::{
+    next_state, output_ending_with, Misbehaviour, Stage, TestSshServer, X11Answer, PROMPT,
+    USERNAME, WAIT,
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -546,6 +549,48 @@ async fn a_device_that_passes_over_x11_gives_a_shell_all_the_same() {
     assert!(program(&server).await.is_err());
 }
 
+/// A no to X11, and a shell that takes longer than the second answer is
+/// waited for: a device that asks its login server first.
+#[tokio::test]
+async fn a_shell_that_starts_late_after_a_no_to_x11_starts() {
+    let (server, display) = (TestSshServer::start().await, XServer::start().await);
+    server.quirks().answer_x11(X11Answer::No);
+    server.quirks().misbehave_at(
+        Stage::ShellRequest,
+        Misbehaviour::Pause(Duration::from_secs(7)),
+    );
+    let manager = support::manager();
+
+    let (_id, _events, shown) = connected(
+        &manager,
+        server.target(),
+        X11Kind::Limited,
+        display.display(),
+    )
+    .await;
+
+    assert!(shown.contains("the device refused it"), "{shown}");
+}
+
+#[tokio::test]
+async fn a_short_connect_timeout_is_enough_for_a_device_that_passes_over_x11() {
+    let (server, display) = (TestSshServer::start().await, XServer::start().await);
+    server.quirks().answer_x11(X11Answer::Nothing);
+    let target = SshTarget {
+        connect_timeout: Duration::from_secs(4),
+        ..server.target()
+    };
+    let manager = support::manager();
+
+    let (_id, _events, shown) =
+        connected(&manager, target, X11Kind::Limited, display.display()).await;
+
+    assert!(
+        shown.contains("did not answer when asked for it"),
+        "{shown}"
+    );
+}
+
 #[tokio::test]
 async fn a_session_carries_only_so_many_programs() {
     let (server, display) = (TestSshServer::start().await, XServer::start().await);
@@ -603,6 +648,110 @@ async fn stopping_closes_the_windows_and_the_device_opens_no_more() {
     let copy = second_shell(&manager, id).await;
     assert_eq!(manager.x11_forwarded(copy).unwrap(), None);
     assert_eq!(server.quirks().x11_asked().len(), 1);
+
+    // Nor does a reconnect, which the device can bring about.
+    let mut events = reconnected(&manager, id, &mut events).await;
+    let shown = shown_until_prompt(&mut events).await;
+    assert!(shown.contains("it was stopped in this tab"), "{shown}");
+    assert_eq!(manager.x11_forwarded(id).unwrap(), None);
+    assert_eq!(server.quirks().x11_asked().len(), 1);
+}
+
+/// A device whose channels never have room for what they are sent.
+async fn full_device() -> TestSshServer {
+    TestSshServer::start_tuned(|config| config.window_size = 0).await
+}
+
+/// All the X11 connections a session may have, each showing `cookie`.
+async fn all_programs(server: &TestSshServer, cookie: &[u8]) -> Vec<ChannelStream<Msg>> {
+    let mut open = Vec::new();
+    for _ in 0..X11_CONNECTIONS_MAX {
+        let mut program = program(server).await.unwrap();
+        program
+            .write_all(&setup(COOKIE_PROTOCOL, cookie))
+            .await
+            .unwrap();
+        open.push(program);
+    }
+    open
+}
+
+#[tokio::test]
+async fn a_device_that_takes_nothing_keeps_no_place_after_its_session() {
+    let (server, display) = (full_device().await, XServer::start().await);
+    let honest = TestSshServer::start().await;
+    let manager = support::manager();
+    let mut held = Vec::new();
+    // Every place there is, over two sessions.
+    for shows_the_cookie in [false, true] {
+        let (id, mut events, _) =
+            connected(&manager, server.target(), X11Kind::Full, display.display()).await;
+        let cookie = if shows_the_cookie {
+            given(&server)
+        } else {
+            vec![7; 16]
+        };
+        held.push((all_programs(&server, &cookie).await, id));
+        if shows_the_cookie {
+            until("the X server to have let them in", || {
+                display.clients().len() > X11_CONNECTIONS_MAX
+            })
+            .await;
+        }
+        manager.close(id).unwrap();
+        while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
+    }
+
+    let (_id, _events, _) =
+        connected(&manager, honest.target(), X11Kind::Full, display.display()).await;
+    let open = all_programs(&honest, &given(&honest)).await;
+    assert_eq!(open.len(), X11_CONNECTIONS_MAX);
+}
+
+#[tokio::test]
+async fn a_device_that_takes_nothing_does_not_hold_a_place_for_long() {
+    let (server, display) = (full_device().await, XServer::start().await);
+    let manager = support::manager();
+    let (_id, _events, _) =
+        connected(&manager, server.target(), X11Kind::Full, display.display()).await;
+    let _held = all_programs(&server, &[7; 16]).await;
+
+    let again = async {
+        while program(&server).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    // It is given 10 seconds.
+    tokio::time::timeout(WAIT * 2, again)
+        .await
+        .expect("a place");
+}
+
+#[tokio::test]
+async fn a_program_that_holds_the_x_server_again_and_again_ends_the_forwarding() {
+    let (server, display) = (TestSshServer::start().await, XServer::start().await);
+    let manager = support::manager();
+    let (id, _events, _) =
+        connected(&manager, server.target(), X11Kind::Full, display.display()).await;
+    let mut program = program(&server).await.unwrap();
+    program
+        .write_all(&setup(COOKIE_PROTOCOL, &given(&server)))
+        .await
+        .unwrap();
+    assert!(let_in(&mut program).await);
+
+    let stopped = async {
+        while manager.x11_forwarded(id).unwrap().is_some() {
+            // Less than the 10 seconds after which one hold is enough.
+            display.hold(true);
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            display.hold(false);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+    tokio::time::timeout(WAIT * 5, stopped)
+        .await
+        .expect("stopped");
 }
 
 #[tokio::test]
@@ -859,6 +1008,30 @@ async fn full_is_asked_in_each_tab_even_after_always() {
     shown_until_prompt(&mut events).await;
     let (_, mut others) = open(&manager, &lab, &display);
     question(&mut others).await;
+    // A duplicate is one.
+    let (_, mut copy) = manager.duplicate(id, SIZE).unwrap();
+    question(&mut copy).await;
+}
+
+#[tokio::test]
+async fn a_duplicate_goes_by_the_answer_for_limited_until_it_is_stopped() {
+    let (server, display) = (TestSshServer::start().await, XServer::start().await);
+    let lab = lab_with(&server, "limited");
+    let manager = support::manager();
+    let (id, mut events) = open(&manager, &lab, &display);
+    question(&mut events).await;
+    manager
+        .decide_x11_forwarding(id, X11Decision::ForwardThisSession)
+        .unwrap();
+    shown_until_prompt(&mut events).await;
+
+    let (copy, mut copied) = manager.duplicate(id, SIZE).unwrap();
+    shown_until_prompt(&mut copied).await;
+    assert_eq!(manager.x11_forwarded(copy).unwrap(), Some(X11Kind::Limited));
+
+    manager.stop_x11(id).unwrap();
+    let (_, mut copied) = manager.duplicate(id, SIZE).unwrap();
+    question(&mut copied).await;
 }
 
 #[tokio::test]

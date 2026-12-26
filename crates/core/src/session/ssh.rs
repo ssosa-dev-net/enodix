@@ -800,6 +800,7 @@ pub(super) async fn run(
         Asks {
             agent: target.agent_forwarding,
             x11: x11.as_deref(),
+            timeout: target.connect_timeout,
         },
         target.anti_idle.as_ref(),
     )
@@ -1144,6 +1145,7 @@ async fn pump(
                 let asks = Asks {
                     agent: asks.agent && forwards.agent,
                     x11: forwards.x11.filter(|_| asks.x11),
+                    timeout: forwards.timeout,
                 };
                 opening = Some(Box::pin(async move {
                     let _ =
@@ -2768,6 +2770,7 @@ async fn open_shell(
             Asks {
                 agent: target.agent_forwarding,
                 x11: x11.as_deref(),
+                timeout: target.connect_timeout,
             },
             &progress,
         ),
@@ -3181,6 +3184,8 @@ struct Asks<'a> {
     agent: bool,
     /// To forward X11, with this.
     x11: Option<&'a x11::Access>,
+    /// How long the shell may take to start.
+    timeout: Duration,
 }
 
 /// Asks for a pty and a shell on `channel` and waits for the server to
@@ -3227,7 +3232,10 @@ async fn shell_on(
     loop {
         let message = match first {
             None => channel.wait().await,
-            Some((yes, by)) => match tokio::time::timeout_at(by, channel.wait()).await {
+            // Still only the no to X11, as far as can be told: the shell may
+            // take as long as any.
+            Some((_, None)) => channel.wait().await,
+            Some((yes, Some(by))) => match tokio::time::timeout_at(by, channel.wait()).await {
                 Ok(message) => message,
                 // One answer alone: the device passed over the X11 request,
                 // and it is about the shell.
@@ -3247,8 +3255,9 @@ async fn shell_on(
             Some(answer @ (ChannelMsg::Success | ChannelMsg::Failure))
                 if x11.is_some() && first.is_none() =>
             {
-                let by = tokio::time::Instant::now() + x11::SECOND_ANSWER_WITHIN;
-                first = Some((matches!(answer, ChannelMsg::Success), by));
+                let yes = matches!(answer, ChannelMsg::Success);
+                let wait = x11::SECOND_ANSWER_WITHIN.min(asks.timeout / 2);
+                first = Some((yes, yes.then(|| tokio::time::Instant::now() + wait)));
             }
             Some(ChannelMsg::Success) => {
                 if let (Some(access), Some((yes, _))) = (x11, first) {

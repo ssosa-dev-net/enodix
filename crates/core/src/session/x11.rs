@@ -21,6 +21,7 @@
 mod display;
 mod wire;
 
+use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -71,11 +72,21 @@ const DISPLAY_ASKED_EVERY: Duration = Duration::from_secs(3);
 /// The most of what a program sends that waits until its connection stands.
 const HELD_MAX: usize = 64 * 1024;
 
+/// How often in a row it may take longer than [`DISPLAY_IS_SLOW`] over that:
+/// a program may let go of it for a moment only.
+const SLOW_ANSWERS_MAX: usize = 3;
+const DISPLAY_IS_SLOW: Duration = Duration::from_secs(2);
+
+/// How long the device may take to make room for what a program is told
+/// before its connection stands.
+const DEVICE_TAKES_WITHIN: Duration = Duration::from_secs(10);
+
 /// How long the X server may take to end a connection its program ended.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
 /// How long the device's second answer is waited for once the first came:
-/// one is about X11, one about the shell.
+/// one is about X11, one about the shell. Not at all if the first was a no:
+/// a shell that starts late is worth more than an early end.
 pub(super) const SECOND_ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// What programs on the device may do to the X server.
@@ -173,12 +184,20 @@ impl X11Approvals {
 }
 
 /// What a tab answered, kept for its reconnects: the answer holds while the
-/// key and the kind stay the same.
+/// key and the kind stay the same, and until X11 is stopped in the tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TabAnswer {
     key: AgentForwardingKey,
     kind: X11Kind,
     forward: bool,
+}
+
+impl TabAnswer {
+    /// Whether a duplicate of the tab goes by it too: full X11 is asked
+    /// about in every tab.
+    pub(super) fn is_for_duplicates(&self) -> bool {
+        self.kind == X11Kind::Limited || !self.forward
+    }
 }
 
 /// What a session to a workspace host whose settings ask for X11 needs to
@@ -250,7 +269,7 @@ struct GivenOnce<'a> {
 /// Who says that a session may forward X11.
 pub(super) enum Leave {
     /// The user, asked if need be.
-    Asked(Gate),
+    Asked(Box<Gate>),
     /// The caller, who has the user's word
     /// ([`super::OpenOptions::forward_x11_without_asking`]).
     Given,
@@ -266,11 +285,17 @@ pub(super) async fn settle(
     kind: Option<X11Kind>,
     leave: Leave,
     which: &X11Display,
+    stopped: &Arc<AtomicBool>,
     link: &mut super::Link,
 ) -> Option<Option<Arc<Access>>> {
     let Some(kind) = kind.filter(|_| !matches!(leave, Leave::No)) else {
         return Some(None);
     };
+    // Whatever was allowed: the device can bring a reconnect about.
+    if stopped.load(Ordering::Acquire) {
+        link.say("X11 is not forwarded: it was stopped in this tab. A new tab asks again.");
+        return Some(None);
+    }
     if let Err(forbidden) = policy::in_force().x11_forwarding(kind) {
         link.say(&format!("X11 is not forwarded: {forbidden}"));
         return Some(None);
@@ -300,7 +325,7 @@ pub(super) async fn settle(
             return Some(None);
         }
     }
-    Some(Access::new(kind, display, link))
+    Some(Access::new(kind, display, stopped.clone(), link))
 }
 
 /// Whether a connection's X11 channels are taken.
@@ -329,6 +354,9 @@ pub(super) struct Access {
     /// What programs must show: the device knows it.
     cookie: [u8; COOKIE_BYTES],
     standing: watch::Sender<Standing>,
+    /// Kept with the tab: it was stopped there, so that a reconnect forwards
+    /// nothing.
+    stopped: Arc<AtomicBool>,
     /// The device said yes.
     granted: AtomicBool,
     places: Arc<Semaphore>,
@@ -343,7 +371,12 @@ pub(super) struct Access {
 }
 
 impl Access {
-    fn new(kind: X11Kind, display: Display, link: &super::Link) -> Option<Arc<Self>> {
+    fn new(
+        kind: X11Kind,
+        display: Display,
+        stopped: Arc<AtomicBool>,
+        link: &super::Link,
+    ) -> Option<Arc<Self>> {
         let mut cookie = [0; COOKIE_BYTES];
         getrandom::fill(&mut cookie).ok()?;
         Some(Arc::new(Self {
@@ -351,6 +384,7 @@ impl Access {
             display,
             cookie,
             standing: watch::Sender::new(Standing::NotAsked),
+            stopped,
             granted: AtomicBool::new(false),
             places: Arc::new(Semaphore::new(X11_CONNECTIONS_MAX)),
             unread: Arc::default(),
@@ -406,13 +440,25 @@ impl Access {
         });
     }
 
-    /// Ends the X11 connections and takes no more, for the rest of this
-    /// connection to the device.
+    /// Ends the X11 connections and takes no more, in this tab for good.
     pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
         let was_on = self.standing.send_replace(Standing::Off) == Standing::Asked;
         if was_on {
             self.report();
         }
+    }
+
+    /// The connection to the device is over, and so are its X11 connections:
+    /// one that waits for the device to take something would not notice.
+    pub(super) fn ends_with_session(self: Arc<Self>) -> impl Drop {
+        struct Ends(Arc<Access>);
+        impl Drop for Ends {
+            fn drop(&mut self) {
+                self.0.standing.send_replace(Standing::Off);
+            }
+        }
+        Ends(self)
     }
 
     /// Tells the owner whether X11 is forwarded now.
@@ -475,33 +521,15 @@ impl Access {
         let Ok(Some((setup, mut held))) = started else {
             return;
         };
-        let turn_away = async |reason: &str| {
-            let _ = to_device.data_bytes(setup.turned_away(reason)).await;
-            let _ = to_device.eof().await;
-        };
         if !setup.shows(&self.cookie) {
-            return turn_away("X11 forwarding: wrong cookie\n").await;
+            let answer = setup.turned_away("X11 forwarding: wrong cookie\n");
+            return turn_away(answer, &mut from_device, to_device).await;
         }
-        let opened = {
-            let opening = self.open(&setup);
-            tokio::pin!(opening);
-            // What the program sends now waits here: the X server is given
-            // nothing but the setup until the connection is what it must be.
-            loop {
-                tokio::select! {
-                    opened = &mut opening => break opened,
-                    message = from_device.wait() => match message {
-                        Some(ChannelMsg::Data { data }) => {
-                            held.extend_from_slice(&data);
-                            if held.len() > HELD_MAX {
-                                return;
-                            }
-                        }
-                        Some(ChannelMsg::Eof | ChannelMsg::Close) | None => return,
-                        Some(_) => {}
-                    }
-                }
-            }
+        // What the program sends now waits here: the X server is given
+        // nothing but the setup until the connection is what it must be.
+        let opening = self.open(&setup);
+        let Some(opened) = holding(&mut from_device, &mut held, opening).await else {
+            return;
         };
         let opened = match opened {
             Ok(opened) => opened,
@@ -509,12 +537,15 @@ impl Access {
                 if !self.told.swap(true, Ordering::AcqRel) {
                     self.tell(&format!("A program's X11 connection failed: {problem}"));
                 }
-                return turn_away("X11 forwarding: the display cannot be used\n").await;
+                let answer = setup.turned_away("X11 forwarding: the display cannot be used\n");
+                return turn_away(answer, &mut from_device, to_device).await;
             }
         };
-        if to_device.data_bytes(opened.answer).await.is_err() {
+        let answering =
+            tokio::time::timeout(DEVICE_TAKES_WITHIN, to_device.data_bytes(opened.answer));
+        let Some(Ok(Ok(()))) = holding(&mut from_device, &mut held, answering).await else {
             return;
-        }
+        };
         let unread = Unread::new(remote_unread(), self.unread.clone());
         move_bytes(opened.stream, held.into(), from_device, to_device, &unread).await;
         drop(opened.keeper);
@@ -587,22 +618,29 @@ impl Keeper {
 /// Asks the X server something every [`DISPLAY_ASKED_EVERY`] while the
 /// session has X11 connections. A program may hold the X server, untrusted
 /// or not, and on an X11 desktop that stops every window, this app's too: so
-/// one that does not answer in time ends the session's X11 connections.
+/// one that does not answer in time ends the session's X11 connections, as
+/// does one that is slow again and again.
 async fn watch_display(keeper: Weak<Keeper>, access: Weak<Access>) {
+    let mut slow = 0;
     loop {
         tokio::time::sleep(DISPLAY_ASKED_EVERY).await;
         let Some(keeper) = keeper.upgrade() else {
             return;
         };
+        let since = tokio::time::Instant::now();
         let asked = tokio::time::timeout(DISPLAY_ANSWERS_WITHIN, async {
             keeper.control().await?.answers().await
         })
         .await;
+        slow = if since.elapsed() > DISPLAY_IS_SLOW {
+            slow + 1
+        } else {
+            0
+        };
         match asked {
-            Ok(Ok(())) => {}
-            // It ended, and the connections with it.
-            Ok(Err(_)) => {}
-            Err(_) => {
+            // An error: it ended, and the connections with it.
+            Ok(_) if slow < SLOW_ANSWERS_MAX => {}
+            _ => {
                 if let Some(access) = access.upgrade() {
                     access.stop();
                     access.tell(&format!(
@@ -614,6 +652,45 @@ async fn watch_display(keeper: Weak<Keeper>, access: Weak<Access>) {
             }
         }
     }
+}
+
+/// Waits for `what` while what the program sends goes to `held`: a channel
+/// left unread would stop the terminal too. `None`: the program ended its
+/// connection, or sent too much.
+async fn holding<T>(
+    from_device: &mut ChannelReadHalf,
+    held: &mut Vec<u8>,
+    what: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(what);
+    loop {
+        tokio::select! {
+            done = &mut what => return Some(done),
+            message = from_device.wait() => match message? {
+                ChannelMsg::Data { data } => {
+                    held.extend_from_slice(&data);
+                    if held.len() > HELD_MAX {
+                        return None;
+                    }
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => return None,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Tells a program with `answer` that it gets no connection.
+async fn turn_away(
+    answer: Vec<u8>,
+    from_device: &mut ChannelReadHalf,
+    to_device: &ChannelWriteHalf<Msg>,
+) {
+    let telling = tokio::time::timeout(DEVICE_TAKES_WITHIN, async {
+        let _ = to_device.data_bytes(answer).await;
+        let _ = to_device.eof().await;
+    });
+    holding(from_device, &mut Vec::new(), telling).await;
 }
 
 /// Reads until the program's setup is whole; gives it, and what came after

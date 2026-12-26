@@ -7,9 +7,11 @@
   interface Props {
     /** A connected session. */
     sessionId: number;
+    /** It is stopped, and the button that had the focus goes. */
+    onstopped?: () => void;
   }
 
-  let { sessionId }: Props = $props();
+  let { sessionId, onstopped }: Props = $props();
 
   let kind = $state<X11Kind | null>(null);
   let error = $state<string | null>(null);
@@ -41,16 +43,16 @@
     error = null;
     try {
       await stopX11(sessionId);
+      onstopped?.();
     } catch (reason) {
       error = `Cannot stop it: ${reason}`;
     }
   }
 
   const title = $derived(
-    (kind === "full"
+    kind === "full"
       ? "Programs on this device can show windows here and have full access to your X display: they can watch it and type into its windows"
-      : "Programs on this device can show windows here, limited: they can read what you copy and take over the keyboard, but not see into your other windows") +
-      (error ? `\n${error}` : ""),
+      : "Programs on this device can show windows here, limited: they can read what you copy and take over the keyboard, but not see into your other windows",
   );
 </script>
 
@@ -64,9 +66,11 @@
     {kind === "full" ? "X11 full" : "X11"}
     <button
       data-x11-stop
-      title="Close the windows of this device's programs and show no more until the session connects again"
+      title="Close the windows of this device's programs and show no more in this tab"
+      aria-label="Stop X11 forwarding"
       onclick={stop}>Stop</button
     >
+    {#if error}<span role="alert">{error}</span>{/if}
   </span>
 {/if}
 

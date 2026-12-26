@@ -114,7 +114,7 @@ use settings::{
     LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY,
     LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL,
     PROXY, PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE,
-    VERIFY_UPLOADS, WEB_LINKS,
+    VERIFY_UPLOADS, WEB_LINKS, X11_FORWARDING,
 };
 pub use settings::{
     checked_forwards, BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings,
@@ -152,7 +152,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 59] = [
+pub const HOST_KEY_ORDER: [&str; 60] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -164,6 +164,7 @@ pub const HOST_KEY_ORDER: [&str; 59] = [
     PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    X11_FORWARDING,
     ANSWER_LOGIN,
     ENTER_ENABLE,
     CONNECT_TIMEOUT,
@@ -215,7 +216,7 @@ pub const HOST_KEY_ORDER: [&str; 59] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 47] = [
+pub const FOLDER_KEY_ORDER: [&str; 48] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -228,6 +229,7 @@ pub const FOLDER_KEY_ORDER: [&str; 47] = [
     PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    X11_FORWARDING,
     ANSWER_LOGIN,
     ENTER_ENABLE,
     CONNECT_TIMEOUT,
