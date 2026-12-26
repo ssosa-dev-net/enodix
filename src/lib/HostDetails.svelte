@@ -10,8 +10,10 @@
   import FolderOpen from "@lucide/svelte/icons/folder-open";
   import Logs from "@lucide/svelte/icons/logs";
   import Play from "@lucide/svelte/icons/play";
+  import Radar from "@lucide/svelte/icons/radar";
   import RotateCcwClock from "@lucide/svelte/icons/rotate-ccw-clock";
   import Network from "@lucide/svelte/icons/network";
+  import Route from "@lucide/svelte/icons/route";
   import ScanSearch from "@lucide/svelte/icons/scan-search";
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import Trash from "@lucide/svelte/icons/trash";
@@ -21,6 +23,7 @@
   import RoleIcon from "./RoleIcon.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
+  import { openTool } from "./probes.svelte";
   import { ENVIRONMENT_NAMES } from "./paste";
   import { proxyOf } from "./proxy";
   import { EDIT_HOST_SHORTCUT, openHostEditor } from "./views";
@@ -141,6 +144,20 @@
           },
         ]
       : []),
+    {
+      label: "Ping",
+      icon: Radar,
+      title: "Ping this host's address from this computer, in a tab",
+      attributes: { "data-open-ping": "" },
+      run: () => openTool("ping", host.id),
+    },
+    {
+      label: "Traceroute",
+      icon: Route,
+      title: "Trace the way from this computer to this host's address",
+      attributes: { "data-open-trace": "" },
+      run: () => openTool("trace", host.id),
+    },
     {
       label: "Session logs",
       icon: Logs,

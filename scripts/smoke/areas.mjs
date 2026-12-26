@@ -53,6 +53,7 @@ import {
 import { restart } from "./restart.mjs";
 import { screensOf080 } from "./screens-of-080.mjs";
 import { ftpServer, sftpServer, tftpServer } from "./servers.mjs";
+import { networkTools } from "./tools.mjs";
 import {
   closingSessionWindows,
   crashedSessionWindow,
@@ -277,6 +278,7 @@ export const AREAS = [
   { name: "tftpServer", group: "jobs", start: "session", run: tftpServer },
   { name: "sftpServer", group: "jobs", start: "session", run: sftpServer },
   { name: "ftpServer", group: "jobs", start: "session", run: ftpServer },
+  { name: "networkTools", group: "jobs", start: "session", run: networkTools },
   {
     name: "secureCrtImport",
     group: "jobs",

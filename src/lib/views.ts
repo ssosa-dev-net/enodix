@@ -86,6 +86,12 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
     title: (host) => `Forwards ${hostName(host)}`,
     icon: ArrowRightLeft,
   },
+  /** Ping, traceroute and the calculators (#685; subject: the host they are
+   * for, null for none; one per host, main window only). */
+  tools: {
+    title: (host) => (host ? `Tools ${hostName(host)}` : "Network tools"),
+    icon: Network,
+  },
   /** The host editor (#10): subject null follows the selected host;
    * a host's id keeps the tab on that host (pinned). */
   host: {

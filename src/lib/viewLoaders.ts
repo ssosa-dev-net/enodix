@@ -7,6 +7,7 @@ export const loadRunView = () => import("./RunView.svelte");
 export const loadConfigHistory = () => import("./ConfigHistory.svelte");
 export const loadFilesTab = () => import("./FilesTab.svelte");
 export const loadForwardsTab = () => import("./ForwardsTab.svelte");
+export const loadNetworkTools = () => import("./NetworkTools.svelte");
 export const loadCsvImport = () => import("./CsvImport.svelte");
 export const loadNornirImport = () => import("./NornirImport.svelte");
 export const loadSshConfigImport = () => import("./SshConfigImport.svelte");
