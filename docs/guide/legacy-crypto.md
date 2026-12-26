@@ -91,9 +91,10 @@ change, and **Fill in from devices** does the same for the drivers that go
 through Netmiko (Cisco IOS, NX-OS over SSH, and Arista EOS). Another script asks for it
 ([Devices that need outdated algorithms](../../python/README.md#devices-that-need-outdated-algorithms)).
 
-It needs what a job needs: a saved login that asks no question, and a host key
-you trusted once in enodix. Without them the host is left as it was, and the
-script's output says why. What enodix checks, and who can use the connection, is in
+It needs what a job needs: a saved login, and a host key you trusted once in
+enodix. Without them the host is left as it was, and the script's output says
+why. A device that asks a question at login, such as a one-time code, refuses the
+script's login. What enodix checks, and who can use the connection, is in
 [Security and trust](../trust.md#tunnels-that-log-in-to-the-device).
 
 The connection from enodix to the device uses the outdated algorithms, with all

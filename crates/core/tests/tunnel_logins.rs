@@ -612,6 +612,83 @@ async fn paste_and_read(channel: Channel<client::Msg>) {
     typing.await.unwrap();
 }
 
+/// A way to `port` that takes 32 KiB every 20 ms from it, and holds little.
+async fn slowly(port: u16) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let here = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (script, _) = listener.accept().await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(32 * 1024).unwrap();
+        let tunnel = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+        let (mut from_script, mut to_script) = script.into_split();
+        let (mut from_tunnel, mut to_tunnel) = tunnel.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_script, &mut to_tunnel).await });
+        let mut buffer = vec![0; 32 * 1024];
+        while let Ok(read @ 1..) = from_tunnel.read(&mut buffer).await {
+            to_script.write_all(&buffer[..read]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    here
+}
+
+/// The device ends its connection as soon as it has said all: a script that
+/// is far behind still gets the whole of it.
+#[tokio::test]
+async fn a_slow_script_gets_all_that_a_device_said_before_it_left() {
+    let (_router, _world, open) = one_device().await;
+    let mut door = open.door("r1.yaml");
+    door.port = slowly(door.port).await;
+    let (_handle, mut channel) = door.shell().await;
+    type_line(&channel, "burst 200000 bye").await;
+    let (mut read, mut status) = (Vec::new(), None);
+    while let Some(message) = tokio::time::timeout(SOON, channel.wait()).await.unwrap() {
+        match message {
+            ChannelMsg::Data { data } => read.extend_from_slice(&data),
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            _ => {}
+        }
+    }
+    let said = String::from_utf8(read).unwrap();
+    assert!(said.trim_end().ends_with("line 200000"), "{}", said.len());
+    assert_eq!(status, Some(0));
+    assert_eq!(open.failures(), Vec::<String>::new());
+}
+
+/// The script goes as soon as it has typed its last command, though the
+/// device is slow to take it: the device gets it.
+#[tokio::test]
+async fn the_last_command_of_a_script_that_leaves_arrives() {
+    let router = TestSshServer::start_small_device("r1", old_device(), 4096).await;
+    let world = World::new(&[("r1.yaml", host(&router, LEGACY))]);
+    let open = world.open(&["r1.yaml"]).await;
+    let door = open.door("r1.yaml");
+    router.quirks().read_input_slowly(Duration::from_millis(20));
+    let handle = door.log_in().await;
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_shell(false).await.unwrap();
+    // More than the device takes at once, so that some still waits here.
+    type_line(&channel, "hang").await;
+    channel.data_bytes(vec![b'x'; 100_000]).await.unwrap();
+    channel.data_bytes(vec![0x03]).await.unwrap();
+    type_line(&channel, "configure ip domain-lookup").await;
+    channel.close().await.unwrap();
+    drop(channel);
+    let by = russh::Disconnect::ByApplication;
+    handle.disconnect(by, "", "").await.unwrap();
+    drop(handle);
+    soon(|| router.connections_alive() == 0).await;
+
+    let (_handle, mut channel) = door.shell().await;
+    type_line(&channel, "terminal length 0").await;
+    until(&mut channel, "r1# ").await;
+    type_line(&channel, "show running-config").await;
+    let shown = until(&mut channel, "r1# ").await;
+    assert!(shown.contains("ip domain-lookup"), "{shown}");
+}
+
 /// A lot both ways at once: neither side's connection waits for the other's.
 #[tokio::test]
 async fn a_long_paste_while_the_device_prints() {

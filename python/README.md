@@ -428,7 +428,9 @@ scrapli and NAPALM's Netmiko drivers (`ios`, `nxos_ssh`) lead there, with that
 login and its host key checked. `enodix.legacy_login` in the host data is true
 for those hosts. `hostname` and `port` stay the device's own where the app
 reaches it directly; behind a jump host or proxy they are the tunnel's, as for
-any such host. `legacy_login: False` in the plugin's options turns it off. Turn it off if such a
+any such host. **A task that connects to such a host by itself**, with another
+library and the login of `enodix.credentials`, is refused at the tunnel, which
+takes only its own login: turn `legacy_login` off for it. `legacy_login: False` in the plugin's options turns it off. Turn it off if such a
 host also speaks modern SSH and the script should connect to it by itself, say.
 
 **Without Nornir**, ask for it, and connect with the login it gives:
@@ -452,10 +454,12 @@ to the device itself, with the device's login.
 
 Good to know:
 
-- Where enodix cannot log in (no stored login, one that asks a question such as a
-  one-time code, no trusted host key), the host is left as it would be without,
+- Where enodix cannot log in (no stored login, no trusted host key), the host is left as it would be without,
   and `enodix.legacy_login_error` and a warning say why. Without Nornir,
-  `Tunnels.legacy_login_errors` does.
+  `Tunnels.legacy_login_errors` does. So it is for some of them when there are
+  more than the system gives a program sockets for (often about 1000).
+- If the device asks a question at login, such as a one-time code, that shows only
+  when the script connects: the login is refused, and a warning says why.
 - Each connection of the script is one login to the device. If the device refuses
   the login, the library reports a failed authentication, and enodix does not
   try that host again in this run. If it cannot be reached or shows another host

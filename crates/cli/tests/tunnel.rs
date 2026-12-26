@@ -811,6 +811,60 @@ fn a_device_with_legacy_crypto_on_is_logged_in_to() {
     tunnel.end();
 }
 
+/// More devices than there are sockets for: those behind a jump host, which
+/// have no other way, get their tunnel, and the rest is left to the script.
+#[cfg(unix)]
+#[test]
+fn more_devices_than_sockets_leaves_some_as_they_were() {
+    let device = JumpHost::start();
+    let lab = format!("port: {}\ncredential_profile: lab\n", device.port);
+    let old = format!("address: 127.0.0.1\nlegacy_crypto: true\n{lab}");
+    let mut files: Vec<(String, String)> = (0..150)
+        .map(|n| (format!("old{n:03}.yaml"), old.clone()))
+        .collect();
+    files.push(("bastion.yaml".into(), format!("address: 127.0.0.1\n{lab}")));
+    files.push((
+        "z.yaml".into(),
+        format!("address: 127.0.0.1\njump_host: bastion.yaml\n{lab}"),
+    ));
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.clone()))
+        .collect();
+    let setup = Setup::new(&files);
+    setup.trust(&[device.port]);
+    let _app = setup.serve();
+    let mut child = Command::new("sh")
+        .args(["-c", "ulimit -n 120; exec \"$@\"", "sh", BINARY])
+        .args(["--test-run", "tunnel", setup.ws(), "--legacy-login"])
+        .env("ENODIX_DATA_DIR", &setup.data)
+        .env("ENODIX_KEYCHAIN_PREFIX", "enodix-test-tunnel-never-used")
+        .env_remove("ENODIX_JOB_TARGETS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut line).unwrap();
+    assert!(!line.is_empty(), "{}", rest(&mut child));
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    let entries = answer["tunnels"].as_array().unwrap();
+    assert_eq!(entries.len(), 151);
+    assert_eq!(entries[150]["host"], "z.yaml");
+    assert_eq!(entries[150]["status"], "listening", "{}", entries[150]);
+    let left = entries
+        .iter()
+        .filter(|entry| entry["status"] == "direct")
+        .collect::<Vec<_>>();
+    assert!((60..150).contains(&left.len()), "{}", left.len());
+    let why = left[0]["legacy_login_error"].as_str().unwrap();
+    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+}
+
 /// The app refuses a script job's tunnels: the binary does not log in to
 /// devices around it, and says why.
 #[test]

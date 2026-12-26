@@ -49,7 +49,13 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
         tunnel::behind_jump_hosts(&workspace, &ids)
     };
     let refusal = match from_the_app(&behind, &ports, legacy_login)? {
-        FromTheApp::Open(tunnels) => return serve_from_the_app(tunnels),
+        FromTheApp::Open(tunnels) => {
+            let asked = behind.iter().filter(|id| {
+                let host = workspace.resolve_host(id);
+                legacy_login && host.is_some_and(|host| tunnel::logs_in(&host))
+            });
+            return serve_from_the_app(tunnels, &asked.cloned().collect::<Vec<_>>());
+        }
         FromTheApp::NotAsked => None,
         FromTheApp::Refused(reason) => Some(reason),
     };
@@ -187,9 +193,12 @@ fn from_the_app(
 }
 
 /// Prints where the app's tunnels listen, and keeps them open until stdin
-/// ends: they end with this process's connection to the app.
-fn serve_from_the_app(mut tunnels: AgentTunnels) -> Result<(), Failure> {
-    let line = serde_json::json!({ "format": FORMAT, "tunnels": tunnels.status() });
+/// ends: they end with this process's connection to the app. `logs_in`: the
+/// hosts it was asked to log in to (#667).
+fn serve_from_the_app(mut tunnels: AgentTunnels, logs_in: &[HostId]) -> Result<(), Failure> {
+    let mut status = tunnels.status().clone();
+    say_the_app_is_older(&mut status, logs_in);
+    let line = serde_json::json!({ "format": FORMAT, "tunnels": status });
     print(&format!("{line}\n"))?;
     std::thread::spawn(move || {
         while let Some(event) = tunnels.next_event() {
@@ -199,6 +208,36 @@ fn serve_from_the_app(mut tunnels: AgentTunnels) -> Result<(), Failure> {
     });
     until_let_go();
     Ok(())
+}
+
+/// Says so of the hosts of `logs_in` where the app did not answer that it was
+/// to log in to them: one from before #667, still running.
+fn say_the_app_is_older(status: &mut serde_json::Value, logs_in: &[HostId]) {
+    let error = "the enodix app that is running is an older version, which does not log in for \
+                 scripts: start it again";
+    let Some(entries) = status.as_array_mut() else {
+        return;
+    };
+    for host in logs_in {
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry["host"] == *host.as_str());
+        match entry {
+            None => entries.push(serde_json::json!({
+                "host": host,
+                "status": "direct",
+                "legacy_login_error": error,
+            })),
+            Some(entry) => {
+                let answered = ["login", "legacy_login_error"]
+                    .iter()
+                    .any(|field| !entry[*field].is_null());
+                if entry["status"] == "listening" && !answered {
+                    entry["legacy_login_error"] = error.into();
+                }
+            }
+        }
+    }
 }
 
 /// Takes the `--legacy-login` options out of `args`, up to the end of the

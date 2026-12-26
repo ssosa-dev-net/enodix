@@ -57,7 +57,7 @@ mod job;
 mod login;
 mod way;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -163,11 +163,15 @@ impl TunnelRequest {
     /// What it is instead, not opened because of `reason`.
     fn not_opened(&self, reason: String) -> Planned {
         let host = self.host.clone();
-        if self.jump_hosts.is_empty() && self.proxy.is_none() {
+        if self.is_direct() {
             Planned::Direct { host, reason }
         } else {
             Planned::Refused { host, reason }
         }
+    }
+
+    fn is_direct(&self) -> bool {
+        self.jump_hosts.is_empty() && self.proxy.is_none()
     }
 }
 
@@ -716,8 +720,13 @@ impl Tunnels {
         let mut chains: HashMap<Vec<String>, Arc<Chain>> = HashMap::new();
         // Each host's chain; the logins are the chains' alone.
         let mut keys: HashMap<HostId, Vec<String>> = HashMap::new();
+        // Those reached without a tunnel, if it comes to that.
+        let mut direct = HashSet::new();
         for planned in &mut plan.hosts {
             if let Planned::Ready(request) = planned {
+                if request.is_direct() {
+                    direct.insert(request.host.clone());
+                }
                 let key = chain_key(request);
                 keys.insert(request.host.clone(), key.clone());
                 chains
@@ -758,8 +767,29 @@ impl Tunnels {
             }
         }
 
+        let order: HashMap<HostId, usize> = plan
+            .hosts
+            .iter()
+            .map(|planned| planned.host().clone())
+            .zip(0..)
+            .collect();
         let mut status = Vec::with_capacity(plan.hosts.len());
-        let mut tasks = Vec::new();
+        let mut doors: Vec<Door> = Vec::new();
+        let not_opened = |host: HostId, reason: String| TunnelStatus {
+            state: if direct.contains(&host) {
+                TunnelState::Direct {
+                    legacy_login_error: reason,
+                }
+            } else {
+                TunnelState::Refused { reason }
+            },
+            host,
+        };
+        // Why no more ports could be had.
+        let mut full: Option<String> = None;
+        // A host that has no other way comes first.
+        plan.hosts
+            .sort_by_key(|planned| direct.contains(planned.host()));
         for planned in plan.hosts {
             let request = match planned {
                 Planned::Refused { host, reason } => {
@@ -782,12 +812,11 @@ impl Tunnels {
             };
             let key = &keys[&request.host];
             if let Some(Some(reason)) = failures.get(key) {
-                status.push(TunnelStatus {
-                    host: request.host,
-                    state: TunnelState::Refused {
-                        reason: reason.clone(),
-                    },
-                });
+                status.push(not_opened(request.host, reason.clone()));
+                continue;
+            }
+            if let (Some(reason), true) = (&full, direct.contains(&request.host)) {
+                status.push(not_opened(request.host, reason.clone()));
                 continue;
             }
             let mut request = request;
@@ -808,35 +837,65 @@ impl Tunnels {
             };
             // One listener for the SSH port, then one per extra port.
             let mut listeners = Vec::with_capacity(1 + request.ports.len());
+            let mut failed = None;
             for device_port in std::iter::once(request.port).chain(request.ports.iter().copied()) {
-                let listener = listen(&allowed).await?;
-                listeners.push((device_port, listener.local_addr()?, listener));
+                let bound = listen(&allowed).await;
+                match bound.and_then(|listener| Ok((listener.local_addr()?, listener))) {
+                    Ok((address, listener)) => listeners.push((device_port, address, listener)),
+                    Err(error) => {
+                        failed = Some(format!("cannot listen on 127.0.0.1: {error}"));
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = failed {
+                drop(listeners);
+                // The connections need sockets too: some are given back.
+                for _ in 0..SPARE_SOCKETS {
+                    let last = doors.pop_if(|door| direct.contains(&door.request.host));
+                    let Some(door) = last else { break };
+                    status.push(not_opened(door.request.host.clone(), reason.clone()));
+                }
+                status.push(not_opened(request.host, reason.clone()));
+                full = Some(reason);
+                continue;
             }
             let address = listeners[0].1;
+            let state = TunnelState::Listening {
+                address: address.ip().to_string(),
+                port: address.port(),
+                host_keys: match &device {
+                    Some(device) => vec![device.host_key().to_owned()],
+                    None => request.host_keys.clone(),
+                },
+                extra_ports: listeners[1..]
+                    .iter()
+                    .map(|(device_port, local, _)| (*device_port, local.port()))
+                    .collect(),
+                login: device.as_ref().map(|device| device.login()),
+                device_host_keys: match &device {
+                    Some(_) => request.host_keys.clone(),
+                    None => Vec::new(),
+                },
+                legacy_login_error: request.login_error.clone(),
+            };
+            doors.push(Door {
+                state,
+                request: Arc::from(request),
+                device,
+                listeners,
+            });
+        }
+        let mut tasks = Vec::new();
+        for door in doors {
+            let request = door.request;
             status.push(TunnelStatus {
                 host: request.host.clone(),
-                state: TunnelState::Listening {
-                    address: address.ip().to_string(),
-                    port: address.port(),
-                    host_keys: match &device {
-                        Some(device) => vec![device.host_key().to_owned()],
-                        None => request.host_keys.clone(),
-                    },
-                    extra_ports: listeners[1..]
-                        .iter()
-                        .map(|(device_port, local, _)| (*device_port, local.port()))
-                        .collect(),
-                    login: device.as_ref().map(|device| device.login()),
-                    device_host_keys: match &device {
-                        Some(_) => request.host_keys.clone(),
-                        None => Vec::new(),
-                    },
-                    legacy_login_error: request.login_error.clone(),
-                },
+                state: door.state,
             });
-            let request: Arc<TunnelRequest> = Arc::from(request);
-            let mut listeners = listeners.into_iter();
-            if let Some(device) = device {
+            let key = &keys[&request.host];
+            let mut listeners = door.listeners.into_iter();
+            if let Some(device) = door.device {
                 let (_, _, listener) = listeners.next().expect("one for the SSH port");
                 tasks.push(tokio::spawn(login::serve(listener, device)));
             }
@@ -852,6 +911,7 @@ impl Tunnels {
                 )));
             }
         }
+        status.sort_by_key(|status| order[&status.host]);
         Ok(Tunnels { status, tasks })
     }
 
@@ -891,6 +951,19 @@ impl Drop for Tunnels {
             task.abort();
         }
     }
+}
+
+/// How many sockets are given back when no more can be had, for the script's
+/// connections and those to the devices.
+const SPARE_SOCKETS: usize = 64;
+
+/// The ports opened for one host, before anything is taken from them.
+struct Door {
+    state: TunnelState,
+    request: Arc<TunnelRequest>,
+    device: Option<Arc<login::Device>>,
+    /// The device's port, where it is reached, and what listens there.
+    listeners: Vec<(u16, SocketAddr, TcpListener)>,
 }
 
 /// A port of this computer for one port of one host, which no other program

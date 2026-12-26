@@ -23,9 +23,12 @@
 //! counted as a tunnel's is ([`Unread`]): neither connection ever waits for
 //! the other, which could stop both for good.
 //!
+//! Whichever side ends first, what it sent before still goes: to a script that
+//! is slow to read, as long as it reads; to the device for [`LAST_SENT`].
+//!
 //! russh runs the server's side of a connection in a task of its own, which
-//! aborting ours does not end. [`Cut`] closes its socket, and all that waits
-//! on its behalf looks at `gone`.
+//! aborting ours does not end. [`connection`] holds the socket itself, and all
+//! that waits on its behalf looks at `gone`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,12 +44,12 @@ use russh::{
     Disconnect, MethodKind, MethodSet, Pty, Sig, SshId,
 };
 use serde::Serialize;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
-use super::{Report, TunnelEvent, LOGIN_FORGOTTEN, MESSAGE_COST};
+use super::{Report, TunnelEvent, LAST_SENT, LOGIN_FORGOTTEN, MESSAGE_COST};
 use crate::known_hosts::KnownHosts;
 use crate::policy;
 use crate::serve::login::Login;
@@ -69,7 +72,7 @@ const MOST_CHANNELS: usize = 16;
 /// How long the device may take to answer a request on a channel. Some never
 /// answer one: the script then hears nothing either, and goes on.
 const ANSWER_WAIT: Duration = Duration::from_secs(30);
-/// How long the script's side is given to hear that the connection ends.
+/// How long the script's side is given to hear that its connection is cut.
 const FAREWELL: Duration = Duration::from_secs(1);
 /// How much may be on its way between a script's socket and russh.
 const CARRIED_AT_ONCE: usize = 256 * 1024;
@@ -343,14 +346,25 @@ fn refuses_the_login(error: &ConnectError) -> bool {
 /// Takes the script's connections to one host until aborted, which ends them.
 pub(super) async fn serve(listener: TcpListener, device: Arc<Device>) {
     let waiting = Arc::new(Semaphore::new(MOST_WAITING));
+    let mut said = false;
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
-                    // None left: closed unanswered.
-                    if let Ok(place) = waiting.clone().try_acquire_owned() {
-                        connections.spawn(connection(socket, device.clone(), place));
+                    match waiting.clone().try_acquire_owned() {
+                        Ok(place) => {
+                            connections.spawn(connection(socket, device.clone(), place));
+                        }
+                        // Closed unanswered.
+                        Err(_) if !said => {
+                            said = true;
+                            device.failed(format!(
+                                "{MOST_WAITING} connections to its port had not shown the login, \
+                                 so another one was closed"
+                            ));
+                        }
+                        Err(_) => {}
                     }
                 }
                 // Out of sockets, say: try again shortly.
@@ -359,6 +373,14 @@ pub(super) async fn serve(listener: TcpListener, device: Arc<Device>) {
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+}
+
+/// How a connection is over before the script has closed it.
+enum Over {
+    /// The device ended it: the script gets what came before.
+    Ended,
+    /// It is to be cut.
+    Cut,
 }
 
 /// One connection of the script, from its first byte to its end. russh reads
@@ -374,25 +396,85 @@ async fn connection(mut socket: TcpStream, device: Arc<Device>, place: OwnedSema
     let (here, there) = tokio::io::duplex(CARRIED_AT_ONCE);
     let (mut from_script, mut to_script) = socket.split();
     let (mut from_russh, mut to_russh) = tokio::io::split(here);
-    let leaving = tokio::io::copy(&mut from_script, &mut to_russh);
-    let writing = tokio::io::copy(&mut from_russh, &mut to_script);
-    let talking = async {
-        tokio::pin!(writing);
-        tokio::select! {
-            () = talk(there, device, place) => {}
-            _ = &mut writing => return,
+    // Closed once the script has gone.
+    let (stays, left) = watch::channel(());
+    let (over, mut is_over) = mpsc::unbounded_channel();
+    let moved = AtomicUsize::new(0);
+    let all_moved = AtomicBool::new(false);
+
+    let leaving = async move {
+        let mut buffer = vec![0; 32 * 1024];
+        let mut taken = true;
+        while let Ok(read @ 1..) = from_script.read(&mut buffer).await {
+            // Still read once russh takes no more: a socket closed with
+            // something unread is reset, and what the script has not received
+            // yet is lost.
+            taken = taken && to_russh.write_all(&buffer[..read]).await.is_ok();
         }
-        // What russh said last.
-        let _ = tokio::time::timeout(FAREWELL, writing).await;
+        drop(stays);
+        let _ = to_russh.shutdown().await;
+    };
+    let writing = async {
+        let mut buffer = vec![0; 32 * 1024];
+        let mut taken = true;
+        while let Ok(read @ 1..) = from_russh.read(&mut buffer).await {
+            // Still taken from russh once the script has gone: it reads what
+            // the script sent last only when it can write.
+            taken = taken && to_script.write_all(&buffer[..read]).await.is_ok();
+            moved.fetch_add(read, Ordering::Relaxed);
+        }
+        all_moved.store(true, Ordering::Relaxed);
+        let _ = to_script.shutdown().await;
+        let _ = over.send(Over::Ended);
+    };
+    let talking = async {
+        talk(there, device.clone(), place, left.clone(), &over).await;
+        let _ = over.send(Over::Cut);
+    };
+    let long_enough = async {
+        tokio::select! {
+            biased;
+            // The device still gets what it sent last.
+            () = dropped(&left) => tokio::time::sleep(LAST_SENT).await,
+            Some(over) = is_over.recv() => match over {
+                Over::Cut => tokio::time::sleep(FAREWELL).await,
+                Over::Ended => {
+                    let stalled = device.unread.0.stalled;
+                    let mut before = None;
+                    loop {
+                        let now = moved.load(Ordering::Relaxed);
+                        if before.replace(now) == Some(now) {
+                            break;
+                        }
+                        tokio::time::sleep(stalled).await;
+                    }
+                    if !all_moved.load(Ordering::Relaxed) {
+                        device.failed(
+                            "the script did not read the end of its output in time, so it did \
+                             not get all of it"
+                                .into(),
+                        );
+                    }
+                }
+            },
+        }
     };
     tokio::select! {
-        _ = leaving => {}
-        () = talking => {}
+        _ = async { tokio::join!(leaving, writing, talking) } => {}
+        () = long_enough => {}
     }
 }
 
 /// What russh does with one connection of the script, over `stream`.
-async fn talk(stream: DuplexStream, device: Arc<Device>, place: OwnedSemaphorePermit) {
+/// `left` is closed once the script has gone, and `over` told once the
+/// connection is, before the script hears of it.
+async fn talk(
+    stream: DuplexStream,
+    device: Arc<Device>,
+    place: OwnedSemaphorePermit,
+    left: watch::Receiver<()>,
+    over: &mpsc::UnboundedSender<Over>,
+) {
     let (_here, gone) = watch::channel(());
     let (shown, login_shown) = oneshot::channel();
     let (up, device_up) = oneshot::channel();
@@ -407,6 +489,7 @@ async fn talk(stream: DuplexStream, device: Arc<Device>, place: OwnedSemaphorePe
         links: HashMap::new(),
         carried: carried.clone(),
         broken,
+        left,
         gone,
     };
     let too_long = tokio::time::sleep(LOGIN_WAIT);
@@ -437,24 +520,31 @@ async fn talk(stream: DuplexStream, device: Arc<Device>, place: OwnedSemaphorePe
         let _ = carried.subscribe().wait_for(|carried| *carried == 0).await;
     };
     let reason = tokio::select! {
-        _ = &mut running => return,
+        // russh is done with the script; its channels still pass on what it
+        // sent last.
+        _ = &mut running => {
+            let _ = carried.subscribe().wait_for(|carried| *carried == 0).await;
+            return;
+        }
         Some(reason) = broke.recv() => Some(reason),
         () = ended => broke.try_recv().ok(),
     };
-    if let Some(reason) = reason {
-        device.failed(reason);
-    }
-    let farewell = async {
-        let told = handle.disconnect(
-            Disconnect::ConnectionLost,
-            "the connection to the device ended".into(),
-            "en".into(),
-        );
-        if told.await.is_ok() {
-            let _ = running.await;
+    let _ = over.send(match reason {
+        Some(reason) => {
+            device.failed(reason);
+            Over::Cut
         }
-    };
-    let _ = tokio::time::timeout(FAREWELL, farewell).await;
+        None => Over::Ended,
+    });
+    // It goes after all that waits for the script.
+    let told = handle.disconnect(
+        Disconnect::ConnectionLost,
+        "the connection to the device ended".into(),
+        "en".into(),
+    );
+    if told.await.is_ok() {
+        let _ = running.await;
+    }
 }
 
 /// russh's handler of one connection of the script.
@@ -466,13 +556,15 @@ struct Script {
     shown: Option<oneshot::Sender<()>>,
     /// Told once the device is logged in to: how to see its end.
     up: Option<oneshot::Sender<watch::Receiver<Option<Lost>>>>,
-    /// The device's connection, which ends with this.
-    connection: Option<FileConnection>,
+    /// The device's connection, which ends with this and the channels.
+    connection: Option<Arc<FileConnection>>,
     links: HashMap<ChannelId, Link>,
     /// How many channels are being carried.
     carried: Arc<watch::Sender<usize>>,
     /// Told why the connection is to be cut.
     broken: mpsc::UnboundedSender<String>,
+    /// Closed once the script has gone.
+    left: watch::Receiver<()>,
     /// Closed once nobody waits for this connection any more.
     gone: watch::Receiver<()>,
 }
@@ -551,7 +643,7 @@ impl server::Handler for Script {
         }
         let connected = tokio::select! {
             biased;
-            () = dropped(&self.gone) => return Err(russh::Error::Disconnect),
+            () = dropped(&self.left) => return Err(russh::Error::Disconnect),
             connected = self.device.connect() => connected,
         };
         match connected {
@@ -559,13 +651,17 @@ impl server::Handler for Script {
                 if let Some(up) = self.up.take() {
                     let _ = up.send(connection.ended());
                 }
-                self.connection = Some(connection);
+                self.connection = Some(Arc::new(connection));
                 Ok(Auth::Accept)
             }
             // As the device would have answered the script.
             Err(NotLoggedIn::Refused(reason)) => {
                 self.device.failed(reason);
-                Ok(Auth::reject())
+                self.wrong += 1;
+                if self.wrong >= MOST_WRONG {
+                    return Err(russh::Error::Disconnect);
+                }
+                Ok(password_only())
             }
             // Not to look like a wrong password: its channels are refused.
             Err(NotLoggedIn::Failed(reason)) => {
@@ -581,7 +677,7 @@ impl server::Handler for Script {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let Some(connection) = &self.connection else {
+        let Some(connection) = self.connection.clone() else {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
@@ -621,6 +717,7 @@ impl server::Handler for Script {
             to_device,
             answered,
             unread: Unread::new(limits, total),
+            _connection: connection,
         };
         let (carried, broken) = (self.carried.clone(), self.broken.clone());
         let gone = self.gone.clone();
@@ -760,6 +857,8 @@ struct Carrying {
     /// The device's answers to requests.
     answered: mpsc::UnboundedSender<bool>,
     unread: Unread,
+    /// Kept until the device has what the script sent last.
+    _connection: Arc<FileConnection>,
 }
 
 /// How what the device sends on a channel ended.
@@ -781,13 +880,17 @@ impl Carrying {
             to_device,
             answered,
             unread,
+            _connection,
         } = self;
         let id = script.id();
         let unread = &unread;
         let (mut from_script, to_script) = script.split();
         let (queue, mut queued) = mpsc::unbounded_channel::<ToScript>();
+        // Closed once the device has closed the channel.
+        let (open, closed) = watch::channel(());
         // Nothing here waits for the script.
         let arriving = async move {
+            let _open = open;
             let mut ended = false;
             loop {
                 let item = match from_device.wait().await {
@@ -832,31 +935,32 @@ impl Carrying {
                 }
             }
         };
-        // Until all of it is there; an error once the script takes no more.
+        let write = async |item| match item {
+            ToScript::Data(data) => to_script.data_bytes(data).await,
+            ToScript::Extended(data, ext) => to_script.extended_data_bytes(ext, data).await,
+            ToScript::ExitStatus(status) => to_script.exit_status(status).await,
+            ToScript::ExitSignal {
+                signal,
+                core_dumped,
+                message,
+                language,
+            } => {
+                let _ = handle
+                    .exit_signal_request(id, signal, core_dumped, message, language)
+                    .await;
+                Ok(())
+            }
+            ToScript::Eof => to_script.eof().await,
+        };
+        // Until all of it is there; `false` once the script takes no more.
         let writing = async {
+            let mut takes = true;
             while let Some(item) = queued.recv().await {
                 let cost = item.cost();
-                match item {
-                    ToScript::Data(data) => to_script.data_bytes(data).await?,
-                    ToScript::Extended(data, ext) => {
-                        to_script.extended_data_bytes(ext, data).await?;
-                    }
-                    ToScript::ExitStatus(status) => to_script.exit_status(status).await?,
-                    ToScript::ExitSignal {
-                        signal,
-                        core_dumped,
-                        message,
-                        language,
-                    } => {
-                        let _ = handle
-                            .exit_signal_request(id, signal, core_dumped, message, language)
-                            .await;
-                    }
-                    ToScript::Eof => to_script.eof().await?,
-                }
+                takes = takes && write(item).await.is_ok();
                 unread.take(cost);
             }
-            Ok::<_, russh::Error>(())
+            takes
         };
         // Until the script closes the channel, or the device takes no more.
         let sending = async {
@@ -891,18 +995,18 @@ impl Carrying {
                     tokio::select! {
                         how = &mut arriving, if arrived.is_none() => {
                             if matches!(how, Arrived::NotRead) {
-                                break (Arrived::NotRead, Ok(()));
+                                break (Arrived::NotRead, true);
                             }
                             arrived = Some(how);
                         }
                         written = &mut writing => break (arrived.unwrap_or(Arrived::Whole), written),
-                        () = unread.stalled() => break (Arrived::NotRead, Ok(())),
+                        () = unread.stalled() => break (Arrived::NotRead, true),
                     }
                 }
             };
             match arrived {
                 // The script has gone, or takes no more: nothing to report.
-                _ if written.is_err() => None,
+                _ if !written => None,
                 Arrived::Whole => {
                     let _ = to_script.close().await;
                     None
@@ -924,7 +1028,17 @@ impl Carrying {
             tokio::select! {
                 reason = &mut to_the_script => reason,
                 sent = sending => match sent {
-                    Ok(()) => None,
+                    // The device has it all once it closes the channel too.
+                    Ok(()) => {
+                        let _ = to_device.close().await;
+                        tokio::select! {
+                            _ = to_the_script => {}
+                            () = dropped(&closed) => {}
+                            () = tokio::time::sleep(LAST_SENT) => {}
+                            () = dropped(gone) => {}
+                        }
+                        return None;
+                    }
                     // The device takes no more: what it said last still goes.
                     Err(_) => tokio::select! {
                         reason = to_the_script => reason,

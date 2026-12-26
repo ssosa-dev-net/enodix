@@ -29,7 +29,7 @@ plain text in memory.
 | Another user, who takes the port once the tunnel is gone | To get that login, or answer the script | A host key made for each run and kept in memory only. The library checks it before it sends anything. On Windows the port is bound so that nobody can share it |
 | Another program of the same user | The same | The login is in no argument, variable or file. A program that reads this user's memory is outside what enodix protects against already |
 | The workspace, changed meanwhile (a pull, the script itself) | To send the login elsewhere | The address, port, jump hosts, proxy, profile and Legacy crypto must be those the job was planned with, also for hosts reached directly |
-| The script | More than its job was given | The app opens ports only for the job's hosts and its token. What the app refuses, `enodix-cli` does not do in its place |
+| The script | More than its job was given | The app opens ports only for the job's hosts and its token. What the app refuses, `enodix-cli` does not do in its place, as long as the script leaves the job's variables alone. It runs as the user, and can start `enodix-cli` as the user could |
 
 ## Rules it keeps
 
@@ -44,6 +44,9 @@ plain text in memory.
 - **It ends with its user.** A device login ends when the script's connection does,
   when the tunnels close, and, if it is still under way, when the vault locks. What is
   connected at a lock goes on, as in a session.
+- **What was sent still arrives.** When the device ends the connection, the script gets
+  all that came before, however slowly it reads, unless it stops reading for a minute. When the script
+  leaves, the device has 5 seconds to take what it sent last.
 - **Neither side can stop the other.** What the device sends is taken at once and
   counted. A script that does not read loses its connection when too much waits.
 - **Session channels only.** Forwards of every kind, X11, the agent and environment
@@ -54,7 +57,9 @@ plain text in memory.
 1. **On by default in Nornir**, where Legacy crypto is on. Most such hosts failed
    before. A host reached directly keeps its own `hostname` and `port`, so
    that whatever else a script does with it is unchanged. Only the plugins that check
-   host keys are led to the tunnel.
+   host keys are led to the tunnel. Behind a jump host there is one port for the
+   device, and it takes only the login made for the run: a script that connects there with a
+   library of its own and the device's login has to turn `legacy_login` off.
 2. **One device login for each connection**, not one shared: old devices allow few
    channels, and libraries expect a connection of their own.
 3. **A refused login reads as one.** The library's login is answered only after the
@@ -65,6 +70,10 @@ plain text in memory.
    older `enodix-cli` never sees it.
 5. **Not an older Paramiko.** It would bring back the algorithms for every host of
    every script, and miss later security fixes.
+
+6. **When sockets run out**, hosts behind a jump host come first, as they have no other way.
+   The others are left to the script, with the reason, and some sockets are kept for
+   the connections.
 
 ## Limits
 

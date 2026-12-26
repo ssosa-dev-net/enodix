@@ -113,11 +113,13 @@ class LegacyLoginTest(BridgeTest):
         self.assertFalse(done.failed, [str(one.exception) for one in done.values()])
 
     def test_a_host_reached_directly_keeps_its_address_for_everything_else(self) -> None:
-        nr = self.nornir()
+        nr = self.nornir(tunnel_ports=[self.port])
         login = self.server.profile("lab")
         host = nr.inventory.hosts["old/r1.yaml"]
         self.assertEqual((host.hostname, host.port), ("127.0.0.1", self.port))
         self.assertIsNone(host["enodix"]["tunnel"])
+        own = {"address": "127.0.0.1", "port": self.port}
+        self.assertEqual(host["enodix"]["ports"], {self.port: own})
         self.assertIsNone(host.password)
         netmiko = host.get_connection_parameters("netmiko")
         self.assertNotEqual(netmiko.port, self.port)

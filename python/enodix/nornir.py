@@ -457,7 +457,10 @@ def build_inventory(
         )
         if _behind_any(exported_host) and not tunnel:
             tunnel = {"error": missing}
-        ports = _ports(exported_host, tunnel_ports, tunnelled.get(exported_host["id"]), missing)
+        entry = tunnelled.get(exported_host["id"])
+        # One tunnelled for its login alone (#667) is named as it is itself.
+        entry = entry if _behind_any(exported_host) else None
+        ports = _ports(exported_host, tunnel_ports, entry, missing)
         host = _host(
             exported_host,
             logins.get(exported_host["id"]),
