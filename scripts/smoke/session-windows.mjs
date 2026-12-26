@@ -709,6 +709,185 @@ export async function hungSessionWindow({ evaluate, devtools, step }) {
 }
 
 /**
+ * Dragging a tab out of its window (#209), with lab-r9 in the main window,
+ * connected, as the areas before leave it. Escape calls a drag off. Dropped
+ * outside every window the tab gets a window of its own; dragged from there
+ * over the main window's tabs, those say that it would go there, and it is
+ * dropped before the first of them. Its scrollback goes along both times.
+ * After hungSessionWindow, for the same reason as the area that follows.
+ */
+export async function tabsDraggedBetweenWindows({ evaluate, devtools, step }) {
+  const json = (value) => JSON.stringify(value);
+  const NAME = "lab-r9";
+  const lab = async (page) =>
+    (await tabsIn(page)).find(
+      (each) => each.name === NAME && each.state === "connected",
+    );
+  const boxOf = (page, selector) =>
+    page(`(() => {
+      const box = document.querySelector(${json(selector)}).getBoundingClientRect();
+      return { left: box.left, top: box.top, width: box.width, height: box.height };
+    })()`);
+  /** Where a page starts on the desktop, its size, and its scale. */
+  const frameOf = async (page) => {
+    const { x, y } = await windowCommand(page, "inner_position");
+    const scale = await windowCommand(page, "scale_factor");
+    const size = await page("({ width: innerWidth, height: innerHeight })");
+    return { x, y, scale, ...size };
+  };
+  /** Takes `tab` by its title and holds it at `to` of the page. */
+  const hold = async (window, tab, to) => {
+    const selector = `[data-tab-bar] [data-tab="${tab}"] [data-tab-name]`;
+    const box = await boxOf(window.evaluate, selector);
+    const from = { x: box.left + 8, y: box.top + box.height / 2 };
+    const mouse = (type, at, more = {}) =>
+      window.devtools.send("Input.dispatchMouseEvent", {
+        type,
+        x: at.x,
+        y: at.y,
+        ...more,
+      });
+    const held = { button: "left", buttons: 1 };
+    await mouse("mouseMoved", from);
+    await mouse("mousePressed", from, { ...held, clickCount: 1 });
+    await mouse("mouseMoved", { x: from.x + 20, y: from.y }, held);
+    await mouse("mouseMoved", to, held);
+    return () => mouse("mouseReleased", to, { button: "left", clickCount: 1 });
+  };
+  const typeIn = async (client, text) => {
+    for (const char of text) {
+      const key =
+        char === "\r"
+          ? { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 }
+          : { key: char };
+      await client.send("Input.dispatchKeyEvent", {
+        type: "keyDown",
+        text: char,
+        ...key,
+      });
+      await client.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    }
+  };
+  /** The whole buffer: what went along with the tab. */
+  const text = (page, tab) =>
+    page(`(() => {
+      const buffer = document.querySelector('.slot[data-tab="${tab}"] .terminal')?.xterm?.buffer.normal;
+      let text = "";
+      for (let y = 0; y < (buffer?.length ?? 0); y++)
+        text += (buffer.getLine(y)?.translateToString(true) ?? "") + "\\n";
+      return text;
+    })()`);
+  const said = (word) => new RegExp(`(^|\\n|\\$ )${word}\\s*(\\n|$)`);
+  const say = async (window, tab, word) => {
+    await window.evaluate(
+      `document.querySelector('.slot[data-tab="${tab}"] .terminal textarea').focus()`,
+    );
+    await typeIn(window.devtools, `later 0 ${word}\r`);
+    await until(`${word} answered`, async () =>
+      said(word).test(await text(window.evaluate, tab)),
+    );
+  };
+
+  const main = { evaluate, devtools };
+  const before = await lab(evaluate);
+  if (!before) fail(`no connected ${NAME}: ${json(await tabsIn(evaluate))}`);
+  const known = new Set(await sessionWindowLabels());
+  const opened = async () =>
+    (await sessionWindowLabels()).find((label) => !known.has(label));
+  await mouseClick(evaluate, `[data-tab-bar] [data-tab="${before.id}"]`);
+  await until(`${NAME} shown`, () =>
+    evaluate(
+      `!!document.querySelector('.slot[data-tab="${before.id}"][data-active]')`,
+    ),
+  );
+  await say(main, before.id, "before-drag");
+
+  // Right of the window and low: the new window opens there, clear of the
+  // main window's tabs.
+  const page = await frameOf(evaluate);
+  const beside = { x: page.width + 100, y: page.height - 20 };
+  let release = await hold(main, before.id, beside);
+  await pressIn(devtools, "Escape", "Escape", 27, 0);
+  await release();
+  // Long enough for a window to have been asked for.
+  await sleep(1000);
+  if ((await lab(evaluate))?.id !== before.id || (await opened()))
+    fail(`Escape did not call the drag off: ${json(await tabsIn(evaluate))}`);
+  step("Escape called off a tab dragged out of its window");
+
+  release = await hold(main, before.id, beside);
+  await release();
+  const label = await until("a window for the tab dropped outside", opened);
+  const window = await connectWindow(label);
+  const there = await until(`${NAME} connected there`, () =>
+    lab(window.evaluate),
+  );
+  if ((await tabsIn(evaluate)).some((each) => each.id === before.id))
+    fail("the tab dropped outside stayed in the main window");
+  await until("its scrollback there", async () =>
+    said("before-drag").test(await text(window.evaluate, there.id)),
+  );
+  await say(window, there.id, "own-window");
+  step(
+    "a tab dropped outside every window got a window of its own, connected, its scrollback along",
+  );
+
+  // Over the main window's first tab, near its left edge: before it.
+  const bar = await evaluate(
+    `document.querySelector("[data-tab-bar]").dataset.tabBar`,
+  );
+  const barTabs = `[data-tab-bar="${bar}"] [data-tab]`;
+  const first = await boxOf(evaluate, barTabs);
+  const home = await frameOf(evaluate);
+  const away = await frameOf(window.evaluate);
+  const target = {
+    x: home.x + (first.left + 4) * home.scale,
+    y: home.y + (first.top + first.height / 2) * home.scale,
+  };
+  const over = {
+    x: (target.x - away.x) / away.scale,
+    y: (target.y - away.y) / away.scale,
+  };
+  if (over.x > -20 && over.y > -20 && over.x < away.width + 20)
+    fail(
+      `the new window covers the main window's tabs: ${json({ home, away, target })}`,
+    );
+  release = await hold(window, there.id, over);
+  await until("the main window's tabs marked", () =>
+    evaluate(
+      `!!document.querySelector('[data-tab-bar="${bar}"][data-arriving]')`,
+    ),
+  ).catch(async (error) =>
+    fail(`${error.message}: ${json({ home, away, target, over })}`),
+  );
+  await release();
+  await until(
+    "the emptied window closed",
+    async () => !(await windowOpen(label)),
+  );
+  window.devtools.close();
+  const back = await until(`${NAME} back in the main window`, () =>
+    lab(evaluate),
+  );
+  await until(`${NAME} first in the tabs it was dropped on`, async () => {
+    const at = await evaluate(
+      `Number(document.querySelector(${json(barTabs)})?.dataset.tab)`,
+    );
+    return at === back.id;
+  });
+  if (await evaluate(`!!document.querySelector("[data-arriving]")`))
+    fail("the main window's tabs stayed marked after the drop");
+  await until("its scrollback back", async () => {
+    const shown = await text(evaluate, back.id);
+    return said("before-drag").test(shown) && said("own-window").test(shown);
+  });
+  await say(main, back.id, "after-drag");
+  step(
+    "dragged over the main window its tabs were marked, and the tab dropped before the first went there, its scrollback along; the emptied window closed",
+  );
+}
+
+/**
  * "Open with the system ssh" in a session window too (#129): a tab that
  * failed against the stand-in that offers only algorithms the app lacks
  * is moved to a window of its own, where its card offers the button. The

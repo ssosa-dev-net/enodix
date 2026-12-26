@@ -103,8 +103,15 @@
     takeBackSessions,
     terminalUsed,
     type NotAnswering,
+    type Point,
     type SnippetTarget,
   } from "./lib/windows";
+  import {
+    dragRefusal,
+    dropPlace,
+    followTabDrags,
+    TabDragOut,
+  } from "./lib/tabDrag.svelte";
   import { refreshPython } from "./lib/python.svelte";
   import QuickConnect from "./lib/QuickConnect.svelte";
   import SnippetsView from "./lib/SnippetsView.svelte";
@@ -1554,6 +1561,8 @@
       requestKeys();
       void edit({ kind: "moveTab", tab, pane, index });
     },
+    dragOut: (tab, at) => dragOut.over(tab, at),
+    dropOut: (tab, at) => void dragOut.drop(tab, at),
     newTab: (pane) => {
       view = { kind: "quick" };
       void edit({ kind: "showConnectView", pane });
@@ -2585,7 +2594,11 @@
    * question or a paste would be lost). A new window is sized so that its
    * terminal keeps its columns and rows.
    */
-  async function openInWindow(tab: TabId, into: number | null = null) {
+  async function openInWindow(
+    tab: TabId,
+    into: number | null = null,
+    at: Point | null = null,
+  ) {
     const terminal = terminals[tab];
     const place = placement.get(tab);
     const rect = place ? rects[place.pane] : undefined;
@@ -2600,6 +2613,7 @@
         given.snapshot,
         sessionWindowSize(rect),
         into,
+        at,
       );
       if (shown) adopt(shown);
       forgetClosedTabs();
@@ -2608,6 +2622,18 @@
       inventory.editError = `The session could not move to a window of its own: ${error}`;
     }
   }
+
+  /** Tabs dragged out of this window (#209): the same move. */
+  const dragOut = new TabDragOut({
+    refusal: (tab) =>
+      dragRefusal(
+        sessions[tab] && { closed: !!sessions[tab].restored },
+        terminals[tab],
+      ),
+    move: (tab, into, at) => void openInWindow(tab, into, at),
+    say: (why) => (inventory.editError = why),
+  });
+  followTabDrags();
 
   /** What the window holds about `tab`'s session that a move would lose. */
   function windowQuestionOf(tab: TabId): string | null {
@@ -2639,8 +2665,11 @@
       safety: record?.safety ?? NO_SAFETY,
       role: record?.role ?? null,
     };
+    const place = arrived.at && dropPlace(arrived.at, null);
     adopt(arrived.layout);
     requestKeys();
+    // Dragged here (#209): to the pane and place it was dropped at.
+    if (place) void edit({ kind: "moveTab", tab: arrived.tab, ...place });
   });
 
   // The closed tabs of a session window that died, or that could not be

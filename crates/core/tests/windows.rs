@@ -4,8 +4,8 @@
 //! window a member is in.
 
 use enodix_core::layout::{
-    GroupPasteRefused, InputOrigin, LayoutError, Member, PaneId, Split, TabId, Taken, Used, View,
-    WindowId, Windows,
+    GroupPasteRefused, InputOrigin, LayoutError, Member, PaneId, Split, TabDrop, TabId, Taken,
+    Used, View, WindowId, Windows,
 };
 use enodix_core::paste::PasteSafety;
 use enodix_core::session::{SessionId, Transport};
@@ -1796,5 +1796,69 @@ fn a_session_window_that_goes_away_hands_its_sessions_to_the_main_window_with_th
     assert_eq!(
         windows.layout(MAIN).unwrap().label_of(handed[0].tab),
         Some("core-1")
+    );
+}
+
+// A tab dragged out of its window (#209).
+
+#[test]
+fn a_dropped_tab_goes_where_it_was_dropped_and_deciding_moves_nothing() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let other = windows.open_session_window();
+    let a = open(&mut windows, MAIN, 1)[0];
+    let [b, _] = open(&mut windows, window, 2)[..] else {
+        unreachable!()
+    };
+    let c = open(&mut windows, other, 1)[0];
+    let revisions = [MAIN, window, other].map(|each| revision(&windows, each));
+
+    // Onto another window, whichever way.
+    for (from, tab, over) in [(MAIN, a, window), (window, b, MAIN), (other, c, window)] {
+        assert_eq!(
+            windows.drop_of(from, tab, Some(over)),
+            Ok(TabDrop::Into { window: over })
+        );
+    }
+    // Outside every window: one of its own, the main window's only tab too,
+    // but not a session window's, which is in one already.
+    assert_eq!(windows.drop_of(MAIN, a, None), Ok(TabDrop::NewWindow));
+    assert_eq!(windows.drop_of(window, b, None), Ok(TabDrop::NewWindow));
+    assert_eq!(windows.drop_of(other, c, None), Ok(TabDrop::Stays));
+    // Back on its own window.
+    assert_eq!(windows.drop_of(MAIN, a, Some(MAIN)), Ok(TabDrop::Stays));
+
+    assert_eq!(
+        [MAIN, window, other].map(|each| revision(&windows, each)),
+        revisions
+    );
+}
+
+#[test]
+fn a_tab_that_cannot_move_is_refused_wherever_it_is_dropped() {
+    let mut windows = Windows::new();
+    let window = windows.open_session_window();
+    let view = windows
+        .layout_mut(MAIN)
+        .unwrap()
+        .open_view(preferences())
+        .unwrap();
+    let a = open(&mut windows, MAIN, 1)[0];
+
+    for over in [None, Some(window)] {
+        assert_eq!(
+            windows.drop_of(MAIN, view, over),
+            Err(LayoutError::NotASession(view))
+        );
+        assert_eq!(
+            windows.drop_of(window, a, over),
+            Err(LayoutError::NoSuchTab(a))
+        );
+    }
+    // Onto a window that closed meanwhile.
+    windows.close_window(window).unwrap();
+    assert_eq!(
+        windows.drop_of(MAIN, a, Some(window)),
+        Err(LayoutError::NoSuchWindow(window))
     );
 }

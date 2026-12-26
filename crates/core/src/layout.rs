@@ -42,8 +42,8 @@ pub use dead::take_over_dead_window;
 pub use library::{LayoutStore, Offered};
 pub use overview::{GroupOverview, Link, MemberState, OverviewMember};
 pub use placement::{
-    place_restored_window, place_session_window, Frame, PhysicalRect, Placement, Screen,
-    WindowPlace, SESSION_WINDOW_MIN_SIZE,
+    place_dropped_window, place_restored_window, place_session_window, Frame, PhysicalRect,
+    Placement, Screen, WindowPlace, SESSION_WINDOW_MIN_SIZE,
 };
 pub use saved::{
     Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, SavedWindow,
@@ -51,7 +51,7 @@ pub use saved::{
 };
 pub use windows::{
     ClosedTabs, FilesActivity, GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut,
-    Member, OwnButton, Released, Taken, Used, WindowId, WindowView, Windows,
+    Member, OwnButton, Released, TabDrop, Taken, Used, WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].

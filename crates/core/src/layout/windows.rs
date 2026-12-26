@@ -158,6 +158,20 @@ pub struct OwnButton {
     pub production: bool,
 }
 
+/// What becomes of a tab dragged out of its window and dropped (#209).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum TabDrop {
+    /// It stays as it is: dropped on its own window, or outside every
+    /// window while it is a session window's only tab, which would only
+    /// swap that window for another one like it.
+    Stays,
+    /// It goes to that window's page.
+    Into { window: WindowId },
+    /// It gets a session window of its own.
+    NewWindow,
+}
+
 /// What Files tabs have that closing them would lose (#167): transfers
 /// running or waiting, and tabs holding text edited and not saved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1075,6 +1089,34 @@ impl Windows {
         }
         self.publish_group();
         Ok(moved)
+    }
+
+    /// What becomes of the tab `tab` of the window `from`, dropped over the
+    /// window `over`, or outside every window of the app that shows tabs
+    /// (#209). Changes nothing: the move itself is
+    /// [`Windows::move_session`], once the page has let go of the session.
+    /// Refused as that would be, and for a restored tab still closed (#233),
+    /// which has no session to move.
+    pub fn drop_of(
+        &self,
+        from: WindowId,
+        tab: TabId,
+        over: Option<WindowId>,
+    ) -> Result<TabDrop, LayoutError> {
+        let layout = self.existing(from)?;
+        layout.find_session_tab(tab)?;
+        if layout.pending.contains(&tab) {
+            return Err(LayoutError::NotReleased(tab));
+        }
+        Ok(match over {
+            Some(over) if over == from => TabDrop::Stays,
+            Some(over) => {
+                self.existing(over)?;
+                TabDrop::Into { window: over }
+            }
+            None if from != WindowId::MAIN && layout.kinds.len() == 1 => TabDrop::Stays,
+            None => TabDrop::NewWindow,
+        })
     }
 
     /// Moves the view tab `tab` of the window `from` to the window `to`

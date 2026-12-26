@@ -132,11 +132,19 @@
     sayAnswering,
     terminalUsed,
     openSessionWindow,
+    MAIN_WINDOW_ID,
     takeSessions,
     takeTab,
     type Docking,
+    type Point,
     type TakenSession,
   } from "./lib/windows";
+  import {
+    dragRefusal,
+    dropPlace,
+    followTabDrags,
+    TabDragOut,
+  } from "./lib/tabDrag.svelte";
 
   /** A tab's session: how its terminal takes it, and the app's record. */
   interface WindowSession {
@@ -283,14 +291,18 @@
 
   // A tab moved here while this page is open: taken once (one already
   // taken as the page loaded is skipped).
-  void onTabArrived(async (tab) => {
+  void onTabArrived(async (tab, at) => {
     if (sessions[tab]) return;
     const mark = keyMark();
     try {
       const taken = await takeTab(tab);
       receive(taken.session);
+      const place = at && dropPlace(at, null);
       adopt(taken.layout);
       requestKeys(mark);
+      // Dragged here (#209): to the pane and place it was dropped at.
+      if (place)
+        await edit({ kind: "moveTab", tab, ...place }, undefined, false);
     } catch (reason) {
       error = `A session could not move here: ${reason}`;
     }
@@ -690,7 +702,11 @@
 
   /** Moves `tab`'s session to another window: into the open session
    * window `into`, or a new one when null. */
-  async function moveOut(tab: TabId, into: number | null) {
+  async function moveOut(
+    tab: TabId,
+    into: number | null,
+    at: Point | null = null,
+  ) {
     const terminal = terminals[tab];
     const place = placement.get(tab);
     const rect = place ? rects[place.pane] : undefined;
@@ -706,6 +722,7 @@
           given.snapshot,
           sessionWindowSize(rect),
           into,
+          at,
         );
         if (shown) adopt(shown);
       } catch (reason) {
@@ -717,9 +734,22 @@
     }
   }
 
+  /** Tabs dragged out of this window (#209): the same moves. */
+  const dragOut = new TabDragOut({
+    refusal: (tab) =>
+      dragRefusal(
+        sessions[tab] && { closed: !!sessions[tab].restored },
+        terminals[tab],
+      ),
+    move: (tab, into, at) =>
+      void (into === MAIN_WINDOW_ID ? dock(tab, at) : moveOut(tab, into, at)),
+    say: (why) => (error = why),
+  });
+  followTabDrags();
+
   /** Returns `tab`'s session to a tab of the main window, with its
    * scrollback. */
-  async function dock(tab: TabId) {
+  async function dock(tab: TabId, at: Point | null = null) {
     const terminal = terminals[tab];
     if (!terminal || moving) return;
     moving = true;
@@ -727,7 +757,7 @@
       const given = await terminal.handOver();
       if (!given) return;
       try {
-        const shown = await dockSession(tab, given.id, given.snapshot);
+        const shown = await dockSession(tab, given.id, given.snapshot, at);
         if (shown) adopt(shown);
       } catch (reason) {
         await terminal.takeBack().catch(() => {});
@@ -1288,6 +1318,8 @@
       requestKeys();
       void edit({ kind: "moveTab", tab, pane, index });
     },
+    dragOut: (tab, at) => dragOut.over(tab, at),
+    dropOut: (tab, at) => void dragOut.drop(tab, at),
     newTab: () => {},
     refocus: () => requestKeys(),
     split: (pane, direction) => void edit({ kind: "split", pane, direction }),
