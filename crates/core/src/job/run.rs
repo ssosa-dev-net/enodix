@@ -29,10 +29,10 @@ use crate::neighbours::{NeighbourStore, Outcome};
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::policy::Forbidden;
 use crate::session::{
-    AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision, HostKeyQuestion, HostSession,
-    JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms, OpenError, OpenOptions,
-    RemoteForwardDecision, SessionEvent, SessionEvents, SessionId, SessionManager, SessionState,
-    SessionTarget, SshTarget, TerminalSize,
+    asks_to_log_in, AgentForwardingDecision, CloseReason, HeldLogin, HostKeyDecision,
+    HostKeyQuestion, HostSession, JumpUse, LoginHeard, LoginPrompt, NegotiatedAlgorithms,
+    OpenError, OpenOptions, RemoteForwardDecision, SessionEvent, SessionEvents, SessionId,
+    SessionManager, SessionState, SessionTarget, SshTarget, TerminalSize,
 };
 use crate::steps::JobRun;
 use crate::workspace::HostId;
@@ -1166,17 +1166,6 @@ pub fn console_may_be_logged_in(port: &str, why: &str) -> String {
     format!("[enodix: the console on {port} may still be logged in: {why}]\n")
 }
 
-/// A login question as a console shows it after a logout that did not
-/// end the login (#134), matched on the last line trimmed.
-fn login_question(line: &str) -> bool {
-    static QUESTION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    QUESTION
-        .get_or_init(|| {
-            Regex::new(r"(?i)(user ?name|login|user|password)\s*:$").expect("a valid pattern")
-        })
-        .is_match(line.trim())
-}
-
 /// What a backup says of its host's retention (#357), when it did not
 /// delete all that the workspace asks: a value not approved on this
 /// computer, or deleting by age held.
@@ -1494,7 +1483,7 @@ impl HostRunner {
         let line = self.text.current_line();
         let at_prompt = !line.trim().is_empty()
             && !self.pager_shown(&patterns)
-            && !login_question(&line)
+            && !asks_to_log_in(&line)
             && (patterns.prompt_line.is_match(&line) || patterns.prompt_end.is_match(&line));
         if !self.manager.is_connected(id) {
             self.note(console_may_be_logged_in(
@@ -1537,7 +1526,7 @@ impl HostRunner {
         }
         let after = after.trim();
         let still = !after.is_empty()
-            && (login_question(after)
+            && (asks_to_log_in(after)
                 || patterns.prompt_line.is_match(after)
                 || patterns.prompt_end.is_match(after));
         if still {
@@ -1642,7 +1631,14 @@ impl HostRunner {
                 ))
             }
             Err(error) => {
+                let last = self.text.current_line();
                 return failed(match error {
+                    NoPrompt::TimedOut if heard.is_some_and(|heard| heard.refused(&last)) => {
+                        format!(
+                            "the device refused the login (its last line is {:?}): check the username and password of the host's credential profile",
+                            last.trim()
+                        )
+                    }
                     NoPrompt::TimedOut if self.answered_login => format!(
                         "no prompt after logging in: the device showed nothing more for {}, and its last line is {:?} (were its login questions answered from the credential profile, and does the platform {}'s prompt pattern match?)",
                         span(self.options.command_timeout),
