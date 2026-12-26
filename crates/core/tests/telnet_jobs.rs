@@ -169,7 +169,7 @@ async fn a_refused_telnet_login_fails_the_host_without_trying_again() {
     let ran = run(&support::manager(), plan, options, WITHIN).await;
     let reason = ran.failure("Site/r1.yaml");
     assert!(
-        reason.contains("no prompt after logging in") && reason.contains("Username:"),
+        reason.contains("the device refused the login") && reason.contains("Username:"),
         "{reason}"
     );
     assert_eq!(device.logins().len(), 1, "the wrong password went once");

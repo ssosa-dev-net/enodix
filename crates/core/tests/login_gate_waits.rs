@@ -364,6 +364,33 @@ async fn devices_slow_to_refuse_get_a_wrong_password_twice_at_most() {
     assert!((1..=2).contains(&sent), "{sent}: {:?}", states(&ran));
 }
 
+/// IOS logs the refusal on the console right behind the question it asks
+/// again, with no line end: the others get no wrong password for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_hidden_by_a_log_message_holds_the_other_consoles() {
+    let refusal: &[u8] = b"\r\n% Login invalid\r\n\r\nUsername: \r\n*Dec 25 23:47:35.063: \
+        %SEC_LOGIN-4-LOGIN_FAILED: Login failed [user: lab] [Reason: BadPassword]";
+    let mut hosts = Vec::new();
+    let mut devices = Vec::new();
+    for _ in 0..3 {
+        let device = RawDevice::answering(b"\r\nUsername: ", &[b"\r\nPassword: ", refusal]).await;
+        hosts.push(telnet(device.port()));
+        devices.push(device);
+    }
+    let lab = site(&hosts, &[]);
+    lab.put(with_password("lab", WRONG));
+    let options = JobOptions {
+        command_timeout: Duration::from_secs(3),
+        ..JobOptions::default()
+    };
+    let ran = check(&support::manager(), &lab, options).await;
+    let states = states(&ran);
+    let refused = |state: &&&HostState| matches!(state, HostState::Failed { reason } if reason.starts_with("the device refused the login"));
+    let held = |state: &&&HostState| matches!(state, HostState::NotTried { .. });
+    assert_eq!(states.iter().filter(refused).count(), 1, "{states:?}");
+    assert_eq!(states.iter().filter(held).count(), 2, "{states:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_jump_host_that_waits_does_not_fail_the_hosts_behind_it() {
     let hung = RawDevice::answering(b"\r\nUsername: ", &[b"\r\nPassword: ", b"\r\n"]).await;
