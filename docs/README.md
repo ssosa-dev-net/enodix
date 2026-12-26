@@ -47,5 +47,7 @@ who changes the code, the others are for maintainers:
   copies can trust, how to make it and when to use it.
 - [Signed Linux packages, and the apt and dnf repositories](dev/linux-repositories.md):
   how to turn them on, and what to do when the key is lost.
+- [Tunnels that log in for a script](dev/legacy-login.md): how scripts reach
+  devices with outdated algorithms, and what each part protects.
 - [For an outside security reviewer](dev/security-review.md): who is trusted
   with what, where to look first, and what is known already.

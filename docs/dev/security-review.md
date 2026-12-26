@@ -54,7 +54,8 @@ In this order. All behaviour is in the core, `crates/core`; the window
 4. **Host keys.** `known_hosts`, certificate authorities, revoked keys, and every
    way to connect where nobody watches: jobs, schedules, tunnels, `enodix-cli`.
    Also jump host logins that several sessions share
-   (`session/shared_jumps.rs`).
+   (`session/shared_jumps.rs`), and the tunnels that log in to a device for a
+   script (`tunnel/login.rs`, [their design](legacy-login.md)).
 5. **Forwards, the policy file and the logs.** Remote forwards, which let a
    device reach something through this computer (`session/forward.rs`,
    `session/remote_approval.rs`); ways round the policy (`policy.rs`, `policy`);

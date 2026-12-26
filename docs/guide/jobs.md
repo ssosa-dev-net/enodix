@@ -735,8 +735,8 @@ organisation can forbid these jobs with a
 [policy](policy.md#what-a-workspace-may-do); the tab then says so.
 
 Pre-flight names the hosts that have **Legacy crypto** on. The Python
-libraries make their own connection and cannot reach a device that has only
-SHA-1 key exchanges or `ssh-rsa` host keys; a snippet job can
+libraries lack the outdated algorithms such a device may need, so enodix logs
+in to it for the script
 ([Python scripts](legacy-crypto.md#python-scripts)).
 
 A script job can also drive a session you have open, once you let it:

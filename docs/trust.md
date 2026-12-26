@@ -1096,7 +1096,7 @@ with other text, at most 1024 bytes at once).
 | A saved job or backup without the window | You, with `enodix-cli run` or `backup`, or a scheduled task you set up | Each host of the job                                         |
 | NetBox or Nautobot sync                | You, with `enodix-cli netbox preview` or `apply`                      | The address you give (HTTPS; plain HTTP only to this computer), with the API token from a named secret; it only reads |
 | A script job, **Fill in from devices** | You, with **Start**                                                   | Whatever the script connects to (your code)                    |
-| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command |
+| A tunnel for a script                  | A script, through `enodix-cli tunnel`                                | Listens on `127.0.0.1`; reaches the device through the jump hosts, proxy or proxy command; for a host with Legacy crypto on, [logs in to it](#tunnels-that-log-in-to-the-device) |
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
@@ -1504,6 +1504,44 @@ A lock of the vault wipes the logins of the jump hosts and the proxy that the ap
 holds for these tunnels: what is connected goes on, and the app does not log in
 for the script again. Each new connection to a port over a shared connection
 looks again at the jump host's key, as a new session does.
+
+### Tunnels that log in to the device
+
+The Python libraries no longer have the algorithms that very old devices need.
+For a host with [Legacy crypto](guide/legacy-crypto.md) on, a script can
+therefore have enodix log in to the device (the Nornir plugin and **Fill in from
+devices** do by themselves). The script's SSH connection then ends at enodix, on
+a port of `127.0.0.1`, and enodix has a second one to the device. It sees what passes, as it
+does in a terminal session, and keeps none of it.
+
+- **Which hosts.** Only those with Legacy crypto on, and only while your
+  organisation's policy allows both outdated algorithms and tunnels for scripts.
+  That is looked at again for each connection.
+- **The device's host key** is checked by enodix against the keys you trusted,
+  before any login is sent. With no trusted key, or another one, there is no login. Nothing
+  is asked, so a login that needs an answer (a one-time code) is not made.
+- **Who can use the port.** Whoever shows its username and password: 128 random
+  bits, made for that host and that run. The device hears nothing of anybody else. The
+  password goes to the script over the pipe that logins take already, never in an
+  argument, a variable or a file. The port also has a host key made for that run,
+  which the script's library checks, so that a program that takes the port
+  afterwards learns nothing.
+- **What goes through:** terminals, commands and subsystems such as SFTP. No
+  forward, no X11, no agent, and nothing that the device opens.
+- **The login.** One connection of the script is one login to the device, and ends
+  with it (once the device has taken what was sent last, or nothing for 5 seconds). A login that the device refuses is not tried again in that run, so a
+  script that repeats itself does not lock the account. A lock of the vault wipes the logins
+  that the app holds, as those of jump hosts. In a script job, a login that the
+  app refuses is not made by `enodix-cli` in its place.
+- **What it does not do.** It does not make the device's side safer: outdated
+  algorithms can be broken by someone on the way, as in a terminal session to
+  that host. It does not hide the device's own login from the script: a script
+  that may ask for it gets it as before, and the Nornir plugin still fetches it. And there is no
+  session log of what a script does there.
+
+The app lists these logins with the job's tunnels, under **Asked by programs**
+(`logged in to for the script when it connects`). The design and its reasons are in
+[Tunnels that log in for a script](dev/legacy-login.md).
 
 **A connection you logged in to with a one-time code or a touch can then stand
 behind a port that any program on this computer can connect to**, while the
@@ -2440,7 +2478,7 @@ taken as its first and use the logins without asking.
   have it.
 - **Tunnel and forward ports.** While a script's tunnel runs, or a
   session's or a Port forwards tab's forward is open, anyone on this computer can use its ports
-  (see above). A system ssh tab behind jump hosts listens for one
+  (see above). A port where enodix logs in to the device asks for a login made for that run. A system ssh tab behind jump hosts listens for one
   connection only, for the moment before its client connects (see above).
 - **A device or jump host you trusted wrongly.** The first connection
   shows the host key's fingerprint and asks; trusting a key you did not

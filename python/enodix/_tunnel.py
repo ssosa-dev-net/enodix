@@ -9,7 +9,11 @@ to the host (:func:`endpoint` says where), and checks the device's own host
 key against a known-hosts file written here from the keys the app trusts
 (``127.0.0.1 <key>`` and ``[127.0.0.1]:<port> <key>`` for every loopback
 port of the host, one file per host, as scrapli's paramiko transport
-ignores the port). The tunnels end when :meth:`Tunnels.close` is called,
+ignores the port). For hosts with legacy crypto on the binary can log in
+itself (``legacy_login``, #667), as the libraries lack the outdated
+algorithms: such a tunnel takes a login made for it
+(:meth:`Tunnels.login`) and shows a host key of its own, which is what the
+file then names. The tunnels end when :meth:`Tunnels.close` is called,
 when this process exits, or when it is killed: the binary serves until its
 standard input, held here, ends.
 """
@@ -78,12 +82,18 @@ class Tunnels:
     jump hosts (host id) to ``{"address", "port", "host_keys",
     "known_hosts"}`` when it is tunnelled, with ``"extra_ports"`` (device
     port -> loopback port) when ports were named, or to ``{"error"}``
-    saying why not; ``ports`` are the device ports named. Use as a context
-    manager, or call :meth:`close`; it is closed at exit anyway."""
+    saying why not; ``ports`` are the device ports named. With
+    ``legacy_login`` it also holds the hosts with legacy crypto on that the
+    binary logs in to, those reached directly included: ``"legacy_login"``
+    is then true and :meth:`login` gives the login to use there;
+    ``legacy_login_errors`` says why it does not for the others. Use as a
+    context manager, or call :meth:`close`; it is closed at exit anyway."""
 
-    def __init__(self, args: Sequence[str], ports: Sequence[int] = ()) -> None:
+    def __init__(self, args: Sequence[str], ports: Sequence[int] = (), legacy_login: bool = False) -> None:
         self.ports: Tuple[int, ...] = tuple(ports)
         named = [part for port in self.ports for part in ("--port", str(port))]
+        if legacy_login:
+            named.append("--legacy-login")
         args = list(args)
         # Options go before the end of the options, if the values need one.
         end = args.index(END_OF_OPTIONS) if END_OF_OPTIONS in args else len(args)
@@ -110,6 +120,9 @@ class Tunnels:
             except OSError:
                 pass
         self.hosts: Dict[str, Dict[str, Any]] = {}
+        self.legacy_login_errors: Dict[str, str] = {}
+        #: Apart from ``hosts``, which scripts print.
+        self._logins: Dict[str, Dict[str, str]] = {}
         self._folder: Optional[Path] = None
         assert self._process.stdout is not None and self._process.stderr is not None
         # Read from the start, so that the binary never waits on a full
@@ -148,6 +161,11 @@ class Tunnels:
     def _take(self, tunnels: List[Dict[str, Any]]) -> None:
         for entry in tunnels:
             host = entry["host"]
+            if entry.get("legacy_login_error"):
+                self.legacy_login_errors[host] = entry["legacy_login_error"]
+            if entry.get("status") == "direct":
+                # Reached directly, and left to the script.
+                continue
             if entry.get("status") != "listening":
                 self.hosts[host] = {"error": entry.get("reason") or "it is not tunnelled"}
                 continue
@@ -156,16 +174,14 @@ class Tunnels:
             address, port = entry["address"], entry["port"]
             extra = {int(device): loopback for device, loopback in (entry.get("extra_ports") or {}).items()}
             known_hosts = self._folder / f"known_hosts_{len(self.hosts)}"
-            lines = []
-            for key in entry["host_keys"]:
-                lines.append(f"{address} {key}\n")
-                for loopback in (port, *extra.values()):
-                    lines.append(f"[{address}]:{loopback} {key}\n")
-            known_hosts.write_text("".join(lines), encoding="utf-8")
-            # For ncclient, which reads a known-hosts file of its choosing
-            # only through an SSH config (else the user's ~/.ssh/known_hosts).
-            ssh_config_for(str(known_hosts)).write_text(
-                f'Host *\n  UserKnownHostsFile "{known_hosts}"\n', encoding="utf-8"
+            login = entry.get("login")
+            own_keys = list(entry["host_keys"])
+            # The device's, on its other ports.
+            device_keys = list(entry.get("device_host_keys") or []) if login else own_keys
+            _write_known_hosts(
+                known_hosts,
+                [(address, own_keys), (f"[{address}]:{port}", own_keys)]
+                + [(f"[{address}]:{loopback}", device_keys) for loopback in extra.values()],
             )
             self.hosts[host] = {
                 "address": address,
@@ -175,6 +191,24 @@ class Tunnels:
             }
             if extra:
                 self.hosts[host]["extra_ports"] = extra
+            if login:
+                self.hosts[host]["legacy_login"] = True
+                self._logins[host] = {"username": login["username"], "password": login["password"]}
+                if extra:
+                    # The bare address is the tunnel's own key above, and a
+                    # library that ignores the port needs the device's here.
+                    others = known_hosts.with_name(f"{known_hosts.name}_extra")
+                    ports = [(f"[{address}]:{loopback}", device_keys) for loopback in extra.values()]
+                    _write_known_hosts(others, [(address, device_keys), *ports])
+                    self.hosts[host]["extra_known_hosts"] = str(others)
+
+    def login(self, host: str) -> Optional[Dict[str, str]]:
+        """The ``username`` and ``password`` that the tunnel of ``host`` (a
+        host id) takes instead of the device's, where the binary logs in to
+        the device (``legacy_login``): made for this run, and worth nothing
+        elsewhere or later. ``None`` for any other host."""
+        login = self._logins.get(host)
+        return dict(login) if login else None
 
     def endpoint(self, host: Mapping[str, Any], port: int) -> Endpoint:
         """Where to connect for the device port ``port`` of ``host`` (a host
@@ -214,6 +248,7 @@ class Tunnels:
                 process.wait()
         if process.stdout is not None:
             process.stdout.close()
+        self._logins.clear()
         if self._folder is not None:
             shutil.rmtree(self._folder, ignore_errors=True)
             self._folder = None
@@ -306,6 +341,9 @@ def answer(
     if port == settings.get("port"):
         return Endpoint(tunnel["address"], tunnel["port"])
     loopback = (tunnel.get("extra_ports") or {}).get(port)
+    if loopback is None and not _behind_any(host):
+        # Tunnelled for its login alone (#667).
+        return Endpoint(host["address"], port)
     if loopback is None:
         raise Unreachable(
             f"{name} is behind jump hosts or a proxy and port {port} was not named when the tunnels "
@@ -380,10 +418,40 @@ def direct_host_keys(host: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
             if port != 22:
                 lines.append(f"[{name}]:{port} {key}\n")
     known_hosts.write_text("".join(lines), encoding="utf-8")
+    _write_ssh_config(known_hosts)
+    return {"address": address, "port": port, "host_keys": keys, "known_hosts": str(known_hosts)}
+
+
+def _write_known_hosts(path: Path, names: Iterable[Tuple[str, Iterable[str]]]) -> None:
+    """``path``, naming the keys of each name, with its SSH config."""
+    lines = [f"{name} {key}\n" for name, keys in names for key in keys]
+    path.write_text("".join(lines), encoding="utf-8")
+    _write_ssh_config(path)
+
+
+def _write_ssh_config(known_hosts: Path) -> None:
+    """For ncclient, which reads a known-hosts file of its choosing only
+    through an SSH config (else the user's ~/.ssh/known_hosts)."""
     ssh_config_for(str(known_hosts)).write_text(
         f'Host *\n  UserKnownHostsFile "{known_hosts}"\n', encoding="utf-8"
     )
-    return {"address": address, "port": port, "host_keys": keys, "known_hosts": str(known_hosts)}
+
+
+def legacy_login(login: Mapping[str, Any], one_time: Mapping[str, str]) -> Dict[str, Any]:
+    """``login`` (:func:`enodix.credentials`) with what the tunnel takes
+    (:meth:`Tunnels.login`) in place of what the device does: the enable
+    secret is typed in the session, so it stays the device's."""
+    return {
+        **login,
+        "username": one_time["username"],
+        "auth": {"kind": "password", "password": one_time["password"]},
+    }
+
+
+#: How long Netmiko waits for the login at such a tunnel, in seconds: it is
+#: answered once the device has answered, and Paramiko's own 30 s are few for
+#: an old one that asks a server.
+LEGACY_AUTH_TIMEOUT = 120
 
 
 def ssh_config_for(known_hosts: str) -> Path:
@@ -401,7 +469,8 @@ def host_key_options(tunnel: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
     ``scrapli``, ``napalm``'s ``optional_args`` (which its Netmiko-based
     drivers pass on), ``ncclient`` (for ``manager.connect``:
     ``hostkey_verify`` and an ``ssh_config`` that names only the
-    known-hosts file) and ``scrapli_netconf`` (as scrapli)."""
+    known-hosts file) and ``scrapli_netconf`` (as scrapli; where the binary
+    logs in to the device, for the extra ports only)."""
     known_hosts = tunnel["known_hosts"]
     netmiko = {
         "ssh_strict": True,
@@ -415,5 +484,8 @@ def host_key_options(tunnel: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         "scrapli": dict(scrapli),
         "napalm": dict(netmiko),
         "ncclient": {"hostkey_verify": True, "ssh_config": str(ssh_config_for(known_hosts))},
-        "scrapli_netconf": dict(scrapli),
+        "scrapli_netconf": {
+            **scrapli,
+            "ssh_known_hosts_file": tunnel.get("extra_known_hosts") or known_hosts,
+        },
     }

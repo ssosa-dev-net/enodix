@@ -1864,3 +1864,81 @@ async fn a_policy_kept_from_being_read_is_enforced() {
     settled(&mut events).await.unwrap();
     assert!(!offered_legacy(&server));
 }
+
+/// With outdated algorithms forbidden, no tunnel logs in to a device for a
+/// script (#667), whatever its host says; one that is open already gets no
+/// new connection to it.
+#[tokio::test]
+async fn no_script_reaches_an_old_device_around_the_policy() {
+    let in_force = policy("");
+    let device = TestSshServer::start_device_with_algorithms("r1", old_device()).await;
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        support::jobs::host(&device, "ios", "legacy_crypto: true\n"),
+    )]);
+    let ids = [HostId::new("r1.yaml")];
+    let plan = || {
+        let profiles = Profiles::new(&lab.store, &lab.workspace);
+        tunnel::plan_logging_in(&lab.workspace, &profiles, &known_hosts(), &ids, &[])
+    };
+    let exported = || {
+        let limit = enodix_core::inventory::Limit::All;
+        let export = enodix_core::inventory::export(&lab.workspace, &limit).unwrap();
+        export.hosts[0].legacy_login
+    };
+    assert!(exported());
+    let report = Arc::new(Mutex::new(Vec::new()));
+    let kept = report.clone();
+    let open = Tunnels::open(
+        plan(),
+        known_hosts(),
+        TunnelOptions::default(),
+        move |event| {
+            kept.lock().unwrap().push(event.to_string());
+        },
+    )
+    .await
+    .unwrap();
+    let TunnelState::Listening {
+        port,
+        login: Some(login),
+        ..
+    } = open.status()[0].state.clone()
+    else {
+        panic!("{:?}", open.status());
+    };
+
+    in_force.becomes(NO_LEGACY);
+    assert_eq!(plan(), tunnel::TunnelPlan::default());
+    assert!(!exported());
+    struct Trusting;
+    impl russh::client::Handler for Trusting {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    let config = Arc::new(russh::client::Config::default());
+    let mut script = russh::client::connect(config, ("127.0.0.1", port), Trusting)
+        .await
+        .unwrap();
+    let taken = script.authenticate_password(&login.username, &login.password);
+    assert!(
+        taken.await.unwrap().success(),
+        "it is the tunnel's own login"
+    );
+    assert!(script.channel_open_session().await.is_err());
+    assert_eq!(device.logins(), 0);
+    let said = report.lock().unwrap().join("\n");
+    assert!(said.contains("your organisation does not allow"), "{said}");
+
+    in_force.becomes("script_tunnels: forbidden\n");
+    let plan = plan();
+    assert!(
+        matches!(&plan.hosts[..], [tunnel::Planned::Direct { .. }]),
+        "{plan:?}"
+    );
+}

@@ -475,7 +475,7 @@
     return "";
   }
 
-  /** The hosts a script's libraries may not reach, by name (#496). */
+  /** The hosts whose algorithms a script's libraries may lack, by name (#496). */
   const legacyHosts = $derived(
     (plan?.hosts ?? [])
       .filter((host) => host.legacyCrypto)
@@ -936,17 +936,29 @@
           : `${legacyHosts.length} hosts have`} Legacy crypto on:
         <strong data-job-legacy-crypto-hosts
           >{visible(hostsBelowText(legacyHosts))}</strong
-        >. The Python libraries the app installs (Netmiko, Paramiko and NAPALM
-        over them) cannot reach a device that has only SHA-1 key exchanges or
-        <code>ssh-rsa</code> host keys.
+        >.
         {#if policyRule("legacy_crypto") === "forbidden"}
-          Your organisation does not allow those algorithms, so no other job
-          reaches it either.
+          The Python libraries cannot reach a device that has only SHA-1 key
+          exchanges or <code>ssh-rsa</code> host keys. Your organisation does not
+          allow those algorithms, so no other job reaches it either.
+        {:else if policyRule("script_tunnels") === "forbidden"}
+          The Python libraries cannot reach a device that has only SHA-1 key
+          exchanges or <code>ssh-rsa</code> host keys, and your organisation
+          does not allow the tunnels through which enodix would log in for them.
+          {#if enriching}
+            Such a device reports nothing here: fill in its fields by hand.
+          {:else}
+            A snippet job reaches it as a terminal does.
+          {/if}
         {:else if enriching}
-          Such a device reports nothing here: fill in its fields by hand.
+          The Python libraries lack the outdated algorithms such a device may
+          need, so enodix logs in to it for them, with its saved login. That
+          works for Cisco IOS, for NX-OS over SSH and for Arista EOS.
         {:else}
-          A snippet job reaches it as a terminal does, and so does a script that
-          types into a session you have open.
+          The Python libraries lack the outdated algorithms such a device may
+          need. With the enodix inventory for Nornir, enodix logs in to it for
+          the script, with its saved login. Any other script has to ask for that
+          (<code>legacy_login</code>).
         {/if}
       </p>
     {/if}

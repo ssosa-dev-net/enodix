@@ -14,10 +14,14 @@ const USERNAME_LENGTH: usize = 8;
 /// 16 of 31 characters: about 79 bits.
 const PASSWORD_LENGTH: usize = 16;
 
+/// The same for a login that a program sends and nobody types: about 158
+/// bits.
+const PROGRAM_PASSWORD_LENGTH: usize = 32;
+
 /// The one-time login of a start.
-pub(super) struct Login {
-    pub(super) username: String,
-    pub(super) password: Zeroizing<String>,
+pub(crate) struct Login {
+    pub(crate) username: String,
+    pub(crate) password: Zeroizing<String>,
     /// What a login is compared with: the user name and password hashed
     /// together, so that the comparison takes the same time whatever was
     /// typed.
@@ -26,8 +30,17 @@ pub(super) struct Login {
 
 impl Login {
     pub(super) fn new() -> Result<Self, String> {
+        Self::of_length(PASSWORD_LENGTH)
+    }
+
+    /// One for a script's library to log in to a tunnel with (#667).
+    pub(crate) fn for_a_program() -> Result<Self, String> {
+        Self::of_length(PROGRAM_PASSWORD_LENGTH)
+    }
+
+    fn of_length(password: usize) -> Result<Self, String> {
         let username = random_text(USERNAME_LENGTH)?;
-        let password = Zeroizing::new(random_text(PASSWORD_LENGTH)?);
+        let password = Zeroizing::new(random_text(password)?);
         let digest = Self::digest(&username, &password);
         Ok(Self {
             username,
@@ -46,7 +59,7 @@ impl Login {
         hash.finalize().into()
     }
 
-    pub(super) fn matches(&self, username: &str, password: &str) -> bool {
+    pub(crate) fn matches(&self, username: &str, password: &str) -> bool {
         Self::digest(username, password).ct_eq(&self.digest).into()
     }
 }

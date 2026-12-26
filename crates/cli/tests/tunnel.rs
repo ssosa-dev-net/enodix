@@ -717,6 +717,8 @@ fn a_command_line_it_does_not_understand() {
         vec!["tunnel", setup.ws(), "--hosts", "1"],
         vec!["tunnel", setup.ws(), "--port=0"],
         vec!["tunnel", setup.ws(), "--port="],
+        vec!["tunnel", setup.ws(), "--legacy-login=yes"],
+        vec!["tunnel", "--", setup.ws(), "--legacy-login"],
         // After `--` nothing is an option, `--port` neither.
         vec!["tunnel", "--", setup.ws(), "--port", "830"],
     ] {
@@ -733,6 +735,226 @@ fn a_command_line_it_does_not_understand() {
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("tunnel <workspace folder>"));
     assert!(help.contains("[--port <number>...]"), "{help}");
+    assert!(help.contains("[--legacy-login]"), "{help}");
+}
+
+/// `--legacy-login` (#667): a device with legacy crypto on is logged in to
+/// here, however it is reached, and the script gets a login of the tunnel's
+/// own and its key. Without the option nothing changes.
+#[test]
+fn a_device_with_legacy_crypto_on_is_logged_in_to() {
+    struct Trusting;
+    impl russh::client::Handler for Trusting {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    let device = JumpHost::start();
+    let host = |more: &str| {
+        let port = device.port;
+        format!("address: 127.0.0.1\nport: {port}\nlegacy_crypto: true\n{more}")
+    };
+    let setup = Setup::new(&[
+        ("r1.yaml", host("credential_profile: lab\n")),
+        ("r2.yaml", host("credential_profile: elsewhere\n")),
+        ("r3.yaml", "address: 192.0.2.1\n".into()),
+    ]);
+    setup.trust(&[device.port]);
+    let _app = setup.serve();
+    let tunnel = setup.start(&[]);
+    assert_eq!(tunnel.answer["tunnels"], serde_json::json!([]));
+    tunnel.end();
+
+    let tunnel = setup.start(&["--legacy-login"]);
+    assert_eq!(tunnel.answer["format"], 1);
+    assert_eq!(tunnel.answer["tunnels"].as_array().unwrap().len(), 2);
+    let entry = tunnel.entry("r2.yaml");
+    assert_eq!(entry["status"], "direct", "{entry}");
+    let why = entry["legacy_login_error"].as_str().unwrap();
+    assert!(why.contains("elsewhere"), "{why}");
+    let entry = tunnel.entry("r1.yaml");
+    assert_eq!(
+        fields(entry),
+        [
+            "address",
+            "device_host_keys",
+            "host",
+            "host_keys",
+            "login",
+            "port",
+            "status"
+        ]
+    );
+    assert_eq!(entry["device_host_keys"], serde_json::json!([DEVICE_KEY]));
+    let key = entry["host_keys"][0].as_str().unwrap();
+    assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    assert_ne!(entry["login"]["password"], "s3cret");
+    let port = u16::try_from(entry["port"].as_u64().unwrap()).unwrap();
+    let logs_in = |username: &str, password: &str| {
+        device._runtime.block_on(async {
+            let config = Arc::new(russh::client::Config::default());
+            let address = ("127.0.0.1", port);
+            let mut script = russh::client::connect(config, address, Trusting)
+                .await
+                .unwrap();
+            let login = script.authenticate_password(username, password);
+            login.await.is_ok_and(|result| result.success())
+        })
+    };
+    assert!(!logs_in("admin", "s3cret"));
+    let login = |name: &str| entry["login"][name].as_str().unwrap();
+    assert!(logs_in(login("username"), login("password")));
+    tunnel.end();
+}
+
+/// More devices than there are sockets for: those behind a jump host, which
+/// have no other way, get their tunnel, and the rest is left to the script.
+#[cfg(unix)]
+#[test]
+fn more_devices_than_sockets_leaves_some_as_they_were() {
+    let device = JumpHost::start();
+    let lab = format!("port: {}\ncredential_profile: lab\n", device.port);
+    let old = format!("address: 127.0.0.1\nlegacy_crypto: true\n{lab}");
+    let mut files: Vec<(String, String)> = (0..150)
+        .map(|n| (format!("old{n:03}.yaml"), old.clone()))
+        .collect();
+    files.push(("bastion.yaml".into(), format!("address: 127.0.0.1\n{lab}")));
+    files.push((
+        "z.yaml".into(),
+        format!("address: 127.0.0.1\njump_host: bastion.yaml\n{lab}"),
+    ));
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.clone()))
+        .collect();
+    let setup = Setup::new(&files);
+    setup.trust(&[device.port]);
+    let _app = setup.serve();
+    let (mut child, answer) = with_few_sockets(&setup, &["--legacy-login"]);
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let entries = answer["tunnels"].as_array().unwrap();
+    assert_eq!(entries.len(), 151);
+    assert_eq!(entries[150]["host"], "z.yaml");
+    assert_eq!(entries[150]["status"], "listening", "{}", entries[150]);
+    let left = entries
+        .iter()
+        .filter(|entry| entry["status"] == "direct")
+        .collect::<Vec<_>>();
+    assert!((60..150).contains(&left.len()), "{}", left.len());
+    let why = left[0]["legacy_login_error"].as_str().unwrap();
+    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+}
+
+/// The same where all are behind a jump host: what is said to listen does.
+#[cfg(unix)]
+#[test]
+fn more_tunnels_than_sockets_leaves_some_for_the_connections() {
+    use std::io::Read;
+    let device = JumpHost::start();
+    let lab = format!(
+        "address: 127.0.0.1\nport: {}\ncredential_profile: lab\n",
+        device.port
+    );
+    let mut files: Vec<(String, String)> = (0..150)
+        .map(|n| {
+            (
+                format!("r{n:03}.yaml"),
+                format!("{lab}jump_host: bastion.yaml\n"),
+            )
+        })
+        .collect();
+    files.push(("bastion.yaml".into(), lab));
+    let files: Vec<(&str, String)> = files
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.clone()))
+        .collect();
+    let setup = Setup::new(&files);
+    setup.trust(&[device.port]);
+    let _app = setup.serve();
+    let (mut child, answer) = with_few_sockets(&setup, &[]);
+    let entries = answer["tunnels"].as_array().unwrap();
+    let is = |status: &'static str| {
+        entries
+            .iter()
+            .filter(move |entry| entry["status"] == status)
+    };
+    assert_eq!(entries.len(), 150);
+    assert!(is("listening").count() >= 30, "{answer}");
+    let refused = is("refused").next().unwrap();
+    let why = refused["reason"].as_str().unwrap();
+    assert!(why.contains("cannot listen on 127.0.0.1"), "{why}");
+    let last = is("listening").next_back().unwrap()["port"]
+        .as_u64()
+        .unwrap();
+    let mut script = std::net::TcpStream::connect(("127.0.0.1", last as u16)).unwrap();
+    let wait = Some(std::time::Duration::from_secs(20));
+    script.set_read_timeout(wait).unwrap();
+    let mut hello = [0; 4];
+    script.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"SSH-");
+    drop(child.stdin.take());
+    child.wait().unwrap();
+}
+
+/// `tunnel` with room for 120 files and sockets, and its answer.
+#[cfg(unix)]
+fn with_few_sockets(setup: &Setup, more: &[&str]) -> (std::process::Child, Value) {
+    let mut child = Command::new("sh")
+        .args(["-c", "ulimit -n 120; exec \"$@\"", "sh", BINARY])
+        .args(["--test-run", "tunnel", setup.ws()])
+        .args(more)
+        .env("ENODIX_DATA_DIR", &setup.data)
+        .env("ENODIX_KEYCHAIN_PREFIX", "enodix-test-tunnel-never-used")
+        .env_remove("ENODIX_JOB_TARGETS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut line).unwrap();
+    assert!(!line.is_empty(), "{}", rest(&mut child));
+    (child, serde_json::from_str(&line).unwrap())
+}
+
+/// The app refuses a script job's tunnels: the binary does not log in to
+/// devices around it, and says why.
+#[test]
+fn what_the_app_refuses_is_not_logged_in_to_here() {
+    let device = JumpHost::start();
+    let port = device.port;
+    let host =
+        format!("address: 127.0.0.1\nport: {port}\nlegacy_crypto: true\ncredential_profile: lab\n");
+    let setup = Setup::new(&[("r1.yaml", host)]);
+    setup.trust(&[port]);
+    let _app = setup.serve();
+    let mut child = setup
+        .command(&["tunnel", setup.ws(), "--legacy-login"])
+        .env(enodix_core::credentials::AGENT_TOKEN_VARIABLE, "made-up")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdout.read_line(&mut line).unwrap();
+    assert!(!line.is_empty(), "{}", rest(&mut child));
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    let entry = &answer["tunnels"][0];
+    assert_eq!(entry["host"], "r1.yaml", "{answer}");
+    assert_eq!(entry["status"], "direct", "{entry}");
+    assert!(entry["login"].is_null(), "{entry}");
+    let why = entry["legacy_login_error"].as_str().unwrap();
+    assert!(why.contains("the app did not open"), "{why}");
 }
 
 /// What the agent answers a program outside a job (this test) once the

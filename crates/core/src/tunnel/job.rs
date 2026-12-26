@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::runtime::Handle;
 
 use super::{
-    plan_those, Planned, TunnelEvent, TunnelOptions, TunnelPlan, TunnelStatus, Tunnels, Way,
+    plan_those, DeviceLogins, Planned, TunnelEvent, TunnelOptions, TunnelPlan, TunnelStatus,
+    Tunnels, Way,
 };
 use crate::credentials::Profiles;
 use crate::known_hosts::KnownHosts;
@@ -38,7 +39,7 @@ const MOST_PORTS: usize = 64;
 const MOST_OPEN: usize = 32;
 
 const NOT_ITS_HOST: &str = "it is not one of the job's hosts";
-const WAY_CHANGED: &str = "its address, its jump hosts or its proxy changed since the job was planned: run the script again to go the new way";
+const WAY_CHANGED: &str = "its address, its jump hosts, its proxy or its login changed since the job was planned: run the script again to go the new way";
 
 type PlanTunnels = dyn Fn(&TunnelsWanted) -> Result<TunnelPlan, String> + Send + Sync;
 
@@ -47,6 +48,7 @@ type PlanTunnels = dyn Fn(&TunnelsWanted) -> Result<TunnelPlan, String> + Send +
 pub struct TunnelsWanted {
     hosts: Vec<HostId>,
     ports: Vec<u16>,
+    logging_in: bool,
     of: Arc<Inner>,
 }
 
@@ -80,6 +82,7 @@ impl TunnelsWanted {
             known_hosts,
             &self.hosts,
             &self.ports,
+            self.logging_in,
             |host| {
                 if same_way(host) {
                     Ok(())
@@ -124,6 +127,8 @@ struct Inner {
     /// Whose known hosts count, and whose locks take the logins.
     manager: SessionManager,
     jumps: JumpUse,
+    /// How it logs in to devices for the script (#667).
+    logins: DeviceLogins,
     /// The app's runtime: the agent that carries the requests has one
     /// thread of its own, which bulk traffic must not hold up.
     runtime: Handle,
@@ -144,6 +149,7 @@ impl JobTunnels {
         Self(Arc::new(Inner {
             planner,
             hosts: hosts.into_iter().collect(),
+            logins: DeviceLogins::of(&manager),
             manager,
             jumps: JumpUse::of_job(jumps),
             runtime: Handle::current(),
@@ -155,7 +161,7 @@ impl JobTunnels {
     /// What the way of `host` goes through, for the user; `None` when it is
     /// reached directly.
     pub(crate) fn through(&self, host: &HostId) -> Option<String> {
-        self.0.hosts.get(host)?.as_ref().map(Way::through)
+        self.0.hosts.get(host)?.as_ref()?.through()
     }
 
     /// A place among the job's open tunnels, for as long as it is kept.
@@ -174,11 +180,14 @@ impl JobTunnels {
     }
 
     /// Opens tunnels to those of `hosts` that are the job's (one named again
-    /// adds nothing): how each went, and what keeps them open.
+    /// adds nothing), those with legacy crypto on `logging_in` as
+    /// [`super::plan_logging_in`] says: how each went, and what keeps them
+    /// open.
     pub(crate) async fn open(
         &self,
         mut hosts: Vec<HostId>,
         ports: Vec<u16>,
+        logging_in: bool,
         report: impl Fn(TunnelEvent) + Send + Sync + 'static,
     ) -> Result<(Vec<TunnelStatus>, OpenTunnels), String> {
         if ports.len() > MOST_PORTS {
@@ -198,6 +207,7 @@ impl JobTunnels {
             let wanted = TunnelsWanted {
                 hosts: own,
                 ports,
+                logging_in,
                 of: inner.clone(),
             };
             let mut plan = tokio::task::spawn_blocking(move || (planner.0)(&wanted))
@@ -209,7 +219,7 @@ impl JobTunnels {
                 if let Planned::Ready(request) = planned {
                     let given = inner.hosts.get(&request.host).and_then(Option::as_ref);
                     if given.is_none() || given != request.way.as_ref() {
-                        *planned = refused(request.host.clone(), WAY_CHANGED);
+                        *planned = request.not_opened(WAY_CHANGED.into());
                     }
                 }
             }
@@ -221,6 +231,7 @@ impl JobTunnels {
                 inner.manager.known_hosts(),
                 TunnelOptions::default(),
                 inner.jumps.clone(),
+                inner.logins.clone(),
                 Some((&inner.manager, as_of)),
                 report,
             )
