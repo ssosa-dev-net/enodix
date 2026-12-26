@@ -1076,7 +1076,8 @@ export async function filesTab({
  * form, sent to and fetched from typed paths, a drop filling the file, the
  * line that an existing file is replaced, a refusal with its hint, and a
  * typed login whose one-time code each send asks again over the form
- * (#109), Cancel failing that send alone.
+ * (#109), Cancel failing that send alone; and an IOS host, whose files are
+ * listed with `dir` when asked and fetched from their row (#689).
  *
  * The system's file and folder dialogs are answered in the page, on the
  * IPC protocol (DevTools cannot click them); the buttons that open them
@@ -1108,6 +1109,7 @@ export async function fileTransfers({
   const r1 = "Transfers/xfer-r1.yaml";
   const prod = "Transfers/xfer-prod.yaml";
   const scp = "Transfers/xfer-scp.yaml";
+  const ios = "Transfers/xfer-ios.yaml";
   // On a built-in platform with a checksum command (#166).
   const verifyHost = "Transfers/xfer-verify.yaml";
   // At the top, out of the folder's profile: a typed login.
@@ -1291,6 +1293,10 @@ export async function fileTransfers({
     writeFileSync(
       join(folder, "xfer-scp.yaml"),
       `address: 127.0.0.1\nport: ${SCP_PORT}\nplatform: smoke-scp\n`,
+    );
+    writeFileSync(
+      join(folder, "xfer-ios.yaml"),
+      `address: 127.0.0.1\nport: ${SCP_PORT}\nplatform: ios\n`,
     );
     const folderRow = 'nav button[data-item=folder][data-path="Transfers"]';
     await until("the Transfers folder in the tree", () => exists(folderRow));
@@ -2427,6 +2433,52 @@ export async function fileTransfers({
       fail("the SCP fetch did not arrive");
     step(
       "a device with SCP only shows the form, says no connection is held and that an existing file is replaced; it sends a chosen or dropped file to the path filled in and fetches a typed path",
+    );
+
+    // IOS has no SFTP: its folders are read from `dir`, when asked (#689).
+    writeFileSync(join(scpFolder, "crash.txt"), "the device crashed\r\n!");
+    await openFiles(ios);
+    await until(
+      "the IOS host's SCP form",
+      async () => (await filesState(ios)) === "transfer-only",
+    );
+    const dirState = (state) =>
+      exists(`${tabOf(ios)} [data-files-dir=${state}]`);
+    if (!(await dirState("none")))
+      fail("a folder was listed before it was asked");
+    await clickOn(`${tabOf(ios)} [data-files-dir-action=list]`);
+    await until("the device's files listed", () => dirState("listed"));
+    if (
+      !(await exists(
+        `${tabOf(ios)} [data-files-dir-entry="crash.txt"][data-kind=file]`,
+      ))
+    )
+      fail("the list of the device's files has no crash.txt");
+    await screenshot("files-dir");
+    rmSync(join(fetched, "crash.txt"), { force: true });
+    await clickOn(`${tabOf(ios)} [data-files-dir-action=fetch]`);
+    await until("the listed file's path in the form", () =>
+      evaluate(
+        `document.querySelector(${json(`${tabOf(ios)} [name=files-fetch-remote]`)})?.value === "flash:/crash.txt"`,
+      ),
+    );
+    await fillForm(
+      { "files-fetch-local": fetched },
+      `${tabOf(ios)} [data-files-fetch]`,
+    );
+    await ended(ios, 0, "done");
+    if (
+      readFileSync(join(fetched, "crash.txt"), "utf8") !==
+      "the device crashed\r\n!"
+    )
+      fail("the listed file did not arrive");
+    await clickOn(`${tabOf(ios)} [data-files-dir-open="images"]`);
+    await until("the answer shown as text", () => dirState("unread"));
+    if (await exists(`${tabOf(ios)} [data-files-dir-entry]`))
+      fail("an answer that was not understood shows rows");
+    await closeTabOf(evaluate, tabOf(ios));
+    step(
+      "on IOS, with no SFTP, List files shows what dir prints only when asked, a file is fetched from its row, and an answer the app does not understand is shown as text",
     );
 
     // A refusal in the device's words, the hint under it.

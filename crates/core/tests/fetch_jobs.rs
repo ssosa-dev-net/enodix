@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -305,7 +306,13 @@ async fn each_host_file_lands_in_its_own_folder_with_its_size_and_checksums_kept
             },
         )
         .unwrap();
-    let profiles = Profiles::new(&store, &workspace);
+    // Allowed on this computer as the question shows it.
+    let approvals = Approvals::in_data_folder(temp.path());
+    let asked = job::file_job_question(&workspace, &approvals, "Tech support").unwrap();
+    approvals
+        .approve_file_job(&workspace, "Tech support", &asked.digest)
+        .unwrap();
+    let profiles = Profiles::new(&store, &workspace).with_approvals(approvals);
     let (target, saved) = job::plan_saved(&workspace, &profiles, "Tech support").unwrap();
     assert_eq!((target, saved.step), (folder("Site"), step));
 }

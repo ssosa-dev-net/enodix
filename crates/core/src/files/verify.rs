@@ -318,6 +318,8 @@ pub fn parse_checksum(output: &str, algorithm: Algorithm, path: &str) -> Result<
 #[derive(Debug)]
 pub(crate) struct CommandOutput {
     pub text: String,
+    /// It printed more than [`OUTPUT_LIMIT`], and `text` is only its start.
+    pub cut: bool,
     pub exit_status: Option<u32>,
 }
 
@@ -341,6 +343,7 @@ impl FileConnection {
         let collecting = async {
             let mut bytes: Vec<u8> = Vec::new();
             let mut exit_status = None;
+            let mut cut = false;
             let mut eof = false;
             loop {
                 let message = if eof {
@@ -356,6 +359,7 @@ impl FileConnection {
                 match message {
                     Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                         let room = OUTPUT_LIMIT.saturating_sub(bytes.len());
+                        cut |= data.len() > room;
                         bytes.extend_from_slice(&data[..data.len().min(room)]);
                     }
                     Some(ChannelMsg::ExitStatus {
@@ -379,6 +383,7 @@ impl FileConnection {
             }
             Ok(CommandOutput {
                 text: String::from_utf8_lossy(&bytes).into_owned(),
+                cut,
                 exit_status,
             })
         };

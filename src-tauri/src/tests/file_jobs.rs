@@ -85,6 +85,13 @@ impl Site {
             .call("saved_job_question", json!({ "name": "Stage" }))
     }
 
+    fn approve(&self) {
+        let digest = self.question()["digest"].clone();
+        let approve = json!({ "name": "Stage", "digest": digest });
+        self.app.call("saved_job_approve", approve);
+    }
+
+    /// Checks the free space of the job, which is approved.
     fn check(&self) -> (Value, Receiver<InvokeResponseBody>) {
         let planned = self.app.call("saved_job_plan", json!({ "name": "Stage" }));
         let (on_event, events) = self.app.channel();
@@ -131,8 +138,13 @@ fn a_saved_job_of_somebody_else_is_asked_about_until_it_is_approved_as_shown() {
     assert!(refused.is_err(), "{refused:?}");
     assert!(site.question().is_object());
 
-    let approve = json!({ "name": "Stage", "digest": question["digest"] });
-    site.app.call("saved_job_approve", approve);
+    // Nor is it planned, whatever the window asks.
+    let refused = site
+        .app
+        .invoke("saved_job_plan", json!({ "name": "Stage" }));
+    assert!(refused.is_err(), "{refused:?}");
+
+    site.approve();
     assert_eq!(site.question(), Value::Null);
     let list = site.app.call("approvals_list", json!({}));
     let kept = &list["approvals"][0];
@@ -150,6 +162,7 @@ fn a_saved_job_of_somebody_else_is_asked_about_until_it_is_approved_as_shown() {
 #[test]
 fn the_window_is_told_the_room_of_every_device_and_nothing_is_sent() {
     let site = site();
+    site.approve();
     let (_, events) = site.check();
     let told = told(&events);
     let last = told
@@ -168,6 +181,7 @@ fn the_window_is_told_the_room_of_every_device_and_nothing_is_sent() {
 #[test]
 fn a_check_that_is_stopped_ends_and_the_plan_can_be_checked_again() {
     let site = site();
+    site.approve();
     let (check, events) = site.check();
     site.app.call("job_space_cancel", json!({ "check": check }));
     told(&events);

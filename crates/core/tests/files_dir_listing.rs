@@ -5,13 +5,15 @@
 
 mod support;
 
+use std::time::Duration;
+
 use enodix_core::files::{
     BrowseError, BrowserEvent, BrowserId, DirAnswer, EntryKind, FileBrowsers, FileError,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
 use enodix_core::session::{HostKeyDecision, SshTarget};
-use support::{known_hosts, TestSshServer, ONE_TIME_CODE, OTP_USERNAME, WAIT};
+use support::{known_hosts, Stage, TestSshServer, ONE_TIME_CODE, OTP_USERNAME, WAIT};
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -242,4 +244,47 @@ async fn a_lock_of_the_vault_and_a_closed_tab_stop_listings() {
         Err(BrowseError::NotConnected)
     );
     assert!(commands(&server).is_empty());
+}
+
+#[tokio::test]
+async fn closing_the_tab_ends_a_listing_that_is_still_logging_in() {
+    let (server, _remote) = device().await;
+    server.answer_command("dir flash:", FLASH);
+    let browsers = FileBrowsers::new();
+    let ios = platform("ios");
+    let (id, _events, _) = open(&browsers, server.target(), known_hosts(), Some(&ios)).await;
+    let connections = server.connections();
+    server
+        .quirks()
+        .pause_at(Stage::Login, Duration::from_millis(500));
+    let closes = async {
+        while server.connections() == connections {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        browsers.close(id);
+    };
+    let (answer, ()) = tokio::join!(list(&browsers, id, "flash:"), closes);
+    assert_eq!(answer, Err(BrowseError::NotConnected));
+    // Longer than the login takes: nothing is sent for the closed tab.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(commands(&server).is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_too_long_to_read_whole_says_so() {
+    let (server, _remote) = device().await;
+    let line = "   12  -rw-   157   Dec 25 2026 21:40:59 +00:00  ";
+    let many: String = (0..6000).map(|n| format!("{line}trace-{n}\r\n")).collect();
+    let answer = format!("Directory of flash:/\r\n\r\n{many}\r\n9 bytes total (5 bytes free)\r\n");
+    server.answer_command("dir flash:", &answer);
+    let browsers = FileBrowsers::new();
+    let ios = platform("ios");
+    let (id, _events, _) = open(&browsers, server.target(), known_hosts(), Some(&ios)).await;
+    match list(&browsers, id, "flash:").await.unwrap() {
+        DirAnswer::Unread { reason, text } => {
+            assert!(reason.contains("longer than"), "{reason}");
+            assert!(text.len() < 70_000);
+        }
+        other => panic!("expected the text, got {other:?}"),
+    }
 }

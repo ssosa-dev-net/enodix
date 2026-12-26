@@ -60,7 +60,7 @@ use super::{Files, Protocol, Scp};
 use crate::credentials::{AddressChange, Profiles};
 use crate::known_hosts::KnownHosts;
 use crate::logging::{ActionRecord, FileChangeKind};
-use crate::platform::PlatformDefinition;
+use crate::platform::{built_in_platform, PlatformDefinition};
 use crate::session::connection::{ConnectError, FileConnection, OpeningEvent};
 use crate::session::kept_login::KeptLogin;
 use crate::session::{
@@ -293,8 +293,11 @@ struct Slot {
     asking: Arc<AtomicBool>,
     /// How the browser's uploads are checked on the device (#166).
     check: UploadCheck,
-    /// Its platform, when its folders can be read with `dir` (#689).
-    dir: Option<PlatformDefinition>,
+    /// Its folders can be read with `dir` (#689).
+    dir: bool,
+    /// The browser is closed, though its slot may live on for a cancelled
+    /// transfer: a listing going on ends.
+    gone: tokio::sync::watch::Sender<bool>,
     /// Its transfers give the finished file its source's modification time
     /// (#167). On as it starts.
     keep_times: Arc<AtomicBool>,
@@ -925,7 +928,8 @@ impl FileBrowsers {
                 open,
                 asking,
                 check: settings.check,
-                dir: settings.platform.filter(|p| has_dir(Some(p))).cloned(),
+                dir: has_dir(settings.platform),
+                gone: tokio::sync::watch::channel(false).0,
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
                 owner: None,
@@ -1694,8 +1698,12 @@ impl FileBrowsers {
         path: &str,
     ) -> Result<DirAnswer, BrowseError> {
         let (_, link) = self.link(id)?;
-        let platform = self.slots().get(&id).and_then(|slot| slot.dir.clone());
-        let (Protocol::Scp, Some(platform)) = (link.protocol(), platform) else {
+        let gone = self
+            .slots()
+            .get(&id)
+            .filter(|slot| slot.dir)
+            .map(|slot| slot.gone.subscribe());
+        let (Protocol::Scp, Some(mut gone)) = (link.protocol(), gone) else {
             return Err(FileError::TransferOnly {
                 action: "list a folder".into(),
             }
@@ -1706,20 +1714,30 @@ impl FileBrowsers {
             folder: path.trim().to_owned(),
             reason,
         };
-        let output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET)
-            .await
-            .map_err(refused)?;
+        // A closed tab takes its login with it: no line of the device is held
+        // for a list that nobody sees.
+        let output = tokio::select! {
+            biased;
+            _ = gone.wait_for(|gone| *gone) => return Err(BrowseError::NotConnected),
+            output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET) => output.map_err(refused)?,
+        };
         if let Some(line) = dir_listing::refusal(&output.text) {
             return Err(refused(device_text(line, 300, false)));
         }
         if output.text.trim().is_empty() {
             return Err(refused("the device answered nothing".into()));
         }
-        let ignored = platform
-            .ignored_lines
-            .as_deref()
+        // The built-in definition's, never a workspace's: a pattern of its
+        // own could hide files from the list.
+        let ignored = built_in_platform("ios")
+            .and_then(|platform| platform.ignored_lines)
             .and_then(|pattern| regex::Regex::new(pattern).ok());
-        Ok(match dir_listing::parse(&output.text, ignored.as_ref()) {
+        let read = if output.cut {
+            Err("it is longer than the app reads".into())
+        } else {
+            dir_listing::parse(&output.text, ignored.as_ref())
+        };
+        Ok(match read {
             Ok(listing) => DirAnswer::Listed { listing },
             Err(reason) => DirAnswer::Unread {
                 reason,
@@ -1786,6 +1804,7 @@ impl FileBrowsers {
 fn take(slots: &mut HashMap<BrowserId, Slot>, id: BrowserId) -> Option<Slot> {
     let slot = slots.remove(&id)?;
     slot.typed.let_go();
+    slot.gone.send_replace(true);
     Some(slot)
 }
 
@@ -2394,8 +2413,10 @@ async fn listing(sftp: &Sftp, path: &str) -> Result<Listing, FileError> {
 /// character among them, and no more than [`DIR_TEXT_MAX`].
 fn plain_text(text: &str) -> String {
     let shown = |c: &char| *c == '\n' || !(c.is_control() || crate::platform::invisible(*c));
-    let mut kept: String = text.chars().filter(shown).take(DIR_TEXT_MAX).collect();
-    if text.chars().filter(shown).nth(DIR_TEXT_MAX).is_some() {
+    let text = text.replace('\t', " ");
+    let mut chars = text.chars().filter(shown);
+    let mut kept: String = chars.by_ref().take(DIR_TEXT_MAX).collect();
+    if chars.next().is_some() {
         kept.push('…');
     }
     kept
