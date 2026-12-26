@@ -4,6 +4,7 @@
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
   import { giveToView } from "./keys";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { readAgain } from "./readAgain";
   import {
     inventory,
@@ -76,6 +77,18 @@
 
   type Step = "file" | "map" | "preview" | "report";
   let step = $state<Step>("file");
+  /** Whether the hosts are being written: nothing is lost then. */
+  let importing = $state(false);
+  /** Chosen for the file read, and not imported yet: asked about before
+   * something else closes the tab. */
+  const halfDone = $derived(
+    !importing && (step === "map" || step === "preview"),
+  );
+  closesWithWorkspace(
+    () => (halfDone ? "what you chose for the import from CSV" : null),
+    () => halfDone,
+    "tab",
+  );
   let path = $state("");
   let file = $state<CsvFileView | null>(null);
   /** Per column: `ignore`, `tags`, `folderPath`, `username`, `custom`,
@@ -235,16 +248,21 @@
 
   function run() {
     return attempt(async () => {
-      report = await runCsvImport(
-        workspace,
-        mapping,
-        target,
-        splitPort,
-        profiles(),
-        confirmed,
-      );
-      if (target) reveal(target, true);
-      step = "report";
+      importing = true;
+      try {
+        report = await runCsvImport(
+          workspace,
+          mapping,
+          target,
+          splitPort,
+          profiles(),
+          confirmed,
+        );
+        if (target) reveal(target, true);
+        step = "report";
+      } finally {
+        importing = false;
+      }
     });
   }
 

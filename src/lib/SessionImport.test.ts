@@ -6,6 +6,7 @@ import { afterEach, expect, test } from "vitest";
 import { fakeShell, pending, settle } from "../test/shell";
 import { workspaceView } from "../test/workspace";
 import { inventory, openSessionImport } from "./inventory.svelte";
+import { unsavedFormsInTabs } from "./leftBehind.svelte";
 import SessionImport from "./SessionImport.svelte";
 
 let shown: ReturnType<typeof mount> | null = null;
@@ -63,8 +64,16 @@ test("every step of an import names its tool", async () => {
   field.form!.requestSubmit();
   await settle();
   flushSync();
+  // Asked about before a layout, a switch or a quit drops it (#683).
+  expect(unsavedFormsInTabs()).toEqual([
+    "what you chose for the import from PuTTY or KiTTY",
+  ]);
   document.querySelector<HTMLElement>("[data-session-import=import]")!.click();
+  flushSync();
+  // Being written: a layout waits for it, and nothing is lost.
+  expect(unsavedFormsInTabs()).toEqual([]);
   await settle();
+  expect(unsavedFormsInTabs()).toEqual([]);
 
   for (const step of ["read", "preview", "run"])
     expect(

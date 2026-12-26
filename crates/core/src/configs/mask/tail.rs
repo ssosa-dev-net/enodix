@@ -66,7 +66,7 @@ const USER: Known = Known {
 
 /// A TACACS+ or RADIUS server.
 const SERVER: Known = Known {
-    alone: &["single-connection", "authentication", "accounting"],
+    alone: &["single-connection", "authentication", "accounting", "oobm"],
     with_one: &[
         "port",
         "auth-port",
@@ -77,6 +77,7 @@ const SERVER: Known = Known {
         "weight",
         "idle-time",
         "time-window",
+        "ack-reserved-interval",
         "vrf",
         "source-interface",
     ],
@@ -138,10 +139,78 @@ const SAP: Known = Known {
     with_one: &[],
 };
 
+/// After an SNMP secret on platforms that are not built in, each on its own
+/// form of line: Gaia, VRP, ArubaOS-Switch, VyOS and NVUE.
+const SNMP_OF: &[(&str, Known)] = &[
+    (
+        "set snmp community ",
+        Known {
+            alone: &["read-only", "read-write"],
+            with_one: &[],
+        },
+    ),
+    (
+        "snmp-agent ",
+        Known {
+            alone: &["v1", "v2c", "private-netmanager"],
+            with_one: &["acl", "mib-view"],
+        },
+    ),
+    (
+        "snmp-server community ",
+        Known {
+            alone: &["operator", "manager", "restricted", "unrestricted"],
+            with_one: &[],
+        },
+    ),
+    (
+        "snmp-server host ",
+        Known {
+            alone: &["not-info"],
+            with_one: &["trap-level"],
+        },
+    ),
+    (
+        "snmpv3 community ",
+        Known {
+            alone: &[],
+            with_one: &["sec-name", "tag"],
+        },
+    ),
+    (
+        "set service snmp community ",
+        Known {
+            alone: &[],
+            with_one: &["network"],
+        },
+    ),
+    (
+        "nv set system snmp-server ",
+        Known {
+            alone: &[],
+            with_one: &["oid", "engine-id"],
+        },
+    ),
+];
+
+/// A WLAN's pre-shared key on VRP.
+const WPA: Known = Known {
+    alone: &["aes", "tkip", "aes-tkip"],
+    with_one: &[],
+};
+
 /// Words that start another secret on the same line, which its own rule
 /// has masked.
 const NEXT_SECRET: &[&str] = &[
-    "password", "secret", "key", "auth", "priv", "md5", "sha1", "cak",
+    "password",
+    "secret",
+    "key",
+    "auth",
+    "priv",
+    "md5",
+    "sha1",
+    "cak",
+    "privacy-mode",
 ];
 
 /// Words between one of [`NEXT_SECRET`] and its secret that name it once
@@ -311,7 +380,11 @@ impl Line {
             ),
             (has("key"), &KEY),
             (has("sap pmk"), &SAP),
-            (lower.trim_start().starts_with("ntp "), &NTP),
+            (has(" pass-phrase "), &WPA),
+            (
+                lower.trim_start().starts_with(['n', 's']) && has("ntp "),
+                &NTP,
+            ),
             (has("authentication key "), &ROUTING_KEY),
             (has("digest secret "), &DIGEST),
         ] {
@@ -319,6 +392,13 @@ impl Line {
                 known.push(words);
             }
         }
+        let words = lower.trim_start();
+        known.extend(
+            SNMP_OF
+                .iter()
+                .filter(|(start, _)| words.starts_with(start))
+                .map(|(_, words)| words),
+        );
         Self {
             snmp,
             snmp_host: snmp && has(" host "),

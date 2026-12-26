@@ -10,6 +10,7 @@ import SchedulesPanel from "./SchedulesPanel.svelte";
 import type { JobPlan, StoredRun } from "./jobs";
 import type { WorkspaceView } from "./workspace";
 import { inventory } from "./inventory.svelte";
+import { openForms, unsavedForms } from "./leftBehind.svelte";
 import {
   lastOutcome,
   nextDueText,
@@ -135,6 +136,26 @@ function click(selector: string) {
   expect(element, selector).not.toBeNull();
   element!.click();
 }
+
+test("its form counts as not saved once something is changed", async () => {
+  await show(listed({ schedules: [nightly()] }));
+  click("[data-schedule-new]");
+  flushSync();
+  expect(openForms()).toEqual(["the form for a new schedule"]);
+  expect(unsavedForms()).toEqual([]);
+
+  const name = document.querySelector<HTMLInputElement>(
+    "[data-schedule-name]",
+  )!;
+  name.value = "Weekly";
+  name.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+  expect(unsavedForms()).toEqual(["the form for a new schedule"]);
+
+  click("[data-schedule-cancel]");
+  flushSync();
+  expect(unsavedForms()).toEqual([]);
+});
 
 test("a schedule shows when it runs, when it is next due and how its last run went", async () => {
   await show(listed({ schedules: [nightly()] }), [

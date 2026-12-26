@@ -73,7 +73,16 @@
         return `Delete ${mode.name}`;
     }
   });
-  closesWithWorkspace(() => heading && `“${heading}” in Credentials`);
+  /** Whether something was typed or chosen in the form open. */
+  let typed = $state(false);
+  $effect.pre(() => {
+    void mode;
+    typed = false;
+  });
+  closesWithWorkspace(
+    () => heading && `“${heading}” in Credentials`,
+    () => typed,
+  );
   /** What the credential agent was asked lately (#95), newest first. */
   let asked = $state<AgentRequest[]>([]);
   /** How many of them the list shows. */
@@ -194,7 +203,7 @@
       here.
     </p>
   {:else if mode.kind === "edit"}
-    <div class="form">
+    <div class="form" oninput={() => (typed = true)}>
       <h3 class="title" data-credentials-form="profile">{heading}</h3>
       {#key mode}
         <ProfileForm
@@ -203,12 +212,13 @@
           fixedName={mode.name}
           confirm="Save"
           onsaved={list}
+          onpicked={() => (typed = true)}
           oncancel={list}
         />
       {/key}
     </div>
   {:else if mode.kind === "secret"}
-    <div class="form">
+    <div class="form" oninput={() => (typed = true)}>
       <h3 class="title" data-credentials-form="secret">{heading}</h3>
       {#key mode}
         <SecretForm

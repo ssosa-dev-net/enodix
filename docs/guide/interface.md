@@ -304,8 +304,9 @@ it, and the terminals in tabs and split panes.
   with it), and stops a Python setup under way; the run then says
   "Cancelled: the app was closed while the job ran." If a session is
   connecting or connected in any window, a Files transfer runs or waits,
-  a job runs, or the description you typed for a folder, or an open form
-  for a platform or a highlight rule, is not saved, you
+  a job runs, or something you typed is not saved (a folder's description,
+  the form of a platform, a highlight rule, a credential profile, a secret or
+  a schedule, an import past its file, a job you did not start), you
   are asked once first ("1 job is still running.
   Closing cancels the job and closes every window.", "Close all" or
   Cancel, which has the focus); otherwise it closes at once. An edit still
@@ -468,7 +469,8 @@ it, and the terminals in tabs and split panes.
   workspace switcher, the vault's forms, the unlock and start-over screen,
   whether to save changes to a host or a snippet before its tab closes,
   saving a layout, opening one over Files tabs with transfers or text not
-  saved or over a platform or highlight rule form not saved, closing jump host
+  saved, over a platform or highlight rule form not saved, over an import past
+  its file or over a job filled in and not started, closing jump host
   connections that sessions share, closing the main window, and closing a session window with live sessions (over that window).
   So does "Remove a comment from …?": it shows the comments that a change
   would remove from a workspace file, and **Cancel** saves nothing (see
@@ -598,7 +600,8 @@ connection it can make are in [Trust and privacy](../trust.md).
 
 - The Windows 11 snap layouts menu on hovering Maximize is not available;
   Win+Z and the Win+arrow keys still work.
-- Session windows have been tried on Windows; on Linux they are built but
-  not yet tried on a desktop.
+- Session windows have been tried on Windows, and on Linux with XFCE: a
+  session moves to a window of its own and back. Other Linux desktops have not
+  been tried.
 - A Files tab does not move to another window: close it and open it where
   you want it.
