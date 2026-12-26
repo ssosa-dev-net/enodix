@@ -691,7 +691,7 @@ readable by anyone who can read your files:
 | A system ssh tab's copy of the keys for its host | a new `enodix-ssh-*` folder in your temporary folder (on Linux in `$XDG_RUNTIME_DIR`, else `$XDG_CACHE_HOME`, else `~/.cache`), removed when the tab's session ends (one a crash left is removed by the next tab after ten minutes) | No (public keys)          |
 | Where each host's login last went, what each host was when first seen, approved folders, the secrets marked as proxy logins, when each credential profile was last changed | `<data folder>\login-places.json` | No (addresses, folders, secret and profile names) |
 | In which way each device last accepted a stored password (the password method, keyboard-interactive or a console's login) | `<data folder>\login-methods.json` | No (addresses, ports, usernames; never the password) |
-| Approvals you gave on this computer (platform definitions, backup on login, agent and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
+| Approvals you gave on this computer (platform definitions, backup on login, agent, X11 and port forwards, and the like), and when | `<data folder>\approvals.json`, `agent_forwarding.json`, `x11_forwarding.json`, `remote_forwards.json`, and a `.lock` beside each (it holds nothing) | No |
 | The vault's record (which vault file was last seen) | `<local folder>\vault-record`            | No (it holds no secret)                 |
 | Whether you were asked where logins should be kept | `<local folder>\vault-offer`          | No (it says only that)                  |
 | The names of a data folder's own logins in the keychain (an id, the folder, the workspaces used in it before it got them, a hash for each computer and user whose keychain has them) | `<data folder>\keychain-names.json` and its `.lock`, only in a data folder given with `ENODIX_DATA_DIR` | No (it holds no login) |
@@ -1102,6 +1102,7 @@ with other text, at most 1024 bytes at once).
 | A system ssh tab behind jump hosts     | You, with **Open with the system ssh**                                | Each jump host in turn; a port on `127.0.0.1` that takes one connection, to the device through the last one |
 | A port forward                         | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | Listens on a loopback address only (`127.0.0.1` unless it names another); reaches what the device reaches |
 | Agent forwarding                       | You, with a host whose agent forwarding is on, once approved          | The device can ask your SSH agent to sign through the session   |
+| X11 forwarding                         | You, with a host whose X11 forwarding is on, once approved            | The device's programs reach the X server of this computer, over `127.0.0.1` or its local socket |
 | A remote port forward (`R`)            | You, by approving it in the session's pane or the Port forwards tab (for the session or tab, or always) | The device listens; each connection it takes reaches the service the forward names, as this computer reaches it |
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
@@ -1631,6 +1632,51 @@ dropped once a device may have refused it, at the first connection or at a
 transfer. Closing the tab drops it too: a transfer that was logging in with
 it may finish, and no other starts to.
 
+### Windows of a device's programs
+
+[X11 forwarding](guide/sessions.md#x11-forwarding) lets programs on a device
+draw windows on this computer's X server. An X server does not keep programs
+apart, so a hacked device could use it to watch or control a desktop. What
+holds:
+
+- **Off, and asked here.** It is on only where a workspace's
+  `x11_forwarding` asks for it and you said yes on this computer before the
+  login. `limited` can be allowed for good, for one host at one address;
+  `full` is asked in every tab. An administrator can
+  [forbid](guide/policy.md) both, or `full`.
+- **Limited is proved for each program.** The app has the X server make a cookie
+  for untrusted programs, new for each connection, and connects the device's
+  program with it. Then it connects once more with the same cookie and checks that the
+  X server treats that connection as untrusted. If not, the program gets no
+  connection: some X servers let a program in with full rights when they do
+  not know its cookie. Nothing the program sent beside its first message
+  reaches the X server before that check.
+- **What limited leaves open.** The device can read and replace what you copy, take over
+  the keyboard while it holds it, cover the screen with a window, read window
+  titles and see the windows of other limited hosts. It cannot take
+  pictures of your other windows, read what is typed in them or type into them.
+- **Full has no limits.** On an X11 desktop the device can type into a
+  terminal of yours, which is running programs as you. That does not end
+  with the session.
+- **The X server's own cookie stays here.** The device gets a random one,
+  made for this connection. The app compares it without giving away by
+  timing how much was right, and puts the X server's in its place.
+- **Only when asked for.** An X11 channel from a device that this session
+  did not ask for X11 is refused, a jump host's always. So is every other
+  kind of channel that only a client may open.
+- **Only this computer's X server.** `DISPLAY` naming another computer, or a
+  display that another `ssh` forwards, is refused. On Linux the X server's
+  socket has to belong to you or to root.
+- **It can be ended.** **Stop** in the session's header, 32 programs per session,
+  and it stops by itself when the X server does not answer for ten seconds,
+  or is slow again and again, as when a program holds it. Stopped holds for
+  the tab: a device that drops the connection gets nothing by the reconnect.
+
+What it does not cover: on Windows any user of the same computer can reach an
+X server listening on `127.0.0.1`, or start one there first; the app cannot
+tell whose it is. On a Windows computer that several people use at once, do
+not use it.
+
 ### The TFTP server
 
 One of the three servers the app can open to the network (#137), with the
@@ -2128,6 +2174,8 @@ computer** lists all of it, for every workspace:
   jobs that move files of this computer (`approvals.json`);
 - the hosts your SSH agent is always forwarded to
   (`agent_forwarding.json`);
+- the hosts whose programs always show their windows here, limited
+  (`x11_forwarding.json`);
 - the port forwards of a workspace that always open
   (`remote_forwards.json`).
 
@@ -2232,7 +2280,11 @@ taken as its first and use the logins without asking.
   forwards tabs, and the
   one-connection port of a system ssh tab behind jump hosts (all on
   `127.0.0.1`; a forward may use another loopback address or `::1`).
-- It does not forward X11 to devices. It forwards ports from a device back
+- It gives a device no way to your screen unless a host's **X11
+  forwarding** setting asks for it (off by default) and you have said yes on
+  this computer, in the session's pane before it logs in: see
+  [Windows of a device's programs](#windows-of-a-devices-programs).
+- It forwards ports from a device back
   to this computer (`ssh -R`) only for a remote forward you approved on this
   computer, in the session's pane or the Port forwards tab before it logs in. It forwards your SSH agent only to a host whose
   **Agent forwarding** setting asks for it (off by default) and only once

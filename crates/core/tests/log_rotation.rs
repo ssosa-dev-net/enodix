@@ -17,7 +17,7 @@ use enodix_core::approvals::{Approvals, KeptApprovals, RetentionKey, RetentionKi
 use enodix_core::logging::{LogFolder, LogNameTemplate, SessionLog};
 use enodix_core::session::{
     AgentApprovals, CloseReason, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
-    SessionManager, SessionState, SessionTarget, TerminalSize,
+    SessionManager, SessionState, SessionTarget, TerminalSize, X11Approvals,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Workspace};
 use support::{log_begun, next_state, output_ending_with, TestSshServer, COLOR_OUTPUT, PROMPT};
@@ -993,6 +993,7 @@ async fn a_log_retention_taken_back_deletes_nothing_more_in_an_open_tab() {
     let kept_approvals = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept_approvals.take_back_all().taken, 1);

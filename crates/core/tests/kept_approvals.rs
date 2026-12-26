@@ -23,6 +23,7 @@ use enodix_core::job::{self, JobOptions, JobStep, JobTarget, StartError};
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
 use enodix_core::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, RemoteForwardApprovals, RemoteForwardKey,
+    X11Approvals,
 };
 use enodix_core::workspace::{SavedJob, Workspace};
 use serde_json::{json, Value};
@@ -131,6 +132,9 @@ fn give_every_kind(data: &Path) {
     let mut workspace = Workspace::open(folder.path()).unwrap();
     approvals.save_job(&mut workspace, None, &send).unwrap();
     AgentApprovals::in_data_folder(data)
+        .remember(agent_to("r1.yaml"))
+        .unwrap();
+    X11Approvals::in_data_folder(data)
         .remember(agent_to("r1.yaml"))
         .unwrap();
     let forwards = RemoteForwardApprovals::in_data_folder(data);
@@ -248,6 +252,9 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
         values(agent, "Open from"),
         [PathBuf::from("/srv/lab").display().to_string()]
     );
+    let x11 = one(&list, ApprovalKind::X11Forwarding);
+    assert_eq!(values(x11, "Address"), ["10.0.0.2 port 22"]);
+    assert!(x11.allows.contains("what you copy"), "{}", x11.allows);
     let opened = one(&list, ApprovalKind::PortForward);
     assert_eq!(values(opened, "Forward"), ["L 8080:db:5432"]);
     assert!(

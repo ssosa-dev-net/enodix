@@ -435,7 +435,8 @@ fn the_ways_around_are_closed_while_the_app_runs() {
             assert_eq!(start().unwrap()["ended"], Value::Null);
 
             policy.becomes(
-                "agent_forwarding: forbidden\nport_forwards: forbidden\n\
+                "agent_forwarding: forbidden\nx11_forwarding: forbidden\n\
+                 port_forwards: forbidden\n\
                  temporary_servers: forbidden\nshared_jump_logins: forbidden\n",
                 &told,
             );
@@ -443,7 +444,7 @@ fn the_ways_around_are_closed_while_the_app_runs() {
             assert_eq!(view["preferences"][0]["field"], "shareJumpHosts");
             let settings = view["settings"].as_array().unwrap();
             let held: Vec<_> = settings.iter().map(|held| &held["field"]).collect();
-            assert_eq!(held, ["agent_forwarding", "forwards"]);
+            assert_eq!(held, ["agent_forwarding", "x11_forwarding", "forwards"]);
 
             jumps::eventually("the shared connection closed", || kept() == 0);
             jumps::eventually("the server stopped", || {

@@ -2112,10 +2112,90 @@ never to a jump host, and only for terminal sessions: jobs, file
 connections, the back up on login and script tunnels do not forward it,
 even to a host you always forward to. A quick connection never does.
 
+## X11 forwarding
+
+X11 forwarding shows the windows of graphical programs that run on a Linux
+or Unix server on your own screen: start `xeyes` or a vendor's setup tool in
+the session, and its window opens here. It works over SSH only and is off
+unless a workspace turns it on, with the **X11 forwarding** setting
+(`x11_forwarding: limited` or `full` in a host file or a folder's
+`_folder.yaml`, or "X11 forwarding" in the side panel).
+
+**You need an X server here**, the program that draws the windows. enodix has
+none of its own.
+
+- **Windows:** install one, such as [VcXsrv](https://github.com/marchaesen/vcxsrv),
+  and start it before you connect. enodix looks for the display `:0`, or the one the
+  environment variable `DISPLAY` names. Leave the X server's access control on
+  ("Disable access control" not ticked).
+- **Linux:** your desktop has one, and `DISPLAY` names it. On an X11 desktop
+  both kinds work. On most Wayland desktops only `full` does, because the X
+  server there (Xwayland) cannot set the limits.
+
+The server needs `X11Forwarding yes` in its `sshd_config` and `xauth`
+installed. When something is missing, the session opens all the same and says
+in the terminal what it was.
+
+### Limited or full
+
+Whoever has administrator rights on the server can use the forwarded display
+too, not only the program you started. How much they can do is what you choose:
+
+| While the session is open, the server can | `limited` | `full` |
+| ----------------------------------------- | --------- | ------ |
+| Open windows, also on top of all others   | Yes       | Yes    |
+| Read what you copy                        | Yes       | Yes    |
+| Take over the keyboard                    | Yes       | Yes    |
+| Read the titles of your windows           | Yes       | Yes    |
+| See windows of other limited hosts        | Yes       | Yes    |
+| Take pictures of your other windows       | No        | Yes    |
+| Read what you type in them                | No        | Yes    |
+| Type into them                            | No        | Yes    |
+
+"Your windows" are those the X server draws: on a Linux X11 desktop all of
+them, a terminal too, so with `full` the server can run programs as you, and
+what those change stays after the session. On Wayland it is the windows of
+older programs (those that use Xwayland), and on Windows the X server's own.
+Copied text is shared with Windows by most X servers.
+
+`limited` is `ssh -X` and `full` is `ssh -Y`. enodix checks for each program that the
+X server really limits it. Where it does not or cannot, no window opens:
+`limited` never becomes `full` by itself. Some programs do not work with
+`limited`, most often those that draw with OpenGL.
+
+### The question before it is on
+
+The setting only asks. A terminal session to a host with it asks you first,
+in its pane, before it logs in:
+
+- **Connect without windows** (the default; Escape answers it too).
+- **Allow for this session**: this tab and its reconnects, and for `limited`
+  its duplicates.
+- **Always allow for this host**, for `limited` only: kept in the app's data
+  folder (`x11_forwarding.json`), never in the workspace, for the same host,
+  address, port, workspace and folder as
+  [agent forwarding](#agent-forwarding) keeps it. Preferences lists it and
+  [takes it back](#taking-an-approval-back).
+
+`full` asks in every tab, a duplicate too.
+
+While it is on, the session's header shows **X11** or **X11 full**.
+**Stop** beside it closes the windows at once, and no more open in
+this tab, also after a reconnect; a new tab asks again. If the X server stops answering for ten
+seconds, or is slow three times in a row, because a program holds it or it
+hangs, enodix stops the forwarding by itself, in the same way.
+
+Only the device itself gets it, never a jump host, and only terminal
+sessions: jobs, file connections, scripts and quick connections do not.
+A session shows up to 32 programs at once. Only a display of this
+computer is used, not one of another computer that `DISPLAY` names. An administrator
+can [forbid it, or `full` alone](policy.md).
+
 ## Taking an approval back
 
 Everything you allowed for good because a workspace asked is listed in
-**Preferences → Approvals on this computer**: agents always forwarded, port
+**Preferences → Approvals on this computer**: agents always forwarded, limited
+X11 always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
 CA files, and with them log folders, platform definitions, backups on login, retentions
 that delete old history and saved jobs that move files of this computer. Open a row to read exactly what it covers. Each
@@ -2404,8 +2484,8 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   names them; a device that names its address differently than it was asked
   has its connections refused. Remote forwards to a Unix socket and remote
   SOCKS (`ssh -R port` alone) are not supported.
-- X11 forwarding is not supported, and not planned for 1.0
-  ([Coming from another client](coming-from-another-client.md)).
+- [X11 forwarding](#x11-forwarding) has been tried on Linux; on Windows it is
+  built but not yet tried with an X server. There is no built-in X server.
 - Session windows have been checked on Windows, and on Linux with XFCE: a
   session moves to a window of its own and back. Other Linux desktops have not
   been tried.

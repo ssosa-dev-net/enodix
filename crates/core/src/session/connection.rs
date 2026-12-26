@@ -200,7 +200,10 @@ impl FileConnection {
                         known_hosts.clone(),
                         asker,
                         &mut prompter,
-                        remote_forwards,
+                        ssh::ServerOpens {
+                            remote_forwards,
+                            x11: None,
+                        },
                     ),
                     |asked| {
                         let _ = events_tx.send(asked.into());

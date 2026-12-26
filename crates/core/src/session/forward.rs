@@ -472,7 +472,7 @@ pub const REMOTE_CONNECTIONS_MAX: usize = 16;
 /// How much of a remote forward's connection may wait unread: less than of
 /// the others before one that is not read ends, as the device decides how
 /// many there are and what they carry.
-fn remote_unread() -> UnreadLimits {
+pub(super) fn remote_unread() -> UnreadLimits {
     UnreadLimits {
         limit: 8 * 1024 * 1024,
         ..UnreadLimits::default()

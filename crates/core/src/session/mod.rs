@@ -51,6 +51,7 @@ mod telnet;
 mod tls;
 mod unclaimed;
 mod unread;
+mod x11;
 
 /// What a fuzzer drives here ([`crate::fuzzing`]).
 #[cfg(any(test, fuzzing))]
@@ -185,6 +186,10 @@ pub use system_ssh::{
 };
 pub(crate) use unread::Unread;
 pub use unread::UnreadLimits;
+pub use x11::{
+    X11Approvals, X11Decision, X11Display, X11Kind, X11Question, FILE_NAME as X11_FORWARDING_FILE,
+    X11_CONNECTIONS_MAX,
+};
 
 /// Identifies one session within its [`SessionManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -559,6 +564,10 @@ pub struct SshTarget {
     /// only asks: it forwards once the user approves it
     /// ([`SessionEvent::AgentForwarding`]).
     pub agent_forwarding: bool,
+    /// Forward X11 from the target (never from its jump hosts), of this
+    /// kind (#687). This only asks, as [`Self::agent_forwarding`]
+    /// ([`SessionEvent::X11Forwarding`]).
+    pub x11_forwarding: Option<X11Kind>,
     /// How long opening the session may wait on the device: for the TCP
     /// connection, the SSH handshake, each answer while logging in, and the
     /// shell to start. The time the user takes to answer a question (host
@@ -865,6 +874,14 @@ pub enum SessionEvent {
     /// Nothing is sent to the device until
     /// [`SessionManager::decide_agent_forwarding`] (or closing) decides.
     AgentForwarding(AgentForwardingQuestion),
+    /// The same for the windows of the device's programs (#687): asked of a
+    /// workspace host whose settings ask for X11 forwarding, and answered
+    /// with [`SessionManager::decide_x11_forwarding`] (or closing).
+    X11Forwarding(X11Question),
+    /// The kind of X11 forwarding the connection has from now on, or `None`
+    /// once it has none any more: stopped ([`SessionManager::stop_x11`]), or
+    /// ended because the X server hangs. Sent only when it had one.
+    X11(Option<X11Kind>),
     /// Before connecting, a session to a workspace host with a remote port
     /// forward (`R`, #126) asks whether to open it, once per forward,
     /// unless the user has approved it for this host or answered for this
@@ -1911,6 +1928,12 @@ pub struct OpenOptions {
     /// always asks ([`SessionEvent::AgentForwarding`]). Duplicates and
     /// reconnects keep it.
     pub forward_agent_without_asking: bool,
+    /// The same for X11 ([`SshTarget::x11_forwarding`]): a session opened
+    /// by its target alone forwards it only so, and one to a workspace host
+    /// ignores this and asks.
+    pub forward_x11_without_asking: bool,
+    /// The X server X11 connections go to.
+    pub x11_display: X11Display,
     /// Whether an SSH session to a workspace host ([`SessionManager::open_host`])
     /// also opens the user's own forwards of that host, kept on this
     /// computer ([`OwnForwards`], #126), without asking. Only a terminal the
@@ -2007,6 +2030,8 @@ struct Inner {
     serial_ports: Arc<dyn SerialPorts>,
     /// The hosts the user always forwards the agent to.
     agent_approvals: AgentApprovals,
+    /// The hosts whose limited X11 forwarding is always allowed (#687).
+    x11_approvals: X11Approvals,
     /// The remote forwards the user always opens (#126).
     remote_approvals: RemoteForwardApprovals,
     /// The forwards users keep for themselves, per host (#126).
@@ -2078,6 +2103,11 @@ struct Entry {
     agent_answer: Arc<Mutex<Option<agent_approval::TabAnswer>>>,
     /// Whether this connection forwards the agent, once settled.
     agent_live: Arc<AtomicBool>,
+    /// The tab's answer about X11, and what its connection carries X11 with.
+    x11_answer: Arc<Mutex<Option<x11::TabAnswer>>>,
+    x11_live: Arc<Mutex<Option<Arc<x11::Access>>>>,
+    /// X11 was stopped in this tab: its reconnects forward none.
+    x11_stopped: Arc<AtomicBool>,
     /// What the tab answered about its remote forwards, for its
     /// reconnects (#126).
     remote_answers: remote_approval::TabAnswers,
@@ -2121,6 +2151,7 @@ impl Drop for Entry {
 struct Copied {
     /// That tab's answer about forwarding the agent.
     agent_answer: Option<agent_approval::TabAnswer>,
+    x11_answer: Option<x11::TabAnswer>,
 }
 
 /// How the manager reaches an open session.
@@ -2261,6 +2292,7 @@ impl SessionManager {
                 known_hosts,
                 serial_ports,
                 agent_approvals: AgentApprovals::in_memory(),
+                x11_approvals: X11Approvals::in_memory(),
                 remote_approvals: RemoteForwardApprovals::in_memory(),
                 own_forwards: OwnForwards::in_memory(),
                 approvals: crate::approvals::Approvals::in_memory(),
@@ -2294,6 +2326,15 @@ impl SessionManager {
         Arc::get_mut(&mut self.inner)
             .expect("agent approvals are set on a new manager")
             .agent_approvals = approvals;
+        self
+    }
+
+    /// The same for the hosts whose limited X11 forwarding the user always
+    /// allows (#687).
+    pub fn with_x11_approvals(mut self, approvals: X11Approvals) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("X11 approvals are set on a new manager")
+            .x11_approvals = approvals;
         self
     }
 
@@ -2598,7 +2639,9 @@ impl SessionManager {
             return Err(SessionError::VaultLocked);
         }
         let channel_agent = copied.is_some();
-        let agent_answer = copied.and_then(|copied| copied.agent_answer);
+        let (agent_answer, x11_answer) = copied
+            .map(|copied| (copied.agent_answer, copied.x11_answer))
+            .unwrap_or_default();
         let id = SessionId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let parent = channel_of.and_then(|of| {
             open_session(&sessions, of)
@@ -2614,6 +2657,9 @@ impl SessionManager {
                 channel_of,
                 agent_answer: Arc::new(Mutex::new(agent_answer)),
                 agent_live: Arc::new(AtomicBool::new(false)),
+                x11_answer: Arc::new(Mutex::new(x11_answer)),
+                x11_live: Arc::default(),
+                x11_stopped: Arc::default(),
                 remote_answers: remote_approval::TabAnswers::default(),
                 proxy_answers: proxy_command::TabAnswers::default(),
                 anti_idle_answers: anti_idle::TabAnswers::default(),
@@ -2793,13 +2839,21 @@ impl SessionManager {
             let sessions = self.inner.sessions();
             let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
             // It follows the answer the tab it copies gave about forwarding
-            // the agent.
+            // the agent, and about limited X11, unless that was stopped.
             let copied = Copied {
                 agent_answer: entry
                     .agent_answer
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
+                x11_answer: entry
+                    .x11_answer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .filter(|answer| {
+                        answer.is_for_duplicates() && !entry.x11_stopped.load(Ordering::Acquire)
+                    }),
             };
             // A duplicate forwards nothing: the session it copies does.
             let options = OpenOptions {
@@ -3157,6 +3211,40 @@ impl SessionManager {
             }
             _ => None,
         };
+        // X11 the same way (#687); the policy is asked as it is settled.
+        let x11_wanted = match &entry.target {
+            SessionTarget::Ssh(ssh) if !channel => ssh.x11_forwarding,
+            _ => None,
+        };
+        let x11_leave = match (&entry.target, &entry.origin, x11_wanted) {
+            (SessionTarget::Ssh(ssh), Some(origin), Some(kind)) => {
+                x11::Leave::Asked(Box::new(x11::Gate {
+                    key: AgentForwardingKey {
+                        workspace: origin.workspace_identity(),
+                        folder: crate::app_state::resolved_path(origin.workspace()),
+                        host: origin.host().to_string(),
+                        address: ssh.host.clone(),
+                        port: ssh.port,
+                    },
+                    question: X11Question {
+                        id: QuestionId::default(),
+                        name: origin.name().to_owned(),
+                        host: ssh.host.clone(),
+                        port: ssh.port,
+                        kind,
+                    },
+                    approvals: self.inner.x11_approvals.clone(),
+                    answer: entry.x11_answer.clone(),
+                }))
+            }
+            (_, None, Some(_)) if entry.options.forward_x11_without_asking => x11::Leave::Given,
+            _ => x11::Leave::No,
+        };
+        let x11_display = entry.options.x11_display.clone();
+        let x11_live = entry.x11_live.clone();
+        let x11_stopped = entry.x11_stopped.clone();
+        *x11_live.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let channel_x11 = entry.channel_agent;
         let multi_send = self.inner.multi_send.clone();
         let step_runs = self.inner.step_runs.clone();
         let moves: Arc<[crate::credentials::AddressChange]> = entry
@@ -3216,6 +3304,7 @@ impl SessionManager {
                 forward_options,
                 own_forwards: own_names,
                 forwards,
+                x11: None,
                 remote_targets: Vec::new(),
                 id,
                 multi_send,
@@ -3250,7 +3339,11 @@ impl SessionManager {
                 _ if unlogged.is_some() => unlogged.unwrap_or(CloseReason::ClosedLocally),
                 _ if answers.is_some() => answers.unwrap_or(CloseReason::ClosedLocally),
                 SessionTarget::Ssh(_) if channel => {
-                    ssh::run_channel(parent, channel_agent, &mut link).await
+                    let asks = ssh::ShellAsks {
+                        agent: channel_agent,
+                        x11: channel_x11,
+                    };
+                    ssh::run_channel(parent, asks, &mut link).await
                 }
                 SessionTarget::Ssh(mut target) => 'ssh: {
                     if let Some(gate) = agent_gate {
@@ -3265,6 +3358,15 @@ impl SessionManager {
                         target.agent_forwarding &= forward_unasked;
                     }
                     agent_live.store(target.agent_forwarding, Ordering::Release);
+                    let Some(x11) =
+                        x11::settle(x11_wanted, x11_leave, &x11_display, &x11_stopped, &mut link)
+                            .await
+                    else {
+                        break 'ssh CloseReason::ClosedLocally;
+                    };
+                    *x11_live.lock().unwrap_or_else(PoisonError::into_inner) = x11.clone();
+                    let _ends = x11.clone().map(x11::Access::ends_with_session);
+                    link.x11 = x11;
                     let Some(settled) = remote_approval::settle_all(
                         remote_gates,
                         &mut link,
@@ -3664,6 +3766,56 @@ impl SessionManager {
         answers: Vec<String>,
     ) -> Result<(), SessionError> {
         self.send(id, Command::Answer(Reply::to(prompt, answers)))
+    }
+
+    /// Answers the [`SessionEvent::X11Forwarding`] question waiting, whatever
+    /// it is; a person's answers go through
+    /// [`Self::decide_x11_forwarding_question`].
+    pub fn decide_x11_forwarding(
+        &self,
+        id: SessionId,
+        decision: X11Decision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::X11Forwarding(Reply::current(decision)))
+    }
+
+    /// Answers the X11 forwarding question `question` ([`X11Question::id`])
+    /// only: nothing happens if another one waits by now.
+    pub fn decide_x11_forwarding_question(
+        &self,
+        id: SessionId,
+        question: QuestionId,
+        decision: X11Decision,
+    ) -> Result<(), SessionError> {
+        self.send(id, Command::X11Forwarding(Reply::to(question, decision)))
+    }
+
+    /// The kind of X11 forwarding the session `id` has now, if any (a second
+    /// channel's is its connection's, as [`Self::agent_forwarded`]).
+    pub fn x11_forwarded(&self, id: SessionId) -> Result<Option<X11Kind>, SessionError> {
+        Ok(self.x11_of(id)?.and_then(|x11| x11.forwards()))
+    }
+
+    /// Stops the X11 forwarding of the session `id`: its programs' windows
+    /// close, and the device gets no more in this tab, its reconnects too.
+    pub fn stop_x11(&self, id: SessionId) -> Result<(), SessionError> {
+        if let Some(x11) = self.x11_of(id)? {
+            x11.stop();
+        }
+        Ok(())
+    }
+
+    fn x11_of(&self, id: SessionId) -> Result<Option<Arc<x11::Access>>, SessionError> {
+        let sessions = self.inner.sessions();
+        let entry = sessions.get(&id).ok_or(SessionError::NotFound)?;
+        let entry = match entry.channel_of {
+            None => Some(entry),
+            Some(of) => sessions.get(&of).filter(|_| entry.channel_agent),
+        };
+        Ok(entry.and_then(|entry| {
+            let live = entry.x11_live.lock();
+            live.unwrap_or_else(PoisonError::into_inner).clone()
+        }))
     }
 
     /// Answers the [`SessionEvent::AgentForwarding`] question waiting,
@@ -4094,6 +4246,7 @@ enum Command {
     HostKey(Reply<HostKeyDecision>),
     /// The answer about forwarding the agent.
     AgentForwarding(Reply<AgentForwardingDecision>),
+    X11Forwarding(Reply<X11Decision>),
     /// The answer about opening a remote forward.
     RemoteForward(RemoteAnswer),
     /// A break on a serial line.
@@ -4102,9 +4255,9 @@ enum Command {
     /// channel; transports without channels drop the reply.
     OpenChannel {
         size: TerminalSize,
-        /// Whether to ask the device to forward the agent on it, if the
-        /// connection forwards it.
-        forward_agent: bool,
+        /// What to ask the device to forward on it, where the connection
+        /// forwards it.
+        asks: ssh::ShellAsks,
         reply: tokio::sync::oneshot::Sender<Result<ssh::OpenedChannel, OpenError>>,
     },
     /// A file transfer; a local shell drops the reply.
@@ -4128,6 +4281,16 @@ enum Command {
 /// What a session does each time it connects, given that connection's
 /// events.
 type OnConnected = Box<dyn Fn(&mpsc::UnboundedSender<SessionEvent>) + Send>;
+
+/// `text` for the terminal, on lines of its own and dim: what the app says,
+/// not the device.
+fn notice(text: &str) -> Vec<u8> {
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("\r\n\x1b[2m--- {text} ---\x1b[0m\r\n").into_bytes()
+}
 
 /// A transport's side of the session interface: where it takes commands from
 /// and reports output and state to. Each transport is a function that drives
@@ -4171,6 +4334,8 @@ struct Link {
     own_forwards: Vec<String>,
     /// Those forwards, as they run (shared with the manager's handle).
     forwards: Arc<forward::Forwards>,
+    /// What the connection carries X11 with, if it forwards it (#687).
+    x11: Option<Arc<x11::Access>>,
     /// Where each approved remote forward's connections go, by name, as
     /// looked up before connecting (or why it could not be) (#126).
     remote_targets: Vec<(String, forward::Target)>,
@@ -4732,6 +4897,7 @@ impl Link {
                 }
                 // Not connected: a second channel cannot open yet.
                 Command::AgentForwarding(_)
+                | Command::X11Forwarding(_)
                 | Command::RemoteForward(_)
                 | Command::Break
                 | Command::OpenChannel { .. }
@@ -4833,11 +4999,7 @@ impl Link {
     /// no output of the device. Never given a secret.
     fn say(&mut self, text: &str) {
         self.log_notes.note(text);
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let line = format!("\r\n\x1b[2m--- {text} ---\x1b[0m\r\n").into_bytes();
+        let line = notice(text);
         self.flow.read(line.len());
         let _ = self.events.send(SessionEvent::Output(line));
     }
@@ -5002,6 +5164,26 @@ impl Link {
             },
         )
         .await
+    }
+
+    /// The same for X11 forwarding (#687).
+    async fn ask_x11_forwarding(&mut self, mut question: X11Question) -> Option<X11Decision> {
+        question.id = QuestionIds.next();
+        let id = question.id;
+        self.ask_before_connecting(
+            SessionEvent::X11Forwarding(question),
+            |command| match command {
+                Command::X11Forwarding(reply) if reply.answers(id) => Some(*reply.value()),
+                _ => None,
+            },
+        )
+        .await
+    }
+
+    /// Resolves once the session is closed while something else is waited
+    /// for, before connecting; whatever else is asked of it is dropped.
+    async fn closed_while_waiting(&mut self) {
+        while !matches!(self.command().await, Command::Close) {}
     }
 
     /// Sends `question` and waits for the command `answer` takes; any

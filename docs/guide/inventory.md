@@ -112,6 +112,7 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | `proxy_command` | A program and its arguments that carry the first connection over their input and output, with `%h`, `%p` and `%r` for the host, port and user (`ssh -W %h:%p bastion`); never run in a shell, and only once you approve it on this computer. Not with `proxy` in the same file (see [Proxy commands](sessions.md#proxy-commands)) | none |
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
+| `x11_forwarding` | `off`, `limited` or `full`: show the windows of the device's graphical programs on this computer (see [X11 forwarding](sessions.md#x11-forwarding)) | `off` |
 | `answer_login` | `true` or `false`: telnet and serial sessions answer the device's own username and password questions from the credential profile, once each (see [Sessions](sessions.md)) | `false` |
 | `enter_enable` | `true` or `false`: after a login `answer_login` answered, telnet and serial sessions send the platform's privilege command at the first user-mode prompt and answer its password question with the profile's enable secret, once (see [Sessions](sessions.md)) | `false` |
 | `connect_timeout` | Seconds to wait for the device, 1 to 3600 | 15 |
@@ -258,7 +259,7 @@ A save in the app changes only the lines of what you edited. In the rest of the 
 
 ## Folders and inheritance
 
-A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `proxy`, `proxy_login`, `proxy_command`, `legacy_crypto`, `agent_forwarding`, `answer_login`, `enter_enable`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `break_sequence`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_actions`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
+A folder can hold a `_folder.yaml` file. It can set a `description`, `tags`, and any of the connection settings above (`platform`, `protocol`, `port`, `credential_profile`, `jump_host`, `proxy`, `proxy_login`, `proxy_command`, `legacy_crypto`, `agent_forwarding`, `x11_forwarding`, `answer_login`, `enter_enable`, `connect_timeout`, `keepalive`, `keepalive_max`, `anti_idle`, `anti_idle_send`, `break_sequence`, `logging`, `verify_uploads`, `auto_reconnect`, `log_timestamps`, `log_time_zone`, `log_header`, `log_actions`, `log_rotate_daily`, `log_max_size`, `log_keep_days`, `log_raw`, `backup_on_login`, `backup_keep_versions`, `backup_keep_days`, `environment`, `paste_line_delay`, `paste_wait_prompt`, `terminal_type`, `backspace`, `delete_key`, `encoding`, `serial`, `web_links` and `forwards`). Everything below the folder inherits them.
 
 ```yaml
 # Europe/_folder.yaml
@@ -661,7 +662,7 @@ Every import finishes with a report of what was created, replaced, skipped and w
 The CSV holds what each host sets **itself**. A port, tag or environment a host takes from its folder is not written, so after an import the host still inherits it from whatever folder it lands in. The CSV cannot carry:
 
 - the settings, descriptions and tags of folders;
-- the settings the import has no column for (timeouts, keepalives, anti-idle, backups, paste pacing, encoding, keys, agent forwarding, log options, upload checks, reconnect), web links, port forwards and pinned buttons (the JSON has most of them). Each such setting a host sets itself is listed as `<host id>: <key>` (for example `Core/r1.yaml: connect_timeout`), so the notice is complete; it shows the first eight entries and counts the rest;
+- the settings the import has no column for (timeouts, keepalives, anti-idle, backups, paste pacing, encoding, keys, agent and X11 forwarding, log options, upload checks, reconnect), web links, port forwards and pinned buttons (the JSON has most of them). Each such setting a host sets itself is listed as `<host id>: <key>` (for example `Core/r1.yaml: connect_timeout`), so the notice is complete; it shows the first eight entries and counts the rest;
 - the username (a host stores only a credential profile name);
 - a custom field whose name the import would read as a built-in column, such as `role` when no host has a role, and a tag containing `,`, `;` or `|`;
 - a custom field key that differs only in case between hosts: the first spelling is the column, the others are listed;

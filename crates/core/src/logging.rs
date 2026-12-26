@@ -77,6 +77,7 @@ pub(crate) use integrity::{
     hex, ActionKind, By, Device, Entry, FileChangeKind, History, JobHostName, JobResult, KeptFile,
 };
 use integrity::{Event, Identity, Outside};
+pub(crate) use machine::system_computers;
 #[cfg(windows)]
 pub(crate) use machine::system_user;
 pub use machine::{start_operator_lookup, wait_for_operator_lookup};

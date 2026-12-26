@@ -15,7 +15,7 @@ use enodix_core::job::results::{RunStore, StoredRun};
 use enodix_core::job::{
     self, FileJobQuestion, HostState, JobPlan, JobStep, JobTarget, PlanError, Unattended,
 };
-use enodix_core::session::{AgentApprovals, RemoteForwardApprovals};
+use enodix_core::session::{AgentApprovals, RemoteForwardApprovals, X11Approvals};
 use enodix_core::workspace::{HostId, SavedJob, Workspace, JOBS_FILE};
 use support::jobs::{folder, host, run, Lab};
 use support::{TestSshServer, WAIT};
@@ -300,6 +300,7 @@ fn the_approval_is_listed_and_taken_back() {
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     let list = kept.list(&ApprovalNames::default());

@@ -59,7 +59,7 @@ use crate::job::JobTarget;
 use crate::logging::ActionRecord;
 use crate::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, ForwardKind, PortForward,
-    RemoteForwardApprovals, RemoteForwardKey, KEPT_KEYS,
+    RemoteForwardApprovals, RemoteForwardKey, X11Approvals, KEPT_KEYS,
 };
 use crate::workspace::{read_workspace_id, HostId, Workspace};
 
@@ -87,18 +87,21 @@ pub enum ApprovalKind {
     FileJob,
     /// The SSH agent always forwarded to a host (#26).
     AgentForwarding,
+    /// X11 always forwarded from a host, limited (#687).
+    X11Forwarding,
     /// A workspace's port forward always opened (#126, #98).
     PortForward,
 }
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Platform,
         Self::LoginBackup,
         Self::FileJob,
         Self::ProxyCommand,
         Self::AgentForwarding,
+        Self::X11Forwarding,
         Self::PortForward,
         Self::AntiIdleText,
         Self::BreakSequence,
@@ -120,6 +123,7 @@ impl ApprovalKind {
             Self::Retention => "Deleting old history",
             Self::FileJob => "Saved job that moves files",
             Self::AgentForwarding => "Agent forwarding",
+            Self::X11Forwarding => "X11 forwarding (limited)",
             Self::PortForward => "Port forward",
         }
     }
@@ -127,7 +131,12 @@ impl ApprovalKind {
     /// The kinds kept in the file of [`Approvals`], in the order they are
     /// listed: all but those a session's own files keep.
     pub(super) fn in_approvals_file() -> Vec<Self> {
-        let others = |kind: &Self| !matches!(kind, Self::AgentForwarding | Self::PortForward);
+        let others = |kind: &Self| {
+            !matches!(
+                kind,
+                Self::AgentForwarding | Self::X11Forwarding | Self::PortForward
+            )
+        };
         Self::ALL.into_iter().filter(others).collect()
     }
 
@@ -143,7 +152,7 @@ impl ApprovalKind {
             Self::BreakSequence => super::BREAK_SEQUENCES,
             Self::Retention => super::RETENTIONS,
             Self::FileJob => super::FILE_JOBS,
-            Self::AgentForwarding | Self::PortForward => KEPT_KEYS,
+            Self::AgentForwarding | Self::X11Forwarding | Self::PortForward => KEPT_KEYS,
         }
     }
 
@@ -163,7 +172,9 @@ impl ApprovalKind {
             Self::BreakSequence => all::<ApprovedBreakSequence>(document, list),
             Self::Retention => all::<RetentionKey>(document, list),
             Self::FileJob => all::<FileJobKey>(document, list),
-            Self::AgentForwarding => all::<AgentForwardingKey>(document, list),
+            Self::AgentForwarding | Self::X11Forwarding => {
+                all::<AgentForwardingKey>(document, list)
+            }
             Self::PortForward => all::<RemoteForwardKey>(document, list),
         }
     }
@@ -331,6 +342,7 @@ impl ApprovalNames {
 pub struct KeptApprovals {
     approvals: ApprovalFile,
     agents: ApprovalFile,
+    x11: ApprovalFile,
     forwards: ApprovalFile,
 }
 
@@ -339,11 +351,13 @@ impl KeptApprovals {
     pub fn new(
         approvals: &Approvals,
         agents: &AgentApprovals,
+        x11: &X11Approvals,
         forwards: &RemoteForwardApprovals,
     ) -> Self {
         Self {
             approvals: approvals.file.clone(),
             agents: agents.file().clone(),
+            x11: x11.file().clone(),
             forwards: forwards.file().clone(),
         }
     }
@@ -354,6 +368,7 @@ impl KeptApprovals {
         Self::new(
             &Approvals::in_data_folder(data_folder),
             &AgentApprovals::in_data_folder(data_folder),
+            &X11Approvals::in_data_folder(data_folder),
             &RemoteForwardApprovals::in_data_folder(data_folder),
         )
     }
@@ -368,6 +383,7 @@ impl KeptApprovals {
                 .approvals
                 .with_record(recorded(ApprovalKind::in_approvals_file())),
             agents: self.agents.with_record(one(ApprovalKind::AgentForwarding)),
+            x11: self.x11.with_record(one(ApprovalKind::X11Forwarding)),
             forwards: self.forwards.with_record(one(ApprovalKind::PortForward)),
         }
     }
@@ -375,16 +391,18 @@ impl KeptApprovals {
     fn file_of(&self, kind: ApprovalKind) -> &ApprovalFile {
         match kind {
             ApprovalKind::AgentForwarding => &self.agents,
+            ApprovalKind::X11Forwarding => &self.x11,
             ApprovalKind::PortForward => &self.forwards,
             _ => &self.approvals,
         }
     }
 
     /// Each file with the kinds it keeps.
-    fn files(&self) -> [(&ApprovalFile, Vec<ApprovalKind>); 3] {
+    fn files(&self) -> [(&ApprovalFile, Vec<ApprovalKind>); 4] {
         [
             (&self.approvals, ApprovalKind::in_approvals_file()),
             (&self.agents, vec![ApprovalKind::AgentForwarding]),
+            (&self.x11, vec![ApprovalKind::X11Forwarding]),
             (&self.forwards, vec![ApprovalKind::PortForward]),
         ]
     }
@@ -518,6 +536,9 @@ fn listed(
         ApprovalKind::FileJob => all(kind, document.entries(list)?, |key| file_job(key, names)),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
+        }),
+        ApprovalKind::X11Forwarding => all(kind, document.entries(list)?, |key| {
+            x11_forwarding(key, names)
         }),
         ApprovalKind::PortForward => all(kind, document.entries(list)?, |key| {
             port_forward(key, names)
@@ -867,6 +888,15 @@ fn agent_forwarding(key: &AgentForwardingKey, names: &ApprovalNames) -> Told {
             (&key.address, key.port),
         ),
         note: key.folder.as_os_str().is_empty().then_some(NO_FOLDER),
+    }
+}
+
+fn x11_forwarding(key: &AgentForwardingKey, names: &ApprovalNames) -> Told {
+    Told {
+        allows: "Sessions to this host show the windows of its programs here, limited: while one \
+                 is open, the device can read what you copy and take over the keyboard."
+            .into(),
+        ..agent_forwarding(key, names)
     }
 }
 

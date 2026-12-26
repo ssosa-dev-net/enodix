@@ -407,6 +407,23 @@ export interface AgentForwardingQuestion {
 export type AgentForwardingDecision =
   "withoutForwarding" | "forwardThisSession" | "alwaysForward";
 
+/** What a device's programs may do to this computer's X server (#687): what
+ * an untrusted program may, or all that one of this computer may. */
+export type X11Kind = "limited" | "full";
+
+/**
+ * A workspace host whose settings ask to show the windows of its programs on
+ * this computer's screen: nothing reaches the device until answered, as with
+ * `AgentForwardingQuestion`.
+ */
+export interface X11Question extends AgentForwardingQuestion {
+  kind: X11Kind;
+}
+
+/** The answer, as `AgentForwardingDecision`. "Always" is for limited only:
+ * for full the core takes it for this session. */
+export type X11Decision = AgentForwardingDecision;
+
 /**
  * A port forward of a workspace host that the user has not approved, asked
  * before it opens: a remote one (`R`, #126), where the device would listen
@@ -514,6 +531,8 @@ export interface Session {
     question: number,
     decision: AgentForwardingDecision,
   ): void;
+  /** The same for `onX11Forwarding`'s question. */
+  decideX11Forwarding(question: number, decision: X11Decision): void;
   /** Answers `onRemoteForward`'s question as it was shown (its `id` and
    * `spec`); dropped if another question waits by then (#350). */
   decideRemoteForward(
@@ -702,6 +721,8 @@ export interface SessionHandlers {
    * asked before connecting; nothing reaches the device meanwhile.
    */
   onAgentForwarding: (question: AgentForwardingQuestion) => void;
+  /** The same for X11 (`Session.decideX11Forwarding`, #687). */
+  onX11Forwarding: (question: X11Question) => void;
   /**
    * Whether to open a remote forward (`Session.decideRemoteForward`), asked
    * before connecting, once per forward; nothing reaches the device
@@ -838,6 +859,7 @@ function channels(handlers: SessionHandlers) {
     onAgentForwarding: new Channel<AgentForwardingQuestion>(
       handlers.onAgentForwarding,
     ),
+    onX11Forwarding: new Channel<X11Question>(handlers.onX11Forwarding),
     onRemoteForward: new Channel<RemoteForwardQuestion>(
       handlers.onRemoteForward,
     ),
@@ -868,14 +890,15 @@ function channels(handlers: SessionHandlers) {
 /** The channels alone, as a command takes them. */
 function eventsOf(current: ReturnType<typeof channels>) {
   const { onOutput, onState, onPrompt, onHostKey, onAlgorithms } = current;
-  const { onAgentForwarding, onRemoteForward, onLogFailure, onBackup } =
-    current;
+  const { onAgentForwarding, onX11Forwarding, onRemoteForward } = current;
+  const { onLogFailure, onBackup } = current;
   return {
     onOutput,
     onState,
     onPrompt,
     onHostKey,
     onAgentForwarding,
+    onX11Forwarding,
     onRemoteForward,
     onAlgorithms,
     onLogFailure,
@@ -1166,6 +1189,8 @@ export async function openSession(
       send(id, "session_decide_host_key", { question, decision }),
     decideAgentForwarding: (question, decision) =>
       send(id, "session_decide_agent_forwarding", { question, decision }),
+    decideX11Forwarding: (question, decision) =>
+      send(id, "session_decide_x11_forwarding", { question, decision }),
     decideRemoteForward: (question, decision) =>
       send(id, "session_decide_remote_forward", {
         question: question.id,
@@ -1244,3 +1269,19 @@ const NO_RECORD: SessionRecord = {
   role: null,
   insecure: null,
 };
+
+/** The kind of X11 forwarding the session `id` has now, if any. */
+export function x11Of(id: number): Promise<X11Kind | null> {
+  return invoke("session_x11", { id });
+}
+
+/** Closes the windows of the session's programs, and shows no more of them
+ * until it connects again. */
+export function stopX11(id: number): Promise<void> {
+  return invoke("session_x11_stop", { id });
+}
+
+/** Calls `changed` whenever a session starts or stops forwarding X11. */
+export function onX11Changed(changed: () => void): Promise<UnlistenFn> {
+  return listen("x11-changed", changed);
+}

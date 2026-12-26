@@ -22,7 +22,7 @@ use enodix_core::logging::LogFolder;
 use enodix_core::session::{
     AgentApprovals, CloseReason, HostWay, LoginAnswered, OpenOptions, OutputOptions,
     ReconnectRefused, Reconnection, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
-    SessionManager, SessionState, TerminalSize, LOGIN_ANSWER_SETTLE,
+    SessionManager, SessionState, TerminalSize, X11Approvals, LOGIN_ANSWER_SETTLE,
 };
 use enodix_core::workspace::{HostId, Workspace};
 use support::raw::RawDevice;
@@ -1191,6 +1191,7 @@ async fn a_definition_taken_back_answers_nothing_at_the_tab_s_next_connection() 
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     assert_eq!(kept.take_back_all().taken, 1);
@@ -1317,6 +1318,7 @@ async fn a_definition_taken_back_answers_nothing_more_in_an_open_telnet_session(
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     let manager = support::manager();

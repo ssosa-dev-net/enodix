@@ -15,6 +15,7 @@ export type ApprovalKind =
   | "retention"
   | "fileJob"
   | "agentForwarding"
+  | "x11Forwarding"
   | "portForward";
 
 export interface KeptApproval {
