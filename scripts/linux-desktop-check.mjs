@@ -572,6 +572,11 @@ async function startApp(env) {
         args,
       }),
     url: () => call("GET", at("/url")),
+    /** The app's windows, as WebDriver names them. */
+    windows: () => call("GET", at("/window/handles")),
+    shownWindow: () => call("GET", at("/window")),
+    /** What follows acts on the window `handle`. */
+    useWindow: (handle) => call("POST", at("/window"), { handle }),
     navigate: (url) => call("POST", at("/url"), { url }),
     exists: (selector) =>
       page.js("return !!document.querySelector(arguments[0])", selector),
@@ -1791,6 +1796,55 @@ async function terminal(page, first) {
   );
 }
 
+/** 5b. A session moved to a window of its own keeps its connection and its
+ * screen, takes typing there, and docks back. */
+async function sessionWindow(page, first) {
+  await page.click(`[role=tab][data-tab="${first.tab}"]`);
+  await until("its session shown", () =>
+    page.exists(`${first.slot}[data-active]`),
+  );
+  await focusTerminal(page, first.slot);
+  const main = await page.shownWindow();
+  const before = await page.windows();
+  await page.keys(CTRL, SHIFT, "n");
+  const own = await until("the session's own window", async () =>
+    (await page.windows()).find((handle) => !before.includes(handle)),
+  );
+  await until(
+    "its tab gone from the main window",
+    async () => !(await tabIds(page)).includes(first.tab),
+  );
+  await page.useWindow(own);
+  try {
+    const slot = ".slot[data-active]";
+    await until("its screen in the new window", async () =>
+      (await screen(page, slot)).includes("typed-on-linux"),
+    );
+    await focusTerminal(page, slot);
+    await page.typeKeys("typed-in-its-window\r");
+    await until("the line typed there echoed", async () =>
+      /\$ typed-in-its-window\s*\n/.test(await screen(page, slot)),
+    );
+    await page.picture("5-session-window");
+    // Its window can be gone before the keys are let go.
+    await page.keys(CTRL, SHIFT, "n").catch((error) => {
+      if (!/no such window/.test(error.message)) throw error;
+    });
+  } finally {
+    await page.useWindow(main);
+  }
+  await until(
+    "the session's window closed",
+    async () => !(await page.windows()).includes(own),
+  );
+  await until("the session docked back", async () =>
+    (await screen(page, ".slot[data-active]")).includes("typed-in-its-window"),
+  );
+  step(
+    "Ctrl+Shift+N moved a live session to a window of its own, with its screen; typing worked there, and it docked back",
+  );
+}
+
 /** Closes the tab of a session that is still connected: it asks first. */
 async function closeLiveTab(page, tab) {
   await closeTab(page, `[role=tab][data-tab="${tab}"]`);
@@ -2343,7 +2397,9 @@ async function main() {
     if (desktop) await desktopFrame(page);
     await workspaceAndViews(page);
     await vaultOnly(page);
-    await terminal(page, await sessions(page));
+    const first = await sessions(page);
+    await terminal(page, first);
+    await sessionWindow(page, first);
     await systemSsh(page);
     await serialConsole(page);
     await python(page);

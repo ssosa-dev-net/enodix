@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, test } from "vitest";
 import App from "./App.svelte";
 import { leftBehind } from "./lib/leftBehind.svelte";
 import { inventory, setWorkspace } from "./lib/inventory.svelte";
+import { addDraft } from "./lib/jobTabs.svelte";
 import type { Layout } from "./lib/layout";
 import { lostComments } from "./lib/lostComments.svelte";
 import { preferences, type SideView } from "./lib/preferences.svelte";
@@ -141,6 +142,14 @@ async function click(selector: string) {
 
 /** Opens the other workspace, as the user does from the workspaces. */
 async function switchToB() {
+  await chooseB();
+  // Asked about first: the session goes on.
+  if (find("[data-confirm-switch]")) await click("[data-switch=keep]");
+  expect(shell.called("workspace_open").at(-1)?.args.path).toBe(B);
+}
+
+/** Picks the other workspace, and answers nothing it asks. */
+async function chooseB() {
   window.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: "O",
@@ -153,9 +162,6 @@ async function switchToB() {
   await settled();
   await click(`[data-workspace="${B}"]`);
   await settled();
-  // Asked about first: the session goes on.
-  if (find("[data-confirm-switch]")) await click("[data-switch=keep]");
-  expect(shell.called("workspace_open").at(-1)?.args.path).toBe(B);
 }
 
 const notice = () =>
@@ -501,6 +507,64 @@ test("the form of a profile closes with its workspace", async () => {
   );
   await settled();
   expect(shell.called("profile_save")[0].args.workspace).toBe(B);
+});
+
+test("a form with something typed is asked about before the switch", async () => {
+  await start("credentials");
+  await click('[data-profile="admin"] [data-profile-edit]');
+  const field = "[name=profile-username]";
+  find<HTMLInputElement>(field)!.value = "someone";
+  find(field)!.dispatchEvent(new Event("input", { bubbles: true }));
+  await settled();
+
+  await chooseB();
+  const question = find("[data-confirm-switch]")!;
+  expect(question.textContent!.replace(/\s+/g, " ")).toContain(
+    "“Edit admin” in Credentials is not saved; switching closes it and drops what you typed.",
+  );
+  expect(document.activeElement).toBe(find("[data-switch=cancel]"));
+  await click("[data-switch=cancel]");
+  expect(shell.called("workspace_open")).toEqual([]);
+  expect(find<HTMLInputElement>(field)!.value).toBe("someone");
+});
+
+test("a job is asked about once something is entered for it", async () => {
+  const subject = addDraft({
+    workspace: rootAt(A),
+    kind: "file",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  const tab = {
+    ...layout(1, [1]),
+    kinds: { "1": { kind: "view", view: "job", subject } },
+  } as unknown as Layout;
+  shell.answer("layout_reset", () => tab);
+  // A focus activates its pane: the layout shown stays.
+  shell.answer("layout_edit", () => ({ layout: tab, created: null }));
+  await start();
+  const field = "[data-view=job] [name=job-file]";
+  await expect.poll(() => find(field), { timeout: 4_000 }).not.toBeNull();
+  find<HTMLInputElement>(field)!.value = "/images/new.bin";
+  find(field)!.dispatchEvent(new Event("input", { bubbles: true }));
+  await settled();
+
+  await chooseB();
+  expect(
+    find("[data-confirm-switch]")!.textContent!.replace(/\s+/g, " "),
+  ).toContain(
+    "What you entered for the job “Send file to lab” is not saved; switching closes it and drops what you typed.",
+  );
+  await click("[data-switch=cancel]");
+  expect(shell.called("workspace_open")).toEqual([]);
+
+  // As it was, there is nothing to ask about.
+  find<HTMLInputElement>(field)!.value = "";
+  find(field)!.dispatchEvent(new Event("input", { bubbles: true }));
+  await settled();
+  await click(`[data-workspace="${B}"]`);
+  expect(find("[data-confirm-switch]")).toBeNull();
 });
 
 test("the form of a highlight rule closes with its workspace, its tab stays", async () => {

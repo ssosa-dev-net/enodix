@@ -1047,15 +1047,40 @@ export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
   }
   await checkContrast(ev, "missing vault file");
   writeFileSync(vaultFile, kept);
-  await clickOn("button[data-vault-notice=look-again]");
-  await until("the unlock screen once the file is back", () =>
-    shown("[data-unlock-screen]"),
-  );
-  await unlockWith(MASTER_PASSWORD);
-  await until(
-    "the unlock screen gone",
-    async () => !(await shown("[data-unlock-screen]")),
-  );
+  // Any use of the vault in between finds the file by itself: the notice goes
+  // and the status line offers Unlock. So looked for and pressed in one go.
+  const looked = await ev(`(() => {
+    const again = document.querySelector("button[data-vault-notice=look-again]");
+    again?.click();
+    return again !== null;
+  })()`);
+  if (looked) {
+    await until("the unlock screen once the file is back", () =>
+      shown("[data-unlock-screen]"),
+    );
+    await unlockWith(MASTER_PASSWORD);
+    await until(
+      "the unlock screen gone",
+      async () => !(await shown("[data-unlock-screen]")),
+    );
+  } else {
+    await until("the status line's Unlock once the file is back", () =>
+      shown("[data-status-line] [data-vault-unlock]"),
+    );
+    await clickOn("[data-status-line] [data-vault-unlock]");
+    await until("the master password asked over the window", () =>
+      shown("[data-vault-unlock-card]"),
+    );
+    await ev(`(() => {
+      const input = document.querySelector("[data-vault-unlock-card] [name=vault-unlock-card-password]");
+      input.value = ${JSON.stringify(MASTER_PASSWORD)};
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.form.requestSubmit();
+    })()`);
+    await until("the vault unlocked on the status line", () =>
+      shown("[data-status-line] [data-status-vault=unlocked]"),
+    );
+  }
   step(
     "the vault file gone was said, nothing locked out, and put back it unlocked",
   );

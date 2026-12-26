@@ -71,11 +71,16 @@
   const jobs = $derived(inventory.workspace?.saved_jobs ?? []);
   const filters = $derived(inventory.workspace?.filters ?? []);
   const schedules = $derived(view?.schedules ?? []);
-  closesWithWorkspace(() => {
-    if (!form) return null;
-    const edited = schedules.find((each) => each.id === editing);
-    return `the form for ${edited ? `the schedule ${edited.name}` : "a new schedule"}`;
-  });
+  /** Whether something was typed or chosen in the form open. */
+  let typed = $state(false);
+  closesWithWorkspace(
+    () => {
+      if (!form) return null;
+      const edited = schedules.find((each) => each.id === editing);
+      return `the form for ${edited ? `the schedule ${edited.name}` : "a new schedule"}`;
+    },
+    () => form && typed,
+  );
 
   async function refresh() {
     try {
@@ -154,6 +159,7 @@
     allowSkipped = schedule?.allowSkipped ?? false;
     plan = null;
     formError = null;
+    typed = false;
     form = true;
   }
 
@@ -332,6 +338,7 @@
         <form
           class="form"
           data-schedule-form={editing ?? "new"}
+          oninput={() => (typed = true)}
           onsubmit={(event) => {
             event.preventDefault();
             if (plan) void save();
