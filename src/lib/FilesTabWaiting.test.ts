@@ -83,6 +83,7 @@ test("over SCP a transfer's own login says it too", async () => {
     reason: "the device offers no SFTP",
     hint: null,
     folder: null,
+    lists: false,
     kept: false,
   });
   await send({ kind: "waiting", text: TOUCH });

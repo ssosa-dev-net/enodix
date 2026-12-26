@@ -142,7 +142,8 @@ it, and the terminals in tabs and split panes.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
   definitions, highlight rules, fill-in review, Python setup, Files
-  (one per host) and Port forwards (one per host). They have an icon and no connection dot, move, split
+  (one per host), Port forwards (one per host) and Network tools (one per
+  host, and one for none). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job
   tabs can wait at pre-flight at once: each one's Start runs the hosts
   its own pre-flight lists, after its own production question. A
@@ -277,7 +278,9 @@ it, and the terminals in tabs and split panes.
   dragged from the listing to the desktop or a folder's window. Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
-  source's modification time. [Files on a device](files.md) covers all of it: what
+  source's modification time. On Cisco IOS, which has no file browser, the tab
+  sends and fetches by path and **List files** shows a folder when asked.
+  [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Port forwards tab**: an SSH host's port forwards on a connection of
   their own, with no terminal, titled "Forwards" and the host's name. Open it
@@ -287,6 +290,11 @@ it, and the terminals in tabs and split panes.
   **Connect again**; closing it closes the connection and every port. It
   opens in the main window only. See
   [Port forwards without a terminal](sessions.md#port-forwards-without-a-terminal).
+- **Network tools tab**: ping, traceroute, a subnet calculator and a MAC
+  vendor lookup, titled "Tools" and the host's name, or "Network tools". Open
+  it with **Ping** or **Traceroute** in the tree's context menu or under
+  **Open** in the host's details sheet, or from the palette, which has all
+  four. It opens in the main window only. See [Network tools](network-tools.md).
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main
   window closes them; closing a run's window leaves its job running.
@@ -438,7 +446,8 @@ it, and the terminals in tabs and split panes.
 - **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
   no button of its own any more: each side view, fold the side view, new
   host or folder, a new local shell (the default, or any one by name), the imports (CSV, Nornir, SSH config,
-  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server, Lock
+  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server,
+  Ping, Traceroute, Subnet calculator, MAC vendor lookup, Lock
   or Unlock the vault, Close shared connections, Save layout as… and each saved layout's Open and
   Delete, switch workspace, Preferences, platform definitions, highlight
   rules, Python setup.

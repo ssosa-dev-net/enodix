@@ -1158,6 +1158,14 @@ impl TestSshServer {
         });
     }
 
+    /// From now on, the command line `command` prints `answer`, as IOS-XE
+    /// answers `dir` (#689). Call it after [`Self::serve_scp`].
+    pub fn answer_command(&self, command: &str, answer: &str) {
+        let mut mode = self.scp.lock().unwrap();
+        mode.answers.retain(|(line, _)| line != command);
+        mode.answers.push((command.into(), answer.into()));
+    }
+
     /// From now on, a fetch's header names the file `name`, whatever it
     /// is called (a device naming it as it likes).
     pub fn scp_header_name(&self, name: &str) {
@@ -3446,6 +3454,15 @@ impl Handler for ScriptedShell {
                     session.handle(),
                     self.scp_running.clone(),
                 ));
+            }
+            (None, _, Some(claimed)) if mode.answers.iter().any(|(line, _)| *line == command) => {
+                self.channels.remove(&channel);
+                session.channel_success(channel)?;
+                let mut answers = mode.answers.into_iter();
+                let (_, text) = answers
+                    .find(|(line, _)| *line == command)
+                    .expect("checked above");
+                tokio::spawn(scp::print(claimed, text, session.handle()));
             }
             (None, _, Some(claimed))
                 if mode

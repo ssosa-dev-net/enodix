@@ -88,6 +88,7 @@
     type Dragged,
     type DragNews,
   } from "./dragOut";
+  import DirList from "./DirList.svelte";
   import FileEditor from "./FileEditor.svelte";
   import FreeSpace from "./FreeSpace.svelte";
   import PermissionsDialog from "./PermissionsDialog.svelte";
@@ -146,6 +147,7 @@
     uploadFiles,
     type Added,
     type BrowserEvent,
+    type Dir,
     type FolderPlan,
     type FolderStarted,
     type SyncPlan,
@@ -202,6 +204,7 @@
         reason: string;
         hint: string | null;
         folder: string | null;
+        lists: boolean;
       }
     | { kind: "failed"; reason: string }
     | { kind: "lost"; reason: string };
@@ -362,6 +365,10 @@
   let filledRemote = "";
   let fetchRemote = $state("");
   let fetchInto = $state("");
+  let fetchIntoInput = $state<HTMLInputElement>();
+  /** The folder listed with `dir`, and what came of it (#689). */
+  let dirPath = $state("");
+  let dir = $state<Dir | null>(null);
 
   let unlistenDrops: (() => void) | null = null;
   let unlistenVault: (() => void) | null = null;
@@ -594,7 +601,11 @@
           reason: event.reason,
           hint: event.hint,
           folder: event.folder,
+          lists: event.lists,
         };
+        // What another connection listed may be out of date.
+        dir = null;
+        if (!dirPath) dirPath = event.folder ?? "flash:";
         void tick().then(() => giveToView(sendInput));
         break;
       case "failed":
@@ -1436,6 +1447,14 @@
     }
   }
 
+  /** Fetches a file of the device's `dir` list, into the local folder of
+   * the form; with none chosen yet, the form asks for it. */
+  function fetchListed(remote: string) {
+    fetchRemote = remote;
+    if (fetchInto.trim()) void fetchByPath();
+    else fetchIntoInput?.focus();
+  }
+
   // ---- Files dropped from Explorer ----
 
   type DragPayload =
@@ -1913,8 +1932,9 @@
     <div class="scp" data-files-transfer-only>
       <div class="banner">
         <span
-          >This device cannot list its files; it can send and fetch a file by
-          its path.
+          >{phase.lists
+            ? "This device has no file browser of its own; it can send and fetch a file by its path, and list a folder when asked."
+            : "This device cannot list its files; it can send and fetch a file by its path."}
           <span class="muted" data-files-reason>({phase.reason})</span></span
         >
       </div>
@@ -1925,6 +1945,9 @@
         Permissions cannot be changed here: this device offers transfer only
         (SCP, no SFTP).
       </p>
+      {#if phase.lists}
+        <DirList {browser} bind:path={dirPath} bind:dir onfetch={fetchListed} />
+      {/if}
       <form
         class="scp-form"
         data-files-send
@@ -2000,6 +2023,7 @@
           <span class="row">
             <input
               name="files-fetch-local"
+              bind:this={fetchIntoInput}
               bind:value={fetchInto}
               autocomplete="off"
               spellcheck="false"

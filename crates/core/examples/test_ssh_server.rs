@@ -46,7 +46,9 @@
 //! the given port,
 //! has no SFTP the way IOS-XE has none (it accepts the subsystem, closes
 //! the channel and then the whole connection) and serves the folder
-//! (created if missing) over SCP, as `/` (`tests/support/scp.rs`). With
+//! (created if missing) over SCP, as `/` (`tests/support/scp.rs`); it
+//! answers `dir flash:` and `dir flash:/images` as IOS-XE does, the second
+//! with a line the app does not know ([`DIR_ANSWERS`], #689). With
 //! `--banner`, a server with the same logins that sends [`LOGIN_BANNER`]
 //! before the login (an SSH login banner, #134) listens on the given port.
 //! With `--unsupported-device`, a stand-in device that offers only
@@ -93,6 +95,18 @@ fn usage() -> ! {
     );
     std::process::exit(2);
 }
+
+/// What `dir` prints on the `--scp-only` device.
+const DIR_ANSWERS: [(&str, &str); 2] = [
+    (
+        "dir flash:",
+        "Directory of flash:/\r\n\r\n   11  drwx             4096   Nov 25 2026 19:02:11 +00:00  images\r\n   12  -rw-               21   Dec 25 2026 21:40:59 +00:00  crash.txt\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+    (
+        "dir flash:/images",
+        "Directory of flash:/images/\r\n\r\na line of a kind the app does not know\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+];
 
 #[tokio::main]
 async fn main() {
@@ -222,6 +236,9 @@ async fn main() {
             // As IOS-XE: the SFTP channel is closed, and the connection
             // with it.
             scp.close_sftp_and_hang_up();
+            for (command, answer) in DIR_ANSWERS {
+                scp.answer_command(command, answer);
+            }
             Some(scp)
         }
         None => None,

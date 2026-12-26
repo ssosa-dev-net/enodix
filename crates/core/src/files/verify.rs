@@ -313,6 +313,8 @@ pub fn parse_checksum(output: &str, algorithm: Algorithm, path: &str) -> Result<
 #[derive(Debug)]
 pub(crate) struct CommandOutput {
     pub text: String,
+    /// It printed more than [`OUTPUT_LIMIT`], and `text` is only its start.
+    pub cut: bool,
     pub exit_status: Option<u32>,
 }
 
@@ -336,6 +338,7 @@ impl FileConnection {
         let collecting = async {
             let mut bytes: Vec<u8> = Vec::new();
             let mut exit_status = None;
+            let mut cut = false;
             let mut eof = false;
             loop {
                 let message = if eof {
@@ -345,12 +348,13 @@ impl FileConnection {
                 } else {
                     match tokio::time::timeout(quiet, read.wait()).await {
                         Ok(message) => message,
-                        Err(_) => return Err("the device did not answer the check".to_string()),
+                        Err(_) => return Err("the device did not answer the command".to_string()),
                     }
                 };
                 match message {
                     Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                         let room = OUTPUT_LIMIT.saturating_sub(bytes.len());
+                        cut |= data.len() > room;
                         bytes.extend_from_slice(&data[..data.len().min(room)]);
                     }
                     Some(ChannelMsg::ExitStatus {
@@ -374,6 +378,7 @@ impl FileConnection {
             }
             Ok(CommandOutput {
                 text: String::from_utf8_lossy(&bytes).into_owned(),
+                cut,
                 exit_status,
             })
         };
@@ -387,8 +392,10 @@ impl FileConnection {
     }
 }
 
-/// The connection to run the check over, and run it.
-async fn run_over(
+/// Runs `command` on the device `link` reaches: on its SFTP connection, or
+/// over SCP on a connection of its own. What it prints past
+/// [`OUTPUT_LIMIT`] is left out.
+pub(crate) async fn run_over(
     link: &Link,
     command: &str,
     limit: Duration,

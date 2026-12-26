@@ -1104,6 +1104,7 @@ with other text, at most 1024 bytes at once).
 | The TFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (UDP, port 69 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address** |
 | The SFTP server                        | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 22 by default), for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start |
 | The FTP server                         | You, with **Start** in its panel                                      | Listens on the address you chose (TCP, port 21 by default) and, while a device waits to make a passive transfer, on one of ports 28021 to 28036 there, for 30 minutes unless you say otherwise, at most 2 hours; answers only the devices of open sessions reached straight, at the address connected to, and addresses you type, unless you tick **Answer any address**; a device logs in with the user name and password made for that start, in clear text. For an active transfer it connects to that device's own address, a port above 1023 |
+| A ping or a traceroute                 | You, with **Ping** or **Traceroute** on a host, or in the Network tools tab | The address you chose, straight from this computer (ICMP; UDP for a traceroute on a Linux that lets no program ping): small packets like those of the `ping` command, that say nothing of you or the host. A name is looked up on this computer first, also the name of a host behind a jump host or a proxy if you choose **Ping anyway** |
 | The Python setup                       | You, after confirming its list                                        | The package index, only for libraries you ticked               |
 | A web link, a release's page           | You, with a click                                                     | Your web browser opens it, not the app                         |
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
@@ -1114,7 +1115,8 @@ with other text, at most 1024 bytes at once).
 
 Only the name of the first machine this computer connects to (the host,
 its first jump host, or the proxy) is looked up here, through the system's
-resolver, when a connection is made. A jump host looks up the next hop's
+resolver, when a connection is made; a ping or a traceroute looks up the name
+it goes to. A jump host looks up the next hop's
 name itself, a proxy is sent the host's name to look up, and a proxy
 command gets it as `%h`. A remote forward's target is looked up on this
 computer once, when the forward opens, and those addresses are used for
@@ -2350,7 +2352,11 @@ taken as its first and use the logins without asking.
   anything outside ASCII, a leading `-`: see
   [Files on a device](guide/files.md#a-device-with-scp-only)). A
   platform's file folder is held to that rule when the workspace is
-  loaded: a definition whose folder breaks it is not used at all. The command
+  loaded: a definition whose folder breaks it is not used at all. On a host of
+  the platform `ios`, **List files** also sends `dir` and the folder in its
+  box, which starts as that file folder: only when you press it, and only a
+  file system of the device with letters, digits and `/ . _ - + @ ~ ,` after
+  it. The command
   lines were run under `sh`, `dash`, `bash`, Windows PowerShell,
   PowerShell 7 and `cmd.exe` without running a second command; zsh, fish
   and csh were checked against their documented quoting rules only. Its
