@@ -235,3 +235,22 @@ test("switched off, or where every job must be recorded, Start starts", async ()
   expect(shell.called("job_space_check")).toEqual([]);
   expect(shell.called("job_start")).toHaveLength(2);
 });
+
+test("a config backup, which plans as its tab opens, shows its pre-flight", async () => {
+  const backup = { ...plan(), step: { kind: "configBackup" } };
+  shell.answer("job_plan", () => backup);
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "backup",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: null,
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+  expect(document.querySelector('[data-job-host="r1.yaml"]')).not.toBeNull();
+  expect(document.querySelector("[data-job-space-first]")).toBeNull();
+});

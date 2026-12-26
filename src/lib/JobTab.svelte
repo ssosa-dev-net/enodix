@@ -324,6 +324,10 @@
     };
   }
 
+  /** The check of the devices' free space (#686); planning ends it, so it is
+   * made before anything plans. */
+  const space = new SpaceCheck();
+
   // A config backup has nothing to choose first: straight to pre-flight.
   if ((backingUp || enriching) && initial === null) void preflight();
 
@@ -376,7 +380,6 @@
     sending && policyRule("session_logs") !== "required",
   );
   let spaceFirst = $state(true);
-  const space = new SpaceCheck();
   onDestroy(() => space.stop());
   $effect(() => {
     if (step !== "preflight") untrack(() => space.stop());

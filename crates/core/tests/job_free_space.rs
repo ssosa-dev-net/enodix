@@ -188,20 +188,24 @@ async fn a_short_device_gets_the_file_when_the_user_says_so() {
     let (full, files) = ios(1_000, "").await;
     let (tight, tight_files) = sftp(Some(10)).await;
     let lab = Lab::new(&[
-        ("full.yaml", host(&full, "ios", "")),
-        ("tight.yaml", host(&tight, "ios", "")),
+        ("Scp/full.yaml", host(&full, "ios", "")),
+        ("Sftp/tight.yaml", host(&tight, "ios", "")),
     ]);
     let file = image(&lab);
-    let plan = lab.plan(&folder(""), &send(&file, "flash:", true));
-    let options = JobOptions {
-        ignore_space: true,
-        ..options(&plan)
-    };
-    let ran = run(&support::manager(), plan, options, WAIT).await;
-    assert_eq!(*ran.state("full.yaml"), HostState::Done);
-    assert_eq!(*ran.state("tight.yaml"), HostState::Done);
-    assert_eq!(fs::read_dir(files.path()).unwrap().count(), 1);
-    assert_eq!(fs::read_dir(tight_files.path()).unwrap().count(), 1);
+    // Over SFTP into `/`: the server's own disk has no `flash:` on Windows.
+    for (site, name, destination, files) in [
+        ("Scp", "Scp/full.yaml", "flash:", &files),
+        ("Sftp", "Sftp/tight.yaml", "/", &tight_files),
+    ] {
+        let plan = lab.plan(&folder(site), &send(&file, destination, true));
+        let options = JobOptions {
+            ignore_space: true,
+            ..options(&plan)
+        };
+        let ran = run(&support::manager(), plan, options, WAIT).await;
+        assert_eq!(*ran.state(name), HostState::Done);
+        assert_eq!(fs::read_dir(files.path()).unwrap().count(), 1, "{name}");
+    }
 }
 
 #[tokio::test]

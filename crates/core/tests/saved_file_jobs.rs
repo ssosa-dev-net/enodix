@@ -247,7 +247,15 @@ fn a_file_job_that_came_with_the_workspace_is_refused_until_it_is_approved() {
 /// a job somebody else wrote is not.
 #[test]
 fn a_file_job_saved_here_is_approved_and_a_renamed_strange_one_is_not() {
-    let mut lab = lab("Pulled:\n  send_file: /etc/passwd\n  folder: Site\n");
+    // A whole path on each system.
+    let theirs = if cfg!(windows) {
+        r"C:\Windows\win.ini"
+    } else {
+        "/etc/passwd"
+    };
+    let mut lab = lab(&format!(
+        "Pulled:\n  send_file: '{theirs}'\n  folder: Site\n"
+    ));
     let approvals = Approvals::in_memory();
     let local = lab.temp.path().join("image.bin");
     fs::write(&local, "image").unwrap();
