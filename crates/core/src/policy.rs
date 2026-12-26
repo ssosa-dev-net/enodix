@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::logging::{user_folder, SyslogAddress};
-use crate::session::{inside, real_path, JumpSharing};
+use crate::session::{inside, real_path, JumpSharing, X11Kind};
 
 mod places;
 mod settings;
@@ -470,6 +470,10 @@ impl SessionLogs {
 #[derive(Debug)]
 pub(crate) struct AgentForwarding(());
 
+/// Leave to let a device's programs reach this computer's X server, once.
+#[derive(Debug)]
+pub(crate) struct X11Forwarding(());
+
 /// Leave to open a port forward, or to carry one more connection over it.
 #[derive(Debug)]
 pub(crate) struct PortForwards(());
@@ -507,6 +511,10 @@ pub enum Forbidden {
     Updates,
     #[error("your organisation does not allow agent forwarding")]
     AgentForwarding,
+    #[error("your organisation does not allow X11 forwarding")]
+    X11Forwarding,
+    #[error("your organisation allows limited X11 forwarding only, and this host asks for full")]
+    FullX11Forwarding,
     #[error("your organisation does not allow port forwards")]
     PortForwards,
     #[error(
@@ -578,6 +586,16 @@ impl Policy {
     pub(crate) fn agent_forwarding(&self) -> Result<AgentForwarding, Forbidden> {
         self.unless_forbidden(Setting::AgentForwarding, Forbidden::AgentForwarding)?;
         Ok(AgentForwarding(()))
+    }
+
+    /// Asked before a session connects, as [`Self::agent_forwarding`], and
+    /// for each connection a program makes.
+    pub(crate) fn x11_forwarding(&self, kind: X11Kind) -> Result<X11Forwarding, Forbidden> {
+        self.unless_forbidden(Setting::X11Forwarding, Forbidden::X11Forwarding)?;
+        if kind == X11Kind::Full {
+            self.unless_forbidden(Setting::FullX11Forwarding, Forbidden::FullX11Forwarding)?;
+        }
+        Ok(X11Forwarding(()))
     }
 
     pub(crate) fn port_forwards(&self) -> Result<PortForwards, Forbidden> {

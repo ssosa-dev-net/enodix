@@ -676,6 +676,8 @@ fn ssh_target_fields(target: &SshTarget, field: &mut impl FnMut(&str)) {
         jump_hosts,
         legacy_crypto,
         agent_forwarding,
+        // A job never forwards it.
+        x11_forwarding: _,
         connect_timeout,
         keepalive,
         keepalive_max,

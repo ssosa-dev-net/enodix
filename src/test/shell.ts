@@ -53,6 +53,8 @@ export interface FakeShell {
  */
 const DEFAULTS: Record<string, Answer> = {
   forwards_list: () => [],
+  // No X11 (#687); a test gives the kind with `answer`.
+  session_x11: () => null,
   // No forwards of the user's own (#126); a forward the core takes.
   own_forwards_list: () => ({
     now: { address: "10.0.0.1", port: 22, route: "r" },
@@ -97,6 +99,7 @@ export interface SessionChannels {
   onPrompt: Channel<unknown>;
   onHostKey: Channel<unknown>;
   onAgentForwarding: Channel<unknown>;
+  onX11Forwarding: Channel<unknown>;
   onRemoteForward: Channel<unknown>;
   onAlgorithms: Channel<unknown>;
   onLogFailure: Channel<unknown>;
@@ -144,6 +147,10 @@ export function sessionEvents(channels: SessionChannels) {
      * `id`). */
     agentForwarding(question: unknown) {
       channels.onAgentForwarding.onmessage(question);
+    },
+    /** Whether to forward X11 (`X11Question`, with its `id`). */
+    x11Forwarding(question: unknown) {
+      channels.onX11Forwarding.onmessage(question);
     },
     /** Whether to open a remote forward (`RemoteForwardQuestion`, with its
      * `id`). */
@@ -213,7 +220,7 @@ export async function pastCardHold() {
   await settle();
   const giveUp = performance.now() + 10 * CARD_HOLD_MS;
   const card =
-    "[data-host-key], [data-agent-question], [data-remote-question], [data-transfer-question]";
+    "[data-host-key], [data-agent-question], [data-x11-question], [data-remote-question], [data-transfer-question]";
   while (
     !document.querySelector(card) ||
     document.querySelector("[data-card-held]")

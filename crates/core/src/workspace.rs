@@ -48,7 +48,7 @@ use crate::policy::{self, OpenWorkspace};
 use crate::session::{
     AntiIdle, AntiIdleText, BreakSequence, Keepalive, ProxyAddress, ProxyCommandSpec, ProxyRoute,
     ProxySetting, SerialParameters, SerialTarget, SshAuth, SshTarget, TelnetTarget, TelnetTls,
-    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
+    X11Kind, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT, DEFAULT_TELNET_TLS_PORT,
 };
 use crate::template::{MissingVariables, Variables};
 
@@ -114,15 +114,15 @@ use settings::{
     LOG_ACTIONS, LOG_HEADER, LOG_KEEP_DAYS, LOG_MAX_SIZE, LOG_RAW, LOG_ROTATE_DAILY,
     LOG_TIMESTAMPS, LOG_TIME_ZONE, PASTE_LINE_DELAY, PASTE_WAIT_PROMPT, PLATFORM, PORT, PROTOCOL,
     PROXY, PROXY_COMMAND, PROXY_LOGIN, SERIAL, TELNET_TLS, TERMINAL_TYPE, TLS_CA_FILE,
-    VERIFY_UPLOADS, WEB_LINKS,
+    VERIFY_UPLOADS, WEB_LINKS, X11_FORWARDING,
 };
 pub use settings::{
     checked_forwards, BackspaceKey, DeleteKey, Effective, EffectiveSerial, EffectiveSettings,
     Encoding, EnterSends, Environment, FlowControl, ForwardSetting, Interval, LocalEcho,
     LogTimeZone, Origin, Parity, Protocol, SerialSettings, Settings, TerminalType, WebLink,
-    DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS, DEFAULT_STOP_BITS,
-    FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES, MAX_CONNECT_TIMEOUT_SECONDS,
-    MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
+    X11Forwarding, DEFAULT_BAUD_RATE, DEFAULT_CONNECT_TIMEOUT_SECONDS, DEFAULT_DATA_BITS,
+    DEFAULT_STOP_BITS, FORWARD_OFF, MAX_ANTI_IDLE_SEND_BYTES, MAX_BREAK_SEQUENCE_BYTES,
+    MAX_CONNECT_TIMEOUT_SECONDS, MAX_INTERVAL_SECONDS, MAX_KEEPALIVE_MAX,
 };
 pub use snippets::{ExpandError, Snippet, SNIPPETS_FILE};
 pub use watch::{Changes, CompareFiles, WatchError, WatchOptions, WorkspaceWatcher};
@@ -152,7 +152,7 @@ const CUSTOM: &str = "custom";
 /// Where the app puts a built-in key that a host file does not have yet:
 /// right after the nearest key before it in this list that the file has.
 /// Keys the app does not know stay where they are.
-pub const HOST_KEY_ORDER: [&str; 59] = [
+pub const HOST_KEY_ORDER: [&str; 60] = [
     NAME,
     ADDRESS,
     PROTOCOL,
@@ -164,6 +164,7 @@ pub const HOST_KEY_ORDER: [&str; 59] = [
     PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    X11_FORWARDING,
     ANSWER_LOGIN,
     ENTER_ENABLE,
     CONNECT_TIMEOUT,
@@ -215,7 +216,7 @@ pub const HOST_KEY_ORDER: [&str; 59] = [
 ];
 
 /// The same for a folder's settings file.
-pub const FOLDER_KEY_ORDER: [&str; 47] = [
+pub const FOLDER_KEY_ORDER: [&str; 48] = [
     DESCRIPTION,
     TAGS,
     PLATFORM,
@@ -228,6 +229,7 @@ pub const FOLDER_KEY_ORDER: [&str; 47] = [
     PROXY_COMMAND,
     LEGACY_CRYPTO,
     AGENT_FORWARDING,
+    X11_FORWARDING,
     ANSWER_LOGIN,
     ENTER_ENABLE,
     CONNECT_TIMEOUT,
@@ -557,6 +559,7 @@ impl ResolvedHost {
             jump_hosts: Vec::new(),
             legacy_crypto: self.settings.legacy_crypto.value,
             agent_forwarding: self.settings.agent_forwarding.value,
+            x11_forwarding: X11Kind::of(self.settings.x11_forwarding.value),
             connect_timeout: self.connect_timeout(),
             keepalive: self.keepalive(),
             keepalive_max: self.settings.keepalive_max.value,

@@ -15,7 +15,7 @@ use enodix_core::session::{
     AgentApprovals, BreakPlan, BreakQuestion, ModemProtocol, OpenOptions, ReceiveLimits,
     RemoteForwardApprovals, SessionError, SessionEvent, SessionEvents, SessionId, SessionManager,
     SessionRecord, SessionRecords, SessionState, SessionTarget, TerminalSize, TransferAction,
-    TransferRequest, TransferTimeouts, Transport,
+    TransferRequest, TransferTimeouts, Transport, X11Approvals,
 };
 use enodix_core::workspace::{Effective, HostId, Origin, Settings, Workspace};
 use support::modem::Ended;
@@ -177,6 +177,7 @@ async fn a_yes_for_good_that_is_taken_back_asks_again_in_the_same_tab() {
     let kept = KeptApprovals::new(
         &approvals,
         &AgentApprovals::in_memory(),
+        &X11Approvals::in_memory(),
         &RemoteForwardApprovals::in_memory(),
     );
     let listed = kept.list(&Default::default()).approvals;

@@ -107,6 +107,8 @@
   import HexView from "./HexView.svelte";
   import { highlighting, highlightTerminal } from "./highlight.svelte";
   import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+  import X11ForwardingCheck from "./X11ForwardingCheck.svelte";
+  import X11Marker from "./X11Marker.svelte";
   import RemoteForwardCheck from "./RemoteForwardCheck.svelte";
   import LoginBackupCheck from "./LoginBackupCheck.svelte";
   import HostKeyCheck from "./HostKeyCheck.svelte";
@@ -192,6 +194,8 @@
     stopAutoReconnect,
     type AgentForwardingDecision,
     type AgentForwardingQuestion,
+    type X11Decision,
+    type X11Question,
     type BreakApproval,
     type BreakQuestion,
     type RemoteForwardDecision,
@@ -391,6 +395,7 @@
       prompt ||
       hostKey ||
       agentQuestion ||
+      x11Question ||
       remoteQuestion ||
       addressQuestion ||
       pasteQuestion ||
@@ -472,6 +477,10 @@
   } | null>(null);
   let agentQuestion = $state<{
     question: AgentForwardingQuestion;
+    key: number;
+  } | null>(null);
+  let x11Question = $state<{
+    question: X11Question;
     key: number;
   } | null>(null);
   let remoteQuestion = $state<{
@@ -942,6 +951,13 @@
     xterm?.focus();
   }
 
+  /** The same for the X11 question. */
+  function decideX11Forwarding(asked: X11Question, decision: X11Decision) {
+    session?.decideX11Forwarding(asked.id, decision);
+    if (x11Question?.question.id === asked.id) x11Question = null;
+    xterm?.focus();
+  }
+
   /** Answers the remote forward question `asked`, the one its card showed:
    * the answer names it and its forward (#350). */
   function decideRemoteForward(
@@ -1062,6 +1078,7 @@
     addressQuestion = null;
     vaultQuestion = null;
     agentQuestion = null;
+    x11Question = null;
     remoteQuestion = null;
     algorithms = [];
     bannerShown = false;
@@ -1298,6 +1315,7 @@
       !prompt &&
       !hostKey &&
       !agentQuestion &&
+      !x11Question &&
       !remoteQuestion &&
       !addressQuestion &&
       !vaultQuestion &&
@@ -2806,6 +2824,7 @@
                     prompt = null;
                     hostKey = null;
                     agentQuestion = null;
+                    x11Question = null;
                     remoteQuestion = null;
                   }
                   // Nothing is pasted into a session that ended.
@@ -2827,6 +2846,8 @@
                   (hostKey = { question, key: ++prompts }),
                 onAgentForwarding: (question) =>
                   (agentQuestion = { question, key: ++prompts }),
+                onX11Forwarding: (question) =>
+                  (x11Question = { question, key: ++prompts }),
                 onRemoteForward: (question) =>
                   (remoteQuestion = { question, key: ++prompts }),
                 onAlgorithms: (agreed) => (algorithms = agreed),
@@ -3045,6 +3066,9 @@
       >
         Agent forwarded
       </span>
+    {/if}
+    {#if session && status.state === "connected"}
+      <X11Marker sessionId={session.id} onstopped={() => xterm?.focus()} />
     {/if}
     {#if loginAnswered && status.state === "connected"}
       <span
@@ -3572,6 +3596,16 @@
           question={asked}
           ready={session !== null}
           ondecide={(decision) => decideAgentForwarding(asked, decision)}
+        />
+      {/key}
+    {/if}
+    {#if x11Question}
+      {#key x11Question.key}
+        {@const asked = x11Question.question}
+        <X11ForwardingCheck
+          question={asked}
+          ready={session !== null}
+          ondecide={(decision) => decideX11Forwarding(asked, decision)}
         />
       {/key}
     {/if}

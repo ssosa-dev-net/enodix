@@ -78,6 +78,7 @@ fn slips_are_told_from_other_words() {
         ("jump_hots", "jump_host"),
         ("prot", "port"),
         ("tag", "tags"),
+        ("x11_forwardng", "x11_forwarding"),
         ("telnet_tsl", "telnet_tls"),
         ("backup_keep_version", "backup_keep_versions"),
         ("desciption", "description"),

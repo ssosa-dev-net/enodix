@@ -390,6 +390,8 @@ async fn login(
         encoding: Default::default(),
         break_sequence: None,
         forward_agent_without_asking: false,
+        forward_x11_without_asking: false,
+        x11_display: Default::default(),
         own_forwards: false,
         jumps: Default::default(),
         attended: false,

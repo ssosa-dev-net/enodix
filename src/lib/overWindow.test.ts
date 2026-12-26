@@ -13,6 +13,7 @@ import { reactiveProps } from "../test/reactive.svelte";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import AddressCheck from "./AddressCheck.svelte";
 import AgentForwardingCheck from "./AgentForwardingCheck.svelte";
+import X11ForwardingCheck from "./X11ForwardingCheck.svelte";
 import { CARD_HOLD_MS } from "./cardHold.svelte";
 import ClosedTab from "./ClosedTab.svelte";
 import ConfirmQuit from "./ConfirmQuit.svelte";
@@ -419,6 +420,11 @@ const CARDS: [string, Component<any>, Record<string, unknown>][] = [
     },
   ],
   ["agent forwarding", AgentForwardingCheck, { question: DEVICE }],
+  [
+    "X11 forwarding",
+    X11ForwardingCheck,
+    { question: { ...DEVICE, kind: "limited" } },
+  ],
   [
     "a remote forward",
     RemoteForwardCheck,

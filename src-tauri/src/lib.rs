@@ -67,7 +67,8 @@ use enodix_core::session::{
     SerialPortInfo, SerialPorts, SerialTarget, SessionEvent, SessionId, SessionManager,
     SessionRecord, SessionRecords, SessionRelays, SessionState, SessionTarget, SshAgent,
     TerminalSize, TerminalType, TransferDirection, TransferRequest, TransferStatus, Transport,
-    TypedLogin, WhenConnected, SYSTEM_SSH_WARNING,
+    TypedLogin, WhenConnected, X11Approvals, X11Decision, X11Display, X11Kind, X11Question,
+    SYSTEM_SSH_WARNING,
 };
 use enodix_core::session::{BreakPlan, BreakQuestion, JumpUse, SharedJumps};
 use enodix_core::steps::{Recordings, StepRuns};
@@ -185,6 +186,9 @@ const CONFIG_SAVED_EVENT: &str = "config-saved";
 /// Told to every window when a session's port forwards change (#21): its
 /// header marker and the list of open forwards ask again.
 const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
+
+/// Sent when a session starts or stops forwarding X11 (#687).
+const X11_CHANGED_EVENT: &str = "x11-changed";
 /// Told to every window when the core changed a profile on its own, as a
 /// session saving a key's passphrase in it (#121): the Credentials view
 /// asks for the profiles again.
@@ -4125,6 +4129,7 @@ async fn session_open(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -4369,6 +4374,7 @@ async fn session_open(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -4543,6 +4549,8 @@ fn host_options(
         break_sequence: resolved.as_ref().and_then(|host| host.break_sequence()),
         // A host session asks the user first whatever this says.
         forward_agent_without_asking: false,
+        forward_x11_without_asking: false,
+        x11_display: X11Display::System,
         // A terminal opens the user's own forwards of the host, kept on
         // this computer (#126; the core reads and checks them).
         own_forwards: true,
@@ -4742,6 +4750,8 @@ struct Channels {
     host_key: Channel<HostKeyQuestion>,
     /// Whether to forward the SSH agent, asked before connecting.
     agent_forwarding: Channel<AgentForwardingQuestion>,
+    /// Whether to forward X11 (#687), asked before connecting.
+    x11_forwarding: Channel<X11Question>,
     /// Whether to open a remote forward (#126), asked before connecting.
     remote_forward: Channel<RemoteForwardQuestion>,
     algorithms: Channel<Vec<NegotiatedAlgorithms>>,
@@ -4787,6 +4797,13 @@ impl Consumer for Channels {
             SessionEvent::Prompt(prompt) => self.prompt.send(prompt),
             SessionEvent::HostKey(question) => self.host_key.send(question),
             SessionEvent::AgentForwarding(question) => self.agent_forwarding.send(question),
+            SessionEvent::X11Forwarding(question) => self.x11_forwarding.send(question),
+            // Read back with `session_x11`, by every terminal on the
+            // connection.
+            SessionEvent::X11(_) => {
+                let _ = self.app.emit(X11_CHANGED_EVENT, ());
+                Ok(())
+            }
             SessionEvent::RemoteForward(question) => self.remote_forward.send(question),
             SessionEvent::Algorithms(algorithms) => self.algorithms.send(algorithms),
             SessionEvent::LogFailed(failure) => self.log_failure.send(failure.to_string()),
@@ -4948,6 +4965,7 @@ async fn session_reconnect(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -5049,6 +5067,7 @@ async fn session_reconnect(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -5083,6 +5102,7 @@ async fn session_duplicate(
     on_prompt: Channel<LoginPrompt>,
     on_host_key: Channel<HostKeyQuestion>,
     on_agent_forwarding: Channel<AgentForwardingQuestion>,
+    on_x11_forwarding: Channel<X11Question>,
     on_remote_forward: Channel<RemoteForwardQuestion>,
     on_algorithms: Channel<Vec<NegotiatedAlgorithms>>,
     on_log_failure: Channel<String>,
@@ -5106,6 +5126,7 @@ async fn session_duplicate(
             prompt: on_prompt,
             host_key: on_host_key,
             agent_forwarding: on_agent_forwarding,
+            x11_forwarding: on_x11_forwarding,
             remote_forward: on_remote_forward,
             algorithms: on_algorithms,
             log_failure: on_log_failure,
@@ -5528,6 +5549,34 @@ fn session_decide_agent_forwarding(
 ) -> Result<(), String> {
     manager
         .decide_agent_forwarding_question(SessionId(id), question, decision)
+        .map_err(|error| error.to_string())
+}
+
+/// The same for forwarding X11 (#687).
+#[tauri::command]
+fn session_decide_x11_forwarding(
+    manager: State<'_, SessionManager>,
+    id: u64,
+    question: QuestionId,
+    decision: X11Decision,
+) -> Result<(), String> {
+    manager
+        .decide_x11_forwarding_question(SessionId(id), question, decision)
+        .map_err(|error| error.to_string())
+}
+
+/// The kind of X11 forwarding session `id` has now, if any.
+#[tauri::command]
+fn session_x11(manager: State<'_, SessionManager>, id: u64) -> Option<X11Kind> {
+    manager.x11_forwarded(SessionId(id)).ok().flatten()
+}
+
+/// Closes the windows of session `id`'s programs, and shows no more of them
+/// until it connects again.
+#[tauri::command]
+fn session_x11_stop(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
+    manager
+        .stop_x11(SessionId(id))
         .map_err(|error| error.to_string())
 }
 
@@ -7108,6 +7157,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 .with_agent_approvals(
                     AgentApprovals::in_data_folder(&data_folder).with_record(actions.clone()),
                 )
+                // The hosts whose X11 is always forwarded, limited (#687).
+                .with_x11_approvals(
+                    X11Approvals::in_data_folder(&data_folder).with_record(actions.clone()),
+                )
                 // The remote forwards always opened, in
                 // remote_forwards.json (#126).
                 .with_remote_forward_approvals(
@@ -7717,6 +7770,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_answer,
             session_decide_host_key,
             session_decide_agent_forwarding,
+            session_decide_x11_forwarding,
+            session_x11,
+            session_x11_stop,
             session_decide_remote_forward,
             session_decide_login_backup,
             platform_approve,

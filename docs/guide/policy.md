@@ -15,6 +15,7 @@ vault: required
 vault_lock_minutes: 15
 vault_lock_with_computer: required
 agent_forwarding: forbidden
+x11_forwarding: forbidden # or only: full_x11_forwarding: forbidden
 port_forwards: forbidden
 script_tunnels: forbidden
 temporary_servers: forbidden
@@ -164,6 +165,8 @@ character. A path with a `#` or a `:` in it can stand in single quotes.
 | `vault_lock_minutes` | A number of minutes from 1 to 1440, such as `15`; `allowed` | The vault locks after so many minutes without input. A user can choose fewer, not more, and not never. | A user who has the vault off. What a [lock does not reach](credentials.md#locking-and-unlocking): open sessions stay connected. |
 | `vault_lock_with_computer` | `required`, `allowed` | The vault locks when the computer locks or goes to sleep, and nobody can turn that off. | A computer that enodix cannot hear lock: a Linux system without logind, and macOS. Set `vault_lock_minutes` as well. |
 | `agent_forwarding` | `forbidden`, `allowed` | No device gets the user's SSH agent ([Agent forwarding](sessions.md#agent-forwarding)), whatever a workspace says and whatever the user approved before. | An agent forwarded by another program, such as `ssh -A` in a local shell or on a device. |
+| `x11_forwarding` | `forbidden`, `allowed` | No device shows its programs' windows on the computer ([X11 forwarding](sessions.md#x11-forwarding)), limited or full, whatever a workspace says and whatever the user approved before. Windows that are open stay until their session ends, and no new one opens. | X11 forwarded by another program, such as `ssh -X` in a local shell. |
+| `full_x11_forwarding` | `forbidden`, `allowed` | A host that asks for `full` X11 forwarding gets none. `limited`, which keeps the device out of the user's other windows, stays the user's choice. | What [`limited` allows](sessions.md#limited-or-full): the device can still read what the user copies. |
 | `port_forwards` | `forbidden`, `allowed` | No [port forward](sessions.md#port-forwards) opens: local, dynamic or remote, from a workspace or the user's own, with a terminal or in the Port forwards tab. | Tunnels for scripts, which have the setting below. The way to a device through a jump host. |
 | `script_tunnels` | `forbidden`, `allowed` | Scripts get no [tunnel](cli.md#open-tunnels-to-hosts-behind-jump-hosts) to a device behind a jump host or a proxy: not in script jobs, not for **Fill in from devices**, not from `enodix-cli tunnel` and not in the Python bridge. enodix does not [log in for a script](legacy-crypto.md#python-scripts) either. | Devices that a script reaches directly. Snippets and other jobs of the app, which need no such tunnel. |
 | `temporary_servers` | `forbidden`, `allowed` | The temporary [TFTP](files.md#a-tftp-server-for-devices-that-fetch-files), [SFTP](files.md#an-sftp-server-for-devices-that-fetch-files) and [FTP](files.md#an-ftp-server-for-old-devices) servers do not start. | Files copied over a session or in the Files tab, which open no port on the computer. |
@@ -393,7 +396,7 @@ there without a file, enodix looks twice each time it starts, and every
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
-  quick connection too, Agent forwarding, and in Preferences the update check, the
+  quick connection too, Agent forwarding, X11 forwarding, and in Preferences the update check, the
   log folder, the syslog server, whether the vault locks with the computer and
   whether logins to jump hosts are shared.
 - The port forwards of a host or a folder can still be changed, as the workspace's
