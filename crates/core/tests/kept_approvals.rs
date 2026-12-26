@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use enodix_core::app_state::{AppState, KnownWorkspace};
 use enodix_core::approvals::{
-    ApprovalKind, ApprovalList, ApprovalNames, Approvals, ArgumentFile, CaFileKey, KeptApproval,
-    KeptApprovals, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
-    TakeBackError, FILE_NAME,
+    ApprovalKind, ApprovalList, ApprovalNames, Approvals, ArgumentFile, CaFileKey, GitFolderKey,
+    KeptApproval, KeptApprovals, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey,
+    RetentionKind, TakeBackError, FILE_NAME,
 };
 use enodix_core::job::{self, JobOptions, StartError};
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
@@ -48,6 +48,13 @@ fn backup_of(host: &str) -> LoginBackupKey {
         address: "10.0.0.1".into(),
         port: 2222,
         profile: Some("lab".into()),
+    }
+}
+
+fn git_folder() -> GitFolderKey {
+    GitFolderKey {
+        folder: "/srv/work/configs".into(),
+        repository: "/srv/work".into(),
     }
 }
 
@@ -115,6 +122,7 @@ fn give_every_kind(data: &Path) {
             value: 5,
         })
         .unwrap();
+    approvals.approve_git_folder(git_folder()).unwrap();
     AgentApprovals::in_data_folder(data)
         .remember(agent_to("r1.yaml"))
         .unwrap();
@@ -222,6 +230,9 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
         values(retention, "Setting"),
         ["backup_keep_versions of 5 or more versions"]
     );
+    let commits = one(&list, ApprovalKind::GitFolder);
+    assert_eq!(values(commits, "Folder"), ["/srv/work/configs"]);
+    assert_eq!(values(commits, "Repository"), ["/srv/work"]);
     let agent = one(&list, ApprovalKind::AgentForwarding);
     assert_eq!(values(agent, "Address"), ["10.0.0.2 port 22"]);
     assert_eq!(
@@ -553,6 +564,7 @@ fn each_kind_taken_back_is_no_longer_approved() {
     let digest = |text: &str| AntiIdleText::new(text).digest();
     assert!(!approvals.anti_idle_text_approved(&digest("show clock")));
     assert!(!approvals.break_sequence_approved(&digest("~b")));
+    assert!(!approvals.git_folder_approved(&git_folder()));
     assert!(!approvals.retention_approved(Some("w1"), "r1.yaml", RetentionKind::BackupVersions, 5));
     assert!(!AgentApprovals::in_data_folder(data.path()).approved(&agent_to("r1.yaml")));
     assert!(

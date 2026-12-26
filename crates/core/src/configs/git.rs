@@ -10,11 +10,17 @@
 //! [`GitOutcome::Failed`] for the caller to report.
 //!
 //! The repository may be shared, so what is in it is not trusted (#358):
-//! the folder named must be the top of its own work tree (never a subfolder
-//! of another repository's), and each host's file is written without
+//! the folder named must be the top of its own work tree, and each host's file is written without
 //! following a link, junction or hard link on the way
 //! ([`crate::serve::names`]); one in the way fails that host's file, with
 //! the reason, and the others are committed.
+//!
+//! A folder inside another repository commits into that one, and what is
+//! committed may be pushed from there. So it is refused until the user, told
+//! so in Preferences, allowed that folder of that repository on this computer
+//! ([`ConfigStore::outer_repository`], [`GitFolderKey`]). That repository is
+//! one the user works in: nothing is written while it is in the middle of a
+//! merge, a rebase or the like, or on no branch ([`why_not_now`]).
 //!
 //! A file is named after the host's place in its workspace, so one
 //! repository takes one workspace (#531): each names its own
@@ -34,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::{mask_config, version_entries, version_path, ConfigStore, MaskRules};
+use crate::approvals::GitFolderKey;
 use crate::serve::names::{self, NameRefusal};
 use crate::workspace::HostId;
 
@@ -73,6 +80,18 @@ impl GitRepositories {
             None => self.others.as_deref(),
         }
     }
+}
+
+/// The repository around a folder that is not the top of one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OuterRepository {
+    /// The folder, links followed.
+    pub folder: String,
+    /// The top folder of the repository it is in.
+    pub repository: String,
+    /// The user allowed commits from the one into the other.
+    pub approved: bool,
 }
 
 /// What [`ConfigStore::commit_run`] did. Kept with the run (#532).
@@ -214,6 +233,48 @@ impl ConfigStore {
             .map(Path::to_path_buf)
     }
 
+    fn git_in<'a>(&self, repository: &'a Path) -> Git<'a> {
+        Git {
+            repository,
+            timeout: *self
+                .git_timeout
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// The repository that backups into `folder` would be committed to, when
+    /// that is one around it and not its own (`None`): the user is told and
+    /// asked before the first commit. An error is why `folder` cannot be
+    /// used at all. Blocks while `git` runs.
+    pub fn outer_repository(&self, folder: &Path) -> Result<Option<OuterRepository>, String> {
+        let place = check_repository(&self.git_in(folder))?;
+        Ok(place.outer.map(|key| OuterRepository {
+            approved: self.approvals.git_folder_approved(&key),
+            folder: key.folder,
+            repository: key.repository,
+        }))
+    }
+
+    /// Allows commits from `folder` into the repository around it, as
+    /// [`ConfigStore::outer_repository`] showed the two to the user: refused
+    /// when they are others by now. Blocks while `git` runs.
+    pub fn approve_outer_repository(&self, folder: &str, repository: &str) -> Result<(), String> {
+        let shown = GitFolderKey {
+            folder: folder.to_string(),
+            repository: repository.to_string(),
+        };
+        let place = check_repository(&self.git_in(Path::new(folder)))?;
+        if place.outer.as_ref() != Some(&shown) {
+            return Err(format!(
+                "{folder} is no longer a folder of the git repository {repository}"
+            ));
+        }
+        self.approvals
+            .approve_git_folder(shown)
+            .map_err(|error| format!("the approval could not be kept: {error}"))
+    }
+
     /// Writes the newest version of each of `hosts` (hosts with none are
     /// left out) into the git repository and commits them in one commit
     /// named after `label` and the time; `None` when no repository is set.
@@ -248,14 +309,19 @@ impl ConfigStore {
         hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Result<GitOutcome, String> {
-        let git = Git {
-            repository,
-            timeout: *self
-                .git_timeout
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        };
-        let root = check_repository(&git)?;
+        let git = self.git_in(repository);
+        let Place { root, outer } = check_repository(&git)?;
+        if let Some(key) = &outer {
+            if !self.approvals.git_folder_approved(key) {
+                return Err(format!(
+                    "{} is inside another git repository, {}, and committing there has not been \
+                     allowed: allow it in the app, in Preferences under Config git store, or run \
+                     git init in the folder for a repository of its own",
+                    repository.display(),
+                    key.repository
+                ));
+            }
+        }
         let git_folder = git.folder("--absolute-git-dir")?;
         // One run at a time in a repository: git itself would refuse the
         // second one's index lock.
@@ -263,6 +329,15 @@ impl ConfigStore {
             .git_running
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = &outer {
+            if let Some(why) = why_not_now(&git, &git_folder)? {
+                return Err(format!(
+                    "the git repository {} {why}. Finish that first: the next backup that finds \
+                     it ready commits what is new",
+                    key.repository
+                ));
+            }
+        }
         claim_repository(repository, &git_folder, workspace)?;
         let locks = Locks::of(&git, &git_folder)?;
 
@@ -498,9 +573,17 @@ fn refusal_text(refusal: NameRefusal) -> String {
     }
 }
 
-/// Why `repository` cannot be committed to, if it cannot; else its
-/// canonical folder, where the hosts' files are written.
-fn check_repository(git: &Git) -> Result<PathBuf, String> {
+/// Where a run is written and committed.
+struct Place {
+    /// The canonical folder the hosts' files are written to.
+    root: PathBuf,
+    /// Set when `root` is not the top of its work tree.
+    outer: Option<GitFolderKey>,
+}
+
+/// Why `repository` cannot be committed to, if it cannot; else its place.
+/// Whether an outer repository may be used is the caller's to ask.
+fn check_repository(git: &Git) -> Result<Place, String> {
     let repository = git.repository;
     if !repository.is_absolute() {
         return Err(format!(
@@ -536,16 +619,66 @@ fn check_repository(git: &Git) -> Result<PathBuf, String> {
         fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
     };
     let root = canonical(repository)?;
-    // Only the top of a work tree: a subfolder of some other repository
-    // (a home folder's dotfiles, say) would commit into that one.
-    if canonical(Path::new(top))? != root {
-        return Err(format!(
-            "{} is inside the git repository {top}, not the top of one: name that \
-             repository's folder, or run git init in this one for a repository of its own",
-            repository.display()
-        ));
+    // A subfolder of some other repository (a home folder's dotfiles, say)
+    // commits into that one.
+    let top = canonical(Path::new(top))?;
+    let outer = if top == root {
+        None
+    } else {
+        Some(GitFolderKey {
+            folder: exact_text(&root)?,
+            repository: exact_text(&top)?,
+        })
+    };
+    Ok(Place { root, outer })
+}
+
+/// The real path `path` as an approval keeps it and the user reads it:
+/// without the `\\?\` it has on Windows. One that is not text would be
+/// mistaken for another.
+fn exact_text(path: &Path) -> Result<String, String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("{} has a name that is not valid text", path.display()))?;
+    Ok(match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_string(),
+    })
+}
+
+/// What a `git` that waits for the user leaves in its folder meanwhile.
+const UNDER_WAY: [(&str, &str); 7] = [
+    ("rebase-merge", "is in the middle of a rebase"),
+    (
+        "rebase-apply",
+        "is in the middle of a rebase or of applying patches",
+    ),
+    ("MERGE_HEAD", "is in the middle of a merge"),
+    ("CHERRY_PICK_HEAD", "is in the middle of a cherry-pick"),
+    ("REVERT_HEAD", "is in the middle of a revert"),
+    ("sequencer", "is in the middle of a cherry-pick or a revert"),
+    ("BISECT_LOG", "is in the middle of a bisect"),
+];
+
+/// Why the user's own repository, whose git folder is `git_folder`, takes no
+/// commit now, if so: one in the middle of a rebase would become part of it,
+/// one on no branch would be lost at the next checkout, and `git add` would
+/// mark a file in conflict as solved.
+fn why_not_now(git: &Git, git_folder: &Path) -> Result<Option<String>, String> {
+    if let Some((_, what)) = UNDER_WAY
+        .iter()
+        .find(|(name, _)| is_there(&git_folder.join(name)))
+    {
+        return Ok(Some((*what).to_string()));
     }
-    Ok(root)
+    if git.run(&["symbolic-ref", "-q", "HEAD"], None).is_err() {
+        return Ok(Some("is on no branch (a detached HEAD)".into()));
+    }
+    // Only those below the folder are named.
+    if !git.run(&["ls-files", "--unmerged"], None)?.is_empty() {
+        return Ok(Some("has files in conflict in this folder".into()));
+    }
+    Ok(None)
 }
 
 /// Keeps the repository for the workspace with the id `workspace`, or says

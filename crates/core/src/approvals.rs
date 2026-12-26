@@ -48,6 +48,11 @@
 //! by the SHA-256 of the text, as an anti-idle text, but apart from those:
 //! a yes to the one is none to the other).
 //!
+//! One more is not asked for by a workspace, but by what the user chose
+//! themselves: a folder for config backups that lies inside another git
+//! repository, which every backup then commits into ([`GitFolderKey`]: the
+//! folder and that repository, so another one of either asks again).
+//!
 //! Neither is used until the user has said so on this computer. A
 //! definition is approved by its [digest](PlatformDefinition::digest), so
 //! any change to it (a command, a pattern, a name) asks again; the same
@@ -96,6 +101,7 @@ const PROXY_COMMANDS: &str = "proxyCommands";
 const ANTI_IDLE_TEXTS: &str = "antiIdleTexts";
 const RETENTIONS: &str = "retentions";
 const BREAK_SEQUENCES: &str = "breakSequences";
+const GIT_FOLDERS: &str = "gitFolders";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
 #[derive(Debug, thiserror::Error)]
@@ -231,6 +237,19 @@ pub struct ApprovedBreakSequence {
     pub text: String,
 }
 
+/// A folder inside another git repository that the user lets config backups
+/// be committed from: this very folder of this very repository, both as
+/// they really are (links followed), so that a folder that turned into a
+/// link, or that another repository now holds, asks again. The folder is the
+/// user's choice in Preferences: no workspace names one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitFolderKey {
+    /// The folder the backups' files are written to.
+    pub folder: String,
+    /// The top folder of the repository they are committed to.
+    pub repository: String,
+}
+
 /// Which retention setting a [`RetentionKey`] approves (#357).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -279,6 +298,8 @@ pub struct RetentionKey {
 struct Kept {
     #[serde(default)]
     retentions: Vec<RetentionKey>,
+    #[serde(default)]
+    git_folders: Vec<GitFolderKey>,
     #[serde(default)]
     anti_idle_texts: Vec<ApprovedAntiIdleText>,
     #[serde(default)]
@@ -518,6 +539,22 @@ impl Approvals {
                 return Ok(());
             }
             document.add(LOG_FOLDERS, &key)
+        })
+    }
+
+    /// Whether config backups may be committed from `key`'s folder into the
+    /// repository around it.
+    pub fn git_folder_approved(&self, key: &GitFolderKey) -> bool {
+        self.kept().git_folders.contains(key)
+    }
+
+    /// Approves commits from `key`'s folder into its repository from now on.
+    pub fn approve_git_folder(&self, key: GitFolderKey) -> io::Result<()> {
+        self.update(|kept, document| {
+            if kept.git_folders.contains(&key) {
+                return Ok(());
+            }
+            document.add(GIT_FOLDERS, &key)
         })
     }
 

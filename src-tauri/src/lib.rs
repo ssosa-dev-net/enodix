@@ -7179,7 +7179,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // sight (#89): per user, never in a workspace.
             let approvals = Approvals::in_data_folder(&data_folder).with_record(actions.clone());
             app.manage(Configs(
-                ConfigStore::new(folders.configs.clone()).with_record(actions.clone()),
+                ConfigStore::new(folders.configs.clone())
+                    .with_record(actions.clone())
+                    .with_approvals(approvals.clone()),
                 LoginBackupGate::new(approvals.clone()).with_record(actions.clone()),
             ));
             // Holds the running copy's lock on the data folders for the
@@ -7712,6 +7714,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             layouts::layout_restore,
             session_windows::layout_open_windows,
             layouts::layout_connect_restored,
+            preferences::config_git_outer,
+            preferences::config_git_outer_approve,
             preferences::preferences_get,
             preferences::reserved_keys,
             preferences::preferences_save,

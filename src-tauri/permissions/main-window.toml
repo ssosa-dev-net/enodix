@@ -19,6 +19,8 @@ commands.allow = [
     "config_compare_hosts",
     "config_diff",
     "config_export",
+    "config_git_outer",
+    "config_git_outer_approve",
     "config_search",
     "config_text_for_export",
     "config_version",

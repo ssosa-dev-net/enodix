@@ -1,14 +1,16 @@
 //! The user's preferences, and the commands that read and change them.
 
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use enodix_core::configs::OuterRepository;
 use enodix_core::logging::{read_copy_settings, LogNameTemplate};
 use enodix_core::preferences::{FontZoom, Preferences, Theme, RESERVED_KEYS};
 use enodix_core::session::OwnShell;
 use tauri::{Emitter, Manager, State};
 
 use super::{
-    delete_old_runs, edit_off_main, secret_managers, AppHandle, Configs, Shell, VaultLock,
+    delete_old_runs, edit_off_main, off_app, secret_managers, AppHandle, Configs, Shell, VaultLock,
 };
 
 /// The event that brings every window the preferences once changed.
@@ -179,6 +181,35 @@ pub(super) async fn own_shell_remove(app: AppHandle, name: String) -> Result<Pre
         Ok(())
     })
     .await
+}
+
+/// The other git repository that config backups into `folder` would be
+/// committed to, when it is not the top of its own.
+#[tauri::command]
+pub(super) async fn config_git_outer(
+    app: AppHandle,
+    folder: String,
+) -> Result<Option<OuterRepository>, String> {
+    off_app(app, move |app| {
+        let configs = app.state::<Configs>();
+        configs.0.outer_repository(Path::new(&folder))
+    })
+    .await?
+}
+
+/// Allows those commits, on this computer, from `folder` into `repository`
+/// as [`config_git_outer`] gave them.
+#[tauri::command]
+pub(super) async fn config_git_outer_approve(
+    app: AppHandle,
+    folder: String,
+    repository: String,
+) -> Result<(), String> {
+    edit_off_main(app, move |app| {
+        let configs = app.state::<Configs>();
+        configs.0.approve_outer_repository(&folder, &repository)
+    })
+    .await?
 }
 
 #[tauri::command]

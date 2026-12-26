@@ -76,6 +76,7 @@ fn covers(kind: ApprovalKind, value: &Value) -> Map<String, Value> {
         // Not the `text`, nor its `sha256`.
         ApprovalKind::AntiIdleText | ApprovalKind::BreakSequence => &[],
         ApprovalKind::Retention => &["workspace", "host", "kind", "value"],
+        ApprovalKind::GitFolder => &["folder", "repository"],
         ApprovalKind::AgentForwarding => &["workspace", "folder", "host", "address", "port"],
         ApprovalKind::PortForward => &[
             "workspace",

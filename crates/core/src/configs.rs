@@ -38,6 +38,7 @@ use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::approvals::Approvals;
 use crate::diff::{diff_lines, lines, DiffLine};
 use crate::logging::ActionRecord;
 use crate::workspace::{Host, HostId, Workspace};
@@ -45,7 +46,9 @@ use crate::workspace::{Host, HostId, Workspace};
 mod git;
 mod mask;
 mod recorded;
-pub use git::{GitOutcome, GitRepositories, MayHoldSecret, RefusedFile, GIT_FILE_EXTENSION};
+pub use git::{
+    GitOutcome, GitRepositories, MayHoldSecret, OuterRepository, RefusedFile, GIT_FILE_EXTENSION,
+};
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.
@@ -379,6 +382,9 @@ pub struct ConfigStore {
     git: Arc<Mutex<GitRepositories>>,
     /// Held while a run is written and committed there.
     git_running: Arc<Mutex<()>>,
+    /// Which folders inside another repository may be committed from: none,
+    /// as it starts.
+    approvals: Approvals,
     /// How long one `git` call may take (#163).
     git_timeout: Arc<Mutex<std::time::Duration>>,
     /// Secrets are masked in what the git store commits (#163, part 4):
@@ -409,6 +415,7 @@ impl ConfigStore {
             clock: Clock(Arc::new(Utc::now)),
             git: Arc::default(),
             git_running: Arc::default(),
+            approvals: Approvals::default(),
             git_timeout: Arc::new(Mutex::new(git::GIT_TIMEOUT)),
             git_mask: Arc::new(AtomicBool::new(true)),
             record: ActionRecord::default(),
@@ -421,6 +428,15 @@ impl ConfigStore {
     #[must_use]
     pub fn with_record(mut self, record: ActionRecord) -> Self {
         self.record = record;
+        self
+    }
+
+    /// The same store going by the user's `approvals` where a repository is
+    /// not the backups' own ([`ConfigStore::outer_repository`]). They are
+    /// read at every run.
+    #[must_use]
+    pub fn with_approvals(mut self, approvals: Approvals) -> Self {
+        self.approvals = approvals;
         self
     }
 

@@ -2,7 +2,7 @@
 //! all of them back (#211).
 //!
 //! [`KeptApprovals`] reads the three files approvals are kept in: the
-//! eight kinds of [`super::Approvals`], the hosts the SSH agent is always
+//! nine kinds of [`super::Approvals`], the hosts the SSH agent is always
 //! forwarded to ([`AgentApprovals`]) and the port forwards always opened
 //! ([`RemoteForwardApprovals`]). Each is given with what it lets happen and
 //! exactly what it covers, in words, and with when it was given if the file
@@ -51,7 +51,7 @@ use super::recorded::Recorded;
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
     Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
-    LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
+    GitFolderKey, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
 use crate::logging::ActionRecord;
@@ -81,6 +81,8 @@ pub enum ApprovalKind {
     BreakSequence,
     /// A retention that deletes what this computer keeps (#357).
     Retention,
+    /// Config backups committed into the repository around their folder.
+    GitFolder,
     /// The SSH agent always forwarded to a host (#26).
     AgentForwarding,
     /// A workspace's port forward always opened (#126, #98).
@@ -89,7 +91,7 @@ pub enum ApprovalKind {
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Platform,
         Self::LoginBackup,
         Self::ProxyCommand,
@@ -100,6 +102,7 @@ impl ApprovalKind {
         Self::CaFile,
         Self::LogFolder,
         Self::Retention,
+        Self::GitFolder,
     ];
 
     /// What the user reads above one.
@@ -113,6 +116,7 @@ impl ApprovalKind {
             Self::AntiIdleText => "Anti-idle text",
             Self::BreakSequence => "Break sequence",
             Self::Retention => "Deleting old history",
+            Self::GitFolder => "Backups into another git repository",
             Self::AgentForwarding => "Agent forwarding",
             Self::PortForward => "Port forward",
         }
@@ -136,6 +140,7 @@ impl ApprovalKind {
             Self::AntiIdleText => super::ANTI_IDLE_TEXTS,
             Self::BreakSequence => super::BREAK_SEQUENCES,
             Self::Retention => super::RETENTIONS,
+            Self::GitFolder => super::GIT_FOLDERS,
             Self::AgentForwarding | Self::PortForward => KEPT_KEYS,
         }
     }
@@ -155,6 +160,7 @@ impl ApprovalKind {
             Self::AntiIdleText => all::<ApprovedAntiIdleText>(document, list),
             Self::BreakSequence => all::<ApprovedBreakSequence>(document, list),
             Self::Retention => all::<RetentionKey>(document, list),
+            Self::GitFolder => all::<GitFolderKey>(document, list),
             Self::AgentForwarding => all::<AgentForwardingKey>(document, list),
             Self::PortForward => all::<RemoteForwardKey>(document, list),
         }
@@ -507,6 +513,7 @@ fn listed(
         ApprovalKind::AntiIdleText => all(kind, document.entries(list)?, anti_idle_text),
         ApprovalKind::BreakSequence => all(kind, document.entries(list)?, break_sequence),
         ApprovalKind::Retention => all(kind, document.entries(list)?, |key| retention(key, names)),
+        ApprovalKind::GitFolder => all(kind, document.entries(list)?, git_folder),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
         }),
@@ -647,6 +654,19 @@ fn log_folder(key: &LogFolderKey, names: &ApprovalNames) -> Told {
         covers: vec![
             covered("Folder", &key.path),
             covered("Workspace", names.workspace(&key.workspace)),
+        ],
+        note: None,
+    }
+}
+
+fn git_folder(key: &GitFolderKey) -> Told {
+    Told {
+        allows: "Config backups written to this folder are committed into the git repository \
+                 around it, and go wherever that repository is pushed."
+            .into(),
+        covers: vec![
+            covered("Folder", &key.folder),
+            covered("Repository", &key.repository),
         ],
         note: None,
     }
