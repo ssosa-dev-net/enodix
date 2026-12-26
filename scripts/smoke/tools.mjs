@@ -27,7 +27,9 @@ export async function networkTools({ evaluate, step }) {
     evaluate(
       `document.querySelector(${json(selector)})?.textContent.replace(/\\s+/g, " ").trim() ?? ""`,
     );
-  const tab = ".slot.view [data-view=tools]";
+  // Each host has a tab of its own, and one is for no host: "".
+  const tabOf = (id) => `.slot.view [data-view=tools][data-host="${id}"]`;
+  let tab = tabOf("Lab/tools-near.yaml");
   const inTab = (selector) => `${tab} ${selector}`;
   const type = (name, value) =>
     evaluate(`(() => {
@@ -90,6 +92,8 @@ export async function networkTools({ evaluate, step }) {
   await checkContrast(evaluate, "Network tools, traceroute");
 
   step("Network tools: a host behind a jump host warns and waits");
+  await closeTabOf(evaluate, tab);
+  tab = tabOf("Lab/tools-far.yaml");
   await fromMenu(far.row, "ping");
   await until("the warning", () =>
     exists(inTab("[data-tool=ping] [data-probe-warning]")),
@@ -101,6 +105,8 @@ export async function networkTools({ evaluate, step }) {
   await checkContrast(evaluate, "Network tools, the warning");
 
   step("Network tools: subnet and MAC address from the palette");
+  await closeTabOf(evaluate, tab);
+  tab = tabOf("");
   await fromPalette("subnet", "subnet");
   await until("the subnet calculator", () =>
     exists(inTab("[data-tool=subnet]:not([hidden]) input[name=subnet]")),

@@ -443,7 +443,7 @@ impl Message {
             };
         };
         self.name_length = header.msg_namelen as usize;
-        self.control_length = header.msg_controllen as usize;
+        self.control_length = header.msg_controllen as _;
         Ok(Some(length))
     }
 

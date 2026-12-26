@@ -21,7 +21,7 @@ Choosing one for a host starts it at once. For an address or a name you type,
 press **Ping** or **Trace**. Both take IPv4 and IPv6; **Use** says which one a
 name with both should go to.
 
-- **Ping** sends one packet a second, four of them unless you say otherwise (up
+- **Ping** sends one packet a second, five of them unless you say otherwise (up
   to 1,000, or **Until stopped**), and waits two seconds for each answer. Above
   the list are how many were lost and the fastest, average and slowest time.
 - **Traceroute** tries each hop three times, up to 30 hops, and shows who
@@ -69,8 +69,8 @@ it, the first 256 of them.
 ## MAC vendor lookup
 
 Paste one MAC address, or a whole `show mac address-table`: every address in it
-(up to 1,000) is listed with the company its block is registered to, written the
-three usual ways. The first three bytes alone are enough. Addresses that say more
+(up to 1,000) is listed with the company its block is registered to, in the
+usual form and in Cisco's. The first three bytes alone are enough. Addresses that say more
 are explained: an HSRP or VRRP virtual router, a multicast group, or an address
 that a phone or a virtual machine made up for itself and that has no maker.
 
