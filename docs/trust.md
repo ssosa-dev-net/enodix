@@ -1870,8 +1870,7 @@ connections showed it:
   window opens, whatever you do in it (see "The sign-in with your
   Windows account" below);
 - send a report to Microsoft when one of its own processes crashes (see
-  "Crash reports of the window's engine" below). This one is from
-  Microsoft's documents: it was not caught in the act.
+  "Crash reports of the window's engine" below).
 
 The app turns the first four off: WebView2 is started with
 `--disable-background-networking`, `--no-proxy-server` and
@@ -2029,11 +2028,17 @@ sends none of them either. The dumps stay on your computer, in the engine's
 folder `<local folder>\EBWebView`, below `Crashpad`. You can delete them
 while the app is closed.
 
-What this rests on is Microsoft's description and a test that the app asks
-for the setting. A connection to a Microsoft address on port 443 was seen
-with WebView2 159 at the moment the end-to-end test crashes a window on
-purpose. A crash report is the likely cause, but nobody has yet compared
-the two on the computer where it was seen (issue #447). This is only about the
+What this rests on is Microsoft's description, a test that the app asks
+for the setting, and a comparison. A connection to a Microsoft address on
+port 443 was first seen with WebView2 159.0.4402.72, at the moment the
+end-to-end test crashes a window on purpose. On the same computer, on
+25 December 2026, version 0.9.0 connected to a Microsoft address after such a
+crash, and the app with the setting connected nowhere in the 15 seconds after
+it (the version of WebView2 that day was not written down). The end-to-end
+test now watches for this on every change: with WebView2 158.0.4370.61, on
+26 December 2026, the app connected nowhere by itself in the 15 seconds after
+two crashes. What was sent before could not be read, as it is encrypted
+(issue #447). This is only about the
 crash of a WebView2 process: what Windows itself reports when any
 other program crashes is set in Windows.
 
