@@ -52,6 +52,9 @@ pub struct ScpMode {
     /// How an exec request that is not `scp` is answered, as a device
     /// answers its checksum command (#166).
     pub checks: Option<super::checksum::CheckMode>,
+    /// What a command line that is not `scp` prints, for these command
+    /// lines, as IOS-XE answers `dir`: the connection ends with it (#689).
+    pub answers: Vec<(String, String)>,
     /// The command had `-p`: a send keeps the time the client gives, a
     /// fetch gives the file's time first (#167). Set per command.
     pub preserve: bool,
@@ -265,6 +268,20 @@ impl Link {
         self.send(format!("\x01{text}\n").as_bytes()).await;
         self.end(1).await;
     }
+}
+
+/// Prints `text` for a command and ends the connection, as IOS-XE does.
+pub async fn print(channel: Channel<Msg>, text: String, connection: russh::server::Handle) {
+    let link = Link {
+        channel,
+        pending: Vec::new(),
+        closed: false,
+    };
+    link.send(text.as_bytes()).await;
+    link.end(0).await;
+    let _ = connection
+        .disconnect(Disconnect::ByApplication, "".into(), "en".into())
+        .await;
 }
 
 /// Serves one SCP command on `channel`; `connection` is the connection's

@@ -62,6 +62,7 @@ const transferOnly: BrowserEvent = {
   reason: "no SFTP",
   hint: null,
   folder: null,
+  lists: false,
 };
 
 test("a lock offers Unlock, and the tab connects again once unlocked", async () => {

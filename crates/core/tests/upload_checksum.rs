@@ -1029,7 +1029,7 @@ async fn a_device_that_stays_silent_is_not_verified_when_its_quiet_time_is_up() 
         TransferState::Done {
             verification: Verification::NotVerified { reason },
             ..
-        } => assert!(reason.contains("did not answer the check"), "{reason}"),
+        } => assert!(reason.contains("did not answer the command"), "{reason}"),
         other => panic!("expected not verified, got {other:?}"),
     }
     assert_eq!(fs::read(remote.path().join("a.bin")).unwrap(), BYTES);

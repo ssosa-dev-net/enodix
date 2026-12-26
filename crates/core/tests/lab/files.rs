@@ -28,9 +28,11 @@ use std::future::Future;
 use std::time::Duration;
 
 use enodix_core::files::{
-    join_path, FileConnection, Files, Link, Outcome as Ended, Protocol, Scp, ScpError, Sftp,
-    SizeCheck, Transfer, TransferError, Transfers, UploadCheck, Verification,
+    join_path, BrowserEvent, DirAnswer, FileBrowsers, FileConnection, Files, Link,
+    Outcome as Ended, Protocol, Scp, ScpError, Sftp, SizeCheck, Transfer, TransferError, Transfers,
+    UploadCheck, Verification,
 };
+use enodix_core::session::SessionManager;
 use tempfile::TempDir;
 
 use super::{Device, LabRun, Outcome, Platform};
@@ -147,8 +149,57 @@ async fn transfer(run: &LabRun, device: &Device) -> Result<String, Stop> {
                 && folder.as_deref() == Some("flash:"))
             .then(|| "bootflash:".to_owned())
             .or_else(|| folder.clone());
-            let note = over_scp(scp, folder, fetch_folder, &round).await?;
+            let mut note = over_scp(scp, folder, fetch_folder, &round).await?;
+            if device.platform == Platform::Ios {
+                note = format!("{note}; {}", listed_with_dir(run, device, &manager).await?);
+            }
             Ok(format!("no SFTP ({why}), fell back by itself; {note}"))
+        }
+    }
+}
+
+/// The folder the file was sent to, listed from the device's `dir` as the
+/// Files tab does (#689): every line of the answer is understood, and the
+/// file is in it with its size.
+async fn listed_with_dir(
+    run: &LabRun,
+    device: &Device,
+    manager: &SessionManager,
+) -> Result<String, String> {
+    let platform = run.workspace.host_platform(&device.host_id());
+    let browsers = FileBrowsers::new();
+    let (id, mut events) = browsers.open(
+        HOST,
+        run.ssh_target(device)?,
+        manager.known_hosts(),
+        None,
+        platform,
+    );
+    match within(run.timeout() * 2, "the Files tab", events.recv()).await? {
+        Some(BrowserEvent::TransferOnly { lists: true, .. }) => {}
+        other => return Err(format!("the Files tab offers no list: {other:?}")),
+    }
+    let answer = within(
+        run.timeout() * 4,
+        "dir flash:",
+        browsers.list_by_command(id, "flash:"),
+    )
+    .await?
+    .map_err(|error| error.to_string())?;
+    match answer {
+        DirAnswer::Listed { listing } => {
+            let sent = listing.entries.iter().find(|entry| entry.name == NAME);
+            match sent {
+                Some(entry) if entry.size == SIZE as u64 => Ok(format!(
+                    "dir lists {} entries in {}",
+                    listing.entries.len(),
+                    listing.folder
+                )),
+                other => Err(format!("dir gives the file sent as {other:?}")),
+            }
+        }
+        DirAnswer::Unread { reason, text } => {
+            Err(format!("dir's answer was not understood: {reason}\n{text}"))
         }
     }
 }
