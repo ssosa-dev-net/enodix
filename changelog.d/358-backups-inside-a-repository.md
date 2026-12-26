@@ -7,5 +7,5 @@ Changed
   folder until you allowed it in the app. Nothing is committed while that
   repository is in the middle of a merge or a rebase, or on no branch [358].
 - A **Config git store** that is a submodule asks once too, also one you use
-  already: until you allow it in Preferences, nothing is committed there and
-  each run says so [358].
+  already, and needs a branch checked out in it. Until then nothing is
+  committed there and each run says why [358].

@@ -659,7 +659,10 @@ fn is_submodule(git: &Git) -> Result<bool, String> {
     }
     let git_folder = git.folder("--absolute-git-dir")?;
     let mut parts = git_folder.components().map(|part| part.as_os_str());
-    Ok(parts.any(|part| part == ".git") && parts.any(|part| part == "modules"))
+    // Below it, as another work tree may be called so.
+    Ok(parts.any(|part| part == ".git")
+        && parts.any(|part| part == "modules")
+        && parts.next().is_some())
 }
 
 /// The real path `path` as an approval keeps it and the user reads it:
