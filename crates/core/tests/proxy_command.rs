@@ -298,7 +298,7 @@ async fn an_unapproved_command_never_runs_where_nobody_is_asked() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1109,7 +1109,7 @@ async fn a_tunnel_goes_through_an_approved_command() {
         .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1172,7 +1172,7 @@ async fn through_the_relay(
     .unwrap();
     let port = match &tunnels.status()[0].state {
         TunnelState::Listening { port, .. } => *port,
-        TunnelState::Refused { reason } => panic!("refused: {reason}"),
+        other => panic!("not listening: {other:?}"),
     };
     let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     (tunnels, socket, events)

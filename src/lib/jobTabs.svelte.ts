@@ -15,7 +15,7 @@ import type { WorkspaceRoot } from "./madeFor";
 
 /** What a job tab runs. */
 export type JobKind =
-  "snippet" | "script" | "backup" | "enrich" | "file" | "fetch";
+  "snippet" | "script" | "backup" | "enrich" | "neighbours" | "file" | "fetch";
 
 /** A job tab's job, from when it opens. */
 export interface JobDraft {
@@ -95,6 +95,8 @@ export function kindOf(plan: JobPlan): JobKind {
       return "backup";
     case "enrich":
       return "enrich";
+    case "neighbours":
+      return "neighbours";
     case "script":
       return "script";
     case "sendFile":
@@ -112,6 +114,7 @@ export function draftTitle(subject: string | null): string {
   if (!draft) return "Job";
   if (draft.kind === "backup") return `Back up ${draft.label}`;
   if (draft.kind === "enrich") return `Fill in ${draft.label}`;
+  if (draft.kind === "neighbours") return `Neighbours of ${draft.label}`;
   if (draft.kind === "file" && !draft.planned)
     return `Send file to ${draft.label}`;
   if (draft.kind === "fetch" && !draft.planned)

@@ -24,6 +24,7 @@ function job(): LiveJob {
     progress: {},
     bytes: {},
     fetched: {},
+    neighbours: {},
     loginWarnings: {},
     file: null,
     finished: false,

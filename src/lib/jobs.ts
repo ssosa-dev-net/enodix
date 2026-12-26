@@ -45,6 +45,11 @@ export type JobStep =
    */
   | { kind: "enrich" }
   /**
+   * Asks each host for its neighbours over LLDP and CDP and keeps what it
+   * tells for the neighbour list (`neighbours.ts`).
+   */
+  | { kind: "neighbours" }
+  /**
    * Sends the local file `file` to each host into `destination` (a
    * folder; empty: each host's platform file folder; host variables
    * allowed), keeping its name. Without `overwrite`, a file of that name
@@ -97,6 +102,7 @@ export function stepTitle(step: JobStep): string {
   if (step.kind === "snippet") return step.name;
   if (step.kind === "script") return `Script ${step.path}`;
   if (step.kind === "enrich") return "Fill in from devices";
+  if (step.kind === "neighbours") return "Find neighbours";
   if (step.kind === "sendFile") return `Send ${fileName(step.file)}`;
   if (step.kind === "fetchFile") return `Fetch ${fileName(step.path)}`;
   if (step.kind === "goneJob") return `Saved job ${step.name}`;
@@ -257,8 +263,9 @@ export interface PlannedLine {
   text: string;
 }
 
-/** What a line is for, in words (a snippet's own lines have none). */
-export function lineLabel(kind: LineKind): string {
+/** What a line is for in a job of the kind `step`, in words (a snippet's own
+ * lines have none, and what a search for neighbours asks says it itself). */
+export function lineLabel(kind: LineKind, step: JobStep["kind"]): string {
   switch (kind) {
     case "privilege":
       return "enable";
@@ -267,7 +274,7 @@ export function lineLabel(kind: LineKind): string {
     case "paging":
       return "paging";
     case "show":
-      return "show config";
+      return step === "neighbours" ? "" : "show config";
     default:
       return "";
   }
@@ -488,6 +495,19 @@ export interface FetchedFile {
   hashes?: { md5: string; sha256: string };
 }
 
+/** What a host told in a search for neighbours. */
+export interface FoundNeighbours {
+  count: number;
+  /** What is to know besides: a protocol that is off, say. */
+  notes: string[];
+}
+
+/** What was found, for the user. */
+export function foundText({ count, notes }: FoundNeighbours): string {
+  const found = count === 1 ? "1 neighbour" : `${count} neighbours`;
+  return [found, ...notes].join("; ");
+}
+
 /** What writing a backup run to the git store did (#163). */
 export type GitOutcome =
   | {
@@ -553,6 +573,8 @@ export type JobEvent =
       retention?: string;
     }
   | { kind: "gitStore"; outcome: GitOutcome }
+  /** A host told of its neighbours, and they are kept. */
+  | { kind: "neighbours"; host: string; found: FoundNeighbours }
   | { kind: "progress"; host: string; done: number; total: number | null }
   | { kind: "finished"; hosts: HostResult[]; file?: SentFile };
 
@@ -656,6 +678,8 @@ export interface RunHost {
   bytes?: number;
   /** For a fetch job: what was fetched, where, with its checksums. */
   fetched?: FetchedFile;
+  /** For a search for neighbours: how many it told of. */
+  neighbours?: FoundNeighbours;
   /** What there is to know of its logins, though they worked (#497). */
   login_warnings?: string[];
 }
@@ -952,6 +976,9 @@ export function unsaveable(step: JobStep, target: JobTarget): string | null {
   }
   if (step.kind === "enrich") {
     return "Filling in from devices cannot be saved as a job.";
+  }
+  if (step.kind === "neighbours") {
+    return "A search for neighbours cannot be saved as a job.";
   }
   if (step.kind === "sendFile") {
     return "Sending a file cannot be saved as a job: it names a file on this computer.";

@@ -22,7 +22,9 @@ The work is one of:
 - **a file** from your computer, copied to each device (see
   [Send a file](#send-a-file));
 - **Back up configs**, which keeps each device's configuration (see
-  [Config backups](config-backups.md)).
+  [Config backups](config-backups.md));
+- **Find neighbours**, which lists what is connected to which port (see
+  [Neighbours](neighbours.md)).
 
 The hosts are one of:
 
@@ -77,6 +79,8 @@ A host is skipped when:
   time; or a jump host's does, and the app is not connected to it now (see
   [below](#hosts-behind-a-jump-host-that-asks));
 - the platform has no show-config command (for a config backup);
+- the app does not know how to ask its platform for its neighbours (for a
+  [neighbour search](neighbours.md));
 - for a file, it has no destination: no folder was typed and its platform
   has no file folder (or its platform definition is refused, which the
   list says with the reason), or the destination uses a host variable the host has
@@ -508,7 +512,7 @@ for them. If you put such an answer in the file by hand, the **Jobs** view
 tells you it is no longer used and asks you to remove it; the app never uses
 or shows it.
 
-A config backup and a file send cannot be saved as jobs.
+A config backup, a neighbour search and a file send cannot be saved as jobs.
 
 ## Schedules
 
@@ -735,8 +739,8 @@ organisation can forbid these jobs with a
 [policy](policy.md#what-a-workspace-may-do); the tab then says so.
 
 Pre-flight names the hosts that have **Legacy crypto** on. The Python
-libraries make their own connection and cannot reach a device that has only
-SHA-1 key exchanges or `ssh-rsa` host keys; a snippet job can
+libraries lack the outdated algorithms such a device may need, so enodix logs
+in to it for the script
 ([Python scripts](legacy-crypto.md#python-scripts)).
 
 A script job can also drive a session you have open, once you let it:
@@ -860,7 +864,7 @@ Two things to know about the folders:
 
 ## Limits
 
-- Snippet jobs and config backups run over SSH, over telnet and on serial
+- Snippet jobs, config backups and neighbour searches run over SSH, over telnet and on serial
   consoles (with **Answer the login** on); scripts, file jobs and filling in
   from devices over SSH only. Quick connections are skipped.
 - The built-in platforms' logout commands were not tried on a real serial
@@ -873,8 +877,8 @@ Two things to know about the folders:
   Output beyond 32 MiB per device is read but not kept.
 - Kept runs are not encrypted, and are deleted by age only if you
   [ask for it](#deleting-old-runs).
-- A saved job takes a snippet or a script, never a config backup, a file
-  send or a file fetch.
+- A saved job takes a snippet or a script, never a config backup, a
+  neighbour search, a file send or a file fetch.
 - A schedule runs a saved job that runs a snippet, or the config backup;
   not a Python script. It runs only while you are logged on to this
   computer, and a run missed then (the computer was off or asleep) is not

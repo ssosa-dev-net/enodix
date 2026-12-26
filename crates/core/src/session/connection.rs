@@ -355,6 +355,15 @@ impl FileConnection {
         self.connected.exec(command).await
     }
 
+    /// A session channel with nothing asked of it yet, for a script's
+    /// (#667): any number, beside the one channel it carries.
+    pub(crate) async fn session_channel(
+        &self,
+    ) -> Result<russh::Channel<russh::client::Msg>, russh::ChannelOpenFailure> {
+        let opened = self.connected.device().session().await;
+        opened.map(super::unclaimed::Unclaimed::take)
+    }
+
     /// The target and known hosts it was opened with, and how it uses its
     /// jump hosts' connections.
     pub(crate) fn opened_with(&self) -> (&SshTarget, &KnownHosts, &JumpUse) {

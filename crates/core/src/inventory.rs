@@ -194,6 +194,10 @@ pub struct ExportedHost {
     /// there is none, and for a serial host. A script must not connect to
     /// such a host directly: the tunnels carry it.
     pub proxy: Option<String>,
+    /// Whether `tunnel --legacy-login` logs in to it for a script, as SSH
+    /// libraries lack the outdated algorithms it may need (#667): an SSH
+    /// host with legacy crypto on, where the policy allows that.
+    pub legacy_login: bool,
 }
 
 /// The settings that apply to a host, values only.
@@ -481,6 +485,7 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         .custom
         .iter()
         .partition(|field| is_secret_name(&field.key));
+    let legacy_login = way_error.is_none() && crate::tunnel::logs_in(resolved);
     ExportedHost {
         id: host.id.clone(),
         name: host.name.clone(),
@@ -512,6 +517,7 @@ fn exported_host(workspace: &Workspace, resolved: &ResolvedHost) -> ExportedHost
         jump_hosts,
         jump_chain_error,
         way_error,
+        legacy_login,
         proxy: (protocol != Protocol::Serial)
             .then(|| workspace.first_hop(resolved).proxy_route())
             .flatten()

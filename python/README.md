@@ -81,15 +81,16 @@ print(nr.run(task=netmiko_send_command, command_string="show version"))
 
 Options:
 
-| Option         | Meaning                                                                |
-| -------------- | ---------------------------------------------------------------------- |
-| `workspace`    | The workspace folder (required).                                       |
-| `folder`       | Only the hosts in this folder and the folders below it.                |
-| `filter`       | Only the hosts of this saved filter.                                   |
-| `hosts`        | Only these host ids (a list), such as `Madrid/core-r1.yaml`.           |
-| `credentials`  | `True` (default): hand over each host's login; `False` reads no store. |
-| `tunnels`      | Tunnel to the hosts behind jump hosts (default: as `credentials`).     |
-| `tunnel_ports` | Other device ports the tunnels carry, such as `[830, 443]` (below).    |
+| Option         | Meaning                                                                                                                                                                                                  |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workspace`    | The workspace folder (required).                                                                                                                                                                         |
+| `folder`       | Only the hosts in this folder and the folders below it.                                                                                                                                                  |
+| `filter`       | Only the hosts of this saved filter.                                                                                                                                                                     |
+| `hosts`        | Only these host ids (a list), such as `Madrid/core-r1.yaml`.                                                                                                                                             |
+| `credentials`  | `True` (default): hand over each host's login; `False` reads no store.                                                                                                                                   |
+| `tunnels`      | Tunnel to the hosts behind jump hosts (default: as `credentials`).                                                                                                                                       |
+| `tunnel_ports` | Other device ports the tunnels carry, such as `[830, 443]` (below).                                                                                                                                      |
+| `legacy_login` | Have enodix log in to the hosts with Legacy crypto on, for the libraries that lack their algorithms (default: when `credentials` and `tunnels` are on; [below](#devices-that-need-outdated-algorithms)). |
 
 Give at most one of `folder`, `filter` and `hosts`.
 
@@ -394,7 +395,9 @@ a CA file, and a name check that accepts `127.0.0.1` for that device), or
 turn the check off knowingly (`verify=False`) as the example below does.
 
 While a script runs, any local program can reach the devices' tunnelled
-ports (as with `ssh -L`); it still needs their logins.
+ports (as with `ssh -L`); it still needs their logins, or, where enodix logs in
+to the device ([below](#devices-that-need-outdated-algorithms)), the login made
+for that run.
 
 If a jump host goes down mid-run, the connections through it break at
 once (the library reports a closed socket) and the reason is logged as a
@@ -409,27 +412,71 @@ with no telnet-specific driver names.
 
 Some old devices speak only SSH algorithms that are no longer considered
 safe. The app reaches them with **Legacy crypto** on
-([Legacy crypto](../docs/guide/legacy-crypto.md)). A script does not, whatever
-that setting says: the library makes its own SSH connection, through a tunnel
-too, and Paramiko 5, which the app installs and Netmiko and NAPALM connect
-with, no longer has the SHA-1 key exchanges and the `ssh-rsa` host keys. No
-option brings them back. The error reads `Incompatible ssh peer (no
-acceptable kex algorithm)`. scrapli runs the computer's own `ssh` by
-default, which does not offer them by itself either (on Windows scrapli needs
-another transport).
+([Legacy crypto](../docs/guide/legacy-crypto.md)). The libraries do not have
+those algorithms: Paramiko 5, which the app installs and Netmiko and NAPALM
+connect with, dropped the SHA-1 key exchanges and the `ssh-rsa` host keys, and
+no option brings them back (`Incompatible ssh peer (no acceptable kex
+algorithm)`).
 
-`enodix.settings.legacy_crypto` in the host data says for which hosts the
-setting is on, so `nr.filter(filter_func=lambda host:
-not host["enodix"]["settings"]["legacy_crypto"])` leaves them out. Pre-flight
-of a script job names them. To reach such a device today:
+So for the hosts with Legacy crypto on, enodix logs in to the device itself,
+with the host's stored login and the host key the app trusts, by its jump hosts
+and proxy. The library connects to enodix instead, on a port of `127.0.0.1`,
+with modern SSH and a username and password made for this run.
 
-- use a snippet job, a config backup or a file job of the app instead, or let
-  the script [drive a session open in the app](#drive-a-session-open-in-the-app).
-  Both go over the app's own connection;
-- or choose an interpreter of your own in Preferences → Python, with Paramiko
-  4.0.0 (`pip install "paramiko==4.0.0"`), which still has those key
-  exchanges and host keys. An old version also misses later security fixes:
-  use it only for the scripts that need these devices.
+**With Nornir there is nothing to do.** The connection options of Netmiko,
+scrapli and NAPALM's Netmiko drivers (`ios`, `nxos_ssh`) lead there, with that
+login and its host key checked. `enodix.legacy_login` in the host data is true
+for those hosts. `hostname` and `port` stay the device's own where the app
+reaches it directly; behind a jump host or proxy they are the tunnel's, as for
+any such host. **A task that connects to such a host by itself**, with another
+library and the login of `enodix.credentials`, is refused at the tunnel, which
+takes only its own login: turn `legacy_login` off for it. `legacy_login: False` in the plugin's options turns it off. Turn it off if such a
+host also speaks modern SSH and the script should connect to it by itself, say.
+
+**Without Nornir**, ask for it, and connect with the login it gives:
+
+```python
+with enodix.tunnels(hosts=["Madrid/old-sw1.yaml"], legacy_login=True) as tunnels:
+    tunnel = tunnels.hosts["Madrid/old-sw1.yaml"]      # "legacy_login": True
+    connection = ConnectHandler(
+        device_type="cisco_ios",
+        host=tunnel["address"],
+        port=tunnel["port"],
+        auth_timeout=120,
+        **tunnels.login("Madrid/old-sw1.yaml"),        # username, password
+        **enodix.host_key_options(tunnel)["netmiko"],
+    )
+```
+
+The enable secret stays the device's, from `enodix.credentials`: it is typed in
+the session. A named port (`ports=[830]`) of such a host behind a jump host goes
+to the device itself, with the device's login.
+
+Good to know:
+
+- Where enodix cannot log in (no stored login, no trusted host key), the host is left as it would be without,
+  and `enodix.legacy_login_error` and a warning say why. Without Nornir,
+  `Tunnels.legacy_login_errors` does. So it is for some of them when there are
+  more than the system gives a program sockets for (often about 1000).
+- If the device asks a question at login, such as a one-time code, that shows only
+  when the script connects: the login is refused, and a warning says why.
+- Each connection of the script is one login to the device. If the device refuses
+  the login, the library reports a failed authentication, and enodix does not
+  try that host again in this run. If it cannot be reached or shows another host
+  key, the login works and opening the session fails; the reason is an `enodix`
+  warning.
+- The library's login waits until the device has answered. Netmiko and NAPALM are
+  given 120 seconds for it by the plugin. scrapli keeps its own limit
+  (`timeout_socket` and `timeout_transport`, 30 seconds or less).
+- Only sessions go through: a terminal, a command, SFTP or another subsystem. Port forwards do
+  not.
+- Netmiko types the username and password again for a few platforms (`cisco_wlc`).
+  They are the ones of this run, so the device refuses them. Use a snippet job
+  there.
+
+If it does not fit: a snippet job, a config backup or a file job goes over the
+app's own connection, and so does a script that
+[drives a session open in the app](#drive-a-session-open-in-the-app).
 
 **Where your organisation forbids outdated algorithms**
 ([policy](../docs/guide/policy.md)), the Nornir plugin and **Fill in from

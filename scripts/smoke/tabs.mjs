@@ -355,6 +355,7 @@ export async function sidePanels({
       "data-host-fetch-file",
       "data-host-back-up",
       "data-host-enrich",
+      "data-host-neighbours",
     ])
   ) {
     fail(`the Run menu holds ${json(runItems)}`);

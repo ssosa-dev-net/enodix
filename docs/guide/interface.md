@@ -98,7 +98,7 @@ it, and the terminals in tabs and split panes.
   Escape in the tree clears them too. The context menu on one of them
   offers Connect (a tab for each host; more than 5 ask first, production
   hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Fetch
-  file…, Back up configs, Fill in from devices), each on exactly those hosts, and
+  file…, Back up configs, Fill in from devices, Find neighbours), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. Of the hosts opened in one go, one tries
@@ -141,7 +141,7 @@ it, and the terminals in tabs and split panes.
   with its own closed tabs and **Connect all**.
 - **View tabs**: job (pre-flight, running, result), past run, config
   history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
-  definitions, highlight rules, fill-in review, Python setup, Files
+  definitions, highlight rules, fill-in review, neighbours, Python setup, Files
   (one per host), Port forwards (one per host) and Network tools (one per
   host, and one for none). They have an icon and no connection dot, move, split
   and close like session tabs, and never join multi-send. Several job
@@ -289,6 +289,13 @@ it, and the terminals in tabs and split panes.
   **Connect again**; closing it closes the connection and every port. It
   opens in the main window only. See
   [Port forwards without a terminal](sessions.md#port-forwards-without-a-terminal).
+- **Neighbours tab**: what is connected to which port of the hosts you
+  searched with **Find neighbours…** (a host's or folder's menu and details
+  sheet), and whether the workspace has it. It opens from the end of a search
+  and from the palette. Neighbours the workspace lacks can be ticked and added
+  as hosts in a folder you choose. **Neighbour list** in Preferences lets the
+  list renew itself; it is off until you turn it on. See
+  [Neighbours](neighbours.md).
 - **Network tools tab**: ping, traceroute, a subnet calculator and a MAC
   vendor lookup, titled "Tools" and the host's name, or "Network tools". Open
   it with **Ping** or **Traceroute** in the tree's context menu or under

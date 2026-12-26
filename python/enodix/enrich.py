@@ -15,7 +15,9 @@ to, rewritten after every host::
 
 Each host logs in with its own credential profile, handed over by the
 app. Hosts behind jump hosts are reached through the binary's loopback
-tunnels (:func:`enodix.tunnels`), the others directly. Either way NAPALM's
+tunnels (:func:`enodix.tunnels`), the others directly. A host with legacy
+crypto on, on one of the drivers that check a key, is logged in to by enodix
+(``legacy_login``, #667): NAPALM gets a login made for the tunnel. Either way NAPALM's
 drivers that log in through Netmiko (``ios``, ``nxos_ssh``, and ``eos``
 as run here, over SSH) check the device's host key against the keys the
 app trusts, and a host the app trusts no key for is not logged in to (its
@@ -38,7 +40,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from . import Tunnels, credentials, disabled_algorithms, inventory, tunnels
 from ._agent_key import AgentKeyRefused, AgentKeys, login_options as agent_login_options
-from ._tunnel import behind as _behind, direct_host_keys, host_key_options
+from ._tunnel import (
+    LEGACY_AUTH_TIMEOUT,
+    behind as _behind,
+    direct_host_keys,
+    host_key_options,
+    legacy_login,
+)
 
 #: The variable naming the file the facts go to.
 FACTS_VARIABLE = "ENODIX_FACTS_FILE"
@@ -117,6 +125,8 @@ def driver_arguments(
     checked = tunnel or direct
     if checked and driver in NETMIKO_DRIVERS:
         optional.update(host_key_options(dict(checked))["napalm"])
+    if tunnel and tunnel.get("legacy_login"):
+        optional["auth_timeout"] = LEGACY_AUTH_TIMEOUT
     if disabled and driver in (*NETMIKO_DRIVERS, "iosxr"):
         optional["disabled_algorithms"] = dict(disabled)
     return {
@@ -224,16 +234,39 @@ def collect(
         disabled = disabled_algorithms(export)
     except Exception as error:
         return fail_all(f"the inventory could not be read: {_reason(error)}")
+    # Logged in to by enodix (#667), where the driver checks whom it gives
+    # the login to.
+    legacy = [
+        host
+        for host, value in exported.items()
+        if value.get("legacy_login") and drivers.get(host) in NETMIKO_DRIVERS
+    ]
     behind = [host for host, value in exported.items() if _behind(value)]
     tunnelled: Dict[str, Dict[str, Any]] = {}
-    opened: Optional[Tunnels] = None
-    if behind:
+    one_time: Dict[str, Dict[str, str]] = {}
+    not_logged_in: Dict[str, str] = {}
+    opened: List[Tunnels] = []
+
+    def open_tunnels(ids: List[str], **options: Any) -> None:
+        if not ids:
+            return
         try:
-            opened = tunnels(hosts=behind)
-            tunnelled = dict(opened.hosts)
+            these = tunnels(hosts=ids, **options)
         except Exception as error:
             reason = f"the tunnels to the hosts behind jump hosts could not be opened: {_reason(error)}"
-            tunnelled = {host: {"error": reason} for host in behind}
+            tunnelled.update({host: {"error": reason} for host in ids if host in behind})
+            not_logged_in.update({host: _reason(error) for host in ids if host in legacy})
+            return
+        opened.append(these)
+        tunnelled.update(these.hosts)
+        not_logged_in.update(these.legacy_login_errors)
+        for host in ids:
+            login = these.login(host)
+            if login:
+                one_time[host] = login
+
+    open_tunnels(legacy, legacy_login=True)
+    open_tunnels([host for host in behind if host not in legacy])
 
     def one(host_id: str) -> Dict[str, Any]:
         driver = drivers.get(host_id)
@@ -266,6 +299,8 @@ def collect(
             login = credentials(None, host_id)
         except Exception as error:
             return {"id": host_id, "error": f"its login could not be had: {_reason(error)}"}
+        if host_id in one_time:
+            login = legacy_login(login, one_time[host_id])
         try:
             arguments = driver_arguments(host, login, driver, tunnel, direct, agent_keys, disabled)
         except Exception as error:
@@ -273,7 +308,10 @@ def collect(
         try:
             facts = fetch(get_driver, driver, arguments)
         except Exception as error:
-            return {"id": host_id, "error": f"NAPALM ({driver}) failed: {_reason(error)}"}
+            reason = f"NAPALM ({driver}) failed: {_reason(error)}"
+            if host_id in not_logged_in:
+                reason += f" (enodix did not log in to it for the script: {not_logged_in[host_id]})"
+            return {"id": host_id, "error": reason}
         return {"id": host_id, "facts": facts}
 
     try:
@@ -289,8 +327,8 @@ def collect(
                     out(f"{entry['id']}: {entry['error']}")
                 save()
     finally:
-        if opened is not None:
-            opened.close()
+        for these in opened:
+            these.close()
     return save()
 
 

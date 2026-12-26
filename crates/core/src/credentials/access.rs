@@ -1336,6 +1336,9 @@ impl AgentAccess {
     }
 }
 
+/// Said of tunnels that log in to their hosts themselves (#667).
+const LOGS_IN: &str = "logged in to for the script when it connects";
+
 /// A script's request for tunnels (#125), kept in the list of what was asked
 /// ([`AgentAccess::recent`]) however it ends.
 pub(crate) struct TunnelsAsked<'a> {
@@ -1356,15 +1359,23 @@ impl TunnelsAsked<'_> {
         let mut refused: BTreeMap<&str, Vec<HostId>> = BTreeMap::new();
         for TunnelStatus { host, state } in status {
             let hosts = match state {
-                TunnelState::Listening { .. } => opened
-                    .entry(tunnels.through(host).unwrap_or_default())
-                    .or_default(),
-                TunnelState::Refused { reason } => refused.entry(reason).or_default(),
+                TunnelState::Listening { login, .. } => {
+                    let through = tunnels.through(host);
+                    let through = through.map(|through| format!("through {through}"));
+                    // Each connection of the script is a login (#667).
+                    let logs_in = login.is_some().then(|| LOGS_IN.to_owned());
+                    let how: Vec<String> = through.into_iter().chain(logs_in).collect();
+                    opened.entry(how.join(", ")).or_default()
+                }
+                TunnelState::Refused { reason }
+                | TunnelState::Direct {
+                    legacy_login_error: reason,
+                } => refused.entry(reason).or_default(),
             };
             hosts.push(host.clone());
         }
-        for (through, hosts) in opened {
-            self.keep(&format!("{} through {through}", named(&hosts)), None);
+        for (how, hosts) in opened {
+            self.keep(&format!("{} {how}", named(&hosts)), None);
         }
         for (reason, hosts) in refused {
             self.keep(&named(&hosts), Some(reason));

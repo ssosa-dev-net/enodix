@@ -179,7 +179,7 @@ export async function hostSelection({
       "Ctrl+click added hosts to the selection and took one out; the Hosts view counted them and the details sheet closed",
     );
 
-    // The menu on a selected row: the six job entries, nothing else.
+    // The menu on a selected row: the seven job entries, nothing else.
     await clickOn(row(r1), { button: "right" });
     await until("the selection's menu", () =>
       exists(`${menu}[data-menu-hosts="2"]`),
@@ -195,6 +195,7 @@ export async function hostSelection({
         "fetch-file",
         "back-up",
         "enrich",
+        "neighbours",
         "edit-setting",
         "move",
         "delete",
@@ -205,7 +206,7 @@ export async function hostSelection({
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered Connect, the six jobs, Edit setting, Move to and Delete",
+      "the context menu on a selected row offered Connect, the seven jobs, Edit setting, Move to and Delete",
     );
 
     // Edit setting, Move to and Delete on the selection (#147): each asks

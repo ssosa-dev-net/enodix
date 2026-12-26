@@ -131,10 +131,11 @@ pub use routes::{JobRoute, LogInError};
 use routes::{PlanJumps, Routes, WouldAsk};
 pub use run::{
     check, console_left_logged_in, console_may_be_logged_in, output_cut, start, FetchedFile,
-    HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded, JobReport,
-    SentFile, StartError, DEFAULT_COMMAND_LIMIT, DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT,
-    DEFAULT_PARALLEL, HIDDEN_SECRET, JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY,
-    PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE, PROMPT_SETTLE,
+    FoundNeighbours, HostResult, HostState, Job, JobCanceller, JobEvent, JobOptions, JobRecorded,
+    JobReport, NeighbourSearch, SentFile, StartError, DEFAULT_COMMAND_LIMIT,
+    DEFAULT_COMMAND_TIMEOUT, DEFAULT_OUTPUT_LIMIT, DEFAULT_PARALLEL, HIDDEN_SECRET,
+    JOB_TERMINAL_SIZE, MAX_PARALLEL, PROGRESS_EVERY, PROMPT_CHANGE_SETTLE, PROMPT_DOUBT_SETTLE,
+    PROMPT_SETTLE,
 };
 /// The reasons an unattended file connection gives for a refused question.
 pub(crate) use run::{host_key_refused, login_question_refused};
@@ -142,8 +143,8 @@ pub use running::{FollowedRun, RunningJobs, APP_CLOSED, APP_CLOSE_WAIT};
 pub use script::{ScriptOptions, ScriptTargets, SCRIPT_OUTPUT};
 pub use settings::{HostTimeouts, JobSettings, Timeout, TimeoutSource};
 pub use unattended::{
-    plan_saved_within, plan_unattended, run_unattended, saved_job_within, target_of, Unattended,
-    UnattendedError, UnattendedOutcome, UnattendedRunError, INTERRUPTED,
+    plan_refresh, plan_saved_within, plan_unattended, run_unattended, saved_job_within, target_of,
+    Unattended, UnattendedError, UnattendedOutcome, UnattendedRunError, INTERRUPTED,
 };
 
 /// Which hosts a job runs on.
@@ -192,6 +193,10 @@ pub enum JobStep {
     /// [`crate::enrich`]); the facts are kept with the run, to preview and
     /// apply.
     Enrich,
+    /// Asks each host for its neighbours, with the commands the app has for
+    /// its platform, and keeps what it tells in the neighbour list (see
+    /// [`crate::neighbours`]). Changes nothing in the workspace.
+    Neighbours,
     /// Sends the local file `file` to each host, through the transfer
     /// engine over an unattended file connection of its own, into
     /// `destination` (a folder; empty: the host's platform file folder),
@@ -228,6 +233,15 @@ impl JobStep {
     /// Whether the step runs a Python script (once, for all its hosts).
     pub fn runs_script(&self) -> bool {
         matches!(self, JobStep::Script { .. } | JobStep::Enrich)
+    }
+
+    /// Whether the job itself logs in to each host and types what pre-flight
+    /// lists.
+    fn types_lines(&self) -> bool {
+        matches!(
+            self,
+            JobStep::Snippet { .. } | JobStep::ConfigBackup | JobStep::Neighbours
+        )
     }
 }
 
@@ -690,7 +704,8 @@ pub enum LineKind {
     Paging,
     /// A line of the snippet.
     Line,
-    /// A config backup's show-config command.
+    /// A config backup's show-config command, or one that shows a host's
+    /// neighbours.
     Show,
     /// What a snippet with steps does (#162), a line of its preview: an
     /// answer it gives, a pattern it stops at, or one step (what it sends,
@@ -790,6 +805,10 @@ impl PlannedHost {
                 backup.command.clone(),
             ));
         }
+        for question in work.neighbours.iter().flat_map(|work| work.questions) {
+            let command = question.command.to_string();
+            out.push((LineKind::Show, command.clone(), command));
+        }
         out
     }
 }
@@ -821,7 +840,7 @@ impl JobPlan {
     /// Fills in each host's [`PlannedHost::lines`] and
     /// [`PlannedHost::differs`] from what the run will send.
     fn fill_lines(&mut self) {
-        if !matches!(self.step, JobStep::Snippet { .. } | JobStep::ConfigBackup) {
+        if !self.step.types_lines() {
             return;
         }
         let missing = !self.missing_variables.is_empty();
@@ -1144,6 +1163,8 @@ struct HostWork {
     pace: Pace,
     /// For a config backup: what fetches the configuration.
     backup: Option<BackupWork>,
+    /// For finding neighbours: what the host is asked.
+    neighbours: Option<NeighbourWork>,
     /// For filling in from devices: the NAPALM driver.
     napalm_driver: Option<&'static str>,
     /// For sending a file: the path the file gets on the host.
@@ -1328,6 +1349,14 @@ struct BackupWork {
     config_end: Option<String>,
     /// The least number of lines the definition says one has.
     config_min_lines: Option<usize>,
+}
+
+/// How a host is asked for its neighbours.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NeighbourWork {
+    questions: &'static [crate::neighbours::Question],
+    /// The definition's ignored-lines pattern, if it has one.
+    ignored_lines: Option<String>,
 }
 
 impl BackupWork {
@@ -1576,6 +1605,12 @@ pub enum SkipReason {
     /// command.
     #[error("its platform {platform} has no show-config command, so a backup cannot fetch its configuration")]
     NoShowConfig { platform: String },
+    /// Finding neighbours, and the app has no commands for its platform.
+    #[error("{}", crate::neighbours::cannot_ask(.platform))]
+    NoNeighbours { platform: String },
+    /// The neighbour list refreshes itself, and this host is not asked: `why`.
+    #[error("{why}")]
+    NotRefreshed { why: String },
     /// No credential profile applies to it: a job cannot ask for a login.
     #[error("it has no credential profile, and a job cannot ask for a login")]
     NoProfile,
@@ -1955,8 +1990,7 @@ fn plan_hosts(
                     id,
                     name: host.host.name.clone(),
                     address: host.host.address.clone(),
-                    protocol: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
-                        .then_some(host.settings.protocol.value),
+                    protocol: step.types_lines().then_some(host.settings.protocol.value),
                     legacy_crypto: step.runs_script()
                         && host.settings.protocol.value == Protocol::Ssh
                         && host.settings.legacy_crypto.value,
@@ -1994,7 +2028,8 @@ fn plan_hosts(
                         }),
                         _ => None,
                     },
-                    timeouts: matches!(step, JobStep::Snippet { .. } | JobStep::ConfigBackup)
+                    timeouts: step
+                        .types_lines()
                         .then(|| HostTimeouts::resolve(&work.pace, &JobSettings::default())),
                     work,
                 });
@@ -2293,6 +2328,7 @@ fn runnable(
         | JobStep::Enrich
         | JobStep::SendFile { .. }
         | JobStep::FetchFile { .. }
+        | JobStep::Neighbours
         | JobStep::GoneJob { .. } => None,
         JobStep::ConfigBackup => {
             let command =
@@ -2305,6 +2341,17 @@ fn runnable(
                 retention_of(&host.settings),
             ))
         }
+    };
+    let neighbours = match step {
+        JobStep::Neighbours => Some(NeighbourWork {
+            questions: crate::neighbours::questions(definition).ok_or_else(|| {
+                SkipReason::NoNeighbours {
+                    platform: definition.name.clone(),
+                }
+            })?,
+            ignored_lines: given(&definition.ignored_lines),
+        }),
+        _ => None,
     };
     let profile = match profiles
         .login_with(id, protocol)
@@ -2378,6 +2425,7 @@ fn runnable(
         },
         pace: Pace::of(definition),
         backup,
+        neighbours,
         napalm_driver: None,
         remote: None,
         fetch: None,
@@ -2481,6 +2529,7 @@ fn script_runnable(
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
+        neighbours: None,
         napalm_driver: None,
         remote: None,
         fetch: None,
@@ -2555,6 +2604,7 @@ fn enrich_runnable(
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
+        neighbours: None,
         napalm_driver: Some(driver),
         remote: None,
         fetch: None,
@@ -2665,6 +2715,7 @@ fn fetch_runnable(
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
+        neighbours: None,
         napalm_driver: None,
         remote: None,
         fetch: Some(fetch::FetchWork {
@@ -2748,6 +2799,7 @@ fn file_runnable(
         error_patterns: None,
         pace: Pace::default(),
         backup: None,
+        neighbours: None,
         napalm_driver: None,
         remote: Some(crate::files::join_path(&folder, name)),
         fetch: None,

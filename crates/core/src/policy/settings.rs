@@ -580,6 +580,7 @@ impl Policy {
             // No policy: nobody has asked for one.
             log_copy_folder: _,
             run_keep_days: _,
+            neighbour_refresh_hours: _,
             config_git_repository: _,
             config_git_repositories: _,
             config_git_mask_secrets: _,
