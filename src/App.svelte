@@ -454,6 +454,8 @@
     transfers: number;
     /** Files tabs with edited text not saved (#167). */
     edits: number;
+    /** The forms with something typed that is not saved. */
+    forms: string[];
     decide: (choice: "keep" | "close" | "cancel") => void;
   } | null>(null);
   /** Counts the workspaces chosen: a folder looked at for one is opened
@@ -2331,7 +2333,11 @@
     // Those in session windows are asked about alike (#88).
     const elsewhere = current ? await liveInSessionWindows(current.root) : 0;
     let choice: "keep" | "close" | "cancel" = "keep";
-    if (current && live.length + elsewhere + transfers + edits > 0) {
+    const forms = unsavedForms();
+    if (
+      current &&
+      live.length + elsewhere + transfers + edits + forms.length > 0
+    ) {
       choice = await new Promise((decide) => {
         switching = {
           from: current.tree.name,
@@ -2339,6 +2345,7 @@
           elsewhere,
           transfers,
           edits,
+          forms,
           decide,
         };
       });
@@ -4104,13 +4111,15 @@
 {/if}
 
 {#if switching}
-  {@const { from, live, elsewhere, transfers, edits, decide } = switching}
+  {@const { from, live, elsewhere, transfers, edits, forms, decide } =
+    switching}
   <ConfirmSwitch
     {from}
     {live}
     {elsewhere}
     {transfers}
     {edits}
+    {forms}
     onkeep={() => decide("keep")}
     onclosesessions={() => decide("close")}
     oncancel={() => decide("cancel")}

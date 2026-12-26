@@ -4,6 +4,7 @@
   // view beside it and updates when the import writes.
   import { untrack } from "svelte";
   import { giveToView } from "./keys";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import {
     inventory,
     reveal,
@@ -46,6 +47,17 @@
   };
 
   let step = $state<Step>("files");
+  /** Whether the hosts are being written: nothing is lost then. */
+  let importing = $state(false);
+  /** Chosen for the file read, and not imported yet: asked about before
+   * something else closes the tab. */
+  const halfDone = $derived(!importing && step === "preview");
+  closesWithWorkspace(
+    () =>
+      halfDone ? "what you chose for the import from a Nornir inventory" : null,
+    () => halfDone,
+    "tab",
+  );
   let paths = $state<Record<InventoryFile, string>>({
     hosts: "",
     groups: "",
@@ -133,9 +145,14 @@
 
   function run() {
     return attempt(async () => {
-      report = await runNornirImport(workspace, confirmed);
-      if (target) reveal(target, true);
-      step = "report";
+      importing = true;
+      try {
+        report = await runNornirImport(workspace, confirmed);
+        if (target) reveal(target, true);
+        step = "report";
+      } finally {
+        importing = false;
+      }
     });
   }
 

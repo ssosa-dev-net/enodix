@@ -45,7 +45,8 @@
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
-  import { jobDrafts, showPlan, started } from "./jobTabs.svelte";
+  import { draftTitle, jobDrafts, showPlan, started } from "./jobTabs.svelte";
+  import { closesWithWorkspace } from "./leftBehind.svelte";
   import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
   import GuardedLines from "./GuardedLines.svelte";
@@ -159,7 +160,7 @@
     listScripts()
       .then((found) => {
         scripts = found;
-        if (!scriptPath) scriptPath = found[0] ?? "";
+        if (!scriptPath) byItself(() => (scriptPath = found[0] ?? ""));
       })
       .catch((reason) => {
         scripts = [];
@@ -259,6 +260,32 @@
     live?.progress ?? {},
   );
 
+  /** What was chosen and typed for the job, to compare. */
+  const entered = () =>
+    JSON.stringify([
+      [filePath, destination, overwrite],
+      [fetchPath, fetchFolder, fetchOverwrite],
+      [scriptPath, snippet, carryOn],
+      // A value asked for is empty until it is typed.
+      Object.entries(answers).filter(([, value]) => value !== ""),
+      [parallel, quiet, longest],
+    ]);
+  /** What it was before the user changed anything. */
+  let enteredFirst = $state(untrack(entered));
+  const changed = $derived(live === null && entered() !== enteredFirst);
+  /** Runs what fills in something by itself: not the user's change. */
+  function byItself(fill: () => void) {
+    const before = changed;
+    fill();
+    if (!before) enteredFirst = entered();
+  }
+  closesWithWorkspace(
+    () =>
+      changed ? `what you entered for the job “${draftTitle(subject)}”` : null,
+    () => changed,
+    "tab",
+  );
+
   /** Closes the tab; a running job goes on (see the Jobs side view). */
   function close(quiet = false) {
     onclose(quiet);
@@ -338,7 +365,7 @@
       showPlan(subject, planned.id);
       // A number the user changed is kept when planning again.
       if (plan === null || parallel === plan.defaultParallel) {
-        parallel = planned.defaultParallel;
+        byItself(() => (parallel = planned.defaultParallel));
       }
       plan = planned;
       productionConfirmed = false;
