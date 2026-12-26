@@ -81,6 +81,10 @@ The app appears in the application menu with its icon.
   `/dev/serial/` is opened, but not `/dev/tty`, a virtual console such as
   `/dev/tty1` or `/dev/pts/ptmx`, and a name is at most 256 bytes (see the
   serial settings in the inventory guide); a Bluetooth `/dev/rfcomm0` is not, for now.
+- **Ping** needs the kernel's ping sockets, which most distributions allow
+  for every user. Where they are not allowed, the
+  [Network tools](network-tools.md#on-linux) tab says so and names the
+  setting; traceroute works either way.
 - **Light and dark.** With the theme on "system", the .deb and the .rpm
   follow the desktop's light and dark switch while they run. The AppImage
   picks Adwaita light or dark when it starts, from the desktop's colour

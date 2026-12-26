@@ -107,6 +107,9 @@ jobs:
       - name: Tests of how the smoke test is put together
         run: npm run smoke:check
 
+      - name: Tests of the script that fetches the MAC vendor list
+        run: npm run mac-vendors:check
+
       - name: Release gate tests
         if: runner.os == 'Linux'
         run: npm run test:release-gate

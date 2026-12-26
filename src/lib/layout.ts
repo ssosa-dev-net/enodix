@@ -58,6 +58,7 @@ export type ViewName =
   | "python-setup"
   | "files"
   | "forwards"
+  | "tools"
   | "host"
   | "snippet";
 
