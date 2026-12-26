@@ -12,13 +12,12 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
     Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
     ICMPV6_ECHO_REPLY_LH, ICMP_ECHO_REPLY, IP_DEST_HOST_UNREACHABLE, IP_DEST_NET_UNREACHABLE,
     IP_DEST_PORT_UNREACHABLE, IP_DEST_PROHIBITED, IP_HOP_LIMIT_EXCEEDED, IP_OPTION_INFORMATION,
-    IP_REQ_TIMED_OUT, IP_STATUS_BASE, IP_SUCCESS, IP_TTL_EXPIRED_REASSEM,
+    IP_REQ_TIMED_OUT, IP_STATUS_BASE, IP_SUCCESS, IP_TIME_EXCEEDED, IP_TTL_EXPIRED_REASSEM,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET6, SOCKADDR_IN6};
 
-use super::{written, Answer};
+use super::{refused, written, Answer, DATA, NO_HOST, NO_ROUTE};
 
-const DATA: [u8; 32] = *b"enodix network tools ping packet";
 const USUAL_HOPS: u8 = 128;
 
 /// Room for a reply, its data, an ICMP error's 8 bytes and the status block
@@ -117,7 +116,7 @@ impl Prober {
                         let reply = reply.as_ptr().cast::<ICMP_ECHO_REPLY>().read();
                         let from = Ipv4Addr::from(reply.Address.to_ne_bytes());
                         (
-                            Some(from.to_string()),
+                            Some(SocketAddr::from((from, 0))),
                             reply.Status,
                             Some(reply.Options.Ttl),
                         )
@@ -127,7 +126,7 @@ impl Prober {
                         let words = reply.Address.sin6_addr;
                         let from = Ipv6Addr::from(words.map(u16::from_be));
                         let scope = reply.Address.sin6_scope_id;
-                        let from = written(&SocketAddrV6::new(from, 0, 0, scope).into());
+                        let from = SocketAddrV6::new(from, 0, 0, scope).into();
                         (Some(from), reply.Status, None)
                     }
                 }
@@ -144,21 +143,33 @@ impl Drop for Prober {
     }
 }
 
-fn answer(from: Option<String>, status: u32, ttl: Option<u8>, millis: f64) -> Answer {
+fn answer(from: Option<SocketAddr>, status: u32, ttl: Option<u8>, millis: f64) -> Answer {
     match (status, from) {
-        (IP_SUCCESS, Some(from)) => Answer::Reply { from, millis, ttl },
-        (IP_HOP_LIMIT_EXCEEDED, Some(from)) => Answer::Passed { from, millis },
-        (IP_REQ_TIMED_OUT | IP_TTL_EXPIRED_REASSEM, _) => Answer::Silent,
-        (status, from) => Answer::Refused {
-            from,
-            what: match status {
-                IP_DEST_NET_UNREACHABLE => "no route to that network".into(),
-                IP_DEST_HOST_UNREACHABLE => "that address cannot be reached".into(),
-                IP_DEST_PROHIBITED => "not allowed there (a firewall or an access list)".into(),
-                IP_DEST_PORT_UNREACHABLE => "nothing listens on that port".into(),
-                status => format!("it cannot be delivered (Windows says {status})"),
-            },
+        (IP_SUCCESS, Some(from)) => Answer::Reply {
+            from: written(&from),
+            millis,
+            ttl,
         },
+        (IP_HOP_LIMIT_EXCEEDED | IP_TIME_EXCEEDED, Some(from)) => Answer::Passed {
+            from: written(&from),
+            millis,
+        },
+        (IP_REQ_TIMED_OUT | IP_TTL_EXPIRED_REASSEM, _) => Answer::Silent,
+        (status, from) => {
+            let what = match status {
+                IP_DEST_NET_UNREACHABLE => NO_ROUTE.into(),
+                IP_DEST_HOST_UNREACHABLE => NO_HOST.into(),
+                // "Prohibited" and "protocol unreachable" are one number.
+                IP_DEST_PROHIBITED | IP_DEST_PORT_UNREACHABLE => {
+                    "refused there, probably by a firewall or an access list".into()
+                }
+                status => format!("it cannot be delivered (Windows says {status})"),
+            };
+            match from {
+                Some(from) => refused(from, what),
+                None => Answer::Refused { from: None, what },
+            }
+        }
     }
 }
 

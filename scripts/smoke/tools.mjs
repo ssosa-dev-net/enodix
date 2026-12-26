@@ -2,6 +2,7 @@
 
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   CTRL,
   checkContrast,
@@ -100,6 +101,8 @@ export async function networkTools({ evaluate, step }) {
   );
   const warning = await text(inTab("[data-tool=ping] [data-probe-warning]"));
   if (!warning.includes("tools-near")) fail(`the warning: ${warning}`);
+  // One started wrongly would take a moment to show.
+  await sleep(500);
   if (await exists(inTab("[data-tool=ping] [data-probe]")))
     fail("a ping went out for a host behind a jump host, unasked");
   await checkContrast(evaluate, "Network tools, the warning");

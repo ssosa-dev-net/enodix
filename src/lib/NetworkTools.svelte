@@ -17,7 +17,7 @@
     hostTarget,
     type HostTarget,
     type Tool,
-  } from "./networkTools.svelte";
+  } from "./probes.svelte";
   import ProbeTool from "./ProbeTool.svelte";
   import SubnetTool from "./SubnetTool.svelte";
   import { findHost } from "./workspace";
@@ -61,19 +61,27 @@
   });
 
   let reads = 0;
-  async function readHost() {
-    if (host === null) return;
+  let newest: Promise<HostTarget | null> = Promise.resolve(null);
+  /** The host as it is now. A read that another one overtook gives that
+   * one's answer: a ping must never go by an older one. */
+  function readHost(): Promise<HostTarget | null> {
+    newest = readOnce();
+    return newest;
+  }
+  async function readOnce(): Promise<HostTarget | null> {
+    if (host === null) return null;
     const mine = ++reads;
+    let read: HostTarget | null = null;
+    let problem: string | null = null;
     try {
-      const read = await hostTarget(workspace, host);
-      if (mine !== reads) return;
-      target = read;
-      unreadable = null;
+      read = await hostTarget(workspace, host);
     } catch (error) {
-      if (mine !== reads) return;
-      target = null;
-      unreadable = String(error);
+      problem = String(error);
     }
+    if (mine !== reads) return newest;
+    target = read;
+    unreadable = problem;
+    return read;
   }
 
   // Asked for from the host's menu or the palette, now or before this tab
@@ -96,8 +104,8 @@
     );
     if (host === null || (now.tool !== "ping" && now.tool !== "trace")) return;
     // As the host is now, not as it was when the tab opened.
-    await readHost();
-    if (now.count !== followed || target?.warning !== null) return;
+    const read = await readHost();
+    if (now.count !== followed || read?.warning !== null) return;
     await tick();
     (now.tool === "ping" ? ping : trace)?.startForHost();
   }

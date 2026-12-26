@@ -22,7 +22,7 @@
   import RoleIcon from "./RoleIcon.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
-  import { openTool } from "./networkTools.svelte";
+  import { openTool } from "./probes.svelte";
   import { ENVIRONMENT_NAMES } from "./paste";
   import { proxyOf } from "./proxy";
   import { EDIT_HOST_SHORTCUT, openHostEditor } from "./views";

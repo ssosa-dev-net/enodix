@@ -7,7 +7,7 @@
     splitSubnet,
     type Split,
     type Subnet,
-  } from "./networkTools.svelte";
+  } from "./probes.svelte";
 
   interface Props {
     /** The tab's host's address, to start from; "" for none. */
@@ -48,6 +48,11 @@
     if (!subnet || size === null) {
       split = null;
       splitHint = null;
+      return;
+    }
+    if (!Number.isInteger(size) || size < 0) {
+      split = null;
+      splitHint = "A prefix length is a whole number.";
       return;
     }
     let stale = false;

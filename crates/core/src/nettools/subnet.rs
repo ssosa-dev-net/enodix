@@ -250,7 +250,7 @@ fn prefix_of(mask: Ipv4Addr) -> Result<u32, String> {
 }
 
 /// The ranges set aside for a purpose, narrower ones first.
-const PURPOSES: [(&str, &str); 20] = [
+const PURPOSES: [(&str, &str); 21] = [
     ("10.0.0.0/8", "Private (RFC 1918)"),
     ("172.16.0.0/12", "Private (RFC 1918)"),
     ("192.168.0.0/16", "Private (RFC 1918)"),
@@ -273,6 +273,7 @@ const PURPOSES: [(&str, &str); 20] = [
     ("::ffff:0:0/96", "IPv4 addresses written as IPv6"),
     ("64:ff9b::/96", "NAT64: IPv4 reached over IPv6 (RFC 6052)"),
     ("2001:db8::/32", "For documentation (RFC 3849)"),
+    ("3fff::/20", "For documentation (RFC 9637)"),
     ("fc00::/7", "Private: unique local (RFC 4193)"),
     ("fe80::/10", "Link-local"),
     ("ff00::/8", "Multicast"),

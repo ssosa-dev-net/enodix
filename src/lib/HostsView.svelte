@@ -57,7 +57,7 @@
     workspaceHere,
     type Item,
   } from "./inventory.svelte";
-  import { openTool } from "./networkTools.svelte";
+  import { openTool } from "./probes.svelte";
   import {
     allHosts,
     findHost,

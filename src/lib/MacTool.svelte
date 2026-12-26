@@ -2,11 +2,7 @@
   // The MAC vendor lookup in the Network tools tab (#685): one address, or a
   // device's whole table pasted. The list is the app's own: nothing is asked
   // online.
-  import {
-    lookUpMac,
-    macListDate,
-    type MacAnswer,
-  } from "./networkTools.svelte";
+  import { lookUpMac, macListDate, type MacAnswer } from "./probes.svelte";
 
   let text = $state("");
   let answer = $state<MacAnswer | null>(null);

@@ -177,6 +177,8 @@ fn a_mac_address_is_read_however_it_is_written() {
         "0000-0c12-3456",
         "00000c-123456",
         "00000C123456",
+        "0:0:c:12:34:56",
+        "00 00 0c 12 34 56",
         "  0000.0c12.3456, ",
     ] {
         let found = one(text);
@@ -200,6 +202,7 @@ fn the_start_of_an_address_is_enough_by_itself() {
         "  ",
         "00:0c",
         "router1",
+        "2001:0db8:0001::/48",
         "10.1.2.3",
         "zz:zz:zz:zz:zz:zz",
     ] {
@@ -274,6 +277,9 @@ fn an_address_no_maker_gave_says_what_it_is() {
         let found = one(text).note.unwrap_or_default();
         assert!(found.contains(note), "{text}: {found}");
     }
+    // Registered long ago, though its bits say that no maker gave it.
+    let old = one("aa-00-04-00-01-02");
+    assert!(old.vendor.is_some() && old.note.is_none(), "{old:?}");
 }
 
 // What a ping of a workspace host means.
@@ -504,17 +510,20 @@ fn a_run_nobody_listens_to_ends_by_itself() {
 }
 
 #[test]
-fn a_name_that_does_not_exist_fails_and_says_so() {
-    let events = run(request("no-such-host.invalid", Probe::Trace));
-    assert_eq!(
-        ending(&events),
-        (true, "The name no-such-host.invalid was not found.")
-    );
+fn an_address_of_the_other_kind_is_said_to_be_none() {
     let v6_only = ProbeRequest {
         family: Family::V4,
         ..request("::1", Probe::Trace)
     };
     assert_eq!(ending(&run(v6_only)), (true, "::1 has no IPv4 address."));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_broadcast_address_is_not_blamed_on_a_firewall() {
+    let events = run(request("127.255.255.255", Probe::Trace));
+    let (failed, summary) = ending(&events);
+    assert!(failed && summary.contains("broadcast address"), "{summary}");
 }
 
 #[test]

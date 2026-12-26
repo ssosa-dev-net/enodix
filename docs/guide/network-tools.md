@@ -22,7 +22,7 @@ press **Ping** or **Trace**. Both take IPv4 and IPv6; **Use** says which one a
 name with both should go to.
 
 - **Ping** sends one packet a second, five of them unless you say otherwise (up
-  to 1,000, or **Until stopped**), and waits two seconds for each answer. Above
+  to 1,000, or **Until stopped**), and waits up to two seconds for each answer before the next. Above
   the list are how many were lost and the fastest, average and slowest time.
 - **Traceroute** tries each hop three times, up to 30 hops, and shows who
   answered and how fast. Many routers never answer; that alone is no fault.
@@ -62,6 +62,8 @@ Type a network in any of these ways: `10.1.2.0/24`, `10.1.2.3 255.255.255.0`,
 network, its mask and wildcard mask, the first and last address, the broadcast
 address and how many addresses devices can use. Opened for a host, it starts
 from the host's address.
+
+In a mask's place, `0.0.0.0` and `255.255.255.255` are masks, not wildcard masks.
 
 **Split into networks of this prefix length** lists the smaller networks inside
 it, the first 256 of them.

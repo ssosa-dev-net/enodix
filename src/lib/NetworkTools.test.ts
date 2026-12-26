@@ -14,7 +14,7 @@ import {
   type Answer,
   type HostTarget,
   type ProbeEvent,
-} from "./networkTools.svelte";
+} from "./probes.svelte";
 import { setViewOpener } from "./views";
 import { fakeShell, pending, settle, type FakeShell } from "../test/shell";
 import { workspaceView } from "../test/workspace";
@@ -191,6 +191,57 @@ test("a host reached another way warns, and starts only by its button", async ()
   type("trace-target", "192.0.2.1");
   expect(find("[data-tool=trace] [data-probe-warning]")).toBeNull();
   expect(text("[data-probe-start=trace]")).toBe("Trace");
+});
+
+test("a host that changes while it is read is pinged as it is now", async () => {
+  // It gets a jump host while the first read is still under way.
+  const first = pending<HostTarget>();
+  const second = pending<HostTarget>();
+  await show("r1");
+  const reads = [first, second];
+  shell.answer("probe_host", () => reads.shift()!.promise);
+  openTool("ping", "r1");
+  await settle();
+  inventory.workspace = workspaceView("/ws");
+  await settle();
+  expect(reads).toHaveLength(0);
+  first.resolve({ address: "10.0.0.1", warning: null });
+  await settle();
+  expect(runs).toHaveLength(0);
+  second.resolve({ address: "10.0.0.1", warning: WARNING });
+  await settle();
+  expect(runs).toHaveLength(0);
+  expect(text("[data-tool=ping] [data-probe-warning]")).toBe(WARNING);
+
+  // And one that is still reached straight is pinged, once.
+  const third = pending<HostTarget>();
+  const fourth = pending<HostTarget>();
+  reads.push(third, fourth);
+  openTool("ping", "r1");
+  await settle();
+  inventory.workspace = workspaceView("/ws");
+  await settle();
+  third.resolve({ address: "10.0.0.1", warning: null });
+  fourth.resolve({ address: "10.0.0.1", warning: null });
+  await settle();
+  expect(runs).toHaveLength(1);
+});
+
+test("choosing ping for the host ends a run to another address", async () => {
+  await show("r1");
+  type("ping-target", "192.0.2.1");
+  await press("[data-probe-start=ping]");
+  openTool("ping", "r1");
+  await settle();
+  expect(shell.called("probe_stop").map(({ args }) => args.id)).toEqual([1]);
+  expect(shell.called("probe_start")[1].args.request).toMatchObject({
+    target: "10.0.0.1",
+  });
+
+  // Once more: the one to the host goes on.
+  openTool("ping", "r1");
+  await settle();
+  expect(runs).toHaveLength(2);
 });
 
 test("a ping ends when it is stopped and when its tab closes", async () => {

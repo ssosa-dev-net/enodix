@@ -15,9 +15,8 @@ use std::time::{Duration, Instant};
 use libc::{c_int, c_void};
 use socket2::SockAddr;
 
-use super::{unreachable, written, Answer};
+use super::{refused, unreachable, written, Answer, DATA};
 
-const DATA: [u8; 32] = *b"enodix network tools ping packet";
 /// The first of the ports `traceroute` sends to.
 const FIRST_PORT: u16 = 33434;
 const PORTS: u16 = 256;
@@ -156,10 +155,7 @@ impl Prober {
                     ttl: None,
                 }
             }
-            Some((kind, code)) => Answer::Refused {
-                from: Some(from),
-                what: unreachable(self.target.ip(), kind, code),
-            },
+            Some((kind, code)) => refused(heard.from, unreachable(self.target.ip(), kind, code)),
         }
     }
 

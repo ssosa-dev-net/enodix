@@ -64,6 +64,10 @@ pub fn look_up(text: &str) -> Result<MacAnswer, String> {
         .collect();
     let alone = match words[..] {
         [word] => digits_of(word, true),
+        // One address with spaces between its bytes.
+        [_, _, _, _, _, _] if words.iter().all(|word| word.len() == 2) => {
+            digits_of(&words.join(":"), true)
+        }
         _ => None,
     };
     for digits in alone
@@ -109,6 +113,18 @@ fn digits_of(word: &str, alone: bool) -> Option<String> {
         Some(_) => return None,
         None => vec![word],
     };
+    // As `arp` on a Mac or BSD writes it, without a byte's leading zero.
+    if separator == Some(':')
+        && groups.len() == 6
+        && groups.iter().all(|group| matches!(group.len(), 1 | 2))
+    {
+        let bytes = groups.iter().map(|group| format!("{group:0>2}"));
+        return Some(bytes.collect::<String>().to_ascii_uppercase());
+    }
+    // Groups of four with colons are an IPv6 address.
+    if separator == Some(':') && groups[0].len() == 4 {
+        return None;
+    }
     let digits: String = groups.concat().to_ascii_uppercase();
     let size = groups[0].len();
     let even = groups[..groups.len() - 1].iter().all(|g| g.len() == size)
@@ -129,12 +145,13 @@ fn digits_of(word: &str, alone: bool) -> Option<String> {
 fn described(digits: &str) -> MacAddress {
     let whole = digits.len() == 12;
     let lower = digits.to_ascii_lowercase();
+    let vendor = vendor(digits);
     MacAddress {
         colon: grouped(&lower, 2, ":"),
         hyphen: whole.then(|| grouped(digits, 2, "-")),
         dotted: whole.then(|| grouped(&lower, 4, ".")),
-        vendor: vendor(digits),
-        note: note(digits),
+        note: note(digits, vendor.is_some()),
+        vendor,
     }
 }
 
@@ -192,7 +209,7 @@ fn registered(prefix: &str) -> Option<&'static str> {
 }
 
 /// What the address says besides its maker.
-fn note(digits: &str) -> Option<String> {
+fn note(digits: &str, registered: bool) -> Option<String> {
     let byte = |at: usize| {
         digits
             .get(at * 2..at * 2 + 2)
@@ -244,7 +261,8 @@ fn note(digits: &str) -> Option<String> {
             ));
         }
     }
-    (first & 2 == 2).then(|| {
+    // A few old blocks were registered with that bit set.
+    (first & 2 == 2 && !registered).then(|| {
         "Set by software, not by a maker: a virtual machine, a bond, or a phone or laptop hiding \
          its own"
             .into()

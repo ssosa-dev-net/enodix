@@ -14,7 +14,7 @@
     type HostTarget,
     type ProbeEvent,
     type Tally,
-  } from "./networkTools.svelte";
+  } from "./probes.svelte";
 
   interface Props {
     kind: "ping" | "trace";
@@ -42,6 +42,8 @@
   interface Run {
     /** Null until the shell has said it. */
     id: number | null;
+    /** Where to, as it was asked. */
+    target: string;
     /** The warning that held when it started. */
     warning: string | null;
     address: string | null;
@@ -78,9 +80,9 @@
   }
 
   async function start() {
-    if (running) return;
     run = {
       id: null,
+      target: target.trim(),
       warning,
       address: null,
       note: null,
@@ -104,11 +106,14 @@
     }
   }
 
-  /** Starts it for the tab's host, unless one runs: the user chose it in the
-   * host's menu or in the palette. */
+  /** Starts it for the tab's host: the user chose it in the host's menu or
+   * in the palette. A run to that address goes on, one to another ends. Never
+   * for a host with a warning: the user starts that one here. */
   export function startForHost() {
-    if (running) return;
+    if (!host || host.warning !== null) return;
     typed = null;
+    if (running && run?.target === host.address) return;
+    stop();
     void start();
   }
 
@@ -137,7 +142,7 @@
   <form
     onsubmit={(event) => {
       event.preventDefault();
-      void start();
+      if (!running) void start();
     }}
   >
     <label class="target">

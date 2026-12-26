@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,8 @@ mod system;
 
 /// The most pings of a run that is not until stopped.
 pub const MAX_COUNT: u32 = 1000;
-/// From one ping's start to the next one's.
+/// From one ping's start to the next one's, once the first is answered or
+/// given up.
 const PING_EVERY: Duration = Duration::from_secs(1);
 /// How long a ping's answer is waited for.
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
@@ -44,6 +45,15 @@ const TRIES: u8 = 3;
 const HOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longer than any name of the DNS.
 const MAX_TARGET: usize = 255;
+
+/// What a packet carries: the letters that Windows' own ping sends, so that
+/// it tells nobody on the way which program it is from.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+const DATA: [u8; 32] = *b"abcdefghijklmnopqrstuvwabcdefghi";
+
+const NO_ROUTE: &str = "no route to that network";
+const NO_HOST: &str = "that address cannot be reached";
+const NO_WAY_FROM_HERE: &str = "this computer found no way to that address";
 
 /// One run of [`Probes`].
 pub type ProbeId = u64;
@@ -298,7 +308,9 @@ fn checked(request: &ProbeRequest) -> Result<String, String> {
 fn resolve(target: &str, family: Family) -> Result<SocketAddr, String> {
     let found: Vec<SocketAddr> = (target, 0)
         .to_socket_addrs()
-        .map_err(|_| format!("The name {target} was not found."))?
+        .map_err(|error| {
+            format!("The name {target} was not found, or could not be looked up ({error}).")
+        })?
         .collect();
     let wanted = found.into_iter().find(|address| match family {
         Family::Any => true,
@@ -358,7 +370,11 @@ fn refusal(error: &io::Error) -> String {
         io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable => {
             "this computer has no way to that network".into()
         }
-        io::ErrorKind::HostUnreachable => "this computer found no way to that address".into(),
+        io::ErrorKind::HostUnreachable => NO_WAY_FROM_HERE.into(),
+        // EACCES, where a firewall's refusal is EPERM.
+        io::ErrorKind::PermissionDenied if error.raw_os_error() == Some(13) => {
+            "it is a broadcast address, or a route of this computer forbids it".into()
+        }
         io::ErrorKind::PermissionDenied => "this computer's firewall does not let it out".into(),
         _ => format!("this computer could not send it: {error}"),
     }
@@ -456,13 +472,38 @@ fn trace_route(run: &Run, prober: &mut system::Prober, shown: &str) -> Result<St
     })
 }
 
+/// What `from` answered instead of the target. This computer reports its own
+/// failures in the same way (nobody on the local network has the address),
+/// and is no device on the way.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn refused(mut from: SocketAddr, what: String) -> Answer {
+    from.set_port(0);
+    // Only an address of this computer's can be listened on.
+    if UdpSocket::bind(from).is_err() {
+        return Answer::Refused {
+            from: Some(written(&from)),
+            what,
+        };
+    }
+    Answer::Refused {
+        from: None,
+        what: if what == NO_ROUTE || what == NO_HOST {
+            NO_WAY_FROM_HERE.into()
+        } else {
+            "this computer does not let it out, probably its firewall".into()
+        },
+    }
+}
+
 /// What an ICMP error of `kind` and `code` about a packet to `target` says.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn unreachable(target: IpAddr, kind: u8, code: u8) -> String {
     match (target.is_ipv4(), kind, code) {
-        (true, 3, 0) | (false, 1, 0) => "no route to that network",
-        (true, 3, 1) | (false, 1, 3) => "that address cannot be reached",
-        (true, 3, 3) | (false, 1, 4) => "nothing listens on that port",
+        (true, 3, 0) | (false, 1, 0) => NO_ROUTE,
+        (true, 3, 1) | (false, 1, 3) => NO_HOST,
+        // About a port, but a ping has none, and a UDP packet that reached
+        // the target counts as an answer.
+        (true, 3, 3) | (false, 1, 4) => "refused there, probably by a firewall",
         (true, 3, 9 | 10 | 13) | (false, 1, 1 | 5) => {
             "not allowed there (a firewall or an access list)"
         }

@@ -198,7 +198,7 @@
     belongsElsewhere,
     type WorkspaceRoot,
   } from "./lib/madeFor";
-  import { openTool } from "./lib/networkTools.svelte";
+  import { openTool } from "./lib/probes.svelte";
   import {
     leftBehind,
     openForms,
