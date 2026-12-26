@@ -76,7 +76,7 @@ use super::login_methods::LoginMethod;
 use crate::approvals::PlatformApproval;
 use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
-use crate::past_prompt::PastPrompt;
+use crate::past_prompt::{log_message, PastPrompt};
 
 /// How long a question must stay the last thing shown, with nothing after
 /// it, before it is answered.
@@ -487,7 +487,8 @@ enum Question {
     /// or by a log message behind the prompt.
     OtherPrompt,
     /// A line that would look like one, but says that the password was refused
-    /// (`Access denied. Retry>`, #658).
+    /// (`Access denied. Retry>`, #658), or a log message behind the question
+    /// asked again.
     Refusal,
 }
 
@@ -550,6 +551,9 @@ pub(super) struct LoginWatch {
     waits: Option<TurnWait>,
     /// A line after the password says that it was refused ([`REFUSALS`]).
     said_no: bool,
+    /// The last whole line after the password, log messages aside, is one of
+    /// the login's questions: the device asked again, and wrote past it.
+    asked_again: bool,
     /// The prompt after the password, once a log message follows it.
     past: PastPrompt,
 }
@@ -747,6 +751,7 @@ impl LoginWatch {
             held: None,
             waits: None,
             said_no: false,
+            asked_again: false,
             past: PastPrompt::default(),
         }
     }
@@ -838,6 +843,13 @@ impl LoginWatch {
         self.pending = None;
         if self.pass.is_some() && self.answered.password {
             self.said_no |= says_no(&completed);
+            for line in completed.lines() {
+                if !line.trim().is_empty() && !log_message(line) {
+                    let short = !self.limited || line.len() <= MAX_QUESTION_LINE;
+                    self.asked_again =
+                        short && (self.username.matches(line) || self.password.matches(line));
+                }
+            }
             if self.wrote_past_its_prompt(&completed) {
                 self.logged_in();
                 self.past = PastPrompt::default();
@@ -863,6 +875,16 @@ impl LoginWatch {
     /// Looks for a question, or the end of the watch, in the last line.
     fn look(&mut self, now: Instant) {
         let line = self.text.current_line();
+        // A console's log message right behind the question it asked again
+        // (`%SEC_LOGIN-4-LOGIN_FAILED`): the question never stayed.
+        if self.pass.is_some()
+            && self.asked_again
+            && (self.said_no || says_no(&line))
+            && (line.trim().is_empty() || log_message(&line))
+        {
+            self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
+            return;
+        }
         if line.trim().is_empty() || (self.limited && line.len() > MAX_QUESTION_LINE) {
             return;
         }
@@ -1483,6 +1505,13 @@ impl LoginHeard {
         self.said_no |= says_no(lines);
     }
 
+    /// Whether the device refused the password, now that no prompt comes and
+    /// `line` is the last one shown: a question asked again, or a log message
+    /// that says so.
+    pub(crate) fn refused(&self, line: &str) -> bool {
+        (self.said_no || says_no(line)) && (asks_to_log_in(line) || log_message(line))
+    }
+
     /// Whether the device took the password, now that the job takes `line`
     /// for the prompt: as for the watch, one that the platform's pattern
     /// matches `whole` says so, and any other only if it looks like one and
@@ -1490,6 +1519,16 @@ impl LoginHeard {
     pub(crate) fn let_in(&self, line: &str, whole: bool) -> bool {
         whole || (!self.said_no && looks_like_a_prompt(line, &self.username))
     }
+}
+
+/// A login question as a console shows it, matched on the last line trimmed.
+pub(crate) fn asks_to_log_in(line: &str) -> bool {
+    static QUESTION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    QUESTION
+        .get_or_init(|| {
+            Regex::new(r"(?i)(user ?name|login|user|password)\s*:$").expect("a valid pattern")
+        })
+        .is_match(line.trim())
 }
 
 /// Whether `line`, not ended yet, looks like a prompt that the platform's
@@ -1709,6 +1748,41 @@ mod tests {
             }
             watch.due(now + OTHER_PROMPT_SETTLE);
             assert_eq!(!watch.watching(), taken, "{output:?}");
+        }
+    }
+
+    /// The message comes before the question asked again has stayed.
+    #[test]
+    fn a_log_message_right_behind_the_question_does_not_hide_a_refusal() {
+        const FAILED: &str = "*Dec 25 10:00:00: %SEC_LOGIN-4-LOGIN_FAILED: Login failed";
+        const LINK: &str = "*Dec 25 10:00:00: %LINK-3-UPDOWN: Interface Gi2, changed state to up";
+        const AGAIN: &str = "\r\n% Login invalid\r\n\r\nUsername: ";
+        for stage in [Stage::Login, Stage::Answered] {
+            for (output, over) in [
+                (format!("{AGAIN}\r\n{FAILED}"), true),
+                (format!("{AGAIN}|\r\n{FAILED}|\r\n"), true),
+                (format!("{AGAIN}\r\n{LINK}\r\n{LINK}"), true),
+                (format!("\r\nUsername: \r\n{FAILED}"), true),
+                // Nothing says that it was refused, or nothing is asked.
+                (format!("\r\nUsername: \r\n{LINK}"), false),
+                (format!("\r\n% Login invalid\r\n{FAILED}"), false),
+                // It goes on.
+                (format!("{AGAIN}\r\n{FAILED}\r\nWelcome\r\n"), false),
+            ] {
+                let mut watch = watch();
+                watch.answered.username = true;
+                watch.answered.password = true;
+                watch.stage = stage;
+                watch.pass = Some(crate::session::login_gate::a_pass());
+                let now = Instant::now();
+                for piece in output.split('|') {
+                    watch.output(piece.as_bytes(), now);
+                }
+                let refusal = matches!(watch.pending, Some((Question::Refusal, _)));
+                assert_eq!(refusal, over, "{stage:?} {output:?}");
+                watch.due(now + OTHER_PROMPT_SETTLE);
+                assert_eq!(!watch.watching(), over, "{stage:?} {output:?}");
+            }
         }
     }
 
