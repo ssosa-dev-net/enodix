@@ -665,9 +665,13 @@ export async function workspaces({
     "the question answered",
     async () => !(await exists("[data-confirm-switch]")),
   );
-  if ((await openName()) !== "customer-b") fail("Cancel switched workspace");
-  // The switcher is still there, to pick another or none.
+  // The switcher is still there, to pick another or none. The name itself is
+  // in the Hosts view, not shown now.
+  if (!(await known()).includes(`${second} (open)`)) {
+    fail(`Cancel switched workspace: ${json(await known())}`);
+  }
   await devtools.send("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await devtools.send("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
   await until(
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
