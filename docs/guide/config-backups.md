@@ -140,10 +140,12 @@ commit.
   it with `git push` (see
   [What a config backup runs in your git repository](../trust.md#what-a-config-backup-runs-in-your-git-repository)).
 - The app never pushes, pulls or changes branches; pushing is your own git
-  business. The folder must already be a repository (`git init`), named by
-  its full path and at its top: a subfolder of another repository is
-  refused, so that nothing is committed into, say, a dotfiles repository by
-  mistake. `git` must be installed (version 2.26 or later).
+  business. The folder must already be a repository (`git init`), or lie in
+  one, and be named by its full path. `git` must be installed (version 2.26
+  or later).
+- A folder inside another repository is not used until you say so, so that
+  nothing is committed into, say, a dotfiles repository by mistake. See
+  [A folder inside another repository](#a-folder-inside-another-repository).
 - Nothing is written through a link. If a host's file, or one of its
   folders, is a symbolic link, a junction or a file with other hard links
   (something a collaborator could commit), that host's file is not written
@@ -189,6 +191,37 @@ commit.
   the next run commit every host once, as the files now differ.
 - A masked repository is not a way to restore a device: the secrets are not
   in it. Restore from the history, or from a copy saved with masking off.
+
+### A folder inside another repository
+
+You can name a subfolder of a repository you already have, such as
+`network-docs/configs` in the repository `network-docs`. The backups are then
+committed into that repository, among your own commits, and the configurations
+go wherever it is pushed. So Preferences says this under **Config git store**
+and asks once: **Allow commits there**. Until you do, backups are kept as
+always, but nothing is written into the folder, and each run says why.
+
+- Your yes is for that folder in that repository, on this computer. Another
+  folder, or a folder that another repository holds by then, asks again. A
+  workspace can neither choose the folder nor say yes for you. A submodule
+  asks as well, so that nobody who shares the outer repository can put one in
+  the place of a folder you allowed.
+- A scheduled backup and `enodix-cli` cannot ask. They refuse until you allowed
+  the folder in the app.
+- To take it back, use **Approvals on this computer** in Preferences. What is
+  committed already stays.
+- Each commit is made on the branch that is checked out and holds only the
+  hosts' files. What you changed or staged elsewhere stays as it is. That
+  repository's hooks and your signing run as for a commit of your own, and a
+  hook that adds files to a commit adds them to this one too.
+- A file that already has a host's name there (`Site/r1.cfg`) is replaced.
+- During a merge, a rebase, a cherry-pick, a revert or a bisect, with a file
+  in conflict, with a commit prepared but not made (`git merge --squash`), or
+  with no branch checked out, nothing is written and the run says why. The next backup after it commits what is new.
+- One repository still takes one workspace, whichever subfolders you name.
+
+To keep the backups out of the other repository, run `git init` in the
+subfolder: it is then a repository of its own and nothing is asked.
 
 ## Mask secrets
 

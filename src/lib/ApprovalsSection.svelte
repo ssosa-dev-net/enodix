@@ -121,7 +121,7 @@
 <section class="approvals" data-approvals={list ? count : undefined}>
   <h3>Approvals on this computer</h3>
   <p class="hint">
-    What you allowed for good when a workspace asked. Take one back and it asks
+    What you allowed for good when the app asked. Take one back and it asks
     again from the next connection, job or backup on. What is already running
     keeps it until it ends: an open session goes on with its forwards, the
     forwarded agent, its proxy command, its anti-idle text and the log folder it

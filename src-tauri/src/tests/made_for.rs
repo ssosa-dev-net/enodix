@@ -143,6 +143,8 @@ const SAY_NO_WORKSPACE: [(&str, &[&str]); 10] = [
         &[
             "activity_day",
             "approval_take_back",
+            "config_git_outer",
+            "config_git_outer_approve",
             "csv_import_read",
             "files_existing_locally",
             "files_list_local",

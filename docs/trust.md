@@ -1055,6 +1055,12 @@ repository, or if a hook of yours runs a script or reads settings kept in it.
 Otherwise, what is left is a repository of yours in a folder that others can
 write to.
 
+A folder that lies inside another repository commits into that one, and what is
+committed goes wherever you push it. No workspace can choose such a folder. The
+app tells you, and commits nothing there until you allowed that folder of that
+repository on this computer
+([A folder inside another repository](guide/config-backups.md#a-folder-inside-another-repository)).
+
 **Use a repository that only you can write to**, on this computer and not in a
 shared or synced folder, and share it with `git push`. The app leaves hooks on
 because they are useful here: one that looks for secrets before each commit is
@@ -2166,12 +2172,14 @@ check imports nothing before it has taken that folder off Python's path.
 ## The approvals you gave
 
 A workspace can only ask for the risky settings above. What you allowed for
-good is kept on this computer, and **Preferences → Approvals on this
+good, there or for a folder you chose yourself, is kept on this computer, and **Preferences → Approvals on this
 computer** lists all of it, for every workspace:
 
 - platform definitions, backup on login, proxy commands, anti-idle texts,
-  break sequences, CA files, log folders, retentions that delete and saved
-  jobs that move files of this computer (`approvals.json`);
+  break sequences, CA files, log folders, retentions that delete, saved jobs
+  that move files of this computer, and the folders inside another git
+  repository that you let config backups be committed from
+  (`approvals.json`);
 - the hosts your SSH agent is always forwarded to
   (`agent_forwarding.json`);
 - the hosts whose programs always show their windows here, limited

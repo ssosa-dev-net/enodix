@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use closed_port::closed_port;
+use enodix_core::approvals::Approvals;
 use enodix_core::configs::ConfigStore;
 use enodix_core::credentials::{
     vault_file, AgentAccess, AgentEndpoint, AgentServer, CredentialProfile, CredentialStore,
@@ -778,6 +779,60 @@ fn a_git_store_that_fails_makes_the_exit_status_1() {
         summary["git"]
     );
     assert_eq!(setup.versions("Site/r1.yaml"), 1);
+}
+
+/// Nobody can be asked here whether a folder inside another git repository
+/// is meant: the run says so, and commits once the app was told yes.
+#[test]
+fn a_git_store_inside_another_repository_is_refused_until_the_app_allowed_it() {
+    let device = Device::start("r1");
+    let setup = Setup::new(&[("Site/r1.yaml", host(&device, ""))]);
+    setup.trust(DEVICE_KEY, &[device.port]);
+    let folder = setup.data.join("work").join("configs");
+    fs::create_dir_all(&folder).unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(setup.data.join("work"))
+            .args(args)
+            .output();
+        done.is_ok_and(|done| done.status.success())
+    };
+    if !git(&["init", "-q"]) {
+        eprintln!("skipped: git is not on the PATH");
+        return;
+    }
+    for (key, value) in [
+        ("user.name", "Tester"),
+        ("user.email", "tester@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        assert!(git(&["config", key, value]));
+    }
+    fs::write(
+        setup.data.join("preferences.yaml"),
+        format!("config_git_repository: '{}'\n", folder.display()),
+    )
+    .unwrap();
+    let _app = setup.serve();
+
+    let output = setup.run("backup", &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let summary = json(&output);
+    let reason = summary["git"]["reason"].as_str().unwrap();
+    assert!(reason.contains("allow it in the app"), "{reason}");
+    assert!(!folder.join("Site").exists());
+
+    let store = ConfigStore::new(setup.data.join("configs"))
+        .with_approvals(Approvals::in_data_folder(&setup.data));
+    let shown = store.outer_repository(&folder).unwrap().unwrap();
+    store
+        .approve_outer_repository(&shown.folder, &shown.repository)
+        .unwrap();
+    let output = setup.run("backup", &["--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(json(&output)["git"]["kind"], "committed");
+    assert!(folder.join("Site").join("r1.cfg").exists());
 }
 
 #[test]

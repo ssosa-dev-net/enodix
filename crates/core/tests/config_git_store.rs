@@ -7,9 +7,10 @@
 mod support;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use enodix_core::approvals::Approvals;
 use enodix_core::configs::{ConfigStore, GitOutcome, GitRepositories, SaveOutcome};
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
@@ -116,35 +117,269 @@ fn failed(outcome: Option<GitOutcome>) -> String {
     }
 }
 
-/// #358: a subfolder of some other repository's work tree is refused, and
-/// nothing is written into it; its own repository is then accepted.
+/// A repository of the user's with a commit, and a folder in it for the
+/// backups; the store names that folder and goes by `approvals`.
+fn outer(temp: &TempDir, approvals: &Approvals) -> (PathBuf, PathBuf, ConfigStore) {
+    let repo = repository(temp);
+    fs::write(repo.join("notes.txt"), "first\n").unwrap();
+    git(&repo, &["add", "notes.txt"]);
+    git(&repo, &["commit", "-q", "-m", "notes"]);
+    let folder = repo.join("netops").join("configs");
+    fs::create_dir_all(&folder).unwrap();
+    let store = ConfigStore::new(temp.path().join("configs")).with_approvals(approvals.clone());
+    store.set_git_repository(Some(folder.clone()));
+    kept(&store, "r1", "hostname r1\n");
+    (repo, folder, store)
+}
+
+/// Says yes to what the store shows of `folder`.
+fn allow(store: &ConfigStore, folder: &Path) {
+    let shown = store.outer_repository(folder).unwrap().expect("it asks");
+    assert!(!shown.approved, "{shown:?}");
+    store
+        .approve_outer_repository(&shown.folder, &shown.repository)
+        .unwrap();
+}
+
+fn back_up_r1(store: &ConfigStore) -> Option<GitOutcome> {
+    store.commit_run("ws", &[host("r1")], "Config backup")
+}
+
+/// #358: a subfolder of some other repository's work tree is refused until
+/// the user allowed it, and nothing is written into it; its own repository
+/// needs no yes.
 #[test]
-fn a_subfolder_of_another_repository_is_refused() {
+fn a_subfolder_of_another_repository_is_refused_until_it_is_allowed() {
     if !git_installed() {
         return;
     }
     let temp = TempDir::new().unwrap();
-    let repo = repository(&temp);
-    let folder = repo.join("netops").join("configs");
-    fs::create_dir_all(&folder).unwrap();
-    let store = ConfigStore::new(temp.path().join("configs"));
-    store.set_git_repository(Some(folder.clone()));
-    kept(&store, "r1", "hostname r1\n");
+    let approvals = Approvals::in_data_folder(&temp.path().join("data"));
+    let (repo, folder, store) = outer(&temp, &approvals);
 
-    let reason = failed(store.commit_run("ws", &[host("r1")], "Config backup"));
-    assert!(reason.contains("not the top of one"), "{reason}");
+    let reason = failed(back_up_r1(&store));
+    assert!(reason.contains("inside another git repository"), "{reason}");
+    assert!(reason.contains("Preferences"), "{reason}");
     assert!(!folder.join("Site").exists(), "nothing is written there");
-    assert_eq!(commits(&repo), 0);
+    assert!(!repo.join(".git/enodix-workspace").exists());
+    assert_eq!(commits(&repo), 1);
 
-    // A repository of its own in that folder is the user's choice.
-    git(&folder, &["init", "-q"]);
-    git(&folder, &["config", "commit.gpgsign", "false"]);
-    git(&folder, &["config", "user.name", "Tester"]);
-    git(&folder, &["config", "user.email", "tester@example.com"]);
-    let (count, files) = committed(store.commit_run("ws", &[host("r1")], "Config backup"));
+    // Kept on this computer: another store there goes by it too, and one
+    // with other approvals does not.
+    allow(&store, &folder);
+    let again = ConfigStore::new(temp.path().join("configs"))
+        .with_approvals(Approvals::in_data_folder(&temp.path().join("data")));
+    assert!(again.outer_repository(&folder).unwrap().unwrap().approved);
+    let elsewhere = ConfigStore::new(temp.path().join("configs"));
+    elsewhere.set_git_repository(Some(folder.clone()));
+    failed(back_up_r1(&elsewhere));
+
+    let (count, files) = committed(back_up_r1(&store));
     assert_eq!((count, files), (1, vec!["Site/r1.cfg".to_string()]));
-    assert_eq!(commits(&folder), 1);
-    assert_eq!(commits(&repo), 0);
+    assert_eq!(commits(&repo), 2);
+    assert!(matches!(
+        back_up_r1(&store),
+        Some(GitOutcome::Unchanged { hosts: 1, .. })
+    ));
+
+    // Another folder of the same repository is another question.
+    let other = repo.join("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    assert!(!store.outer_repository(&other).unwrap().unwrap().approved);
+
+    // A repository of its own in that folder needs none.
+    git(&other, &["init", "-q"]);
+    assert_eq!(store.outer_repository(&other), Ok(None));
+    assert_eq!(store.outer_repository(&repo), Ok(None));
+}
+
+/// What was allowed is this folder in this repository: when the folder
+/// belongs to another one by then, the yes counts for neither.
+#[test]
+fn a_yes_counts_only_for_the_repository_that_was_shown() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let approvals = Approvals::in_memory();
+    let (repo, folder, store) = outer(&temp, &approvals);
+    let shown = store.outer_repository(&folder).unwrap().unwrap();
+
+    git(&repo.join("netops"), &["init", "-q"]);
+    let error = store
+        .approve_outer_repository(&shown.folder, &shown.repository)
+        .unwrap_err();
+    assert!(error.contains("no longer"), "{error}");
+    fs::remove_dir_all(repo.join("netops/.git")).unwrap();
+    allow(&store, &folder);
+    git(&repo.join("netops"), &["init", "-q"]);
+    let reason = failed(back_up_r1(&store));
+    assert!(reason.contains("has not been allowed"), "{reason}");
+    assert!(!folder.join("Site").exists());
+}
+
+/// Whoever writes to the repository around an allowed folder can make that
+/// folder a submodule, a repository of their choice: it is asked about,
+/// also once they took it out of their repository again.
+#[test]
+fn a_submodule_is_asked_about_whatever_was_allowed_before() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+    let theirs = repository_named(&temp, "theirs");
+    git(&theirs, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    let add = |path: &str| {
+        let from = theirs.to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        git(&repo, &["-c", allow, "submodule", "add", "-q", from, path]);
+        git(&repo, &["commit", "-q", "-m", "a submodule"]);
+    };
+    allow(&store, &folder);
+    fs::remove_dir_all(&folder).unwrap();
+    add("netops/configs");
+    let reason = failed(back_up_r1(&store));
+    assert!(reason.contains("submodule"), "{reason}");
+    assert!(!folder.join("Site").exists());
+
+    let shown = store.outer_repository(&folder).unwrap().unwrap();
+    assert_eq!(shown.folder, shown.repository);
+    for (key, value) in [("user.name", "Tester"), ("user.email", "t@example.com")] {
+        git(&folder, &["config", key, value]);
+    }
+    allow(&store, &folder);
+    git(&folder, &["checkout", "-q", "--detach"]);
+    assert!(failed(back_up_r1(&store)).contains("on no branch"));
+    git(&folder, &["checkout", "-q", "-"]);
+    git(&folder, &["config", "commit.gpgsign", "false"]);
+    committed(back_up_r1(&store));
+
+    // Git no longer says that it is one; without the yes it still asks.
+    git(&repo, &["rm", "-q", "--cached", "netops/configs"]);
+    let around = ["rev-parse", "--show-superproject-working-tree"];
+    assert_eq!(git(&folder, &around).trim(), "");
+    let fresh = ConfigStore::new(temp.path().join("configs"));
+    fresh.set_git_repository(Some(folder.clone()));
+    assert!(failed(back_up_r1(&fresh)).contains("submodule"));
+}
+
+/// The user works in that repository: what they changed and staged, inside
+/// the backups' folder too, is in no commit and stays as it was.
+#[test]
+fn a_commit_into_an_outer_repository_holds_only_the_backups() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+    allow(&store, &folder);
+    fs::write(repo.join("notes.txt"), "second\n").unwrap();
+    fs::write(repo.join("staged.txt"), "staged\n").unwrap();
+    fs::write(folder.join("readme.txt"), "staged beside\n").unwrap();
+    git(&repo, &["add", "staged.txt", "netops/configs/readme.txt"]);
+    fs::write(folder.join("loose.txt"), "loose\n").unwrap();
+    let before = git(&repo, &["status", "--porcelain", "-uall"]);
+
+    committed(back_up_r1(&store));
+    let in_commit = git(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert_eq!(in_commit.trim(), "netops/configs/Site/r1.cfg");
+    assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), before);
+
+    // Nor does a commit that the repository's hook refuses leave any of it
+    // changed, or the backup staged.
+    kept(&store, "r1", "hostname r1\nntp server 10.0.0.1\n");
+    pre_commit_hook(&repo, "exit 1");
+    failed(back_up_r1(&store));
+    let staged = git(&repo, &["diff", "--cached", "--name-only"]);
+    assert_eq!(
+        staged.lines().collect::<Vec<_>>(),
+        ["netops/configs/readme.txt", "staged.txt"]
+    );
+}
+
+/// In the middle of something, or on no branch, that repository takes no
+/// commit and nothing is written; the next backup after it does.
+#[test]
+fn a_busy_or_detached_outer_repository_is_left_alone() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+    allow(&store, &folder);
+    let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
+    let branch = branch.trim();
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    fs::write(repo.join("notes.txt"), "side\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "side"]);
+    git(&repo, &["checkout", "-q", branch]);
+    fs::write(repo.join("notes.txt"), "main\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "main"]);
+    let stops_at_a_conflict = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!done.status.success(), "git {args:?} meets a conflict");
+    };
+    let left_alone = |why: &str| {
+        let before = git(&repo, &["status", "--porcelain", "-uall"]);
+        let count = commits(&repo);
+        let reason = failed(back_up_r1(&store));
+        assert!(reason.contains(why), "{reason}");
+        assert_eq!(git(&repo, &["status", "--porcelain", "-uall"]), before);
+        assert_eq!(commits(&repo), count);
+    };
+
+    stops_at_a_conflict(&["merge", "side"]);
+    left_alone("in the middle of a merge");
+    git(&repo, &["merge", "--abort"]);
+    stops_at_a_conflict(&["cherry-pick", "side"]);
+    left_alone("in the middle of a cherry-pick");
+    git(&repo, &["cherry-pick", "--abort"]);
+    stops_at_a_conflict(&["rebase", "side"]);
+    left_alone("in the middle of a rebase");
+    git(&repo, &["rebase", "--abort"]);
+    git(&repo, &["checkout", "-q", "--detach"]);
+    left_alone("on no branch");
+    git(&repo, &["checkout", "-q", branch]);
+
+    committed(back_up_r1(&store));
+
+    // What is prepared but not committed keeps its message.
+    git(&repo, &["merge", "-q", "--squash", "-Xtheirs", "side"]);
+    let prepared = repo.join(".git").join("SQUASH_MSG");
+    let message = fs::read_to_string(&prepared).unwrap();
+    left_alone("commit prepared");
+    assert_eq!(fs::read_to_string(&prepared).unwrap(), message);
+    // Given up, with only the message left: nothing is waiting any more.
+    git(&repo, &["restore", "--staged", "--worktree", "."]);
+    assert!(prepared.exists());
+    kept(&store, "r1", "hostname r1\nntp server 10.0.0.2\n");
+    committed(back_up_r1(&store));
+
+    // A conflict elsewhere in the repository.
+    fs::write(repo.join("notes.txt"), "stashed\n").unwrap();
+    git(&repo, &["stash", "-q"]);
+    fs::write(repo.join("notes.txt"), "newer\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "newer"]);
+    stops_at_a_conflict(&["stash", "pop"]);
+    left_alone("in conflict");
+    git(&repo, &["reset", "-q", "--hard"]);
+
+    // A conflict that nothing but the index tells of (a stash put back), in
+    // the backup's own file: it is not marked as solved.
+    let file = folder.join("Site").join("r1.cfg");
+    fs::write(&file, "stashed\n").unwrap();
+    git(&repo, &["stash", "-q"]);
+    fs::write(&file, "other\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "other"]);
+    stops_at_a_conflict(&["stash", "pop"]);
+    left_alone("in conflict");
+    assert!(fs::read_to_string(&file).unwrap().contains("<<<<<<<"));
 }
 
 /// #358: a relative path would resolve against wherever the app was

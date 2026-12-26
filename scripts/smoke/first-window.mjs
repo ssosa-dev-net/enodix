@@ -1,7 +1,8 @@
 // Areas of the end-to-end smoke test (scripts/smoke.mjs). The first window (its frame, the welcome view, the workspace opened from it)
 // and the update check.
 
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -545,6 +546,35 @@ export async function updateCheck({ evaluate, text, screenshot, step }) {
       "config_export_mask_secrets: false",
     ),
   );
+  // A folder inside another repository: what follows is said, and commits
+  // there are allowed only by the user, who can take that back.
+  const outerRepository = join(userData, "outer-repository");
+  const innerFolder = join(outerRepository, "configs");
+  mkdirSync(innerFolder, { recursive: true });
+  execFileSync("git", ["init", "-q", outerRepository]);
+  const outerNote = (state) =>
+    evaluate(
+      `!!document.querySelector('${PREFERENCES} [data-outer-repository=${state}]')`,
+    );
+  const click = (selector) =>
+    evaluate(
+      `document.querySelector(${JSON.stringify(`${PREFERENCES} ${selector}`)}).click()`,
+    );
+  await setGitFolder(innerFolder);
+  await until("the question about the other repository", () =>
+    outerNote("asking"),
+  );
+  await click("[data-outer-repository-allow]");
+  await until("the other repository allowed", () => outerNote("approved"));
+  const gitApproval = "[data-approval=gitFolder] [data-approval-take-back]";
+  await until("the approval in the list", () =>
+    evaluate(
+      `!!document.querySelector(${JSON.stringify(`${PREFERENCES} ${gitApproval}`)})`,
+    ),
+  );
+  await click(gitApproval);
+  await until("the question again", () => outerNote("asking"));
+  step("a config git store inside another repository was asked about");
   await setGitFolder("");
   await until("the git folder cleared", () =>
     evaluate(

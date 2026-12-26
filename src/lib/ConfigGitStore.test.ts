@@ -4,6 +4,7 @@
 
 import { mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
+import { approvalsChanged } from "./approvals.svelte";
 import PreferencesView from "./PreferencesView.svelte";
 import { inventory } from "./inventory.svelte";
 import { preferences } from "./preferences.svelte";
@@ -61,6 +62,77 @@ test("each workspace has its own repository, or none", async () => {
 
   await show("acme");
   expect(field().value).toBe("/srv/acme");
+});
+
+const note = () =>
+  document.querySelector<HTMLElement>("[data-outer-repository]");
+
+test("a folder inside another repository asks once, and says what follows", async () => {
+  let approved = false;
+  shell.answer("config_git_outer", ({ folder }) =>
+    folder === "/home/me/work/configs"
+      ? { folder, repository: "/home/me/work", approved }
+      : null,
+  );
+  await type("/srv/own");
+  expect(note()).toBeNull();
+
+  await type("/home/me/work/configs");
+  expect(note()?.dataset.outerRepository).toBe("asking");
+  expect(note()?.textContent).toContain("/home/me/work");
+  expect(note()?.textContent).toContain("pushed");
+  expect(shell.called("config_git_outer_approve")).toHaveLength(0);
+
+  // What cannot be kept is said, and the question stays.
+  const allow = async () => {
+    document
+      .querySelector<HTMLButtonElement>("[data-outer-repository-allow]")!
+      .click();
+    await settle();
+  };
+  shell.answer("config_git_outer_approve", () => {
+    throw "the approval could not be kept";
+  });
+  await allow();
+  expect(
+    document.querySelector("[data-outer-repository-error]")?.textContent,
+  ).toContain("could not be kept");
+  expect(note()?.dataset.outerRepository).toBe("asking");
+
+  shell.answer("config_git_outer_approve", () => {
+    approved = true;
+  });
+  await allow();
+  expect(shell.called("config_git_outer_approve")[1].args).toEqual({
+    folder: "/home/me/work/configs",
+    repository: "/home/me/work",
+  });
+  expect(note()?.dataset.outerRepository).toBe("approved");
+  expect(document.querySelector("[data-outer-repository-error]")).toBeNull();
+
+  // Taken back in the list of approvals: it asks again.
+  approved = false;
+  approvalsChanged();
+  await settle();
+  expect(note()?.dataset.outerRepository).toBe("asking");
+
+  await type("/srv/own");
+  expect(note()).toBeNull();
+});
+
+test("the question says when secrets are not masked", async () => {
+  shell.answer("config_git_outer", ({ folder }) => ({
+    folder,
+    repository: "/srv",
+    approved: false,
+  }));
+  await type("/srv/a");
+  expect(note()?.textContent).toContain("Known secrets are masked");
+  document
+    .querySelector<HTMLInputElement>("[name=preference-config-git-mask]")!
+    .click();
+  await settle();
+  expect(note()?.textContent).toContain("secrets are readable");
 });
 
 test("with no workspace to choose one for, the row cannot be changed", async () => {

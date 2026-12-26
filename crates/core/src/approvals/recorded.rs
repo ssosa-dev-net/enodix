@@ -84,6 +84,7 @@ fn covers(kind: ApprovalKind, value: &Value) -> Map<String, Value> {
             "overwrite",
             "target",
         ],
+        ApprovalKind::GitFolder => &["folder", "repository"],
         ApprovalKind::AgentForwarding => &["workspace", "folder", "host", "address", "port"],
         // The `kind` of one for a session only: a kept one is limited.
         ApprovalKind::X11Forwarding => &["workspace", "folder", "host", "address", "port", "kind"],

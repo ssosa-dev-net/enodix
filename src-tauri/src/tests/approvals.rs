@@ -215,3 +215,36 @@ fn an_editor_save_ends_soon_when_another_copy_hangs() {
     assert!(text.contains("mine"), "{text}");
     hung.unlock().unwrap();
 }
+
+/// A backup folder inside another git repository is shown with that
+/// repository, and allowed only as it was shown.
+#[test]
+fn a_git_folder_inside_another_repository_is_asked_about_and_allowed() {
+    let git = |folder: &std::path::Path| {
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(folder)
+            .status()
+    };
+    let temp = TempDir::new().unwrap();
+    let repo = temp.path().join("work");
+    let folder = repo.join("configs");
+    fs::create_dir_all(&folder).unwrap();
+    if git(&repo).is_err() {
+        eprintln!("skipped: git is not on the PATH");
+        return;
+    }
+    let app = TestApp::start();
+    let ask = |folder: &std::path::Path| app.call("config_git_outer", json!({ "folder": folder }));
+    assert!(ask(&repo).is_null());
+    let shown = ask(&folder);
+    assert_eq!(shown["approved"], false, "{shown}");
+
+    let mut yes = json!({ "folder": shown["folder"], "repository": "/another" });
+    app.invoke("config_git_outer_approve", yes.clone())
+        .unwrap_err();
+    yes["repository"] = shown["repository"].clone();
+    app.call("config_git_outer_approve", yes);
+    assert_eq!(ask(&folder)["approved"], true);
+    assert_eq!(listed(&app).0, ["gitFolder"]);
+}

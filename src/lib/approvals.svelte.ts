@@ -14,6 +14,7 @@ export type ApprovalKind =
   | "breakSequence"
   | "retention"
   | "fileJob"
+  | "gitFolder"
   | "agentForwarding"
   | "x11Forwarding"
   | "portForward";

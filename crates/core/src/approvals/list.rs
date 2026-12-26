@@ -51,8 +51,8 @@ use super::recorded::Recorded;
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
     Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
-    FileJobAction, FileJobKey, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey,
-    RetentionKind,
+    FileJobAction, FileJobKey, GitFolderKey, LogFolderKey, LoginBackupKey, ProxyCommandKey,
+    RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
 use crate::job::JobTarget;
@@ -85,6 +85,8 @@ pub enum ApprovalKind {
     Retention,
     /// A saved job that sends a file of this computer or writes on it (#686).
     FileJob,
+    /// Config backups committed into the repository around their folder.
+    GitFolder,
     /// The SSH agent always forwarded to a host (#26).
     AgentForwarding,
     /// X11 always forwarded from a host, limited (#687).
@@ -95,7 +97,7 @@ pub enum ApprovalKind {
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Platform,
         Self::LoginBackup,
         Self::FileJob,
@@ -108,6 +110,7 @@ impl ApprovalKind {
         Self::CaFile,
         Self::LogFolder,
         Self::Retention,
+        Self::GitFolder,
     ];
 
     /// What the user reads above one.
@@ -122,6 +125,7 @@ impl ApprovalKind {
             Self::BreakSequence => "Break sequence",
             Self::Retention => "Deleting old history",
             Self::FileJob => "Saved job that moves files",
+            Self::GitFolder => "Backups into another git repository",
             Self::AgentForwarding => "Agent forwarding",
             Self::X11Forwarding => "X11 forwarding (limited)",
             Self::PortForward => "Port forward",
@@ -152,6 +156,7 @@ impl ApprovalKind {
             Self::BreakSequence => super::BREAK_SEQUENCES,
             Self::Retention => super::RETENTIONS,
             Self::FileJob => super::FILE_JOBS,
+            Self::GitFolder => super::GIT_FOLDERS,
             Self::AgentForwarding | Self::X11Forwarding | Self::PortForward => KEPT_KEYS,
         }
     }
@@ -172,6 +177,7 @@ impl ApprovalKind {
             Self::BreakSequence => all::<ApprovedBreakSequence>(document, list),
             Self::Retention => all::<RetentionKey>(document, list),
             Self::FileJob => all::<FileJobKey>(document, list),
+            Self::GitFolder => all::<GitFolderKey>(document, list),
             Self::AgentForwarding | Self::X11Forwarding => {
                 all::<AgentForwardingKey>(document, list)
             }
@@ -534,6 +540,7 @@ fn listed(
         ApprovalKind::BreakSequence => all(kind, document.entries(list)?, break_sequence),
         ApprovalKind::Retention => all(kind, document.entries(list)?, |key| retention(key, names)),
         ApprovalKind::FileJob => all(kind, document.entries(list)?, |key| file_job(key, names)),
+        ApprovalKind::GitFolder => all(kind, document.entries(list)?, git_folder),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
         }),
@@ -726,6 +733,24 @@ fn file_job(key: &FileJobKey, names: &ApprovalNames) -> Told {
                 },
             ),
             covered("Workspace", names.workspace(&key.workspace)),
+        ],
+        note: None,
+    }
+}
+
+fn git_folder(key: &GitFolderKey) -> Told {
+    let into = if key.folder == key.repository {
+        "this folder, a submodule of another git repository, are committed there"
+    } else {
+        "this folder are committed into the git repository around it"
+    };
+    Told {
+        allows: format!(
+            "Config backups written to {into}, and go wherever that repository is pushed."
+        ),
+        covers: vec![
+            covered("Folder", &key.folder),
+            covered("Repository", &key.repository),
         ],
         note: None,
     }

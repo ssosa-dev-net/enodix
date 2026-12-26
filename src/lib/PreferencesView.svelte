@@ -30,6 +30,7 @@
   } from "./keyBindings";
   import { inventory } from "./inventory.svelte";
   import { refreshShells, shellList } from "./localShells.svelte";
+  import OuterRepositoryNote from "./OuterRepositoryNote.svelte";
   import OwnShells from "./OwnShells.svelte";
   import { openView } from "./views";
   import { pickWorkspaceFolder } from "./workspace";
@@ -731,6 +732,13 @@
           >For the open workspace only. Each workspace needs a repository of its
           own.</span
         >
+        {#if workspaceId !== null}
+          <OuterRepositoryNote
+            folder={configGitRepositoryOf(workspaceId)}
+            masked={current.configGitMaskSecrets}
+            {shown}
+          />
+        {/if}
       </span>
 
       <span></span>
