@@ -77,6 +77,9 @@
 <style>
   .marker {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
     padding: 0 var(--space-1-5);
     line-height: 18px;
     color: var(--warning);
@@ -88,7 +91,10 @@
     color: var(--danger);
   }
 
+  /* No taller than the text beside it: the header is one low line. */
   button {
+    height: 18px;
+    min-height: 0;
     padding: 0 var(--space-1);
     border: none;
     border-radius: var(--radius-sm);
