@@ -76,7 +76,7 @@ use super::login_methods::LoginMethod;
 use crate::approvals::PlatformApproval;
 use crate::credentials::{ManagedSecret, SecretFailure};
 use crate::logging::PlainText;
-use crate::past_prompt::PastPrompt;
+use crate::past_prompt::{log_message, PastPrompt};
 
 /// How long a question must stay the last thing shown, with nothing after
 /// it, before it is answered.
@@ -487,7 +487,8 @@ enum Question {
     /// or by a log message behind the prompt.
     OtherPrompt,
     /// A line that would look like one, but says that the password was refused
-    /// (`Access denied. Retry>`, #658).
+    /// (`Access denied. Retry>`, #658), or a log message behind the question
+    /// asked again.
     Refusal,
 }
 
@@ -550,6 +551,8 @@ pub(super) struct LoginWatch {
     waits: Option<TurnWait>,
     /// A line after the password says that it was refused ([`REFUSALS`]).
     said_no: bool,
+    /// Whether the device asked again, and wrote past it.
+    asked_again: AskedAgain,
     /// The prompt after the password, once a log message follows it.
     past: PastPrompt,
 }
@@ -747,6 +750,7 @@ impl LoginWatch {
             held: None,
             waits: None,
             said_no: false,
+            asked_again: AskedAgain::default(),
             past: PastPrompt::default(),
         }
     }
@@ -838,6 +842,12 @@ impl LoginWatch {
         self.pending = None;
         if self.pass.is_some() && self.answered.password {
             self.said_no |= says_no(&completed);
+            let (username, password) = (&self.username, &self.password);
+            let limited = self.limited;
+            self.asked_again.completed(&completed, |line| {
+                !(limited && line.len() > MAX_QUESTION_LINE)
+                    && (username.matches(line) || password.matches(line))
+            });
             if self.wrote_past_its_prompt(&completed) {
                 self.logged_in();
                 self.past = PastPrompt::default();
@@ -863,6 +873,15 @@ impl LoginWatch {
     /// Looks for a question, or the end of the watch, in the last line.
     fn look(&mut self, now: Instant) {
         let line = self.text.current_line();
+        // A console's log message right behind the question it asked again
+        // (`%SEC_LOGIN-4-LOGIN_FAILED`): the question never stayed.
+        if self.pass.is_some()
+            && (self.said_no || says_no(&line))
+            && self.asked_again.hidden_behind(&line)
+        {
+            self.pending = Some((Question::Refusal, now + OTHER_PROMPT_SETTLE));
+            return;
+        }
         if line.trim().is_empty() || (self.limited && line.len() > MAX_QUESTION_LINE) {
             return;
         }
@@ -1453,6 +1472,36 @@ fn says_no(lines: &str) -> bool {
     REFUSALS.iter().any(|refusal| lines.contains(refusal))
 }
 
+/// A login question asked again after the password that a console's log
+/// message follows, so that it never stayed the last line.
+#[derive(Default)]
+struct AskedAgain {
+    /// The last whole line, log messages and blank ones aside, is a question.
+    asked: bool,
+    /// A whole log message came after it.
+    logged: bool,
+}
+
+impl AskedAgain {
+    /// The device completed `lines`; `question` tells its login questions.
+    fn completed(&mut self, lines: &str, question: impl Fn(&str) -> bool) {
+        for line in lines.lines().filter(|line| !line.trim().is_empty()) {
+            if log_message(line) {
+                self.logged = true;
+            } else {
+                self.asked = question(line);
+                self.logged = false;
+            }
+        }
+    }
+
+    /// Whether the question is behind a log message, with `line` the last
+    /// one shown.
+    fn hidden_behind(&self, line: &str) -> bool {
+        self.asked && (log_message(line) || (self.logged && line.trim().is_empty()))
+    }
+}
+
 /// What a job hears of the login to a console whose questions the session
 /// answers (#622). It reads on where [`LoginWatch`] has given up, for a device
 /// that is slow or shows a lot first.
@@ -1460,6 +1509,11 @@ pub(crate) struct LoginHeard {
     username: String,
     /// A line after the password says that it was refused.
     said_no: bool,
+    /// The password went.
+    password: bool,
+    /// The next whole line is the password question that was answered.
+    at_the_question: bool,
+    asked_again: AskedAgain,
 }
 
 impl LoginHeard {
@@ -1467,6 +1521,9 @@ impl LoginHeard {
         Self {
             username: answers.username.clone(),
             said_no: false,
+            password: false,
+            at_the_question: false,
+            asked_again: AskedAgain::default(),
         }
     }
 
@@ -1475,12 +1532,33 @@ impl LoginHeard {
     pub(crate) fn answered(&mut self, answered: &LoginAnswered) {
         if answered.password {
             self.said_no = false;
+            self.password = true;
+            self.at_the_question = true;
+            self.asked_again = AskedAgain::default();
         }
     }
 
     /// The device completed `lines`.
     pub(crate) fn completed(&mut self, lines: &str) {
         self.said_no |= says_no(lines);
+        if !self.password || lines.is_empty() {
+            return;
+        }
+        let lines = if std::mem::take(&mut self.at_the_question) {
+            lines.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            lines
+        };
+        self.asked_again.completed(lines, asks_to_log_in);
+    }
+
+    /// Whether the device refused the password, now that no prompt comes and
+    /// `line` is the last one shown: it asks again after a refusal, perhaps
+    /// behind a log message.
+    pub(crate) fn refused(&self, line: &str) -> bool {
+        self.password
+            && (self.said_no || says_no(line))
+            && (asks_to_log_in(line) || self.asked_again.hidden_behind(line))
     }
 
     /// Whether the device took the password, now that the job takes `line`
@@ -1490,6 +1568,16 @@ impl LoginHeard {
     pub(crate) fn let_in(&self, line: &str, whole: bool) -> bool {
         whole || (!self.said_no && looks_like_a_prompt(line, &self.username))
     }
+}
+
+/// A login question as a console shows it, matched on the last line trimmed.
+pub(crate) fn asks_to_log_in(line: &str) -> bool {
+    static QUESTION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    QUESTION
+        .get_or_init(|| {
+            Regex::new(r"(?i)(user ?name|login|user|password)\s*:$").expect("a valid pattern")
+        })
+        .is_match(line.trim())
 }
 
 /// Whether `line`, not ended yet, looks like a prompt that the platform's
@@ -1709,6 +1797,88 @@ mod tests {
             }
             watch.due(now + OTHER_PROMPT_SETTLE);
             assert_eq!(!watch.watching(), taken, "{output:?}");
+        }
+    }
+
+    /// The message comes before the question asked again has stayed.
+    #[test]
+    fn a_log_message_right_behind_the_question_does_not_hide_a_refusal() {
+        const FAILED: &str = "*Dec 25 10:00:00: %SEC_LOGIN-4-LOGIN_FAILED: Login failed";
+        const LINK: &str = "*Dec 25 10:00:00: %LINK-3-UPDOWN: Interface Gi2, changed state to up";
+        const AGAIN: &str = "\r\n% Login invalid\r\n\r\nUsername: ";
+        for stage in [Stage::Login, Stage::Answered] {
+            for (output, over) in [
+                (format!("{AGAIN}\r\n{FAILED}"), true),
+                (format!("{AGAIN}|\r\n{FAILED}|\r\n"), true),
+                (format!("{AGAIN}\r\n{LINK}\r\n{LINK}"), true),
+                (format!("\r\nUsername: \r\n{FAILED}"), true),
+                // Nothing says that it was refused, or nothing is asked.
+                (format!("\r\nUsername: \r\n{LINK}"), false),
+                (format!("\r\n% Login invalid\r\n{FAILED}"), false),
+                // Another user's message, before the end of the question.
+                (format!("\r\n{FAILED}\r\nPassword: \r\n"), false),
+                // It goes on.
+                (format!("{AGAIN}\r\n{FAILED}\r\nWelcome\r\n"), false),
+            ] {
+                let mut watch = watch();
+                watch.answered.username = true;
+                watch.answered.password = true;
+                watch.stage = stage;
+                watch.pass = Some(crate::session::login_gate::a_pass());
+                let now = Instant::now();
+                for piece in output.split('|') {
+                    watch.output(piece.as_bytes(), now);
+                }
+                let refusal = matches!(watch.pending, Some((Question::Refusal, _)));
+                assert_eq!(refusal, over, "{stage:?} {output:?}");
+                watch.due(now + OTHER_PROMPT_SETTLE);
+                assert_eq!(!watch.watching(), over, "{stage:?} {output:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_says_refused_only_when_the_device_asks_again_after_a_refusal() {
+        const FAILED: &str = "*Dec 25 10:00:00: %SEC_LOGIN-4-LOGIN_FAILED: Login failed";
+        const LINK: &str = "*Dec 25 10:00:00: %LINK-3-UPDOWN: Interface Gi2, changed state to up";
+        const AGAIN: &str = "Password: \n% Login invalid\n\n";
+        for (sent, completed, last, refused) in [
+            (true, AGAIN.to_owned(), "Username: ", true),
+            (true, format!("{AGAIN}Username: \n"), FAILED, true),
+            (true, format!("{AGAIN}Username: \n{FAILED}\n"), "", true),
+            // No password went: the banner says it.
+            (
+                false,
+                "Access is denied to others\n".into(),
+                "Password: ",
+                false,
+            ),
+            // Another user's, while the device takes its time.
+            (true, "Password: \n".into(), FAILED, false),
+            // Let in, at a prompt the platform's pattern does not know.
+            (
+                true,
+                "Password: \nAccess is denied to others\n<R1>\n".into(),
+                LINK,
+                false,
+            ),
+            (true, "Password: \n".into(), "", false),
+        ] {
+            let mut heard = LoginHeard::of(&watch().answers);
+            if sent {
+                heard.answered(&LoginAnswered {
+                    profile: "lab".into(),
+                    username: true,
+                    password: true,
+                    enable: false,
+                });
+            }
+            heard.completed(&completed);
+            assert_eq!(
+                heard.refused(last),
+                refused,
+                "{sent} {completed:?} {last:?}"
+            );
         }
     }
 
