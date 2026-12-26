@@ -345,7 +345,7 @@ impl FileConnection {
                 } else {
                     match tokio::time::timeout(quiet, read.wait()).await {
                         Ok(message) => message,
-                        Err(_) => return Err("the device did not answer the check".to_string()),
+                        Err(_) => return Err("the device did not answer the command".to_string()),
                     }
                 };
                 match message {
@@ -387,8 +387,10 @@ impl FileConnection {
     }
 }
 
-/// The connection to run the check over, and run it.
-async fn run_over(
+/// Runs `command` on the device `link` reaches: on its SFTP connection, or
+/// over SCP on a connection of its own. What it prints past
+/// [`OUTPUT_LIMIT`] is left out.
+pub(crate) async fn run_over(
     link: &Link,
     command: &str,
     limit: Duration,

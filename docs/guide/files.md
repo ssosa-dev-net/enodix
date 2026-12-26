@@ -679,7 +679,7 @@ file named for its own hash is not mistaken for it.
   its check is skipped.
 - A device that prints nothing for the platform's quiet time
   (`quiet_timeout`, 5 minutes unless set, since some devices print nothing until the hash is done) is Not verified, "the device did
-  not answer the check". An FRR login into `vtysh` answers `% Unknown
+  not answer the command". An FRR login into `vtysh` answers `% Unknown
   command`, which is Not verified too.
 - A Files tab reads the setting when it opens: after changing
   `verify_uploads` or a platform's command, open the tab again.
