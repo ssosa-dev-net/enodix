@@ -60,9 +60,6 @@ These need hardware, devices or setups the project does not have.
 
 ## Later, undated
 
-- Dragging tabs out of a window and between windows
-  ([#209](https://github.com/ssosa-dev-net/enodix/issues/209)); a tab's menu
-  moves it already.
 - Checking TLS certificates for ports a script reaches through a tunnel.
 - Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
 - A topology map from LLDP and CDP neighbours.

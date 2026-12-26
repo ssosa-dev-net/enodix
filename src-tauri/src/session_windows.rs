@@ -37,10 +37,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use enodix_core::layout::{
-    close_workspace_sessions, live_in_session_windows, place_restored_window, place_session_window,
-    take_over_dead_window, Answered, ClosedTabs, FilesActivity, Frame, PageAnswers, PhysicalRect,
-    Placement, Screen, TabId, WindowId, WindowView, Windows, PAGE_ASK_EVERY,
-    SESSION_WINDOW_MIN_SIZE,
+    close_workspace_sessions, live_in_session_windows, place_dropped_window, place_restored_window,
+    place_session_window, take_over_dead_window, Answered, ClosedTabs, FilesActivity, Frame,
+    PageAnswers, PhysicalRect, Placement, Screen, TabId, WindowId, WindowView, Windows,
+    PAGE_ASK_EVERY, SESSION_WINDOW_MIN_SIZE,
 };
 use enodix_core::session::{
     AgentForwardingQuestion, HostKeyQuestion, LoginAnswered, LoginPrompt, NegotiatedAlgorithms,
@@ -53,6 +53,7 @@ use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, State};
 
 use super::page_watch::Page;
+use super::tab_drag::Point;
 use super::{
     calling_window, focused_main, kept_layouts, pages, product_name, read_of, window_theme,
     window_view, AppHandle, Channels, LoginBackupOutcome, Shell, StateMessage, Tabs,
@@ -156,7 +157,8 @@ pub(super) fn session_release(
 /// `height` are a new window's inner size (logical pixels) at which its
 /// terminal has the columns and rows it had; it is made to fit the screen.
 /// Returns the calling window's layout; `None` once it closed, its last
-/// tab gone (#85).
+/// tab gone (#85). `at`: where the tab was dropped (#209), a point of the
+/// page of `into`, or of the desktop for a new window.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn window_open_session(
@@ -171,6 +173,7 @@ pub(super) async fn window_open_session(
     width: f64,
     height: f64,
     into: Option<WindowId>,
+    at: Option<Point>,
 ) -> Result<Option<WindowView>, String> {
     let from = calling_window(&window)?;
     let session = SessionId(id);
@@ -194,7 +197,7 @@ pub(super) async fn window_open_session(
                     .emit_to(
                         receiving.label(),
                         SESSION_TAB_ARRIVED_EVENT,
-                        ArrivedTab { tab: moved },
+                        ArrivedTab { tab: moved, at },
                     )
                     .map_err(|error| error.to_string())?;
             }
@@ -208,7 +211,7 @@ pub(super) async fn window_open_session(
                 .map(|record| record.name)
                 .unwrap_or_default();
             let theme = window_theme(preferred.lock().theme);
-            let beside = Beside::of(&window);
+            let beside = Beside::of(&window, at);
             let built = build(
                 &app,
                 label_of(target),
@@ -535,18 +538,30 @@ pub(super) fn main_window_request(
 }
 
 /// Where a window opens beside another (#90): that one's position, and its
-/// monitor.
+/// monitor. Or, for a tab dropped at a point of the desktop (#209), there.
 struct Beside {
     from: Option<(i32, i32)>,
+    dropped: Option<(i32, i32)>,
     scale: f64,
     work_area: Option<PhysicalRect>,
 }
 
 impl Beside {
-    fn of(window: &WebviewWindow) -> Self {
-        let monitor = window.current_monitor().ok().flatten();
+    fn of(window: &WebviewWindow, dropped: Option<Point>) -> Self {
+        // Compared in physical pixels: on Linux `monitor_from_point` wants
+        // logical ones.
+        let there = dropped.and_then(|at| {
+            let monitors = window.available_monitors().ok()?;
+            monitors.into_iter().find(|monitor| {
+                let (from, size) = (monitor.position(), monitor.size());
+                let (x, y) = (at.x - f64::from(from.x), at.y - f64::from(from.y));
+                x >= 0.0 && y >= 0.0 && x < size.width.into() && y < size.height.into()
+            })
+        });
+        let monitor = there.or_else(|| window.current_monitor().ok().flatten());
         Self {
             from: window.outer_position().ok().map(|at| (at.x, at.y)),
+            dropped: dropped.map(|at| (at.x.round() as i32, at.y.round() as i32)),
             scale: monitor
                 .as_ref()
                 .map(tauri::Monitor::scale_factor)
@@ -557,6 +572,9 @@ impl Beside {
     }
 
     fn place(&self, size: (f64, f64), frame: Frame) -> Placement {
+        if let Some(pointer) = self.dropped {
+            return place_dropped_window(pointer, self.scale, self.work_area, size, frame);
+        }
         place_session_window(self.from, self.scale, self.work_area, size, frame)
     }
 }
@@ -659,7 +677,7 @@ pub(super) async fn layout_open_windows(
             scale: monitor.scale_factor(),
         })
         .collect();
-    let mut beside = Beside::of(&window);
+    let mut beside = Beside::of(&window, None);
     let mut failure = None;
     let keeping = app.state::<kept_layouts::Keeping>();
     for opening in windows {
@@ -698,7 +716,7 @@ pub(super) async fn layout_open_windows(
             }
             Ok(built) => {
                 if there(Frame::default()).is_none() {
-                    beside = Beside::of(&built);
+                    beside = Beside::of(&built, None);
                 }
             }
             Err(error) => {
@@ -803,6 +821,8 @@ pub(super) async fn session_window_take(
 #[derive(Clone, Serialize)]
 struct ArrivedTab {
     tab: TabId,
+    /// Where on the page it was dropped (#209).
+    at: Option<Point>,
 }
 
 /// A tab that moved into the calling session window while its page was
@@ -972,6 +992,8 @@ struct Arrival {
     record: Option<SessionRecord>,
     /// The main window's layout, with the tab.
     layout: WindowView,
+    /// Where on its page the tab was dropped (#209).
+    at: Option<Point>,
 }
 
 /// Every restored tab the main window has still closed (#233), those it is
@@ -1003,6 +1025,7 @@ fn dock(
     tabs: &Tabs,
     records: &SessionRecords,
     docking: Vec<Docking>,
+    at: Option<Point>,
 ) -> Result<Option<WindowView>, String> {
     let from = calling_window(window)?;
     if from == WindowId::MAIN {
@@ -1033,6 +1056,7 @@ fn dock(
                 snapshot: Some(snapshot),
                 record: records.get(SessionId(id)),
                 layout: layout.clone(),
+                at,
             })
             .collect::<Vec<_>>()
     };
@@ -1047,7 +1071,9 @@ fn dock(
 
 /// Docks the calling session window's tab `tab` back into the main window
 /// (its session `id` released, `snapshot` its terminal); the window
-/// closes if that was its last tab.
+/// closes if that was its last tab. `at`: where on the main window's page
+/// the tab was dropped (#209).
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub(super) async fn session_dock(
     app: AppHandle,
@@ -1057,6 +1083,7 @@ pub(super) async fn session_dock(
     tab: TabId,
     id: u64,
     snapshot: String,
+    at: Option<Point>,
 ) -> Result<Option<WindowView>, String> {
     dock(
         &app,
@@ -1064,6 +1091,7 @@ pub(super) async fn session_dock(
         &tabs,
         &records,
         vec![Docking { tab, id, snapshot }],
+        at,
     )
 }
 
@@ -1078,7 +1106,7 @@ pub(super) async fn session_dock_all(
     records: State<'_, SessionRecords>,
     docking: Vec<Docking>,
 ) -> Result<Option<WindowView>, String> {
-    dock(&app, &window, &tabs, &records, docking)
+    dock(&app, &window, &tabs, &records, docking, None)
 }
 
 /// Closes the calling session window and its sessions: its last tab was
@@ -1551,6 +1579,7 @@ fn hand_over(app: &AppHandle, window: WindowId) {
                 snapshot: taken.snapshot,
                 record: records.get(taken.session),
                 layout: layout.clone(),
+                at: None,
             },
         );
     }

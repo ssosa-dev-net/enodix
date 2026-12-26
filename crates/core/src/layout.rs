@@ -42,8 +42,8 @@ pub use dead::take_over_dead_window;
 pub use library::{LayoutStore, Offered};
 pub use overview::{GroupOverview, Link, MemberState, OverviewMember};
 pub use placement::{
-    place_restored_window, place_session_window, Frame, PhysicalRect, Placement, Screen,
-    WindowPlace, SESSION_WINDOW_MIN_SIZE,
+    place_dropped_window, place_restored_window, place_session_window, Frame, PhysicalRect,
+    Placement, Screen, WindowPlace, SESSION_WINDOW_MIN_SIZE,
 };
 pub use saved::{
     Restored, RestoredTab, SavedLayout, SavedNode, SavedPane, SavedProtocol, SavedTab, SavedWindow,
@@ -51,7 +51,7 @@ pub use saved::{
 };
 pub use windows::{
     ClosedTabs, FilesActivity, GroupPasteMembers, GroupPasteRefused, InputOrigin, LayoutMut,
-    Member, OwnButton, Released, Taken, Used, WindowId, WindowView, Windows,
+    Member, OwnButton, Released, TabDrop, Taken, Used, WindowId, WindowView, Windows,
 };
 
 /// A tab, unique for the life of its [`Layout`].
@@ -569,6 +569,41 @@ impl Layout {
         target.active = Some(tab);
         self.active_pane = pane;
         if from != pane && self.pane(from).is_some_and(|left| left.tabs.is_empty()) {
+            self.remove_pane_if_not_last(from);
+        }
+        self.changed();
+        Ok(())
+    }
+
+    /// Moves `tab`, which just arrived in the pane `came.0` (showing the tab
+    /// `came.1` before), as [`Layout::move_tab`] does, and leaves that pane
+    /// as it was: showing that tab, or without one.
+    fn place_arrived(
+        &mut self,
+        tab: TabId,
+        (from, showed): (PaneId, Option<TabId>),
+        pane: PaneId,
+        index: usize,
+    ) -> Result<(), LayoutError> {
+        self.find_pane(pane)?;
+        if from == pane || self.find_tab(tab)? != from {
+            return self.move_tab(tab, pane, index);
+        }
+        let left = self.pane_mut(from).expect("found above");
+        let shown = left.active == Some(tab);
+        take_tab(left, tab);
+        // Unless the tab it showed has gone since.
+        if shown && showed.is_none_or(|before| left.tabs.contains(&before)) {
+            left.active = showed;
+        }
+        // Its own tab closed meanwhile: a pane left empty goes.
+        let emptied = left.tabs.is_empty() && showed.is_some();
+        let target = self.pane_mut(pane).expect("found above");
+        let at = index.min(target.tabs.len());
+        target.tabs.insert(at, tab);
+        target.active = Some(tab);
+        self.active_pane = pane;
+        if emptied {
             self.remove_pane_if_not_last(from);
         }
         self.changed();

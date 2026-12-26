@@ -310,6 +310,8 @@ Every session is a tab. Several sessions fit side by side:
   the arrow keys; a double click evens the two. The sizes stay while the
   window is open, whatever tab moves, and a session window has them too.
 - Drag a tab by its title to another pane, or along the bar to reorder it.
+  Dragged out of the window, a session's tab
+  [moves to another one](#a-terminal-in-its-own-window).
 - **New connection in this pane** (the + button) opens another session.
 - Ctrl+Tab and Ctrl+Shift+Tab (or Ctrl+PageDown and Ctrl+PageUp) switch
   tabs; Ctrl+Shift+PageUp and Ctrl+Shift+PageDown move the tab;
@@ -365,6 +367,21 @@ Choose **Open in new window** in the session menu (or press Ctrl+Shift+N) to
 move a live session to a window of its own, with its scrollback and screen
 intact. That is handy for a second monitor. **Open in the window of …** adds
 it as a tab to a session window that is already open.
+
+You can also drag the session's tab by its title:
+
+- Drop it outside every window of the app, on the desktop or over another
+  program, and it gets a window of its own there.
+- Drop it on another window, a session window or the main one, and it moves
+  there. Dropped on a pane's tabs it takes the place under the pointer;
+  dropped on a terminal it goes to the end of that pane's tabs. The tabs it
+  would join are outlined while you hold it there.
+- Press Escape before you let go, and it stays where it was.
+
+However it moves, the session stays connected, keeps its scrollback and what
+it prints on the way, and stays in the multi-send group if it was in it. A
+session window whose last tab leaves closes; its only tab dropped outside
+every window stays where it is.
 
 A session window has tabs and split panes like the main window. **Dock back**
 (Ctrl+Shift+N there) returns the session to a tab of the main window, and
@@ -2439,7 +2456,17 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   device prints.
 - A session cannot move to another window while it is connecting, while a
   question is open on it, while a paste is still being sent or while a file
-  transfer runs on it.
+  transfer runs on it. A tab dragged then stays, and the app says why.
+- Only a session's tab can be dragged to another window, not a Files tab, an
+  editor or another view, nor a closed tab of a restored layout before you
+  connect it.
+- A tab is dragged out once the pointer is past the window's edge. A maximized
+  window on a single monitor leaves no such place, and another window of the
+  app lying on top of this one is not a place to drop on: use the tab's menu
+  there.
+- On Linux with Wayland, the desktop does not tell the app where the pointer
+  is while you drag. So the other window does not outline its tabs before
+  you let go, and the desktop chooses where a new window opens.
 - **Stop** on a paste holds back only the lines not yet handed to the
   connection. An SSH channel can take up to about 2 MiB before it waits for
   the device, and a TCP socket or a serial driver buffers some more, so a

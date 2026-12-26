@@ -383,3 +383,24 @@ test("Connect all leaves the keyboard where the user put it meanwhile", async ()
   expect(document.activeElement).toBe(field);
   field.remove();
 });
+
+test("a closed tab dragged out of the window stays, and says why", async () => {
+  Element.prototype.setPointerCapture = () => {};
+  await show();
+  const tab = find("[role=tab][data-tab='2']")!;
+  const pointer = (type: string, clientX: number) =>
+    tab.dispatchEvent(
+      new MouseEvent(type, { clientX, clientY: 5, button: 0, bubbles: true }),
+    );
+  pointer("pointerdown", 10);
+  pointer("pointermove", innerWidth + 300);
+  await settled();
+  expect(shell.called("tab_drag_over")).toEqual([]);
+  pointer("pointerup", innerWidth + 300);
+  await settled();
+
+  expect(shell.called("tab_drop")).toEqual([]);
+  expect(document.body.textContent).toContain(
+    "The tab did not move: Not until it is connected.",
+  );
+});

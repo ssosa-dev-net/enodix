@@ -316,7 +316,9 @@ it, and the terminals in tabs and split panes.
   own, live, with its scrollback and screen: "Open in new window" in its
   menu or its tab's context menu (or Ctrl+Shift+N), or "Open in the
   window of …" to add it as a tab to a session window already open
-  (from the main window or from another session window). A session
+  (from the main window or from another session window). Dragging its tab
+  does the same: onto another window's tabs or panes to move it there, or
+  outside every window for one of its own; Escape calls the drag off. A session
   window has tabs and split panes like the main window (split right or
   down, close pane, drag tabs between panes; the tab shortcuts work on
   its own tabs), each session with its header and terminal, and the
