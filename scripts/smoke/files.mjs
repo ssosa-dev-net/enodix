@@ -353,7 +353,7 @@ export async function filesTab({
         await evaluate("JSON.stringify([...window.last, devicePixelRatio])"),
       );
       console.log("page saw", last);
-      const pull = async (entry, into) => {
+      const pull = async (entry, into, ...more) => {
         mkdirSync(into, { recursive: true });
         const at = JSON.parse(
           await evaluate(`(() => {
@@ -373,10 +373,8 @@ export async function filesTab({
           "-Y",
           String(y),
           "-Picture",
-          join(
-            process.env.SMOKE_SCREENSHOTS,
-            "drag-" + entry + "-" + into.at(-1),
-          ),
+          join(process.env.SMOKE_SCREENSHOTS, "drag-" + entry + more.join("")),
+          ...more,
         );
         console.log(
           await evaluate(
@@ -385,12 +383,14 @@ export async function filesTab({
         );
         console.log(await evaluate("JSON.stringify(window.seen.splice(0))"));
       };
-      await pull("boot.bin", "C:\\dragged1");
-      await pull("boot.bin", "C:\\dragged2");
+      const into = "C:\\dragged";
+      await pull("boot.bin", into);
       await clickOn(`${tabOf(r1)} [data-files-action=up]`);
       await listed(r1, "/");
-      await pull("flash", "C:\\dragged3");
-      await pull("logs", "C:\\dragged4");
+      await pull("flash", into);
+      await pull("b.cfg", into);
+      await pull("logs", into, "-Esc");
+      await pull("logs", into);
       process.exit(0);
     }
     if (json(await names(r1)) !== json(["boot.bin"]))
