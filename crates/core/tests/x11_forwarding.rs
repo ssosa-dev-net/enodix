@@ -682,22 +682,17 @@ async fn a_device_that_takes_nothing_keeps_no_place_after_its_session() {
     let honest = TestSshServer::start().await;
     let manager = support::manager();
     let mut held = Vec::new();
-    // Every place there is, over two sessions.
-    for shows_the_cookie in [false, true] {
+    // Every place there is, over two sessions. Each program is let in by the
+    // X server, whose answer the device then has no room for.
+    for session in 1..=2 {
         let (id, mut events, _) =
             connected(&manager, server.target(), X11Kind::Full, display.display()).await;
-        let cookie = if shows_the_cookie {
-            given(&server)
-        } else {
-            vec![7; 16]
-        };
-        held.push((all_programs(&server, &cookie).await, id));
-        if shows_the_cookie {
-            until("the X server to have let them in", || {
-                display.clients().len() > X11_CONNECTIONS_MAX
-            })
-            .await;
-        }
+        held.push(all_programs(&server, &given(&server)).await);
+        until("the X server to have let them in", || {
+            let clients = display.clients();
+            clients.iter().filter(|it| it.trusted.is_some()).count() > session * X11_CONNECTIONS_MAX
+        })
+        .await;
         manager.close(id).unwrap();
         while !matches!(next_state(&mut events).await, SessionState::Closed(_)) {}
     }

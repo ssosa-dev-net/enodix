@@ -64,6 +64,7 @@ pub(super) enum Problem {
     })]
     NotThere { at: String, why: String },
     #[error("the X server at {0} belongs to another user of this computer")]
+    #[cfg(unix)]
     NotOurs(String),
     #[error("the X server at {0} did not let the app in")]
     NotLetIn(String),
