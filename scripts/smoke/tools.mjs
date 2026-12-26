@@ -30,7 +30,7 @@ export async function networkTools({ evaluate, step }) {
     );
   // Each host has a tab of its own, and one is for no host: "".
   const tabOf = (id) => `.slot.view [data-view=tools][data-host="${id}"]`;
-  let tab = tabOf("Lab/tools-near.yaml");
+  let tab = tabOf("tools-near.yaml");
   const inTab = (selector) => `${tab} ${selector}`;
   const type = (name, value) =>
     evaluate(`(() => {
@@ -39,10 +39,12 @@ export async function networkTools({ evaluate, step }) {
       input.dispatchEvent(new Event("input", { bubbles: true }));
     })()`);
 
+  // At the top of the workspace: in a whole row the Lab folder is gone by
+  // now (`editInventory` deletes it).
   const host = async (name, extra = "") => {
-    const file = join(workspace, "Lab", `${name}.yaml`);
+    const file = join(workspace, `${name}.yaml`);
     writeFileSync(file, `name: ${name}\naddress: 127.0.0.1\n${extra}`);
-    const row = `nav [data-host="Lab/${name}.yaml"]`;
+    const row = `nav [data-host="${name}.yaml"]`;
     await until(`${name} in the tree`, () => exists(row));
     return { file, row };
   };
@@ -70,7 +72,7 @@ export async function networkTools({ evaluate, step }) {
 
   await showSideView(evaluate, "hosts");
   const near = await host("tools-near");
-  const far = await host("tools-far", "jump_host: Lab/tools-near.yaml\n");
+  const far = await host("tools-far", "jump_host: tools-near.yaml\n");
 
   step("Network tools: ping and traceroute from a host's menu");
   await fromMenu(near.row, "ping");
@@ -94,7 +96,7 @@ export async function networkTools({ evaluate, step }) {
 
   step("Network tools: a host behind a jump host warns and waits");
   await closeTabOf(evaluate, tab);
-  tab = tabOf("Lab/tools-far.yaml");
+  tab = tabOf("tools-far.yaml");
   await fromMenu(far.row, "ping");
   await until("the warning", () =>
     exists(inTab("[data-tool=ping] [data-probe-warning]")),

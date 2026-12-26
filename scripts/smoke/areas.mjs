@@ -12,6 +12,10 @@
 //           run of this area alone runs them first
 //   run     given what `pageTools` offers, and what earlier areas left there
 //
+// Pull requests run the groups side by side, `main` the whole row: there an
+// area meets what every area before it left. The Lab folder, say, is gone
+// after `editInventory`: an area's own hosts go at the top of the workspace.
+//
 // `npm run smoke:alone` runs each by itself, which is how a missing `needs`
 // shows; CI does so every night.
 
