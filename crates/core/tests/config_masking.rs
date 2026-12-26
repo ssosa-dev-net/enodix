@@ -1084,6 +1084,111 @@ fn no_planted_secret_of_routeros_is_left() {
 }
 
 #[test]
+fn no_planted_secret_of_check_point_gaia_is_left() {
+    leaves_no_planted_secret("gaia");
+}
+
+#[test]
+fn no_planted_secret_of_huawei_vrp_is_left() {
+    leaves_no_planted_secret("vrp");
+}
+
+#[test]
+fn no_planted_secret_of_arubaos_switch_is_left() {
+    leaves_no_planted_secret("procurve");
+}
+
+#[test]
+fn no_planted_secret_of_vyos_is_left() {
+    leaves_no_planted_secret("vyos");
+}
+
+#[test]
+fn no_planted_secret_of_cumulus_is_left() {
+    leaves_no_planted_secret("cumulus");
+}
+
+#[test]
+fn no_planted_secret_of_sonic_is_left() {
+    leaves_no_planted_secret("sonic");
+}
+
+/// What stands around the secret stays, in each new form (#160).
+#[test]
+fn forms_of_the_platforms_added_last_keep_what_is_around_the_secret() {
+    for (line, expected) in [
+        (
+            "snmp-agent community read cipher %^%#Pr0be;r{ x'%^%# acl 2000",
+            "snmp-agent community read cipher <masked> acl 2000",
+        ),
+        (
+            " ospf authentication-mode md5 1 cipher Pr0be",
+            " ospf authentication-mode md5 1 cipher <masked>",
+        ),
+        (
+            "add snmp usm user b security-level authPriv auth-pass-phrase Pr0be privacy-pass-phrase Pr0be privacy-protocol AES",
+            "add snmp usm user b security-level authPriv auth-pass-phrase <masked> privacy-pass-phrase <masked> privacy-protocol AES",
+        ),
+        (
+            "radius-server host 10.0.0.7 acct-port 1813 encrypted-key \"Pr0be=\" oobm",
+            "radius-server host 10.0.0.7 acct-port 1813 encrypted-key <masked> oobm",
+        ),
+        (
+            "set vpn ipsec authentication psk p1 secret 'Pr0be Psk'",
+            "set vpn ipsec authentication psk p1 secret <masked>",
+        ),
+        (
+            "nv set system snmp-server username b auth-sha Pr0be encrypt-aes Pr0be view v1",
+            "nv set system snmp-server username b auth-sha <masked> encrypt-aes <masked> view v1",
+        ),
+        (
+            "            \"passkey\": \"Pr0be \\\" x\", \"priority\": \"1\"",
+            "            \"passkey\": <masked>, \"priority\": \"1\"",
+        ),
+        (
+            "    \"SNMP_COMMUNITY\": {\n        \"Pr0be\": {\n            \"TYPE\": \"RO\"",
+            "    \"SNMP_COMMUNITY\": {\n        <masked>: {\n            \"TYPE\": \"RO\"",
+        ),
+        // A community may itself be a word that VRP puts before one.
+        (
+            "snmp-server community simple RO",
+            "snmp-server community <masked> RO",
+        ),
+    ] {
+        assert_eq!(mask_config(line, &MaskRules::default()).text, expected);
+    }
+}
+
+/// What the newer platforms print after a secret says nothing on the lines
+/// of others: the rest of a password in clear text goes, and is reported.
+#[test]
+fn words_of_the_platforms_added_last_let_nothing_stay_on_other_lines() {
+    for (line, expected) in [
+        (
+            "username snmpmon password My network Pr0be",
+            "username snmpmon password <masked>",
+        ),
+        (
+            "snmp-server user netmgr password my acl Pr0be",
+            "snmp-server user netmgr password <masked>",
+        ),
+        (
+            "snmp-server community public tag Pr0be",
+            "snmp-server community <masked>",
+        ),
+        (
+            "neighbor 10.0.0.1 password simple Pr0be",
+            "neighbor 10.0.0.1 password <masked>",
+        ),
+        (" wpa-psk my id Pr0be", " wpa-psk <masked>"),
+    ] {
+        let masked = mask_config(line, &MaskRules::default());
+        assert_eq!(masked.text, expected);
+        assert_eq!(masked.may_hold_secret, [1], "{line}");
+    }
+}
+
+#[test]
 fn lines_of_platforms_not_built_in_keep_what_is_no_secret() {
     for (line, expected) in [
         (
