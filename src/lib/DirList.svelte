@@ -81,6 +81,7 @@
       {/if}
       <input
         name="files-dir-path"
+        readonly={busy}
         bind:value={path}
         autocomplete="off"
         spellcheck="false"
@@ -136,7 +137,7 @@
                     ><Folder size={14} aria-hidden="true" />{entry.name}</button
                   >
                 {:else}
-                  <span class="plain">
+                  <span class="plain" title={entry.name}>
                     {#if entry.kind === "link"}
                       <Link size={14} aria-hidden="true" />
                     {:else}

@@ -82,18 +82,6 @@ mod support;
 
 /// What the `--banner` server sends before the login, with bare line ends
 /// as devices send it.
-/// What `dir` prints on the `--scp-only` device.
-const DIR_ANSWERS: [(&str, &str); 2] = [
-    (
-        "dir flash:",
-        "Directory of flash:/\r\n\r\n   11  drwx             4096   Nov 25 2026 19:02:11 +00:00  images\r\n   12  -rw-               21   Dec 25 2026 21:40:59 +00:00  crash.txt\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
-    ),
-    (
-        "dir flash:/images",
-        "Directory of flash:/images/\r\n\r\na line of a kind the app does not know\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
-    ),
-];
-
 const LOGIN_BANNER: &str = "AUTHORIZED ACCESS ONLY
 This is the test server's login banner.
 ";
@@ -107,6 +95,18 @@ fn usage() -> ! {
     );
     std::process::exit(2);
 }
+
+/// What `dir` prints on the `--scp-only` device.
+const DIR_ANSWERS: [(&str, &str); 2] = [
+    (
+        "dir flash:",
+        "Directory of flash:/\r\n\r\n   11  drwx             4096   Nov 25 2026 19:02:11 +00:00  images\r\n   12  -rw-               21   Dec 25 2026 21:40:59 +00:00  crash.txt\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+    (
+        "dir flash:/images",
+        "Directory of flash:/images/\r\n\r\na line of a kind the app does not know\r\n\r\n7897796608 bytes total (6785331200 bytes free)\r\n",
+    ),
+];
 
 #[tokio::main]
 async fn main() {

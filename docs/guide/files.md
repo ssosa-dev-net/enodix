@@ -246,8 +246,9 @@ hidden files included, each with its size, time and permissions.
   ("16 MiB free of 64 MiB"), read again after each listing and each transfer.
   Only a device that offers OpenSSH's `statvfs` extension can say it; any
   other (a switch with SFTP that has no such extension) shows "Free space:
-  the device does not say". The app runs no command on a device to find
-  out, and never guesses.
+  the device does not say". The app runs no command of its own accord to find
+  out, and never guesses. On Cisco IOS and IOS-XE over SCP, **List files**
+  (below) shows the free space that `dir` prints.
 - An upload of a new file larger than the free space shown is not started:
   the row says how much is free and how large the file is, that nothing was
   written, and offers **Try anyway**. Leave the row as it is to cancel. A
@@ -320,13 +321,14 @@ file's row fetches it into the local folder of the form.
 - **Nothing is changed on the device.** The list has no delete or rename: type
   those in a terminal, where the device asks its own question.
 - **Never half read.** `dir` prints differently on some models and releases.
-  If any line of the answer is not one the app knows, or its end is missing,
-  the tab shows the device's own text instead of a list.
+  If any line of the answer is not one the app knows, its end is missing, or
+  it is longer than the app reads (256 KiB), the tab shows the device's own text instead of a list.
 - **Other file systems** are listed by their name: `nvram:`, `flash-2:` or
   `flash2:` for a stack member, `stby-bootflash:` for a standby supervisor.
 - The folder goes into the command only if it begins with a file system of
   the device and holds letters, digits and `/ . _ - + @ ~ ,`. A folder with
-  a space in its name cannot be opened.
+  a space in its name cannot be opened. A name that stands for another
+  machine (`tftp:`, `ftp:`, `scp:` and the like) is refused.
 - An account that may not run `dir` gets the device's refusal, shown in its
   own words.
 
@@ -1093,8 +1095,10 @@ Which device platforms and versions this was tried on is in the
   four digits set the whole mode.
 - **Free space is shown only where SFTP's `statvfs` extension answers.**
   Over SCP, on a device whose SFTP server lacks the extension (IOS-XE and
-  Junos were not tried; an SCP-only device cannot be asked at all) the tab
-  says the device does not say, and nothing checks an upload against it.
+  Junos were not tried) the tab says the device does not say, and nothing
+  checks an upload against it. On an SCP-only Cisco IOS or IOS-XE device,
+  **List files** shows what `dir` says is free, but no upload is checked
+  against that either.
   It is the figure for the folder shown, not the whole device: flash and
   bootflash are separate file systems. The check before an upload is only
   for a new file; a file that replaces another has its own check for the

@@ -295,6 +295,9 @@ struct Slot {
     check: UploadCheck,
     /// Its folders can be read with `dir` (#689).
     dir: bool,
+    /// The browser is closed, though its slot may live on for a cancelled
+    /// transfer: a listing going on ends.
+    gone: tokio::sync::watch::Sender<bool>,
     /// Its transfers give the finished file its source's modification time
     /// (#167). On as it starts.
     keep_times: Arc<AtomicBool>,
@@ -926,6 +929,7 @@ impl FileBrowsers {
                 asking,
                 check: settings.check,
                 dir: has_dir(settings.platform),
+                gone: tokio::sync::watch::channel(false).0,
                 keep_times: Arc::new(AtomicBool::new(true)),
                 keep_times_scp: Arc::new(AtomicBool::new(false)),
                 owner: None,
@@ -1694,21 +1698,28 @@ impl FileBrowsers {
         path: &str,
     ) -> Result<DirAnswer, BrowseError> {
         let (_, link) = self.link(id)?;
-        let dir = self.slots().get(&id).is_some_and(|slot| slot.dir);
-        if link.protocol() != Protocol::Scp || !dir {
+        let gone = self
+            .slots()
+            .get(&id)
+            .filter(|slot| slot.dir)
+            .map(|slot| slot.gone.subscribe());
+        let (Protocol::Scp, Some(mut gone)) = (link.protocol(), gone) else {
             return Err(FileError::TransferOnly {
                 action: "list a folder".into(),
             }
             .into());
-        }
+        };
         let command = dir_listing::command(path).map_err(|reason| bad_name(&reason))?;
         let refused = |reason: String| BrowseError::NotListed {
             folder: path.trim().to_owned(),
             reason,
         };
-        let output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET)
-            .await
-            .map_err(refused)?;
+        // A closed tab takes its login with it: no line of the device is held
+        // for a list that nobody sees.
+        let output = tokio::select! {
+            output = run_over(&link, &command, DIR_LIMIT, DIR_QUIET) => output.map_err(refused)?,
+            _ = gone.wait_for(|gone| *gone) => return Err(BrowseError::NotConnected),
+        };
         if let Some(line) = dir_listing::refusal(&output.text) {
             return Err(refused(device_text(line, 300, false)));
         }
@@ -1720,7 +1731,12 @@ impl FileBrowsers {
         let ignored = built_in_platform("ios")
             .and_then(|platform| platform.ignored_lines)
             .and_then(|pattern| regex::Regex::new(pattern).ok());
-        Ok(match dir_listing::parse(&output.text, ignored.as_ref()) {
+        let read = if output.cut {
+            Err("it is longer than the app reads".into())
+        } else {
+            dir_listing::parse(&output.text, ignored.as_ref())
+        };
+        Ok(match read {
             Ok(listing) => DirAnswer::Listed { listing },
             Err(reason) => DirAnswer::Unread {
                 reason,
@@ -1787,6 +1803,7 @@ impl FileBrowsers {
 fn take(slots: &mut HashMap<BrowserId, Slot>, id: BrowserId) -> Option<Slot> {
     let slot = slots.remove(&id)?;
     slot.typed.let_go();
+    slot.gone.send_replace(true);
     Some(slot)
 }
 
@@ -2395,8 +2412,10 @@ async fn listing(sftp: &Sftp, path: &str) -> Result<Listing, FileError> {
 /// character among them, and no more than [`DIR_TEXT_MAX`].
 fn plain_text(text: &str) -> String {
     let shown = |c: &char| *c == '\n' || !(c.is_control() || crate::platform::invisible(*c));
-    let mut kept: String = text.chars().filter(shown).take(DIR_TEXT_MAX).collect();
-    if text.chars().filter(shown).nth(DIR_TEXT_MAX).is_some() {
+    let text = text.replace('\t', " ");
+    let mut chars = text.chars().filter(shown);
+    let mut kept: String = chars.by_ref().take(DIR_TEXT_MAX).collect();
+    if chars.next().is_some() {
         kept.push('…');
     }
     kept

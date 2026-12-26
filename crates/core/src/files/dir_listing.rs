@@ -76,12 +76,15 @@ static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(\d+) bytes total \((\d+) bytes free\)\s*$").expect("a pattern")
 });
 
-/// `(43642880 bytes free)` on IOS, `43642880 bytes free` on a line of its
-/// own on NX-OS.
-static FREE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)\(([0-9]+) bytes free\)|^[ \t]*([0-9]+) bytes free[ \t\r]*$")
-        .expect("a pattern")
-});
+/// `43642880 bytes free`, as NX-OS says it, on a line of its own.
+static FREE_ALONE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(\d+) bytes free\s*$").expect("a pattern"));
+
+/// File systems that are other machines, or a serial line: IOS names them as
+/// it names its own.
+const ELSEWHERE: [&str; 9] = [
+    "ftp", "http", "https", "rcp", "scp", "sftp", "tftp", "xmodem", "ymodem",
+];
 
 /// The longest path `dir` is asked about.
 const PATH_MAX: usize = 512;
@@ -104,8 +107,12 @@ pub(super) fn command(path: &str) -> Result<String, String> {
     if !named {
         return refused("it must begin with a file system, like flash: or bootflash:");
     }
-    // `tftp://192.0.2.1/x`: the device would log in elsewhere.
-    if rest.starts_with("//") {
+    // `tftp://192.0.2.1/x`: the device might ask another machine.
+    if rest.starts_with("//")
+        || ELSEWHERE
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(system))
+    {
         return refused("only the device's own file systems are");
     }
     let plain = |c: char| {
@@ -159,7 +166,10 @@ pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String
             let named = header[1].to_owned();
             // `dir` of a file names the file here, with no `/` at the end.
             if !(named.ends_with('/') || named.ends_with(':')) {
-                return Err(format!("{} is not a folder", shown(&named)));
+                return Err(format!(
+                    "it does not say that {} is a folder",
+                    shown(&named)
+                ));
             }
             command(&named).map_err(|_| odd())?;
             folder = Some(named);
@@ -218,22 +228,37 @@ pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String
 
 /// The free bytes of the file system in what `dir` printed, on IOS
 /// (`... bytes total (N bytes free)`) and on NX-OS (`N bytes free`), or why
-/// they cannot be told. Read whatever the rest of the answer holds, and
-/// only when exactly one place says it.
+/// they cannot be told. Read whatever the rest of the answer holds, only
+/// from a whole line (a file may be named `x (9 bytes free)`), and only when
+/// exactly one says it.
 // A file job's check of the space asks it (#686).
 #[allow(dead_code)]
 pub(crate) fn free_bytes(answer: &str) -> Result<u64, String> {
-    let mut found = FREE.captures_iter(answer);
-    let Some(first) = found.next() else {
+    let mut found = answer.lines().filter_map(|line| {
+        TOTAL
+            .captures(line)
+            .map(|said| (said.get(2), said.get(1)))
+            .or_else(|| FREE_ALONE.captures(line).map(|said| (said.get(1), None)))
+    });
+    let Some((free, total)) = found.next() else {
         return Err("the device's answer does not say how many bytes are free".into());
     };
     if found.next().is_some() {
         return Err("the device's answer says more than once how many bytes are free".into());
     }
-    let digits = first.get(1).or_else(|| first.get(2));
-    digits
-        .and_then(|digits| digits.as_str().parse().ok())
-        .ok_or_else(|| "the free bytes in the device's answer are too large a number".into())
+    let number = |digits: regex::Match<'_>| {
+        digits
+            .as_str()
+            .parse::<u64>()
+            .map_err(|_| "the space in the device's answer is too large a number".to_owned())
+    };
+    let free = free.map(number).transpose()?.unwrap_or_default();
+    match total.map(number).transpose()? {
+        Some(total) if free > total => {
+            Err("the device's answer says that more bytes are free than there are".into())
+        }
+        _ => Ok(free),
+    }
 }
 
 /// Whether `name` can be one name in a folder: a device's words go into the
@@ -359,7 +384,7 @@ mod tests {
     #[test]
     fn a_file_is_not_taken_for_a_folder_that_holds_it() {
         let file = "Directory of flash:/vlan.dat\n\n  573  -rwx        2072  Mar 11 1993 21:14:05 +00:00  vlan.dat\n\n32514048 bytes total (20883968 bytes free)\n";
-        assert!(parse(file, None).unwrap_err().contains("not a folder"));
+        assert!(parse(file, None).unwrap_err().contains("not say that"));
     }
 
     #[test]
@@ -413,6 +438,9 @@ mod tests {
             "flash:'x'",
             "flash:é",
             "tftp://192.0.2.1/x",
+            "flash://x",
+            "TFTP:/192.0.2.1/x",
+            "ftp:",
             "a b:",
         ] {
             assert!(command(path).is_err(), "{path:?}");
@@ -426,7 +454,14 @@ mod tests {
         let nxos = "       4096    Dec 01 10:11:12 2026  .rpmstore/\n\nUsage for bootflash://sup-local\n 5038055424 bytes used\r\n48639610880 bytes free\r\n53677666304 bytes total\r\n";
         assert_eq!(free_bytes(nxos), Ok(48_639_610_880));
         // Entries that nobody can read do not matter.
-        assert_eq!(free_bytes("???\n1 bytes total (5 bytes free)"), Ok(5));
+        assert_eq!(free_bytes("???\n9 bytes total (5 bytes free)"), Ok(5));
+        // A name is not the device's word.
+        let name = "   12  -rw-   1   Dec 25 2026 21:40:59 +00:00  x (99 bytes free)";
+        assert!(free_bytes(name).is_err());
+        assert_eq!(free_bytes(&format!("{name}\r\n{C2960}")), Ok(20_883_968));
+        assert!(free_bytes("5 bytes total (9 bytes free)")
+            .unwrap_err()
+            .contains("than there are"));
         for none in [
             "",
             "12 bytes free of dust",
@@ -438,7 +473,7 @@ mod tests {
         }
         let two = format!("{C2960}{C2960}");
         assert!(free_bytes(&two).unwrap_err().contains("more than once"));
-        assert!(free_bytes("(99999999999999999999999 bytes free)")
+        assert!(free_bytes("99999999999999999999999 bytes free")
             .unwrap_err()
             .contains("too large"));
     }
