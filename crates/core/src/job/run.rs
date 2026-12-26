@@ -1412,7 +1412,9 @@ impl HostRunner {
         self.end_echo();
         // What it told of before stays, beside why it did not now. The
         // reason is the host's either way.
-        if let (Some(keep), HostState::Failed { reason }) = (&self.neighbours, &state) {
+        if let (Some(keep), HostState::Failed { reason } | HostState::NotTried { reason }) =
+            (&self.neighbours, &state)
+        {
             let _ = keep.keep(&host.id, Outcome::Failed(reason.clone())).await;
         }
         self.state(state.clone());

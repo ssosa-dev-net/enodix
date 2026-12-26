@@ -401,15 +401,17 @@ impl Net {
     }
 
     fn refresh(&self) -> Option<JobPlan> {
-        self.refresh_with(&Approvals::in_memory())
+        self.refresh_older_than(0)
     }
 
-    fn refresh_with(&self, approvals: &Approvals) -> Option<JobPlan> {
+    /// The refresh of what was searched more than so many hours ago.
+    fn refresh_older_than(&self, hours: u64) -> Option<JobPlan> {
         job::plan_refresh(
             &self.lab.workspace,
             &Profiles::new(&self.lab.store, &self.lab.workspace),
             &self.store.searched(&self.lab.id()).unwrap(),
-            approvals,
+            std::time::Duration::from_secs(hours * 3600),
+            &Approvals::in_memory(),
         )
         .unwrap()
         .map(|(_, plan)| plan)
@@ -710,6 +712,7 @@ async fn the_refresh_asks_only_what_was_searched_by_hand_and_only_the_same_way()
     assert!(net.refresh().is_none(), "not by hand");
 
     net.search().await;
+    assert!(net.refresh_older_than(1).is_none(), "it was just asked");
     let plan = net.refresh().expect("it is asked again");
     assert_eq!(plan.hosts.len(), 1);
     let ran = run(&support::manager(), plan, net.options(false), WAIT * 3).await;

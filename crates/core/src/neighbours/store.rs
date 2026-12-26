@@ -7,12 +7,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
 use super::Neighbour;
 use crate::private;
 use crate::workspace::{HostId, HostMove};
 
+/// The folder of the app's store, in its local folder.
+pub const FOLDER: &str = "neighbours";
 /// The version of the files' format.
 const FORMAT: u32 = 1;
 
@@ -65,6 +68,19 @@ pub struct SearchedHost {
     /// only the same way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) by_hand: Option<String>,
+}
+
+impl SearchedHost {
+    /// When it was last searched, whatever came of it.
+    pub fn last_searched(&self) -> Option<DateTime<Local>> {
+        let answered = self.answered.iter().map(|answered| &answered.at);
+        let failed = self.failed.iter().map(|failed| &failed.at);
+        answered
+            .chain(failed)
+            .filter_map(|at| DateTime::parse_from_rfc3339(at).ok())
+            .map(|at| at.with_timezone(&Local))
+            .max()
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -191,7 +207,7 @@ impl NeighbourStore {
         host: &HostId,
         outcome: Outcome,
     ) -> Result<(), NeighbourError> {
-        let at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let at = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
         self.change(workspace, |hosts| {
             let kept = hosts.entry(host.clone()).or_default();
             match outcome {

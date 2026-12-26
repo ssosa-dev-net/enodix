@@ -29,11 +29,11 @@ use enodix_core::enrich::{self, EnrichPreview, EnrichReport};
 use enodix_core::highlight::{HighlightRule, Highlighter, ListedRule, Span};
 use enodix_core::history::{self, LeftHistory};
 use enodix_core::import::csv::ImportSetting;
-use enodix_core::job::results::RunStore;
+use enodix_core::job::results::{RunRecorder, RunStore};
 use enodix_core::job::{
-    self, GuardAnswer, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget, KeptPlan,
-    KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
-    LoginBackupOutcome, NewLiveJob, PlanId, RunningJobs,
+    self, GuardAnswer, Job, JobEvent, JobOptions, JobPlan, JobSettings, JobStep, JobTarget,
+    KeptPlan, KeptPlans, LiveJob, LiveJobs, LoginBackup, LoginBackupDecision, LoginBackupGate,
+    LoginBackupOutcome, NeighbourSearch, NewLiveJob, PlanId, RunningJobs,
 };
 use enodix_core::known_hosts::KnownHosts;
 use enodix_core::layout::{
@@ -112,6 +112,7 @@ mod jumps;
 mod kept_layouts;
 mod layouts;
 mod logs;
+mod neighbours;
 mod page_watch;
 mod pages;
 mod paste_wait;
@@ -1376,6 +1377,7 @@ fn relocate<T>(
     if let Err(error) = shell.places.carry_hosts(workspace, &carried) {
         eprintln!("cannot carry where the moved hosts' logins went: {error}");
     }
+    neighbours::follow_moves(app, workspace, &moved.hosts);
     let records = app.state::<SessionRecords>();
     let carried = history::carry(
         workspace,
@@ -3667,8 +3669,7 @@ async fn job_start(
     plans: State<'_, JobPlans>,
     runs: State<'_, Runs>,
     configs: State<'_, Configs>,
-    jobs: State<'_, RunningJobs>,
-    live: State<'_, Arc<Live>>,
+    neighbours: State<'_, neighbours::Neighbours>,
     python: State<'_, Arc<python::PythonSetup>>,
     agent: State<'_, AgentRequests>,
     plan: PlanId,
@@ -3726,6 +3727,10 @@ async fn job_start(
     let mut options = JobOptions {
         parallel: parallel.unwrap_or(planned.plan.default_parallel),
         configs: Some(configs.0.clone()),
+        neighbours: Some(NeighbourSearch {
+            store: neighbours.0.clone(),
+            by_hand: true,
+        }),
         script,
         approvals: shell.approvals.clone(),
         // The lines the pre-flight showed: a plan that sends others is
@@ -3747,15 +3752,39 @@ async fn job_start(
     for host in &mut started.hosts {
         host.lines.clear();
     }
-    let mut job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
+    let job = job::start(&manager, planned.plan, options).map_err(|e| e.to_string())?;
     // Started: the plan is used up (a refused start keeps it).
     plans.forget(plan);
     drop(plans);
     let plan = started;
+    Ok(follow_job(
+        &app,
+        job,
+        recorder,
+        root,
+        planned.target,
+        plan,
+        label,
+    ))
+}
+
+/// Follows `job`, which just started, to its end: keeps its run with
+/// `recorder` and tells the windows. `plan` is what it was started from, its
+/// hosts' lines left out.
+fn follow_job(
+    app: &AppHandle,
+    mut job: Job,
+    recorder: RunRecorder,
+    root: String,
+    target: JobTarget,
+    plan: JobPlan,
+    label: String,
+) -> StartedJob {
     // Running until its end is kept; closing the app ends it (#124).
-    let mut recorder = jobs.follow(job.canceller(), recorder);
+    let mut recorder = app.state::<RunningJobs>().follow(job.canceller(), recorder);
     let id = recorder.id();
     let run = recorder.run().to_string();
+    let live = Arc::clone(&app.state::<Arc<Live>>());
     let record = live
         .lock()
         .start(NewLiveJob {
@@ -3763,12 +3792,12 @@ async fn job_start(
             workspace: root,
             run: run.clone(),
             label,
-            target: planned.target,
+            target,
             plan,
         })
         .clone();
     let _ = app.emit(JOB_STARTED_EVENT, &record);
-    let live = Arc::clone(&live);
+    let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut unkept = false;
         // The job keeps running whether or not a window listens.
@@ -3788,7 +3817,7 @@ async fn job_start(
         drop(recorder);
         delete_old_runs(&app);
     });
-    Ok(StartedJob { id, run })
+    StartedJob { id, run }
 }
 
 /// Cancels the running job `id`: its sessions close, unfinished hosts end
@@ -7174,6 +7203,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // of them, once (#94).
             app.manage(RunsCleaned(Mutex::new(runs.clean_secret_answers_once())));
             app.manage(Runs(runs));
+            app.manage(neighbours::Neighbours::in_folder(&local_folder));
             // Config backups likewise.
             // What the user approved of what a workspace sends out of
             // sight (#89): per user, never in a workspace.
@@ -7281,6 +7311,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 },
             )));
             schedules::check_at_start(app.handle().clone());
+            neighbours::refresh_in_time(app.handle().clone());
             app.manage(python::PythonSetup::new(
                 folders.clone(),
                 program_folder.clone(),
@@ -7458,6 +7489,10 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             data_notices,
             runs_cleaned,
             enrich_preview,
+            neighbours::neighbours_list,
+            neighbours::neighbours_clear,
+            neighbours::neighbours_add_plan,
+            neighbours::neighbours_add,
             workspace_current,
             window_detach_run,
             window_detach_configs,

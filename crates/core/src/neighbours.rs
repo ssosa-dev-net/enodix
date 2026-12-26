@@ -38,7 +38,7 @@ pub use compare::{Device, Evidence, Likely, Link, ListedHost, NeighbourList, Sta
 pub(crate) use read::answers;
 pub use read::read;
 pub(crate) use store::Outcome;
-pub use store::{Answered, FailedSearch, NeighbourError, NeighbourStore, SearchedHost};
+pub use store::{Answered, FailedSearch, NeighbourError, NeighbourStore, SearchedHost, FOLDER};
 
 /// What a step of this kind is called, for the user.
 pub const NEIGHBOURS_TITLE: &str = "Find neighbours";

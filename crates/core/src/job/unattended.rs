@@ -29,6 +29,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::time::Duration;
+
+use chrono::Utc;
 
 use crate::approvals::Approvals;
 use crate::configs::GitOutcome;
@@ -606,16 +609,25 @@ impl PlannedHost {
 /// each only if it is reached, logged in to and asked as it was then. A
 /// workspace that somebody else changed since can so not send a login to
 /// another place. Production hosts are left out, and hosts whose platform
-/// definition is not approved. `None`: no host is left to ask.
+/// definition is not approved. A host is due if it was last searched
+/// that long ago. `None`: no host is left to ask.
 pub fn plan_refresh(
     workspace: &Workspace,
     profiles: &Profiles<'_>,
     searched: &BTreeMap<HostId, SearchedHost>,
+    older_than: Duration,
     approvals: &Approvals,
 ) -> Result<Option<(JobTarget, JobPlan)>, PlanError> {
+    let before = Utc::now() - older_than;
     let ids: Vec<HostId> = searched
         .iter()
-        .filter(|(id, searched)| searched.by_hand.is_some() && workspace.host(id).is_some())
+        .filter(|(_, searched)| searched.by_hand.is_some())
+        .filter(|(_, searched)| {
+            searched
+                .last_searched()
+                .is_none_or(|at| at.with_timezone(&Utc) <= before)
+        })
+        .filter(|(id, _)| workspace.host(id).is_some())
         .map(|(id, _)| id.clone())
         .collect();
     if ids.is_empty() {
