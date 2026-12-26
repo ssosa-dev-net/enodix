@@ -110,7 +110,7 @@ pub use local::{
     CLI_VARIABLE, WORKSPACE_VARIABLE,
 };
 pub(crate) use local::{own_name, read_own_shells};
-pub(crate) use login_answer::LoginHeard;
+pub(crate) use login_answer::{asks_to_log_in, LoginHeard};
 pub use login_answer::{
     LoginAnswered, LoginAnswers, LoginPatterns, DEFAULT_PASSWORD_PROMPT, DEFAULT_PROMPT,
     DEFAULT_USERNAME_PROMPT, MAX_OUTPUT as LOGIN_ANSWER_MAX_OUTPUT,

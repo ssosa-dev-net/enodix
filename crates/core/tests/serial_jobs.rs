@@ -374,7 +374,7 @@ async fn a_refused_console_login_fails_the_host_without_a_logout() {
     let ran = run(&serial_manager(&ports), plan, options, WITHIN).await;
     let reason = ran.failure("sw1.yaml");
     assert!(
-        reason.contains("no prompt after logging in") && reason.contains("Username:"),
+        reason.contains("the device refused the login") && reason.contains("Username:"),
         "{reason}"
     );
     assert_eq!(console.logins().len(), 1, "the wrong password went once");
