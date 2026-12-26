@@ -578,6 +578,10 @@ already there and the same plan before a folder.
 PCManFM gives a drag up when it passes over PCManFM's own side pane: come
 into its window from another side, or hide the pane.
 
+Names are dragged from the listing of a device with SFTP. The list that a
+Cisco device gives through `dir`, where there is only SCP, has a button to
+fetch a file instead.
+
 GNOME's file manager has no way to tell another program where files were
 dropped, and it reads what is dragged while the pointer only passes over it,
 which would start a download nobody asked for.
