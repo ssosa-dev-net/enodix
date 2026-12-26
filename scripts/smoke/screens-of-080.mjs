@@ -28,6 +28,7 @@ import {
   clickButton,
   closePreferences,
   closeTabOf,
+  connections,
   fail,
   menuEntries,
   mouseClick,
@@ -887,6 +888,9 @@ export async function screensOf080({
   rmSync(x11File, { force: true });
   const x11Host = await labHost("x11-r1", "x11_forwarding: full\n");
   const x11Marker = shown("[data-x11-forwarded=full]");
+  // The app looks for an X server there, also while none listens.
+  const X11_PORT = 6000;
+  connections.allow(X11_PORT);
   await doubleClick(x11Host.row);
   await connected();
   await until("why X11 is not forwarded", async () =>
@@ -902,7 +906,7 @@ export async function screensOf080({
   });
   await new Promise((resolve, reject) => {
     xServer.once("error", reject);
-    xServer.listen(6000, "127.0.0.1", resolve);
+    xServer.listen(X11_PORT, "127.0.0.1", resolve);
   });
   try {
     await doubleClick(x11Host.row);
