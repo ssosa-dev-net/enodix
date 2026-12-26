@@ -143,7 +143,7 @@ fn a_folder_still_being_listed_keeps_no_program_waiting() {
     let tab = Tab::on(remote.path());
     tab.server
         .sftp_quirks()
-        .answer_late("top", Duration::from_secs(3));
+        .list_late("top", Duration::from_secs(3));
     let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
 
     // Its name alone: it did not wait for the rest.
@@ -206,7 +206,7 @@ fn a_program_that_answered_the_drop_may_wait() {
     let tab = Tab::on(remote.path());
     tab.server
         .sftp_quirks()
-        .answer_late("top", Duration::from_secs(3));
+        .list_late("top", Duration::from_secs(3));
     let (handing, _news) = tab.drag(Dragged::Folder { name: "top".into() });
     handing.dropped(Duration::from_secs(1));
     let waiting = std::thread::spawn({
@@ -249,7 +249,7 @@ fn a_folder_still_being_listed_can_be_cancelled() {
     let tab = Tab::on(remote.path());
     tab.server
         .sftp_quirks()
-        .answer_late("top", Duration::from_secs(60));
+        .list_late("top", Duration::from_secs(60));
     let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
     handing.dropped(PATIENCE);
     let waiting = std::thread::spawn({
