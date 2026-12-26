@@ -51,6 +51,7 @@ commands.allow = [
     "files_fetch",
     "files_folder_summary",
     "files_list",
+    "files_list_by_command",
     "files_list_local",
     "files_local_roots",
     "files_make_folder",

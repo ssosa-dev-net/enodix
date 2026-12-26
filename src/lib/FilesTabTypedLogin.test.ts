@@ -268,6 +268,7 @@ test("over SCP a login refused to a transfer brings the form back", async () => 
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
     kept: true,
   });
   await lost(false);
@@ -311,6 +312,7 @@ async function scpBesideALockedVault() {
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
     kept: true,
   });
 }
