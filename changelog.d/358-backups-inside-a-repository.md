@@ -6,3 +6,6 @@ Changed
   once before the first commit. A schedule or `enodix-cli` refuses such a
   folder until you allowed it in the app. Nothing is committed while that
   repository is in the middle of a merge or a rebase, or on no branch [358].
+- A **Config git store** that is a submodule asks once too, also one you use
+  already: until you allow it in Preferences, nothing is committed there and
+  each run says so [358].

@@ -203,9 +203,9 @@ always, but nothing is written into the folder, and each run says why.
 
 - Your yes is for that folder in that repository, on this computer. Another
   folder, or a folder that another repository holds by then, asks again. A
-  workspace can neither choose the folder nor say yes for you. If somebody who
-  shares the outer repository turns the folder into a submodule, that asks
-  again too.
+  workspace can neither choose the folder nor say yes for you. A submodule
+  asks as well, so that nobody who shares the outer repository can put one in
+  the place of a folder you allowed.
 - A scheduled backup and `enodix-cli` cannot ask. They refuse until you allowed
   the folder in the app.
 - To take it back, use **Approvals on this computer** in Preferences. What is

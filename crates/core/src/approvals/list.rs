@@ -660,10 +660,15 @@ fn log_folder(key: &LogFolderKey, names: &ApprovalNames) -> Told {
 }
 
 fn git_folder(key: &GitFolderKey) -> Told {
+    let into = if key.folder == key.repository {
+        "this folder, a submodule of another git repository, are committed there"
+    } else {
+        "this folder are committed into the git repository around it"
+    };
     Told {
-        allows: "Config backups written to this folder are committed into the git repository \
-                 around it, and go wherever that repository is pushed."
-            .into(),
+        allows: format!(
+            "Config backups written to {into}, and go wherever that repository is pushed."
+        ),
         covers: vec![
             covered("Folder", &key.folder),
             covered("Repository", &key.repository),

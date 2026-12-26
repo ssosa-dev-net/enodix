@@ -74,9 +74,9 @@
   <div class="question" role="alert" data-outer-repository="asking">
     <p>
       {#if asked.repository === asked.folder}
-        This folder is now a submodule: a git repository of its own, not the one
-        you allowed. Whoever changed the repository around it chose where it is
-        pushed.
+        This folder is a submodule: a git repository of its own, listed in the
+        one around it. Where it is pushed was chosen there, perhaps by somebody
+        else.
       {:else}
         This folder is inside another git repository,
         <code>{asked.repository}</code>.

@@ -219,9 +219,10 @@ fn a_yes_counts_only_for_the_repository_that_was_shown() {
 }
 
 /// Whoever writes to the repository around an allowed folder can make that
-/// folder a submodule, a repository of their choice: it is asked about.
+/// folder a submodule, a repository of their choice: it is asked about,
+/// also once they took it out of their repository again.
 #[test]
-fn an_allowed_folder_that_became_a_submodule_asks_again() {
+fn a_submodule_is_asked_about_whatever_was_allowed_before() {
     if !git_installed() {
         return;
     }
@@ -235,10 +236,6 @@ fn an_allowed_folder_that_became_a_submodule_asks_again() {
         git(&repo, &["-c", allow, "submodule", "add", "-q", from, path]);
         git(&repo, &["commit", "-q", "-m", "a submodule"]);
     };
-    // One that was never allowed as something else is the user's choice.
-    add("own");
-    assert_eq!(store.outer_repository(&repo.join("own")), Ok(None));
-
     allow(&store, &folder);
     fs::remove_dir_all(&folder).unwrap();
     add("netops/configs");
@@ -257,6 +254,14 @@ fn an_allowed_folder_that_became_a_submodule_asks_again() {
     git(&folder, &["checkout", "-q", "-"]);
     git(&folder, &["config", "commit.gpgsign", "false"]);
     committed(back_up_r1(&store));
+
+    // Git no longer says that it is one; without the yes it still asks.
+    git(&repo, &["rm", "-q", "--cached", "netops/configs"]);
+    let around = ["rev-parse", "--show-superproject-working-tree"];
+    assert_eq!(git(&folder, &around).trim(), "");
+    let fresh = ConfigStore::new(temp.path().join("configs"));
+    fresh.set_git_repository(Some(folder.clone()));
+    assert!(failed(back_up_r1(&fresh)).contains("submodule"));
 }
 
 /// The user works in that repository: what they changed and staged, inside
@@ -345,12 +350,16 @@ fn a_busy_or_detached_outer_repository_is_left_alone() {
     committed(back_up_r1(&store));
 
     // What is prepared but not committed keeps its message.
-    git(&repo, &["merge", "-q", "--squash", "-Xours", "side"]);
+    git(&repo, &["merge", "-q", "--squash", "-Xtheirs", "side"]);
     let prepared = repo.join(".git").join("SQUASH_MSG");
     let message = fs::read_to_string(&prepared).unwrap();
     left_alone("commit prepared");
     assert_eq!(fs::read_to_string(&prepared).unwrap(), message);
-    fs::remove_file(&prepared).unwrap();
+    // Given up, with only the message left: nothing is waiting any more.
+    git(&repo, &["restore", "--staged", "--worktree", "."]);
+    assert!(prepared.exists());
+    kept(&store, "r1", "hostname r1\nntp server 10.0.0.2\n");
+    committed(back_up_r1(&store));
 
     // A conflict elsewhere in the repository.
     fs::write(repo.join("notes.txt"), "stashed\n").unwrap();

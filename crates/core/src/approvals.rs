@@ -246,7 +246,8 @@ pub struct ApprovedBreakSequence {
 pub struct GitFolderKey {
     /// The folder the backups' files are written to.
     pub folder: String,
-    /// The top folder of the repository they are committed to.
+    /// The top folder of the repository they are committed to: `folder`
+    /// itself, when that is a submodule.
     pub repository: String,
 }
 
@@ -546,14 +547,6 @@ impl Approvals {
     /// repository around it.
     pub fn git_folder_approved(&self, key: &GitFolderKey) -> bool {
         self.kept().git_folders.contains(key)
-    }
-
-    /// Whether `folder` was approved for some repository.
-    pub(crate) fn git_folder_known(&self, folder: &str) -> bool {
-        self.kept()
-            .git_folders
-            .iter()
-            .any(|key| key.folder == folder)
     }
 
     /// Approves commits from `key`'s folder into its repository from now on.
