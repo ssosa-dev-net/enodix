@@ -273,7 +273,8 @@ it, and the terminals in tabs and split panes.
   again shows the open tab. Its toolbar holds Upload, Upload folder,
   Synchronise… (a dialog over the tab that compares a local folder with the
   folder shown), Download and Local pane (a folder of this computer beside
-  the device's listing, to upload from and download into). Edit on a file
+  the device's listing, to upload from and download into). A name can be
+  dragged from the listing to the desktop or a folder's window. Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
   source's modification time. [Files on a device](files.md) covers all of it: what

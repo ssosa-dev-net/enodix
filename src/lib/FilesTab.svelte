@@ -1287,10 +1287,16 @@
   // ---- Files dragged out of the window ----
 
   /** A press on the name of `entry`: a drag once the pointer pulls. */
-  function pressName(event: PointerEvent, entry: RemoteEntry) {
+  function pressName(event: MouseEvent, entry: RemoteEntry) {
     if (event.button !== 0) return;
     pulled = false;
     if (!canPull(entry)) return;
+    // No text is selected from here: the page sees no release after a drag, so
+    // it would go on selecting, and the next press on what is selected would
+    // drag that text instead.
+    event.preventDefault();
+    // What the press would have done besides.
+    (event.target as Element).closest("button")?.focus();
     onPull(event, () => {
       if (!canPull(entry)) return;
       pulled = true;
@@ -2032,7 +2038,7 @@
                     class="name"
                     class:pulls={dragsOut &&
                       (entry.kind === "file" || entry.kind === "folder")}
-                    onpointerdown={(event) => pressName(event, entry)}
+                    onmousedown={(event) => pressName(event, entry)}
                   >
                     {#if entry.kind === "folder" || entry.kind === "link"}
                       <button

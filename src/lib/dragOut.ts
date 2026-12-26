@@ -57,16 +57,16 @@ export function dragOut(
 /** How far the pointer moves, with the button down, before a press is a drag. */
 const PULL_THRESHOLD = 6;
 
-/** Runs `pulled` once if the pointer pressed by `press` moves away before the
- * button is let go. */
-export function onPull(press: PointerEvent, pulled: () => void) {
+/** Runs `pulled` once if the mouse pressed by `press` moves away before the
+ * button is let go. Not with pointer events: a page that missed the release of
+ * a drag before takes the next press for a second button, and says no
+ * `pointerdown`. */
+export function onPull(press: MouseEvent, pulled: () => void) {
   const stop = () => {
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", stop);
-    window.removeEventListener("pointercancel", stop);
+    window.removeEventListener("mousemove", move);
+    window.removeEventListener("mouseup", stop);
   };
-  const move = (event: PointerEvent) => {
-    if (event.pointerId !== press.pointerId) return;
+  const move = (event: MouseEvent) => {
     // Let go outside the window, unseen.
     if ((event.buttons & 1) === 0) return stop();
     const x = event.clientX - press.clientX;
@@ -75,7 +75,6 @@ export function onPull(press: PointerEvent, pulled: () => void) {
     stop();
     pulled();
   };
-  window.addEventListener("pointermove", move);
-  window.addEventListener("pointerup", stop);
-  window.addEventListener("pointercancel", stop);
+  window.addEventListener("mousemove", move);
+  window.addEventListener("mouseup", stop);
 }

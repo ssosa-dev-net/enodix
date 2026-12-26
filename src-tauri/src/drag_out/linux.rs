@@ -116,13 +116,8 @@ pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEn
         bus.wait(Some(sender));
     }
     let (ended, end) = oneshot::channel();
-    let begun = window.run_on_main_thread({
-        let window = window.clone();
-        move || {
-            // The page's own window, to look at the pointer on.
-            let over = window.gtk_window().ok().and_then(|window| window.window());
-            begin(over, &what, service, ended);
-        }
+    let begun = window.with_webview(move |platform| {
+        begin(platform.inner().upcast(), &what, service, ended);
     });
     let ended = match begun {
         Ok(()) => end.await.unwrap_or(Dropped::Nowhere),
@@ -179,26 +174,49 @@ fn local_path(uri: &str) -> Option<PathBuf> {
     (here && path.is_absolute()).then_some(path)
 }
 
+fn pointer() -> Option<gdk::Device> {
+    gdk::Display::default()?.default_seat()?.pointer()
+}
+
 /// Whether the left button is down: one let go while the drag was got ready
 /// would leave it hanging on the pointer.
-fn pulled(over: Option<&gdk::Window>, pointer: &gdk::Device) -> bool {
-    over.is_some_and(|window| {
+fn pulled(page: &gtk::Widget, pointer: &gdk::Device) -> bool {
+    page.window().is_some_and(|window| {
         let (_, _, _, held) = window.device_position(pointer);
         held.contains(gdk::ModifierType::BUTTON1_MASK)
     })
 }
 
+/// Gives `page` the button's release, which the drag took: without it WebKit
+/// takes the next press for a second button, and the first press after each
+/// drag would be lost. It is let go outside the page, so nothing is clicked.
+fn release(page: &gtk::Widget) {
+    use glib::translate::{ToGlibPtr, ToGlibPtrMut};
+    let Some(window) = page.window() else { return };
+    let mut event = gdk::Event::new(gdk::EventType::ButtonRelease);
+    event.set_device(pointer().as_ref());
+    // SAFETY: an event of this type is a `GdkEventButton`; it is new and ours
+    // alone, and frees the reference to the window it gets.
+    unsafe {
+        let event: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+        let button = &mut *event.cast::<gdk::ffi::GdkEventButton>();
+        button.window = window.to_glib_full();
+        button.x = -1.0;
+        button.y = -1.0;
+        button.state = gdk::ffi::GDK_BUTTON1_MASK;
+        button.button = 1;
+    }
+    page.event(&event);
+}
+
 /// On GTK's thread: starts the drag, which says how it went on `ended`.
 fn begin(
-    over: Option<gdk::Window>,
+    page: gtk::Widget,
     what: &Dragged,
     service: Option<String>,
     ended: oneshot::Sender<Dropped>,
 ) {
-    let pointer = gdk::Display::default()
-        .and_then(|display| display.default_seat())
-        .and_then(|seat| seat.pointer());
-    if !pointer.is_some_and(|pointer| pulled(over.as_ref(), &pointer)) {
+    if !pointer().is_some_and(|pointer| pulled(&page, &pointer)) {
         return;
     }
     let (name, icon) = match what {
@@ -262,6 +280,13 @@ fn begin(
         if let Some(ended) = ended.borrow_mut().take() {
             let _ = ended.send(how);
         }
+        // A drag the other side called over before the button was let go would
+        // keep the pointer for good: PCManFM's side pane does that to every
+        // drag of this kind that passes over it.
+        if let Some(seat) = gdk::Display::default().and_then(|display| display.default_seat()) {
+            seat.ungrab();
+        }
+        release(&page);
         let source = source.clone();
         // Not from inside its own signal.
         glib::idle_add_local_once(move || unsafe { source.destroy() });

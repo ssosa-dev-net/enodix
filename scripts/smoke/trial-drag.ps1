@@ -23,6 +23,12 @@ public static class W {
 $app = (Get-Process enodix | Where-Object MainWindowHandle -ne 0 | Select-Object -First 1)
 $h = $app.MainWindowHandle
 Write-Host "app window $h $($app.MainWindowTitle)"
+if ($Into -eq "probe") {
+  [W]::SetCursorPos(300, 340) | Out-Null; [W]::mouse_event(1,1,1,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 300
+  [W]::SetCursorPos(310, 350) | Out-Null; [W]::mouse_event(1,1,1,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 500
+  $c = [System.Windows.Forms.Cursor]::Position; Write-Host "probe $($c.X) $($c.Y)"
+  exit 0
+}
 Start-Process explorer.exe $Into
 $e = [IntPtr]::Zero
 for ($i=0; $i -lt 60 -and $e -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $e = [W]::Find("CabinetWClass", 0) }
@@ -35,7 +41,7 @@ Start-Sleep 2
 Start-Sleep 1
 $p = New-Object W+P
 [W]::ClientToScreen($h, [ref]$p) | Out-Null
-$fx = [int]($p.X + $X); $fy = [int]($p.Y + $Y); $tx = $s.Width-150; $ty = 420
+$fx = [int]$X; $fy = [int]$Y; $tx = $s.Width-150; $ty = 420
 Write-Host "from $fx,$fy to $tx,$ty"
 [W]::SetCursorPos($fx, $fy) | Out-Null; Start-Sleep -Milliseconds 300
 [W]::mouse_event(2,0,0,0,[IntPtr]::Zero); Start-Sleep -Milliseconds 200

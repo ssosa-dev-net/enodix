@@ -54,6 +54,12 @@ hidden files included, each with its size, time and permissions.
   Explorer on the tab. They go into the folder shown.
 - Tick files and **Download** puts them in a folder you pick; the next
   download starts there.
+- **Drag a name out of the tab** to download it where you let go: the
+  desktop, a folder's window or, on Windows, another program that takes
+  files. Dragging a ticked file takes every ticked file along, and a
+  folder's name takes the folder with everything in it, one folder at a
+  time. Nothing is read from the device before you let go, and Esc gives the
+  drag up. See [Dragging files out](#dragging-files-out).
 - **Edit** on a file opens it in a text editor in place of the listing
   (over SCP, where there is no listing, type the path in Fetch a file and
   press Edit). The editor opens text files up to 1 MiB and refuses a binary
@@ -489,6 +495,53 @@ direction, name, progress and speed.
   sent after it. A device may answer requests out of order: one answered
   late, but within that time, does not stall.
 - Finished transfers stay listed while the tab is open.
+
+### Dragging files out
+
+A file you drag out of the tab is a transfer like any other: it is one row
+below the listing, with its progress and **Cancel**, it is checked the same
+way, and a name this computer cannot have is refused. How it reaches the
+folder depends on the system.
+
+**On Windows** the app never learns which folder you chose: Explorer asks for
+the files, and the app hands them over.
+
+- The app downloads each file into a private folder of its own first and
+  hands it to Explorer once it is whole. Explorer's window shows its own
+  progress, which stands still while the device sends. A file that failed is
+  never handed over in part: Explorer says that it cannot read it.
+- Explorer asks about a file that is already there, in its own words, and
+  the file on your disk stays as it was until the new one is whole.
+- To stop, use **Cancel** in the Files tab. Cancel in Explorer's window works
+  only once the file being fetched has ended.
+- The disk needs room for the files twice until Explorer has its copy; the
+  app's own copy is deleted right after, and one that a crash left behind
+  when the app starts next, once it is a day old.
+- Keep the app open until Explorer is done. A file that failed cannot be
+  resumed: drag it again.
+- A program takes the files only if it accepts them the way it accepts a
+  mail attachment dragged out of Outlook. One that takes only files already
+  on the disk shows the "not allowed" pointer: use Download.
+- A path in a dragged folder longer than 259 characters is left out, and the
+  folder's row says so.
+
+**On Linux** the file manager tells the app the folder, and the app downloads
+into it as **Download** does, with the same questions about files that are
+already there and the same plan before a folder.
+
+| Desktop                                               | Dragging out                                   |
+| ----------------------------------------------------- | ---------------------------------------------- |
+| Xfce (Thunar), Cinnamon (Nemo), MATE (Caja), PCManFM  | Works on X11                                   |
+| KDE Plasma (Dolphin)                                  | Works                                          |
+| GNOME (Files)                                         | Not possible: use Download                     |
+| Xfce, Cinnamon or MATE on Wayland                     | Not offered: use Download                      |
+
+PCManFM gives a drag up when it passes over PCManFM's own side pane: come
+into its window from another side, or hide the pane.
+
+GNOME's file manager has no way to tell another program where files were
+dropped, and it reads what is dragged while the pointer only passes over it,
+which would start a download nobody asked for.
 
 ### Production hosts and existing files
 
@@ -1089,6 +1142,10 @@ Which device platforms and versions this was tried on is in the
   folder is opened. A whole folder goes with Upload folder and a folder's
   Download. Nothing is dragged between the panes, and only one folder of
   this computer is shown at a time.
+- **Dragging out works where the system allows it**: on Windows, and on Linux
+  with the file managers in [Dragging files out](#dragging-files-out), not on
+  GNOME. It takes files or one folder of the folder shown, and it needs the
+  listing, so there is none over SCP.
 - **The editor is for small text files**: up to 1 MiB, UTF-8 or UTF-16 with
   a BOM; a file in another encoding (Latin-1, for one) is refused rather
   than guessed. Over SCP the check for a change reads the file again, and

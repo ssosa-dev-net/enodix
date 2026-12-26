@@ -330,56 +330,35 @@ export async function filesTab({
     await listed(r1, "/flash");
     if (process.env.TRIAL_DRAG) {
       const { execFileSync } = await import("node:child_process");
-      const { mkdirSync } = await import("node:fs");
+      const ps = (...args) => {
+        const said = execFileSync("powershell", ["-ExecutionPolicy", "Bypass", "-File", "scripts/smoke/trial-drag.ps1", ...args], { encoding: "utf8" });
+        console.log(said);
+        return said;
+      };
+      await evaluate(`void (window.seen = [], ['mousedown','mousemove','mouseup','pointerdown','dragstart'].forEach((t) => window.addEventListener(t, (e) => { if (t !== 'mousemove' || !String(window.seen.at(-1)).startsWith('mousemove')) window.seen.push(t + ' ' + e.buttons + ' ' + e.clientX + ',' + e.clientY + ' ' + (e.target.tagName ?? '')); window.last = [e.clientX, e.clientY]; }, true)))`);
+      const [, px, py] = /probe (\d+) (\d+)/.exec(ps("-Into", "probe"));
+      const last = JSON.parse(await evaluate("JSON.stringify([...window.last, devicePixelRatio])"));
+      console.log("page saw", last);
       const pull = async (entry, into) => {
         mkdirSync(into, { recursive: true });
-        const at = await evaluate(`(() => {
-          const row = document.querySelector(${json(tabOf(r1))} + ' [data-files-entry="${entry}"]');
-          const it = row?.querySelector('.pulls, [data-files-open]');
-          if (!it) return null;
+        const at = JSON.parse(await evaluate(`(() => {
+          const it = document.querySelector(${json(tabOf(r1))} + ' [data-files-entry="${entry}"] td.name').firstElementChild;
+          it.scrollIntoView({ block: "center" });
           const r = it.getBoundingClientRect();
-          const d = devicePixelRatio;
-          return [(r.x + Math.min(r.width / 2, 30)) * d, (r.y + r.height / 2) * d, d, it.outerHTML];
-        })()`);
-        console.log("at", at);
-        if (!at)
-          fail(
-            "no name can be dragged: " +
-              (await evaluate(
-                `document.querySelector(${json(tabOf(r1))}).outerHTML`,
-              )),
-          );
-        console.log(
-          execFileSync(
-            "powershell",
-            [
-              "-ExecutionPolicy",
-              "Bypass",
-              "-File",
-              "scripts/smoke/trial-drag.ps1",
-              "-Into",
-              into,
-              "-X",
-              String(at[0]),
-              "-Y",
-              String(at[1]),
-              "-Picture",
-              join(process.env.SMOKE_SCREENSHOTS, "drag-" + entry),
-            ],
-            { encoding: "utf8" },
-          ),
-        );
-        console.log(
-          await evaluate(
-            `document.querySelector(${json(tabOf(r1))}).innerText`,
-          ),
-        );
-        await screenshot(`trial-${entry}`);
+          return JSON.stringify([r.x + Math.min(r.width / 2, 30), r.y + r.height / 2]);
+        })()`));
+        const x = Number(px) + (at[0] - last[0]) * last[2];
+        const y = Number(py) + (at[1] - last[1]) * last[2];
+        ps("-Into", into, "-X", String(x), "-Y", String(y), "-Picture", join(process.env.SMOKE_SCREENSHOTS, "drag-" + entry + "-" + into.at(-1)));
+        console.log(await evaluate(`[...document.querySelectorAll('[data-transfer], [data-files-error], [role=dialog]')].map((e) => e.innerText).join(' | ')`));
+        console.log(await evaluate("JSON.stringify(window.seen.splice(0))"));
       };
-      await pull("boot.bin", "C:\\dragged");
+      await pull("boot.bin", "C:\\dragged1");
+      await pull("boot.bin", "C:\\dragged2");
       await clickOn(`${tabOf(r1)} [data-files-action=up]`);
       await listed(r1, "/");
-      await pull("logs", "C:\\dragged2");
+      await pull("flash", "C:\\dragged3");
+      await pull("logs", "C:\\dragged4");
       process.exit(0);
     }
     if (json(await names(r1)) !== json(["boot.bin"]))
@@ -405,6 +384,39 @@ export async function filesTab({
     step(
       "with a stored profile the Files tab lists the platform's file folder without a question; the details and the context menu show one tab per host",
     );
+
+    // A name pulled with the button of the page only: the desktop's own button
+    // is up, so the shell sees a drag let go at once (#167). A real drag onto
+    // Explorer is tried by hand.
+    await until("names that can be dragged out", () =>
+      exists(`${tabOf(r1)}[data-files-drag-out]`),
+    );
+    const name = await evaluate(`(() => {
+      const r = document.querySelector(${json(`${tabOf(r1)} [data-files-entry="boot.bin"] .plain`)}).getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    })()`);
+    const pointer = (type, x, y, buttons) =>
+      devtools.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y,
+        buttons,
+        button: type === "mouseMoved" && !buttons ? "none" : "left",
+        clickCount: type === "mouseMoved" ? 0 : 1,
+      });
+    await pointer("mouseMoved", name.x, name.y, 0);
+    await pointer("mousePressed", name.x, name.y, 1);
+    for (const far of [4, 12, 24])
+      await pointer("mouseMoved", name.x + far, name.y + far, 1);
+    await pointer("mouseReleased", name.x + 24, name.y + 24, 0);
+    await sleep(500);
+    if (
+      await exists(
+        `${tabOf(r1)} [data-transfer], ${tabOf(r1)} [data-files-error]`,
+      )
+    )
+      fail("a drag let go at once started a transfer or failed");
+    step("a name can be dragged out; let go at once, it fetches nothing");
 
     // The path box, a folder clicked, Up and Refresh; a missing path.
     const bar = `${tabOf(r1)} form`;
