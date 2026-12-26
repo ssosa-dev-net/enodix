@@ -48,6 +48,11 @@
 //! by the SHA-256 of the text, as an anti-idle text, but apart from those:
 //! a yes to the one is none to the other).
 //!
+//! A ninth: a saved job that sends a file of this computer to devices, or
+//! writes files on it (#686), because the workspace names the file or the
+//! folder ([`FileJobKey`]: exactly what it does, for this workspace, so any
+//! change asks again). Until then its path is not even looked at.
+//!
 //! One more is not asked for by a workspace, but by what the user chose
 //! themselves: a folder for config backups that lies inside another git
 //! repository, which every backup then commits into ([`GitFolderKey`]: the
@@ -85,9 +90,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::job::JobTarget;
 use crate::logging::ActionRecord;
 use crate::platform::{PlatformDefinition, PlatformInUse, PlatformSource};
-use crate::workspace::{EditError, PlatformSave, Workspace};
+use crate::workspace::{EditError, PlatformSave, SavedJob, Workspace};
 
 /// The approvals file's name inside the data folder.
 pub const FILE_NAME: &str = "approvals.json";
@@ -101,6 +107,7 @@ const PROXY_COMMANDS: &str = "proxyCommands";
 const ANTI_IDLE_TEXTS: &str = "antiIdleTexts";
 const RETENTIONS: &str = "retentions";
 const BREAK_SEQUENCES: &str = "breakSequences";
+const FILE_JOBS: &str = "fileJobs";
 const GIT_FOLDERS: &str = "gitFolders";
 
 /// Why [`Approvals::approve_shown`] approved nothing.
@@ -114,6 +121,19 @@ pub enum ApproveError {
     BuiltIn(String),
     /// The definition is no longer the one shown (a live reload since).
     #[error("the platform {0} has changed since it was shown: plan again to read it as it is now")]
+    Changed(String),
+    /// The approvals file could not be written (or read, to add to it).
+    #[error("the approval could not be kept: {0}")]
+    Store(#[from] io::Error),
+}
+
+/// Why [`Approvals::approve_file_job`] approved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum ApproveFileJobError {
+    /// The job is gone, or does something else than was shown.
+    #[error(
+        "the saved job {0} has changed since it was shown: run it again to read it as it is now"
+    )]
     Changed(String),
     /// The approvals file could not be written (or read, to add to it).
     #[error("the approval could not be kept: {0}")]
@@ -237,6 +257,34 @@ pub struct ApprovedBreakSequence {
     pub text: String,
 }
 
+/// Which way a saved file job moves a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileJobAction {
+    /// Reads a file of this computer and sends it to devices.
+    Send,
+    /// Writes files of devices into a folder of this computer.
+    Fetch,
+}
+
+/// A saved job that moves a file, approved by the user (#686): all that it
+/// does, as the workspace wrote it, so that another file, folder, target or
+/// a yes to replacing files, or the same files opened as another workspace,
+/// ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileJobKey {
+    /// The workspace's id, or `path:` and its folder while it has none.
+    pub workspace: String,
+    pub action: FileJobAction,
+    /// The file read, or the folder written into, on this computer.
+    pub local: String,
+    /// The folder on the devices, or the file on them.
+    pub remote: String,
+    pub overwrite: bool,
+    /// The hosts it is for.
+    pub target: JobTarget,
+}
+
 /// A folder inside another git repository that the user lets config backups
 /// be committed from: this very folder of this very repository, both as
 /// they really are (links followed), so that a folder that turned into a
@@ -315,6 +363,8 @@ struct Kept {
     platforms: Vec<ApprovedPlatform>,
     #[serde(default)]
     login_backups: Vec<LoginBackupKey>,
+    #[serde(default)]
+    file_jobs: Vec<FileJobKey>,
 }
 
 /// The user's approvals on this computer. Cloning gives another handle to
@@ -409,7 +459,19 @@ impl Approvals {
         if self.trusts(&platform) {
             return check.approved_by(PlatformApproval::new(platform, self.clone()));
         }
-        check.unavailable_for(&check_refusal(&platform))
+        check.unavailable_for(&command_refusal(&platform, CHECKSUM))
+    }
+
+    /// Why `what`, a command of the definition `listed` that is sent out of
+    /// sight, is not run: it comes from the workspace, and is not approved.
+    /// `None`: it may run now.
+    pub(crate) fn command_refused(
+        &self,
+        listed: &crate::platform::ListedPlatform,
+        what: &str,
+    ) -> Option<String> {
+        let platform = PlatformInUse::from(listed);
+        (!self.trusts(&platform)).then(|| command_refusal(&platform, what))
     }
 
     /// Whether the definition whose digest is `digest` is approved.
@@ -730,7 +792,93 @@ impl Approvals {
         })
     }
 
-    /// The same for this once, as it could not be kept: only recorded.
+    /// Whether the saved file job `key` is of is approved.
+    pub fn file_job_approved(&self, key: &FileJobKey) -> bool {
+        self.kept().file_jobs.contains(key)
+    }
+
+    fn keep_file_job(&self, key: &FileJobKey) -> io::Result<()> {
+        self.update(|kept, document| {
+            if kept.file_jobs.contains(key) {
+                return Ok(());
+            }
+            document.add(FILE_JOBS, key)
+        })
+    }
+
+    /// Approves the saved file job called `name` of `workspace` as the user
+    /// was shown it: refused unless what it does is still `digest`
+    /// ([`crate::job::FileJobQuestion::digest`]).
+    pub fn approve_file_job(
+        &self,
+        workspace: &Workspace,
+        name: &str,
+        digest: &str,
+    ) -> Result<(), ApproveFileJobError> {
+        let key = workspace
+            .saved_job(name)
+            .and_then(|job| FileJobKey::of(workspace, job))
+            .filter(|key| key.digest() == digest)
+            .ok_or_else(|| ApproveFileJobError::Changed(name.trim().to_string()))?;
+        Ok(self.keep_file_job(&key)?)
+    }
+
+    /// Saves `job` in `workspace` as [`Workspace::save_job`] does, for the
+    /// user who has it on screen, and approves it if it moves a file: one
+    /// that is new, or that takes the place of one approved here. Renaming a
+    /// job that came with the workspace is no yes to the file it names. The
+    /// save stands if the approval cannot be kept: the job asks when it is
+    /// run. An approval nothing in the workspace needs any more goes.
+    pub fn save_job(
+        &self,
+        workspace: &mut Workspace,
+        shown: Option<&SavedJob>,
+        job: &SavedJob,
+    ) -> Result<(), EditError> {
+        let before = shown.and_then(|shown| FileJobKey::of(workspace, shown));
+        let approve = shown.is_none()
+            || before
+                .as_ref()
+                .is_some_and(|before| self.file_job_approved(before));
+        workspace.save_job(shown, job)?;
+        let saved = workspace
+            .saved_job(&job.name)
+            .and_then(|saved| FileJobKey::of(workspace, saved));
+        if let Some(key) = saved.filter(|_| approve) {
+            let _ = self.keep_file_job(&key);
+        }
+        self.drop_unused(workspace, before);
+        Ok(())
+    }
+
+    /// Deletes the saved job `shown` as [`Workspace::delete_job`] does, and
+    /// its approval.
+    pub fn delete_job(&self, workspace: &mut Workspace, shown: &SavedJob) -> Result<(), EditError> {
+        let before = FileJobKey::of(workspace, shown);
+        workspace.delete_job(shown)?;
+        self.drop_unused(workspace, before);
+        Ok(())
+    }
+
+    /// Takes the approval `key` back unless a saved job still needs it.
+    fn drop_unused(&self, workspace: &Workspace, key: Option<FileJobKey>) {
+        let Some(key) = key else {
+            return;
+        };
+        let used = workspace
+            .saved_jobs()
+            .iter()
+            .any(|job| FileJobKey::of(workspace, job).as_ref() == Some(&key));
+        if !used && self.file_job_approved(&key) {
+            let _ = self.update(|_, document| {
+                document.remove(FILE_JOBS, |kept: &FileJobKey| *kept == key);
+                Ok(())
+            });
+        }
+    }
+
+    /// The same as [`Self::approve_login_backup`] for this once, as it could
+    /// not be kept: only recorded.
     pub(crate) fn login_backup_given_once(&self, key: &LoginBackupKey) {
         self.file.given_once(ApprovalKind::LoginBackup, key);
     }
@@ -776,7 +924,7 @@ impl PlatformApproval {
 
     /// Why its checksum command is not run, once it may not be.
     pub(crate) fn check_refusal(&self) -> String {
-        check_refusal(&self.platform)
+        command_refusal(&self.platform, CHECKSUM)
     }
 }
 
@@ -796,14 +944,17 @@ impl PartialEq for PlatformApproval {
 
 impl Eq for PlatformApproval {}
 
-/// Why the checksum command of `platform`, not approved, is not run.
-fn check_refusal(platform: &PlatformInUse) -> String {
+/// The command that checks an upload, in a refusal.
+const CHECKSUM: &str = "its checksum command";
+
+/// Why `what`, a command of `platform`, not approved, is not run.
+fn command_refusal(platform: &PlatformInUse, what: &str) -> String {
     let whose = match platform.source {
         PlatformSource::Changed => "is a built-in one the workspace changes",
         _ => "comes from the workspace",
     };
     format!(
-        "the platform definition {} {whose} and is not approved on this computer, so its checksum command was not run",
+        "the platform definition {} {whose} and is not approved on this computer, so {what} was not run",
         platform.definition.name
     )
 }

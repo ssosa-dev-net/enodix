@@ -1669,9 +1669,13 @@ impl Workspace {
     /// another, a config backup, or a list of hosts (rather than a folder, a
     /// saved filter or one host) is refused, and so is one that is not as
     /// shown in the file any more ([`EditError::ChangedSinceShown`]). What it
-    /// names need not exist (see [`crate::job::saved_job_problem`]).
+    /// names need not exist (see [`crate::job::saved_job_problem`]), but a
+    /// file or folder of this computer must be named by its whole path.
+    /// Where a user saves one, [`crate::approvals::Approvals::save_job`]
+    /// approves it too.
     pub fn save_job(&mut self, shown: Option<&SavedJob>, job: &SavedJob) -> Result<(), EditError> {
         let job = jobs::clean(job)
+            .and_then(|job| crate::job::whole_path(&job.step).map(|()| job))
             .map_err(|message| EditError::Invalid(format!("the job cannot be saved: {message}")))?;
         self.edit_file(JOBS_FILE.into(), |document| {
             if let Some(shown) = shown {

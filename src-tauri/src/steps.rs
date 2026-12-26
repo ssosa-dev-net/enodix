@@ -68,8 +68,13 @@ fn plan(
         let host = session_windows::snippet_host(records, workspace, id);
         let safety = records.paste_safety(SessionId(id), Some(workspace));
         let guard = records.command_guard(SessionId(id), Some(workspace));
+        let platform = host
+            .as_ref()
+            .and_then(|host| workspace.host_platform_listed(host));
         (
-            workspace.plan_snippet_steps(name, host.as_ref(), &answers),
+            workspace
+                .plan_snippet_steps(name, host.as_ref(), &answers)
+                .map(|plan| plan.answering_pager_of(platform, &shell.approvals)),
             safety,
             guard,
         )

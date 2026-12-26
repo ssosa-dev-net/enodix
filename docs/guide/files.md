@@ -623,7 +623,9 @@ then use the context menu on one of them. It opens a job tab:
    host, and the hosts that will be skipped with the reason (not SSH, no
    stored profile, a jump host that needs a typed login, no destination).
    Production hosts are confirmed once, as for every job.
-3. The run: three hosts at once unless changed. Each host shows Waiting,
+3. The free space, unless you clear **Check the free space of every device
+   first**: see [below](#the-free-space-of-every-device).
+4. The run: three hosts at once unless changed. Each host shows Waiting,
    Sending with its progress, Sent, Already there or Failed with the
    reason. Nothing is asked: a host with an untrusted key or a login
    question fails with that reason and the others go on. Cancel stops it.
@@ -646,8 +648,51 @@ SCP only, which cannot say whether the file is there. **Overwrite** sends the
 file in each of these cases.
 
 The kept run records the file's name, size, MD5 and SHA-256, the
-destination and what happened on each host. A file job cannot be saved as
-a job (it names a file on this computer); "Run again" works.
+destination and what happened on each host. "Run again" plans the same job
+again, and **Save as job…** keeps it under a name
+([Saved jobs that move files](jobs.md#saved-jobs-that-move-files)).
+
+### The free space of every device
+
+Before it sends anything, the job logs in to every device and asks how much
+room there is where the file goes. If the file fits on all of them, the job
+goes on by itself. If not, nothing has been sent, and the pre-flight names each
+device that is in the way:
+
+- **The file does not fit**: with the free space and the size it needs.
+  **Send to … hosts** leaves these devices out, and **Send to all of them
+  anyway** sends to them too (a device can count wrong).
+- **Free space not known**: the device does not say, or not in words the app
+  reads. The reason is shown, and the app never guesses. **Send to … hosts**
+  sends to these.
+- **Could not be asked**: the login failed. The job tries again.
+
+**Stop checking** ends the check, and **Check again** repeats it, for example
+once you deleted an old image.
+
+How a device is asked:
+
+- Over SFTP, where the device answers SFTP's question for the free space
+  (most Linux-based systems).
+- Otherwise with its platform's **free space command**: `dir {folder}` on the
+  built-in `ios` and `nxos`, where `{folder}` is the folder the file goes into.
+  The pre-flight shows the command. Set `free_space_command` in a
+  [platform definition](inventory.md#_platformsyaml) for another platform. The
+  answer must hold a line such as `1234567 bytes free`. A definition of the
+  workspace runs its command only once you approved it on this computer, and a
+  folder with a space, a quote or another character the device's command line
+  could misread is not asked about.
+- With neither, the free space is not known.
+
+With SCP the old file of the same name makes room for the new one, so its size
+counts as free when the device's listing shows it. Over SFTP the new file is
+written beside the old one first, so it does not.
+
+The job looks once more at each device just before it sends the file, also with
+the box cleared, on a schedule and with `enodix-cli run`, where nobody can be
+asked: a device without room fails and gets nothing, and one that does not say
+gets the file, with a line about it in its output. If your organisation
+requires a record of every job, only this second look is made.
 
 ## Fetch a file from many hosts
 
@@ -693,7 +738,8 @@ Where a file lands:
 
 The kept run records the path, the folder, and for each host the path it
 was saved at, its size and its MD5 and SHA-256 (read from the saved file).
-A fetch job cannot be saved as a job (it names a folder on this computer);
+A fetch job can be saved like a file job
+([Saved jobs that move files](jobs.md#saved-jobs-that-move-files));
 "Run again" works.
 
 ## Checking an upload on the device
@@ -1166,7 +1212,9 @@ Which device platforms and versions this was tried on is in the
   for a new file; a file that replaces another has its own check for the
   second copy (see above). Several files are checked one by one as each
   starts, not together: two files that each fit but not both fail the
-  second when its turn comes. A file job does not check free space yet.
+  second when its turn comes. A file job
+  also asks a device without the extension
+  ([above](#the-free-space-of-every-device)).
 - **Folders** (up to 20,000 files, 20,000 folders and 100,000 entries, 32
   levels deep; the first 200 skipped entries and failures are listed, the
   rest only counted): over SCP only the files

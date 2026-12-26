@@ -286,6 +286,15 @@ impl JobPlan {
         self.leases(&JobJumps::new()).map(drop)
     }
 
+    /// The connections the plan counts on, for something to use before its
+    /// job (#686): the plan goes on holding them too.
+    pub(super) fn share_jumps(&self) -> Result<JobJumps, StartError> {
+        let jumps = JobJumps::new();
+        let leases = self.leases(&jumps)?;
+        jumps.hold(leases);
+        Ok(jumps)
+    }
+
     /// The connections the plan counts on, for its job to hold until it
     /// ends; refused if one is gone, or takes nobody new. No copy of the
     /// plan holds them any more.

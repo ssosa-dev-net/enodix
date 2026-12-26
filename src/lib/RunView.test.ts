@@ -81,6 +81,26 @@ test("a scheduled run that did not run says which schedule and why", async () =>
   );
 });
 
+test("a file job that did not run is not saved from its run, which would approve it (#686)", async () => {
+  const step = {
+    kind: "sendFile",
+    file: "C:\\keys\\id\u202E.txt",
+    destination: "",
+    overwrite: false,
+  } as const;
+  const saves = () => document.querySelector("[data-save-job=open]");
+  const not_run = `the job sends ${step.file} from this computer`;
+  await show(kept({ step, saved_job: "Pulled", not_run }));
+  expect(saves()).toBeNull();
+  expect(document.body.textContent).not.toContain("\u202E");
+  expect(document.querySelector("[data-run-file-name]")?.textContent).toContain(
+    "id\\u{202E}.txt",
+  );
+  unmount(component!);
+  await show(kept({ step, saved_job: "Pulled" }));
+  expect(saves()).not.toBeNull();
+});
+
 test("a run names the saved job it was started from (#602)", async () => {
   await show(kept({ saved_job: "Nightly check" }));
   expect(document.querySelector("[data-run-saved-job]")?.textContent).toContain(

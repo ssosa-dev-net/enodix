@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use enodix_core::approvals::Approvals;
 use enodix_core::credentials::{
     CredentialProfile, CredentialStore, MemoryStore, ProfileAuth, Profiles,
 };
@@ -289,27 +290,31 @@ async fn each_host_file_lands_in_its_own_folder_with_its_size_and_checksums_kept
         hex(&sha2::Sha256::digest(&bundles[1]))
     );
 
-    // Run again plans the same step; it cannot be saved (it names a folder
-    // on this computer).
-    let again = job::plan_again(&workspace, &Profiles::new(&store, &workspace), &stored).unwrap();
+    // Run again plans the same step, and so does the job saved from it (#686).
+    let profiles = Profiles::new(&store, &workspace);
+    let again = job::plan_again(&workspace, &profiles, &stored).unwrap();
     assert_eq!(again.step, step);
-    let refused = workspace
+    workspace
         .save_job(
             None,
             &SavedJob {
                 name: "Tech support".into(),
-                step,
+                step: step.clone(),
                 target: folder("Site"),
                 ignored_answers: Vec::new(),
                 settings: Default::default(),
             },
         )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        refused.contains("fetching a file cannot be saved as a job"),
-        "{refused}"
-    );
+        .unwrap();
+    // Allowed on this computer as the question shows it.
+    let approvals = Approvals::in_data_folder(temp.path());
+    let asked = job::file_job_question(&workspace, &approvals, "Tech support").unwrap();
+    approvals
+        .approve_file_job(&workspace, "Tech support", &asked.digest)
+        .unwrap();
+    let profiles = Profiles::new(&store, &workspace).with_approvals(approvals);
+    let (target, saved) = job::plan_saved(&workspace, &profiles, "Tech support").unwrap();
+    assert_eq!((target, saved.step), (folder("Site"), step));
 }
 
 #[tokio::test]

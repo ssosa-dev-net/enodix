@@ -51,15 +51,17 @@ use super::recorded::Recorded;
 use super::store::{ApprovalFile, Document, Entry};
 use super::{
     Approvals, ApprovedAntiIdleText, ApprovedBreakSequence, ApprovedPlatform, CaFileKey,
-    GitFolderKey, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey, RetentionKind,
+    FileJobAction, FileJobKey, GitFolderKey, LogFolderKey, LoginBackupKey, ProxyCommandKey,
+    RetentionKey, RetentionKind,
 };
 use crate::app_state::KnownWorkspace;
+use crate::job::JobTarget;
 use crate::logging::ActionRecord;
 use crate::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, ForwardKind, PortForward,
     RemoteForwardApprovals, RemoteForwardKey, X11Approvals, KEPT_KEYS,
 };
-use crate::workspace::{read_workspace_id, Workspace};
+use crate::workspace::{read_workspace_id, HostId, Workspace};
 
 /// What kind of approval one is: each is kept in a list of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ pub enum ApprovalKind {
     BreakSequence,
     /// A retention that deletes what this computer keeps (#357).
     Retention,
+    /// A saved job that sends a file of this computer or writes on it (#686).
+    FileJob,
     /// Config backups committed into the repository around their folder.
     GitFolder,
     /// The SSH agent always forwarded to a host (#26).
@@ -93,9 +97,10 @@ pub enum ApprovalKind {
 
 impl ApprovalKind {
     /// Every kind, in the order they are listed.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Platform,
         Self::LoginBackup,
+        Self::FileJob,
         Self::ProxyCommand,
         Self::AgentForwarding,
         Self::X11Forwarding,
@@ -119,6 +124,7 @@ impl ApprovalKind {
             Self::AntiIdleText => "Anti-idle text",
             Self::BreakSequence => "Break sequence",
             Self::Retention => "Deleting old history",
+            Self::FileJob => "Saved job that moves files",
             Self::GitFolder => "Backups into another git repository",
             Self::AgentForwarding => "Agent forwarding",
             Self::X11Forwarding => "X11 forwarding (limited)",
@@ -149,6 +155,7 @@ impl ApprovalKind {
             Self::AntiIdleText => super::ANTI_IDLE_TEXTS,
             Self::BreakSequence => super::BREAK_SEQUENCES,
             Self::Retention => super::RETENTIONS,
+            Self::FileJob => super::FILE_JOBS,
             Self::GitFolder => super::GIT_FOLDERS,
             Self::AgentForwarding | Self::X11Forwarding | Self::PortForward => KEPT_KEYS,
         }
@@ -169,6 +176,7 @@ impl ApprovalKind {
             Self::AntiIdleText => all::<ApprovedAntiIdleText>(document, list),
             Self::BreakSequence => all::<ApprovedBreakSequence>(document, list),
             Self::Retention => all::<RetentionKey>(document, list),
+            Self::FileJob => all::<FileJobKey>(document, list),
             Self::GitFolder => all::<GitFolderKey>(document, list),
             Self::AgentForwarding | Self::X11Forwarding => {
                 all::<AgentForwardingKey>(document, list)
@@ -531,6 +539,7 @@ fn listed(
         ApprovalKind::AntiIdleText => all(kind, document.entries(list)?, anti_idle_text),
         ApprovalKind::BreakSequence => all(kind, document.entries(list)?, break_sequence),
         ApprovalKind::Retention => all(kind, document.entries(list)?, |key| retention(key, names)),
+        ApprovalKind::FileJob => all(kind, document.entries(list)?, |key| file_job(key, names)),
         ApprovalKind::GitFolder => all(kind, document.entries(list)?, git_folder),
         ApprovalKind::AgentForwarding => all(kind, document.entries(list)?, |key| {
             agent_forwarding(key, names)
@@ -674,6 +683,55 @@ fn log_folder(key: &LogFolderKey, names: &ApprovalNames) -> Told {
         allows: "Session logs of this workspace are written to the folder it suggests.".into(),
         covers: vec![
             covered("Folder", &key.path),
+            covered("Workspace", names.workspace(&key.workspace)),
+        ],
+        note: None,
+    }
+}
+
+fn file_job(key: &FileJobKey, names: &ApprovalNames) -> Told {
+    let (allows, local, remote) = match key.action {
+        FileJobAction::Send => (
+            "A saved job of this workspace reads this file of this computer and sends it to \
+             the devices, also when a schedule or the command line runs it.",
+            "File on this computer",
+            "Folder on the devices",
+        ),
+        FileJobAction::Fetch => (
+            "A saved job of this workspace writes files of the devices into this folder of \
+             this computer, also when a schedule or the command line runs it.",
+            "Folder on this computer",
+            "File on the devices",
+        ),
+    };
+    let target = match &key.target {
+        JobTarget::Folder { path } if path.is_empty() => "every host of the workspace".into(),
+        JobTarget::Folder { path } => format!("the folder {path}"),
+        JobTarget::Filter { name } => format!("the saved filter {name}"),
+        JobTarget::Hosts { ids } => {
+            let ids: Vec<&str> = ids.iter().map(HostId::as_str).collect();
+            ids.join(", ")
+        }
+    };
+    let or_platforms = if key.remote.is_empty() {
+        "each platform's own"
+    } else {
+        &key.remote
+    };
+    Told {
+        allows: allows.into(),
+        covers: vec![
+            covered(local, &key.local),
+            covered(remote, or_platforms),
+            covered("Hosts", target),
+            covered(
+                "Files already there",
+                if key.overwrite {
+                    "are replaced"
+                } else {
+                    "are kept"
+                },
+            ),
             covered("Workspace", names.workspace(&key.workspace)),
         ],
         note: None,

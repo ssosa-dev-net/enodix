@@ -623,3 +623,40 @@ async fn a_host_whose_value_holds_a_control_character_is_skipped_and_never_sent_
     assert_eq!(r1.logins(), 0);
     assert_eq!(r3.logins(), 0);
 }
+
+/// A device that pages does not stop a job's steps (#686): the pager is
+/// answered as for the job's plain lines, and nothing of it is kept.
+#[tokio::test]
+async fn a_pager_does_not_stop_a_job_s_steps_and_is_not_kept() {
+    let plain = TestSshServer::start_device("r1").await;
+    let ios = TestSshServer::start_device("r1").await;
+    ios.quirks().erase_like_ios();
+    let lab = Lab::new(&[
+        // Paging stays on: no disable-paging command.
+        ("_platforms.yaml", "frr:\n  disable_paging: ''\n".into()),
+        ("plain.yaml", host(&plain, "frr", "")),
+        ("ios.yaml", host(&ios, "frr", "")),
+        (
+            SNIPPETS_FILE,
+            "Long:\n  steps: [lines 60, echo after]\n".into(),
+        ),
+    ]);
+    let planned = lab.plan(&folder(""), &snippet_with("Long", &[], false));
+    let ran = run(
+        &support::manager(),
+        planned.clone(),
+        approved(&planned),
+        WAIT * 3,
+    )
+    .await;
+    let all: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    for id in ["plain.yaml", "ios.yaml"] {
+        let host = ran.result(id);
+        assert_eq!(host.state, HostState::Done, "{id}: {}", host.output);
+        assert_eq!(
+            host.output,
+            format!("r1# lines 60\n{all}r1# echo after\nafter\nr1#\n"),
+            "{id}"
+        );
+    }
+}

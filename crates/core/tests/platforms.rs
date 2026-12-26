@@ -44,6 +44,7 @@ fn definition(name: &str, prompt: &str) -> PlatformDefinition {
         username_prompt: None,
         password_prompt: None,
         logout_command: None,
+        free_space_command: None,
         secret_patterns: None,
         config_end: None,
         config_min_lines: None,

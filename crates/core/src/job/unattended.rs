@@ -48,7 +48,7 @@ use crate::workspace::{Environment, HostId, SavedJob, Workspace};
 
 use super::results::{ResultsError, RunStore};
 use super::{
-    check, plan_knowing, saved_job_problem, start, target_hosts, BackupWork, Console,
+    check, plan_knowing, saved_files, saved_job_problem, start, target_hosts, BackupWork, Console,
     ConsoleTarget, HostTimeouts, HostWork, JobEvent, JobOptions, JobPlan, JobReport, JobSettings,
     JobStep, JobSteps, JobTarget, KeyPlace, Pace, PlanError, PlannedFile, PlannedHost, PlannedLine,
     SkipReason, SkippedHost, StartError,
@@ -180,7 +180,8 @@ pub fn plan_unattended(
 /// ([`plan_unattended`]): the saved job called `name` on its own target
 /// ([`Limit::All`]) or on those of its hosts that `limit` also names, in
 /// the job's order (the target then lists them), with its answers and
-/// settings. Refused as `plan_saved` refuses, for a limit the workspace
+/// settings. Refused as `plan_saved` refuses (a job that moves a file and is
+/// not approved here included), for a limit the workspace
 /// lacks, and for one that leaves none of its hosts. The target, for the
 /// kept run, and the plan.
 pub fn plan_saved_within(
@@ -191,6 +192,7 @@ pub fn plan_saved_within(
     allowed: &Unattended,
 ) -> Result<(JobTarget, JobPlan), UnattendedError> {
     let (target, job) = saved_job_within(workspace, name, limit)?;
+    saved_files::may_plan(workspace, profiles.approvals(), job)?;
     let planned = plan_unattended(
         workspace,
         profiles,
@@ -415,6 +417,7 @@ fn host_fields(host: &PlannedHost, timeouts: Option<&HostTimeouts>, field: &mut 
         fetch_from,
         fetch_into,
         verification,
+        space_reading,
         // Given beside it.
         timeouts: _,
         lines,
@@ -466,7 +469,8 @@ fn host_fields(host: &PlannedHost, timeouts: Option<&HostTimeouts>, field: &mut 
         definition: _,
         // `verification`.
         upload_check: _,
-        // For approvals, which the run asks itself. What a definition
+        // `verification` and `space_reading`, and for approvals, which the
+        // run asks itself. What a definition
         // changes must be hashed even so: one taken away leaves the
         // built-in one, which needs no approval.
         listed: _,
@@ -492,6 +496,12 @@ fn host_fields(host: &PlannedHost, timeouts: Option<&HostTimeouts>, field: &mut 
     field(fetch_from.as_deref().unwrap_or("\0none"));
     field(fetch_into.as_deref().unwrap_or("\0none"));
     field(&serde_json::to_string(verification).expect("it serialises"));
+    // Only a file job has one, so no other job's digest changed when it
+    // came (#686).
+    if let Some(reading) = space_reading {
+        field("\0space");
+        field(&serde_json::to_string(reading).expect("it serialises"));
+    }
     // How it is reached and logged in to.
     field(&format!("{protocol:?}"));
     field(if *tls { "tls" } else { "clear" });

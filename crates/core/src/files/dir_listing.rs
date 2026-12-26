@@ -231,8 +231,6 @@ pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String
 /// they cannot be told. Read whatever the rest of the answer holds, only
 /// from a whole line (a file may be named `x (9 bytes free)`), and only when
 /// exactly one says it.
-// A file job's check of the space asks it (#686).
-#[allow(dead_code)]
 pub(crate) fn free_bytes(answer: &str) -> Result<u64, String> {
     let mut found = answer.lines().filter_map(|line| {
         TOTAL

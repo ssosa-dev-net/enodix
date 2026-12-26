@@ -26,6 +26,11 @@
 //! looked for in what the device showed since the line was sent (the echo of
 //! the line itself aside), as plain text ([`crate::logging::PlainText`]).
 //!
+//! A pager (`--More--`) that stops the output of a line is answered with a
+//! space, by the pattern of the platform's definition ([`Pager`], #686): in a
+//! job as for its plain lines, on an open session once the definition is a
+//! built-in one or approved ([`StepsPlan::answering_pager_of`]).
+//!
 //! Steps that send a line the command guard knows (`reload`, #120,
 //! [`crate::guard`]) are confirmed before they run, the question naming the
 //! line ([`StepsPlan::guarded`], [`Permission::asks`]): on production
@@ -71,6 +76,7 @@ use tokio::time::Instant;
 
 use crate::activity::ActivityLog;
 use crate::guard::{CommandGuard, GuardHit};
+use crate::job::PAGER_SETTLE;
 use crate::layout::InputOrigin;
 use crate::logging::PlainText;
 use crate::past_prompt::{PastPrompt, PAST_PROMPT_SETTLE};
@@ -680,6 +686,7 @@ impl Steps {
             prompt_end,
             name: String::new(),
             errors: None,
+            pager: None,
         })
     }
 }
@@ -870,6 +877,17 @@ pub struct StepsPlan {
     /// output. The run stops at such a line as at a stop pattern. Not part
     /// of the digest (the job's own covers it).
     errors: Option<(String, Regex)>,
+    /// The pager that is answered with a space, if any (#686).
+    pager: Option<Pager>,
+}
+
+/// A platform's pager, as steps answer it (#686).
+#[derive(Debug, Clone)]
+struct Pager {
+    /// The pattern of the definition, as written.
+    source: String,
+    /// The same, matching the whole of the line being shown.
+    line: Regex,
 }
 
 #[derive(Debug, Clone)]
@@ -952,6 +970,43 @@ impl StepsPlan {
             .map_err(|error| format!("the error pattern {pattern:?} cannot be used: {error}"))?;
         self.errors = Some((pattern.to_string(), regex));
         Ok(self)
+    }
+
+    /// The same plan, also answering the pager whose line `pattern` (a
+    /// definition's `pager_pattern`) matches whole with a space, so that a
+    /// long answer does not stop a step (#686). Why not, if the expression
+    /// cannot be used.
+    pub(crate) fn answering_pager(mut self, pattern: &str) -> Result<Self, String> {
+        let line = regex::RegexBuilder::new(&pager_line(pattern))
+            .size_limit(PATTERN_SIZE_LIMIT)
+            .dfa_size_limit(PATTERN_SIZE_LIMIT)
+            .build()
+            .map_err(|error| format!("the pager pattern {pattern:?} cannot be used: {error}"))?;
+        self.pager = Some(Pager {
+            source: pattern.to_string(),
+            line,
+        });
+        Ok(self)
+    }
+
+    /// The same plan for an open session to a host `platform` describes: its
+    /// pager is answered ([`Self::answering_pager`]) if `approvals` let the
+    /// definition be used, as it makes the app type by itself (#89). One that
+    /// is not approved, or whose pattern cannot be used, answers nothing.
+    #[must_use]
+    pub fn answering_pager_of(
+        self,
+        platform: Option<&crate::platform::ListedPlatform>,
+        approvals: &crate::approvals::Approvals,
+    ) -> Self {
+        let pattern = platform
+            .filter(|listed| approvals.trusts(&(*listed).into()))
+            .and_then(|listed| listed.definition.pager_pattern.as_deref())
+            .filter(|pattern| !pattern.trim().is_empty());
+        let Some(pattern) = pattern else {
+            return self;
+        };
+        self.clone().answering_pager(pattern).unwrap_or(self)
     }
 
     /// [`Self::guarded`] as a job's pre-flight shows it (#162): each hit
@@ -1066,6 +1121,10 @@ impl StepsPlan {
         for stop in &self.stops {
             field(stop.source());
         }
+        if let Some(pager) = &self.pager {
+            field("\0pager");
+            field(&pager.source);
+        }
         hash.finalize()
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1127,6 +1186,12 @@ impl StepsPlan {
         }
         for stop in &self.stops {
             lines.push(format!("Whenever {} shows: stop", quoted(stop.source())));
+        }
+        if self.pager.is_some() {
+            lines.push(
+                "Whenever the device shows a page and waits (--More--): send a space for the next"
+                    .to_string(),
+            );
         }
         for (index, step) in self.steps.iter().enumerate() {
             lines.push(format!("{}. {}", index + 1, self.describe(step)));
@@ -1201,6 +1266,12 @@ impl StepsPlan {
             PlannedWait::Nothing => "nothing".into(),
         }
     }
+}
+
+/// The expression that finds the pager `pattern` describes in the line being
+/// shown: only as the whole of it.
+pub(crate) fn pager_line(pattern: &str) -> String {
+    format!(r"\A[ \t]*(?:{pattern})[ \t]*\z")
 }
 
 fn quoted(text: &str) -> String {
@@ -1665,6 +1736,7 @@ impl StepRuns {
                 past: PastPrompt::default(),
                 at: None,
                 line: None,
+                typed: String::new(),
                 line_delay,
                 encoding,
                 guard,
@@ -1838,6 +1910,7 @@ pub(crate) async fn run_in_job(
         past: PastPrompt::default(),
         at: None,
         line: None,
+        typed: String::new(),
         line_delay: line_delay.min(Duration::from_millis(u64::from(
             crate::paste::MAX_PASTE_LINE_DELAY_MS,
         ))),
@@ -2002,6 +2075,15 @@ impl Screen {
         self.echo = Some(echo.to_string()).filter(|line| !line.trim().is_empty());
     }
 
+    /// The pager being shown is answered (#686): its line is forgotten, so
+    /// that the pages follow each other, and only what comes after counts
+    /// as shown since.
+    fn page_answered(&mut self) {
+        self.text.clear_line();
+        self.from = self.from.min(self.done.len());
+        self.fresh = false;
+    }
+
     /// Whether `line` is the one the last line was typed on, with nothing
     /// typed on it: the prompt it was typed at, not its echo.
     fn untouched(&self, line: &str) -> bool {
@@ -2059,6 +2141,9 @@ struct Runner<'a, R: FnMut(RunEvent)> {
     at: Option<String>,
     /// The line last sent by a step.
     line: Option<String>,
+    /// What was last typed, a line or an answer, trimmed: a pager is never
+    /// the echo of it.
+    typed: String,
     line_delay: Duration,
     /// The encoding the session writes in: a kept value must fit it.
     encoding: Encoding,
@@ -2279,6 +2364,7 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             self.at = Some(current.trim().to_string());
         }
         self.past.sent(&current);
+        self.typed = line.trim().to_string();
         self.manager
             .write(self.session, format!("{line}\r").into_bytes())
             .is_ok()
@@ -2299,6 +2385,35 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
     /// The prompt the device wrote past, if it did (#513).
     fn wrote_past(&self) -> Option<&str> {
         self.past.prompt(&self.screen.text.current_line())
+    }
+
+    /// Whether the line being shown is a pager waiting for a key (#686): the
+    /// whole line, shown since something was last typed. Never the echo of
+    /// that, nor a prompt, which a pattern written too wide may match too: a
+    /// space must not become input. A line that ends as a prompt does is a
+    /// pager only if it looks like one everybody knows (`<--- More --->`).
+    fn pager_shown(&self) -> bool {
+        let Some(pager) = &self.plan.pager else {
+            return false;
+        };
+        let line = self.screen.text.current_line();
+        self.screen.fresh
+            && !line.trim().is_empty()
+            && pager.line.is_match(&line)
+            && (self.typed.is_empty() || !line.trim().ends_with(&self.typed))
+            && (!self.plan.prompt_end.is_match(&line) || crate::platform::is_a_usual_pager(&line))
+            && !self.screen.untouched(&line)
+            && !self
+                .at
+                .as_deref()
+                .is_some_and(|prompt| pager.line.is_match(prompt))
+    }
+
+    /// Asks the pager for the next page; `false` if the session had ended.
+    fn next_page(&mut self) -> bool {
+        self.screen.page_answered();
+        self.past.sent("");
+        self.manager.write(self.session, b" ".to_vec()).is_ok()
     }
 
     /// Resolves once the run is called off, saying by whom (the runs gone
@@ -2396,12 +2511,15 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
             // stays quiet a moment.
             // The echo of the line sent can end like a prompt (`... 100%`):
             // it is not one (#342, the paste wait's rule).
-            let at_prompt = matches!(step.wait, PlannedWait::Prompt)
+            let pager = self.pager_shown();
+            let at_prompt = !pager
+                && matches!(step.wait, PlannedWait::Prompt)
                 && self.screen.fresh
                 && self.screen.at_prompt(&self.plan.prompt_end);
             // It wrote past the prompt waited for (a console's log message):
             // Enter, once, shows it again (#513).
-            let past = !pressed_enter
+            let past = !pager
+                && !pressed_enter
                 && self.wrote_past().is_some_and(|prompt| match &step.wait {
                     PlannedWait::Prompt => true,
                     PlannedWait::For(pattern) => pattern.find(prompt).is_some(),
@@ -2409,6 +2527,8 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                 });
             let until = if at_prompt {
                 (Instant::now() + PROMPT_SETTLE).min(deadline)
+            } else if pager {
+                (Instant::now() + PAGER_SETTLE).min(deadline)
             } else if past {
                 (Instant::now() + PAST_PROMPT_SETTLE).min(deadline)
             } else {
@@ -2427,6 +2547,15 @@ impl<R: FnMut(RunEvent)> Runner<'_, R> {
                         // Quiet at the prompt (even if only just in time).
                         self.screen.consume(self.screen.all().len());
                         return Waited::Done;
+                    }
+                    if pager && Instant::now() < deadline {
+                        if !self.next_page() {
+                            return Waited::Ended(RunEnd::SessionEnded {
+                                step: index,
+                                line: self.line.clone(),
+                            });
+                        }
+                        continue;
                     }
                     if past && Instant::now() < deadline {
                         pressed_enter = true;

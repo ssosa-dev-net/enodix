@@ -130,6 +130,7 @@ mod secret_managers;
 mod serve;
 mod session_windows;
 mod sftp;
+mod space;
 mod steps;
 mod tab_drag;
 #[cfg(test)]
@@ -3519,7 +3520,7 @@ fn saved_job_save_now(
 ) -> Result<Edited<Option<String>>, Refused> {
     let open = schedules::open_workspace(shell, workspace).ok();
     let edited = edit(shell, workspace, |workspace| {
-        workspace.save_job(shown.as_ref(), &job)
+        shell.approvals.save_job(workspace, shown.as_ref(), &job)
     })?;
     let result = shown
         .filter(|shown| shown.name != job.name)
@@ -3564,7 +3565,9 @@ fn saved_job_delete_now(
     shown: &SavedJob,
 ) -> Result<Edited<Option<String>>, Refused> {
     let open = schedules::open_workspace(shell, workspace).ok();
-    let edited = edit(shell, workspace, |workspace| workspace.delete_job(shown))?;
+    let edited = edit(shell, workspace, |workspace| {
+        shell.approvals.delete_job(workspace, shown)
+    })?;
     Ok(Edited {
         workspace: edited.workspace,
         result: schedules::job_deleted(schedules, open.as_ref(), &shown.name),
@@ -3614,6 +3617,37 @@ fn saved_job_plan_now(
         |_, _| Ok(plan),
     )?;
     Ok(PlannedAgain { target, plan })
+}
+
+/// What to ask before the saved job `name` runs here: it sends a file of this
+/// computer or writes files on it, and that was not approved yet (#686).
+/// Nothing for any other job.
+#[tauri::command]
+fn saved_job_question(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+) -> Result<Option<job::FileJobQuestion>, String> {
+    let guard = shell.workspace();
+    let workspace = workspace.among(guard.as_ref())?;
+    Ok(job::file_job_question(workspace, &shell.approvals, &name))
+}
+
+/// Approves on this computer what the saved job `name` reads or writes here,
+/// as the user was shown it: refused if its digest is no longer `digest`.
+#[tauri::command]
+fn saved_job_approve(
+    shell: State<'_, Shell>,
+    workspace: MadeFor,
+    name: String,
+    digest: String,
+) -> Result<(), String> {
+    let guard = shell.workspace();
+    let workspace = workspace.among(guard.as_ref())?;
+    shell
+        .approvals
+        .approve_file_job(workspace, &name, &digest)
+        .map_err(|error| error.to_string())
 }
 
 /// A started job: its id (for `job_cancel`) and its kept run's.
@@ -3691,6 +3725,9 @@ async fn job_start(
     // Every host is logged in to, also after one refused the password
     // (#488). Absent: the others are not tried then.
     go_on_anyway: Option<bool>,
+    // The file goes also to a host that says it has no room for it (#686).
+    // Absent: such a host is sent nothing.
+    ignore_space: Option<bool>,
 ) -> Result<StartedJob, String> {
     let root = shell
         .workspace()
@@ -3745,6 +3782,7 @@ async fn job_start(
         previewed,
         logins_as_of: planned.logins_as_of,
         go_on_anyway: go_on_anyway.unwrap_or(false),
+        ignore_space: ignore_space.unwrap_or(false),
         ..JobOptions::default()
     };
     // A start that would be refused keeps no run.
@@ -5338,6 +5376,8 @@ fn layout_reset(
     probes.stop_all();
     // Nor a pre-flight whose jump hosts are being logged in to (#125).
     app.state::<jumps::JumpLogins>().give_up_all();
+    // Nor one whose devices are being asked for their free space (#686).
+    app.state::<space::SpaceChecks>().cancel_all();
     let view = {
         let mut windows = tabs.lock();
         windows.reset(window).map_err(|error| error.to_string())?;
@@ -7245,6 +7285,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             });
             app.manage(tabs);
             app.manage(jumps::JumpLogins::default());
+            app.manage(space::SpaceChecks::default());
             // The paste plans given out and not yet sent (#116).
             app.manage(PasteGate::new());
             app.manage(PasteStops::default());
@@ -7528,6 +7569,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             jumps::job_jumps_answer,
             jumps::job_jumps_decide_host_key,
             jumps::job_jumps_cancel,
+            space::job_space_check,
+            space::job_space_cancel,
             files::files_open,
             files::files_answer,
             files::files_decide_host_key,
@@ -7695,6 +7738,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             saved_job_delete,
             saved_job_secret_answers,
             saved_job_plan,
+            saved_job_question,
+            saved_job_approve,
             schedules::schedules_list,
             schedules::schedules_check_dismiss,
             schedules::schedule_plan,

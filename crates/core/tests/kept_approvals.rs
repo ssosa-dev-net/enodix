@@ -19,13 +19,13 @@ use enodix_core::approvals::{
     KeptApproval, KeptApprovals, LogFolderKey, LoginBackupKey, ProxyCommandKey, RetentionKey,
     RetentionKind, TakeBackError, FILE_NAME,
 };
-use enodix_core::job::{self, JobOptions, StartError};
+use enodix_core::job::{self, JobOptions, JobStep, JobTarget, StartError};
 use enodix_core::platform::{built_in_platform, PlatformDefinition};
 use enodix_core::session::{
     AgentApprovals, AgentForwardingKey, AntiIdleText, RemoteForwardApprovals, RemoteForwardKey,
     X11Approvals,
 };
-use enodix_core::workspace::Workspace;
+use enodix_core::workspace::{SavedJob, Workspace};
 use serde_json::{json, Value};
 use support::jobs::{folder, host, snippet, Lab};
 use support::TestSshServer;
@@ -123,6 +123,21 @@ fn give_every_kind(data: &Path) {
             value: 5,
         })
         .unwrap();
+    let folder = TempDir::new().unwrap();
+    let image = folder.path().join("ios.bin").display().to_string();
+    let send = SavedJob::new(
+        "Images",
+        JobStep::SendFile {
+            file: image,
+            destination: "flash:".into(),
+            overwrite: true,
+        },
+        JobTarget::Folder {
+            path: String::new(),
+        },
+    );
+    let mut workspace = Workspace::open(folder.path()).unwrap();
+    approvals.save_job(&mut workspace, None, &send).unwrap();
     approvals.approve_git_folder(git_folder()).unwrap();
     AgentApprovals::in_data_folder(data)
         .remember(agent_to("r1.yaml"))
@@ -207,6 +222,11 @@ fn every_kind_is_listed_with_what_it_covers_and_when_it_was_given() {
     assert_eq!(values(backup, "Credential profile"), ["lab"]);
     // No list of workspaces here: the id is all there is to say.
     assert!(values(backup, "Workspace")[0].contains("id w1"));
+    let job = one(&list, ApprovalKind::FileJob);
+    assert!(values(job, "File on this computer")[0].ends_with("ios.bin"));
+    assert_eq!(values(job, "Folder on the devices"), ["flash:"]);
+    assert_eq!(values(job, "Hosts"), ["every host of the workspace"]);
+    assert_eq!(values(job, "Files already there"), ["are replaced"]);
     let folder = one(&list, ApprovalKind::LogFolder);
     assert_eq!(values(folder, "Folder"), ["/srv/logs"]);
     let ca = one(&list, ApprovalKind::CaFile);
