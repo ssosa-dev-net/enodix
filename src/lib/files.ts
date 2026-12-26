@@ -68,6 +68,8 @@ export type BrowserEvent =
       reason: string;
       hint: string | null;
       folder: string | null;
+      /** Its folders can be read with `dir` (`listByCommand`, #689). */
+      lists: boolean;
       kept: boolean;
     }
   /** `kept`: as above; false once a device may have refused it. */
@@ -129,6 +131,41 @@ export const listFiles = (id: number, folder: string, path: string) =>
 /** The free and total space of `folder`, where the device says (#167). */
 export const folderSpace = (id: number, folder: string) =>
   invoke<Space | null>("files_space", { id, folder });
+
+/** A file or folder as the device's `dir` lists it (#689). */
+export interface DirEntry {
+  name: string;
+  kind: EntryKind;
+  size: number;
+  /** In the device's own words and by its clock; null without a date. */
+  modified: string | null;
+}
+
+/** What `dir` came to: a folder, or an answer the core did not understand
+ * whole, with why and the device's text. */
+export type DirAnswer =
+  | {
+      kind: "listed";
+      listing: {
+        folder: string;
+        /** Null at the top of a file system. */
+        parent: string | null;
+        entries: DirEntry[];
+        space: Space | null;
+      };
+    }
+  | { kind: "unread"; reason: string; text: string };
+
+/** An answer, and when it came. */
+export interface Dir {
+  answer: DirAnswer;
+  at: Date;
+}
+
+/** Lists `path` (`flash:`, `flash:/images`) on a device with no SFTP from
+ * what its `dir` prints: one more login, with its questions (#689). */
+export const listByCommand = (id: number, path: string) =>
+  invoke<DirAnswer>("files_list_by_command", { id, path });
 
 /** Something in a folder that will not go, and why (#165). */
 export interface Skipped {

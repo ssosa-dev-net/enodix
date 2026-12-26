@@ -69,6 +69,7 @@ import {
   sessionWindows,
   severalInAWindow,
   systemSshFromSessionWindow,
+  tabsDraggedBetweenWindows,
 } from "./session-windows.mjs";
 import { hostSession, quickConnections, serial, telnet } from "./sessions.mjs";
 import { keptLayouts, multiSend, sidePanels, tabsAndPanes } from "./tabs.mjs";
@@ -268,6 +269,13 @@ export const AREAS = [
     start: "session",
     needs: ["pasteSafety"],
     run: hungSessionWindow,
+  },
+  {
+    name: "tabsDraggedBetweenWindows",
+    group: "terminals",
+    start: "session",
+    needs: ["pasteSafety"],
+    run: tabsDraggedBetweenWindows,
   },
   {
     name: "systemSshFromSessionWindow",

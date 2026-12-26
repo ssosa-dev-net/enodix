@@ -68,6 +68,7 @@ const scpOnly = () =>
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
     kept: false,
   });
 const find = (selector: string) => slot.querySelector<HTMLElement>(selector);

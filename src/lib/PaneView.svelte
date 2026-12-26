@@ -16,6 +16,7 @@
     ViewName,
   } from "./layout";
   import type { Environment, Role } from "./workspace";
+  import type { Point } from "./windows";
 
   /** What a tab shows about its session, or about its view (#68). */
   export interface TabInfo {
@@ -47,6 +48,11 @@
     close: (tab: TabId) => void;
     /** `index` counts the target pane's other tabs. */
     move: (tab: TabId, pane: PaneId, index: number) => void;
+    /** The tab is dragged outside the window, the pointer at `at` of the
+     * page (#209); null: back inside, or called off. */
+    dragOut?: (tab: TabId, at: Point | null) => void;
+    /** The tab was dropped at `at`, outside the window. */
+    dropOut?: (tab: TabId, at: Point) => void;
     newTab: (pane: PaneId) => void;
     split: (pane: PaneId, direction: SplitDirection) => void;
     closePane: (pane: PaneId) => void;
@@ -88,6 +94,7 @@
   import WindowControls from "./WindowControls.svelte";
   import SessionMenu, { type SessionAction } from "./SessionMenu.svelte";
   import { wheelSideways } from "./sideways";
+  import { arriving, dropPlace, outside } from "./tabDrag.svelte";
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
 
   interface Props {
@@ -158,6 +165,8 @@
     x: number;
     y: number;
     moving: boolean;
+    /** Outside the window (#209). */
+    out: boolean;
   } | null>(null);
   /** Set just after a drag ends, so the click that follows does nothing. */
   let dragged = false;
@@ -291,17 +300,65 @@
     )
       return;
     (event.currentTarget as Element).setPointerCapture(event.pointerId);
-    drag = { tab, x: event.clientX, y: event.clientY, moving: false };
+    dragged = false;
+    drag = {
+      tab,
+      x: event.clientX,
+      y: event.clientY,
+      moving: false,
+      out: false,
+    };
   }
 
   function onpointermove(event: PointerEvent) {
-    if (!drag || drag.moving) return;
-    const distance = Math.hypot(event.clientX - drag.x, event.clientY - drag.y);
-    if (distance >= DRAG_THRESHOLD) drag.moving = true;
+    if (!drag) return;
+    const at = { x: event.clientX, y: event.clientY };
+    if (Math.hypot(at.x - drag.x, at.y - drag.y) >= DRAG_THRESHOLD)
+      drag.moving = true;
+    if (!drag.moving) return;
+    const out = outside(at);
+    if (out) handlers.dragOut?.(drag.tab, at);
+    else if (drag.out) handlers.dragOut?.(drag.tab, null);
+    drag.out = out;
   }
 
-  /** Drops the dragged tab where the pointer is: into a pane's tab bar at
-   * that place, or onto a pane (at the end of its tabs). */
+  /** Calls the drag off: the tab stays where it is. */
+  function endDrag() {
+    if (drag?.out) handlers.dragOut?.(drag.tab, null);
+    drag = null;
+  }
+
+  // Escape calls a drag off, and is not typed in the terminal that has the
+  // keys.
+  const dragging = $derived(drag?.moving ?? false);
+  $effect(() => {
+    if (!dragging) return;
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      endDrag();
+      // The release that follows is not a click on the tab either.
+      dragged = true;
+      addEventListener("pointerup", () => setTimeout(() => (dragged = false)), {
+        once: true,
+        capture: true,
+      });
+    };
+    addEventListener("keydown", cancel, true);
+    return () => removeEventListener("keydown", cancel, true);
+  });
+  // The pane may go while a tab of it is dragged, too.
+  $effect(() => () => untrack(endDrag));
+  // A tab that goes while it is dragged (its session closed by itself) takes
+  // the pointer's events with it.
+  $effect(() => {
+    if (drag && !(node.kind === "pane" && node.tabs.includes(drag.tab)))
+      untrack(endDrag);
+  });
+
+  /** Drops the dragged tab where the pointer is (`dropPlace`), or outside
+   * the window (#209). */
   function onpointerup(event: PointerEvent) {
     const ended = drag;
     drag = null;
@@ -309,23 +366,14 @@
     // The click that may follow the drag is not a click on the tab.
     dragged = true;
     setTimeout(() => (dragged = false));
-    const target = document
-      .elementFromPoint(event.clientX, event.clientY)
-      ?.closest<HTMLElement>("[data-pane]");
-    if (!target) return;
-    const pane = Number(target.dataset.pane);
-    const bar = target.closest("[data-tab-bar]");
-    let index = Number.MAX_SAFE_INTEGER;
-    if (bar) {
-      const others = [
-        ...bar.querySelectorAll<HTMLElement>("[data-tab]"),
-      ].filter((element) => Number(element.dataset.tab) !== ended.tab);
-      index = others.filter((element) => {
-        const box = element.getBoundingClientRect();
-        return box.left + box.width / 2 < event.clientX;
-      }).length;
+    const at = { x: event.clientX, y: event.clientY };
+    if (outside(at)) {
+      handlers.dropOut?.(ended.tab, at);
+      return;
     }
-    handlers.move(ended.tab, pane, index);
+    if (ended.out) handlers.dragOut?.(ended.tab, null);
+    const place = dropPlace(at, ended.tab);
+    if (place) handlers.move(ended.tab, place.pane, place.index);
   }
 
   /** The name typed in a tab being renamed. */
@@ -403,6 +451,8 @@
     <div
       class="bar"
       class:framed={top && right}
+      class:arriving={arriving.pane === pane.id}
+      data-arriving={arriving.pane === pane.id || undefined}
       bind:this={bar}
       data-tab-bar={pane.id}
       data-pane={pane.id}
@@ -450,8 +500,8 @@
               onpointerdown={(event) => onpointerdown(event, tab)}
               {onpointermove}
               {onpointerup}
-              onpointercancel={() => (drag = null)}
-              onlostpointercapture={() => (drag = null)}
+              onpointercancel={endDrag}
+              onlostpointercapture={endDrag}
               onmousedown={(event) => {
                 // The keys stay with the terminal.
                 if (
@@ -827,6 +877,11 @@
     color: var(--text);
   }
 
+  /* A tab dragged from another window would go into this pane (#209). */
+  .bar.arriving {
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+
   /* A tab not shown that printed something or rang the bell (#106). */
   .name.unseen {
     color: var(--text);
@@ -918,6 +973,7 @@
 
   .tab.dragging {
     opacity: 0.6;
+    cursor: grabbing;
   }
 
   .name {

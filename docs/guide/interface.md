@@ -277,7 +277,9 @@ it, and the terminals in tabs and split panes.
   the device's listing, to upload from and download into). Edit on a file
   opens it in a text editor in place of the listing; Permissions… on a row
   shows and sets its mode; Keep file times (header, on) gives SFTP transfers their
-  source's modification time. [Files on a device](files.md) covers all of it: what
+  source's modification time. On Cisco IOS, which has no file browser, the tab
+  sends and fetches by path and **List files** shows a folder when asked.
+  [Files on a device](files.md) covers all of it: what
   each platform needs, transfers and the limits.
 - **Port forwards tab**: an SSH host's port forwards on a connection of
   their own, with no terminal, titled "Forwards" and the host's name. Open it
@@ -314,7 +316,9 @@ it, and the terminals in tabs and split panes.
   own, live, with its scrollback and screen: "Open in new window" in its
   menu or its tab's context menu (or Ctrl+Shift+N), or "Open in the
   window of …" to add it as a tab to a session window already open
-  (from the main window or from another session window). A session
+  (from the main window or from another session window). Dragging its tab
+  does the same: onto another window's tabs or panes to move it there, or
+  outside every window for one of its own; Escape calls the drag off. A session
   window has tabs and split panes like the main window (split right or
   down, close pane, drag tabs between panes; the tab shortcuts work on
   its own tabs), each session with its header and terminal, and the

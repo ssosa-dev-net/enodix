@@ -119,6 +119,7 @@ test("over SCP the tab says permissions cannot be changed, and offers no action"
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
   });
   expect(
     target.querySelector("[data-files-permissions-unavailable]")!.textContent,
@@ -136,6 +137,7 @@ test("over SCP the time is sent only when its own box, off as it starts, is tick
     reason: "no SFTP",
     hint: null,
     folder: null,
+    lists: false,
   });
   const box = target.querySelector<HTMLInputElement>(
     "[data-files-keep-times-scp]",
