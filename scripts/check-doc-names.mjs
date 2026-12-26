@@ -42,6 +42,8 @@ export const EXCEPTIONS = {
     "docs/old/runbook.md",
     "docs/check.py",
   ],
+  // Made-up names of files that are no documentation.
+  "scripts/docs-only.test.mjs": ["docs/dev/tool.mjs", "docs/images/x.html"],
 };
 
 const OWN_PAGES = /https:\/\/github\.com\/ssosa-dev-net\/enodix\/blob\/main\//g;

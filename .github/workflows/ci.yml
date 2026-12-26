@@ -4,7 +4,9 @@
 # `npm run test:python` (the Python bridge against the headless binary), on
 # Linux and on Windows, each on x64 and on ARM64 (#172). The containerlab suite and the installer checks
 # need a lab or Windows Sandbox and stay local (docs/dev/releasing.md); the
-# smoke test has a job of its own below.
+# smoke test has a job of its own below. A pull request that changes
+# documentation only gets the checks of the documents, under the same names
+# (`changes` below).
 name: CI
 
 on:
@@ -32,8 +34,73 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  # The branch rule of `main` waits for "Check (...)" and "Smoke test
+  # (Windows)" by name (#490), so these must report on every pull request: a
+  # workflow left out by `paths:` would leave them waiting for ever. This job
+  # says whether only documentation changed (scripts/docs-only.mjs); then
+  # `check-docs` reports under the names of `check`. A job left out by its own
+  # `if` never makes its matrix, so it does not report under those names. If
+  # this job fails, or on a push to `main`, everything runs. So it does for a
+  # pull request into another branch: moved to `main` later it brings that
+  # branch's code along, and no new run starts.
+  changes:
+    name: What changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.files.outputs.docs_only }}
+    steps:
+      # The merge of the pull request and its two parents.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Only documentation?
+        id: files
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        shell: bash
+        run: node scripts/docs-only.mjs | tee -a "$GITHUB_OUTPUT"
+
+  check-docs:
+    name: Check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.docs_only == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        # The names of `check`. The documents are the same on every system,
+        # so all four run on Linux.
+        os: [ubuntu-24.04, windows-latest, ubuntu-24.04-arm, windows-11-arm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      - name: Format check (Prettier)
+        run: npx --no-install prettier --check .
+
+      - name: Changelog fragments (their tests, then a check of changelog.d/)
+        run: npm run changelog:check
+
+      - name: Named documents exist (the check's tests, then the check)
+        run: npm run docs:check
+
   check:
     name: Check (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -229,6 +296,8 @@ jobs:
   # that whole run is part of it.
   smoke-build:
     name: Smoke test build (Windows)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -283,6 +352,7 @@ jobs:
   smoke-areas:
     name: Smoke test areas (${{ matrix.group }})
     needs: smoke-build
+    if: ${{ !cancelled() && needs.smoke-build.result == 'success' }}
     strategy:
       # One run shows what fails in every group.
       fail-fast: false
@@ -345,16 +415,22 @@ jobs:
 
   # One name for the smoke test, whatever its groups are called, that a branch
   # rule can require. `always()`: a job left out would count as passed there.
+  # Only when documentation alone changed may both be left out.
   smoke:
     name: Smoke test (Windows)
     if: always()
-    needs: [smoke-build, smoke-areas]
+    needs: [changes, smoke-build, smoke-areas]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every group passed
         env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           RESULTS: ${{ needs.smoke-build.result }} ${{ needs.smoke-areas.result }}
         run: |
-          echo "the build and the groups: $RESULTS"
-          [ "$RESULTS" = "success success" ]
+          echo "only documentation: ${DOCS_ONLY:-no answer}; the build and the groups: $RESULTS"
+          if [ "$DOCS_ONLY" = true ]; then
+            [ "$RESULTS" = "skipped skipped" ]
+          else
+            [ "$RESULTS" = "success success" ]
+          fi
