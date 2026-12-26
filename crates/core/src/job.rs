@@ -2181,14 +2181,21 @@ pub fn plan_again(
     run: &results::StoredRun,
 ) -> Result<JobPlan, PlanError> {
     if run.not_run.is_some() {
-        let job = SavedJob {
+        // A schedule's limit left some of its job's hosts: the job's own
+        // approval covers those too.
+        let of_job = run
+            .saved_job
+            .as_deref()
+            .and_then(|name| workspace.saved_job(name))
+            .filter(|job| job.step == run.step && covers(workspace, &job.target, &run.target));
+        let own = SavedJob {
             name: run.saved_job.clone().unwrap_or_default(),
             step: run.step.clone(),
             target: run.target.clone(),
             ignored_answers: Vec::new(),
             settings: Default::default(),
         };
-        saved_files::may_plan(workspace, profiles.approvals(), &job)?;
+        saved_files::may_plan(workspace, profiles.approvals(), of_job.unwrap_or(&own))?;
     }
     let plan = plan(workspace, profiles, &run.target, &run.step)?;
     Ok(plan.of_saved_job(workspace, run.saved_job.as_deref()))
@@ -2242,6 +2249,18 @@ pub fn plan_saved(
         .with_settings(&job.settings)?
         .of_saved_job(workspace, Some(&job.name));
     Ok((job.target.clone(), plan))
+}
+
+/// Whether `part` is `whole`, or some of its hosts by name.
+fn covers(workspace: &Workspace, whole: &JobTarget, part: &JobTarget) -> bool {
+    if part == whole {
+        return true;
+    }
+    let JobTarget::Hosts { ids } = part else {
+        return false;
+    };
+    target_hosts(workspace, whole)
+        .is_ok_and(|hosts| !ids.is_empty() && ids.iter().all(|id| hosts.contains(id)))
 }
 
 /// The hosts `target` names, each once, in order.

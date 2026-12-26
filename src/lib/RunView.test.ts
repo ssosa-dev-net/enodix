@@ -89,8 +89,10 @@ test("a file job that did not run is not saved from its run, which would approve
     overwrite: false,
   } as const;
   const saves = () => document.querySelector("[data-save-job=open]");
-  await show(kept({ step, saved_job: "Pulled", not_run: "not approved here" }));
+  const not_run = `the job sends ${step.file} from this computer`;
+  await show(kept({ step, saved_job: "Pulled", not_run }));
   expect(saves()).toBeNull();
+  expect(document.body.textContent).not.toContain("\u202E");
   expect(document.querySelector("[data-run-file-name]")?.textContent).toContain(
     "id\\u{202E}.txt",
   );

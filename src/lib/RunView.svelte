@@ -383,7 +383,7 @@
     </p>
   {:else}
     <header>
-      <h2>{runTitle(run)}</h2>
+      <h2>{visible(runTitle(run))}</h2>
       <span class="meta"
         >{targetLabel(run)} · {when(run.started)} · {runState(run) === "running"
           ? "running"
@@ -414,7 +414,7 @@
       {/if}
       {#if run.not_run}
         <p class="note" data-run-not-run>
-          Did not run: {run.not_run}.
+          Did not run: {visible(run.not_run)}.
         </p>
       {/if}
       {#if run.git_store}

@@ -11,7 +11,7 @@ use enodix_core::approvals::{
 };
 use enodix_core::credentials::Profiles;
 use enodix_core::inventory::Limit;
-use enodix_core::job::results::RunStore;
+use enodix_core::job::results::{RunStore, StoredRun};
 use enodix_core::job::{
     self, FileJobQuestion, HostState, JobPlan, JobStep, JobTarget, PlanError, Unattended,
 };
@@ -361,22 +361,37 @@ fn a_refused_run_is_not_planned_again_until_its_job_is_approved() {
         .keep_not_run("ws", &folder("Site"), &step, Some("Pulled"), "not approved")
         .unwrap();
     let kept = runs.run("ws", &id).unwrap();
+    // The run of a schedule that had a limit names its hosts.
+    let within = |id: &str| {
+        let mut within = kept.clone();
+        within.target = JobTarget::Hosts {
+            ids: vec![HostId::new(id)],
+        };
+        within
+    };
+    let limited = within("Site/r1.yaml");
 
     let approvals = Approvals::in_memory();
-    let again = || {
+    let again = |run: &StoredRun| {
         let profiles = Profiles::new(&lab.store, &lab.workspace).with_approvals(approvals.clone());
-        job::plan_again(&lab.workspace, &profiles, &kept)
+        job::plan_again(&lab.workspace, &profiles, run)
     };
-    let refused = again().unwrap_err();
-    assert!(
-        matches!(refused, PlanError::FileJobNotApproved { .. }),
-        "{refused:?}"
-    );
+    for run in [&kept, &limited] {
+        let refused = again(run).unwrap_err();
+        assert!(
+            matches!(refused, PlanError::FileJobNotApproved { .. }),
+            "{refused:?}"
+        );
+    }
     let asked = question(&lab, &approvals, "Pulled").unwrap();
     approvals
         .approve_file_job(&lab.workspace, "Pulled", &asked.digest)
         .unwrap();
-    assert_eq!(again().unwrap().step, step);
+    for run in [&kept, &limited] {
+        assert_eq!(again(run).unwrap().step, step);
+    }
+    // A host the job does not have is not part of the yes.
+    assert!(again(&within("Other/r2.yaml")).is_err());
 }
 
 /// Such a path could change what a terminal shows of the refusal.
