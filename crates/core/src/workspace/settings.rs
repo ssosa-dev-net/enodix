@@ -1183,15 +1183,7 @@ fn read_each(document: &Mapping) -> ReadSettings {
         unusable_jump_host,
         legacy_crypto: usable(read_flag(document, LEGACY_CRYPTO), unusable),
         agent_forwarding: usable(read_flag(document, AGENT_FORWARDING), unusable),
-        x11_forwarding: usable(
-            read_choice(
-                document,
-                X11_FORWARDING,
-                X11Forwarding::parse,
-                X11Forwarding::expected,
-            ),
-            unusable,
-        ),
+        x11_forwarding: usable(read_x11_forwarding(document), unusable),
         answer_login: usable(read_flag(document, ANSWER_LOGIN), unusable),
         enter_enable: usable(read_flag(document, ENTER_ENABLE), unusable),
         connect_timeout: usable(read_connect_timeout(document), unusable),
@@ -1305,6 +1297,20 @@ fn read_each(document: &Mapping) -> ReadSettings {
         unusable: errors,
         forwards: dropped,
     }
+}
+
+/// An `x11_forwarding` setting (#687); `false` is `off`, as some YAML
+/// readers turn an unquoted off into it.
+fn read_x11_forwarding(document: &Mapping) -> Result<Option<X11Forwarding>, String> {
+    if let Some(Value::Bool(false)) = document.get(X11_FORWARDING).map(plain) {
+        return Ok(Some(X11Forwarding::Off));
+    }
+    read_choice(
+        document,
+        X11_FORWARDING,
+        X11Forwarding::parse,
+        X11Forwarding::expected,
+    )
 }
 
 /// A `proxy` setting (#127), checked; `off` (or `false`, as some YAML

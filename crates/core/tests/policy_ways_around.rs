@@ -213,26 +213,33 @@ async fn agent_forwarding_forbidden_takes_it_from_an_open_session() {
 
 // --- X11 ---
 
-#[tokio::test]
-async fn x11_forwarding_forbidden_asks_nobody_and_says_so() {
-    let in_force = policy(NO_X11);
-    let server = TestSshServer::start().await;
-    let display = XServer::start().await;
-    let manager = manager();
-    let options = || OpenOptions {
+/// Forwards X11 to `display` without asking, where no host's setting asks.
+fn x11_to(display: &XServer) -> OpenOptions {
+    OpenOptions {
         forward_x11_without_asking: true,
         x11_display: display.display(),
         ..OpenOptions::default()
-    };
-    let session = |kind: &str| {
-        let lab = Lab::new(&[(
-            "r1.yaml",
-            host(&server, "frr", &format!("x11_forwarding: {kind}\n")),
-        )]);
-        (session_to_r1(&lab).0, lab)
-    };
+    }
+}
 
-    let (id, mut events) = manager.open_host(session("limited").0, SIZE, options());
+/// A session to a host whose `x11_forwarding` is `kind`.
+fn session_with_x11(server: &TestSshServer, kind: &str) -> (HostSession, Lab) {
+    let lab = Lab::new(&[(
+        "r1.yaml",
+        host(server, "frr", &format!("x11_forwarding: {kind}\n")),
+    )]);
+    (session_to_r1(&lab).0, lab)
+}
+
+#[tokio::test]
+async fn x11_forwarding_forbidden_asks_nobody_and_says_so() {
+    let _in_force = policy(NO_X11);
+    let server = TestSshServer::start().await;
+    let display = XServer::start().await;
+    let manager = manager();
+
+    let (session, _lab) = session_with_x11(&server, "limited");
+    let (id, mut events) = manager.open_host(session, SIZE, x11_to(&display));
     let output = connected(&mut events).await;
     assert!(
         output.contains(
@@ -241,17 +248,28 @@ async fn x11_forwarding_forbidden_asks_nobody_and_says_so() {
         "{output:?}"
     );
     assert_eq!(manager.x11_forwarded(id).unwrap(), None);
+    assert_eq!(server.quirks().x11_asked(), []);
+}
 
-    // Full alone forbidden: it is not made limited, and limited is asked.
-    in_force.becomes(NO_FULL_X11);
-    let (_id, mut events) = manager.open_with(session("full").0.target, SIZE, options());
+#[tokio::test]
+async fn full_x11_forwarding_forbidden_is_not_made_limited() {
+    let _in_force = policy(NO_FULL_X11);
+    let server = TestSshServer::start().await;
+    let display = XServer::start().await;
+    let manager = manager();
+
+    let (session, _lab) = session_with_x11(&server, "full");
+    let (_id, mut events) = manager.open_host(session, SIZE, x11_to(&display));
     let output = connected(&mut events).await;
     assert!(
         output.contains("allows limited X11 forwarding only"),
         "{output:?}"
     );
     assert_eq!(server.quirks().x11_asked(), []);
-    let (_id, mut events) = manager.open_host(session("limited").0, SIZE, options());
+
+    // Limited is still asked about.
+    let (session, _lab) = session_with_x11(&server, "limited");
+    let (_id, mut events) = manager.open_host(session, SIZE, x11_to(&display));
     assert_eq!(next_state(&mut events).await, SessionState::Connecting);
     let question = tokio::time::timeout(WAIT, events.next()).await.unwrap();
     assert!(matches!(question, Some(SessionEvent::X11Forwarding(_))));
