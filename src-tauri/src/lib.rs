@@ -129,6 +129,7 @@ mod serve;
 mod session_windows;
 mod sftp;
 mod steps;
+mod tab_drag;
 #[cfg(test)]
 mod tests;
 mod tftp;
@@ -5194,6 +5195,12 @@ enum LayoutEdit {
         pane: PaneId,
         index: usize,
     },
+    /// Gives a tab dragged here from another window its place (#209).
+    PlaceArrived {
+        tab: TabId,
+        pane: PaneId,
+        index: usize,
+    },
     Split {
         pane: PaneId,
         direction: Split,
@@ -5361,6 +5368,11 @@ fn apply_layout_edit(
             windows.end_group();
             return Ok(None);
         }
+        LayoutEdit::PlaceArrived { tab, pane, index } => {
+            return windows
+                .place_arrived(window, tab, pane, index)
+                .map(|()| None)
+        }
         _ => {}
     }
     let mut layout = windows
@@ -5436,7 +5448,8 @@ fn apply_layout_edit(
         | LayoutEdit::JoinPane { .. }
         | LayoutEdit::LeaveGroup { .. }
         | LayoutEdit::LeaveMember { .. }
-        | LayoutEdit::EndGroup => unreachable!("group edits are applied above"),
+        | LayoutEdit::EndGroup
+        | LayoutEdit::PlaceArrived { .. } => unreachable!("applied above"),
     })
 }
 
@@ -7361,6 +7374,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // windows' pages are asked whether they answer.
             session_windows::watch_main(&main);
             app.manage(session_windows::Answers::default());
+            app.manage(tab_drag::DraggedOver::default());
             session_windows::ask_pages(app.handle().clone());
             Ok(())
         })
@@ -7493,6 +7507,9 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             session_windows::session_window_take_back,
             session_windows::session_window_take_tab,
             session_windows::session_dock_all,
+            tab_drag::tab_drag_over,
+            tab_drag::tab_drag_left,
+            tab_drag::tab_drop,
             session_windows::session_windows_list,
             session_windows::snippet_target,
             session_windows::terminal_used,
