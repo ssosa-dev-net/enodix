@@ -88,7 +88,8 @@ impl GitRepositories {
 pub struct OuterRepository {
     /// The folder, links followed.
     pub folder: String,
-    /// The top folder of the repository it is in.
+    /// The top folder of the repository it is in; `folder` itself when that
+    /// was allowed for the repository around it and is a submodule now.
     pub repository: String,
     /// The user allowed commits from the one into the other.
     pub approved: bool,
@@ -243,12 +244,35 @@ impl ConfigStore {
         }
     }
 
+    /// [`check_repository`], and one thing more: whoever can write to the
+    /// repository around an allowed folder can put a submodule, a
+    /// repository of their choice, in its place. That is not what the user
+    /// allowed, so it is asked about as a repository around itself.
+    fn place(&self, git: &Git) -> Result<Place, String> {
+        let mut place = check_repository(git)?;
+        if place.outer.is_none() {
+            let folder = exact_text(&place.root).unwrap_or_default();
+            if self.approvals.git_folder_known(&folder)
+                && !git
+                    .run(&["rev-parse", "--show-superproject-working-tree"], None)?
+                    .trim()
+                    .is_empty()
+            {
+                place.outer = Some(GitFolderKey {
+                    repository: folder.clone(),
+                    folder,
+                });
+            }
+        }
+        Ok(place)
+    }
+
     /// The repository that backups into `folder` would be committed to, when
     /// that is one around it and not its own (`None`): the user is told and
     /// asked before the first commit. An error is why `folder` cannot be
     /// used at all. Blocks while `git` runs.
     pub fn outer_repository(&self, folder: &Path) -> Result<Option<OuterRepository>, String> {
-        let place = check_repository(&self.git_in(folder))?;
+        let place = self.place(&self.git_in(folder))?;
         Ok(place.outer.map(|key| OuterRepository {
             approved: self.approvals.git_folder_approved(&key),
             folder: key.folder,
@@ -264,7 +288,7 @@ impl ConfigStore {
             folder: folder.to_string(),
             repository: repository.to_string(),
         };
-        let place = check_repository(&self.git_in(Path::new(folder)))?;
+        let place = self.place(&self.git_in(Path::new(folder)))?;
         if place.outer.as_ref() != Some(&shown) {
             return Err(format!(
                 "{folder} is no longer a folder of the git repository {repository}"
@@ -309,28 +333,33 @@ impl ConfigStore {
         hosts: &[(HostId, MaskRules)],
         label: &str,
     ) -> Result<GitOutcome, String> {
-        let git = self.git_in(repository);
-        let Place { root, outer } = check_repository(&git)?;
-        if let Some(key) = &outer {
-            if !self.approvals.git_folder_approved(key) {
-                return Err(format!(
-                    "{} is inside another git repository, {}, and committing there has not been \
-                     allowed: allow it in the app, in Preferences under Config git store, or run \
-                     git init in the folder for a repository of its own",
-                    repository.display(),
-                    key.repository
-                ));
-            }
-        }
-        let git_folder = git.folder("--absolute-git-dir")?;
         // One run at a time in a repository: git itself would refuse the
-        // second one's index lock.
+        // second one's index lock. Before anything is checked, so that what
+        // was found and allowed still holds after the wait.
         let _git = self
             .git_running
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let git = self.git_in(repository);
+        let Place { root, outer } = self.place(&git)?;
         if let Some(key) = &outer {
-            if let Some(why) = why_not_now(&git, &git_folder)? {
+            if !self.approvals.git_folder_approved(key) {
+                let what = if key.folder == key.repository {
+                    "is now a submodule, another repository than the one you allowed,".into()
+                } else {
+                    format!("is inside another git repository, {},", key.repository)
+                };
+                return Err(format!(
+                    "{} {what} and committing there has not been allowed: allow it in the app, \
+                     in Preferences under Config git store, or choose another folder there",
+                    repository.display()
+                ));
+            }
+        }
+        let git_folder = git.folder("--absolute-git-dir")?;
+        if let Some(key) = &outer {
+            let top = self.git_in(Path::new(&key.repository));
+            if let Some(why) = why_not_now(&top, &git_folder)? {
                 return Err(format!(
                     "the git repository {} {why}. Finish that first: the next backup that finds \
                      it ready commits what is new",
@@ -647,7 +676,7 @@ fn exact_text(path: &Path) -> Result<String, String> {
 }
 
 /// What a `git` that waits for the user leaves in its folder meanwhile.
-const UNDER_WAY: [(&str, &str); 7] = [
+const UNDER_WAY: [(&str, &str); 9] = [
     ("rebase-merge", "is in the middle of a rebase"),
     (
         "rebase-apply",
@@ -658,12 +687,17 @@ const UNDER_WAY: [(&str, &str); 7] = [
     ("REVERT_HEAD", "is in the middle of a revert"),
     ("sequencer", "is in the middle of a cherry-pick or a revert"),
     ("BISECT_LOG", "is in the middle of a bisect"),
+    // Of a squash, or a pick that is not committed yet: the message, which
+    // any commit deletes. After the others, which leave one too.
+    ("SQUASH_MSG", "has a commit prepared that is not made yet"),
+    ("MERGE_MSG", "has a commit prepared that is not made yet"),
 ];
 
 /// Why the user's own repository, whose git folder is `git_folder`, takes no
-/// commit now, if so: one in the middle of a rebase would become part of it,
+/// commit now, if so (`git` runs at its top): one in the middle of a rebase would become part of it,
 /// one on no branch would be lost at the next checkout, and `git add` would
-/// mark a file in conflict as solved.
+/// mark a file in conflict as solved (one elsewhere in it makes `git diff
+/// --relative` crash, seen with git 2.43).
 fn why_not_now(git: &Git, git_folder: &Path) -> Result<Option<String>, String> {
     if let Some((_, what)) = UNDER_WAY
         .iter()
@@ -674,9 +708,8 @@ fn why_not_now(git: &Git, git_folder: &Path) -> Result<Option<String>, String> {
     if git.run(&["symbolic-ref", "-q", "HEAD"], None).is_err() {
         return Ok(Some("is on no branch (a detached HEAD)".into()));
     }
-    // Only those below the folder are named.
     if !git.run(&["ls-files", "--unmerged"], None)?.is_empty() {
-        return Ok(Some("has files in conflict in this folder".into()));
+        return Ok(Some("has files in conflict".into()));
     }
     Ok(None)
 }

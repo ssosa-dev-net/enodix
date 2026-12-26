@@ -55,7 +55,8 @@
     try {
       await approveOuterRepository(asked);
     } catch (error) {
-      failed = String(error);
+      // Not under another folder, chosen meanwhile.
+      if (outer?.folder === asked.folder) failed = String(error);
     }
     busy = false;
     approvalsChanged();
@@ -72,9 +73,15 @@
   {@const asked = outer}
   <div class="question" role="alert" data-outer-repository="asking">
     <p>
-      This folder is inside another git repository,
-      <code>{asked.repository}</code>. Nothing is committed there until you
-      allow it. If you do:
+      {#if asked.repository === asked.folder}
+        This folder is now a submodule: a git repository of its own, not the one
+        you allowed. Whoever changed the repository around it chose where it is
+        pushed.
+      {:else}
+        This folder is inside another git repository,
+        <code>{asked.repository}</code>.
+      {/if}
+      Nothing is committed there until you allow it. If you do:
     </p>
     <ul>
       <li>
@@ -89,8 +96,9 @@
       </li>
     </ul>
     <p>
-      Your other files there are left alone. To keep the backups apart, choose
-      another folder.
+      A file that already has a host's name in this folder, such as
+      <code>Site/r1.cfg</code>, is replaced. Your other files are left alone. To
+      keep the backups apart, choose another folder.
     </p>
     <button
       type="button"

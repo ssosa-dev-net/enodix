@@ -548,6 +548,14 @@ impl Approvals {
         self.kept().git_folders.contains(key)
     }
 
+    /// Whether `folder` was approved for some repository.
+    pub(crate) fn git_folder_known(&self, folder: &str) -> bool {
+        self.kept()
+            .git_folders
+            .iter()
+            .any(|key| key.folder == folder)
+    }
+
     /// Approves commits from `key`'s folder into its repository from now on.
     pub fn approve_git_folder(&self, key: GitFolderKey) -> io::Result<()> {
         self.update(|kept, document| {

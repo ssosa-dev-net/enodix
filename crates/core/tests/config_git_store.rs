@@ -218,6 +218,47 @@ fn a_yes_counts_only_for_the_repository_that_was_shown() {
     assert!(!folder.join("Site").exists());
 }
 
+/// Whoever writes to the repository around an allowed folder can make that
+/// folder a submodule, a repository of their choice: it is asked about.
+#[test]
+fn an_allowed_folder_that_became_a_submodule_asks_again() {
+    if !git_installed() {
+        return;
+    }
+    let temp = TempDir::new().unwrap();
+    let (repo, folder, store) = outer(&temp, &Approvals::in_memory());
+    let theirs = repository_named(&temp, "theirs");
+    git(&theirs, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    let add = |path: &str| {
+        let from = theirs.to_str().unwrap();
+        let allow = "protocol.file.allow=always";
+        git(&repo, &["-c", allow, "submodule", "add", "-q", from, path]);
+        git(&repo, &["commit", "-q", "-m", "a submodule"]);
+    };
+    // One that was never allowed as something else is the user's choice.
+    add("own");
+    assert_eq!(store.outer_repository(&repo.join("own")), Ok(None));
+
+    allow(&store, &folder);
+    fs::remove_dir_all(&folder).unwrap();
+    add("netops/configs");
+    let reason = failed(back_up_r1(&store));
+    assert!(reason.contains("submodule"), "{reason}");
+    assert!(!folder.join("Site").exists());
+
+    let shown = store.outer_repository(&folder).unwrap().unwrap();
+    assert_eq!(shown.folder, shown.repository);
+    for (key, value) in [("user.name", "Tester"), ("user.email", "t@example.com")] {
+        git(&folder, &["config", key, value]);
+    }
+    allow(&store, &folder);
+    git(&folder, &["checkout", "-q", "--detach"]);
+    assert!(failed(back_up_r1(&store)).contains("on no branch"));
+    git(&folder, &["checkout", "-q", "-"]);
+    git(&folder, &["config", "commit.gpgsign", "false"]);
+    committed(back_up_r1(&store));
+}
+
 /// The user works in that repository: what they changed and staged, inside
 /// the backups' folder too, is in no commit and stays as it was.
 #[test]
@@ -302,6 +343,23 @@ fn a_busy_or_detached_outer_repository_is_left_alone() {
     git(&repo, &["checkout", "-q", branch]);
 
     committed(back_up_r1(&store));
+
+    // What is prepared but not committed keeps its message.
+    git(&repo, &["merge", "-q", "--squash", "-Xours", "side"]);
+    let prepared = repo.join(".git").join("SQUASH_MSG");
+    let message = fs::read_to_string(&prepared).unwrap();
+    left_alone("commit prepared");
+    assert_eq!(fs::read_to_string(&prepared).unwrap(), message);
+    fs::remove_file(&prepared).unwrap();
+
+    // A conflict elsewhere in the repository.
+    fs::write(repo.join("notes.txt"), "stashed\n").unwrap();
+    git(&repo, &["stash", "-q"]);
+    fs::write(repo.join("notes.txt"), "newer\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "newer"]);
+    stops_at_a_conflict(&["stash", "pop"]);
+    left_alone("in conflict");
+    git(&repo, &["reset", "-q", "--hard"]);
 
     // A conflict that nothing but the index tells of (a stash put back), in
     // the backup's own file: it is not marked as solved.

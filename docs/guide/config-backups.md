@@ -203,7 +203,9 @@ always, but nothing is written into the folder, and each run says why.
 
 - Your yes is for that folder in that repository, on this computer. Another
   folder, or a folder that another repository holds by then, asks again. A
-  workspace can neither choose the folder nor say yes for you.
+  workspace can neither choose the folder nor say yes for you. If somebody who
+  shares the outer repository turns the folder into a submodule, that asks
+  again too.
 - A scheduled backup and `enodix-cli` cannot ask. They refuse until you allowed
   the folder in the app.
 - To take it back, use **Approvals on this computer** in Preferences. What is
@@ -214,8 +216,8 @@ always, but nothing is written into the folder, and each run says why.
   hook that adds files to a commit adds them to this one too.
 - A file that already has a host's name there (`Site/r1.cfg`) is replaced.
 - During a merge, a rebase, a cherry-pick, a revert or a bisect, with a file
-  of that folder in conflict, or with no branch checked out, nothing is
-  written and the run says why. The next backup after it commits what is new.
+  in conflict, with a commit prepared but not made (`git merge --squash`), or
+  with no branch checked out, nothing is written and the run says why. The next backup after it commits what is new.
 - One repository still takes one workspace, whichever subfolders you name.
 
 To keep the backups out of the other repository, run `git init` in the
