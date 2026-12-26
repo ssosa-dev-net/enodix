@@ -328,6 +328,60 @@ export async function filesTab({
     await until("Files in the details", () => exists(".side [data-menu-open]"));
     await hostAction(evaluate, "data-open-files");
     await listed(r1, "/flash");
+    if (process.env.TRIAL_DRAG) {
+      const { execFileSync } = await import("node:child_process");
+      const { mkdirSync } = await import("node:fs");
+      const pull = async (entry, into) => {
+        mkdirSync(into, { recursive: true });
+        const at = await evaluate(`(() => {
+          const row = document.querySelector(${json(tabOf(r1))} + ' [data-files-entry="${entry}"]');
+          const it = row?.querySelector('.pulls, [data-files-open]');
+          if (!it) return null;
+          const r = it.getBoundingClientRect();
+          const d = devicePixelRatio;
+          return [(r.x + Math.min(r.width / 2, 30)) * d, (r.y + r.height / 2) * d, d, it.outerHTML];
+        })()`);
+        console.log("at", at);
+        if (!at)
+          fail(
+            "no name can be dragged: " +
+              (await evaluate(
+                `document.querySelector(${json(tabOf(r1))}).outerHTML`,
+              )),
+          );
+        console.log(
+          execFileSync(
+            "powershell",
+            [
+              "-ExecutionPolicy",
+              "Bypass",
+              "-File",
+              "scripts/smoke/trial-drag.ps1",
+              "-Into",
+              into,
+              "-X",
+              String(at[0]),
+              "-Y",
+              String(at[1]),
+              "-Picture",
+              join(process.env.SMOKE_SCREENSHOTS, "drag-" + entry),
+            ],
+            { encoding: "utf8" },
+          ),
+        );
+        console.log(
+          await evaluate(
+            `document.querySelector(${json(tabOf(r1))}).innerText`,
+          ),
+        );
+        await screenshot(`trial-${entry}`);
+      };
+      await pull("boot.bin", "C:\\dragged");
+      await clickOn(`${tabOf(r1)} [data-files-action=up]`);
+      await listed(r1, "/");
+      await pull("logs", "C:\\dragged2");
+      process.exit(0);
+    }
     if (json(await names(r1)) !== json(["boot.bin"]))
       fail(`/flash lists ${json(await names(r1))}`);
     if (
