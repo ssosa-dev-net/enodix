@@ -17,14 +17,15 @@ use super::{
     fetch, file,
     gated::{self, Place},
     held::JobLogins,
-    BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps, PlannedHost, ProfileLogin,
-    TimeoutSource,
+    BackupWork, Console, EnableSecret, JobPlan, JobStep, JobSteps, NeighbourWork, PlannedHost,
+    ProfileLogin, TimeoutSource,
 };
 use crate::approvals::{Approvals, LoginBackupKey};
 use crate::configs::{ConfigStore, GitOutcome, MaskRules, SaveOutcome};
 use crate::enrich::CollectedFacts;
 use crate::files::Hashes;
 use crate::logging::{HandedIn, PlainText};
+use crate::neighbours::{NeighbourStore, Outcome};
 use crate::past_prompt::{log_message, PastPrompt, PAST_PROMPT_SETTLE};
 use crate::policy::Forbidden;
 use crate::session::{
@@ -96,6 +97,9 @@ pub struct JobOptions {
     /// Where a config backup keeps the configurations it fetches; a config
     /// backup cannot start without it.
     pub configs: Option<ConfigStore>,
+    /// Where a search for neighbours keeps what it finds; it cannot start
+    /// without it.
+    pub neighbours: Option<NeighbourSearch>,
     /// How a script step runs its script (the interpreter, the headless
     /// binary); a script job cannot start without it.
     pub script: Option<ScriptOptions>,
@@ -128,6 +132,15 @@ pub struct JobOptions {
     pub recorded: Option<JobRecorded>,
 }
 
+/// How a search for neighbours is kept.
+#[derive(Debug, Clone)]
+pub struct NeighbourSearch {
+    pub store: NeighbourStore,
+    /// The user started it and saw what it sends: a host that answers may be
+    /// asked again the same way by the refresh, if the user turns that on.
+    pub by_hand: bool,
+}
+
 /// That a job which is to start was handed in to the record beside the logs.
 #[derive(Debug, Clone)]
 pub struct JobRecorded(pub(super) HandedIn);
@@ -140,6 +153,7 @@ impl Default for JobOptions {
             command_limit: DEFAULT_COMMAND_LIMIT,
             output_limit: DEFAULT_OUTPUT_LIMIT,
             configs: None,
+            neighbours: None,
             script: None,
             approvals: Approvals::in_memory(),
             previewed: None,
@@ -218,6 +232,12 @@ pub enum JobEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         retention: Option<String>,
     },
+    /// A host told of its neighbours, and they are kept; its
+    /// [`HostState::Done`] follows.
+    Neighbours {
+        host: HostId,
+        found: FoundNeighbours,
+    },
     /// A config backup's run was written to the git store (#163): sent
     /// once, only when a repository is named, before [`JobEvent::Finished`].
     GitStore { outcome: GitOutcome },
@@ -232,6 +252,15 @@ pub enum JobEvent {
     /// The job has ended: every host's final state and output. The last
     /// event.
     Finished(JobReport),
+}
+
+/// What a host answered to the question for its neighbours.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundNeighbours {
+    pub count: usize,
+    /// What it did not answer, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// How often a file job reports a host's progress at most.
@@ -320,9 +349,12 @@ pub enum StartError {
     /// A config backup with no [`JobOptions::configs`].
     #[error("there is nowhere to keep the configurations")]
     NoConfigStore,
-    /// A config backup planned in a workspace without an id, which keys
-    /// the config history.
-    #[error("the workspace has no id, which config backups are kept by")]
+    /// A search for neighbours with no [`JobOptions::neighbours`].
+    #[error("there is nowhere to keep the neighbours")]
+    NoNeighbourStore,
+    /// A config backup or a search for neighbours planned in a workspace
+    /// without an id, which keys what they keep.
+    #[error("the workspace has no id, which what the job fetches is kept by")]
     NoWorkspaceId,
     /// A script step with no [`JobOptions::script`]: no usable Python.
     #[error("no Python interpreter is set up to run the script")]
@@ -407,6 +439,14 @@ pub fn check(plan: &JobPlan, options: &JobOptions) -> Result<(), StartError> {
     if plan.step == JobStep::ConfigBackup {
         if options.configs.is_none() {
             return Err(StartError::NoConfigStore);
+        }
+        if plan.workspace.is_none() {
+            return Err(StartError::NoWorkspaceId);
+        }
+    }
+    if plan.step == JobStep::Neighbours {
+        if options.neighbours.is_none() {
+            return Err(StartError::NoNeighbourStore);
         }
         if plan.workspace.is_none() {
             return Err(StartError::NoWorkspaceId);
@@ -606,6 +646,20 @@ fn start_now(
         .holding(options.held_logins.clone())
         .until(cancel.clone());
     jumps.log_in_through(run.clone());
+    // Before the logins are taken out of the hosts below.
+    let mut neighbours: HashMap<HostId, KeepNeighbours> = HashMap::new();
+    if let (JobStep::Neighbours, Some(search), Some(workspace)) =
+        (&plan.step, &options.neighbours, &plan.workspace)
+    {
+        neighbours.extend(plan.hosts.iter().map(|host| {
+            let keep = KeepNeighbours {
+                store: search.store.clone(),
+                workspace: workspace.clone(),
+                by_hand: search.by_hand.then(|| host.way_digest()),
+            };
+            (host.id.clone(), keep)
+        }));
+    }
     // The hosts' logins wait where a lock wipes them, until each connects.
     let logins = JobLogins::hold(manager, as_of, &mut plan.hosts, run);
     if let JobStep::SendFile { overwrite, .. } = plan.step {
@@ -676,6 +730,7 @@ fn start_now(
             runner.jumps =
                 JumpUse::of_job(&jumps).for_host(&host.name, host.work.profile.as_deref());
             runner.patterns = patterns.clone();
+            runner.neighbours = neighbours.remove(&host.id);
             let login = (logins.clone(), index);
             let on_a_port = host.work.console.as_ref().and_then(Console::serial_port);
             let place = match on_a_port {
@@ -751,6 +806,27 @@ fn start_now(
     })
 }
 
+/// Where what one host tells of its neighbours goes.
+struct KeepNeighbours {
+    store: NeighbourStore,
+    /// The workspace's id.
+    workspace: String,
+    /// How the host is reached and what it is sent, if the user searches by
+    /// hand ([`PlannedHost::way_digest`]).
+    by_hand: Option<String>,
+}
+
+impl KeepNeighbours {
+    /// Keeps `outcome` of `host`; why it could not.
+    async fn keep(&self, host: &HostId, outcome: Outcome) -> Result<(), String> {
+        let (store, workspace, host) = (self.store.clone(), self.workspace.clone(), host.clone());
+        tokio::task::spawn_blocking(move || store.record(&workspace, &host, outcome))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// Runs one host of a job.
 struct HostRunner {
     manager: SessionManager,
@@ -761,6 +837,8 @@ struct HostRunner {
     patterns: Arc<SharedPatterns>,
     /// Where a config backup keeps what it fetches, and the workspace id.
     configs: Option<(ConfigStore, String)>,
+    /// Where its neighbours go, in a search for them.
+    neighbours: Option<KeepNeighbours>,
     text: PlainText,
     /// The plain text so far, up to the output limit.
     output: KeptOutput,
@@ -1049,6 +1127,9 @@ fn changes_prompt(line: &str) -> bool {
         .any(|(command, shortest)| word.len() >= *shortest && command.starts_with(&word))
 }
 
+/// What a backup that failed did.
+const NOTHING_BACKED_UP: &str = "nothing was backed up";
+
 /// What became of a host refused before it was connected to.
 const NOTHING_SENT: &str = "nothing was sent to it";
 
@@ -1199,6 +1280,7 @@ impl HostRunner {
             options,
             patterns: Arc::default(),
             configs,
+            neighbours: None,
             text: PlainText::new(),
             backup: None,
             typed_secret: None,
@@ -1339,6 +1421,11 @@ impl HostRunner {
         let rest = self.text.finish();
         self.add_output(rest);
         self.end_echo();
+        // What it told of before stays, beside why it did not now. The
+        // reason is the host's either way.
+        if let (Some(keep), HostState::Failed { reason }) = (&self.neighbours, &state) {
+            let _ = keep.keep(&host.id, Outcome::Failed(reason.clone())).await;
+        }
         self.state(state.clone());
         HostResult {
             id: host.id,
@@ -1657,7 +1744,57 @@ impl HostRunner {
                 return failed(reason);
             }
         }
+        if let Some(asked) = &work.neighbours {
+            if let Err(reason) = self.ask_neighbours(id, events, asked, &patterns).await {
+                return failed(reason);
+            }
+        }
         HostState::Done
+    }
+
+    /// Asks the host for its neighbours and keeps what it tells. It is
+    /// enough that it answers one of the questions.
+    async fn ask_neighbours(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+        asked: &NeighbourWork,
+        patterns: &Patterns,
+    ) -> Result<(), String> {
+        let mut answers = Vec::with_capacity(asked.questions.len());
+        for question in asked.questions {
+            let command = question.command;
+            let answer = self
+                .shown_by(
+                    id,
+                    events,
+                    command,
+                    asked.ignored_lines.as_deref(),
+                    patterns,
+                    "its neighbours were not kept",
+                )
+                .await?;
+            answers.push((*question, answer));
+        }
+        let (neighbours, notes) = crate::neighbours::answers(answers)?;
+        let found = FoundNeighbours {
+            count: neighbours.len(),
+            notes: notes.clone(),
+        };
+        let Some(keep) = &self.neighbours else {
+            unreachable!("a search starts only with a store and a workspace id")
+        };
+        let outcome = Outcome::Answered {
+            neighbours,
+            notes,
+            by_hand: keep.by_hand.clone(),
+        };
+        keep.keep(&self.id, outcome).await?;
+        let _ = self.events.send(JobEvent::Neighbours {
+            host: self.id.clone(),
+            found,
+        });
+        Ok(())
     }
 
     /// Runs a snippet's steps on the host (#162), through the core's step
@@ -1791,44 +1928,17 @@ impl HostRunner {
         patterns: &Patterns,
     ) -> Result<(), String> {
         let command = &backup.command;
-        // Output holds complete lines only: the prompt the command is
-        // typed at is not in it yet, and the one after it never is.
-        let start = self.output.text.len();
         let prompt = self.text.current_line().trim_end().to_string();
-        match self.send(id, events, command, patterns, Expect::Only).await {
-            Ok(Shown::Prompt) => {}
-            Ok(Shown::PrivilegePrompt) => return Err(asked_for_password(command)),
-            // Only the very prompt it was typed at ends a configuration: say
-            // so if the device seems to have stopped at another.
-            Err(NoPrompt::TimedOut) if patterns.prompt_end.is_match(&self.text.current_line()) => {
-                return Err(format!(
-                    "{}, and its last line {:?} is not the prompt {:?} was typed at ({}); nothing was backed up",
-                    self.no_prompt_after(&quoted(command), NoPrompt::TimedOut),
-                    self.text.current_line().trim(),
-                    command,
-                    prompt.trim()
-                ))
-            }
-            Err(error) => return Err(self.no_prompt_after(&quoted(command), error)),
-        }
-        // Only part of it was kept: never a version.
-        if self.output.is_cut() {
-            return Err(format!(
-                "{command:?} showed more than the {} a job keeps of a host's output; nothing was backed up",
-                bytes(self.options.output_limit)
-            ));
-        }
-        // A bad pattern is refused when the configuration is kept.
-        let ignored = backup
-            .ignored_lines
-            .as_deref()
-            .and_then(|pattern| Regex::new(pattern).ok());
-        let config = config_shown(
-            &self.output.text[start..],
-            &prompt,
-            command,
-            ignored.as_ref(),
-        );
+        let config = self
+            .shown_by(
+                id,
+                events,
+                command,
+                backup.ignored_lines.as_deref(),
+                patterns,
+                NOTHING_BACKED_UP,
+            )
+            .await?;
         if config.is_empty() {
             return Err(format!("{command:?} showed nothing to back up"));
         }
@@ -1836,9 +1946,13 @@ impl HostRunner {
         // prompt was a line of a configuration that paused there.
         if self.pressed_enter && config.lines().any(|line| line.trim() == prompt.trim()) {
             return Err(format!(
-                "the device showed more after the prompt that followed {command:?}, so where the configuration ends is not known; nothing was backed up"
+                "the device showed more after the prompt that followed {command:?}, so where the configuration ends is not known; {NOTHING_BACKED_UP}"
             ));
         }
+        let ignored = backup
+            .ignored_lines
+            .as_deref()
+            .and_then(|pattern| Regex::new(pattern).ok());
         let answer = Answer::of(&config, ignored.as_ref(), &prompt);
         if let Some(error) = answer.refusal(patterns.errors.as_ref()) {
             return Err(format!(
@@ -1851,7 +1965,7 @@ impl HostRunner {
             backup.config_min_lines,
             &super::masking_of(&host.work),
         ) {
-            return Err(format!("{command:?} {why}; nothing was backed up"));
+            return Err(format!("{command:?} {why}; {NOTHING_BACKED_UP}"));
         }
         let Some((store, workspace)) = &self.configs else {
             unreachable!("a config backup starts only with a store and a workspace id")
@@ -1884,6 +1998,55 @@ impl HostRunner {
         });
         self.backup = Some(outcome);
         Ok(())
+    }
+
+    /// What the device shows for `command`, which only shows something and
+    /// never changes the prompt: without its echo and the prompt after it.
+    /// `then` says in a failure what did not happen.
+    async fn shown_by(
+        &mut self,
+        id: SessionId,
+        events: &mut SessionEvents,
+        command: &str,
+        ignored_lines: Option<&str>,
+        patterns: &Patterns,
+        then: &str,
+    ) -> Result<String, String> {
+        // Output holds complete lines only: the prompt the command is
+        // typed at is not in it yet, and the one after it never is.
+        let start = self.output.text.len();
+        let prompt = self.text.current_line().trim_end().to_string();
+        match self.send(id, events, command, patterns, Expect::Only).await {
+            Ok(Shown::Prompt) => {}
+            Ok(Shown::PrivilegePrompt) => return Err(asked_for_password(command)),
+            // Only the very prompt it was typed at ends a configuration: say
+            // so if the device seems to have stopped at another.
+            Err(NoPrompt::TimedOut) if patterns.prompt_end.is_match(&self.text.current_line()) => {
+                return Err(format!(
+                    "{}, and its last line {:?} is not the prompt {:?} was typed at ({}); {then}",
+                    self.no_prompt_after(&quoted(command), NoPrompt::TimedOut),
+                    self.text.current_line().trim(),
+                    command,
+                    prompt.trim()
+                ))
+            }
+            Err(error) => return Err(self.no_prompt_after(&quoted(command), error)),
+        }
+        // Only part of it was kept: never a version.
+        if self.output.is_cut() {
+            return Err(format!(
+                "{command:?} showed more than the {} a job keeps of a host's output; {then}",
+                bytes(self.options.output_limit)
+            ));
+        }
+        // A bad pattern is refused when the configuration is kept.
+        let ignored = ignored_lines.and_then(|pattern| Regex::new(pattern).ok());
+        Ok(config_shown(
+            &self.output.text[start..],
+            &prompt,
+            command,
+            ignored.as_ref(),
+        ))
     }
 
     /// The host's patterns, or why one cannot be used.

@@ -375,6 +375,9 @@ pub(super) fn clean(job: &SavedJob) -> Result<SavedJob, String> {
         JobStep::Enrich => {
             return Err("filling in from devices cannot be saved as a job".into());
         }
+        JobStep::Neighbours => {
+            return Err("finding neighbours cannot be saved as a job".into());
+        }
         JobStep::SendFile { .. } => {
             return Err(
                 "sending a file cannot be saved as a job (it names a file on this computer)".into(),
@@ -452,6 +455,7 @@ fn to_value(job: &SavedJob) -> Value {
         // Refused by `clean`.
         JobStep::ConfigBackup
         | JobStep::Enrich
+        | JobStep::Neighbours
         | JobStep::SendFile { .. }
         | JobStep::FetchFile { .. }
         | JobStep::GoneJob { .. } => {}
