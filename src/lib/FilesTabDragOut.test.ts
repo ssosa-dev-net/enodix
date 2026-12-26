@@ -275,6 +275,60 @@ test("a folder another program takes has its row from the drop on, and no other 
   expect(row()?.textContent).toContain("1 file done");
 });
 
+test("news that comes before the drag has ended leaves no row behind", async () => {
+  await show();
+  for (const [news, how, words] of [
+    [{ kind: "failed", reason: "no such folder" }, "handed", "no such folder"],
+    [{ kind: "unused" }, "handed", "did not ask for the files"],
+    [{ kind: "unused" }, "nowhere", null],
+  ] as [DragNews, "handed" | "nowhere", string | null][]) {
+    shell.answer("files_drag_out", (args) => {
+      (args.onNews as Channel<DragNews>).onmessage(news);
+      return { kind: how };
+    });
+    await pull("logs");
+    expect(row()).toBeNull();
+    if (words) expect(target.textContent).toContain(words);
+    else expect(target.textContent).not.toContain("Not fetched");
+  }
+});
+
+test("Cancel stops a folder that has no run yet", async () => {
+  await show();
+  end = { kind: "handed" };
+  shell.answer("files_stop_drag_out", () => true);
+  await pull("logs");
+  const cancel = target.querySelector<HTMLButtonElement>(
+    '[data-files-folder-action="cancel"]',
+  )!;
+  expect(cancel.disabled).toBe(false);
+  cancel.click();
+  expect(shell.called("files_stop_drag_out")[0]!.args.id).toBe(1);
+  newsOf(0).onmessage({ kind: "failed", reason: "it was cancelled" });
+  await settle();
+  flushSync();
+  expect(row()).toBeNull();
+  expect(target.textContent).toContain("it was cancelled");
+});
+
+test("a folder stopped on its way says why", async () => {
+  await show();
+  end = { kind: "handed" };
+  shell.answer("files_folder_summary", () => new Promise(() => {}));
+  await pull("logs");
+  newsOf(0).onmessage({
+    kind: "folder",
+    name: "logs",
+    started: STARTED,
+  } as unknown as DragNews);
+  await settle();
+  newsOf(0).onmessage({ kind: "failed", reason: "that took too long" });
+  await settle();
+  flushSync();
+  expect(row()).not.toBeNull();
+  expect(target.textContent).toContain("Not fetched: that took too long");
+});
+
 test("a folder that fails, or that nobody reads, takes its row away and says why", async () => {
   await show();
   end = { kind: "handed" };

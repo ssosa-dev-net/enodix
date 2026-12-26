@@ -56,6 +56,11 @@ export function dragOut(
   });
 }
 
+/** Stops the folder dragged out of the tab last, while it has no run to cancel
+ * yet; the news then says that it failed. */
+export const stopDragOut = (id: number) =>
+  invoke<boolean>("files_stop_drag_out", { id });
+
 /** How far the pointer moves, with the button down, before a press is a drag. */
 const PULL_THRESHOLD = 6;
 

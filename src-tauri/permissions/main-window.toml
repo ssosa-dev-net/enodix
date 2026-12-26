@@ -76,6 +76,7 @@ commands.allow = [
     "files_space",
     "files_start_folder",
     "files_start_sync",
+    "files_stop_drag_out",
     "files_upload",
     "filter_apply",
     "filter_delete",

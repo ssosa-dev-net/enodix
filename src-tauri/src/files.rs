@@ -5,7 +5,9 @@
 //! closed with the main window. Each call adding transfers gives a
 //! `Channel` of their states.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Mutex, Weak};
 use std::time::Duration;
 
 use enodix_core::credentials::AddressChange;
@@ -22,6 +24,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, State};
 
+use super::drag_out::handing::Handing;
 use super::{calling_window, with_profiles_of, Prompted, ReconnectFailure, Shell, WebviewWindow};
 
 /// The open browsers, and the trusted host keys they check against (the
@@ -29,6 +32,9 @@ use super::{calling_window, with_profiles_of, Prompted, ReconnectFailure, Shell,
 pub(super) struct FileTabs {
     pub(super) browsers: FileBrowsers,
     pub(super) known_hosts: KnownHosts,
+    /// The folder dragged out of each tab last (#167), for as long as the
+    /// other program has it.
+    pub(super) handing: Mutex<HashMap<BrowserId, Weak<Handing>>>,
 }
 
 /// Opens a browser on the open workspace's host `host`: with `credentials`

@@ -7139,6 +7139,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                 });
             }
             app.manage(files::FileTabs {
+                handing: Default::default(),
                 browsers: enodix_core::files::FileBrowsers::with_scratch_folder(scratch)
                     .with_record(actions.clone()),
                 known_hosts,
@@ -7441,6 +7442,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             files::files_fetch,
             drag_out::files_can_drag_out,
             drag_out::files_drag_out,
+            drag_out::files_stop_drag_out,
             files::files_present,
             files::files_existing_locally,
             files::files_list_local,

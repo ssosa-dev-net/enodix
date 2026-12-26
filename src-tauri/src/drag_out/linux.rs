@@ -15,6 +15,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gtk::gdk;
@@ -42,22 +44,37 @@ enum Asked {
     ArkPath,
 }
 
-/// The D-Bus side of one drag: an object of its own, at a path that only the
-/// program the drag is over is told, so that no other can name the folder.
+/// The D-Bus side of one drag: an object of its own, which hears of no folder
+/// before the program the drag is over has asked where to say it. (Any program
+/// of the user's could find the object on the bus meanwhile.)
 struct Address {
     bus: &'static zbus::Connection,
-    path: String,
+    told: Told,
     folder: mpsc::Receiver<String>,
 }
 
-struct Extract(mpsc::Sender<String>);
+/// What the other side is told of it.
+#[derive(Clone)]
+struct Told {
+    service: String,
+    path: String,
+    /// It was.
+    asked: Arc<AtomicBool>,
+}
+
+struct Extract {
+    asked: Arc<AtomicBool>,
+    folder: mpsc::Sender<String>,
+}
 
 #[zbus::interface(name = "org.kde.ark.DndExtract")]
 impl Extract {
     #[zbus(name = "extractSelectedFilesTo")]
     fn extract_selected_files_to(&self, path: String) {
         // The first word counts.
-        let _ = self.0.try_send(path);
+        if self.asked.load(Ordering::Acquire) {
+            let _ = self.folder.try_send(path);
+        }
     }
 }
 
@@ -76,22 +93,26 @@ impl Address {
             })
             .await
             .as_ref()?;
-        let path = format!("/DragOut/{}", uuid::Uuid::new_v4().simple());
+        let told = Told {
+            service: bus.unique_name()?.to_string(),
+            path: format!("/DragOut/{}", uuid::Uuid::new_v4().simple()),
+            asked: Arc::default(),
+        };
         let (said, folder) = mpsc::channel(1);
+        let object = Extract {
+            asked: told.asked.clone(),
+            folder: said,
+        };
         bus.object_server()
-            .at(path.as_str(), Extract(said))
+            .at(told.path.as_str(), object)
             .await
             .ok()?;
-        Some(Self { bus, path, folder })
-    }
-
-    fn told(&self) -> Option<(String, String)> {
-        Some((self.bus.unique_name()?.to_string(), self.path.clone()))
+        Some(Self { bus, told, folder })
     }
 
     async fn close(self) {
         let server = self.bus.object_server();
-        let _ = server.remove::<Extract, _>(self.path.as_str()).await;
+        let _ = server.remove::<Extract, _>(self.told.path.as_str()).await;
     }
 }
 
@@ -114,7 +135,7 @@ pub(super) async fn drag(window: &WebviewWindow, what: Dragged) -> Result<DragEn
 }
 
 async fn dragged(window: &WebviewWindow, what: Dragged, address: Option<&mut Address>) -> DragEnd {
-    let told = address.as_ref().and_then(|address| address.told());
+    let told = address.as_ref().map(|address| address.told.clone());
     let (ended, end) = oneshot::channel();
     let begun = window.with_webview(move |platform| {
         begin(platform.inner().upcast(), &what, told, ended);
@@ -204,7 +225,7 @@ fn release(page: &gtk::Widget) {
 fn begin(
     page: gtk::Widget,
     what: &Dragged,
-    address: Option<(String, String)>,
+    address: Option<Told>,
     ended: oneshot::Sender<Dropped>,
 ) {
     if !pointer().is_some_and(|pointer| pulled(&page, &pointer)) {
@@ -246,14 +267,12 @@ fn begin(
                 }
             } else if info == Asked::ArkService as u32 {
                 *result.borrow_mut() = Dropped::OnTheBus;
-                answer(
-                    address
-                        .as_ref()
-                        .map_or("", |(service, _)| service)
-                        .as_bytes(),
-                );
+                let Some(told) = &address else { return };
+                told.asked.store(true, Ordering::Release);
+                answer(told.service.as_bytes());
             } else if info == Asked::ArkPath as u32 {
-                answer(address.as_ref().map_or("", |(_, path)| path).as_bytes());
+                let Some(told) = &address else { return };
+                answer(told.path.as_bytes());
             }
         }
     });

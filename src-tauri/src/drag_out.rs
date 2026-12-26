@@ -14,6 +14,7 @@
 //!   transfers as they start ([`DragNews`]) and lists them as its own.
 
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use enodix_core::files::{Added, BrowserId, FolderStarted, OfferedFile};
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use tauri::{AppHandle, State};
 use super::files::{FileTabs, TransferUpdate};
 use super::WebviewWindow;
 
-#[cfg(any(windows, test))]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(super) mod handing;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -75,9 +76,9 @@ pub(super) enum DragNews {
 
 /// Whether files can be dragged out of the app here at all: where no file
 /// manager would take them, the page starts no drag. Not under Wayland outside
-/// KDE, nor on GNOME: only KDE's programs have a way to say where files not yet on this
-/// computer were dropped (the others read what is dragged as the pointer passes
-/// over them, before the button is let go).
+/// KDE, nor on GNOME: only KDE's programs have a way to say there where files not
+/// yet on this computer were dropped (the others read what is dragged as the
+/// pointer passes over them, before the button is let go).
 #[tauri::command]
 pub(super) fn files_can_drag_out() -> bool {
     if cfg!(target_os = "linux") {
@@ -129,4 +130,16 @@ pub(super) async fn files_drag_out(
         let _ = (app, window, files, id, folder, what, on_news, on_update);
         Err("files cannot be dragged out of the window on this system".into())
     }
+}
+
+/// Stops the folder that was dragged out of the tab `id` last, while it has no
+/// run to cancel yet: it is still being listed, or the other program has not
+/// asked for its files. Whether there was one.
+#[tauri::command]
+pub(super) fn files_stop_drag_out(files: State<'_, FileTabs>, id: BrowserId) -> bool {
+    let handing = {
+        let mut all = files.handing.lock().unwrap_or_else(PoisonError::into_inner);
+        all.remove(&id).and_then(|each| each.upgrade())
+    };
+    handing.inspect(|each| each.cancel()).is_some()
 }

@@ -48,7 +48,9 @@ use windows::Win32::System::Ole::{
     DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_ATTRIBUTES,
@@ -132,9 +134,12 @@ fn run(shared: Shared, handing: &Arc<Handing>) -> Result<DragEnd> {
         handing.finish();
         return Ok(DragEnd::Nowhere);
     }
+    escaped();
+    // This thread, the app's, stands still until the drop is answered.
     let source: IDropSource = Source(handing.clone()).into();
     let mut effect = DROPEFFECT_NONE;
     let ended = unsafe { DoDragDrop(&object, &source, DROPEFFECT_COPY, &mut effect) };
+    handing.answered();
     // A program that copies on a thread of its own may say nothing of the
     // effect, only that it has begun.
     let working = || {
@@ -152,6 +157,12 @@ fn run(shared: Shared, handing: &Arc<Handing>) -> Result<DragEnd> {
     Ok(DragEnd::Nowhere)
 }
 
+/// Whether Escape was pressed since the last call. OLE only sees keys that come
+/// to this thread, and the page, which has them, is another process.
+fn escaped() -> bool {
+    unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) != 0 }
+}
+
 /// Tells OLE when the drag ends: the button let go is the drop, Escape or the
 /// other button gives up.
 #[implement(IDropSource)]
@@ -159,12 +170,12 @@ struct Source(Arc<Handing>);
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || keys.contains(MK_RBUTTON) {
+        if escape.as_bool() || escaped() || keys.contains(MK_RBUTTON) {
             DRAGDROP_S_CANCEL
         } else if keys.contains(MK_LBUTTON) {
             S_OK
         } else {
-            self.0.dropped();
+            self.0.dropped(PATIENCE);
             DRAGDROP_S_DROP
         }
     }
@@ -224,6 +235,15 @@ fn refusal(asked: &FORMATETC) -> Option<HRESULT> {
     (asked.tymed & tymed as u32 == 0).then_some(DV_E_TYMED)
 }
 
+/// What the other program is told of a file it does not get.
+fn refused(error: HandOutError) -> HRESULT {
+    match error {
+        // Explorer stops without a word: the user knows.
+        HandOutError::Cancelled => ERROR_CANCELLED.to_hresult(),
+        HandOutError::Failed(_) => ERROR_READ_FAULT.to_hresult(),
+    }
+}
+
 impl IDataObject_Impl for Files_Impl {
     fn GetData(&self, asked: *const FORMATETC) -> Result<STGMEDIUM> {
         let asked = unsafe { asked.as_ref() }.ok_or(E_POINTER)?;
@@ -234,13 +254,7 @@ impl IDataObject_Impl for Files_Impl {
         if asked.cfFormat == formats.effect {
             return memory(&DROPEFFECT_COPY.0.to_ne_bytes());
         }
-        // One that did not say so copies before it answers the drop, and the
-        // app's thread waits for that answer.
-        let patience = (!self.operating.load(Ordering::Acquire)).then_some(PATIENCE);
-        let pieces = self
-            .handing
-            .pieces(patience)
-            .map_err(|_| ERROR_READ_FAULT.to_hresult())?;
+        let pieces = self.handing.pieces().map_err(refused)?;
         if asked.cfFormat == formats.names {
             return memory(&descriptors(&pieces));
         }
@@ -250,14 +264,7 @@ impl IDataObject_Impl for Files_Impl {
             Err(_) if pieces.len() == 1 && !pieces[0].folder => 0,
             _ => return Err(DV_E_LINDEX.into()),
         };
-        let path = self
-            .handing
-            .file(at, patience)
-            .map_err(|error| match error {
-                // Explorer stops without a word: the user knows.
-                HandOutError::Cancelled => ERROR_CANCELLED.to_hresult(),
-                HandOutError::Failed(_) => ERROR_READ_FAULT.to_hresult(),
-            })?;
+        let path = self.handing.file(at).map_err(refused)?;
         let stream: IStream = Contents::open(path)
             .map_err(|_| ERROR_READ_FAULT.to_hresult())?
             .into();

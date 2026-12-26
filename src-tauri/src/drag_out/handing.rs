@@ -4,8 +4,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use enodix_core::files::{BrowserId, FolderStarted, HandOut, HandOutError, HandedOut, Piece};
@@ -18,14 +17,24 @@ use super::{DragNews, Dragged};
 use crate::files::{forward, FileTabs, TransferUpdate};
 use crate::AppHandle;
 
-/// How long a program may wait for the files, listing and all, when it does
-/// nothing else meanwhile: the app's windows stand still as long as it does.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// How long a program may keep the drop unanswered as it waits for the files,
+/// listing and all: the app's windows stand still as long as it does.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
 
+const CANCELLED: &str = "it was cancelled";
 const TOO_SLOW: &str = "the program they were dropped on stands still until it has the files, and that took too long: use Download instead";
 
 type Offer = Option<Result<Arc<HandOut>, String>>;
+
+/// How far the drag is.
+#[derive(Clone, Copy, Default)]
+struct Stage {
+    /// The button was let go: until then nothing is fetched, whoever asks.
+    dropped: bool,
+    /// Until when the drop may stay unanswered; none once it is answered.
+    until: Option<Instant>,
+    finished: bool,
+}
 
 pub(crate) struct Handing {
     app: AppHandle,
@@ -33,12 +42,8 @@ pub(crate) struct Handing {
     top: Arc<[Piece]>,
     folder: Option<String>,
     offer: watch::Receiver<Offer>,
-    /// The button was let go: until then nothing is fetched, whoever asks.
-    dropped: AtomicBool,
-    finished: AtomicBool,
+    stage: watch::Sender<Stage>,
     begun: OnceCell<()>,
-    /// When a program that stands still first waited.
-    waited: OnceLock<Instant>,
     on_news: Channel<DragNews>,
     on_update: Channel<TransferUpdate>,
 }
@@ -85,44 +90,58 @@ impl Handing {
                 (Arc::from([top]), Some(name))
             }
         };
-        Ok(Arc::new(Self {
+        let made = Arc::new(Self {
             app,
             top,
             folder: name,
             offer,
-            dropped: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
+            stage: watch::Sender::default(),
             begun: OnceCell::new(),
-            waited: OnceLock::new(),
             on_news,
             on_update,
-        }))
+        });
+        if made.folder.is_some() {
+            let tabs = made.app.state::<FileTabs>();
+            let mut handing = tabs.handing.lock().unwrap_or_else(PoisonError::into_inner);
+            handing.retain(|_, each| each.strong_count() > 0);
+            handing.insert(id, Arc::downgrade(&made));
+        }
+        Ok(made)
     }
 
-    /// The button was let go over something.
-    pub(crate) fn dropped(&self) {
-        self.dropped.store(true, Ordering::Release);
+    /// The button was let go over something, which has `patience` to answer.
+    pub(crate) fn dropped(&self, patience: Duration) {
+        self.stage.send_modify(|stage| {
+            stage.dropped = true;
+            stage.until = Some(Instant::now() + patience);
+        });
     }
 
-    fn is_dropped(&self) -> bool {
-        self.dropped.load(Ordering::Acquire)
+    /// The drop was answered: whoever still waits holds nobody up.
+    pub(crate) fn answered(&self) {
+        self.stage.send_modify(|stage| stage.until = None);
+    }
+
+    fn at(&self) -> Stage {
+        *self.stage.borrow()
     }
 
     /// What there is to have. As the pointer passes over a program, only what
     /// was picked, at once: a folder's listing may take long, and its window
-    /// would stand still. Once dropped, everything. `patience` is for a program
-    /// that stands still as it waits ([`PATIENCE`]).
-    pub(crate) fn pieces(&self, patience: Option<Duration>) -> Result<Arc<[Piece]>, String> {
-        if !self.is_dropped() {
+    /// would stand still. Once dropped, everything.
+    pub(crate) fn pieces(&self) -> Result<Arc<[Piece]>, HandOutError> {
+        if !self.at().dropped {
             return Ok(match &*self.offer.borrow() {
                 Some(Ok(offer)) => offer.pieces().clone(),
                 _ => self.top.clone(),
             });
         }
-        tauri::async_runtime::block_on(async {
-            let offered = self.within(patience, self.offered()).await;
-            let offer = offered.unwrap_or_else(|| Err(TOO_SLOW.into()));
-            let offer = offer.inspect_err(|reason| self.failed(reason))?;
+        self.wait(async {
+            let offer = self.offered().await?;
+            // No file of it will be asked for, so it is done as it is told.
+            if !self.begun.initialized() && offer.pieces().iter().all(|piece| piece.folder) {
+                self.begun.get_or_init(|| self.begin(&offer)).await;
+            }
             Ok(offer.pieces().clone())
         })
     }
@@ -133,55 +152,64 @@ impl Handing {
         });
     }
 
-    /// What `waiting` comes to; none once `patience`, counted from the first
-    /// wait, is over.
-    async fn within<T>(
+    /// What `waiting` comes to; all of it stops once the drop stays unanswered
+    /// for too long.
+    fn wait<T>(
         &self,
-        patience: Option<Duration>,
-        waiting: impl Future<Output = T>,
-    ) -> Option<T> {
-        match patience {
-            None => Some(waiting.await),
-            Some(patience) => {
-                let until = *self.waited.get_or_init(Instant::now) + patience;
-                tokio::time::timeout_at(until, waiting).await.ok()
+        waiting: impl Future<Output = Result<T, HandOutError>>,
+    ) -> Result<T, HandOutError> {
+        let had = tauri::async_runtime::block_on(async {
+            let mut stage = self.stage.subscribe();
+            tokio::pin!(waiting);
+            loop {
+                let until = stage.borrow_and_update().until;
+                let too_long = async {
+                    match until {
+                        Some(until) => tokio::time::sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    had = &mut waiting => return Some(had),
+                    () = too_long => return None,
+                    _ = stage.changed() => {}
+                }
             }
-        }
-    }
-
-    async fn offered(&self) -> Result<Arc<HandOut>, String> {
-        let mut offer = self.offer.clone();
-        let made = offer.wait_for(Option::is_some).await;
-        match made.as_deref() {
-            Ok(Some(made)) => made.clone(),
-            _ => Err("the drag was given up".into()),
-        }
-    }
-
-    /// Waits until piece `at` is here whole; the first call starts fetching
-    /// them all. Refused before the drop, and once finished. When `patience`
-    /// is over, all of it stops.
-    pub(crate) fn file(
-        &self,
-        at: usize,
-        patience: Option<Duration>,
-    ) -> Result<PathBuf, HandOutError> {
-        if !self.is_dropped() || self.finished.load(Ordering::Acquire) {
-            return Err(HandOutError::Cancelled);
-        }
-        let had = tauri::async_runtime::block_on(self.within(patience, async {
-            let offer = self.offered().await.map_err(HandOutError::Failed)?;
-            // Finished while the folder was still being listed.
-            if self.finished.load(Ordering::Acquire) {
-                return Err(HandOutError::Cancelled);
-            }
-            self.begun.get_or_init(|| self.begin(&offer)).await;
-            offer.file(at).await
-        }));
+        });
         had.unwrap_or_else(|| {
             self.failed(TOO_SLOW);
             self.finish();
             Err(HandOutError::Failed(TOO_SLOW.into()))
+        })
+    }
+
+    /// The offer, once a folder is listed; none once finished.
+    async fn offered(&self) -> Result<Arc<HandOut>, HandOutError> {
+        let (mut offer, mut stage) = (self.offer.clone(), self.stage.subscribe());
+        let made = tokio::select! {
+            biased;
+            _ = stage.wait_for(|stage| stage.finished) => return Err(HandOutError::Cancelled),
+            made = offer.wait_for(Option::is_some) => match made.as_deref() {
+                Ok(Some(made)) => made.clone(),
+                _ => return Err(HandOutError::Cancelled),
+            },
+        };
+        made.map_err(|reason| {
+            self.failed(&reason);
+            HandOutError::Failed(reason)
+        })
+    }
+
+    /// Waits until piece `at` is here whole; the first call starts fetching
+    /// them all. Refused before the drop, and once finished.
+    pub(crate) fn file(&self, at: usize) -> Result<PathBuf, HandOutError> {
+        if !self.at().dropped {
+            return Err(HandOutError::Cancelled);
+        }
+        self.wait(async {
+            let offer = self.offered().await?;
+            self.begun.get_or_init(|| self.begin(&offer)).await;
+            offer.file(at).await
         })
     }
 
@@ -208,13 +236,26 @@ impl Handing {
         let _ = self.on_news.send(news);
     }
 
+    /// The user's own word, for a folder with no run to cancel yet.
+    pub(crate) fn cancel(&self) {
+        if !self.at().finished && !self.begun.initialized() {
+            self.failed(CANCELLED);
+        }
+        self.finish();
+    }
+
     /// The other program has what it wanted, or gave up. What is still on its
     /// way stops, and the files kept for it go.
     pub(crate) fn finish(&self) {
-        if self.finished.swap(true, Ordering::AcqRel) {
+        let mut was = Stage::default();
+        self.stage.send_modify(|stage| {
+            was = *stage;
+            stage.finished = true;
+        });
+        if was.finished {
             return;
         }
-        if self.is_dropped() && !self.begun.initialized() {
+        if was.dropped && !self.begun.initialized() {
             let _ = self.on_news.send(DragNews::Unused);
         }
         // The core removes the files on the runtime.

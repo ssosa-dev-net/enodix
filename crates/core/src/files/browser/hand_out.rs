@@ -400,18 +400,19 @@ impl FileBrowsers {
 
     async fn begin(&self, offer: &HandOut) -> Result<HandedOut, BrowseError> {
         let stage = offer.stage.clone();
-        {
-            let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
-            // Those gone since need no removing.
-            stages.retain(|stage| stage.exists());
-            stages.push(stage.clone());
-        }
         tokio::task::spawn_blocking(move || make_private(&stage))
             .await
             .map_err(|error| bad_name(&error.to_string()))?
             .map_err(|error| {
                 bad_name(&format!("could not make a folder for the files: {error}"))
             })?;
+        {
+            let mut stages = self.stages.lock().unwrap_or_else(|e| e.into_inner());
+            // Those gone since need no removing. This one is there by now, so
+            // that another hand-over does not take it for gone.
+            stages.retain(|stage| stage.exists());
+            stages.push(offer.stage.clone());
+        }
         match &offer.what {
             What::Files { folder, names } => {
                 let transfers = names

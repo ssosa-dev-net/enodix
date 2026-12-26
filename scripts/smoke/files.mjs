@@ -390,7 +390,7 @@ export async function filesTab({
       await pull("flash", into);
       await pull("b.cfg", into);
       await pull("logs", into, "-Esc");
-      await pull("logs", into);
+      await pull("empty", into);
       process.exit(0);
     }
     if (json(await names(r1)) !== json(["boot.bin"]))

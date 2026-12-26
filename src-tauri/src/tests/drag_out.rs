@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use super::app::{TestApp, SESSION_WAIT};
 use super::files::{event, listed};
 use super::support::{TestSshServer, PASSWORD, USERNAME};
-use crate::drag_out::handing::Handing;
+use crate::drag_out::handing::{Handing, PATIENCE};
 use crate::drag_out::{takes_files, Dragged};
 
 /// A Files tab on a device that has `remote`.
@@ -120,17 +120,17 @@ fn files_are_fetched_once_dropped_and_not_before() {
     let tab = Tab::on(remote.path());
     let (handing, news) = tab.drag(files(&["a.cfg"]));
 
-    assert_eq!(handing.pieces(None).unwrap()[0].path, "a.cfg");
-    assert_eq!(handing.file(0, None), Err(HandOutError::Cancelled));
+    assert_eq!(handing.pieces().unwrap()[0].path, "a.cfg");
+    assert_eq!(handing.file(0), Err(HandOutError::Cancelled));
     assert!(news.try_recv().is_err(), "a transfer began before the drop");
     assert_eq!(in_transit(tab.app.data_folder()).len(), 0);
 
-    handing.dropped();
-    assert_eq!(fs::read(handing.file(0, None).unwrap()).unwrap(), b"alpha");
+    handing.dropped(PATIENCE);
+    assert_eq!(fs::read(handing.file(0).unwrap()).unwrap(), b"alpha");
     assert_eq!(event(&news, "files")["added"][0]["name"], "a.cfg");
     handing.finish();
     tab.keeps_nothing();
-    assert_eq!(handing.file(0, None), Err(HandOutError::Cancelled));
+    assert_eq!(handing.file(0), Err(HandOutError::Cancelled));
 }
 
 /// A folder is still being listed as the pointer passes over other programs:
@@ -147,12 +147,12 @@ fn a_folder_still_being_listed_keeps_no_program_waiting() {
     let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
 
     // Its name alone: it did not wait for the rest.
-    assert_eq!(handing.pieces(None).unwrap().len(), 1);
-    handing.dropped();
-    let pieces = handing.pieces(None).unwrap();
+    assert_eq!(handing.pieces().unwrap().len(), 1);
+    handing.dropped(PATIENCE);
+    let pieces = handing.pieces().unwrap();
     let paths: Vec<_> = pieces.iter().map(|piece| piece.path.as_str()).collect();
     assert_eq!(paths, ["top", "top/sub", "top/sub/b.cfg"]);
-    assert_eq!(fs::read(handing.file(2, None).unwrap()).unwrap(), b"bravo");
+    assert_eq!(fs::read(handing.file(2).unwrap()).unwrap(), b"bravo");
     let started = event(&news, "folder");
     assert_eq!(started["name"], "top");
     let summary = tab.app.call(
@@ -173,15 +173,79 @@ fn a_program_that_stands_still_does_not_wait_for_ever() {
     let tab = Tab::on(remote.path());
     tab.server.sftp_quirks().throttle(50_000);
     let (handing, news) = tab.drag(files(&["image.bin"]));
-    handing.dropped();
-    let patience = Some(Duration::from_millis(500));
-    assert!(matches!(
-        handing.file(0, patience),
-        Err(HandOutError::Failed(_))
-    ));
+    handing.dropped(Duration::from_millis(500));
+    assert!(matches!(handing.file(0), Err(HandOutError::Failed(_))));
     let said = event(&news, "failed");
     assert!(said["reason"].as_str().unwrap().contains("Download"));
     tab.keeps_nothing();
+}
+
+/// One that answered the drop and copies afterwards holds nobody up, so it has
+/// all the time it needs, also when it waits already.
+#[test]
+fn a_program_that_answered_the_drop_may_wait() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("top")).unwrap();
+    fs::write(remote.path().join("top/a.cfg"), "alpha").unwrap();
+    let tab = Tab::on(remote.path());
+    tab.server
+        .sftp_quirks()
+        .answer_late("top", Duration::from_secs(3));
+    let (handing, _news) = tab.drag(Dragged::Folder { name: "top".into() });
+    handing.dropped(Duration::from_secs(1));
+    let waiting = std::thread::spawn({
+        let handing = handing.clone();
+        move || handing.pieces()
+    });
+    handing.answered();
+    assert_eq!(waiting.join().unwrap().unwrap().len(), 2);
+    assert_eq!(fs::read(handing.file(1).unwrap()).unwrap(), b"alpha");
+}
+
+/// A folder with no file in it is done as its name is told: nothing more is
+/// asked for, and the tab has its run to sum up.
+#[test]
+fn a_folder_with_no_file_is_done_once_it_is_told() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir_all(remote.path().join("top/sub")).unwrap();
+    let tab = Tab::on(remote.path());
+    let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
+    handing.dropped(PATIENCE);
+    assert_eq!(handing.pieces().unwrap().len(), 2);
+    drop(handing);
+    let started = event(&news, "folder");
+    let summary = tab.app.call(
+        "files_folder_summary",
+        json!({ "run": started["started"]["run"] }),
+    );
+    assert_eq!(summary["failedCount"], 0, "{summary}");
+    assert_eq!(summary["cancelled"], 0, "{summary}");
+    assert!(news.try_recv().is_err(), "it was said to be unread");
+    tab.keeps_nothing();
+}
+
+/// Cancel, while the device still lists the folder: the other program is let
+/// go at once, and the tab says so.
+#[test]
+fn a_folder_still_being_listed_can_be_cancelled() {
+    let remote = TempDir::new().unwrap();
+    fs::create_dir(remote.path().join("top")).unwrap();
+    let tab = Tab::on(remote.path());
+    tab.server
+        .sftp_quirks()
+        .answer_late("top", Duration::from_secs(60));
+    let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
+    handing.dropped(PATIENCE);
+    let waiting = std::thread::spawn({
+        let handing = handing.clone();
+        move || handing.pieces()
+    });
+    let stop = || tab.app.call("files_stop_drag_out", json!({ "id": tab.id }));
+    assert_eq!(stop(), true);
+    let had = waiting.join().unwrap();
+    assert_eq!(had.unwrap_err(), HandOutError::Cancelled);
+    assert_eq!(event(&news, "failed")["reason"], "it was cancelled");
+    assert_eq!(stop(), false);
 }
 
 /// A folder's name that no file here can have is refused before any program is
@@ -211,7 +275,7 @@ fn a_drop_nobody_reads_is_said() {
     fs::create_dir(remote.path().join("top")).unwrap();
     let tab = Tab::on(remote.path());
     let (handing, news) = tab.drag(Dragged::Folder { name: "top".into() });
-    handing.dropped();
+    handing.dropped(PATIENCE);
     drop(handing);
     event(&news, "unused");
 }
@@ -224,8 +288,8 @@ fn a_folder_that_cannot_be_listed_is_said_in_the_tab() {
     let (handing, news) = tab.drag(Dragged::Folder {
         name: "gone".into(),
     });
-    handing.dropped();
-    assert!(handing.pieces(None).is_err());
+    handing.dropped(PATIENCE);
+    assert!(handing.pieces().is_err());
     let failed: Value = match news.recv_timeout(SESSION_WAIT).unwrap() {
         InvokeResponseBody::Json(json) => serde_json::from_str(&json).unwrap(),
         InvokeResponseBody::Raw(_) => panic!("news as bytes"),
@@ -282,11 +346,12 @@ mod explorer {
                     .DragEnter(&object, MK_LBUTTON, at, &mut effect)
                     .unwrap();
                 assert_ne!(effect, DROPEFFECT_NONE, "Explorer refuses the files");
-                handing.dropped();
+                handing.dropped(PATIENCE);
                 let mut effect = DROPEFFECT_COPY;
                 target
                     .Drop(&object, MODIFIERKEYS_FLAGS(0), at, &mut effect)
                     .unwrap();
+                handing.answered();
             }
             let start = Instant::now();
             while !done() {

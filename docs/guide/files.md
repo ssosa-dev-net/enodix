@@ -512,14 +512,15 @@ the files, and the app hands them over.
   never handed over in part: Explorer says that it cannot read it.
 - Explorer asks about a file that is already there, in its own words, and
   the file on your disk stays as it was until the new one is whole.
-- To stop, use **Cancel** in the Files tab. Cancel in Explorer's window works
+- To stop, use **Cancel** in the Files tab, also while a folder is still being
+  read. Cancel in Explorer's window works
   only once the file being fetched has ended.
 - The disk needs room for the files twice until Explorer has its copy; the
   app's own copy is deleted right after, and one that a crash left behind
   when the app starts next, once it is a day old.
 - Keep the app open until Explorer is done: closing it deletes that copy, and
-  the app asks before it closes only while it still downloads. A file that failed cannot be
-  resumed: drag it again.
+  the app asks before it closes only while it still downloads. A file that
+  failed cannot be resumed: drag it again.
 - A program takes the files only if it accepts them the way it accepts a
   mail attachment dragged out of Outlook. One that takes only files already
   on the disk shows the "not allowed" pointer: use Download.

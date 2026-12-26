@@ -84,6 +84,7 @@
     canDragOut,
     dragOut,
     onPull,
+    stopDragOut,
     type Dragged,
     type DragNews,
   } from "./dragOut";
@@ -1310,12 +1311,17 @@
     });
   }
 
+  const NOT_ASKED = "Not fetched: the program did not ask for the files";
+
   const canPull = (entry: RemoteEntry) =>
     dragsOut &&
     !pulling &&
     phase.kind === "connected" &&
     (entry.kind === "file" ||
       (entry.kind === "folder" && !folderRunning(folderResult)));
+
+  /** Stops a folder dragged out that has a row and no run yet. */
+  let stopPulled = $state<(() => void) | null>(null);
 
   /** Drags `entry` out, with the other ticked files if it is one of them, and
    * downloads into the folder it was dropped in. */
@@ -1344,6 +1350,7 @@
       fail: (reason: string) => void;
     } | null = null;
     let settled = false;
+    let unread = false;
     // Its states may come before the news of its run.
     const before: TransferUpdate[] = [];
     let update = (each: TransferUpdate) => {
@@ -1352,23 +1359,34 @@
     };
     const showRun = (label: string) => {
       if (run || settled) return;
+      stopPulled = () => void stopDragOut(id).catch(() => null);
       void runStarted(label, 0, null, "folder", (each) => {
         update = each;
         return new Promise((begin, fail) => (run = { begin, fail }));
       });
     };
-    const failed = (reason: string) => {
+    const settle = () => {
       settled = true;
-      if (run) run.fail(reason);
+      stopPulled = null;
+    };
+    const failed = (reason: string) => {
+      if (run && !settled) run.fail(reason);
       else error = reason;
+      settle();
     };
     const news = (news: DragNews) => {
       switch (news.kind) {
         case "files":
           return list(news.added, true);
         case "folder":
+          if (settled) {
+            // Said to have failed, just as its run began.
+            void cancelFolder(news.started.run);
+            void folderSummary(news.started.run).catch(() => null);
+            return;
+          }
           showRun(news.name);
-          settled = true;
+          settle();
           if (run) {
             run.begin(news.started);
             before.splice(0).forEach(update);
@@ -1382,15 +1400,20 @@
         case "failed":
           return failed(`Not fetched: ${news.reason}`);
         case "unused":
-          if (run && !settled)
-            failed("Not fetched: the program did not ask for the files");
+          // Before the drag's own end, it may be one let go over nothing.
+          if (settled) return;
+          if (run) failed(NOT_ASKED);
+          else unread = true;
       }
     };
     pulling = true;
     error = null;
     try {
       const end = await dragOut(id, folder, what, news, (each) => update(each));
-      if (end.kind === "handed" && what.kind === "folder") showRun(what.name);
+      if (end.kind === "handed" && what.kind === "folder") {
+        if (unread) failed(NOT_ASKED);
+        else showRun(what.name);
+      }
       if (end.kind === "elsewhere")
         error =
           "Files can only be dropped in a folder of this computer. Use Download, then copy them there.";
@@ -1813,10 +1836,12 @@
         <button
           type="button"
           data-files-folder-action="cancel"
-          disabled={result.run === null}
+          disabled={result.run === null && !stopPulled}
           title="Stop this folder: files not begun never start"
-          onclick={() => result.run !== null && void cancelFolder(result.run)}
-          >Cancel folder</button
+          onclick={() =>
+            result.run === null
+              ? stopPulled?.()
+              : void cancelFolder(result.run)}>Cancel folder</button
         >
       {/if}
       {#if summary?.deletesHeld}
