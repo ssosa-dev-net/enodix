@@ -1758,13 +1758,20 @@ export async function pasteSafety({
         `document.querySelector("${SHOWN_SESSION} .xterm-helper-textarea").focus()`,
       );
     const ownBar = `document.querySelector('[data-tab-bar] [data-tab="${tab}"]').closest("[data-tab-bar]")`;
+    const panes = () =>
+      evaluate(`document.querySelectorAll("[data-tab-bar]").length`);
+    // The session goes to the new pane and keeps the keys.
     await paneTool(evaluate, ownBar, "split-down", "production");
     await until(
+      "the production session in a framed pane of its own",
+      async () => (await panes()) === 2 && (await framed()),
+    );
+    await clickOn(
+      `[data-tab-bar] [role=tab][aria-selected=true]:not([data-tab="${tab}"])`,
+    );
+    await until(
       "the production pane without the keys and without the frame",
-      async () =>
-        (await evaluate(
-          `document.querySelectorAll("[data-tab-bar]").length`,
-        )) === 2 && !(await framed()),
+      async () => !(await framed()),
     );
     await sleep(500);
     const sizeAtRest = await size();
@@ -1779,18 +1786,10 @@ export async function pasteSafety({
     const typing = await text("[data-status-session]");
     if (typing !== "Typing goes to prod-r1")
       fail(`the status line says ${json(typing)}`);
-    await paneTool(
-      evaluate,
-      `[...document.querySelectorAll("[data-tab-bar]")].find((bar) => bar !== ${ownBar})`,
-      "close-pane",
-      "the empty pane",
-    );
+    await paneTool(evaluate, ownBar, "close-pane", "production");
     await until(
       "one pane, unframed",
-      async () =>
-        (await evaluate(
-          `document.querySelectorAll("[data-tab-bar]").length`,
-        )) === 1 && !(await framed()),
+      async () => (await panes()) === 1 && !(await framed()),
     );
     await focusTerminal();
     step(
