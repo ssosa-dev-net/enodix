@@ -412,10 +412,10 @@ mod os {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Arc;
 
-    use zbus::blocking::proxy::{Builder, SignalIterator};
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::proxy::CacheProperties;
-    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
+    use futures_util::StreamExt;
+    use zbus::proxy::{Builder, CacheProperties, SignalStream};
+    use zbus::{Connection, Message, OwnedObjectPath, OwnedVariant, Proxy};
+    use zruntime::block_on;
 
     use super::{
         keep_listening, session_properties_event, ComputerEvent, Notify, Report, WatchStatus,
@@ -449,11 +449,11 @@ mod os {
     /// thread starts: one refused leaves nothing running (the caller tries
     /// again every few seconds).
     fn listen(notify: &Arc<Notify>) -> Result<(WatchStatus, Receiver<()>), String> {
-        let bus = Connection::system().map_err(|error| format!("no system bus ({error})"))?;
-        let manager = Proxy::new(&bus, LOGIND, MANAGER_PATH, MANAGER)
+        let bus =
+            block_on(Connection::system()).map_err(|error| format!("no system bus ({error})"))?;
+        let manager = block_on(Proxy::new(&bus, LOGIND, MANAGER_PATH, MANAGER))
             .map_err(|error| format!("no logind ({error})"))?;
-        let sleeping = manager
-            .receive_signal("PrepareForSleep")
+        let sleeping = block_on(manager.receive_signal("PrepareForSleep"))
             .map_err(|error| format!("logind's sleep signal ({error})"))?;
         let session = own_session(&manager)
             .map(|path| session_streams(&bus, path))
@@ -461,7 +461,7 @@ mod os {
         let (ends, ended) = mpsc::channel();
         let told = notify.clone();
         on_thread("computer-sleep", ends.clone(), move || {
-            for signal in sleeping {
+            for signal in signals(sleeping) {
                 // `true` before sleep, `false` after waking.
                 if signal.body().deserialize::<bool>().unwrap_or(false) {
                     told(ComputerEvent::Sleeping);
@@ -478,17 +478,17 @@ mod os {
         };
         let told = notify.clone();
         on_thread("computer-lock", ends.clone(), move || {
-            for _ in locking {
+            for _ in signals(locking) {
                 told(ComputerEvent::Locked);
             }
         })?;
         let told = notify.clone();
         on_thread("computer-locked-hint", ends, move || {
-            for signal in changes {
+            for signal in signals(changes) {
                 let Ok((interface, changed, invalidated)) =
                     signal
                         .body()
-                        .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
                 else {
                     continue;
                 };
@@ -497,7 +497,7 @@ mod os {
                     // Only said to have changed: read it (never a cached
                     // value: the proxy caches nothing).
                     None if invalidated.iter().any(|name| name == LOCKED_HINT) => {
-                        session.get_property::<bool>(LOCKED_HINT).ok()
+                        block_on(session.get_property::<bool>(LOCKED_HINT)).ok()
                     }
                     None => None,
                 };
@@ -509,33 +509,36 @@ mod os {
         Ok((WatchStatus::watching(), ended))
     }
 
+    /// The messages of `stream`, each waited for on the calling thread, until
+    /// the connection ends. What is done with one runs outside the wait: it
+    /// may wait on D-Bus itself (the keychain), which must not be nested.
+    fn signals(mut stream: SignalStream<'static>) -> impl Iterator<Item = Message> {
+        std::iter::from_fn(move || block_on(stream.next()))
+    }
+
     /// The session at `path` (a proxy that caches no property), its `Lock`
     /// signals and its `PropertiesChanged` of the session interface.
     fn session_streams(
         bus: &Connection,
         path: OwnedObjectPath,
-    ) -> Result<
-        (
-            Proxy<'static>,
-            SignalIterator<'static>,
-            SignalIterator<'static>,
-        ),
-        String,
-    > {
+    ) -> Result<(Proxy<'static>, SignalStream<'static>, SignalStream<'static>), String> {
         let session = Builder::<Proxy<'static>>::new(bus)
             .destination(LOGIND)
-            .and_then(|builder| builder.path(path.clone()))
-            .and_then(|builder| builder.interface(LOGIND_SESSION))
-            .and_then(|builder| builder.cache_properties(CacheProperties::No).build())
-            .map_err(|error| format!("the session ({error})"))?;
-        let locking = session
-            .receive_signal("Lock")
+            .path(path.clone())
+            .interface(LOGIND_SESSION)
+            .cache_properties(CacheProperties::No)
+            .build();
+        let session = block_on(session).map_err(|error| format!("the session ({error})"))?;
+        let locking = block_on(session.receive_signal("Lock"))
             .map_err(|error| format!("the session's lock ({error})"))?;
-        let changes = Proxy::new(bus, LOGIND, path, PROPERTIES)
-            .and_then(|properties| {
-                properties.receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION)])
-            })
-            .map_err(|error| format!("the session's properties ({error})"))?;
+        let changes = async {
+            let properties = Proxy::new(bus, LOGIND, path, PROPERTIES).await?;
+            properties
+                .receive_signal_with_args("PropertiesChanged", &[(0, LOGIND_SESSION)])
+                .await
+        };
+        let changes =
+            block_on(changes).map_err(|error| format!("the session's properties ({error})"))?;
         Ok((session, locking, changes))
     }
 
@@ -560,9 +563,8 @@ mod os {
     /// display session (`auto`), as a desktop app started from a service
     /// has none of its own.
     fn own_session(manager: &Proxy<'_>) -> Option<OwnedObjectPath> {
-        manager
-            .call("GetSessionByPID", &(std::process::id()))
-            .or_else(|_| manager.call("GetSession", &("auto")))
+        block_on(manager.call("GetSessionByPID", &(std::process::id())))
+            .or_else(|_| block_on(manager.call("GetSession", &("auto"))))
             .ok()
     }
 }

@@ -115,13 +115,14 @@ libc = "0.2"
 # D-Bus, through `secret-service`, the library the keyring project's Secret
 # Service store is built on, used directly: the store unlocks locked items
 # with a prompt that has no timeout and holds a lock meanwhile, which the
-# app must never do. Pure Rust (zbus 5, in the tree already through
-# tauri-plugin-opener, and the RustCrypto ciphers of its session): nothing
-# of the desktop is needed to build it. zbus for a connection whose calls
-# time out.
+# app must never do. Pure Rust (zbus, and the RustCrypto ciphers of its
+# session): nothing of the desktop is needed to build it. zbus for a
+# connection whose calls time out, 6.9 at least (RUSTSEC-2026-0724), and the
+# runtime it uses, for calls that wait: the version zbus takes.
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
+zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
+zruntime = { version = "0.2.5", default-features = false, features = ["helper"] }
 
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
@@ -190,7 +191,7 @@ rsa = "0.10"
 # Items written by another program, or before the app's attribute, in the
 # keychain tests (#97): the same crate the store uses.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive
