@@ -203,10 +203,11 @@ copy that knows it updates itself: nobody has to install by hand. How to make
 it, how to use it on that day and what it does not cover is in
 [The spare update key](spare-update-key.md).
 
-> **OWNER TODO:** make the spare key before the next release, and write here
-> where its two copies are (not the password). Until its public half is in the
-> repository, releases are built without one and the cases above hold as
-> written.
+Its private half (key ID `EE556494E82196E4`, made 2026-12-27) is kept by the
+maintainer in an encrypted vault, not in GitHub's secrets.
+
+> **OWNER TODO:** confirm here that a second copy is kept somewhere else, and
+> that it was opened once.
 
 ## Checking the update path
 

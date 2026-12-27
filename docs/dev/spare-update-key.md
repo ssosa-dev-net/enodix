@@ -81,6 +81,13 @@ letter Windows gives yours.
    this computer. Don't put the private file in the password manager, in cloud
    storage, in an email or in a chat, and don't add it to GitHub's secrets.
 
+   An encrypted vault (a folder that a program encrypts and opens with a
+   password) can take the place of the sticks: make the key inside the opened
+   vault, and use its drive letter in the steps above. The vault itself may lie
+   in cloud storage, since what is in it is encrypted there. Then keep a copy of
+   the whole vault somewhere else too, and be sure that you can open it without
+   this computer and without the password manager.
+
 8. Put `src-tauri/updater-spare-key.pub` into `main` with a pull request. It is
    public, so it may be seen by anybody. The checks refuse it if it is not a
    public key, or if it is the release key again. Write in
