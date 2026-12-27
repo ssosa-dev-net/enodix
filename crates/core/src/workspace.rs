@@ -54,6 +54,7 @@ use crate::template::{MissingVariables, Variables};
 
 mod bulk;
 mod buttons;
+mod checks;
 pub(crate) mod depth;
 mod discard;
 mod filters;
@@ -82,12 +83,14 @@ mod watch;
 mod web_links;
 pub(crate) mod written;
 
+use crate::checks::CheckRule;
 use crate::paste::PasteSafety;
 pub use bulk::{
     ConnectPlan, HostFailure, HostSelection, HostsDeleted, SettingEdit, SettingPlan,
     SettingWritten, CONNECT_ASK_ABOVE,
 };
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
+pub use checks::CHECKS_FILE;
 pub use discard::FolderContents;
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};
 pub use highlights::HIGHLIGHTS_FILE;
@@ -298,6 +301,8 @@ pub struct Workspace {
     buttons: Vec<buttons::PlatformButtons>,
     /// The saved jobs, in file order.
     jobs: Vec<SavedJob>,
+    /// The configuration checks, in file order.
+    checks: Vec<CheckRule>,
     index: SearchIndex,
     /// Where each folder and host of `tree` is.
     places: Places,
@@ -843,6 +848,7 @@ pub enum EntryNow {
     Platform(PlatformDefinition),
     Filter(SavedFilter),
     Job(SavedJob),
+    Check(CheckRule),
     Description(String),
 }
 
@@ -895,6 +901,16 @@ fn job_as_shown(document: &Mapping, shown: &SavedJob) -> Result<(), EditError> {
         shown,
         jobs::find(document, &shown.name),
         EntryNow::Job,
+    )
+}
+
+/// [`still_as_shown`] for a configuration check.
+fn check_as_shown(document: &Mapping, shown: &CheckRule) -> Result<(), EditError> {
+    still_as_shown(
+        format!("check {}", shown.name.trim()),
+        shown,
+        checks::find(document, &shown.name),
+        EntryNow::Check,
     )
 }
 
@@ -1087,6 +1103,7 @@ impl Workspace {
         let snippets = load_snippets(&root, &mut problems);
         let buttons = load_buttons(&root, &mut problems);
         let jobs = load_jobs(&root, &mut problems);
+        let checks = load_checks(&root, &mut problems);
         let index = SearchIndex::build(&tree, |id| roles::find(&roles, id).map(|r| r.name.clone()));
         let places = Places::of(&tree);
         problems.sort_by(|a, b| a.file.cmp(&b.file));
@@ -1102,6 +1119,7 @@ impl Workspace {
             snippets,
             buttons,
             jobs,
+            checks,
             index,
             places,
             problems,
@@ -1694,6 +1712,54 @@ impl Workspace {
         self.edit_file(JOBS_FILE.into(), |document| {
             job_as_shown(document, shown)?;
             jobs::remove(document, &shown.name);
+            Ok(())
+        })
+    }
+
+    /// The configuration checks, in the order of the checks file.
+    pub fn check_rules(&self) -> &[CheckRule] {
+        &self.checks
+    }
+
+    /// The configuration check called `name` (ignoring case).
+    pub fn check_rule(&self, name: &str) -> Option<&CheckRule> {
+        self.checks
+            .iter()
+            .find(|rule| checks::same(&rule.name, name))
+    }
+
+    /// Saves `rule` to the checks file, in place of `shown`, the check as the
+    /// user was shown it (a rename keeps its place), or as a new one after the
+    /// others when `shown` is `None`. Refused: no name, the name of another,
+    /// nothing asked of any platform, a platform asked twice, an exception
+    /// without a reason, and one that is not as shown in the file any more
+    /// ([`EditError::ChangedSinceShown`]). What it names need not exist
+    /// ([`crate::checks::rule_problem`]).
+    pub fn save_check_rule(
+        &mut self,
+        shown: Option<&CheckRule>,
+        rule: &CheckRule,
+    ) -> Result<(), EditError> {
+        let rule = checks::clean(rule).map_err(|message| {
+            EditError::Invalid(format!("the check cannot be saved: {message}"))
+        })?;
+        self.edit_file(CHECKS_FILE.into(), |document| {
+            if let Some(shown) = shown {
+                check_as_shown(document, shown)?;
+            }
+            let previous = shown.map(|shown| shown.name.as_str());
+            checks::write(document, previous, &rule)
+                .map_err(|name| EditError::AlreadyExists(format!("check {name}")))
+        })
+    }
+
+    /// Deletes the configuration check `shown`, unless it is not as shown in
+    /// the file any more ([`EditError::ChangedSinceShown`]); the file goes
+    /// when no check is left.
+    pub fn delete_check_rule(&mut self, shown: &CheckRule) -> Result<(), EditError> {
+        self.edit_file(CHECKS_FILE.into(), |document| {
+            check_as_shown(document, shown)?;
+            checks::remove(document, &shown.name);
             Ok(())
         })
     }
@@ -2621,6 +2687,7 @@ impl Workspace {
             || fresh.snippets != self.snippets
             || fresh.buttons != self.buttons
             || fresh.jobs != self.jobs
+            || fresh.checks != self.checks
             || fresh.problems != self.problems;
         if changed {
             self.replace_with(fresh);
@@ -3250,6 +3317,30 @@ fn load_jobs(root: &Path, problems: &mut Vec<Problem>) -> Vec<SavedJob> {
             let (jobs, errors) = jobs::load(&document);
             problems.extend(errors.into_iter().map(problem));
             jobs
+        }
+        Err(message) => {
+            problems.push(problem(message));
+            Vec::new()
+        }
+    }
+}
+
+/// The workspace's configuration checks, if it has a checks file. A bad file
+/// or rule definition becomes a problem; the rest load.
+fn load_checks(root: &Path, problems: &mut Vec<Problem>) -> Vec<CheckRule> {
+    let path = root.join(CHECKS_FILE);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let problem = |message| Problem {
+        file: CHECKS_FILE.into(),
+        message,
+    };
+    match read_mapping(&path) {
+        Ok(document) => {
+            let (rules, errors) = checks::load(&document);
+            problems.extend(errors.into_iter().map(problem));
+            rules
         }
         Err(message) => {
             problems.push(problem(message));

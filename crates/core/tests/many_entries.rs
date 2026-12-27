@@ -75,6 +75,14 @@ fn a_jobs_file_with_very_many_entries_opens_at_once() {
 }
 
 #[test]
+fn a_checks_file_with_very_many_entries_opens_at_once() {
+    let text =
+        many(|n| format!("c{n}: {{ios: {{must_have: x}}}}\n")) + "C0: {ios: {must_have: again}}\n";
+    let (_temp, workspace) = open_many("_checks.yaml", text, "check `C0` is defined twice");
+    assert_eq!(workspace.check_rules().len(), MANY);
+}
+
+#[test]
 fn a_roles_file_with_very_many_entries_opens_at_once() {
     let text = many(|n| format!("r{n}: {{icon: router, color: '#abc'}}\n"))
         + "R0: {icon: router, color: '#abc'}\n";

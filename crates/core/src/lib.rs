@@ -8,6 +8,7 @@
 pub mod activity;
 pub mod app_state;
 pub mod approvals;
+pub mod checks;
 pub mod configs;
 pub mod credentials;
 pub mod data_folders;

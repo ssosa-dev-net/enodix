@@ -313,7 +313,7 @@ fn has_separator(tag: &str) -> bool {
 
 /// A cell, quoted when it holds a separator, a quote or a line break, or
 /// would lose its edges to trimming.
-fn quote(cell: &str) -> String {
+pub(crate) fn quote(cell: &str) -> String {
     let plain = !cell.contains([',', ';', '"', '\n', '\r']) && cell == cell.trim();
     if plain {
         cell.to_owned()
