@@ -151,6 +151,13 @@ fn patterns_are_python_s() {
     // Sets hold brackets and signs that mean something here.
     whole(r"[[\]&&~~]+", "[&~]");
     whole(r"[]x]+", "]x");
+    // A `-` is one of a set, or an end of a range: never a difference of two.
+    whole(r"[+--]x", ",x");
+    whole(r"[a-c--]+", "b-");
+    whole(r"[--/]+", "./-");
+    whole(r"[^--/]+", "a,");
+    whole(r"[\w.-]+", "a.b-c");
+    whole(r"[a\--]+", "a-");
     // Looking around, once and more than once.
     whole(r"(?!no)\w+", "yes");
     assert_eq!(first(r"(?!no)\w+", "nope"), None);
@@ -167,6 +174,11 @@ fn a_template_that_cannot_be_used_says_where() {
         ("Start\n  ^x\n".to_string(), "does not start with a `Value`"),
         (format!("Value Many A (x){start}"), "no option `Many`"),
         (format!("Value A x{start}"), "not in brackets"),
+        (format!("Value A (\\N{{DASH}}){start}"), "names a character"),
+        (
+            format!("Value A ([\\N{{DASH}}]){start}"),
+            "names a character",
+        ),
         (format!("Value A (x\\){start}"), "not in brackets"),
         (format!("Value A (x)\nValue A (y){start}"), "twice"),
         (format!("Value A ((x){start}"), "cannot be used"),

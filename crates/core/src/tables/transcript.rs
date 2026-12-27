@@ -1,5 +1,6 @@
 //! A host's kept output, cut into the commands it was sent and what it
-//! answered to each.
+//! answered to each. A line of an answer that starts with the very prompt of the
+//! device (a stored log of its sessions, say) counts as a new command.
 
 use regex::Regex;
 

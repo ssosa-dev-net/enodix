@@ -37,7 +37,11 @@ impl Found<'_> {
 impl Pattern {
     /// `python`, to be matched from the start of a text, as `re.match` does.
     pub(in crate::tables) fn new(python: &str) -> Result<Self, String> {
+        let refused = |error: &str| format!("the pattern `{python}` cannot be used: {error}");
         let converted = convert(python);
+        if converted.named {
+            return Err(refused(r"it names a character with `\N`"));
+        }
         let anchored = format!(r"\A(?:{})", converted.text);
         if !converted.fancy {
             if let Ok(regex) = regex::Regex::new(&anchored) {
@@ -48,7 +52,7 @@ impl Pattern {
             .backtrack_limit(STEPS)
             .build()
             .map(Self::Fancy)
-            .map_err(|error| format!("the pattern `{python}` cannot be used: {error}"))
+            .map_err(|error| refused(&error.to_string()))
     }
 
     /// The numbers and names of the named groups.
@@ -92,6 +96,9 @@ struct Converted {
     text: String,
     /// It has something that only `fancy-regex` takes as Python means it.
     fancy: bool,
+    /// It has a character by its name (`\N{EM DASH}`), which the crates here
+    /// read as something else.
+    named: bool,
 }
 
 /// `python` as the crates here write it. What they write the same is left as
@@ -100,6 +107,7 @@ fn convert(python: &str) -> Converted {
     let chars: Vec<char> = python.chars().collect();
     let mut text = String::with_capacity(python.len() + 8);
     let mut fancy = false;
+    let mut named = false;
     // The open brackets, each with whether it looks around.
     let mut open: Vec<bool> = Vec::new();
     let mut at = 0;
@@ -109,6 +117,7 @@ fn convert(python: &str) -> Converted {
             '\\' => {
                 let escaped = chars.get(at).copied();
                 at += 1;
+                named |= escaped == Some('N');
                 match escaped {
                     // The end of the text, whatever comes before it.
                     Some('Z') => text.push_str(r"\z"),
@@ -121,7 +130,7 @@ fn convert(python: &str) -> Converted {
                     None => text.push('\\'),
                 }
             }
-            '[' => at = class(&chars, at, &mut text),
+            '[' => at = class(&chars, at, &mut text, &mut named),
             '(' => {
                 let rest = &chars[at..];
                 let looks = ["?=", "?!", "?<=", "?<!"]
@@ -161,7 +170,7 @@ fn convert(python: &str) -> Converted {
             other => text.push(other),
         }
     }
-    Converted { text, fancy }
+    Converted { text, fancy, named }
 }
 
 /// Whether what repeats before `at` never gives back (`a++`, since Python
@@ -181,36 +190,47 @@ fn repeat(rest: &[char]) -> Option<(String, usize)> {
 }
 
 /// Writes the set of characters that starts at `at`, after its `[`; where it
-/// ends. Python has no sets within sets, and no `&&` or `~~` between them.
-fn class(chars: &[char], mut at: usize, text: &mut String) -> usize {
+/// ends. Python has no sets within sets, and no `&&`, `~~` or `--` between
+/// them: a sign that is one of the set, or an end of a range, is escaped.
+fn class(chars: &[char], mut at: usize, text: &mut String, named: &mut bool) -> usize {
     text.push('[');
     if chars.get(at) == Some(&'^') {
         text.push('^');
         at += 1;
     }
-    // A bracket that comes first is one of the set.
-    if chars.get(at) == Some(&']') {
-        text.push_str(r"\]");
-        at += 1;
-    }
+    let first = at;
     while let Some(&c) = chars.get(at) {
-        at += 1;
-        match c {
-            ']' => {
-                text.push(']');
-                return at;
-            }
-            '\\' => {
-                text.push('\\');
-                text.extend(chars.get(at));
-                at += 1;
-            }
-            '[' | '&' | '~' => {
-                text.push('\\');
-                text.push(c);
-            }
-            other => text.push(other),
+        // A bracket that comes first is one of the set.
+        if c == ']' && at > first {
+            text.push(']');
+            return at + 1;
+        }
+        at = member(chars, at, text, named);
+        // A `-` before the closing bracket is one of the set as well.
+        if chars.get(at) == Some(&'-') && chars.get(at + 1).is_some_and(|c| *c != ']') {
+            text.push('-');
+            at = member(chars, at + 1, text, named);
         }
     }
     at
+}
+
+/// Writes the character of a set at `at`; where it ends.
+fn member(chars: &[char], at: usize, text: &mut String, named: &mut bool) -> usize {
+    match chars[at] {
+        '\\' => {
+            let escaped = chars.get(at + 1);
+            *named |= escaped == Some(&'N');
+            text.push('\\');
+            text.extend(escaped);
+            at + 2
+        }
+        c => {
+            if "[]&~-".contains(c) {
+                text.push('\\');
+            }
+            text.push(c);
+            at + 1
+        }
+    }
 }
