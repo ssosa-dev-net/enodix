@@ -133,6 +133,7 @@ export async function configurationChecks({ evaluate, screenshot, step }) {
     if (!line.startsWith("hostname ")) fail(`it opened at ${json(line)}`);
     await screenshot("checks-line");
     await closeTabOf(evaluate, history);
+    await closeTabOf(evaluate, JOB_TAB);
     await clickOn("[data-tab-view=checks]");
     step("a finding opened the backup at its line");
 
