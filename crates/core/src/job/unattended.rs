@@ -711,6 +711,8 @@ fn ssh_target_fields(target: &SshTarget, field: &mut impl FnMut(&str)) {
     });
     // The default as it always was written here: it changed once (#667), and
     // no approval of a job is to lapse over how long a silence is allowed.
+    // So a 2 that the user set reads the same as none. A number set to what
+    // is the default now is asked about once more.
     let unset = *keepalive_max == keepalive.default_max(*connect_timeout);
     field(&if unset { 2 } else { *keepalive_max }.to_string());
     field(&format!("{terminal_type:?}"));

@@ -1,3 +1,5 @@
+import { Terminal } from "@xterm/xterm";
+import shipped from "@xterm/xterm/lib/xterm.mjs?raw";
 import { describe, expect, it } from "vitest";
 import { followOutput } from "./followOutput";
 
@@ -71,5 +73,25 @@ describe("a terminal whose size changes", () => {
     at.viewportY = 20;
     await render();
     expect(at.viewportY).toBe(20);
+  });
+});
+
+// The names are not xterm.js's public API, and `followOutput` skips one that
+// is missing: without this, an update could bring the fault back in silence.
+describe("the parts of xterm.js that it keeps to itself", () => {
+  it("still have the names used here", () => {
+    const terminal = new Terminal();
+    const { _core: core } = terminal as unknown as {
+      _core: {
+        _bufferService: { isUserScrolling: unknown };
+        _syncTextArea: unknown;
+      };
+    };
+    expect(core._bufferService.isUserScrolling).toBe(false);
+    expect(core._syncTextArea).toBeTypeOf("function");
+    terminal.dispose();
+    // Made only for a terminal on a page, which needs a browser.
+    expect(shipped).toMatch(/this\._viewport=/);
+    expect(shipped).toMatch(/\}_sync\(/);
   });
 });
