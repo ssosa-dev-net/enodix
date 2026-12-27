@@ -969,8 +969,8 @@ mod os {
 
     use secret_service::blocking::{Item, SecretService};
     use secret_service::EncryptionType;
-    use zbus::blocking::Connection;
-    use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+    use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+    use zruntime::block_on;
 
     use super::{Blob, EntryKind, Refused, StoreError};
 
@@ -1107,9 +1107,12 @@ mod os {
         let absent = |error: &dyn std::fmt::Display| {
             format!("no Secret Service (GNOME Keyring, KWallet) answers in this session ({error})")
         };
-        let bus = zbus::blocking::connection::Builder::session()
-            .and_then(|builder| builder.method_timeout(ANSWER_WAIT).build())
-            .map_err(|e| absent(&e))?;
+        let bus = block_on(
+            zbus::connection::Builder::session()
+                .method_timeout(ANSWER_WAIT)
+                .build(),
+        )
+        .map_err(|e| absent(&e))?;
         let service = SecretService::connect_with_existing(EncryptionType::Dh, bus.clone())
             .map_err(|e| absent(&e))?;
         if let Err(error) = service.get_default_collection() {
@@ -1181,10 +1184,10 @@ mod os {
         body: &B,
     ) -> Result<R, zbus::Error>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
-        R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+        B: serde::Serialize + zbus::DynamicType,
+        R: for<'d> zbus::wire::DynamicDeserialize<'d>,
     {
-        bus.call_method(Some(DESTINATION), path, Some(interface), method, body)?
+        block_on(bus.call_method(Some(DESTINATION), path, Some(interface), method, body))?
             .body()
             .deserialize::<R>()
     }
@@ -1214,19 +1217,19 @@ mod os {
             .service
             .get_default_collection()
             .map_err(|e| failure("write", e))?;
-        let (_, session): (OwnedValue, OwnedObjectPath) = bus_call(
+        let (_, session): (OwnedVariant, OwnedObjectPath) = bus_call(
             bus,
             SERVICE_PATH,
             SERVICE,
             "OpenSession",
-            &("plain", Value::from("")),
+            &("plain", Variant::from("")),
         )
         .map_err(|e| failure("write", e))?;
         let properties = HashMap::from([
-            ("org.freedesktop.Secret.Item.Label", Value::from(label)),
+            ("org.freedesktop.Secret.Item.Label", Variant::from(label)),
             (
                 "org.freedesktop.Secret.Item.Attributes",
-                Value::from(attributes),
+                Variant::from(attributes),
             ),
         ]);
         let secret = (&session, Vec::<u8>::new(), Vec::<u8>::new(), CONTENT_TYPE);
