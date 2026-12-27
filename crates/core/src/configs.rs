@@ -929,6 +929,18 @@ impl ConfigStore {
         Ok(listed)
     }
 
+    /// The version of `host`'s configuration kept before `version`, if any.
+    pub fn version_before(
+        &self,
+        workspace: &str,
+        host: &HostId,
+        version: &str,
+    ) -> Result<Option<String>, ConfigError> {
+        let mut kept = version_ids(&self.host_folder(workspace, host)?)?.into_iter();
+        kept.find(|id| id == version);
+        Ok(kept.next())
+    }
+
     /// The versions of `host`'s configuration, newest first.
     pub fn versions(
         &self,

@@ -490,28 +490,48 @@ fn only_the_newest_backup_is_checked() {
 }
 
 #[test]
+fn a_host_that_fails_since_its_last_backup_is_new() {
+    let lab = Lab::new("Clock:\n  ios: {must_have: ntp server 10.0.0.1}\n");
+    let new = || result(&lab.check(), "Clock", "Paris/new.yaml").new;
+    let (good, bad) = ("ntp server 10.0.0.1\n", "ntp server 10.0.0.9\n");
+    // Its first backup: there is nothing it passed before.
+    lab.back_up("Paris/new.yaml", bad);
+    assert!(!new());
+    lab.back_up("Paris/new.yaml", good);
+    assert!(!new());
+    lab.back_up("Paris/new.yaml", bad);
+    assert!(new());
+    assert_eq!(lab.check().rules[0].new_failures(), 1);
+    // The next backup finds it still so, then changed and still wrong.
+    lab.back_up("Paris/new.yaml", bad);
+    assert!(!new());
+    lab.back_up("Paris/new.yaml", "ntp server 10.0.0.8\n");
+    assert!(!new());
+}
+
+#[test]
 fn the_report_as_csv_has_a_row_for_every_host() {
     let lab = Lab::new(NTP);
     lab.back_up("Paris/new.yaml", "=cmd\n");
     let csv = report_csv(&lab.check());
     let rows: Vec<&str> = csv.trim_start_matches('\u{feff}').lines().collect();
-    assert_eq!(rows[0], "rule,host,result,detail,line,backup");
+    assert_eq!(rows[0], "rule,host,result,new,detail,line,backup");
     assert!(
         rows[1].starts_with(
-            "NTP servers,Madrid/acc-3.yaml,failed,missing `ntp server * 10.0.0.2 *`,,20"
+            "NTP servers,Madrid/acc-3.yaml,failed,,missing `ntp server * 10.0.0.2 *`,,20"
         ),
         "{}",
         rows[1]
     );
     assert!(rows[2].contains(",18,"), "{}", rows[2]);
     assert!(
-        rows[3].starts_with("NTP servers,Madrid/ex-1.yaml,passed,,,20"),
+        rows[3].starts_with("NTP servers,Madrid/ex-1.yaml,passed,,,,20"),
         "{}",
         rows[3]
     );
     assert_eq!(
         *rows.last().unwrap(),
-        "NTP servers,Paris/odd.yaml,not checked,it has no platform set,,"
+        "NTP servers,Paris/odd.yaml,not checked,,it has no platform set,,"
     );
 }
 

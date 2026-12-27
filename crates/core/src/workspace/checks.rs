@@ -187,7 +187,7 @@ fn part(platforms: &str, value: &Value) -> Result<CheckPart, String> {
 
 /// `rule` as it is kept: every text without the blanks around it, no empty
 /// line; or why it cannot be saved.
-pub(super) fn clean(rule: &CheckRule) -> Result<CheckRule, String> {
+pub(crate) fn clean(rule: &CheckRule) -> Result<CheckRule, String> {
     let name = rule.name.trim();
     if name.is_empty() {
         return Err("it has no name".into());

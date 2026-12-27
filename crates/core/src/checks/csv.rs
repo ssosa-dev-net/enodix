@@ -14,7 +14,7 @@ pub fn report_csv(report: &CheckReport) -> String {
     let mut text = String::from('\u{feff}');
     row(
         &mut text,
-        &["rule", "host", "result", "detail", "line", "backup"],
+        &["rule", "host", "result", "new", "detail", "line", "backup"],
     );
     let backups: HashMap<&HostId, &str> = report
         .backups
@@ -23,7 +23,7 @@ pub fn report_csv(report: &CheckReport) -> String {
         .collect();
     for rule in &report.rules {
         if let Some(problem) = &rule.problem {
-            row(&mut text, &[&rule.rule, "", "problem", problem, "", ""]);
+            row(&mut text, &[&rule.rule, "", "problem", "", problem, "", ""]);
         }
         for result in &rule.results {
             let of = |detail: &str, line: Option<usize>| {
@@ -32,6 +32,7 @@ pub fn report_csv(report: &CheckReport) -> String {
                     rule.rule.clone(),
                     result.host.to_string(),
                     result.outcome.word().to_string(),
+                    if result.new { "new" } else { "" }.to_string(),
                     detail.to_string(),
                     line,
                     backups.get(&result.host).unwrap_or(&"").to_string(),

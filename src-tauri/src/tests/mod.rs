@@ -21,6 +21,7 @@ mod agent;
 mod app;
 mod approvals;
 mod changed_on_disk;
+mod checks;
 mod drag_out;
 mod file_jobs;
 mod files;

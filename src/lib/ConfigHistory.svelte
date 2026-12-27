@@ -21,6 +21,7 @@
   } from "./jobs";
   import { liveJobs } from "./jobs.svelte";
   import {
+    configAt,
     inventory,
     openBackup,
     openConfigHistory,
@@ -59,6 +60,27 @@
   /** Counts the times the versions' diff was asked for again. */
   let asked = $state(0);
   let diffBox = $state<HTMLElement>();
+  /** The line it was opened at (from 1), and the version that has it. */
+  let marked = $state<{ version: string; line: number } | null>(null);
+  let markedLine = $state<HTMLElement>();
+  /** The text around the marked line. */
+  const parts = $derived.by(() => {
+    if (marked === null || marked.version !== textOf) return null;
+    const lines = text.split("\n");
+    const at = marked.line - 1;
+    if (at < 0 || at >= lines.length) return null;
+    return {
+      before: lines
+        .slice(0, at)
+        .map((line) => `${line}\n`)
+        .join(""),
+      line: lines[at],
+      after: lines
+        .slice(at + 1)
+        .map((line) => `\n${line}`)
+        .join(""),
+    };
+  });
   /** The two versions to diff: older, then newer. */
   let older = $state("");
   let newer = $state("");
@@ -114,6 +136,24 @@
       },
       (reason) => (error = String(reason)),
     );
+  });
+
+  // Opened at a line (a finding of a check): its version's text, marked there.
+  $effect(() => {
+    const at = configAt.current;
+    if (at?.host !== host || versions === null) return;
+    const { version, line } = at;
+    untrack(() => {
+      configAt.current = null;
+      if (!versions?.some((kept) => kept.id === version)) return;
+      choose(version);
+      changes = false;
+      marked = { version, line };
+    });
+  });
+  $effect(() => {
+    if (parts !== null && !changes)
+      markedLine?.scrollIntoView({ block: "center" });
   });
 
   // The selected version's text.
@@ -393,7 +433,10 @@
           <pre
             class="text"
             data-config-text={textOf}
-            hidden={changes}>{text}</pre>
+            hidden={changes}>{#if parts}{parts.before}<mark
+                data-config-line={marked?.line}
+                bind:this={markedLine}>{parts.line}</mark
+              >{parts.after}{:else}{text}{/if}</pre>
 
           {#if others.length > 0}
             <div class="row">
@@ -642,6 +685,12 @@
   pre.text {
     flex: 1 0 9rem;
     overflow: auto;
+  }
+
+  pre.text mark {
+    color: inherit;
+    background: var(--selected);
+    outline: 1px solid var(--accent);
   }
 
   pre.text[hidden] {

@@ -127,6 +127,7 @@ fn check_prints_json_and_csv() {
                     "host": "Site/r2.yaml",
                     "result": "failed",
                     "reason": null,
+                    "new": false,
                     "findings": [{"message": "missing `ntp server 10.0.0.1 *`", "line": null}],
                     "more_findings": 0,
                     "backup": null,
@@ -135,7 +136,7 @@ fn check_prints_json_and_csv() {
         })
     );
     let csv = out(&setup.check(&["--csv", "--folder", "Site"]));
-    assert!(csv.starts_with("\u{feff}rule,host,result,detail,line,backup\r\n"));
+    assert!(csv.starts_with("\u{feff}rule,host,result,new,detail,line,backup\r\n"));
     assert_eq!(csv.lines().count(), 7, "{csv}");
 }
 

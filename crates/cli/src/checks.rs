@@ -138,6 +138,7 @@ fn as_json(report: &CheckReport) -> String {
                 Outcome::Excepted => "exception",
             },
             "reason": result.reason,
+            "new": result.new,
             "findings": result.findings,
             "more_findings": result.more,
             "backup": backup,
@@ -201,7 +202,8 @@ fn said(report: &CheckReport, result: &HostResult) -> Option<String> {
         Outcome::Failed => {
             let kept = report.backups.iter().find(|kept| kept.host == *host);
             let kept = kept.map_or("", |kept| kept.last_backup.as_str());
-            format!("  failed       {host} (backup of {kept})\n")
+            let new = if result.new { ", new since then" } else { "" };
+            format!("  failed       {host} (backup of {kept}{new})\n")
         }
         Outcome::NotChecked => format!("  not checked  {host}: {reason}\n"),
         Outcome::Excepted => format!("  exception    {host}: {reason}\n"),

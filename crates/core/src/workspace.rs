@@ -90,6 +90,7 @@ pub use bulk::{
     SettingWritten, CONNECT_ASK_ABOVE,
 };
 pub use buttons::{ButtonSnippet, ButtonSource, HostButton, BUTTONS_FILE};
+pub(crate) use checks::clean as cleaned_check;
 pub use checks::CHECKS_FILE;
 pub use discard::FolderContents;
 pub use filters::{Condition, MatchKind, SavedFilter, FILTERS_FILE};

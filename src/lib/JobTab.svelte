@@ -42,6 +42,7 @@
     type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
+  import BackupChecks from "./BackupChecks.svelte";
   import CopyButton from "./CopyButton.svelte";
   import JobRoutes from "./JobRoutes.svelte";
   import JobSpace from "./JobSpace.svelte";
@@ -1559,6 +1560,9 @@
             ""}</pre>
       </details>
     </div>
+    {#if backingUp && finished}
+      <BackupChecks hosts={plan.hosts.map(({ id }) => id)} />
+    {/if}
     <div class="actions">
       {#if !finished && live !== null}
         {@const id = live.id}

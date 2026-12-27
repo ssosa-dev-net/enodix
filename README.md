@@ -220,6 +220,7 @@ Linux](docs/guide/linux.md) lists the limits.
 - [The inventory](docs/guide/inventory.md), [sessions](docs/guide/sessions.md),
   [snippets](docs/guide/snippets.md), [multi-send](docs/guide/multi-send.md),
   [jobs](docs/guide/jobs.md), [config backups](docs/guide/config-backups.md),
+  [configuration checks](docs/guide/config-checks.md),
   [neighbours](docs/guide/neighbours.md), [files](docs/guide/files.md),
   [network tools](docs/guide/network-tools.md), [credentials](docs/guide/credentials.md)
 - [Coming from another client](docs/guide/coming-from-another-client.md)

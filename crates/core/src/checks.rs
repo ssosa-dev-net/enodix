@@ -23,7 +23,9 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::configs::{mask_config, BackedUpHost, ConfigError, ConfigStore, MaskRules, MASK};
+use crate::configs::{
+    mask_config, BackedUpHost, ConfigError, ConfigStore, LastBackup, MaskRules, MASK,
+};
 use crate::job::JobTarget;
 use crate::workspace::{HostId, Workspace};
 
@@ -156,6 +158,9 @@ pub struct HostResult {
     pub findings: Vec<Finding>,
     /// How many more there are.
     pub more: usize,
+    /// It failed since the last backup: that one kept a changed
+    /// configuration, and the version before it did not fail the rule.
+    pub new: bool,
 }
 
 /// A rule on every host it is for.
@@ -174,6 +179,11 @@ impl RuleReport {
     pub fn count(&self, outcome: Outcome) -> usize {
         let of = |result: &&HostResult| result.outcome == outcome;
         self.results.iter().filter(of).count()
+    }
+
+    /// How many hosts failed since their last backup.
+    pub fn new_failures(&self) -> usize {
+        self.results.iter().filter(|result| result.new).count()
     }
 }
 
@@ -194,6 +204,12 @@ impl CheckReport {
             .iter()
             .any(|rule| rule.problem.is_some() || rule.count(Outcome::Failed) > 0)
     }
+}
+
+/// `rule` as saving it would keep it, or why it cannot be saved: for trying
+/// one that is not saved yet.
+pub fn cleaned_rule(rule: &CheckRule) -> Result<CheckRule, String> {
+    crate::workspace::cleaned_check(rule)
 }
 
 /// What `rule` names that is not in the workspace (any more): its folder or
@@ -308,27 +324,48 @@ impl CheckPlan {
             backups: Vec::new(),
         };
         for host in &self.hosts {
-            let backup = self.newest(configs, host);
-            let backup = match &backup {
+            let newest = self.newest(configs, host);
+            let backup = match &newest {
                 Ok(Some((kept, text))) => {
                     report.backups.push(kept.clone());
-                    Ok(Backup {
-                        config: Config::new(text),
-                        masked: OnceCell::new(),
-                        text,
-                        host,
-                    })
+                    Ok(Backup::of(host, text))
                 }
                 Ok(None) => Err("it has no backup yet".to_string()),
                 Err(error) => Err(format!("its backup cannot be read: {error}")),
             };
+            // Read only for a host that fails.
+            let before = OnceCell::new();
             for (planned, report) in self.rules.iter().zip(&mut report.rules) {
-                if planned.hosts.contains(&host.id) {
-                    report.results.push(planned.check(host, backup.as_ref()));
+                if !planned.hosts.contains(&host.id) {
+                    continue;
                 }
+                let mut result = planned.check(host, backup.as_ref());
+                if let (Outcome::Failed, Ok(Some((kept, _)))) = (result.outcome, &newest) {
+                    let before = before.get_or_init(|| self.before(configs, host, kept));
+                    result.new = before.as_ref().is_some_and(|text| {
+                        let before = planned.check(host, Ok(&Backup::of(host, text)));
+                        before.outcome != Outcome::Failed
+                    });
+                }
+                report.results.push(result);
             }
         }
         report
+    }
+
+    /// The configuration that the last backup, `kept`, found changed.
+    fn before(
+        &self,
+        configs: &ConfigStore,
+        host: &PlannedHost,
+        kept: &BackedUpHost,
+    ) -> Option<String> {
+        if kept.last != LastBackup::Changed {
+            return None;
+        }
+        let workspace = self.workspace.as_ref()?;
+        let before = configs.version_before(workspace, &host.id, &kept.newest);
+        configs.read(workspace, &host.id, &before.ok()??).ok()
     }
 
     fn newest(
@@ -358,7 +395,16 @@ struct Backup<'a> {
     masked: OnceCell<Option<Vec<String>>>,
 }
 
-impl Backup<'_> {
+impl<'a> Backup<'a> {
+    fn of(host: &'a PlannedHost, text: &'a str) -> Self {
+        Self {
+            config: Config::new(text),
+            masked: OnceCell::new(),
+            text,
+            host,
+        }
+    }
+
     /// The line at `index` as a result may quote it.
     fn quoted(&self, index: usize) -> String {
         let masked = self.masked.get_or_init(|| {
@@ -398,6 +444,7 @@ impl PlannedRule {
             reason: None,
             findings: Vec::new(),
             more: 0,
+            new: false,
         };
         let excepted = |exception: &&CheckException| {
             crate::names::same_trimmed_name(exception.host.as_str(), host.id.as_str())
