@@ -285,12 +285,12 @@ export async function firstWindow({
   // loaded, and nothing was requested from anywhere but the app itself.
   const fontLoaded = () =>
     evaluate(
-      `[...document.fonts].some((f) => f.family.includes("Inter") && f.status === "loaded")`,
+      `[...document.fonts].some((f) => f.family.includes("Atkinson") && f.status === "loaded")`,
     );
   await until("the bundled interface typeface", fontLoaded);
   const assets = await evaluate(`(() => {
     return {
-      font: [...document.fonts].some((f) => f.family.includes("Inter") && f.status === "loaded"),
+      font: [...document.fonts].some((f) => f.family.includes("Atkinson") && f.status === "loaded"),
       icons: document.querySelectorAll("svg.lucide-icon").length,
       outside: performance.getEntriesByType("resource")
         .map((r) => r.name)

@@ -329,6 +329,9 @@ pub struct Preferences {
     pub line_height: u16,
     /// The terminal's cursor blinks.
     pub cursor_blink: bool,
+    /// Whether a production host's pane has its red frame with one pane open
+    /// too, not only when several are and it has the keys (#705).
+    pub always_frame_production: bool,
     /// Lines each terminal keeps above the screen, `0..=MAX_SCROLLBACK`.
     pub scrollback: u32,
     /// Selecting text in a terminal copies it.
@@ -489,6 +492,7 @@ impl Default for Preferences {
             font_size: DEFAULT_FONT_SIZE,
             line_height: MIN_LINE_HEIGHT,
             cursor_blink: true,
+            always_frame_production: false,
             scrollback: DEFAULT_SCROLLBACK,
             copy_on_select: false,
             right_click_paste: false,
@@ -554,6 +558,8 @@ impl Preferences {
             line_height: read_number(&mapping, "line_height", u16::MAX)
                 .unwrap_or(defaults.line_height),
             cursor_blink: read(&mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
+            always_frame_production: read(&mapping, "always_frame_production")
+                .unwrap_or(defaults.always_frame_production),
             scrollback: read_number(&mapping, "scrollback", u32::MAX)
                 .unwrap_or(defaults.scrollback),
             copy_on_select: read(&mapping, "copy_on_select").unwrap_or(defaults.copy_on_select),
@@ -659,6 +665,10 @@ impl Preferences {
         put("font_size", preferences.font_size.into());
         put("line_height", preferences.line_height.into());
         put("cursor_blink", preferences.cursor_blink.into());
+        put(
+            "always_frame_production",
+            preferences.always_frame_production.into(),
+        );
         put("scrollback", preferences.scrollback.into());
         put("copy_on_select", preferences.copy_on_select.into());
         put("right_click_paste", preferences.right_click_paste.into());

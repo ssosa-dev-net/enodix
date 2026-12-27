@@ -416,7 +416,7 @@
   .send .preview {
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
   }
 
   .send:not(:disabled):hover {

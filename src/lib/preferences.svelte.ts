@@ -43,6 +43,8 @@ export interface Preferences {
   lineHeight: number;
   /** Whether the terminal's cursor blinks. */
   cursorBlink: boolean;
+  /** A production pane keeps its red frame with one pane open too. */
+  alwaysFrameProduction: boolean;
   scrollback: number;
   copyOnSelect: boolean;
   rightClickPaste: boolean;
@@ -193,6 +195,7 @@ export const preferences = $state({
     fontSize: 14,
     lineHeight: 100,
     cursorBlink: true,
+    alwaysFrameProduction: false,
     scrollback: 10_000,
     copyOnSelect: false,
     rightClickPaste: false,

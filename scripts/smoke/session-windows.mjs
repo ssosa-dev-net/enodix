@@ -1246,28 +1246,28 @@ export async function safetyInSessionWindows({
     there(`!!document.querySelector(".slot[data-active] .terminal")`),
   );
 
-  // Its production marks: the red edge, PROD on its tab, the badge.
+  // Its production marks: the solid line on its tab and terminal, the badge.
   const marks = await there(`(() => {
     const tab = document.querySelector("[data-window-bar] [role=tab]");
     const session = document.querySelector("${shown} .session");
-    const style = getComputedStyle(session);
+    const line = session.querySelector("[data-session-line=production]");
     return {
       tab: tab?.dataset.environment,
       label: !!tab?.querySelector("[data-tab-production]"),
       badge: session.querySelector("[data-environment-badge]")?.dataset.environmentBadge,
-      border: style.borderTopWidth,
-      borderColor: style.borderTopColor,
+      line: line && getComputedStyle(line).width,
+      lineColor: line && getComputedStyle(line).backgroundColor,
     };
   })()`);
   if (
     marks.tab !== "production" ||
     !marks.label ||
     marks.badge !== "production" ||
-    marks.border !== "3px" ||
-    !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.borderColor)
+    marks.line !== "3px" ||
+    !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.lineColor)
   )
     fail(`prod-r1 lost its production marks in its window: ${json(marks)}`);
-  step(`prod-r1 kept its red edge, PROD mark and badge in ${label}`);
+  step(`prod-r1 kept its red line and badge in ${label}`);
 
   const screenThere = () => screenOf(there, shown);
   const ranThere = async (marker) =>

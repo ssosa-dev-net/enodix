@@ -87,6 +87,7 @@
   import { tick, untrack } from "svelte";
   import PaneView from "./PaneView.svelte";
   import { edgePane, panesOf } from "./layout";
+  import { preferences } from "./preferences.svelte";
   import SplitDivider from "./SplitDivider.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import { VIEWS } from "./views";
@@ -438,9 +439,12 @@
   </div>
 {:else}
   {@const pane = node}
+  {@const info = pane.active === null ? null : handlers.tab(pane.active)}
   <div
     class="pane"
+    class:several
     class:active={pane.id === activePane}
+    class:resting={several && pane.id !== activePane}
     class:corner={top && right}
     style:flex-grow={grow}
     data-pane={pane.id}
@@ -488,7 +492,6 @@
               title={info.view
                 ? info.title
                 : `${info.title} (${STATE_TEXT[info.state]}${info.environment ? `, ${ENVIRONMENT_NAMES[info.environment]}` : ""}${info.member ? ", in the multi-send group" : ""})`}
-              style:--role-color={info.role?.color}
               {@attach (element) => {
                 // The shown tab stays in sight when the tabs overflow.
                 if (pane.active === tab)
@@ -538,7 +541,7 @@
                   ><Icon size={14} aria-hidden="true" /></span
                 >
               {:else}
-                <span class="state {info.state}" aria-hidden="true"></span>
+                <span class="state-mark {info.state}" aria-hidden="true"></span>
               {/if}
               {#if info.role}
                 <span class="role"><RoleIcon role={info.role} /></span>
@@ -596,10 +599,15 @@
               {#if info.member}
                 <span class="member" data-tab-multi-send>MULTI</span>
               {/if}
-              {#if info.environment === "production"}
-                <span class="production" data-tab-production>PROD</span>
-              {/if}
               {#if info.environment}
+                <span
+                  class="env-line {info.environment}"
+                  class:ended={!info.view && info.state === "disconnected"}
+                  data-tab-production={info.environment === "production"
+                    ? ""
+                    : undefined}
+                  aria-hidden="true"
+                ></span>
                 <span class="visually-hidden"
                   >{ENVIRONMENT_NAMES[info.environment]}</span
                 >
@@ -740,6 +748,21 @@
         </div>
       {/if}
     </div>
+    <!-- Drawn over the pane, tab and all: it never changes the terminal's
+         size. One pane alone gets it while a question about production is
+         open (the style below). -->
+    {#if info?.environment === "production"}
+      <div
+        class="frame"
+        class:on={info.member ||
+          preferences.current.alwaysFrameProduction ||
+          (several && pane.id === activePane)}
+        class:alone={!several}
+        class:ended={info.state === "disconnected"}
+        data-production-frame={pane.id}
+        aria-hidden="true"
+      ></div>
+    {/if}
   </div>
 {/if}
 
@@ -779,7 +802,38 @@
     flex-direction: column;
   }
 
+  /* Production has the keys, and there is another pane to mistake it for. */
+  .frame {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: none;
+    pointer-events: none;
+    border: var(--env-line-width) solid var(--env-production);
+  }
+
+  .frame.on,
+  :global(
+      :has(
+        > .slot:not([hidden])
+          :is(
+            [data-paste-confirm="production"],
+            [data-steps-confirm="production"],
+            [data-variables-for="production"]
+          )
+      )
+    )
+    > .pane
+    > .frame.alone {
+    display: block;
+  }
+
+  .frame.ended {
+    border-color: var(--state-disconnected);
+  }
+
   .pane {
+    position: relative;
     flex: 1 1 0;
     min-width: 0;
     min-height: 0;
@@ -840,34 +894,25 @@
 
   .tabs {
     display: flex;
-    align-items: center;
-    gap: var(--space-0-5);
-    padding: var(--space-1) 0;
+    align-items: stretch;
+    align-self: stretch;
     min-width: 0;
     flex: 0 1 auto;
     overflow-x: auto;
     scrollbar-width: none;
   }
 
-  .pane.active .bar {
-    border-bottom-color: var(--accent);
-  }
-
   .tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
     flex: 0 0 auto;
     max-width: 14rem;
-    min-height: 28px;
-    padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-2-5);
+    padding: 0 var(--space-1-5) 0 var(--space-3);
     font-size: var(--text-sm);
     color: var(--muted);
     background: transparent;
-    border-radius: var(--radius-md);
-    box-shadow:
-      inset 0 2px var(--role-color, transparent),
-      inset 0 -3px var(--env-color, transparent);
     cursor: pointer;
     user-select: none;
     touch-action: none;
@@ -919,35 +964,18 @@
     background: var(--surface-raised);
   }
 
-  .tab[data-environment="lab"] {
-    --env-color: var(--env-lab);
-  }
-
-  .tab[data-environment="staging"] {
-    --env-color: var(--env-staging);
-  }
-
-  /* Production cannot be mistaken for anything else: a red tab. */
+  /* Production cannot be mistaken for anything else: a red ground, shown
+     or not, beside its solid line. */
   .tab[data-environment="production"] {
-    --env-color: var(--env-production);
-    color: var(--text);
-    background: var(--env-production-bg);
+    background: color-mix(
+      in srgb,
+      var(--env-production-bg) 50%,
+      var(--surface)
+    );
   }
 
   .tab[data-environment="production"][aria-selected="true"] {
-    outline: 1px solid var(--env-production);
-    outline-offset: -1px;
-  }
-
-  .production {
-    flex: 0 0 auto;
-    padding: 0 var(--space-1-5);
-    border-radius: var(--radius-sm);
-    color: var(--on-env-production);
-    background: var(--env-production);
-    font-size: var(--text-2xs);
-    font-weight: var(--weight-bold);
-    letter-spacing: 0.06em;
+    background: var(--env-production-bg);
   }
 
   .member {
@@ -957,9 +985,29 @@
     border-radius: var(--radius-sm);
     color: var(--multi-send-text);
     background: var(--multi-send-bg);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-bold);
     letter-spacing: 0.06em;
+  }
+
+  /* The pane that has the keys, among several: a bar over its shown tab,
+     and the other panes' tabs all quiet. */
+  .pane.several.active .tab[aria-selected="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    /* A border, which stays in the system's contrast themes. */
+    border-top: var(--env-line-width) solid var(--accent);
+    pointer-events: none;
+  }
+
+  /* Under the red frame, not covered by it: several panes can be framed. */
+  .pane.several.active:has(> .frame.on) .tab[aria-selected="true"]::before {
+    top: var(--env-line-width);
+  }
+
+  .pane.resting .tab[aria-selected="true"] {
+    color: var(--muted);
   }
 
   .tab[data-multi-send] {
@@ -991,30 +1039,6 @@
 
   .role {
     display: inline-flex;
-    color: var(--role-color);
-  }
-
-  /* The session state: hollow while connecting, filled once connected,
-     darker once closed (lightness differs, not only hue). */
-  .state {
-    flex: 0 0 auto;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--state-connecting);
-  }
-
-  .state.connecting {
-    background: transparent;
-    border: 1.5px solid var(--state-connecting);
-  }
-
-  .state.connected {
-    background: var(--state-connected);
-  }
-
-  .state.disconnected {
-    background: var(--state-disconnected);
   }
 
   .close {

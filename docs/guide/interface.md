@@ -119,8 +119,12 @@ it, and the terminals in tabs and split panes.
 - **Terminal area**: tabs and split panes. A tab holds a session or a view.
   A session's tab can be renamed, is marked when it printed or rang while not
   shown, and a pane with several tabs has a list of them (see Sessions).
-  Each session has one header line (role, name, address, jump host, proxy,
-  protocol, markers, status) and a menu with its actions; the same menu is
+  Each session has one header line that reads as a prompt: the environment,
+  the role's sign, the name, the address, what it goes through, what is worth
+  knowing of it (markers) and, unless it is connected, its status. At its
+  right end are **Files** (this host's files, for SSH), **Snippets** (to send
+  one to this session), the search of the terminal and a "…" menu with every
+  action; in a narrow pane the buttons move into the menu. The same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
   offset, hex and ASCII (see [Sessions](sessions.md)). Its **Record…** entry
@@ -399,7 +403,7 @@ it, and the terminals in tabs and split panes.
   web engine ends as a whole (every window's page with it), the app ends:
   nothing could be shown or closed any more. Session logs keep every
   line completed until then. Everything that protects you comes along: the
-  production colour and PROD mark, the unencrypted, legacy-crypto,
+  production colour and line, the unencrypted, legacy-crypto,
   logging-failed and backup markers, paste confirmation (over the pane
   pasted in, with the host's line delay), host-key and login questions of
   a reconnect there, and the password login offered after the SSH agent
@@ -423,7 +427,13 @@ it, and the terminals in tabs and split panes.
   server ([its section](files.md#an-sftp-server-for-devices-that-fetch-files)),
   **FTP address:port · n min** with **Stop** for an FTP server
   ([its section](files.md#an-ftp-server-for-old-devices))
-  and the active session's size.
+  and, for the session that has the keys, **Typing goes to** its name (or to
+  how many sessions of the multi-send group, and how many of those are in
+  production) and its size.
+- **Which pane has the keys**: with several panes open, a bar in the accent
+  colour over its tab, and the other panes' tab names are grey.
+- **State of a session** (on its tab and header): a filled circle is
+  connected, a ring connecting, a cross closed.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
   when the vault file just unlocked is older than the one this computer

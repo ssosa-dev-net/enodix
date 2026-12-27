@@ -22,8 +22,8 @@ pane's tabs leaves it out.
 
 A member shows **MULTI** on its tab, a dashed outline around the tab, a line
 under its header and a **Multi-send** marker with the size of the group. Its
-terminal has a dashed frame in the multi-send colour, inside the solid edge
-a production host has, so a production member shows both. While a member is
+terminal has a dashed frame in the multi-send colour. A production member
+always has the red frame round its pane as well, with the dashed one inside. While a member is
 connecting or disconnected the marker says **not receiving**.
 
 The status line at the foot of every window says **Multi-send: n sessions, m

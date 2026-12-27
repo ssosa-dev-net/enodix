@@ -277,12 +277,17 @@ export async function quickConnections({
     "[data-session-protocol=ssh]",
     "[data-session-menu]",
   ]);
+  // One click each for what is used most (#705); in a pane as narrow as this
+  // one the snippets are in the menu. A quick session has no host whose files
+  // could be shown.
+  const headerButtons = await evaluate(
+    `[...document.querySelectorAll(${JSON.stringify(`${SHOWN_SESSION} .session header button`)})].map((button) => Object.keys(button.dataset)[0])`,
+  );
   if (
-    (await evaluate(
-      `document.querySelectorAll(${JSON.stringify(`${SHOWN_SESSION} .session header button`)}).length`,
-    )) !== 1
+    JSON.stringify(headerButtons) !==
+    JSON.stringify(["headerSearch", "sessionMenu"])
   ) {
-    fail("the session header has buttons besides its menu");
+    fail(`the session header's buttons are ${JSON.stringify(headerButtons)}`);
   }
   await mouseClick(evaluate, `${SHOWN_SESSION} [data-session-menu]`);
   await until("the header's menu", () => menuEntries(evaluate));
@@ -292,6 +297,7 @@ export async function quickConnections({
     JSON.stringify([
       // A quick session can be saved as a host (#132).
       "save-as-host",
+      "snippets",
       "duplicate",
       "open-in-window",
       "select-all",
@@ -824,7 +830,9 @@ export async function hostSession({
     orange,
   );
   if (
-    !(await text(`${SHOWN_SESSION} .session header`)).includes("Lab router")
+    (await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} [data-session-role]`)})?.title`,
+    )) !== "Lab router"
   ) {
     fail("the session header does not name the host's role");
   }

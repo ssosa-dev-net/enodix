@@ -828,7 +828,7 @@
   .environment {
     padding: 0 var(--space-1-5);
     border-radius: var(--radius-sm);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     line-height: 1.6;
     text-transform: uppercase;

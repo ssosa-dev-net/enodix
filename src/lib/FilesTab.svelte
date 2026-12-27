@@ -2744,7 +2744,7 @@
   .production {
     padding: 0 var(--space-1);
     border-radius: var(--radius-sm);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-bold);
     color: var(--on-env-production);
     background: var(--env-production);

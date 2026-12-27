@@ -7,19 +7,29 @@
   import { untrack } from "svelte";
   import { markField } from "./keys";
   import { focusUncovered } from "./overWindow";
+  import type { Environment } from "./workspace";
 
   interface Props {
     /** The snippet being sent. */
     snippet: string;
     /** The session it goes to (or the multi-send group). */
     target: string;
+    /** That session's environment. */
+    environment?: Environment | null;
     /** The variables without a value, in the order the snippet uses them. */
     names: string[];
     onsend: (answers: Record<string, string>) => void;
     oncancel: () => void;
   }
 
-  let { snippet, target, names, onsend, oncancel }: Props = $props();
+  let {
+    snippet,
+    target,
+    environment = null,
+    names,
+    onsend,
+    oncancel,
+  }: Props = $props();
 
   const values = $state(untrack(() => names.map(() => "")));
   let fields = $state<HTMLElement>();
@@ -45,6 +55,7 @@
   aria-labelledby="snippet-variables-title"
   tabindex="-1"
   data-snippet-variables={snippet}
+  data-variables-for={environment ?? undefined}
   {onkeydown}
 >
   <form

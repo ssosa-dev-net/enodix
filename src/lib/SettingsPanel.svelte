@@ -1845,7 +1845,7 @@
   }
 
   .origin {
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     color: var(--muted);
     overflow-wrap: anywhere;
   }
@@ -1856,7 +1856,7 @@
     margin: var(--space-0-5) 0 0;
     padding: var(--space-1) var(--space-1-5);
     border-left: 2px solid var(--border-strong);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     line-height: 1.5;
     color: var(--muted);
   }

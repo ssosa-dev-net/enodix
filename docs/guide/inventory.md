@@ -90,7 +90,7 @@ custom:
 | `vendor`, `model`, `serial_number` | What the device is. |
 | `platform` | The kind of device (`eos`, `srlinux`…). Jobs use it to drive the device; see [Platform definitions](#_platformsyaml). |
 | `site`, `building`, `room`, `rack`, `rack_unit` | Where it is. `rack_unit` is text, so `U12` and `12-13` both work. |
-| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon and colour; see [Roles](#_rolesyaml). |
+| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon; see [Roles](#_rolesyaml). |
 | `description` | Free text. |
 | `tags` | A list of tags. Folders can add more (see [Inheritance](#folders-and-inheritance)). |
 | `custom` | Your own fields, a mapping of names to text. |
@@ -398,7 +398,7 @@ A `file_folder` must be a path SCP can take, even on a device that offers SFTP, 
 
 ### `_roles.yaml`
 
-<a id="roles"></a>Roles say where a device sits in the network, and give it an icon and a colour in the tree. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
+<a id="roles"></a>Roles say where a device sits in the network, and give it an icon in the tree. The app's own roles have the quiet colour of the text, so that colour is left to say something (production, a problem); a role you add to the workspace is drawn in its own colour. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
 
 ```yaml
 spine:
@@ -436,7 +436,8 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 
 `environment` marks a host as `production`, `staging` or `lab`. Setting it on a folder marks everything below.
 
-- Sessions get a coloured tab and border, red for production, so you see where you are before you type.
+- The **Hosts** view draws a line at the left of every host that has one: solid red for production, dashed for staging, dotted for lab. Tabs have the same line, so you can tell them apart without the colours. The word stands where the line starts: on a folder whose hosts are all of one environment, on a host outside such a folder, on the selected host, and on every host of a filtered list. A closed folder with only some of its hosts in production says **some production**.
+- A terminal has the same line at its left, and production's tabs and header are red. With several panes open, the production pane you type in has a red frame round all of it.
 - A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
 - Joining a production session to a multi-send group asks first.
 

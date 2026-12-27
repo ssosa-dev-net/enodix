@@ -48,14 +48,24 @@ protocol** setting: SSH, telnet, raw TCP or serial) and opens in a new tab.
 
 ![Connecting to a host from the Hosts view](../images/connect.gif)
 
-The tab shows the host's name with a dot for its state. The header line above
-the terminal shows the host's role, name, address, protocol and its markers:
-**Production** (or Staging, Lab), **Unencrypted** for telnet, **Legacy
-crypto**, **Insecure** (the system's ssh client, see
-[Legacy crypto](legacy-crypto.md), which also says which devices it can and
-cannot reach), **Multi-send**, and **Not logging**. A **Session actions** button at
-its right end opens the session menu, which is also the tab's right-click
-menu.
+The tab shows the host's name and its state: a filled green circle when
+connected, a ring while connecting, a grey cross once closed. The header line
+above the terminal reads as a prompt: **Production** first, filled, for a
+production host, then the sign of the host's role (hold the pointer on it for
+its name), the host's name (after its username for a quick connection), its address and the
+jump host it goes through. After them come the words worth knowing:
+**Staging** or **Lab**, **Unencrypted** for telnet, **Legacy crypto**,
+**Insecure** (the system's ssh client, see [Legacy crypto](legacy-crypto.md),
+which also says which devices it can and cannot reach), **Multi-send**, and
+**Not logging**. **Login answered** and **Backed up** go after a few seconds;
+hold the pointer on the name to read them again. A narrow pane shortens the
+address first and the name last.
+
+At the right end, **Files** opens the host's files in a tab, **Snippets**
+shows your snippets to send one here, and the magnifier searches the
+terminal. The **Session actions** button ("…") opens the session menu, which
+is also the tab's right-click menu; in a narrow pane it holds the buttons
+that no longer fit.
 
 ## Host keys
 
@@ -632,10 +642,16 @@ is put in at once: it runs nothing until you press Enter.
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.
 
-A host marked **Production** in its **Environment** setting changes three
+A host marked **Production** in its **Environment** setting changes these
 things:
 
-- its tab and the edge of its terminal are red, and the tab says **PROD**;
+- its tab and header are red, with a solid red line at the left of the tab
+  and the terminal (staging's is dashed, lab's dotted);
+- with several panes open, the production pane that has the keys has a red
+  frame all round, tab included. One pane alone gets it while a paste or a
+  snippet asks before it goes to production; **Red frame** in Preferences
+  keeps it on. The frame is drawn over the pane: the terminal keeps its size.
+  Once the session is closed, line and frame turn grey;
 - a paste with a line break, a single line with its Enter too, always asks,
   and the card says it is a production device. **Cancel** has the focus;
 - joining it to [multi-send](multi-send.md) asks first.

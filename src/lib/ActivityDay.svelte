@@ -171,7 +171,7 @@
 
   .meta {
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
 

@@ -5,6 +5,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import PaneView, { type PaneHandlers } from "./PaneView.svelte";
 import type { LayoutNode } from "./layout";
+import { preferences } from "./preferences.svelte";
 import { reactiveProps } from "../test/reactive.svelte";
 
 // The window's buttons ask Tauri for the window; there is none here.
@@ -53,6 +54,85 @@ function show(node: LayoutNode) {
   flushSync();
   return divider;
 }
+
+describe("the production frame", () => {
+  const tabs = {
+    1: { environment: "production" },
+    2: { environment: "lab" },
+    3: { environment: "production", member: true },
+    4: { environment: "production", state: "disconnected" },
+  } as Record<number, object>;
+  const holding = (id: number, tab: number): LayoutNode => ({
+    kind: "pane",
+    id,
+    tabs: [tab],
+    active: tab,
+  });
+  const framed = (nodes: LayoutNode[], activePane: number) => {
+    const handlers = {
+      body: () => () => {},
+      tab: (tab: number) => ({
+        view: null,
+        name: `r${tab}`,
+        title: `r${tab}`,
+        role: null,
+        environment: null,
+        state: "connected",
+        member: false,
+        ...tabs[tab],
+      }),
+    } as unknown as PaneHandlers;
+    HTMLElement.prototype.scrollIntoView ??= () => {};
+    component = mount(PaneView, {
+      target: document.body,
+      props: {
+        node:
+          nodes.length === 1
+            ? nodes[0]
+            : {
+                kind: "split",
+                direction: "right",
+                children: nodes,
+                shares: nodes.map(() => 1 / nodes.length),
+              },
+        activePane,
+        several: nodes.length > 1,
+        handlers,
+        connects: false,
+      },
+    });
+    flushSync();
+    return [
+      ...document.querySelectorAll<HTMLElement>("[data-production-frame].on"),
+    ].map((frame) => Number(frame.dataset.productionFrame));
+  };
+
+  test("is on the production pane that has the keys, among several", () => {
+    expect(framed([holding(1, 1), holding(2, 2)], 1)).toEqual([1]);
+  });
+
+  test("is off while another pane has the keys, but for a group's member", () => {
+    expect(framed([holding(1, 1), holding(2, 2), holding(3, 3)], 2)).toEqual([
+      3,
+    ]);
+  });
+
+  test("one pane alone has it only when chosen so", () => {
+    expect(framed([holding(1, 1)], 1)).toEqual([]);
+    unmount(component!);
+    preferences.current.alwaysFrameProduction = true;
+    expect(framed([holding(1, 1)], 1)).toEqual([1]);
+    preferences.current.alwaysFrameProduction = false;
+  });
+
+  test("a closed session's line and frame are grey", () => {
+    framed([holding(1, 4), holding(2, 2)], 1);
+    expect(
+      document.querySelector("[data-production-frame].ended"),
+    ).toBeTruthy();
+    expect(document.querySelector("[data-tab-production].ended")).toBeTruthy();
+  });
+});
 
 describe("split dividers", () => {
   test("the panes take the shares of the layout", () => {

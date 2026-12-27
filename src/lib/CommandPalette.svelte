@@ -32,7 +32,7 @@
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import {
     fieldLabel,
@@ -64,6 +64,8 @@
     /** Whether Shift+Enter shows the host in the Hosts view; without one
      * (a session window, #88) it connects. */
     reveals?: boolean;
+    /** What is typed as it opens (">": the snippets). */
+    initial?: string;
     onclose: () => void;
   }
 
@@ -73,6 +75,7 @@
     target,
     actions,
     reveals = true,
+    initial = "",
     onclose,
   }: Props = $props();
 
@@ -82,7 +85,7 @@
   /** The most hits shown at once. */
   const LIMIT = 50;
 
-  let query = $state("");
+  let query = $state(untrack(() => initial));
   let results = $state<SearchResults | null>(null);
   /** The query `results` answer, which lags while the core answers. */
   let answered: string | null = null;

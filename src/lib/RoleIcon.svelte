@@ -7,7 +7,12 @@
 
   let { role }: Props = $props();
 
-  // Each icon on a 16 × 16 grid, drawn with strokes in the role's colour.
+  /** The colour the workspace gives the role. The app's own roles are told
+   * apart by their shapes alone, in the text's colour: colours are kept for
+   * what needs attention. */
+  const colour = $derived(role.source === "workspace" ? role.color : undefined);
+
+  // Each icon on a 16 × 16 grid, drawn with strokes.
   const SHAPES: Record<RoleIcon, string> = {
     core: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="2.5"/>',
     distribution:
@@ -48,7 +53,7 @@
   stroke-width="1.4"
   stroke-linecap="round"
   stroke-linejoin="round"
-  style:color={role.color}
+  style:color={colour}
   data-role-icon={role.icon}
   data-role-color={role.color}
   role="img"

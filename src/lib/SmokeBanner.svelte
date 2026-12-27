@@ -31,7 +31,7 @@
     background: var(--warning-bg);
     color: var(--warning);
     font-family: var(--font-ui);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     white-space: nowrap;
   }

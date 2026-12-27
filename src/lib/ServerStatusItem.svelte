@@ -104,6 +104,6 @@
   .action {
     height: 18px;
     padding: 0 var(--space-2);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
   }
 </style>

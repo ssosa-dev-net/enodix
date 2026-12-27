@@ -548,7 +548,14 @@
     const tab = activePane?.active ?? null;
     const session = tab === null ? undefined : sessions[tab];
     const size = tab === null ? undefined : sizes[tab];
-    return session && size ? { name: session.name, ...size } : null;
+    return tab !== null && session && size
+      ? {
+          name: session.name,
+          connected: states[tab] === "connected",
+          member: inGroup(tab),
+          ...size,
+        }
+      : null;
   });
   /**
    * The terminal used last (#86), when it is in a session window: the
@@ -1852,6 +1859,14 @@
   );
   /** The side view's width as shown, which a narrow window may cut. */
   let shownLeft = $state<number | null>(null);
+
+  /** The Snippets view, with the session of `tab` as the one they go to. */
+  async function showSnippetsFor(tab: TabId) {
+    // The terminal used last may be another window's (#86).
+    await terminalUsed(tab);
+    void edit({ kind: "activate", tab }, undefined, false);
+    void changePreferences({ sideView: "snippets", leftPanelHidden: false });
+  }
 
   function toggleSideView() {
     void changePreferences({
@@ -3538,6 +3553,7 @@
                 ondetails={detailsOf(session)}
                 onsaveashost={saveAsHostOf(session)}
                 onfiles={filesOf(session)}
+                onsnippets={() => showSnippetsFor(tab)}
                 onrecorded={inventory.workspace ? showRecorded : undefined}
                 moves={windowMoves(
                   (into) => void openInWindow(tab, into),
@@ -3571,6 +3587,7 @@
               <SnippetVariables
                 {snippet}
                 target={group ? groupName() : session.name}
+                environment={safetyOf(session).environment}
                 {names}
                 onsend={(answers) => {
                   // Read before clearing `asking`, which these come from.
