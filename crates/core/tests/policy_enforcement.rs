@@ -701,8 +701,10 @@ async fn session_logs_required_refuses_a_session_whose_log_cannot_be_written() {
     output_until_closed(&mut events, SOON).await;
     assert!(the_log(&root).contains("exit"));
 
-    // And not any more. Windows moves no folder while a file in it is open,
-    // and the log may still be closing.
+    // And not any more. The log's end is recorded after the session closed,
+    // which would make the folder again. Windows moves no folder while a file
+    // in it is open, and the log may still be closing.
+    assert!(enodix_core::logging::wait_until_recorded(&root, SOON));
     let deadline = std::time::Instant::now() + SOON;
     while let Err(error) = fs::rename(&root, temp.path().join("moved")) {
         assert!(std::time::Instant::now() < deadline, "{error}");
