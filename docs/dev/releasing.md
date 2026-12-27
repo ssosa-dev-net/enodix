@@ -127,7 +127,9 @@ software. So:
      half is `src-tauri/updater-key.pub`); kept by the maintainer outside
      the repository, and as the repository secret
      `TAURI_SIGNING_PRIVATE_KEY` for the release workflow
-   - Backups: with the password, in the maintainer's password manager
+   - Backups: with the password, in the maintainer's password manager; and
+     since 2026-12-27 a copy of the key file in an encrypted vault, made after
+     the key and its password were checked to work
 
 Also decide once **where `latest.json` is published**: one address that
 never changes, because every installed copy keeps asking it. It must be
@@ -185,14 +187,12 @@ instead):
   only with the step above planned.
 
 Where the key and its backups are: the private key file's location and the
-repository secrets are step 6 of "Once, before the first release" above. The
-backup is recorded there as the maintainer's password manager only.
+repository secrets are step 6 of "Once, before the first release" above, and
+so are the backups.
 
-> **OWNER TODO:** step 3 asks for the key and password in **two** places that
-> are not the daily computer, but only the password manager is recorded. Add
-> the second place here (not the password), and confirm that a backup was
-> opened once after it was made. The agent that wrote this section did not
-> look for the key or its backup and invented no location.
+> **OWNER TODO:** confirm here that a copy of the encrypted vault is kept away
+> from the daily computer, and that the release key in it was opened once
+> (`npm run update-key:check -- <key file>`).
 
 ### The spare key
 
@@ -207,7 +207,9 @@ Its private half (key ID `EE556494E82196E4`, made 2026-12-27) is kept by the
 maintainer in an encrypted vault, not in GitHub's secrets.
 
 > **OWNER TODO:** confirm here that a second copy is kept somewhere else, and
-> that it was opened once.
+> that it was opened once. A backup of the release key is in an encrypted vault
+> too: if both keys are in the same one, whoever opens it has both, and losing
+> it loses both backups.
 
 ## Checking the update path
 
@@ -318,7 +320,8 @@ Beside the builds (#175):
    missing or anything else is there.
 4. Make sure the gate's conditions hold ("The release gate" below), then tag
    the merged commit and push the tag; the workflow publishes a pre-release.
-   The tag is signed, with the key git is configured to sign with:
+   The signing jobs wait for the maintainer's approval on the run's page
+   (condition 6). The tag is signed, with the key git is configured to sign with:
 
    ```
    git tag -s v<version> -m "<product> <version>"
@@ -408,11 +411,11 @@ one. Nothing is tagged until all of this holds:
    CI, smoke job included, has passed on that very commit (and the lab run,
    when condition 2 asks for one). Any later merge, a fix included, means they
    are run again.
-6. **Two settings of the repository are not set today**: a required reviewer
-   on the `release` environment, and a tag ruleset on `v*` so that only the
-   maintainer can create those tags. They are optional hardening, not a
-   condition of a release; a workflow cannot make them (#175, and "What the
-   maintainer sets by hand" below).
+6. **The maintainer approves the signing.** The jobs that hold a key (the two
+   Windows builds and "Sign the Linux packages") wait on the run's page until
+   the maintainer approves them under "Review deployments"; a run by hand waits
+   too, and so does the Distribute job that signs the Linux repositories. Only an administrator of the repository can push the `v*` tag that
+   starts it (#175, and "What the maintainer sets by hand" below).
 
 The maintainer, or an agent acting on the maintainer's instruction, checks
 these, tags, promotes and runs Distribute.
@@ -497,16 +500,18 @@ No workflow or agent can set these; each is the maintainer's, in the
 repository's settings or offline:
 
 1. **A required reviewer on the `release` environment** (Settings,
-   Environments, release, Required reviewers: the maintainer). The Windows
-   job then waits for an approval before it can read the updater key, so a
-   pushed tag alone cannot sign anything.
+   Environments, release, Required reviewers: the maintainer; "Prevent
+   self-review" off, or the maintainer could not approve a run they started).
+   Set on 2026-12-27. The jobs that use the environment then wait for an
+   approval before they can read a key, so a pushed tag alone cannot sign
+   anything.
 2. **A ruleset for `v*` tags** (Settings, Rules, Rulesets, New tag ruleset:
-   target `v*`; restrict creations, updates and deletions; the maintainer
-   alone on the bypass list). Only the maintainer can then push a tag that
-   starts a release.
-3. **An offline copy of the updater key**: the key file and its password on
-   a medium that is not online (the encrypted USB stick of step 3 above),
-   recorded in the OWNER TODO of "If the updater key is lost or leaks".
+   target `v*`; restrict creations, updates and deletions; "Repository admin"
+   on the bypass list, which is the maintainer alone). Set on 2026-12-27 as
+   "release tags". Nobody else can push a tag that starts a release.
+3. **A copy of the updater key away from the daily computer**: a copy is in an
+   encrypted vault; that the vault itself is also kept elsewhere is still to
+   confirm, in the OWNER TODO of "If the updater key is lost or leaks".
 4. **A second copy of the spare key**, kept somewhere else ([The spare update
    key](spare-update-key.md)). The key itself is made and built into the app.
 5. **The signing key of the Linux packages, and GitHub Pages** for their
