@@ -108,7 +108,8 @@ export function ownWayBlocked(
     : null;
 }
 
-/** The other ways in (all three while `effective` is not known yet). */
+/** The other ways in that are set up (all three while `effective` is not
+ * known yet): the console port only where the host has one. */
 export function otherWays(
   id: string,
   effective: EffectiveSettings | null,
@@ -116,9 +117,13 @@ export function otherWays(
   const noSerialPort = effective !== null && effective.serial.port === null;
   const network = networkBlocked(id, effective);
   return (["ssh", "telnet", "serial"] as const)
-    .filter((protocol) => protocol !== effective?.protocol.value)
+    .filter(
+      (protocol) =>
+        protocol !== effective?.protocol.value &&
+        !(protocol === "serial" && noSerialPort),
+    )
     .map((protocol) => ({
       protocol,
-      blocked: protocol !== "serial" ? network : noSerialPort ? NO_PORT : null,
+      blocked: protocol === "serial" ? null : network,
     }));
 }

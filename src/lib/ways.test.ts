@@ -42,7 +42,15 @@ describe("the host's own way in", () => {
   it("offers no raw way in besides the host's own", () => {
     expect(
       otherWays("r1.yaml", settings("ssh", null)).map((way) => way.protocol),
-    ).toEqual(["telnet", "serial"]);
+    ).toEqual(["telnet"]);
+  });
+
+  it("offers the console port only where the host has one", () => {
+    const withPort = settings("ssh", null, "COM1");
+    expect(otherWays("r1.yaml", withPort).map((way) => way.protocol)).toEqual([
+      "telnet",
+      "serial",
+    ]);
   });
 });
 
