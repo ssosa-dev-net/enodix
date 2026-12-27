@@ -5,6 +5,7 @@
   import SquarePen from "@lucide/svelte/icons/square-pen";
   import IconButton from "./IconButton.svelte";
   import MenuButton from "./MenuButton.svelte";
+  import { fileStem } from "./closedTabs";
   import { hostEntries } from "./itemMenus";
   import CopyButton from "./CopyButton.svelte";
   import RoleIcon from "./RoleIcon.svelte";
@@ -276,8 +277,8 @@
       {/if}
       <span class="address">{host.address}</span>
       {#if jumpHost}
-        <span class="via" title="Reached through this jump host"
-          >via {jumpHost}</span
+        <span class="via" title="Reached through the jump host {jumpHost}"
+          >via {fileStem(jumpHost)}</span
         >
       {/if}
       {#if proxy}

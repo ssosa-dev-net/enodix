@@ -70,8 +70,10 @@ that no longer fit.
 ## Host keys
 
 The first time you connect to a device over SSH, the app does not know its
-host key. A card over the terminal shows the key type and fingerprint. Check
-the fingerprint against the device, then choose:
+host key. A card over the terminal shows the key type and fingerprint, and
+which host of your workspace it is: on the way to a device, the first question
+can be about its jump host. Check the fingerprint against the device, then
+choose:
 
 - **Trust and remember** to keep the key for next time.
 - **Trust once** to connect now and ask again next time.
@@ -447,9 +449,12 @@ connection, so it reconnects by itself; one the device closes does not.
 ## Search, copy, paste and font size
 
 - **Search the scrollback**: Ctrl+Shift+F opens a search bar over the
-  terminal. Enter goes to the next match, Shift+Enter to the previous one,
-  Escape closes it. **Aa** matches case and **.\*** reads the text as a
+  terminal. It starts at the prompt: Enter goes up to the match before,
+  Shift+Enter down again, and Escape closes it. **Aa** matches case and **.\*** reads the text as a
   regular expression.
+- **Right-click in the terminal** for **Copy**, **Paste**, **Select all** and
+  **Search**. With right-click paste on in Settings it pastes instead, and a
+  program that uses the mouse itself gets the click.
 - **Select all, clear and save the scrollback**: the session menu (and the
   tab's right-click menu) has **Select all** (Ctrl+Shift+A: the scrollback
   and the screen, to copy with Ctrl+Shift+C), **Clear scrollback**

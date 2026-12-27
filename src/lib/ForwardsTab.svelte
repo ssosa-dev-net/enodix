@@ -376,7 +376,7 @@
         onclick={() => openView("host", host)}>Edit host</Button
       >
       <Button data-forwards-action="look-again" onclick={() => void start()}
-        >Look again</Button
+        >Refresh</Button
       >
     </div>
   {:else if phase.kind === "lost"}

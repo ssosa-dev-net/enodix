@@ -1028,6 +1028,32 @@ export async function paletteActions({
     // Every side view and view tab is checked for contrast (#79).
     await checkContrast(evaluate, `side view ${view}`);
   }
+
+  // An address no host has: Quick connect with it filled in; then back to
+  // the session.
+  const session = `[role=tab][data-tab="${await evaluate(
+    `document.querySelector("${SHOWN_SESSION}").closest(".slot").dataset.tab`,
+  )}"]`;
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
+  await key(ctrlK);
+  await until("the palette's input focused", () =>
+    evaluate(`document.activeElement?.name === "palette-query"`),
+  );
+  await type("203.0.113.77");
+  await until("the row for an address", () =>
+    exists(`${palette} [data-palette-address][aria-selected=true]`),
+  );
+  await key(enter);
+  await until("Quick connect with the address", () =>
+    evaluate(
+      `[...document.querySelectorAll("input[name=host]")].some((input) => input.value === "203.0.113.77" && input.checkVisibility())`,
+    ),
+  );
+  await mouseClick(evaluate, session);
+  await until("the session shown again", () => exists(SHOWN_SESSION));
+
   await run("fold-side-view", "fold side view");
   await until("the side view folded from the palette", () =>
     exists("[data-rail-folded]"),

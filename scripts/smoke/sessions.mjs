@@ -254,6 +254,9 @@ export async function quickConnections({
       "Press Enter to reconnect",
     ),
   );
+  if (!(await exists(`${SHOWN_SESSION} [data-session-reconnect]`))) {
+    fail("a closed session has no Reconnect button");
+  }
   if (!(await screen()).includes("line 3")) {
     fail("the scrollback is gone after the connection dropped");
   }

@@ -365,6 +365,19 @@
   if (fixed && initial === null) void preflight();
 
   /** Plans with the answers so far; asks for missing variables first. */
+  /** What every host is sent, while it is the same for all; else null: each
+   * host's own lines say it. */
+  const sameLines = $derived.by(() => {
+    const first = plan?.hosts[0]?.lines ?? [];
+    if (first.length === 0 || plan?.hosts.some((host) => host.differs))
+      return null;
+    return first
+      .filter((line) => line.kind !== "privilege" && line.kind !== "paging")
+      .filter((line) => line.kind !== "enableSecret")
+      .map((line) => visible(line.text))
+      .join("\n");
+  });
+
   function preflight() {
     space.stop();
     return attempt(async () => {
@@ -382,6 +395,7 @@
         byItself(() => (parallel = planned.defaultParallel));
       }
       plan = planned;
+      draft.step = planned.step;
       productionConfirmed = false;
       guardedConfirmed = false;
       refused = false;
@@ -655,7 +669,9 @@
               ? `Send a file to ${label}`
               : fetching
                 ? `Fetch a file from ${label}`
-                : `Run a snippet on ${label}`}
+                : plan && plan.step.kind === "snippet"
+                  ? `${stepTitle(plan.step)} on ${label}`
+                  : `Run a snippet on ${label}`}
   </h2>
 
   {#if notAllowed && step !== "running"}
@@ -1105,6 +1121,15 @@
         </div>
       </div>
     {/each}
+    {#if sameLines}
+      <!-- What will be sent, before who gets it. -->
+      <div class="sends" data-job-sends>
+        <span class="details"
+          >{plan.hosts.length === 1 ? "It is sent" : "Every host is sent"}</span
+        >
+        <pre>{sameLines}</pre>
+      </div>
+    {/if}
     {#if plan.hosts.some((host) => (host.lines ?? []).length > 0)}
       <div class="lines-bar" data-job-lines-bar>
         <span class="details"
@@ -1134,17 +1159,20 @@
             <tr
               data-job-host={host.id}
               class:production={host.environment === "production"}
+              class:refused={!!host.hostKeys}
             >
               <td class="outcome"
-                >{enriching || finding
-                  ? "Asked"
-                  : scripting
-                    ? "In inventory"
-                    : sending
-                      ? "Gets it"
-                      : fetching
-                        ? "Fetches"
-                        : "Runs"}</td
+                >{host.hostKeys
+                  ? "Will be refused"
+                  : enriching || finding
+                    ? "Asked"
+                    : scripting
+                      ? "In inventory"
+                      : sending
+                        ? "Gets it"
+                        : fetching
+                          ? "Fetches"
+                          : "Runs"}</td
               >
               <td class="host">{host.name}</td>
               <td class="host">{host.address}</td>
@@ -1161,8 +1189,6 @@
                   host.platform
                     ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
                     : "",
-                  errorRuleText(host.onError),
-                  timesText(host.timeouts),
                   spaceReadingText(host.spaceReading),
                   verificationText(host.verification),
                   host.environment === "production" ? "production" : "",
@@ -1184,6 +1210,14 @@
                       >Differs from the other hosts</span
                     >
                   {/if}
+                {/if}
+                {#if host.onError || host.timeouts}
+                  <details class="limits" data-job-limits>
+                    <summary>Errors and time limits</summary>
+                    {[errorRuleText(host.onError), timesText(host.timeouts)]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </details>
                 {/if}
                 {#if (host.protocol === "telnet" && !host.tls) || host.protocol === "raw"}
                   <span class="unencrypted" data-job-unencrypted
@@ -1326,8 +1360,8 @@
           <span>
             Go on anyway if a host refuses the password
             <span class="hint"
-              >otherwise the other hosts with that password are not tried, so
-              that it does not lock the account</span
+              >Otherwise the other hosts with that password are not tried, so
+              that it does not lock the account.</span
             >
           </span>
         </label>
@@ -1453,6 +1487,9 @@
               : fetching
                 ? "Fetch from"
                 : "Run on"}
+        {#if untrustedKeys > 0 && !space.done}
+          {plan.hosts.length - untrustedKeys} of
+        {/if}
         {plan.hosts.length - (space.done ? short : 0)}
         {plan.hosts.length - (space.done ? short : 0) === 1
           ? "host"
@@ -1547,7 +1584,7 @@
       {/if}
       <button
         type="button"
-        class="primary"
+        class:primary={finished && !enriching}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"
@@ -1712,7 +1749,7 @@
       {/if}
       <button
         type="button"
-        class:primary={!(finding && finished)}
+        class:primary={finished && !finding}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"
@@ -1915,9 +1952,35 @@
     justify-content: flex-end;
   }
 
-  tr.production .outcome {
-    color: var(--env-production-text);
+  .outcome {
     font-weight: var(--weight-semibold);
+  }
+
+  tr.refused .outcome {
+    color: var(--warning);
+  }
+
+  .limits {
+    margin-top: var(--space-0-5);
+    overflow-wrap: anywhere;
+  }
+
+  .limits summary {
+    width: max-content;
+    max-width: 100%;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .sends {
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .sends pre {
+    max-height: 8rem;
+    overflow: auto;
+    font-size: var(--text-sm);
   }
 
   .times {
@@ -1983,9 +2046,16 @@
     cursor: pointer;
   }
 
+  /* What the devices answer takes the room there is. */
+  .scroll.results {
+    flex: 1 0 9rem;
+    max-height: none;
+    overflow: visible;
+  }
+
   .results pre {
     margin: 0 var(--space-2) var(--space-1-5);
-    max-height: 20rem;
+    max-height: 60vh;
     overflow: auto;
   }
 

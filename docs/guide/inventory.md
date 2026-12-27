@@ -536,7 +536,7 @@ From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` com
 
 1. Choose the file and the folder to import into, then **Next**.
 2. Map each column. enodix suggests a mapping from the header (`hostname`, `ip address`, `manufacturer`…). A column can fill a host field, a **setting**, a custom field, tags (separated by `,`, `;` or `|`), or a **Folder path** such as `Europe/Madrid`, created under the target folder. Choose ignore for what you do not need.
-3. **Preview** shows what would happen to every row: new, already in the workspace, empty or in error. Nothing is written yet.
+3. **Preview** shows what would happen to every row: new, already in the workspace, empty or in error. Nothing is written yet. A new row with the address of a host you already have under another name says so.
 4. **Import**.
 
 A host that already exists (same folder and name) is never overwritten unless you tick **Replace** for it. An address column is required, and the name defaults to the address when no name is mapped. Columns that look like passwords are never imported.

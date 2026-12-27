@@ -3,8 +3,8 @@
   // kept configurations, in tree order, each with when it was last backed
   // up and whether that backup changed anything. A host opens its config
   // history in a tab. It refetches whenever a backup keeps or checks a
-  // configuration. With no backups yet it says how they are made and
-  // offers to back up a folder.
+  // configuration. It offers to back up a folder; with no backups yet it
+  // also says how they are made.
   import { backedUpHosts, versionTime, type BackedUpHost } from "./jobs";
   import { liveJobs } from "./jobs.svelte";
   import {
@@ -20,7 +20,7 @@
 
   let hosts = $state<BackedUpHost[] | null>(null);
   let error = $state<string | null>(null);
-  /** The folder the empty view offers to back up ("" = the workspace). */
+  /** The folder it offers to back up ("" = the workspace). */
   let folder = $state("");
 
   $effect(() => {
@@ -80,12 +80,14 @@
     </p>
   {:else if hosts === null}
     <p class="hint">{error ?? "Loading…"}</p>
-  {:else if hosts.length === 0}
-    <div class="empty" data-backups-empty>
-      <p class="hint">
-        No backups yet. A backup reads a device's configuration and keeps a
-        version each time it changed.
-      </p>
+  {:else}
+    <div class="empty" data-backups-empty={hosts.length === 0 ? "" : undefined}>
+      {#if hosts.length === 0}
+        <p class="hint">
+          No backups yet. A backup reads a device's configuration and keeps a
+          version each time it changed.
+        </p>
+      {/if}
       <div class="row">
         <FolderSelect
           tree={workspace.tree}
@@ -100,37 +102,38 @@
         >
       </div>
     </div>
-  {:else}
-    <ul aria-label="Hosts with backups" data-backups={hosts.length}>
-      {#each hosts as entry (entry.host)}
-        <li>
-          <button
-            class="host"
-            data-backup-host={entry.host}
-            data-last={entry.last}
-            data-versions={entry.versions}
-            data-newest={entry.newest}
-            title="Open this host's config history in a tab"
-            onclick={() => openConfigHistory(entry.host)}
-          >
-            <span class="title">{nameOf(entry.host)}</span>
-            {#if folderOf(entry.host)}
-              <span class="meta">{folderOf(entry.host)}</span>
-            {/if}
-            <span class="meta">
-              {versionTime(entry.lastBackup)} ·
-              <span
-                class="last {entry.last}"
-                data-last-backup={entry.last}
-                title={LAST_TITLES[entry.last]}>{LAST[entry.last]}</span
-              >
-              · {entry.versions}
-              {entry.versions === 1 ? "version" : "versions"}
-            </span>
-          </button>
-        </li>
-      {/each}
-    </ul>
+    {#if hosts.length > 0}
+      <ul aria-label="Hosts with backups" data-backups={hosts.length}>
+        {#each hosts as entry (entry.host)}
+          <li>
+            <button
+              class="host"
+              data-backup-host={entry.host}
+              data-last={entry.last}
+              data-versions={entry.versions}
+              data-newest={entry.newest}
+              title="Open this host's config history in a tab"
+              onclick={() => openConfigHistory(entry.host)}
+            >
+              <span class="title">{nameOf(entry.host)}</span>
+              {#if folderOf(entry.host)}
+                <span class="meta">{folderOf(entry.host)}</span>
+              {/if}
+              <span class="meta">
+                {versionTime(entry.lastBackup)} ·
+                <span
+                  class="last {entry.last}"
+                  data-last-backup={entry.last}
+                  title={LAST_TITLES[entry.last]}>{LAST[entry.last]}</span
+                >
+                · {entry.versions}
+                {entry.versions === 1 ? "version" : "versions"}
+              </span>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
   {/if}
   {#if error && hosts !== null}
     <p class="error" role="alert" data-backups-error>{error}</p>
@@ -161,6 +164,7 @@
     list-style: none;
     margin: 0;
     padding: var(--space-1-5) 0;
+    border-top: 1px solid var(--border);
     overflow: auto;
   }
 

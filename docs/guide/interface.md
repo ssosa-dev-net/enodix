@@ -20,7 +20,8 @@ Three habits cover most of a day:
   name and press Enter.
 - **Right-click** a host, a folder or a tab for what can be done with it. The
   "…" of its details or its header opens the same menu.
-- **Ctrl+K** also takes what you want to do: "back up", "split", "theme".
+- **Ctrl+K** also takes what you want to do: "back up", "split", "theme". An
+  address that is none of your hosts' opens Quick connect with it filled in.
 
 On this page: [Which device am I typing into?](#which-device-am-i-typing-into)
 · [The window](#the-window) · [Menus and the palette](#menus-and-the-palette) ·

@@ -302,7 +302,7 @@
           {/if}
           <span class="label">{host.name}</span>
           {@render environmentMark(says, "host", host.name)}
-          <span class="address">{host.address}</span>
+          <span class="address"><bdi>{host.address}</bdi></span>
         </button>
         {@render detailsControl(
           { kind: "host", id: host.id },
@@ -325,7 +325,7 @@
     position: relative;
   }
 
-  /* Over the row's right end (its address) while it is hovered. */
+  /* At the row's right end while it is hovered; the address makes room. */
   .row-details {
     position: absolute;
     top: 2px;
@@ -343,6 +343,11 @@
   li:hover > .row-details,
   li:focus-within > .row-details {
     opacity: 1;
+  }
+
+  li:hover > button:has(~ .row-details) .address,
+  li:focus-within > button:has(~ .row-details) .address {
+    margin-right: 20px;
   }
 
   .row-details:hover:not(:disabled) {
@@ -438,5 +443,7 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    /* Cut at its beginning: the end is what tells two hosts apart. */
+    direction: rtl;
   }
 </style>

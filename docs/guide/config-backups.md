@@ -440,16 +440,18 @@ Click a host to open its config history in a tab. You can also reach it with
 ## The history of a host
 
 The tab, titled **Config history of** the host's name, lists the versions
-newest first, each with its line count. Click one to read it. **Copy text**
-copies it. **Back up now…** starts a backup of just this host. **Open in
+newest first, each with its line count. It opens on **Changes**: what the
+newest version changed in the one before it, at the first change. Click a
+version to see what that one changed; **Full text** shows the whole
+configuration instead. **Copy text** copies it. **Back up now…** starts a backup of just this host. **Open in
 window** moves the history into a window of its own, and **Dock back**
 returns it.
 
 ### Compare any two versions
 
-Under the text, choose a version in **Compare** and another in **with**,
-then press **Compare**. Both lists hold every version, so you can compare
-neighbours or the first and the latest. The result shows every line of both
+In **Changes**, choose a version in **Compare** and another in **with**.
+Both lists hold every version, so you can compare neighbours or the first and
+the latest. The result shows every line of both
 versions in order, with the line numbers of each side: lines only in the
 older version are marked with a minus, lines only in the newer with a plus,
 and shared lines with neither. Ignored lines are shown too.

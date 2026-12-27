@@ -2,7 +2,12 @@
 // draws, in every theme of `themes.css`, and of the terminal's colours.
 
 import { expect, test } from "vitest";
-import { DARK_THEMES, LIGHT_THEMES, TERMINAL_THEMES } from "./lib/palettes";
+import {
+  DARK_THEMES,
+  LIGHT_THEMES,
+  readable,
+  TERMINAL_THEMES,
+} from "./lib/palettes";
 import type { Palette } from "./lib/palettes";
 import themes from "./themes.css?raw";
 import shell from "../src-tauri/src/pages.rs?raw";
@@ -171,6 +176,18 @@ test.each(THEMES.filter(({ id }) => !KNOWN.includes(id)))(
       expect(ratio(theme.foreground, ground)).toBeGreaterThanOrEqual(4.5);
   },
 );
+
+test.each(THEMES)("$id's highlights read, whatever its colours", ({ id }) => {
+  const theme = TERMINAL_THEMES[id];
+  const ground = theme.background!;
+  for (const name of ["red", "green", "yellow", "blue", "magenta", "cyan"]) {
+    const color = theme[name as "red"]!;
+    const shown = readable(color, ground);
+    expect(ratio(shown, ground), `${id} ${name}`).toBeGreaterThanOrEqual(4.5);
+    // One that reads already is the theme's own.
+    if (ratio(color, ground) >= 4.5) expect(shown).toBe(color);
+  }
+});
 
 test("the shell's grounds are the themes' own", () => {
   const found = [

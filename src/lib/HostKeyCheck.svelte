@@ -1,8 +1,10 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
+  import { inventory } from "./inventory.svelte";
   import { giveToCard } from "./keys";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
+  import { allHosts } from "./workspace";
 
   interface Props {
     /** The key to decide on; a new question needs a new component. */
@@ -31,6 +33,14 @@
   const visibleSpaces = $derived(antiIdle?.shown.replaceAll(" ", "␠") ?? "");
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
+  /** The host of the workspace at that address: a jump host on the way, say,
+   * whose address the user did not choose. None if several have it. */
+  const known = $derived.by(() => {
+    const tree = inventory.workspace?.tree;
+    if (!tree) return null;
+    const at = allHosts(tree).filter((host) => host.address === question.host);
+    return at.length === 1 ? at[0].name : null;
+  });
   let card: HTMLElement;
 
   // The terminal has focus; take it once the buttons work. On a changed key,
@@ -183,7 +193,9 @@
         </dd>
       </dl>
     {:else if changed}
-      <h2>Warning: the host key of {where} has changed</h2>
+      <h2>
+        Warning: the host key of {known ? `${known} (${where})` : where} has changed
+      </h2>
       <p>
         The device presents a different key from the one trusted before. Someone
         may be intercepting the connection, or the device was replaced or given
@@ -204,7 +216,9 @@
         </dd>
       </dl>
     {:else}
-      <h2>First connection to {where}</h2>
+      <h2>
+        First connection to {known ? `${known} (${where})` : where}
+      </h2>
       <p>
         This device's host key is not known yet. Check its fingerprint with the
         device before trusting it.

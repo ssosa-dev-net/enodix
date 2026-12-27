@@ -14,6 +14,7 @@ import {
 import {
   DARK_THEMES,
   LIGHT_THEMES,
+  readable,
   TERMINAL_THEMES,
   type DarkTheme,
   type LightTheme,
@@ -474,11 +475,15 @@ export function paletteKey(): string {
 
 /**
  * A highlight rule's colour as `#rrggbb`: a palette name (`bright-cyan`)
- * becomes the theme's colour.
+ * becomes the theme's colour, in a shade that reads well on the terminal's
+ * background. The user's own colour stays as it is.
  */
 export function highlightColor(color: string, dark: boolean): string {
   if (color.startsWith("#")) return color;
   const key = color.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
-  const value = terminalTheme(dark)[key as keyof ITheme];
-  return typeof value === "string" ? value : terminalTheme(dark).foreground!;
+  const theme = terminalTheme(dark);
+  const value = theme[key as keyof ITheme];
+  if (typeof value !== "string") return theme.foreground!;
+  const own = Object.values(preferences.current.customColors).includes(value);
+  return own ? value : readable(value, theme.background!);
 }

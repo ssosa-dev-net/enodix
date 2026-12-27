@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { quickAddress } from "./lib/address.svelte";
   import { tick, untrack } from "svelte";
   import FileText from "@lucide/svelte/icons/file-text";
   import ListFilter from "@lucide/svelte/icons/list-filter";
@@ -1907,12 +1908,14 @@
   );
   // In a narrow window the side view gives way, not the terminals' area:
   // that keeps what its top-right pane needs for the window's buttons
-  // (#120: they left the window), so the side view may be narrower than
-  // its width.
+  // (#120: they left the window) and a terminal worth reading, so the side
+  // view may be narrower than its width.
+  const MIN_SIDE = 200;
+  const fittingLeft = $derived(Math.min(leftWidth, Math.max(MIN_SIDE, widest)));
   const columns = $derived(
     [
       `${rail}px`,
-      leftShown ? `minmax(0, ${leftWidth}px)` : null,
+      leftShown ? `minmax(0, ${fittingLeft}px)` : null,
       "minmax(min-content, 1fr)",
     ]
       .filter(Boolean)
@@ -4124,6 +4127,10 @@
       ...vaultActions,
       ...layoutActions,
     ]}
+    onaddress={(address) => {
+      quickAddress.value = address;
+      void showConnectView({ kind: "quick" });
+    }}
     onclose={() => (inventory.palette = false)}
   />
 {/if}

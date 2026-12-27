@@ -3,6 +3,7 @@
   // (#211), whichever file it is in: what each covers and when it was
   // given, taking one back, and taking all back once confirmed. The core
   // writes out the hidden characters of what a workspace wrote.
+  import { dateTimeText } from "./when";
   import {
     approvalChanges,
     approvalsChanged,
@@ -61,7 +62,7 @@
     const date = new Date(given);
     return Number.isNaN(date.getTime())
       ? "date not recorded"
-      : `given ${date.toLocaleString()}`;
+      : `given ${dateTimeText(date)}`;
   }
 
   async function take(approval: KeptApproval) {

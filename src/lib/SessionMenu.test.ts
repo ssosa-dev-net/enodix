@@ -72,6 +72,7 @@ test("a session's actions stand under Terminal, Send and Session", () => {
     "close-tab",
   ].map((id) => ({ id, label: id, run: () => {} }));
   expect(ids(grouped(actions))).toEqual([
+    "duplicate",
     "files",
     "- Terminal",
     "select-all",
@@ -79,7 +80,6 @@ test("a session's actions stand under Terminal, Send and Session", () => {
     "multi-send",
     "record",
     "- Session",
-    "duplicate",
     "move-to-3",
     "disconnect",
     "close-tab",

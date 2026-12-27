@@ -2502,17 +2502,16 @@ export async function terminalComforts({
     const current = async () =>
       Number((await results()).match(/^(\d+) of/)?.[1]);
     const first = await current();
+    // The search starts at the prompt and goes up from there.
+    if (first !== 100) fail(`the search started at match ${first}, not 100`);
     await press("Enter", "Enter", 13);
-    await until(
-      "the next match",
-      async () => (await current()) === (first % 100) + 1,
-    );
+    await until("the match above", async () => (await current()) === 99);
     await press("Enter", "Enter", 13, SHIFT);
-    await until("the previous match", async () => (await current()) === first);
-    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=next]`);
+    await until("the match below", async () => (await current()) === 100);
+    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=previous]`);
     await until(
-      "the next match (button)",
-      async () => (await current()) === (first % 100) + 1,
+      "the match above (button)",
+      async () => (await current()) === 99,
     );
     const selected = await evaluate(`${terminal}.getSelection()`);
     if (selected !== "line 29") fail(`the match is not selected: ${selected}`);
@@ -2690,6 +2689,21 @@ export async function terminalComforts({
     if (!same(readClipboard(), "not a selection")) {
       fail(`selecting copied while copy-on-select is off: ${readClipboard()}`);
     }
+
+    // A right-click opens the terminal's own short menu, and Escape gives the
+    // keys back.
+    await rightClick();
+    await until("the menu of the terminal", () =>
+      evaluate(
+        `["copy", "paste", "select-everything", "search"].every((id) => document.querySelector("[data-session-action=" + id + "]"))`,
+      ),
+    );
+    await press("Escape", "Escape", 27);
+    await until("the menu of the terminal closed", () =>
+      evaluate(
+        `!document.querySelector("[data-session-action=select-everything]") && !!document.activeElement?.closest(".terminal")`,
+      ),
+    );
 
     await openPreferencesBeside();
     await setPreference("preference-copy-on-select", true);

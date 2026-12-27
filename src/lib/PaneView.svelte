@@ -609,7 +609,7 @@
                 >
               {/if}
               {#if info.member}
-                <span class="member" data-tab-multi-send>MULTI</span>
+                <span class="member" data-tab-multi-send>Multi</span>
               {/if}
               {#if info.environment}
                 <span
@@ -763,6 +763,14 @@
         data-production-frame={pane.id}
         aria-hidden="true"
       ></div>
+    {:else if several && pane.id === activePane}
+      <!-- The keys go here: the same frame, without production's colour. -->
+      <div
+        class="frame on calm"
+        class:lined={!!info?.environment}
+        data-active-frame={pane.id}
+        aria-hidden="true"
+      ></div>
     {/if}
   </div>
 {/if}
@@ -811,6 +819,15 @@
     display: none;
     pointer-events: none;
     border: var(--env-line-width) solid var(--env-production);
+  }
+
+  .frame.calm {
+    border-color: var(--border-strong);
+  }
+
+  /* Its environment's line is that side of the frame. */
+  .frame.calm.lined {
+    border-left-color: transparent;
   }
 
   .frame.on,
@@ -1000,8 +1017,7 @@
     color: var(--multi-send-text);
     background: var(--multi-send-bg);
     font-size: var(--text-xs);
-    font-weight: var(--weight-bold);
-    letter-spacing: 0.06em;
+    font-weight: var(--weight-semibold);
   }
 
   /* The pane that has the keys, among several: a bar over its shown tab,

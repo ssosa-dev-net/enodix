@@ -22,8 +22,8 @@
   /** The groups of a session's menu, by name, and what is in each; the rest
    * (the moves to other windows, say) is about the session. */
   const GROUPS: [string, readonly string[]][] = [
-    // The header's buttons that no longer fit there.
-    ["", ["files", "snippets", "search"]],
+    // The tab's own, then the header's buttons that no longer fit there.
+    ["", ["rename-tab", "duplicate", "files", "snippets", "search"]],
     [
       "Terminal",
       ["select-all", "clear-scrollback", "save-scrollback", "hex-view"],
@@ -49,7 +49,6 @@
     "new-connection",
     "disconnect",
     "close-shared-jumps",
-    "rename-tab",
     "close-tab",
   ];
 

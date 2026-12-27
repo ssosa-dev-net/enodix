@@ -264,7 +264,11 @@ export function highlightTerminal(terminal: Terminal): TerminalHighlighter {
   const subscriptions = [
     terminal.onRender(schedule),
     terminal.onScroll(schedule),
-    terminal.onResize(schedule),
+    terminal.onResize(() => {
+      // Lines wrap at other places now: what is drawn is at the old ones.
+      clear();
+      schedule();
+    }),
     terminal.buffer.onBufferChange(() => {
       // Markers belong to the buffer they were made in.
       clear();
@@ -291,7 +295,9 @@ export function highlightTerminal(terminal: Terminal): TerminalHighlighter {
       version = highlighting.version;
       if (!changed) return;
       if (!enabled) clear();
-      schedule();
+      // At once, not on the next frame: a new theme and the highlights in
+      // its colours are then drawn together.
+      if (visible) pass();
     },
     shown: () =>
       drawn.flatMap((row) =>

@@ -1,9 +1,9 @@
 <script lang="ts">
   // A host's config history, in its tab (#70; one tab per host): the kept
-  // versions, the text of one, a diff of any two, copy, save to a folder
-  // and back up now. It refetches whenever a backup keeps or checks a
+  // versions, what each changed (a diff of any two), its text, copy, save to
+  // a folder and back up now. It opens on what the newest version changed. It refetches whenever a backup keeps or checks a
   // configuration. It can open in a window of its own and dock back (#78).
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import ConfigSearchPanel from "./ConfigSearchPanel.svelte";
   import { visible } from "./visible";
   import {
@@ -54,6 +54,11 @@
   let text = $state("");
   /** The version `text` holds ("" while it loads). */
   let textOf = $state("");
+  /** Whether the changes are shown, not the text. */
+  let changes = $state(true);
+  /** Counts the times the versions' diff was asked for again. */
+  let asked = $state(0);
+  let diffBox = $state<HTMLElement>();
   /** The two versions to diff: older, then newer. */
   let older = $state("");
   let newer = $state("");
@@ -99,7 +104,7 @@
             selected = newest || null;
             newer = newest;
             older = list[1]?.id ?? newest;
-            diff = null;
+            changes = list.length > 1;
           }
           if (!list.some((v) => v.id === selected)) selected = newest || null;
           if (!list.some((v) => v.id === newer)) newer = newest;
@@ -129,24 +134,64 @@
     );
   });
 
-  // A diff shown belongs to the versions it was made of.
+  // What changed between the two versions chosen.
   $effect(() => {
-    void older;
-    void newer;
+    const id = host;
+    const [from, to] = [older, newer];
+    void asked;
     untrack(() => {
       diff = null;
       diffCaption = null;
     });
+    if (!from || !to || from === to) return;
+    let stale = false;
+    diffConfigs(workspace, id, from, to).then(
+      (lines) => {
+        // Two hosts were compared meanwhile: that is what is shown.
+        if (stale || diffCaption !== null) return;
+        diff = lines;
+        void showFirstChange();
+      },
+      (reason) => {
+        if (!stale) error = String(reason);
+      },
+    );
+    return () => (stale = true);
   });
 
   // A host comparison shown belongs to the host it was made with.
   $effect(() => {
     void otherHost;
     untrack(() => {
-      diff = null;
-      diffCaption = null;
+      if (diffCaption !== null) asked += 1;
     });
   });
+
+  /** Scrolls the diff to its first change, a few lines above it. */
+  async function showFirstChange() {
+    await tick();
+    const first = diffBox?.querySelector<HTMLElement>(".line:not(.same)");
+    if (diffBox && first)
+      diffBox.scrollTop = Math.max(
+        0,
+        first.offsetTop - diffBox.offsetTop - 3 * first.offsetHeight,
+      );
+  }
+
+  /** Shows the version `id`, and what it changed. */
+  function choose(id: string) {
+    selected = id;
+    const at = versions?.findIndex((version) => version.id === id) ?? -1;
+    newer = id;
+    older = versions?.[at + 1]?.id ?? id;
+    if (diffCaption !== null) asked += 1;
+  }
+
+  function showChanges() {
+    changes = true;
+    if (diffCaption !== null) asked += 1;
+    else void showFirstChange();
+  }
 
   // The hosts this one can be compared with: the others that have a
   // backup (refetched with the versions).
@@ -181,15 +226,8 @@
       const result = await compareHostConfigs(workspace, id, other);
       diff = result.lines;
       diffCaption = `${nameOf(id)} (${versionTime(result.oldVersion)}) and ${nameOf(other)} (${versionTime(result.newVersion)}), the latest of each`;
-    });
-  }
-
-  function compare() {
-    const id = host;
-    if (!older || !newer) return;
-    diffCaption = null;
-    return attempt(async () => {
-      diff = await diffConfigs(workspace, id, older, newer);
+      changes = true;
+      void showFirstChange();
     });
   }
 
@@ -311,7 +349,7 @@
                 type="button"
                 class:selected={version.id === selected}
                 data-config-version={version.id}
-                onclick={() => (selected = version.id)}
+                onclick={() => choose(version.id)}
               >
                 <span class="title">{versionTime(version.id)}</span>
                 <span class="meta"
@@ -325,6 +363,21 @@
 
         <section class="version">
           <div class="row">
+            <div class="switch" role="group" aria-label="What is shown">
+              <button
+                type="button"
+                data-config-action="show-changes"
+                aria-pressed={changes}
+                onclick={showChanges}>Changes</button
+              >
+              <button
+                type="button"
+                data-config-action="show-text"
+                aria-pressed={!changes}
+                onclick={() => (changes = false)}>Full text</button
+              >
+            </div>
+            <span class="spacer"></span>
             <button
               type="button"
               data-config-action="copy"
@@ -335,56 +388,12 @@
               >Back up now…</button
             >
           </div>
-          <pre class="text" data-config-text={textOf}>{text}</pre>
 
-          <form
-            class="row"
-            data-config-export
-            onsubmit={(event) => {
-              event.preventDefault();
-              void save();
-            }}
-          >
-            <input
-              name="config-export-folder"
-              placeholder="Save this version to a folder"
-              bind:value={exportFolder}
-              autocomplete="off"
-              spellcheck="false"
-            />
-            <button type="button" onclick={browse}>Browse…</button>
-            <button
-              type="submit"
-              data-config-action="save"
-              disabled={busy || !selected || !exportFolder.trim()}
-              >Save to…</button
-            >
-          </form>
+          <pre
+            class="text"
+            data-config-text={textOf}
+            hidden={changes}>{text}</pre>
 
-          <div class="row">
-            <label>
-              Compare
-              <select name="config-old" bind:value={older}>
-                {#each versions as version (version.id)}
-                  <option value={version.id}>{versionTime(version.id)}</option>
-                {/each}
-              </select>
-            </label>
-            <label>
-              with
-              <select name="config-new" bind:value={newer}>
-                {#each versions as version (version.id)}
-                  <option value={version.id}>{versionTime(version.id)}</option>
-                {/each}
-              </select>
-            </label>
-            <button
-              type="button"
-              data-config-action="diff"
-              disabled={busy || !older || !newer || older === newer}
-              onclick={compare}>Compare</button
-            >
-          </div>
           {#if others.length > 0}
             <div class="row">
               <label>
@@ -403,36 +412,94 @@
               >
             </div>
           {/if}
-          {#if diff !== null && diffCaption}
-            <p class="note" data-diff-caption>{visible(diffCaption)}</p>
-          {/if}
-          {#if diff !== null}
-            <div
-              class="diff"
-              data-diff
-              data-diff-changes={diff.filter((line) => line.kind !== "same")
-                .length}
-            >
-              {#each diff as line, index (index)}
-                <div class="line {line.kind}" data-diff-line={line.kind}>
-                  <span class="number"
-                    >{line.kind === "added" ? "" : line.old}</span
-                  >
-                  <span class="number"
-                    >{line.kind === "removed" ? "" : line.new}</span
-                  >
-                  <span class="sign"
-                    >{line.kind === "added"
-                      ? "+"
-                      : line.kind === "removed"
-                        ? "−"
-                        : " "}</span
-                  >
-                  <span class="text">{visible(line.text)}</span>
-                </div>
-              {/each}
+          {#if changes}
+            <div class="row">
+              <label>
+                From
+                <select name="config-old" bind:value={older}>
+                  {#each versions as version (version.id)}
+                    <option value={version.id}>{versionTime(version.id)}</option
+                    >
+                  {/each}
+                </select>
+              </label>
+              <label>
+                to
+                <select name="config-new" bind:value={newer}>
+                  {#each versions as version (version.id)}
+                    <option value={version.id}>{versionTime(version.id)}</option
+                    >
+                  {/each}
+                </select>
+              </label>
             </div>
+            {#if diff !== null && diffCaption}
+              <p class="note" data-diff-caption>{visible(diffCaption)}</p>
+            {/if}
+            {#if diff !== null}
+              <div
+                class="diff"
+                data-diff
+                data-diff-changes={diff.filter((line) => line.kind !== "same")
+                  .length}
+                bind:this={diffBox}
+              >
+                {#each diff as line, index (index)}
+                  <div class="line {line.kind}" data-diff-line={line.kind}>
+                    <span class="number"
+                      >{line.kind === "added" ? "" : line.old}</span
+                    >
+                    <span class="number"
+                      >{line.kind === "removed" ? "" : line.new}</span
+                    >
+                    <span class="sign"
+                      >{line.kind === "added"
+                        ? "+"
+                        : line.kind === "removed"
+                          ? "−"
+                          : " "}</span
+                    >
+                    <span class="text">{visible(line.text)}</span>
+                  </div>
+                {/each}
+              </div>
+            {:else if older === newer}
+              <p class="note" data-config-first>
+                {versions.length === 1
+                  ? "The only version so far: the next backup that finds a change shows it here."
+                  : newer === versions[versions.length - 1].id
+                    ? "The oldest version: there is none before it to compare with."
+                    : "Choose two different versions to compare."}
+              </p>
+            {/if}
           {/if}
+
+          <form
+            class="row"
+            data-config-export
+            onsubmit={(event) => {
+              event.preventDefault();
+              void save();
+            }}
+          >
+            <input
+              name="config-export-folder"
+              placeholder="Save the version of {versionTime(
+                selected ?? '',
+              )} to a folder"
+              aria-label="Folder to save this version to"
+              bind:value={exportFolder}
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" onclick={browse}>Browse…</button>
+            <button
+              type="submit"
+              data-config-action="save"
+              disabled={busy || !selected || !exportFolder.trim()}
+              >Save to…</button
+            >
+          </form>
         </section>
       </div>
     {/if}
@@ -521,7 +588,7 @@
   }
 
   .versions button.selected {
-    background: var(--surface);
+    background: var(--selected);
   }
 
   .title {
@@ -572,15 +639,36 @@
   }
 
   pre.text {
-    min-height: 6rem;
-    max-height: 40vh;
+    flex: 1 0 9rem;
     overflow: auto;
+  }
+
+  pre.text[hidden] {
+    display: none;
+  }
+
+  .switch {
+    display: flex;
+  }
+
+  .switch button:first-child {
+    border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+  }
+
+  .switch button:last-child {
+    border-left: none;
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  }
+
+  .switch button[aria-pressed="true"] {
+    background: var(--selected);
+    font-weight: var(--weight-semibold);
   }
 
   .diff {
     font-family: var(--font-mono);
     font-size: var(--text-xs);
-    max-height: 40vh;
+    flex: 1 0 9rem;
     overflow: auto;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

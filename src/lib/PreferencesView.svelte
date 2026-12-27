@@ -862,6 +862,9 @@
     margin: 0;
     font-size: var(--text-lg);
     font-weight: var(--weight-semibold);
+    /* The keys come here from the list of sections, for the next Tab: it is
+       not a control, and the page has moved to it already. */
+    outline: none;
   }
 
   /* Beside the settings where there is room; else the page is one column

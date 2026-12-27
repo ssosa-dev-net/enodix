@@ -19,7 +19,7 @@ There is one multi-send group for the whole app. Add a terminal to it:
 A local shell never joins: the session menu does not offer it, and adding a
 pane's tabs leaves it out.
 
-A member shows **MULTI** on its tab, a dashed outline around the tab, a line
+A member shows **Multi** on its tab, a dashed outline around the tab, a line
 under its header and a **Multi-send** marker with the size of the group. Its
 terminal has a dashed frame in the multi-send colour. A production member
 always has the red frame round its pane as well, with the dashed one inside. While a member is

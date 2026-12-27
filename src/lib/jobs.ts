@@ -3,6 +3,7 @@
 // a Python script of the workspace run once for the hosts. The interface
 // only shows the pre-flight list and the progress.
 
+import { dateTimeText } from "./when";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { sizeTexts, sizeText } from "./files";
 import type { JobRoute } from "./jumps.svelte";
@@ -143,11 +144,7 @@ export function versionTime(version: string): string {
   const counter = n ? ` (${n})` : "";
   if (!utc) return `${y}-${mo}-${d} ${h}:${mi}:${s}${counter}`;
   const at = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s));
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return (
-    `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
-    `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}${counter}`
-  );
+  return `${dateTimeText(at)}${counter}`;
 }
 
 export interface PlannedHost {

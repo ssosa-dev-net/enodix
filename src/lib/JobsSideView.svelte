@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { dateTimeText } from "./when";
   import IconButton from "./IconButton.svelte";
   // The Jobs side view (#69): the jobs running here at the top with their
   // progress, the workspace's saved jobs, its schedules on this computer
@@ -129,7 +130,7 @@
 
   function when(stamp: string) {
     const date = new Date(stamp);
-    return Number.isNaN(date.getTime()) ? stamp : date.toLocaleString();
+    return Number.isNaN(date.getTime()) ? stamp : dateTimeText(date);
   }
 
   function cancel(id: string) {

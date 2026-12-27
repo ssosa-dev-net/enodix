@@ -90,7 +90,7 @@ export function closedTarget(
 
 /** The file name of the host `id` without its extension: the name of a host
  * without one of its own. */
-const fileStem = (id: string) =>
+export const fileStem = (id: string) =>
   id.slice(id.lastIndexOf("/") + 1).replace(/\.[^.]*$/, "");
 
 /** `saved` once the hosts of `moves` were renamed or moved, as the core has

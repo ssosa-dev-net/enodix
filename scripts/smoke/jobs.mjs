@@ -1496,7 +1496,7 @@ export async function jobs({
     if (shown.includes("lab-r1#") || !shown.startsWith("! Command:")) {
       fail(`the version holds more than the configuration: ${json(shown)}`);
     }
-    await clickOn(`${history} [data-config-action=diff]`);
+    await clickOn(`${history} [data-config-action=show-changes]`);
     await until("the versions' diff", () => exists(`${history} [data-diff]`));
     const added = await evaluate(
       `[...document.querySelectorAll('${history} [data-diff-line="added"] .text')].map((l) => l.textContent)`,
@@ -1707,7 +1707,7 @@ export async function jobs({
     }
     await mouseClick(
       configWindow.evaluate,
-      `${inConfigWindow} [data-config-action=diff]`,
+      `${inConfigWindow} [data-config-action=show-changes]`,
     );
     await until("the diff in the history's window", async () =>
       (

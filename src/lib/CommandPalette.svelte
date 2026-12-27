@@ -47,10 +47,13 @@
 
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import Plug from "@lucide/svelte/icons/plug";
+  import { looksLikeAddress } from "./address.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import {
     fieldLabel,
     hostRole,
+    hostSafety,
     inventory,
     revealHost,
   } from "./inventory.svelte";
@@ -81,6 +84,9 @@
     reveals?: boolean;
     /** What is typed as it opens (">": the snippets). */
     initial?: string;
+    /** Opens quick connect with this address filled in. Not given: the
+     * window has no quick connect. */
+    onaddress?: (address: string) => void;
     onclose: () => void;
   }
 
@@ -91,6 +97,7 @@
     actions,
     reveals = true,
     initial = "",
+    onaddress,
     onclose,
   }: Props = $props();
 
@@ -229,11 +236,27 @@
     onsnippet(snippet.name);
   }
 
-  function run(action: PaletteAction) {
+  async function run(action: PaletteAction) {
     if (action.blocked) return;
     keys.leave();
     onclose();
     action.run();
+    // An action that opens nothing (a theme, say): the keyboard goes back
+    // to what had it. One that opens something has it by the next frame.
+    await tick();
+    requestAnimationFrame(() => keys.giveBack());
+  }
+
+  /** An address typed that no host has: connected to as it is. */
+  const typedAddress = $derived.by(() => {
+    if (!onaddress || snippetMode || results?.total !== 0) return null;
+    const typed = query.trim();
+    return looksLikeAddress(typed) ? typed : null;
+  });
+
+  function reach(address: string) {
+    onclose();
+    onaddress?.(address);
   }
 
   /** The command on the active line. The commands follow the session in
@@ -255,7 +278,9 @@
   });
 
   async function move(by: number) {
-    const count = snippetHits?.length ?? hostCount + commands.length;
+    const count =
+      snippetHits?.length ??
+      hostCount + commands.length + (typedAddress ? 1 : 0);
     if (count === 0) return;
     active = (active + by + count) % count;
     keepCommand();
@@ -298,6 +323,10 @@
         return;
       }
       // A command chosen (they follow the hosts listed).
+      if (typedAddress && upToDate() && active === commands.length) {
+        reach(typedAddress);
+        return;
+      }
       const command = upToDate() ? commands[active - hostCount] : undefined;
       if (command) {
         run(command);
@@ -344,7 +373,7 @@
       aria-expanded="true"
       aria-controls="palette-results"
       aria-activedescendant={(snippetHits?.length ??
-      hostCount + commands.length)
+      hostCount + commands.length + (typedAddress ? 1 : 0))
         ? `palette-hit-${active}`
         : undefined}
     />
@@ -378,6 +407,7 @@
         {@const role = hostRole(hit.id)}
         {@const folder = parentPath(hit.id)}
         {@const more = detail(hit)}
+        {@const environment = hostSafety(hit.id)?.environment}
         <li
           id="palette-hit-{index}"
           role="option"
@@ -393,6 +423,10 @@
           </span>
           <span class="name">{hit.name}</span>
           <span class="address">{hit.address}</span>
+          {#if environment}<span
+              class="environment {environment}"
+              data-palette-environment={environment}>{environment}</span
+            >{/if}
           {#if more}<span class="detail">{more}</span>{/if}
           {#if folder}<span class="folder">{folder}</span>{/if}
         </li>
@@ -420,8 +454,25 @@
           <span class="detail">{command.detail}</span>
         </li>
       {/each}
+      {#if typedAddress}
+        {@const index = commands.length}
+        <li
+          id="palette-hit-{index}"
+          role="option"
+          aria-selected={index === active}
+          class:active={index === active}
+          data-index={index}
+          data-palette-address={typedAddress}
+          onclick={() => reach(typedAddress)}
+          onpointermove={() => (active = index)}
+        >
+          <span class="icon"><Plug size={14} aria-hidden="true" /></span>
+          <span class="name">Connect to {typedAddress}…</span>
+          <span class="detail">No host of the workspace has this address</span>
+        </li>
+      {/if}
     </ul>
-    {#if results && results.total === 0 && commands.length === 0}
+    {#if results && results.total === 0 && commands.length === 0 && !typedAddress}
       <p class="empty">No host or action matches.</p>
     {/if}
     {#if snippetHits && snippetHits.length === 0}
@@ -437,7 +488,7 @@
             : `${snippetHits.length} snippets`}
         {:else if results && !opening && results.total > results.hits.length}
           {results.hits.length} of {results.total} hosts
-        {:else if results && !opening}
+        {:else if results && !opening && results.total > 0}
           {results.total === 1 ? "1 host" : `${results.total} hosts`}
         {/if}
       </span>
@@ -446,7 +497,11 @@
           <kbd>Enter</kbd> send{target === null ? "" : ` to ${target}`} ·
           <kbd>Esc</kbd> close
         {:else}
-          <kbd>Enter</kbd> connect · <kbd>Shift+Enter</kbd> show in tree ·
+          {#if hostCount > active}
+            <kbd>Enter</kbd> connect · <kbd>Shift+Enter</kbd> show in tree ·
+          {:else}
+            <kbd>Enter</kbd> choose ·
+          {/if}
           <kbd>&gt;</kbd> snippets · <kbd>Esc</kbd> close
         {/if}
       </span>
@@ -515,7 +570,7 @@
   }
 
   li.active {
-    background: var(--surface);
+    background: var(--selected);
     box-shadow: inset 2px 0 var(--accent);
   }
 
@@ -541,6 +596,24 @@
     font-size: var(--text-xs);
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .environment {
+    flex: none;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+  }
+
+  .environment.production {
+    color: var(--env-production-text);
+  }
+
+  .environment.staging {
+    color: var(--env-staging);
+  }
+
+  .environment.lab {
+    color: var(--env-lab);
   }
 
   .folder {

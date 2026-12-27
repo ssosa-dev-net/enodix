@@ -14,6 +14,7 @@
   } from "./inventory.svelte";
   import {
     allFolders,
+    allHosts,
     pickCsvFile,
     previewCsv,
     readCsv,
@@ -160,6 +161,16 @@
       row.outcome.kind === "exists" ? [row.outcome.id] : [],
     ) ?? [],
   );
+  /** The hosts of the workspace by address: a row that is new by its name
+   * may be a host you already have under another one. */
+  const byAddress = $derived.by(() => {
+    const tree = inventory.workspace?.tree;
+    return new Map(
+      (tree ? allHosts(tree) : [])
+        .filter((host) => host.address)
+        .map((host) => [host.address, host]),
+    );
+  });
   const confirmed = $derived(existing.filter((id) => replace[id]));
   const counts = $derived.by(() => {
     const count = { create: 0, exists: 0, skip: 0, fail: 0 };
@@ -562,6 +573,12 @@
                       ? ` · ${summary(row)}`
                       : ""}
                   {:else}
+                    {@const same = byAddress.get(row.host?.address ?? "")}
+                    {#if same}
+                      <span class="same" data-same-address={same.id}
+                        >Same address as {same.name}, which you already have</span
+                      >{summary(row) ? " · " : ""}
+                    {/if}
                     {summary(row)}
                   {/if}
                 </td>
@@ -748,6 +765,10 @@
   }
 
   tr.exists .outcome {
+    color: var(--warning);
+  }
+
+  .same {
     color: var(--warning);
   }
 

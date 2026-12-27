@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { fileStem } from "./closedTabs";
   import { stopPasteInCore } from "./paste";
 
   /**
@@ -1276,6 +1277,8 @@
     snippets: headerWidth > 0 && headerWidth < 620,
     files: headerWidth > 0 && headerWidth < 520,
     search: headerWidth > 0 && headerWidth < 360,
+    // The user name gives way before the address and the device's name.
+    user: headerWidth > 0 && headerWidth < 400 + 8 * title.length,
   });
   const offersFiles = $derived(!!onfiles && session?.transport === "ssh");
   /** Where the title's `user@` ends; 0: it names no user. */
@@ -1330,7 +1333,8 @@
   function onsearchkey(event: KeyboardEvent) {
     if (event.key === "Enter" || event.key === "F3") {
       event.preventDefault();
-      find(event.shiftKey ? "previous" : "next");
+      // From the prompt upwards: what is looked for came by just now.
+      find(event.shiftKey ? "next" : "previous");
     }
   }
 
@@ -1879,6 +1883,13 @@
     }
   }
 
+  /** The menu of a right click in the terminal, where it was clicked. */
+  let pointMenu = $state<{
+    x: number;
+    y: number;
+    entries: SessionAction[];
+  } | null>(null);
+
   function toggleMenu(event: MouseEvent) {
     if (menuAt) {
       menuAt = null;
@@ -1889,7 +1900,11 @@
   }
 
   /** Gives the terminal the font, scrollback and colours chosen. */
-  let applyPreferences: (chosen: Preferences, dark: boolean) => void = () => {};
+  let applyPreferences: (
+    chosen: Preferences,
+    dark: boolean,
+    finding: boolean,
+  ) => void = () => {};
   /** Turns keyword highlighting on or off, for the theme's colours. */
   let updateHighlights: (on: boolean, dark: boolean) => void = () => {};
 
@@ -1970,7 +1985,7 @@
     };
     if (untrack(() => shown)) reveal();
 
-    applyPreferences = (chosen, dark) => {
+    applyPreferences = (chosen, dark, finding) => {
       const options = terminal.options;
       const fontFamily = fontStack(chosen.fontFamily);
       const resized =
@@ -1986,7 +2001,19 @@
         options.cursorBlink = chosen.cursorBlink;
       if (options.scrollback !== chosen.scrollback)
         options.scrollback = chosen.scrollback;
-      options.theme = terminalTheme(dark);
+      const theme = terminalTheme(dark);
+      if (finding) {
+        // The match found is selected: in the colour of a match, so that it
+        // stands out from the others and from a selection.
+        const match = getComputedStyle(document.documentElement)
+          .getPropertyValue("--highlight-match-active")
+          .trim();
+        if (match) {
+          theme.selectionBackground = match;
+          theme.selectionInactiveBackground = match;
+        }
+      }
+      options.theme = theme;
       // A new cell size changes how many rows and columns fit.
       if (resized && live && !catchingUp) fit.fit();
     };
@@ -2635,9 +2662,56 @@
       window.addEventListener("mouseup", onmouseup, { once: true });
     };
     const oncontextmenu = (event: MouseEvent) => {
-      if (!untrack(() => preferences.current.rightClickPaste)) return;
       event.preventDefault();
-      void paste();
+      if (untrack(() => preferences.current.rightClickPaste)) {
+        void paste();
+        return;
+      }
+      // A program on the device that asked for the mouse gets the click.
+      if (terminal.modes.mouseTrackingMode !== "none" && !event.shiftKey)
+        return;
+      const back = () => terminal.focus();
+      pointMenu = {
+        x: event.clientX,
+        y: event.clientY,
+        entries: [
+          {
+            id: "copy",
+            label: "Copy",
+            shortcut: "Ctrl+Shift+C",
+            disabled: !terminal.hasSelection(),
+            run: () => {
+              copySelection();
+              back();
+            },
+          },
+          {
+            id: "paste",
+            label: "Paste",
+            shortcut: "Ctrl+Shift+V",
+            disabled: untrack(() => status.state) !== "connected",
+            run: () => {
+              void paste();
+              back();
+            },
+          },
+          {
+            id: "select-everything",
+            label: "Select all",
+            shortcut: "Ctrl+Shift+A",
+            run: () => {
+              selectAll();
+              back();
+            },
+          },
+          {
+            id: "find",
+            label: "Search the scrollback",
+            shortcut: "Ctrl+Shift+F",
+            run: openSearch,
+          },
+        ],
+      };
     };
     // Ctrl+scroll sizes the font (every terminal's: it is a preference). A
     // mouse wheel's notch is one step; a touchpad's small steps add up.
@@ -3031,7 +3105,7 @@
     else conceal();
   });
 
-  $effect(() => applyPreferences(preferences.current, isDark()));
+  $effect(() => applyPreferences(preferences.current, isDark(), searching));
 
   $effect(() => {
     void highlighting.version;
@@ -3047,7 +3121,7 @@
     // After the window's own effect has set the root's theme (the colours
     // are read from it), so on the next frame.
     const frame = requestAnimationFrame(() => {
-      if (untrack(() => searching)) untrack(() => find("next", true));
+      if (untrack(() => searching)) untrack(() => find("previous", true));
     });
     return () => cancelAnimationFrame(frame);
   });
@@ -3086,39 +3160,63 @@
     {/if}
     <!-- As a prompt: who, on which device, at which address, through what. -->
     <span class="title" title={titleHint}
-      >{#if userEnd > 0}<span class="user">{title.slice(0, userEnd)}</span
+      >{#if userEnd > 0 && !folds.user}<span class="user"
+          >{title.slice(0, userEnd)}</span
         >{/if}{title.slice(userEnd)}</span
     >
-    {#if address}
-      <span class="detail" data-session-address>{address}</span>
-    {/if}
-    {#if jumpHost}
-      <span
-        class="detail"
-        data-session-jump-host={jumpHost}
-        title="Reached through the jump host {jumpHost}">via {jumpHost}</span
-      >
-    {/if}
-    {#if goesOver.length > 0}
-      <span
-        class="detail"
-        data-session-shared-jump={goesOver
-          .map((jump) => jump.jumpHost)
-          .join(" ")}
-        title={`Over a shared connection to ${goesOver.map(jumpText).join("; and to ")}. Closing it ends this session.`}
-        >shared connection</span
-      >
-    {/if}
-    {#if session?.record.proxy}
-      {@const proxy = session.record.proxy}
-      <span
-        class="detail"
-        data-session-proxy={proxy}
-        title={jumpHost
-          ? `The first jump host is reached through the proxy ${proxy}`
-          : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
-      >
-    {/if}
+    <!-- Each part is shown whole or not at all. -->
+    <span class="extras">
+      {#if address}
+        <span class="detail" data-session-address>{address}</span>
+      {/if}
+      {#if jumpHost}
+        <span
+          class="detail"
+          data-session-jump-host={jumpHost}
+          title="Reached through the jump host {jumpHost}"
+          >via {fileStem(jumpHost)}</span
+        >
+      {/if}
+      {#if goesOver.length > 0}
+        <span
+          class="detail"
+          data-session-shared-jump={goesOver
+            .map((jump) => jump.jumpHost)
+            .join(" ")}
+          title={`Over a shared connection to ${goesOver.map(jumpText).join("; and to ")}. Closing it ends this session.`}
+          >shared connection</span
+        >
+      {/if}
+      {#if session?.record.proxy}
+        {@const proxy = session.record.proxy}
+        <span
+          class="detail"
+          data-session-proxy={proxy}
+          title={jumpHost
+            ? `The first jump host is reached through the proxy ${proxy}`
+            : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
+        >
+      {/if}
+      {#if backup}
+        <span
+          class="marker backup {backup.kind}"
+          class:visually-hidden={backupSeen}
+          data-login-backup={backup.kind}
+          data-version={backup.kind === "saved" || backup.kind === "unchanged"
+            ? backup.version
+            : undefined}
+          title={backupTitle(backup)}
+        >
+          {backup.kind === "saved" || backup.kind === "unchanged"
+            ? "Backed up"
+            : backup.kind === "started"
+              ? "Backing up"
+              : backup.kind === "asking"
+                ? "Back up?"
+                : "Not backed up"}
+        </span>
+      {/if}
+    </span>
     {#if session}
       <!-- SSH is what is expected: said to screen readers only. -->
       <span
@@ -3220,25 +3318,6 @@
         {:else}
           <MultiSendWaiting sessionId={session?.id ?? null} />
         {/if}
-      </span>
-    {/if}
-    {#if backup}
-      <span
-        class="marker backup {backup.kind}"
-        class:visually-hidden={backupSeen}
-        data-login-backup={backup.kind}
-        data-version={backup.kind === "saved" || backup.kind === "unchanged"
-          ? backup.version
-          : undefined}
-        title={backupTitle(backup)}
-      >
-        {backup.kind === "saved" || backup.kind === "unchanged"
-          ? "Backed up"
-          : backup.kind === "started"
-            ? "Backing up"
-            : backup.kind === "asking"
-              ? "Back up?"
-              : "Not backed up"}
       </span>
     {/if}
     {#if recording}
@@ -3357,6 +3436,17 @@
       }}
     />
   {/if}
+  {#if pointMenu}
+    <SessionMenu
+      entries={pointMenu.entries}
+      x={pointMenu.x}
+      y={pointMenu.y}
+      onclose={() => {
+        pointMenu = null;
+        xterm?.focus();
+      }}
+    />
+  {/if}
   <div class="body" data-group-frame={groupSize !== null ? "" : undefined}>
     <div class="terminal" bind:this={container}></div>
     {#if hexOpen && hexCapture}
@@ -3392,7 +3482,7 @@
         onkeydown={onsearchbarkey}
         onsubmit={(event) => {
           event.preventDefault();
-          find("next");
+          find("previous");
         }}
       >
         <input
@@ -3404,7 +3494,7 @@
           spellcheck="false"
           bind:this={searchInput}
           bind:value={query}
-          oninput={() => find("next", true)}
+          oninput={() => find("previous", true)}
           onkeydown={onsearchkey}
         />
         <span class="results" data-search-results aria-live="polite"
@@ -3426,7 +3516,7 @@
           type="button"
           class="compact"
           data-search="previous"
-          title="Previous match (Shift+Enter)"
+          title="Match above (Enter)"
           aria-label="Previous match"
           onmousedown={keepSearchKeys}
           onclick={() => find("previous")}>&uarr;</button
@@ -3435,7 +3525,7 @@
           type="button"
           class="compact"
           data-search="next"
-          title="Next match (Enter)"
+          title="Match below (Shift+Enter)"
           aria-label="Next match"
           onmousedown={keepSearchKeys}
           onclick={() => find("next")}>&darr;</button
@@ -3693,6 +3783,14 @@
           >
         {/if}
         <span>Press <kbd>Enter</kbd> to reconnect.</span>
+        <button
+          data-session-reconnect
+          title="Log in again in this tab (Enter in the terminal)"
+          onclick={() => {
+            reconnect();
+            xterm?.focus();
+          }}>Reconnect</button
+        >
         <button data-session-new-connection onclick={ondismiss}
           >New connection</button
         >
@@ -4007,17 +4105,35 @@
     color: var(--muted);
   }
 
+  /* The device's name gives way last: this box gets narrower first, and a
+     part with no room left wraps to a second line, out of sight. */
+  .extras {
+    flex: 0 1000 auto;
+    min-width: 0;
+    height: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--space-2);
+    overflow: hidden;
+    line-height: 18px;
+  }
+
+  /* So that the first part can wrap too. */
+  .extras::before {
+    content: "";
+    width: 0;
+    height: 18px;
+    margin-right: calc(-1 * var(--space-2));
+  }
+
   .detail {
+    flex: none;
     font-family: var(--font-mono);
   }
 
-  /* The device's name gives way last. */
   .detail,
   .protocol {
-    flex: 0 1000 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: var(--muted);
   }
 
@@ -4304,8 +4420,11 @@
     overflow-wrap: anywhere;
   }
 
+  .ended .reason {
+    flex: 1 1 14rem;
+  }
+
   .ended button {
-    margin-left: auto;
     min-height: var(--control-height-small);
     padding: 0 var(--space-2);
     font-size: var(--text-xs);
@@ -4366,6 +4485,9 @@
   }
 
   .terminal {
+    /* xterm's fit addon reads this element's height and width without its
+       padding, or the last line is cut off. */
+    box-sizing: content-box;
     min-height: 0;
     min-width: 0;
     /* Room for the environment's line, and for the frame the pane may get:

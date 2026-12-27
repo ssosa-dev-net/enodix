@@ -2,6 +2,7 @@
   // A kept run in a tab of its own (#69): its hosts and their output (live
   // while its job runs here), search, compare, save to a folder, delete,
   // run again and save as job. The Jobs side view lists the runs.
+  import { dateTimeText } from "./when";
   import { untrack } from "svelte";
   import {
     cancelJob,
@@ -224,7 +225,7 @@
 
   function when(stamp: string) {
     const date = new Date(stamp);
-    return Number.isNaN(date.getTime()) ? stamp : date.toLocaleString();
+    return Number.isNaN(date.getTime()) ? stamp : dateTimeText(date);
   }
 
   const STATE_LABELS: Record<HostState["kind"], string> = {
