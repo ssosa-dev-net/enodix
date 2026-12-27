@@ -471,6 +471,17 @@ fn from_elsewhere(w: &Watched, elsewhere: &TempDir, file: &str) -> PathBuf {
     other
 }
 
+/// Writes `text` over the file's own text, which is as long, in one step.
+/// [`write`] empties the file first: a comparison in between finds that, and
+/// the next one the text, which are two changes.
+#[cfg(target_os = "linux")]
+fn write_over(path: &Path, text: &str) {
+    use std::io::Write;
+    assert_eq!(fs::metadata(path).unwrap().len(), text.len() as u64);
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    assert_eq!(file.write(text.as_bytes()).unwrap(), text.len());
+}
+
 /// A folder beside the workspaces' own (a hard link stays on one disk).
 #[cfg(target_os = "linux")]
 fn elsewhere() -> TempDir {
@@ -490,7 +501,7 @@ fn a_change_the_system_does_not_report_is_found_by_comparing() {
     });
     let other = from_elsewhere(&w, &elsewhere, "Access/sw1.yaml");
 
-    write(&other, "address: 10.9.9.9\n");
+    write_over(&other, "address: 10.9.9.9\n");
 
     let change = w.next_change_within(Duration::from_secs(10));
     assert_eq!(change.files, ["Access/sw1.yaml"]);
