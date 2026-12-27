@@ -588,8 +588,8 @@ export function fail(message) {
 /**
  * Text on screen that does not stand out enough from what is behind it
  * (#79): WCAG AA, 4.5:1, or 3:1 for large text (24 px, or 18.66 px bold),
- * in the theme shown and then in the other one (the theme attribute is
- * swapped and put back at once, transitions off). Judged: every element
+ * in each of the themes given (the page's theme attributes are changed and
+ * put back at once, transitions off). Judged: every element
  * holding visible text and every filled field; not judged: terminals
  * (their colours are the device's), disabled controls (exempt in WCAG),
  * text over an image or gradient. The background is the element's own

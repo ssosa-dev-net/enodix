@@ -1,5 +1,5 @@
 // The terminal's built-in colour schemes (#24), besides the app's own
-// light and dark terminal colours (`preferences.svelte.ts`). A scheme sets
+// light and dark terminal colours (`palettes.ts`). A scheme sets
 // the terminal's colours and the 16 ANSI colours, so a highlight rule that
 // names a palette colour follows the scheme.
 

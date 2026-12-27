@@ -11,5 +11,5 @@ New
 
 Changed
 
-- Preferences that a newer version wrote stay in the file when this one
-  saves its own [705].
+- Settings this version does not know, which a newer one wrote, stay in the
+  preferences file when this one saves its own [705].

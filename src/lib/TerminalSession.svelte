@@ -1936,7 +1936,7 @@
         results = null;
         return;
       }
-      // The colours are the theme's --highlight-* tokens (app.css), read
+      // The colours are the theme's --highlight-* tokens (themes.css), read
       // now: the window sets the theme on the root before this runs again.
       const style = getComputedStyle(document.documentElement);
       const token = (name: string) =>

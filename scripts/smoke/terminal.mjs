@@ -1727,7 +1727,7 @@ export async function pasteSafety({
       !marks.label ||
       marks.badge !== "production" ||
       marks.border !== "3px" ||
-      !/^rgb\((229, 72, 77|110, 15, 15)\)$/.test(marks.borderColor) ||
+      !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.borderColor) ||
       marks.tabBackground === "rgba(0, 0, 0, 0)"
     ) {
       fail(`the production session is not marked: ${json(marks)}`);

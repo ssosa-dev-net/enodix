@@ -111,7 +111,7 @@
   }
 
   .warning {
-    color: var(--env-production);
+    color: var(--env-production-text);
     font-weight: var(--weight-semibold);
   }
 

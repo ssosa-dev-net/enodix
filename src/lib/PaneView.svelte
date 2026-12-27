@@ -1030,7 +1030,7 @@
 
   .close:hover:not(:disabled) {
     color: var(--text);
-    background: var(--border-strong);
+    background: var(--selected);
   }
 
   .icon {
