@@ -553,8 +553,12 @@ impl Policy {
             jump_host_grace_minutes,
             // No policy: how the program looks and is used.
             theme: _,
+            dark_theme: _,
+            light_theme: _,
             font_family: _,
             font_size: _,
+            line_height: _,
+            cursor_blink: _,
             scrollback: _,
             copy_on_select: _,
             right_click_paste: _,

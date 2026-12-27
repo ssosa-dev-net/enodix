@@ -237,7 +237,7 @@
   import {
     changePreferences,
     fontStack,
-    isDark,
+    showTheme,
     loadPreferences,
     loadReservedKeys,
     reservedKeys,
@@ -2213,9 +2213,9 @@
     { passive: false },
   );
 
-  // The whole app follows the theme (app.css), the system's by default.
+  // The whole app follows the theme (themes.css), the system's by default.
   $effect(() => {
-    document.documentElement.dataset.theme = isDark() ? "dark" : "light";
+    showTheme();
     // Text shown in monospace (outputs, configs) in the terminal font,
     // here and in detached windows.
     document.documentElement.style.setProperty(

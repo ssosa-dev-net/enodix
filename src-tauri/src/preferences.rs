@@ -100,7 +100,8 @@ fn adopt_preferences(
     }
     next.save(&shell.data_folder)
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
-    let theme_changed = next.theme != before.theme;
+    let theme_changed = (next.theme, next.dark_theme, next.light_theme)
+        != (before.theme, before.dark_theme, before.light_theme);
     app.state::<Configs>()
         .0
         .set_git_repositories(next.git_repositories());
@@ -137,8 +138,10 @@ fn adopt_preferences(
     }
     if theme_changed {
         for window in app.webview_windows().values() {
-            // Only the frame's colours; the page already follows the theme.
+            // Only the frame's colours, and the ground where the page is not
+            // drawn; the page already follows the theme.
             let _ = window.set_theme(window_theme(next.theme));
+            crate::pages::show_ground(window.as_ref(), &next);
         }
     }
     // Detached windows follow the theme and font (the main window applies

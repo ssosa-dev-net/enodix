@@ -55,7 +55,10 @@ export async function restart({
   const restarted = await connectDevTools();
   const evaluateAgain = evaluateIn(restarted);
   await until("the light theme after a restart", () =>
-    evaluateAgain(`document.documentElement.dataset.theme === "light"`),
+    // The attribute is there before the page is drawn; the button is not.
+    evaluateAgain(
+      `document.documentElement.dataset.theme === "light" && !!document.querySelector("[data-open-preferences]")`,
+    ),
   );
   await openPreferences(evaluateAgain);
   const expected = {

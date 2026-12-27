@@ -1,70 +1,21 @@
-/* The design tokens: every colour, spacing step, radius and type size of
-   the interface comes from here. Dark is the base; the light theme
-   (`data-theme="light"`, set by App.svelte from the preferences) redefines
-   the colours only. Components use the tokens, never their own values.
-   Environment, multi-send and state colours differ in lightness as well as
-   hue, so that they stay apart without colour vision. */
+/* The design tokens: every spacing step, radius and type size of the
+   interface comes from here, and every colour from `themes.css`. Components
+   use the tokens, never their own values. What the colours are for:
+
+   --bg, --surface, --surface-raised, --dialog, --input, --selected and
+   --terminal are the grounds, from the window's back to raised surfaces.
+   --border and --border-strong separate areas; --control-border is the edge
+   of a control (input, button), 3:1 on every ground.
+   --text, --muted and --faint are text, --accent the one accent (with
+   --on-accent drawn on it).
+   --ok, --danger and --warning are states; --state-* a session's (the shape
+   of its mark differs too).
+   --highlight-match* are the scrollback search matches in a terminal: every
+   match, the current one, and their marks in the scrollbar (read by
+   TerminalSession in code, for xterm's decorations, so they stay #rrggbb).
+   --env-* are the environments of hosts and sessions, --multi-send* the
+   members of the multi-send group. */
 :root {
-  /* Grounds, from the window's back to raised surfaces. */
-  --bg: #0b0d10;
-  --surface: #0f1216;
-  --surface-raised: #1a2029;
-  --dialog: #141920;
-  --input: #12161b;
-  --selected: #1d2630;
-  --terminal: #0b0d10;
-  --border: #1f2630;
-  --border-strong: #2a323d;
-  /* The edge of a control (input, button), 3:1 on the grounds. */
-  --control-border: #66717f;
-
-  /* Text. */
-  --text: #e6e9ee;
-  --muted: #9aa4b1;
-  --faint: #838e9c;
-
-  /* The one accent, and what is drawn on it. */
-  --accent: #5eb3ff;
-  --on-accent: #06121f;
-
-  /* States: success, failure, caution. */
-  --ok: #5fd39a;
-  --danger: #ff7a7a;
-  --danger-fill: #e5484d;
-  --on-danger: #0b0d10;
-  --warning: #f0c66e;
-  --warning-bg: #2a1d0c;
-  --warning-border: #5c4317;
-  /* Session states (tab dot): connecting is a hollow ring as well. */
-  --state-connecting: #9aa4b1;
-  --state-connected: #5fd39a;
-  --state-disconnected: #e5484d;
-  /* Scrollback search matches in a terminal (read by TerminalSession in
-     code, for xterm's decorations, so they stay #rrggbb): every match, the
-     current one, and their marks in the scrollbar. */
-  --highlight-match: #5c4a00;
-  --highlight-match-active: #8c3f00;
-  --highlight-match-ruler: #d29922;
-  --highlight-match-active-ruler: #ff8800;
-
-  /* Environment colours of hosts and sessions (tab, border, badge);
-     production stands out the most. */
-  --env-production: #e5484d;
-  --env-production-bg: #3a1216;
-  --env-production-text: #ff9c9c;
-  --on-env-production: #0b0d10;
-  --env-staging: #ffc94d;
-  --env-lab: #4cc38a;
-  /* Members of the multi-send group (tab marker, terminal bar). */
-  --multi-send: #a487f5;
-  --multi-send-bg: #271d40;
-  --multi-send-text: #c9b8ff;
-
-  /* Overlays. */
-  --backdrop: rgb(0 0 0 / 0.55);
-  --shadow: 0 16px 40px rgb(0 0 0 / 0.5);
-  --shadow-small: 0 6px 18px rgb(0 0 0 / 0.4);
-
   /* Spacing steps. */
   --space-0-5: 2px;
   --space-1: 4px;
@@ -113,7 +64,6 @@
       var(--space-1-5) + 3 * var(--window-control-width) + 4 * var(--space-0-5)
   );
 
-  color-scheme: dark;
   /* The rem is a layout unit only (dialog widths, field sizes); text
      sizes are the --text-* steps. */
   font-size: 15px;
@@ -121,57 +71,6 @@
   line-height: 1.3;
   color: var(--text);
   background: var(--bg);
-}
-
-:root[data-theme="light"] {
-  --bg: #f6f7f9;
-  --surface: #f2f4f7;
-  --surface-raised: #e2e6eb;
-  --dialog: #ffffff;
-  --input: #ffffff;
-  --selected: #dde6f3;
-  --terminal: #fbfbfc;
-  --border: #d5dae1;
-  --border-strong: #b4bcc7;
-  --control-border: #76808c;
-
-  --text: #14181d;
-  --muted: #535c68;
-  --faint: #5b6570;
-
-  --accent: #0a5fc2;
-  --on-accent: #ffffff;
-
-  --ok: #13703f;
-  --danger: #b3261e;
-  --danger-fill: #c62828;
-  --on-danger: #ffffff;
-  --warning: #7a4f00;
-  --warning-bg: #fdf1d6;
-  --warning-border: #e2c27a;
-  --state-connecting: #76808c;
-  --state-connected: #13703f;
-  --state-disconnected: #6e0f0f;
-  --highlight-match: #fff1a8;
-  --highlight-match-active: #ffb340;
-  --highlight-match-ruler: #9a6a00;
-  --highlight-match-active-ruler: #c25e00;
-
-  --env-production: #6e0f0f;
-  --env-production-bg: #fbd5d6;
-  --env-production-text: #6e0f0f;
-  --on-env-production: #ffffff;
-  --env-staging: #8a6700;
-  --env-lab: #17683f;
-  --multi-send: #5229b5;
-  --multi-send-bg: #ece2fd;
-  --multi-send-text: #4a239f;
-
-  --backdrop: rgb(20 24 29 / 0.35);
-  --shadow: 0 16px 40px rgb(20 24 29 / 0.2);
-  --shadow-small: 0 6px 18px rgb(20 24 29 / 0.15);
-
-  color-scheme: light;
 }
 
 * {

@@ -11,6 +11,14 @@ import {
   themeKey,
   type ColorScheme,
 } from "./colorSchemes";
+import {
+  DARK_THEMES,
+  LIGHT_THEMES,
+  TERMINAL_THEMES,
+  type DarkTheme,
+  type LightTheme,
+  type Palette,
+} from "./palettes";
 
 import { doneWithin } from "./hostSaves";
 import type { KeyAction, ResolvedKey } from "./keyBindings";
@@ -25,8 +33,16 @@ export type SideView =
 
 export interface Preferences {
   theme: Theme;
+  /** The theme shown when the app is dark, and the one when it is light. */
+  darkTheme: DarkTheme;
+  lightTheme: LightTheme;
   fontFamily: string;
   fontSize: number;
+  /** The height of a terminal line, in percent of the font's own
+   * (`LINE_HEIGHTS`). */
+  lineHeight: number;
+  /** Whether the terminal's cursor blinks. */
+  cursorBlink: boolean;
   scrollback: number;
   copyOnSelect: boolean;
   rightClickPaste: boolean;
@@ -124,6 +140,7 @@ export interface Preferences {
 
 /** The core's limits (`enodix_core::preferences`), for the form. */
 export const FONT_SIZES = { min: 8, max: 36 } as const;
+export const LINE_HEIGHTS = { min: 100, max: 160 } as const;
 export const MAX_SCROLLBACK = 100_000;
 export const MAX_RUN_KEEP_DAYS = 3650;
 export const PANEL_WIDTHS = {
@@ -145,14 +162,37 @@ export const SUGGESTED_FONTS = [
   "DejaVu Sans Mono",
 ];
 
+/** Where the page keeps the theme it last showed, for `public/theme.js` to
+ * show it again before anything is drawn. */
+const LAST_THEME = "theme";
+
+/** The theme shown last, until the core says which is chosen: a window does
+ * not flash in another one as it opens. */
+function lastTheme(): Pick<Preferences, "theme" | "darkTheme" | "lightTheme"> {
+  let kept: string[] = [];
+  try {
+    kept = (localStorage.getItem(LAST_THEME) ?? "").split(" ");
+  } catch {
+    // Nothing kept.
+  }
+  const [theme, dark, light] = kept;
+  return {
+    theme: theme === "light" || theme === "dark" ? theme : "system",
+    darkTheme: DARK_THEMES.find(({ id }) => id === dark)?.id ?? "graphite",
+    lightTheme: LIGHT_THEMES.find(({ id }) => id === light)?.id ?? "daylight",
+  };
+}
+
 const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
 
 export const preferences = $state({
   /** The core's defaults until it answers (see `loadPreferences`). */
   current: {
-    theme: "system",
+    ...lastTheme(),
     fontFamily: "Cascadia Mono",
     fontSize: 14,
+    lineHeight: 100,
+    cursorBlink: true,
     scrollback: 10_000,
     copyOnSelect: false,
     rightClickPaste: false,
@@ -207,6 +247,25 @@ systemDark.addEventListener(
 export function isDark(): boolean {
   const theme = preferences.current.theme;
   return theme === "system" ? preferences.systemDark : theme === "dark";
+}
+
+/** The theme shown now. */
+export function palette(): Palette {
+  const { darkTheme, lightTheme } = preferences.current;
+  return isDark() ? darkTheme : lightTheme;
+}
+
+/** Gives the whole page the theme shown now (`themes.css`). */
+export function showTheme() {
+  const { theme, darkTheme, lightTheme } = preferences.current;
+  const { dataset } = document.documentElement;
+  dataset.theme = isDark() ? "dark" : "light";
+  dataset.palette = palette();
+  try {
+    localStorage.setItem(LAST_THEME, `${theme} ${darkTheme} ${lightTheme}`);
+  } catch {
+    // Only the first moment of the next start goes by it.
+  }
 }
 
 // Requests go to the core one at a time, in order, so that a zoom never
@@ -350,8 +409,8 @@ export function terminalTheme(dark: boolean): ITheme {
     colorScheme !== "default" && SCHEME_THEMES[colorScheme]
       ? SCHEME_THEMES[colorScheme]
       : dark
-        ? DARK_TERMINAL
-        : LIGHT_TERMINAL;
+        ? TERMINAL_THEMES[preferences.current.darkTheme]
+        : TERMINAL_THEMES[preferences.current.lightTheme];
   const theme: ITheme = { ...base };
   for (const name of COLOR_NAMES) {
     const color = customColors[name];
@@ -364,35 +423,8 @@ export function terminalTheme(dark: boolean): ITheme {
  * highlighter redraws when the scheme or an own colour does). */
 export function paletteKey(): string {
   const { colorScheme, customColors } = preferences.current;
-  return `${colorScheme}|${JSON.stringify(customColors)}`;
+  return `${palette()}|${colorScheme}|${JSON.stringify(customColors)}`;
 }
-
-// xterm.js's own ANSI colours (Tango), written out so that highlight
-// rules naming a palette colour get the same one as the device's own.
-const DARK_TERMINAL: ITheme = {
-  background: "#0b0d10",
-  foreground: "#cfd6de",
-  cursor: "#cfd6de",
-  cursorAccent: "#0b0d10",
-  selectionBackground: "#2d4f78",
-  selectionForeground: "#ffffff",
-  black: "#2e3436",
-  red: "#cc0000",
-  green: "#4e9a06",
-  yellow: "#c4a000",
-  blue: "#3465a4",
-  magenta: "#75507b",
-  cyan: "#06989a",
-  white: "#d3d7cf",
-  brightBlack: "#555753",
-  brightRed: "#ef2929",
-  brightGreen: "#8ae234",
-  brightYellow: "#fce94f",
-  brightBlue: "#729fcf",
-  brightMagenta: "#ad7fa8",
-  brightCyan: "#34e2e2",
-  brightWhite: "#eeeeec",
-};
 
 /**
  * A highlight rule's colour as `#rrggbb`: a palette name (`bright-cyan`)
@@ -404,30 +436,3 @@ export function highlightColor(color: string, dark: boolean): string {
   const value = terminalTheme(dark)[key as keyof ITheme];
   return typeof value === "string" ? value : terminalTheme(dark).foreground!;
 }
-
-// Darker ANSI colours than xterm's, so that yellow, cyan and white stay
-// readable on a light background.
-const LIGHT_TERMINAL: ITheme = {
-  background: "#fbfbfc",
-  foreground: "#1f2328",
-  cursor: "#1f2328",
-  cursorAccent: "#fbfbfc",
-  selectionBackground: "#b6d3ff",
-  selectionForeground: "#1f2328",
-  black: "#1f2328",
-  red: "#c4161c",
-  green: "#1a7f37",
-  yellow: "#8a6100",
-  blue: "#0b5cd6",
-  magenta: "#8f2bb3",
-  cyan: "#0f7b84",
-  white: "#6e7781",
-  brightBlack: "#57606a",
-  brightRed: "#d73a49",
-  brightGreen: "#2da44e",
-  brightYellow: "#a87c00",
-  brightBlue: "#2f74e0",
-  brightMagenta: "#a742c9",
-  brightCyan: "#1b8f99",
-  brightWhite: "#8c959f",
-};

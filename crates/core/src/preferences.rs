@@ -33,6 +33,9 @@ pub const DEFAULT_FONT_FAMILY: &str = "Cascadia Mono";
 pub const DEFAULT_FONT_SIZE: u16 = 14;
 pub const MIN_FONT_SIZE: u16 = 8;
 pub const MAX_FONT_SIZE: u16 = 36;
+/// The height of a terminal line, in percent of the font's own.
+pub const MIN_LINE_HEIGHT: u16 = 100;
+pub const MAX_LINE_HEIGHT: u16 = 160;
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
 /// Lines kept per terminal at most; each terminal holds its own.
 pub const MAX_SCROLLBACK: u32 = 100_000;
@@ -58,12 +61,38 @@ pub enum Theme {
     Dark,
 }
 
+/// The theme the app shows when it is dark. The interface owns the colours
+/// (`src/themes.css`); the core keeps which one the user chose.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DarkTheme {
+    #[default]
+    Graphite,
+    Dusk,
+    Ember,
+    HighContrast,
+    Nord,
+    GruvboxDark,
+    Dracula,
+    SolarizedDark,
+}
+
+/// The theme the app shows when it is light.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LightTheme {
+    #[default]
+    Daylight,
+    Fog,
+    SolarizedLight,
+}
+
 /// The terminal's colour scheme (#24). The interface owns the palettes;
 /// the core keeps which one the user chose.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ColorScheme {
-    /// The app's own light or dark terminal colours, as the theme says.
+    /// The terminal colours of the theme shown.
     #[default]
     Default,
     SolarizedDark,
@@ -268,17 +297,38 @@ pub enum FontZoom {
     Reset,
 }
 
+/// Keys the file has only when there is something to say, and the ones
+/// earlier versions wrote: `save` never carries them over as unknown.
+const NOT_CARRIED_OVER: [&str; 9] = [
+    "own_shells",
+    "custom_colors",
+    "shortcuts",
+    "snippet_keys",
+    "config_git_repositories",
+    "secret_manager_programs",
+    "keymap",
+    "right_panel_width",
+    "right_panel_hidden",
+];
+
 /// What the user chose. Serialised with camelCase names for the interface;
 /// the file uses snake_case (see `save`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preferences {
     pub theme: Theme,
+    /// The theme when the app is dark, and when it is light.
+    pub dark_theme: DarkTheme,
+    pub light_theme: LightTheme,
     /// The terminal's font, such as `Cascadia Mono` (the interface falls
     /// back to a monospace font when it is not installed).
     pub font_family: String,
     /// In CSS pixels, `MIN_FONT_SIZE..=MAX_FONT_SIZE`.
     pub font_size: u16,
+    /// Percent of the font's own line, `MIN_LINE_HEIGHT..=MAX_LINE_HEIGHT`.
+    pub line_height: u16,
+    /// The terminal's cursor blinks.
+    pub cursor_blink: bool,
     /// Lines each terminal keeps above the screen, `0..=MAX_SCROLLBACK`.
     pub scrollback: u32,
     /// Selecting text in a terminal copies it.
@@ -433,8 +483,12 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            dark_theme: DarkTheme::default(),
+            light_theme: LightTheme::default(),
             font_family: DEFAULT_FONT_FAMILY.into(),
             font_size: DEFAULT_FONT_SIZE,
+            line_height: MIN_LINE_HEIGHT,
+            cursor_blink: true,
             scrollback: DEFAULT_SCROLLBACK,
             copy_on_select: false,
             right_click_paste: false,
@@ -493,8 +547,13 @@ impl Preferences {
         let defaults = Self::default();
         Self {
             theme: read(&mapping, "theme").unwrap_or(defaults.theme),
+            dark_theme: read(&mapping, "dark_theme").unwrap_or(defaults.dark_theme),
+            light_theme: read(&mapping, "light_theme").unwrap_or(defaults.light_theme),
             font_family: read(&mapping, "font_family").unwrap_or(defaults.font_family),
             font_size: read_number(&mapping, "font_size", u16::MAX).unwrap_or(defaults.font_size),
+            line_height: read_number(&mapping, "line_height", u16::MAX)
+                .unwrap_or(defaults.line_height),
+            cursor_blink: read(&mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
             scrollback: read_number(&mapping, "scrollback", u32::MAX)
                 .unwrap_or(defaults.scrollback),
             copy_on_select: read(&mapping, "copy_on_select").unwrap_or(defaults.copy_on_select),
@@ -576,7 +635,8 @@ impl Preferences {
     /// Writes the preferences (normalised) to `data_folder`, creating the
     /// folder if needed. The file is replaced whole, never left half written.
     /// An own shell in it that cannot be read (a slip made by hand) is not
-    /// among these preferences, so it is carried over as it is.
+    /// among these preferences, so it is carried over as it is. So is a key
+    /// this version does not know: a newer one wrote it.
     pub fn save(&self, data_folder: &Path) -> io::Result<()> {
         let preferences = self.clone().normalized();
         let mut mapping = Mapping::new();
@@ -587,8 +647,18 @@ impl Preferences {
             "theme",
             serde_norway::to_value(preferences.theme).map_err(io::Error::other)?,
         );
+        put(
+            "dark_theme",
+            serde_norway::to_value(preferences.dark_theme).map_err(io::Error::other)?,
+        );
+        put(
+            "light_theme",
+            serde_norway::to_value(preferences.light_theme).map_err(io::Error::other)?,
+        );
         put("font_family", Value::String(preferences.font_family));
         put("font_size", preferences.font_size.into());
+        put("line_height", preferences.line_height.into());
+        put("cursor_blink", preferences.cursor_blink.into());
         put("scrollback", preferences.scrollback.into());
         put("copy_on_select", preferences.copy_on_select.into());
         put("right_click_paste", preferences.right_click_paste.into());
@@ -628,11 +698,12 @@ impl Preferences {
         put("left_panel_hidden", preferences.left_panel_hidden.into());
         put("button_bar_hidden", preferences.button_bar_hidden.into());
         put("local_shell", Value::String(preferences.local_shell));
+        let file = read_file(data_folder);
         let mut own_shells = Vec::new();
         for shell in preferences.own_shells {
             own_shells.push(serde_norway::to_value(shell).map_err(io::Error::other)?);
         }
-        own_shells.extend(read_own_shells(read_file(data_folder).get("own_shells")).1);
+        own_shells.extend(read_own_shells(file.get("own_shells")).1);
         if !own_shells.is_empty() {
             put("own_shells", Value::Sequence(own_shells));
         }
@@ -696,6 +767,15 @@ impl Preferences {
                 serde_norway::to_value(preferences.keymap).map_err(io::Error::other)?,
             );
         }
+        for (key, value) in file {
+            let known = mapping.contains_key(&key)
+                || key
+                    .as_str()
+                    .is_none_or(|key| NOT_CARRIED_OVER.contains(&key));
+            if !known {
+                mapping.insert(key, value);
+            }
+        }
         let text = serde_norway::to_string(&mapping).map_err(io::Error::other)?;
         crate::private::make_folders(data_folder)?;
         let temporary = data_folder.join(format!("{FILE_NAME}.tmp"));
@@ -735,6 +815,7 @@ impl Preferences {
     /// default).
     pub fn normalized(mut self) -> Self {
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        self.line_height = self.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
         self.scrollback = self.scrollback.min(MAX_SCROLLBACK);
         self.vault_lock_minutes = self
             .vault_lock_minutes

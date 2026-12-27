@@ -588,14 +588,14 @@ export function fail(message) {
 /**
  * Text on screen that does not stand out enough from what is behind it
  * (#79): WCAG AA, 4.5:1, or 3:1 for large text (24 px, or 18.66 px bold),
- * in the theme shown and then in the other one (the theme attribute is
- * swapped and put back at once, transitions off). Judged: every element
+ * in each of the themes given (the page's theme attributes are changed and
+ * put back at once, transitions off). Judged: every element
  * holding visible text and every filled field; not judged: terminals
  * (their colours are the device's), disabled controls (exempt in WCAG),
  * text over an image or gradient. The background is the element's own
  * and its ancestors' composited; opacity along the way dims the text.
  */
-export const CONTRAST_PROBE = `(() => {
+export const CONTRAST_PROBE = `((themes) => {
   const parse = (c) => {
     let m = /^rgba?\\(([^)]+)\\)$/.exec(c);
     if (m) {
@@ -715,28 +715,55 @@ export const CONTRAST_PROBE = `(() => {
   const calm = document.createElement("style");
   calm.textContent = "*, *::before, *::after { transition: none !important; animation: none !important; }";
   document.head.append(calm);
-  const root = document.documentElement;
-  const theme = root.dataset.theme === "light" ? "light" : "dark";
-  const other = theme === "light" ? "dark" : "light";
+  const { dataset } = document.documentElement;
+  const { theme, palette } = dataset;
   const result = {};
   try {
-    result[theme] = judge();
-    root.dataset.theme = other;
-    result[other] = judge();
+    for (const [scheme, each] of themes) {
+      dataset.theme = scheme;
+      dataset.palette = each;
+      result[each] = judge();
+    }
   } finally {
-    root.dataset.theme = theme;
+    dataset.theme = theme;
+    if (palette === undefined) delete dataset.palette;
+    else dataset.palette = palette;
     calm.remove();
   }
   return result;
-})()`;
+})`;
+
+/** The two themes the app starts with, and all of them
+ * (`src/lib/palettes.ts`). */
+const DEFAULT_THEMES = [
+  ["dark", "graphite"],
+  ["light", "daylight"],
+];
+const EVERY_THEME = [
+  ...DEFAULT_THEMES,
+  ["dark", "dusk"],
+  ["dark", "ember"],
+  ["dark", "high-contrast"],
+  ["dark", "nord"],
+  ["dark", "gruvbox-dark"],
+  ["dark", "dracula"],
+  ["dark", "solarized-dark"],
+  ["light", "fog"],
+  ["light", "solarized-light"],
+];
 
 /** Contrast failures found so far, by theme and element, with where. */
 export const contrastFailures = new Map();
 
-/** Checks the contrast of what is on screen now in both themes (#79);
- * failures are kept and reported together at the end of the run. */
-export async function checkContrast(evaluate, where) {
-  const found = await evaluate(CONTRAST_PROBE);
+/** Checks the contrast of what is on screen now in the two default themes
+ * (#79), or in every one; failures are kept and reported together at the end of the run. */
+export async function checkContrast(
+  evaluate,
+  where,
+  { everyTheme = false } = {},
+) {
+  const themes = everyTheme ? EVERY_THEME : DEFAULT_THEMES;
+  const found = await evaluate(`${CONTRAST_PROBE}(${JSON.stringify(themes)})`);
   for (const [theme, failures] of Object.entries(found ?? {})) {
     for (const failure of failures) {
       const key = `${theme}: ${failure}`;

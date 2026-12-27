@@ -178,6 +178,7 @@
   import {
     fontStack,
     isDark,
+    palette,
     preferences,
     preferencesSaved,
     terminalTheme,
@@ -1833,9 +1834,10 @@
   onMount(() => {
     const chosen = untrack(() => preferences.current);
     const terminal = new Terminal({
-      cursorBlink: true,
+      cursorBlink: chosen.cursorBlink,
       fontFamily: fontStack(chosen.fontFamily),
       fontSize: chosen.fontSize,
+      lineHeight: chosen.lineHeight / 100,
       scrollback: chosen.scrollback,
       theme: terminalTheme(untrack(isDark)),
       // For the search addon's match highlighting and count (decorations).
@@ -1907,10 +1909,15 @@
       const fontFamily = fontStack(chosen.fontFamily);
       const resized =
         options.fontFamily !== fontFamily ||
-        options.fontSize !== chosen.fontSize;
+        options.fontSize !== chosen.fontSize ||
+        options.lineHeight !== chosen.lineHeight / 100;
       if (options.fontFamily !== fontFamily) options.fontFamily = fontFamily;
       if (options.fontSize !== chosen.fontSize)
         options.fontSize = chosen.fontSize;
+      if (options.lineHeight !== chosen.lineHeight / 100)
+        options.lineHeight = chosen.lineHeight / 100;
+      if (options.cursorBlink !== chosen.cursorBlink)
+        options.cursorBlink = chosen.cursorBlink;
       if (options.scrollback !== chosen.scrollback)
         options.scrollback = chosen.scrollback;
       options.theme = terminalTheme(dark);
@@ -1929,7 +1936,7 @@
         results = null;
         return;
       }
-      // The colours are the theme's --highlight-* tokens (app.css), read
+      // The colours are the theme's --highlight-* tokens (themes.css), read
       // now: the window sets the theme on the root before this runs again.
       const style = getComputedStyle(document.documentElement);
       const token = (name: string) =>
@@ -2969,7 +2976,7 @@
   $effect(() => {
     void caseSensitive;
     void regex;
-    void isDark();
+    void palette();
     // After the window's own effect has set the root's theme (the colours
     // are read from it), so on the next frame.
     const frame = requestAnimationFrame(() => {

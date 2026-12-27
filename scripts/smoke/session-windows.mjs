@@ -1264,7 +1264,7 @@ export async function safetyInSessionWindows({
     !marks.label ||
     marks.badge !== "production" ||
     marks.border !== "3px" ||
-    !/^rgb\((229, 72, 77|110, 15, 15)\)$/.test(marks.borderColor)
+    !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.borderColor)
   )
     fail(`prod-r1 lost its production marks in its window: ${json(marks)}`);
   step(`prod-r1 kept its red edge, PROD mark and badge in ${label}`);

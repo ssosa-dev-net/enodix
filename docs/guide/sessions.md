@@ -580,13 +580,23 @@ connection, so it reconnects by itself; one the device closes does not.
   press Ctrl+Shift+Q again, click, switch tab or window, open a dialog or the
   session closes. Escape does not cancel it, because Escape may be the key
   you want to send.
-- **Colour scheme**: Preferences offers Solarized Dark and Light, Dracula,
-  Nord and Gruvbox Dark besides the app's own colours (which follow its
-  light or dark theme). **Own colours** sets the background, text, cursor,
-  selection and any of the 16 palette colours over the scheme's; **Reset**
-  puts one back. Highlight rules that name a palette colour (such as
-  `bright-cyan`) follow the scheme and your own colours; rules with a
-  `#rrggbb` colour keep it.
+- **Theme**: a theme colours the whole window, terminals included.
+  **Theme** in Preferences says when the app is dark or light: as the
+  system is (the default), or always one of the two. **When dark** and
+  **When light** say which theme that is. Dark: Graphite, Dusk (mid grey,
+  for a bright room), Ember (warm, with little blue), High contrast, Nord,
+  Gruvbox Dark, Dracula and Solarized Dark. Light: Daylight, Fog (light
+  grey, for eyes that tire of white) and Solarized Light. Which one is
+  easier on the eyes depends on you and on the light in the room.
+- **Terminal colours**: the terminal has the theme's colours unless you
+  choose Solarized Dark or Light, Dracula, Nord or Gruvbox Dark for it alone.
+  **Own colours** sets the background, text, cursor, selection and any of
+  the 16 palette colours over those; **Reset** puts one back. Highlight
+  rules that name a palette colour (such as `bright-cyan`) follow the
+  terminal's colours; rules with a `#rrggbb` colour keep it.
+- **Line height** puts more room between the terminal's lines, up to 160 %:
+  easier to follow, with fewer lines on the screen. **Cursor** turns its
+  blinking off.
 
 ![Preferences with the Nord colour scheme and the key bindings open, beside a local shell](../images/preferences.png)
 

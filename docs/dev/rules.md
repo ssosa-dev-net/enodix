@@ -20,7 +20,7 @@ How to build, test and send a change is in
 - **The app's name is set in one place**, `productName` in
   `src-tauri/tauri.conf.json`. New code asks for it (the shell's `app_name`)
   and does not write it out.
-- **Styles use the design tokens** of `src/app.css`: no raw colours or
+- **Styles use the design tokens** of `src/app.css` and the colours of `src/themes.css`: no raw colours or
   spacing made up for one component.
 - **New calls from the interface to the shell go in helpers** in `src/lib/*.ts`, not
   from a component directly.

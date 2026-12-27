@@ -257,7 +257,7 @@
   }
 
   .warning {
-    color: var(--env-production);
+    color: var(--env-production-text);
     font-weight: var(--weight-semibold);
     font-size: var(--text-sm);
   }
@@ -295,7 +295,7 @@
   }
 
   .members li[data-environment="production"] .environment {
-    color: var(--env-production);
+    color: var(--env-production-text);
     font-weight: var(--weight-semibold);
   }
 

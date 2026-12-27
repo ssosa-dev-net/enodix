@@ -4,6 +4,7 @@
     changePreferences,
     configGitRepositoryOf,
     FONT_SIZES,
+    LINE_HEIGHTS,
     MAX_SCROLLBACK,
     preferences,
     reservedKeys,
@@ -20,6 +21,12 @@
     themeKey,
     type ColorName,
   } from "./colorSchemes";
+  import {
+    DARK_THEMES,
+    LIGHT_THEMES,
+    type DarkTheme,
+    type LightTheme,
+  } from "./palettes";
   import {
     actionFor,
     activeKeys,
@@ -269,7 +276,39 @@
         <option value="dark">Dark</option>
       </select>
 
-      <label for="preference-color-scheme">Colour scheme</label>
+      <label for="preference-dark-theme">When dark</label>
+      <select
+        id="preference-dark-theme"
+        name="preference-dark-theme"
+        value={current.darkTheme}
+        title="The colours of the whole window, terminals included, when it is dark"
+        onchange={(event) =>
+          changePreferences({
+            darkTheme: event.currentTarget.value as DarkTheme,
+          })}
+      >
+        {#each DARK_THEMES as each (each.id)}
+          <option value={each.id}>{each.name}</option>
+        {/each}
+      </select>
+
+      <label for="preference-light-theme">When light</label>
+      <select
+        id="preference-light-theme"
+        name="preference-light-theme"
+        value={current.lightTheme}
+        title="The colours of the whole window, terminals included, when it is light"
+        onchange={(event) =>
+          changePreferences({
+            lightTheme: event.currentTarget.value as LightTheme,
+          })}
+      >
+        {#each LIGHT_THEMES as each (each.id)}
+          <option value={each.id}>{each.name}</option>
+        {/each}
+      </select>
+
+      <label for="preference-color-scheme">Terminal colours</label>
       <select
         id="preference-color-scheme"
         name="preference-color-scheme"
@@ -620,6 +659,36 @@
           else event.currentTarget.value = String(current.fontSize);
         }}
       />
+
+      <label for="preference-line-height">Line height (%)</label>
+      <input
+        id="preference-line-height"
+        name="preference-line-height"
+        type="number"
+        min={LINE_HEIGHTS.min}
+        max={LINE_HEIGHTS.max}
+        step="5"
+        value={current.lineHeight}
+        title="More room between the terminal's lines: easier to follow, fewer on the screen"
+        onchange={(event) => {
+          const height = wholeNumber(event.currentTarget);
+          if (height !== null) void changePreferences({ lineHeight: height });
+          else event.currentTarget.value = String(current.lineHeight);
+        }}
+      />
+
+      <label for="preference-cursor-blink">Cursor</label>
+      <label class="check">
+        <input
+          id="preference-cursor-blink"
+          name="preference-cursor-blink"
+          type="checkbox"
+          checked={current.cursorBlink}
+          onchange={(event) =>
+            changePreferences({ cursorBlink: event.currentTarget.checked })}
+        />
+        Blinks
+      </label>
 
       <label for="preference-scrollback">Scrollback lines</label>
       <input
