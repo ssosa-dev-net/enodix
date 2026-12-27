@@ -195,7 +195,7 @@ const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
 /// Sent when a session starts or stops forwarding X11 (#687).
 const X11_CHANGED_EVENT: &str = "x11-changed";
 /// Told to every window when the core changed a profile on its own, as a
-/// session saving a key's passphrase in it (#121): the Credentials view
+/// session saving a key's passphrase in it (#121): the Logins view
 /// asks for the profiles again.
 const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
 /// The vault was locked or unlocked (#96), or another copy of the app turned
@@ -1864,7 +1864,7 @@ struct ProfilesView {
     /// (#176).
     needs_vault: bool,
     /// Why there is no keychain (on Linux, no Secret Service in this
-    /// session, #97), said plainly in the Credentials view; `None` when
+    /// session, #97), said plainly in the Logins view; `None` when
     /// there is one.
     no_keychain: Option<String>,
 }
@@ -2386,7 +2386,7 @@ fn app_quit(app: AppHandle) {
 #[tauri::command]
 async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
     off_main(app, |shell| {
-        // The Credentials view is opening: a keychain not found earlier is
+        // The Logins view is opening: a keychain not found earlier is
         // looked for again (#356), here, before `with_profiles` holds the
         // workspace.
         KeychainStore::look_again();
@@ -7272,7 +7272,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         .save_key_passphrase(owner, key_file, passphrase)
                         .map_err(|error| error.to_string())?;
                 }
-                // The Credentials view shows whether a passphrase is stored.
+                // The Logins view shows whether a passphrase is stored.
                 let _ = saving.emit(PROFILES_CHANGED_EVENT, ());
                 Ok(())
             });
@@ -7502,7 +7502,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)
-                .min_inner_size(480.0, 320.0)
+                .min_inner_size(pages::MAIN_WINDOW_MIN_SIZE.0, pages::MAIN_WINDOW_MIN_SIZE.1)
                 .theme(theme)
                 // The app draws its own frame (#80): its top bar drags the
                 // window and holds the window's buttons. The shadow keeps
@@ -7532,6 +7532,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // changed unseen meanwhile (#543).
             if matches!(event, tauri::WindowEvent::Focused(true)) {
                 window.state::<Shell>().look_for_changes();
+            }
+            // With the theme on "same as the system": what the page does not
+            // cover follows it too.
+            if let tauri::WindowEvent::ThemeChanged(_) = event {
+                let chosen = window
+                    .state::<preferences::UserPreferences>()
+                    .lock()
+                    .clone();
+                for webview in window.webviews() {
+                    pages::show_ground(&webview, &chosen);
+                }
             }
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;

@@ -1,7 +1,7 @@
 // The host editor's proxy settings (#127): the proxy a host inherits is
 // shown with where it comes from; one the host sets is checked before it is
 // saved (a login written in it, an https:// proxy, no port), and saved as
-// typed; the proxy login names a secret, offered from the Credentials
+// typed; the proxy login names a secret, offered from the Logins
 // view's secrets. A proxy put in front of a saved login, or a proxy login
 // going to another proxy, is said as the core says it (#93).
 

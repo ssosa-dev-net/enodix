@@ -501,7 +501,7 @@ impl Reconnection {
                                 None => format!(
                                     "The credential profile {} is not set up on this computer: \
                                      type the username and password asked for, or set the \
-                                     profile up in the Credentials view.",
+                                     profile up in the Logins view.",
                                     named.value
                                 ),
                             },

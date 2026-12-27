@@ -103,7 +103,6 @@
   } from "./lib/inventory.svelte";
   import {
     fontStack,
-    showInterfaceSize,
     showTheme,
     loadPreferences,
     preferences,
@@ -254,7 +253,6 @@
 
   $effect(() => {
     showTheme();
-    showInterfaceSize();
     document.documentElement.style.setProperty(
       "--font-mono",
       fontStack(preferences.current.fontFamily),

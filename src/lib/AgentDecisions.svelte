@@ -3,7 +3,7 @@
   // (#95): each handed its program a key that answers it with no question,
   // in its workspace, until taken back, the app closes, or its time is up.
   // **Take back** makes that key worth nothing: the program is asked again.
-  // In the Credentials view.
+  // In the Logins view.
   import { onMount } from "svelte";
   import {
     agentDecisions,

@@ -1338,7 +1338,7 @@ export async function jobs({
       if (result.state !== "done") fail(`the backup failed: ${json(result)}`);
       return result;
     };
-    // The Config backups side view (#70): what each backed-up host's last
+    // The Backups side view (#70): what each backed-up host's last
     // backup did; the Hosts view and the host's details come back after.
     const backupsView = "[data-side-view=backups] [data-backups-view]";
     const backupsEntry = async (expected) => {

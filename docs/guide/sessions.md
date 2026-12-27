@@ -156,7 +156,7 @@ the mark the next time it saves the file.
 What happens at connect depends on the host:
 
 - **A host with a credential profile** connects at once with it. Profiles
-  live in the Credentials view; the host's **Credential profile** setting
+  live in the Logins view; the host's **Credential profile** setting
   names one. If the profile is not set up on this computer yet, the pane
   asks for it and saves it for next time.
 - **A host without one** asks for a username and password at each
@@ -510,7 +510,7 @@ connection, so it reconnects by itself; one the device closes does not.
   bound: Settings says why. A key bound to a snippet sends it once per
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.
-- **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
+- **Keymap**: in the same section, the **Keymap** maps any key to what you
   choose: **text** sent to the session (typed, or pasted when it holds a line
   break: see below), a **snippet**, **Break** (as **Send break**, see
   [Break](#break); where there is none the terminal says so), or one of the app's actions (a
@@ -581,7 +581,7 @@ connection, so it reconnects by itself; one the device closes does not.
     keys the app keeps, stay theirs: the mapping is kept, marked **Not in
     force** with the reason, and works once the clash is gone. Nothing you
     entered is dropped.
-- **Send the next key as it is**: Ctrl+Shift+Q (movable under **Key bindings**
+- **Send the next key as it is**: Ctrl+Shift+Q (movable in Settings, **Keys**
   like the other shortcuts, or give it a mapping) makes the next key go to the
   session as the terminal sends it: Ctrl+V is then 0x16 (`^V`), not a paste,
   and Ctrl+C is 0x03 even with text selected. The terminal says "The next key
@@ -1562,7 +1562,7 @@ through it only behind a jump host (the app connects the jump hosts);
 without one it is refused.
 
 A proxy that wants a login gets it from a named secret: store
-`username:password` as a secret in the Credentials view's **Secrets**, tick
+`username:password` as a secret in the Logins view's **Secrets**, tick
 **A proxy login** as you add it (or the **Proxy** box beside an existing
 one), and name it in the host's **Proxy login** setting. A secret not
 marked so is never sent to a proxy, so a workspace cannot have a token you

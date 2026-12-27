@@ -131,7 +131,7 @@
   <p class="hint">
     Not in this list: your own forwards (in the host's settings), trusted host
     keys and certificates, the folders a workspace may use stored logins from,
-    and the secrets marked as proxy logins (in Credentials).
+    and the secrets marked as proxy logins (in Logins).
   </p>
 
   {#each list?.unreadable ?? [] as bad (bad.file)}

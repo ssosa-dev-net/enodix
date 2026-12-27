@@ -1,6 +1,6 @@
 <script lang="ts">
   // The folder a job runs on, chosen beside the button that starts it (the
-  // Jobs and the Config backups views); "" is the whole workspace.
+  // Jobs and the Backups views); "" is the whole workspace.
   import type { Folder } from "./workspace";
 
   interface Props {

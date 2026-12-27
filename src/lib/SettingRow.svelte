@@ -8,13 +8,15 @@
     label: string;
     /** The id of its control; without one, the name labels no field. */
     for?: string;
+    /** More words the search finds it by. */
+    words?: string;
     children: Snippet;
   }
 
-  let { label, for: field, children }: Props = $props();
+  let { label, for: field, words, children }: Props = $props();
 </script>
 
-<div class="setting" data-setting>
+<div class="setting" data-setting data-words={words}>
   {#if field}
     <label class="name" for={field}>{label}</label>
   {:else}

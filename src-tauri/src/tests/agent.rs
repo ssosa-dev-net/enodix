@@ -1,7 +1,7 @@
 //! The credential agent as the app runs it (#95): a program outside every
 //! job is answered only for the open workspace, and only once the user has
 //! said yes in the main window; every request is listed for the
-//! Credentials view.
+//! Logins view.
 
 use std::fs;
 use std::time::{Duration, Instant};

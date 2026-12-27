@@ -304,7 +304,7 @@ async fn a_failure_says_what_to_check_next() {
             ),
             Some(
                 "Check the username and password (or key). For a host with a credential \
-                 profile, change them in the Credentials view, then reconnect."
+                 profile, change them in the Logins view, then reconnect."
                     .into()
             ),
             Some(

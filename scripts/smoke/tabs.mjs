@@ -2230,7 +2230,7 @@ export async function multiSend({
       ),
     );
     if (notice !== calledOff)
-      fail(`beside the Credentials view the window says ${json(notice)}`);
+      fail(`beside the Logins view the window says ${json(notice)}`);
     await screenshot("edit-error-notice");
     await clickOn('[data-edit-error] [aria-label="Dismiss"]');
     await until("the notice dismissed", () =>

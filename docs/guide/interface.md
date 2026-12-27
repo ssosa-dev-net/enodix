@@ -23,20 +23,20 @@ it, and the terminals in tabs and split panes.
   menu on hovering Maximize is not offered (a drawn button cannot have
   it); Win+Z and Win+arrow keys still snap.
 - **Activity rail** (left edge): icons for the side views Hosts, Snippets,
-  Jobs, Config backups and Credentials, with Settings (the gear) at the
+  Jobs, Backups and Logins, with Settings (the gear) at the
   foot. Their names stand under them; **Left rail** in Settings turns the
   names off, for a narrower rail. Clicking the open view's icon folds the side view away; any icon
   while folded opens its view. The Hosts icon is marked while workspace
   files have problems and the view is not shown; the Jobs icon counts
-  running jobs; Credentials is marked while profiles are missing. The
-  Credentials view also lists, under **Asked by programs**, what scripts
+  running jobs; Logins is marked while profiles are missing. The
+  Logins view also lists, under **Asked by programs**, what scripts
   and other programs asked the app for lately.
 - **Credential question** (top right): a program that is not a job of
   the app asks for a login or a secret of the open workspace. It names the
   program's file and process, the program the system says started it, and
   what it asks for; **Allow** (a key for its later requests, until taken
   back, the app closes or 8 hours pass) or **Refuse**. Nothing is given
-  before the answer. The Credentials view lists the yeses that still hold,
+  before the answer. The Logins view lists the yeses that still hold,
   each with **Take back**.
 - **Credential request notice** (bottom right): a program that is not a
   job of the app asked for a login or a secret, or showed a job's token to
@@ -590,7 +590,7 @@ it, and the terminals in tabs and split panes.
   check next, in the bar under the terminal (or the card for a login with
   the SSH agent or a security key):
   the address for a name that does not resolve, the Port setting for a
-  refused port, the username and password (and the Credentials view) for a
+  refused port, the username and password (and the Logins view) for a
   refused login, the agent for an agent login; a jump host's failure
   says it is the jump host's, and a proxy's names the proxy. A device that stops answering is named
   with the step it stopped at: no TCP connection to the address
@@ -605,7 +605,7 @@ it, and the terminals in tabs and split panes.
   Reconnect; the same in a split pane and in a session window) connects
   a workspace host as it is now: its address, port, protocol, jump
   host, timeouts and logging, and its credential profile as the
-  Credentials view has it. A login typed for the session is used again,
+  Logins view has it. A login typed for the session is used again,
   unless the host has a profile now that it did not have then;
   a host whose profile is gone or not set up asks for the username and
   password. A grey line under `--- reconnecting ---` says when the login
@@ -617,13 +617,13 @@ it, and the terminals in tabs and split panes.
 - **First hosts and logins**: the New host form refuses an
   address with a port after it (`10.0.0.1:2222`) saying to set the
   Port in the host's details. The Credential profile setting says what
-  it takes (a profile of the Credentials view, or a new name set up at
+  it takes (a profile of the Logins view, or a new name set up at
   the first connection), and the Jump host setting that a host is named
   by its id; a jump host named by its host name says which id to use.
   The first password saved in a profile asks where logins should be kept,
   in the keychain or the vault ([credentials.md](credentials.md#where-they-are-kept)).
   A login asked at each connection says how to keep it, the
-  Credentials view how a host uses a profile, and the CSV and Nornir
+  Logins view how a host uses a profile, and the CSV and Nornir
   reports, after creating hosts, how to connect and give them a
   profile.
 
@@ -632,7 +632,7 @@ it, and the terminals in tabs and split panes.
 | Keys                                  | What                                |
 | ------------------------------------- | ----------------------------------- |
 | Ctrl+K                                | Palette (in a session window too)   |
-| Ctrl+Shift+H / S / J / G / L          | Hosts / Snippets / Jobs / Config backups / Credentials (again: fold) |
+| Ctrl+Shift+H / S / J / G / L          | Hosts / Snippets / Jobs / Backups / Logins (again: fold) |
 | Ctrl+Shift+B                          | Fold or unfold the side view        |
 | Ctrl+Shift+D                          | Open or close the details sheet     |
 | Ctrl+Shift+E                          | Edit the selected host in a tab     |

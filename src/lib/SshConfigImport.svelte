@@ -223,6 +223,15 @@
   }
 </script>
 
+{#snippet dismiss()}
+  <button
+    type="button"
+    data-ssh-config="cancel"
+    disabled={busy}
+    onclick={onclose}>Cancel</button
+  >
+{/snippet}
+
 <div class="import" data-view="ssh-config-import" data-step={step}>
   <div class="inner">
     <h2>Import hosts from an SSH config file</h2>
@@ -269,6 +278,7 @@
           algorithms turn legacy crypto on, and forwards and keepalives are kept.
         </p>
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -332,7 +342,7 @@
               data-proposed-profile={proposed.username}
               data-problem={proposed.problem ? "" : undefined}
               title={proposed.login === null
-                ? "How it logs in is set up in Credentials"
+                ? "How it logs in is set up in Logins"
                 : `Logs in with ${how(proposed.login)}`}
             >
               <span class="user">{proposed.username}</span>
@@ -436,6 +446,7 @@
         </table>
       </div>
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "file")}>Back</button>
         <button
           type="button"
@@ -524,16 +535,6 @@
 
     {#if error}
       <p class="error" role="alert" data-ssh-config-error>{error}</p>
-    {/if}
-    {#if step !== "report"}
-      <footer>
-        <button
-          type="button"
-          data-ssh-config="cancel"
-          disabled={busy}
-          onclick={onclose}>Cancel</button
-        >
-      </footer>
     {/if}
   </div>
 </div>
@@ -689,8 +690,7 @@
     padding: 0 var(--space-2);
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);

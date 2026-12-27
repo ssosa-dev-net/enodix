@@ -43,7 +43,7 @@ export interface ProfilesView {
   needs_vault: boolean;
   /**
    * Why there is no keychain (on Linux, no Secret Service in this session),
-   * said in the Credentials view; null when there is one.
+   * said in the Logins view; null when there is one.
    */
   no_keychain: string | null;
 }

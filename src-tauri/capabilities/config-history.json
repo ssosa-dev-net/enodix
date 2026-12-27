@@ -9,7 +9,6 @@
     "core:event:allow-unlisten",
     "core:window:default",
     "dialog:allow-open",
-    "core:webview:allow-set-webview-zoom",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

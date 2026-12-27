@@ -745,7 +745,7 @@ pub(crate) fn refuse_while_the_app_runs() -> Result<(), Failure> {
         .map_err(|error| Failure::Error(error.to_string()))?;
     if agent.is_some() {
         return Err(Failure::Error(format!(
-            "{PRODUCT} is running on this computer: give this approval there (the card of the logins that wait for a yes, or the Credentials view), or close it first; nothing was changed"
+            "{PRODUCT} is running on this computer: give this approval there (the card of the logins that wait for a yes, or the Logins view), or close it first; nothing was changed"
         )));
     }
     Ok(())

@@ -11,15 +11,13 @@
   export const SIDE_VIEWS: {
     view: SideView;
     name: string;
-    /** Under the icon, where the name is too long. */
-    short?: string;
     key: string;
   }[] = [
     { view: "hosts", name: "Hosts", key: "H" },
     { view: "snippets", name: "Snippets", key: "S" },
     { view: "jobs", name: "Jobs", key: "J" },
-    { view: "backups", name: "Config backups", short: "Backups", key: "G" },
-    { view: "credentials", name: "Credentials", short: "Logins", key: "L" },
+    { view: "backups", name: "Backups", key: "G" },
+    { view: "credentials", name: "Logins", key: "L" },
   ];
 
   /** Each side view's icon (the rail's, and the palette's). */
@@ -122,14 +120,14 @@
       data-problems={each.view === "hosts" && marked ? problems : undefined}
       data-jobs-running={each.view === "jobs" ? running : undefined}
       aria-pressed={each.view === view && !folded}
-      aria-label={each.short ? `${each.short}: ${each.name}` : each.name}
+      aria-label={each.name}
       title={title(each)}
       onmousedown={keepKeys}
       onclick={() => onselect(each.view)}
     >
       <Icon size={20} aria-hidden="true" />
       {#if names}
-        <span class="label" aria-hidden="true">{each.short ?? each.name}</span>
+        <span class="label" aria-hidden="true">{each.name}</span>
       {/if}
       {#if marked}
         <span class="mark {marked}" aria-hidden="true"></span>

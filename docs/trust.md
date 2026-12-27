@@ -183,8 +183,8 @@ The app starts looking for the Secret Service at start, beside the window
 (which never waits for it), and waits at most 5 seconds for an answer the
 first time credentials are needed. If none answers (a headless or SSH session, WSL,
 a desktop without a keyring) or it has no default keyring to write to, the
-app has no keychain for now: the Credentials view says so and why, and the
-vault is the only store. It looks again when you open the Credentials view,
+app has no keychain for now: the Logins view says so and why, and the
+vault is the only store. It looks again when you open the Logins view,
 and when credentials are next needed (at most every 30 seconds), so a
 keyring that starts after the app is used without a restart. `enodix-cli` looks for it the same way, so
 run over SSH it may find no keychain where the app, on the desktop, has
@@ -195,7 +195,7 @@ the default keyring is locked, every read and write of a profile or a
 secret is refused with "the keyring is locked: unlock it in your desktop":
 unlock it there (Seahorse, or log in again) and try again. Nothing is
 written meanwhile. Every call to the Secret Service is bounded (15 seconds
-at most), and the Credentials view makes them away from the window, so a
+at most), and the Logins view makes them away from the window, so a
 Secret Service that hangs never freezes it.
 
 `enodix-cli clear-keychain --yes` removes every entry named `<identifier>:*`
@@ -463,7 +463,7 @@ a share that does not answer.
   next connection fails, saying the vault was locked.
 - **Copies wiped as they are let go:** every copy of a profile, a
   secret or a login the app makes in memory (each lookup's, the
-  Credentials view's list, a session's target, a jump host's) is
+  Logins view's list, a session's target, a jump host's) is
   overwritten when it is dropped, not only let go; a lookup that needs
   only a profile's name, username or key file copies no password (with
   the keychain the entry is read whole, and that copy is wiped). A telnet
@@ -892,7 +892,7 @@ The app, not the script, decides what the agent gives out:
   program a random approval, and whoever shows it later is answered with
   no question, for what a yes gives and no more: the workspace the yes was
   given in, while it is open. It holds until you take it back
-  (**Take back** in the Credentials view), the app closes, or 8 hours
+  (**Take back** in the Logins view), the app closes, or 8 hours
   pass. The Python package keeps it in its own memory for as long as your
   script runs, and gives it to each `enodix-cli` it starts on that
   program's standard input: never in the environment, an argument or a
@@ -912,7 +912,7 @@ The app, not the script, decides what the agent gives out:
   at once (the rest are refused at once), and only a click answers one: no
   key does, and nothing on it has the focus.
 - Each request from outside a job is also shown in a notice, naming the
-  program and what it got, and the Credentials view lists under **Asked
+  program and what it got, and the Logins view lists under **Asked
   by programs** what was asked lately. What was handed out stays listed
   however many requests that got nothing follow (they are kept apart, the
   same one counted once, and a connection that keeps getting nothing is
@@ -1023,7 +1023,7 @@ A script the app runs as a job can ask to drive sessions you have open
 
 Each grant and each text a script sends is noted in the session log and in
 the activity record (the text there as a keyed digest, like the other
-entries). The Credentials view lists under **Asked by programs** each session
+entries). The Logins view lists under **Asked by programs** each session
 you let a script into: the program, the job, the session's host, and whether
 the script has read or typed there. It is one entry for each session and run,
 not one for each text. A refused request is listed with its reason. The list
@@ -1194,7 +1194,7 @@ is only for the proxy.
 A workspace's writer chooses the proxy and names the secret, so:
 
 - **Only a secret you marked as a proxy login is ever sent to a proxy.**
-  You mark it in the Credentials view's **Secrets** (when adding it, or
+  You mark it in the Logins view's **Secrets** (when adding it, or
   with its **Proxy** box). Any other secret (a NetBox token, an API key
   kept for scripts) named in `proxy_login` is refused before anything
   connects, with the reason, even when its value reads as
@@ -2253,7 +2253,7 @@ workspace asked for, or has its own place: your own forwards (the host's
 settings), trusted host keys and certificates (`known_hosts`,
 `known_certificates`), the folders a workspace may use its stored logins
 from and the secrets marked as proxy logins (`login-places.json`; the marks
-are in the Credentials view), and what you grant a script, which ends with
+are in the Logins view), and what you grant a script, which ends with
 its run and is written nowhere. The approved folders cannot be taken back in
 the app: with none left, the next folder to open the workspace would be
 taken as its first and use the logins without asking.

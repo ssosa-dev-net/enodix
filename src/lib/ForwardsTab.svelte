@@ -326,7 +326,7 @@
   <header>
     <h2>Port forwards of {name}</h2>
     {#if production}
-      <span class="production" data-forwards-production>PROD</span>
+      <span class="production" data-forwards-production>Production</span>
     {/if}
     <span class="status" role="status" data-forwards-status>
       {#if phase.kind === "connecting" && listening > 0}

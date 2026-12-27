@@ -52,7 +52,7 @@ for the whole file format.
 
 ## 3. Set up a credential profile
 
-Open the Credentials view (Ctrl+Shift+L) and click **New credential
+Open the Logins view (Ctrl+Shift+L) and click **New credential
 profile**. Give it a **Profile name** (`core-login`), a **Username**, and
 choose **Password**, **Private key** or **SSH agent** under **Log in with**.
 Click **Save**.

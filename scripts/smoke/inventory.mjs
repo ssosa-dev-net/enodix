@@ -2253,7 +2253,7 @@ export async function editInventory({
     await until(`the platforms tab (from the ${from})`, platformsShown);
   };
   const closePlatforms = async () => {
-    await clickOn(`${platformsDialog} [data-platform-action=close]`);
+    await closeTabOf(evaluate, platformsDialog);
     await until(
       "the platforms tab closed",
       async () =>

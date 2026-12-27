@@ -95,8 +95,8 @@
         A yes hands it a key that answers its later requests with no question: a
         script that uses the enodix Python package keeps it while it runs,
         <code>enodix-cli</code> run by hand asks each time. The key holds in
-        this workspace until you take it back (Credentials), the app closes, or
-        8 hours pass. Allow it only if you started it yourself, for example
+        this workspace until you take it back (Logins), the app closes, or 8
+        hours pass. Allow it only if you started it yourself, for example
         <code>enodix-cli</code> or a Nornir script in a terminal. It never gets another
         workspace's logins.
       </p>

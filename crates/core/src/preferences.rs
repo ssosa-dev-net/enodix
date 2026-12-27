@@ -197,8 +197,8 @@ pub const RESERVED_KEYS: &[(&str, &str)] = &[
     ("Ctrl+Shift+H", "shows the Hosts view"),
     ("Ctrl+Shift+S", "shows the Snippets view"),
     ("Ctrl+Shift+J", "shows the Jobs view"),
-    ("Ctrl+Shift+G", "shows the Config backups view"),
-    ("Ctrl+Shift+L", "shows the Credentials view"),
+    ("Ctrl+Shift+G", "shows the Backups view"),
+    ("Ctrl+Shift+L", "shows the Logins view"),
 ];
 
 /// What the app does with `chord` itself, if it keeps it (any spelling of

@@ -1550,7 +1550,7 @@
   <header>
     <h2>Files on {name}</h2>
     {#if production}
-      <span class="production" data-files-production>PROD</span>
+      <span class="production" data-files-production>Production</span>
     {/if}
     <details class="settings" data-files-settings>
       <summary>Settings</summary>
@@ -1713,7 +1713,8 @@
         title="Upload files into this folder (or drop them on the tab)"
         disabled={phase.kind !== "connected"}
         onclick={chooseUploads}
-        ><Upload size={15} aria-hidden="true" /><span class="label">Upload</span
+        ><Upload size={15} aria-hidden="true" /><span class="label first"
+          >Upload</span
         ></button
       >
       <button
@@ -1749,7 +1750,7 @@
           : "Select files to download"}
         disabled={phase.kind !== "connected" || selected.length === 0}
         onclick={download}
-        ><Download size={15} aria-hidden="true" /><span class="label"
+        ><Download size={15} aria-hidden="true" /><span class="label first"
           >Download</span
         >{selected.length > 1 ? ` (${selected.length})` : ""}</button
       >
@@ -2994,21 +2995,54 @@
     font-size: var(--text-xs);
   }
 
+  /* Four on every row: quiet until the pointer or the keys are there. */
   td.actions button {
     position: relative;
     display: inline-flex;
     gap: var(--space-1);
     align-items: center;
+    border-color: transparent;
+    color: var(--muted);
+  }
+
+  td.actions button:is(:hover, :focus-visible):not(:disabled) {
+    border-color: var(--control-border);
+    color: var(--text);
+  }
+
+  td.actions button.danger:is(:hover, :focus-visible):not(:disabled) {
+    border-color: var(--danger);
+    color: var(--danger);
   }
 
   .narrow {
     display: none;
   }
 
+  /* Enter does the same: no main button of the tab. */
+  button.go {
+    padding: 0 var(--space-3);
+    color: var(--text);
+    background: transparent;
+    border-color: var(--control-border);
+    font-weight: normal;
+  }
+
   /* Without the room for words the buttons are their icons (their titles say
      what they do): the path and the names need it. */
   @container files-bar (max-width: 60rem) {
-    .label {
+    .label:not(.first) {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
+  }
+
+  /* The two that a visit is for keep their words longest. */
+  @container files-bar (max-width: 38rem) {
+    .label.first {
       position: absolute;
       width: 1px;
       height: 1px;

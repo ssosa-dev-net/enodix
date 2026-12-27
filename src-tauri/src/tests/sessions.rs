@@ -552,7 +552,7 @@ fn a_key_passphrase_the_user_saves_goes_into_the_sessions_profile() {
     session.connected();
 
     assert_eq!(has_passphrase(), json!(true));
-    // The Credentials view is told, so it does not show the profile as it
+    // The Logins view is told, so it does not show the profile as it
     // was before.
     profiles_changed
         .recv_timeout(std::time::Duration::from_secs(5))
@@ -1316,7 +1316,7 @@ fn a_host_added_outside_the_app_waits_and_one_the_app_adds_does_not() {
     assert_eq!(moved["changes"][0]["profile"], "prod");
 }
 
-/// A secret is a proxy login only once marked in the Credentials view
+/// A secret is a proxy login only once marked in the Logins view
 /// (#344): added marked, the view lists it as one and its first use at the
 /// proxy a host names waits in the bottom notice; unmarked, the view no
 /// longer lists it and nothing waits (it is refused, never asked about);

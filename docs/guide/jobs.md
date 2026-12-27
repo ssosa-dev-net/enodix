@@ -598,7 +598,7 @@ How the app runs it:
   a credential profile's password in the last run, the next runs log in to no
   device with that profile: those devices show as **Not tried**, with which
   device refused the password and when, and the Schedules list counts them.
-  It goes on once you change the profile in the Credentials view, or once you
+  It goes on once you change the profile in the Logins view, or once you
   run the same job yourself and a device accepts the password. Do that too
   when you changed a password in a secret manager and not in the app, which
   cannot see that change.

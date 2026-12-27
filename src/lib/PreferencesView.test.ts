@@ -92,3 +92,32 @@ test("a theme's card is chosen like any choice, and is saved", async () => {
   expect(preferences.current.darkTheme).toBe("nord");
   expect(nord.checked).toBe(true);
 });
+
+test("the search finds what stands in a section without rows", () => {
+  for (const [words, section] of [
+    ["syslog", "logs"],
+    ["log folder", "logs"],
+    ["keymap", "keys"],
+    ["shortcut", "keys"],
+    ["interpreter", "python"],
+    ["check for", "updates"],
+    ["zoom", "appearance"],
+    ["color", "appearance"],
+    ["security", "safety"],
+  ]) {
+    find(words);
+    expect(shownSections(), words).toContain(section);
+  }
+});
+
+test("going to a section marks it and takes the focus there", () => {
+  Element.prototype.scrollIntoView = () => {};
+  document.querySelector<HTMLElement>("[data-settings-link=updates]")!.click();
+  flushSync();
+  expect(document.activeElement?.id).toBe("settings-updates");
+  expect(
+    document
+      .querySelector("[data-settings-link=updates]")!
+      .getAttribute("aria-current"),
+  ).toBe("true");
+});

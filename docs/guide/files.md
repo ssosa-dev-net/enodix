@@ -826,7 +826,7 @@ file named for its own hash is not mistaken for it.
 - A Files tab reads the setting when it opens: after changing
   `verify_uploads` or a platform's command, open the tab again.
 - Turn it off for a host, a folder or the whole workspace with
-  `verify_uploads: off` (Settings, "Check uploads on the device"). A device
+  `verify_uploads: off` (in its settings, "Check uploads on the device"). A device
   that is slow to hash a large file is given the platform's longest
   command time (`command_timeout`, 30 minutes unless set).
 - A platform definition from the workspace sends its checksum command out

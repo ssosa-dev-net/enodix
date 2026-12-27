@@ -612,7 +612,7 @@ fn a_proxy_login_it_cannot_send_says_what_must_be_done() {
     );
     assert!(
         reason.contains(
-            "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
+            "Mark it as a proxy login on this computer, in the app (its Logins view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
         ),
         "{reason}"
     );

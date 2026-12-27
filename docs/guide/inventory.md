@@ -45,7 +45,7 @@ Click the workspace name at the top of the **Hosts** view, or press **Ctrl+Shift
 - create a new empty workspace in a folder (the folder is created if it does not exist);
 - open an existing folder, such as a git clone of your team's inventory.
 
-Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules, platform definitions and neighbours to add as hosts, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). If something you typed in one of those forms, in an import past its file, or in a job you have not started is not saved, the app asks before it switches; **Cancel** keeps it all. A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
+Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Logins** and under **Schedules**, those for highlight rules, platform definitions and neighbours to add as hosts, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). If something you typed in one of those forms, in an import past its file, or in a job you have not started is not saved, the app asks before it switches; **Cancel** keeps it all. A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
 
 **Remove** takes a workspace off the list; it never deletes the folder. On a first start, with no workspace open, the same choices are on the welcome screen.
 
@@ -105,10 +105,10 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | --- | --- | --- |
 | `protocol` | `ssh`, `telnet`, `raw` or `serial`: what a plain **Connect** uses. `raw` is a TCP connection that carries bytes as they are, with no negotiation and no login answers (see [Sessions](sessions.md#raw-tcp-and-line-options)); it has no default port | `ssh` |
 | `port` | 1 to 65535 | the protocol's own port |
-| `credential_profile` | The name of a profile in the **Credentials** view. Never a secret. | none: the login is asked at each connection |
+| `credential_profile` | The name of a profile in the **Logins** view. Never a secret. | none: the login is asked at each connection |
 | `jump_host` | The id of another host (see [Jump hosts](#jump-hosts)) | none: direct |
 | `proxy` | `socks5://host:port`, `http://host:port`, or `off`: the proxy this computer reaches the host (or its first jump host) through; never with a login in it (see [Proxies](sessions.md#proxies)) | none: direct |
-| `proxy_login` | The name of a secret in the **Credentials** view holding the proxy's login as `username:password`. Never the login itself | none: no login |
+| `proxy_login` | The name of a secret in the **Logins** view holding the proxy's login as `username:password`. Never the login itself | none: no login |
 | `proxy_command` | A program and its arguments that carry the first connection over their input and output, with `%h`, `%p` and `%r` for the host, port and user (`ssh -W %h:%p bastion`); never run in a shell, and only once you approve it on this computer. Not with `proxy` in the same file (see [Proxy commands](sessions.md#proxy-commands)) | none |
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
@@ -504,7 +504,7 @@ Because the files are the only source of truth, a workspace fits git well:
 - review inventory changes like code: a change to one host touches one file;
 - use branches and pull requests for bigger reorganisations.
 
-**No password is ever written to a workspace file.** A host holds the *name* of a credential profile (`credential_profile`), never the login itself; the passwords live in the **Credentials** view, on each person's computer (see [../trust.md](../trust.md)). Imports skip password columns too. Even so, keep secrets out of your own `custom` fields and web links.
+**No password is ever written to a workspace file.** A host holds the *name* of a credential profile (`credential_profile`), never the login itself; the passwords live in the **Logins** view, on each person's computer (see [../trust.md](../trust.md)). Imports skip password columns too. Even so, keep secrets out of your own `custom` fields and web links.
 
 ### Problems in files
 
@@ -562,7 +562,7 @@ A jump host that is not found fails its row, and so does a row that names a row 
 
 **Split a port written after the address** (a checkbox on the mapping step) turns `10.0.0.1:2222` (or `[2001:db8::1]:830`) into the address and the port. With a Port column too, the two must agree. Without the box, such a row fails, as New host refuses it.
 
-A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username, made different from the others; empty means none), and the hosts get that profile name. A profile name is one name whatever its case, so two usernames cannot share one, and a name that is already a profile for another username is refused: the preview says so, and the rows of those usernames fail until you choose other names. A name that is already a profile for the same username is used as it is. enodix never imports a password: the report lists the profiles still to set up in **Credentials**, each with its username and how many hosts use it.
+A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username, made different from the others; empty means none), and the hosts get that profile name. A profile name is one name whatever its case, so two usernames cannot share one, and a name that is already a profile for another username is refused: the preview says so, and the rows of those usernames fail until you choose other names. A name that is already a profile for the same username is used as it is. enodix never imports a password: the report lists the profiles still to set up in **Logins**, each with its username and how many hosts use it.
 
 ### From a Nornir inventory
 
@@ -609,7 +609,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 - **Algorithms and Legacy crypto.** SecureCRT's algorithm lists are not imported, and **Legacy crypto is never turned on for you**: its default lists hold old algorithms next to modern ones, and turning it on from them would weaken every host. When a session's list holds only old algorithms, the preview says so, and you turn Legacy crypto on in that host's settings if the device needs it. Logon scripts and send strings are listed as left out and never read.
 - A firewall of the kind `Session:<path>` that names another session of the file becomes the **jump host**. Any other firewall is listed as left out.
 - The **username** of each session proposes a credential profile, one per username, as in the CSV import: you name them on the preview, and a name that is taken by another username, or is a profile for another username, is refused.
-- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Credentials**.
+- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Logins**.
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 

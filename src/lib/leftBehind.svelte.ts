@@ -30,7 +30,7 @@ const open = new Set<Form>();
 
 /**
  * This component's form closes with the workspace it is for. `words` names
- * it as the notice does (`“Edit admin” in Credentials`), or is null
+ * it as the notice does (`“Edit admin” in Logins`), or is null
  * while none is open. `unsaved`: whether something typed in it is not saved,
  * which closing the main window and a switch ask about; `view`: the tab it
  * fills, which opening a layout asks about too, and the tab itself as it is

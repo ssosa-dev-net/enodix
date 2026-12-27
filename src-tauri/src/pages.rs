@@ -4,6 +4,7 @@
 //! Which commands a page may call is in `permissions/`, one list per kind of
 //! window, and `capabilities/` says which windows get which list.
 
+use enodix_core::layout::SESSION_WINDOW_MIN_SIZE;
 use enodix_core::preferences::{DarkTheme, LightTheme, Preferences, Theme};
 use tauri::webview::NewWindowResponse;
 use tauri::window::Color;
@@ -11,6 +12,9 @@ use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
 use crate::preferences::UserPreferences;
 use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME};
+
+/// The smallest inner size of the main window, in logical pixels.
+pub(crate) const MAIN_WINDOW_MIN_SIZE: (f64, f64) = (480.0, 320.0);
 
 /// The ground of the theme chosen, which a window has where its page is not
 /// drawn (yet); `system` says which theme the system's own choice is.
@@ -45,6 +49,24 @@ pub(crate) fn show_ground(webview: &tauri::Webview<Runtime>, chosen: &Preference
     let _ = webview.set_background_color(Some(ground));
 }
 
+/// Gives `webview` the interface size chosen (#705): the engine's own zoom,
+/// so that everything keeps its proportions. The smallest size of its window
+/// grows with it, or the window's buttons would no longer fit.
+pub(crate) fn show_size(webview: &tauri::Webview<Runtime>, chosen: &Preferences) {
+    let zoom = f64::from(chosen.interface_size) / 100.0;
+    if let Err(error) = webview.set_zoom(zoom) {
+        eprintln!("the interface size could not be set: {error}");
+    }
+    let window = webview.window();
+    let (width, height) = if window.label() == crate::MAIN_WINDOW {
+        MAIN_WINDOW_MIN_SIZE
+    } else {
+        SESSION_WINDOW_MIN_SIZE
+    };
+    let least = tauri::LogicalSize::new(width * zoom.max(1.0), height * zoom.max(1.0));
+    let _ = window.set_min_size(Some(least));
+}
+
 /// WebKitGTK's page about its own graphics, which the Linux desktop check
 /// (`scripts/linux-desktop-check.mjs`) reads in a run started with `--smoke`.
 const GRAPHICS_PAGE: &str = "webkit://gpu";
@@ -65,6 +87,16 @@ pub(crate) fn window(
         .general_autofill_enabled(false)
         .on_navigation(move |to| may_go(&own, to, smoke))
         .on_new_window(|_, _| NewWindowResponse::Deny);
+    // A theme that is chosen is known before there is a window. The
+    // system's own is asked for once there is one (`as_opened`).
+    let chosen = app
+        .try_state::<UserPreferences>()
+        .map(|preferred| preferred.lock().clone())
+        .filter(|chosen| chosen.theme != Theme::System);
+    let window = match chosen {
+        Some(chosen) => window.background_color(ground(&chosen, tauri::Theme::Light)),
+        None => window,
+    };
     // What the engine is started with (#447). A window without it would be
     // started otherwise than the others, which the engine refuses.
     #[cfg(all(windows, not(test)))]
@@ -75,7 +107,7 @@ pub(crate) fn window(
 }
 
 /// What each window gets as soon as its webview is there, whoever builds it:
-/// its theme's ground, and on Windows the browser's own keys off, F5 and Ctrl+R above all (#543).
+/// its theme's ground, its interface size, and on Windows the browser's own keys off, F5 and Ctrl+R above all (#543).
 /// They stay under `tauri dev`, to load a changed page anew.
 pub(crate) fn as_opened() -> tauri::plugin::TauriPlugin<Runtime> {
     tauri::plugin::Builder::new("pages")
@@ -95,6 +127,7 @@ pub(crate) fn as_opened() -> tauri::plugin::TauriPlugin<Runtime> {
                 .map(|preferred| preferred.lock().clone());
             if let Some(chosen) = chosen {
                 show_ground(&webview, &chosen);
+                show_size(&webview, &chosen);
             }
         })
         .build()

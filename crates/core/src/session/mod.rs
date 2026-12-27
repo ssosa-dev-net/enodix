@@ -1638,7 +1638,7 @@ impl OpenError {
             ),
             Self::TimedOut { stage, .. } => stage.advice(),
             Self::AuthenticationFailed => "Check the username and password (or key). For a \
-                host with a credential profile, change them in the Credentials view, then \
+                host with a credential profile, change them in the Logins view, then \
                 reconnect."
                 .into(),
             Self::Agent(AgentError::NotRunning(_)) => {
@@ -1652,7 +1652,7 @@ impl OpenError {
                     .into()
             }
             Self::Agent(AgentError::KeyNotFound { .. }) => {
-                "Pick the key again in the Credentials view, or add it to the SSH agent (ssh-add) and connect again."
+                "Pick the key again in the Logins view, or add it to the SSH agent (ssh-add) and connect again."
                     .into()
             }
             Self::Agent(AgentError::KeysRefused { .. }) => {
@@ -1676,7 +1676,7 @@ impl OpenError {
                 crate::known_hosts::certificate_entry_name(host, *port),
                 crate::known_hosts::CERTIFICATES_FILE_NAME,
             ),
-            Self::NotTried(_) => "Change the password in the Credentials view, then connect \
+            Self::NotTried(_) => "Change the password in the Logins view, then connect \
                 again. If this device has another account of its own, connect to it by itself: \
                 a host you connect to by hand is always tried."
                 .into(),

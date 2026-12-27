@@ -223,10 +223,10 @@ export async function vault({ app, devtools, evaluate, step }) {
     async () => !(await exists("[data-dialog=workspaces]")),
   );
   await until("the new host in the tree", () => exists(hostRow));
-  // The Credentials view says where profiles are kept, marks the one the
+  // The Logins view says where profiles are kept, marks the one the
   // host names as not set up here, and sets it up in place.
   await openProfiles(evaluate);
-  await until("the keychain named in the Credentials view", () =>
+  await until("the keychain named in the Logins view", () =>
     exists(`${profilesDialog} [data-credentials-vault=off]`),
   );
   const missingRow = `${profilesDialog} [data-profile="vault-login"][data-profile-missing]`;
@@ -247,7 +247,7 @@ export async function vault({ app, devtools, evaluate, step }) {
       `${profilesDialog}[data-mode=list] [data-profile="vault-login"]:not([data-profile-missing])`,
     ),
   );
-  step("the Credentials view marked a missing profile and set it up");
+  step("the Logins view marked a missing profile and set it up");
   // vault-r1 was written on disk while the workspace was open: with its
   // profile set up, its stored login waits for a yes (#343), unless the
   // workspace was first noted after the file came.
@@ -301,7 +301,7 @@ export async function vault({ app, devtools, evaluate, step }) {
     if (everyFile.includes(secret)) fail("a secret is in the data folder");
   }
   await closePreferences(evaluate);
-  await until("the vault unlocked in the Credentials view", () =>
+  await until("the vault unlocked in the Logins view", () =>
     exists(`${profilesDialog} [data-credentials-vault=unlocked]`),
   );
   await until("the vault unlocked on the status line", () =>
@@ -1122,7 +1122,7 @@ export async function vaultUpkeep({ current, vaultFile, hostRow, step }) {
     fail("a profile is left after starting over");
   }
   if (!(await shown(`${CREDENTIALS} [data-credentials-vault=off]`))) {
-    fail("the Credentials view does not say the vault is off");
+    fail("the Logins view does not say the vault is off");
   }
   await showSideView(ev, "hosts");
   await openSecurity("off");
@@ -1182,7 +1182,7 @@ export async function noKeychain({ current, vaultFile, step }) {
   await closeDialog();
 
   await openProfiles(ev);
-  await until("the Credentials view's vault note", () =>
+  await until("the Logins view's vault note", () =>
     shown(`${profilesDialog} [data-profiles-needs-vault]`),
   );
   // Why there is no keychain, said plainly (#97): on Linux, no Secret
@@ -1193,8 +1193,8 @@ export async function noKeychain({ current, vaultFile, step }) {
     !/ENODIX_CREDENTIAL_STORE=none/.test(absent) ||
     !/only in the vault/.test(absent)
   )
-    fail(`the Credentials view on the missing keychain: ${absent}`);
-  step("without a keychain, the Credentials view said why");
+    fail(`the Logins view on the missing keychain: ${absent}`);
+  step("without a keychain, the Logins view said why");
   await newProfile(ev);
   await fillForm(
     {
@@ -1210,7 +1210,7 @@ export async function noKeychain({ current, vaultFile, step }) {
   if (!/no keychain/.test(why) || !/Turn the vault on/.test(why))
     fail(`the explanation on saving: ${why}`);
   await clickOn(`${profilesDialog} [data-needs-vault-action=turn-on]`);
-  await until("the vault form inside the Credentials view", () =>
+  await until("the vault form inside the Logins view", () =>
     shown(`${profilesDialog} [data-needs-vault=turn-on] [data-vault-form]`),
   );
   if (/keychain/.test(await textOf(`${profilesDialog} [data-vault-warning]`)))
@@ -1224,7 +1224,7 @@ export async function noKeychain({ current, vaultFile, step }) {
       `${profilesDialog} [data-profile="vault-login"]:not([data-profile-missing])`,
     ),
   );
-  await until("the vault unlocked in the Credentials view", () =>
+  await until("the vault unlocked in the Logins view", () =>
     shown(`${profilesDialog} [data-credentials-vault=unlocked]`),
   );
   if (!existsSync(vaultFile)) fail("no vault file after turning it on");

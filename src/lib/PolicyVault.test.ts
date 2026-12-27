@@ -311,7 +311,7 @@ test("schedules say that the policy leaves them without logins", async () => {
 
 // ---- Credentials ----
 
-test("the Credentials view says that the keychain's logins are not used", async () => {
+test("the Logins view says that the keychain's logins are not used", async () => {
   policy.view = REQUIRED;
   status = "off";
   await show(CredentialsView, {});

@@ -224,6 +224,7 @@ mod platform {
     use std::time::{Duration, Instant};
 
     use super::{tab_window, AppHandle, Manager, Point, Under, WebviewWindow, WindowId};
+    use crate::preferences::UserPreferences;
     use gtk::prelude::*;
 
     /// How long a tab dropped on Wayland waits for the pointer to enter
@@ -267,11 +268,16 @@ mod platform {
                 }
                 // The page fills its window: no title bar, no border.
                 let (_, x, y, _) = shown.device_position(&pointer);
+                // GTK's pixels: the page's are as much larger as the
+                // interface is (#705).
+                let zoom = app.try_state::<UserPreferences>().map_or(1.0, |preferred| {
+                    f64::from(preferred.lock().interface_size) / 100.0
+                });
                 Some((
                     tab_window(&label)?,
                     Point {
-                        x: f64::from(x),
-                        y: f64::from(y),
+                        x: f64::from(x) / zoom,
+                        y: f64::from(y) / zoom,
                     },
                 ))
             })

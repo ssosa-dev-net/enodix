@@ -15,7 +15,7 @@ read the pre-flight list, confirm any production hosts, start.
 - Right-click a folder or a host in the Hosts view, or open its details
   sheet, and choose **Back up configs**. A saved filter has a **Back up
   configs** button too, and so does a selection of several hosts.
-- In the **Config backups** view, when nothing is backed up yet, pick a
+- In the **Backups** view, when nothing is backed up yet, pick a
   folder and press **Back up…**.
 
 Each host logs in with its own credential profile, turns paging off, enters
@@ -423,9 +423,9 @@ ios:
   ignored_lines: '^(Building configuration|Current configuration :|! Last configuration change|! [Nn]o configuration change since|! NVRAM config last updated|ntp clock-period|Load for five secs|Time source is|No time source,|! Last commit)'
 ```
 
-## The Config backups view
+## The Backups view
 
-Click **Config backups** on the activity rail. It lists the hosts of the
+Click **Backups** on the activity rail. It lists the hosts of the
 workspace that have kept versions, in tree order. Each row shows when the
 host was last backed up, how many versions are kept, and what the last backup
 did:

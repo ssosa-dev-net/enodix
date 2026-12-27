@@ -222,6 +222,15 @@
   }
 </script>
 
+{#snippet dismiss()}
+  <button
+    type="button"
+    data-session-import="cancel"
+    disabled={busy}
+    onclick={onclose}>Cancel</button
+  >
+{/snippet}
+
 <div class="import" data-view="{tool}-import" data-step={step}>
   <div class="inner">
     <h2>Import hosts from {info.name}</h2>
@@ -275,6 +284,7 @@
         </label>
         <p class="note">{info.help}</p>
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -317,7 +327,7 @@
             Credential profiles for the usernames of the sessions. Name the one
             each username logs in with, or leave the name empty for none. Only
             the name is written to the hosts: no password is imported, so you
-            set the profiles up in Credentials afterwards.
+            set the profiles up in Logins afterwards.
           </p>
           {#each preview.proposedProfiles as proposed, index (proposed.username)}
             <label
@@ -422,6 +432,7 @@
         </table>
       </div>
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "file")}>Back</button>
         <button
           type="button"
@@ -454,7 +465,7 @@
           <section data-report-profiles>
             <h3>Credential profiles to set up</h3>
             <p class="note">
-              Set these up in Credentials with their password or key: the import
+              Set these up in Logins with their password or key: the import
               stored none.
             </p>
             <ul>
@@ -491,16 +502,6 @@
 
     {#if error}
       <p class="error" role="alert" data-session-import-error>{error}</p>
-    {/if}
-    {#if step !== "report"}
-      <footer>
-        <button
-          type="button"
-          data-session-import="cancel"
-          disabled={busy}
-          onclick={onclose}>Cancel</button
-        >
-      </footer>
     {/if}
   </div>
 </div>
@@ -653,8 +654,7 @@
     padding: 0 var(--space-2);
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);

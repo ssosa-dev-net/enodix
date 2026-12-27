@@ -1723,9 +1723,9 @@ impl<'a> Profiles<'a> {
         // (a NetBox token, a script's key) would go wherever it says.
         if !self.marked_proxy_login(name) {
             let what = if self.command_line {
-                "Mark it as a proxy login on this computer, in the app (its Credentials view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
+                "Mark it as a proxy login on this computer, in the app (its Logins view) or with enodix-cli proxy-login mark, only if it was made to log in to that proxy"
             } else {
-                "Mark it in the Credentials view's Secrets only if it was made to log in to that proxy"
+                "Mark it in the Logins view's Secrets only if it was made to log in to that proxy"
             };
             return Err(ProfileError::Invalid(format!(
                 "{}: the proxy login is the secret {name}, which is not marked as a proxy login on this computer, so it is not sent to the proxy {address}. {what}",
@@ -1734,9 +1734,9 @@ impl<'a> Profiles<'a> {
         }
         let mut value = self.store.get_secret(&self.scope, name)?.ok_or_else(|| {
             let what = if self.command_line {
-                "add it in the app on this computer (its Credentials view)"
+                "add it in the app on this computer (its Logins view)"
             } else {
-                "add it in the Credentials view's Secrets"
+                "add it in the Logins view's Secrets"
             };
             ProfileError::Invalid(format!(
                 "{}: the proxy login is the secret {name}, which is not stored on this computer: {what}, as username:password",

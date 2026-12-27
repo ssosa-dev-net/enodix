@@ -3,7 +3,6 @@
 // (edited in the Preferences view tab, #68). The interface applies them: the theme to the
 // whole page, the rest to every terminal.
 
-import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { invoke } from "@tauri-apps/api/core";
 import type { ITheme } from "@xterm/xterm";
 import {
@@ -313,19 +312,6 @@ export function showTheme() {
   } catch {
     // Only the first moment of the next start goes by it.
   }
-}
-
-let shownSize = 100;
-
-/** Gives the window the interface size chosen: the web view's own zoom, so
- * that everything in it keeps its proportions. */
-export function showInterfaceSize() {
-  const size = preferences.current.interfaceSize;
-  if (size === shownSize) return;
-  shownSize = size;
-  void getCurrentWebview()
-    .setZoom(size / 100)
-    .catch(() => (shownSize = 100));
 }
 
 // Requests go to the core one at a time, in order, so that a zoom never

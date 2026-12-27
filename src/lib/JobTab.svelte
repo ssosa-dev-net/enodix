@@ -615,7 +615,24 @@
     }
     return count;
   });
+
+  /** Whether the step shown has no buttons of its own: it only waits, or
+   * there is nothing to choose. */
+  const noButtons = $derived(
+    (step === "script" && !scripts?.length) ||
+      (step === "snippet" && snippets.length === 0) ||
+      (step === "preflight" && !plan),
+  );
 </script>
+
+{#snippet dismiss()}
+  <button
+    type="button"
+    data-job="dismiss"
+    disabled={busy}
+    onclick={() => close()}>Cancel</button
+  >
+{/snippet}
 
 <div
   class="job-tab"
@@ -716,6 +733,7 @@
         on. Nothing is fetched before you start.
       </p>
       <div class="actions">
+        {@render dismiss()}
         <button
           type="submit"
           class="primary"
@@ -774,6 +792,7 @@
         you start.
       </p>
       <div class="actions">
+        {@render dismiss()}
         <button
           type="submit"
           class="primary"
@@ -817,6 +836,7 @@
           Nothing runs before you start.
         </p>
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -882,6 +902,7 @@
           </p>
         {/if}
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -926,6 +947,7 @@
         </label>
       {/each}
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "snippet")}>Back</button>
         <button type="submit" class="primary" data-job="plan" disabled={busy}
           >Next</button
@@ -1124,8 +1146,8 @@
                         ? "Fetches"
                         : "Runs"}</td
               >
-              <td>{host.name}</td>
-              <td>{host.address}</td>
+              <td class="host">{host.name}</td>
+              <td class="host">{host.address}</td>
               <td
                 class="details"
                 data-job-destination={host.destination}
@@ -1381,6 +1403,7 @@
       <JobSpace {plan} check={space} />
     {/if}
     <div class="actions">
+      {@render dismiss()}
       {#if !fixed}
         <button type="button" onclick={() => (step = firstStep)}>Back</button>
       {/if}
@@ -1702,15 +1725,8 @@
   {#if error}
     <p class="error" role="alert" data-job-error>{error}</p>
   {/if}
-  {#if step !== "running"}
-    <footer>
-      <button
-        type="button"
-        data-job="dismiss"
-        disabled={busy}
-        onclick={() => close()}>Cancel</button
-      >
-    </footer>
+  {#if noButtons}
+    <div class="actions">{@render dismiss()}</div>
   {/if}
 </div>
 <!-- Over the whole tab, however far it is scrolled: in the slot it is in. -->
@@ -1807,6 +1823,11 @@
 
   tr.skipped td {
     color: var(--muted);
+  }
+
+  /* Read whole: the details beside them wrap. */
+  td.host {
+    white-space: nowrap;
   }
 
   .lines-bar {
@@ -2066,8 +2087,7 @@
     align-items: center;
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);

@@ -372,7 +372,7 @@ except enodix.CliFailed:
  * card names the job and the session, ticks none, and takes no answer at
  * first; ticked and allowed, the script holds it and the card lists it
  * with Take back; taken back, the script is told and can send nothing. The
- * Credentials view then lists the session and the refused send (#484).
+ * Logins view then lists the session and the refused send (#484).
  * SKIPPED without Python.
  */
 export async function scriptDrivesASession({
@@ -548,7 +548,7 @@ export async function scriptDrivesASession({
     await screenshot("script-session-asked");
     await showSideView(evaluate, "hosts");
     step(
-      "the Credentials view lists the session a script was let into, and what it was refused there, without what it sent (#484)",
+      "the Logins view lists the session a script was let into, and what it was refused there, without what it sent (#484)",
     );
   } finally {
     if (tab !== null) {

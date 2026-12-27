@@ -6,7 +6,6 @@
   "permissions": [
     "session-window",
     "core:default",
-    "core:webview:allow-set-webview-zoom",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

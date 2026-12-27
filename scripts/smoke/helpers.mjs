@@ -947,10 +947,10 @@ export async function closeUnsavedForm(evaluate, view, form, field, typed) {
   );
 }
 
-/** The Credentials side view (profiles, secrets, the vault's state). */
+/** The Logins side view (profiles, secrets, the vault's state). */
 export const CREDENTIALS = "[data-credentials]";
 
-/** Shows the Credentials side view with its lists (no form open). */
+/** Shows the Logins side view with its lists (no form open). */
 export async function openProfiles(evaluate) {
   await showSideView(evaluate, "credentials");
   await until("the credentials lists", () =>
@@ -958,7 +958,7 @@ export async function openProfiles(evaluate) {
   );
 }
 
-/** Opens the new-profile form of the Credentials side view. */
+/** Opens the new-profile form of the Logins side view. */
 export async function newProfile(evaluate) {
   await openProfiles(evaluate);
   await mouseClick(evaluate, `${CREDENTIALS} [data-profile-new]`);

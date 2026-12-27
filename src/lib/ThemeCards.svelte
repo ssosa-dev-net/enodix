@@ -48,7 +48,9 @@
     width: 100%;
   }
 
+  /* The box of the radio out of sight in it, or a focus scrolls the page. */
   .card {
+    position: relative;
     display: grid;
     overflow: hidden;
     border: 1px solid var(--border-strong);
@@ -72,6 +74,17 @@
     outline-offset: 3px;
   }
 
+  /* The system's contrast themes take both colours and shadows away. */
+  @media (forced-colors: active) {
+    .card:has(:checked) {
+      border: 3px solid Highlight;
+    }
+
+    .sample {
+      forced-color-adjust: none;
+    }
+  }
+
   .sample {
     display: flex;
     align-items: center;
@@ -79,6 +92,7 @@
     gap: var(--space-2);
     padding: var(--space-2);
     background: var(--terminal);
+    color: var(--text);
     font-family: var(--font-mono);
     font-size: var(--text-xs);
   }

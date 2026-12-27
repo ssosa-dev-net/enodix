@@ -102,6 +102,7 @@ fn adopt_preferences(
         .map_err(|error| format!("the preferences could not be saved: {error}"))?;
     let theme_changed = (next.theme, next.dark_theme, next.light_theme)
         != (before.theme, before.dark_theme, before.light_theme);
+    let size_changed = next.interface_size != before.interface_size;
     app.state::<Configs>()
         .0
         .set_git_repositories(next.git_repositories());
@@ -142,6 +143,11 @@ fn adopt_preferences(
             // drawn; the page already follows the theme.
             let _ = window.set_theme(window_theme(next.theme));
             crate::pages::show_ground(window.as_ref(), &next);
+        }
+    }
+    if size_changed {
+        for window in app.webview_windows().values() {
+            crate::pages::show_size(window.as_ref(), &next);
         }
     }
     // Detached windows follow the theme and font (the main window applies

@@ -102,7 +102,7 @@ fn device_host(server: &TestSshServer, extra: &str) -> String {
 }
 
 /// The login places of a user who marked the secret [`SECRET`] as a proxy
-/// login in the Credentials view (#344).
+/// login in the Logins view (#344).
 fn marking(workspace: &Workspace) -> LoginPlaces {
     let places = LoginPlaces::in_memory();
     places
@@ -1162,7 +1162,7 @@ async fn a_proxy_login_going_to_another_proxy_asks_first() {
 /// edit names for it, even when it reads as `username:password`: refused
 /// before anything connects, with the reason, and not listed among the
 /// logins waiting for a yes (a yes cannot be given to it). Marked in the
-/// Credentials view, it goes, after a yes to its first use.
+/// Logins view, it goes, after a yes to its first use.
 #[tokio::test]
 async fn an_unrelated_secret_named_as_the_proxy_login_is_not_sent() {
     const TOKEN: &str = "netbox";

@@ -898,7 +898,7 @@ export interface ConfigVersion {
 /** What a host's last config backup did. */
 export type LastBackup = "first" | "changed" | "unchanged";
 
-/** A host with kept configurations (the Config backups view, #70). */
+/** A host with kept configurations (the Backups view, #70). */
 export interface BackedUpHost {
   host: string;
   /** How many versions are kept. */

@@ -77,7 +77,7 @@ fn a_keychain_not_answering_at_first_is_used_once_it_answers() {
     cleanup.bus_back();
     assert_eq!(KeychainStore::unavailable(), missing);
 
-    // Told (the Credentials view opened), it looks again at once.
+    // Told (the Logins view opened), it looks again at once.
     KeychainStore::look_again();
     if !keychain_here() {
         return;

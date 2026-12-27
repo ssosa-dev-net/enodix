@@ -251,7 +251,6 @@
     changePreferences,
     fontStack,
     SETTINGS_SECTIONS,
-    showInterfaceSize,
     showTheme,
     loadPreferences,
     loadReservedKeys,
@@ -2213,7 +2212,7 @@
         [
           "preferences",
           "Settings",
-          "settings theme font scrollback python updates",
+          "settings preferences options theme font scrollback python updates",
           "Ctrl+,",
         ],
         [
@@ -2319,7 +2318,6 @@
   // The whole app follows the theme (themes.css), the system's by default.
   $effect(() => {
     showTheme();
-    showInterfaceSize();
     // Text shown in monospace (outputs, configs) in the terminal font,
     // here and in detached windows.
     document.documentElement.style.setProperty(
@@ -3815,14 +3813,11 @@
             {:else if item.view === "platforms" && inventory.workspace}
               <!-- Its form is for this workspace's definitions (#518). -->
               {#key inventory.workspace.root}
-                <Lazy
-                  load={views.loadPlatforms}
-                  props={{ onclose: () => closeViewTab(item.tab, true) }}
-                />
+                <Lazy load={views.loadPlatforms} props={{}} />
               {/key}
             {:else if item.view === "highlights"}
               {#key inventory.workspace?.root}
-                <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+                <HighlightRules />
               {/key}
             {:else if item.view === "enrich" && item.subject && inventory.workspace}
               <Lazy

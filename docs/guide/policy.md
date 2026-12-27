@@ -407,7 +407,7 @@ there without a file, enodix looks twice each time it starts, and every
   and does not start.
 - Where workspaces are chosen, the window says which folders are allowed.
 - Where the vault is required and off, a card in a corner of the window asks for
-  it, and the Credentials view and the form of a login say why nothing is used or
+  it, and the Logins view and the form of a login say why nothing is used or
   saved. Where it is on, **Turn off the vault…** is gone.
 - The minutes until the vault locks stay the user's to choose, up to the
   policy's, with a note that says how many. So does the time a connection to a jump

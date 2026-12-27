@@ -34,7 +34,7 @@
   import SettingRow from "./SettingRow.svelte";
   import ThemeCards from "./ThemeCards.svelte";
   import Lock from "@lucide/svelte/icons/lock";
-  import { tick, type Snippet } from "svelte";
+  import { tick, untrack, type Snippet } from "svelte";
   import { pickWorkspaceFolder } from "./workspace";
   import { checkNow, describeStatus, updates } from "./updates.svelte";
   import { heldOr, heldPreference, policy, policyRule } from "./policy.svelte";
@@ -129,11 +129,20 @@
         (heldPreference("vaultLockMinutes") ??
           heldPreference("vaultLockWithComputer")) !== null));
 
-  function jumpTo(id: string) {
-    form
-      ?.querySelector(`[data-settings-section="${id}"]`)
-      ?.scrollIntoView({ block: "start" });
+  /** The section gone to, marked until the user scrolls: a short one near
+   * the end of the page never reaches the top. */
+  let jumped: SettingsSection | null = null;
+
+  function jumpTo(id: SettingsSection) {
+    const part = form?.querySelector(`[data-settings-section="${id}"]`);
+    if (!part) return;
+    jumped = here = id;
+    part.scrollIntoView({ block: "start" });
+    // The keyboard goes on from there, and a screen reader says where it is.
+    part.querySelector<HTMLElement>("h3")?.focus({ preventScroll: true });
   }
+
+  const scrolls = () => (jumped = null);
 
   // The section named by whatever opened the settings (`openSettings`).
   $effect(() => {
@@ -145,7 +154,7 @@
   });
 
   function onscroll() {
-    if (!view || !form) return;
+    if (!view || !form || jumped) return;
     const top = view.getBoundingClientRect().top + 48;
     const parts = [
       ...form.querySelectorAll<HTMLElement>(
@@ -162,21 +171,30 @@
     here = (at?.dataset.settingsSection as SettingsSection | undefined) ?? here;
   }
 
+  /** Other words for what a section is about. */
+  const WORDS: Partial<Record<SettingsSection, string>> = {
+    keys: "keyboard hotkeys shortcuts key bindings",
+    safety: "security",
+    python: "scripts",
+    updates: "upgrade new version",
+  };
+
   let query = $state("");
   /** The sections with a setting that has every word of the search; null
    * while nothing is searched. */
   let found = $state<SettingsSection[] | null>(null);
 
-  /** Shows only what has every word typed. A section whose name has them
-   * shows whole; one with settings of its own shape is taken as one. */
+  /** Shows only what has every word typed. A section whose name, or
+   * a text outside its rows, has them shows whole. */
   function search(words: string[], root: HTMLElement) {
     const has = (text: string) => {
-      const low = text.toLowerCase();
+      const low = text.toLowerCase().replaceAll("color", "colour");
       return words.every((word) => low.includes(word));
     };
     const said = (element: Element) =>
       [
         element.textContent ?? "",
+        element.getAttribute("data-words") ?? "",
         ...[...element.querySelectorAll("[title]")].map(
           (each) => (each as HTMLElement).title,
         ),
@@ -185,7 +203,10 @@
     for (const part of root.querySelectorAll<HTMLElement>(
       "[data-settings-section]",
     )) {
-      const whole = has(part.querySelector("h3")?.textContent ?? "");
+      const rest = part.cloneNode(true) as HTMLElement;
+      for (const row of rest.querySelectorAll("[data-setting]")) row.remove();
+      // Its name, or what stands in it outside its rows.
+      const whole = has(said(rest));
       let any = whole;
       for (const row of part.querySelectorAll<HTMLElement>("[data-setting]")) {
         row.hidden = !whole && !has(said(row));
@@ -198,10 +219,18 @@
   }
 
   $effect(() => {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const words = query
+      .toLowerCase()
+      .replaceAll("color", "colour")
+      .split(/\s+/)
+      .filter(Boolean);
+    // A section that comes with a policy is searched too.
+    void sections;
     if (!form) return;
     const shows = search(words, form);
     found = words.length > 0 ? shows : null;
+    if (shows.length > 0 && !shows.includes(untrack(() => here)))
+      here = shows[0];
   });
 
   /** The sizes offered, and one set by hand in the file. */
@@ -214,15 +243,28 @@
 
 {#snippet part(id: SettingsSection, body: Snippet)}
   {@const name = SECTIONS.find((each) => each[0] === id)![1]}
-  <section data-settings-section={id} aria-labelledby="settings-{id}">
-    <h3 id="settings-{id}">{name}</h3>
+  <section
+    data-settings-section={id}
+    data-words={WORDS[id]}
+    aria-labelledby="settings-{id}"
+  >
+    <h3 id="settings-{id}" tabindex="-1">{name}</h3>
     {@render body()}
   </section>
 {/snippet}
 
 <!-- A view tab (#68): beside the terminals, so a change shows at once on
      a terminal in the pane next to it. Every field saves on change. -->
-<div class="view" data-view="preferences" bind:this={view} {onscroll}>
+<div
+  class="view"
+  data-view="preferences"
+  bind:this={view}
+  {onscroll}
+  onwheel={scrolls}
+  onpointerdown={scrolls}
+  onkeydown={scrolls}
+  role="presentation"
+>
   <div class="layout">
     <header>
       <h2 id="preferences-title">Settings</h2>
@@ -255,6 +297,14 @@
       {#if preferences.error}
         <p class="error" role="alert">{preferences.error}</p>
       {/if}
+      {#if found?.length}
+        <p class="visually-hidden" role="status">
+          Found in {sections
+            .filter(([id]) => found?.includes(id))
+            .map(([, name]) => name)
+            .join(", ")}
+        </p>
+      {/if}
       {#if found?.length === 0}
         <p class="none" role="status" data-settings-none>
           No setting has "{query.trim()}" in it.
@@ -279,7 +329,11 @@
 </div>
 
 {#snippet appearance()}
-  <SettingRow label="Interface size" for="preference-interface-size">
+  <SettingRow
+    label="Interface size"
+    words="zoom scale"
+    for="preference-interface-size"
+  >
     <select
       id="preference-interface-size"
       name="preference-interface-size"
@@ -324,7 +378,7 @@
     </select>
   </SettingRow>
 
-  <SettingRow label="Theme when dark">
+  <SettingRow label="Theme when dark" words="colours palette">
     <ThemeCards
       themes={DARK_THEMES}
       base="graphite"
@@ -335,7 +389,7 @@
     />
   </SettingRow>
 
-  <SettingRow label="Theme when light">
+  <SettingRow label="Theme when light" words="colours palette">
     <ThemeCards
       themes={LIGHT_THEMES}
       base="daylight"

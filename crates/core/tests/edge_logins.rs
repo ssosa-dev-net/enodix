@@ -186,7 +186,7 @@ fn every_feature_says(
             .unwrap_err()
             .to_string(),
     );
-    // The Credentials view.
+    // The Logins view.
     says("the profile list", profiles.list().unwrap_err().to_string());
     says(
         "the missing list",

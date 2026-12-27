@@ -168,6 +168,15 @@
     overflow-wrap: anywhere;
   }
 
+  /* What the core says goes on after a name; here it stands alone. */
+  .path {
+    display: block;
+  }
+
+  .path:not([data-secret-manager-state="found"])::first-letter {
+    text-transform: uppercase;
+  }
+
   .path[data-secret-manager-state="problem"],
   .error {
     color: var(--danger);

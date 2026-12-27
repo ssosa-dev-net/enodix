@@ -311,6 +311,11 @@ input[type="radio"]:focus-visible {
   outline-offset: 2px;
 }
 
+/* Prose no wider than the eye follows from one line to the next. */
+:where(p.hint, p.note, p.lead, p.empty) {
+  max-width: 75ch;
+}
+
 kbd {
   font-family: var(--font-ui);
   font-size: var(--text-xs);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The Credentials side view: the open workspace's credential profiles
+  // The Logins side view: the open workspace's credential profiles
   // (no secrets shown), the names of its secrets and where both are kept
   // (the keychain, or the vault and its state). Profiles the workspace
   // names that are not stored here stand out and are set up in place.
@@ -80,7 +80,7 @@
     typed = false;
   });
   closesWithWorkspace(
-    () => heading && `“${heading}” in Credentials`,
+    () => heading && `“${heading}” in Logins`,
     () => typed,
   );
   /** What the credential agent was asked lately (#95), newest first. */
@@ -186,7 +186,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="credentials" data-credentials data-mode={mode.kind} {onkeydown}>
   <header data-window-bar data-tauri-drag-region="deep">
-    <h2>Credentials</h2>
+    <h2>Logins</h2>
     <IconButton
       icon={Plus}
       data-profile-new

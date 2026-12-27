@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The Config backups side view (#70): the workspace's hosts that have
+  // The Backups side view (#70): the workspace's hosts that have
   // kept configurations, in tree order, each with when it was last backed
   // up and whether that backup changed anything. A host opens its config
   // history in a tab. It refetches whenever a backup keeps or checks a
@@ -70,7 +70,7 @@
 
 <div class="backups" data-backups-view>
   <header data-window-bar data-tauri-drag-region="deep">
-    <h2>Config backups</h2>
+    <h2>Backups</h2>
   </header>
 
   {#if !workspace}
@@ -83,11 +83,8 @@
   {:else if hosts.length === 0}
     <div class="empty" data-backups-empty>
       <p class="hint">
-        No host of this workspace has been backed up yet. A backup fetches each
-        device's configuration with its platform's show-config command and keeps
-        a version whenever it changed; run one on a folder, a saved filter or a
-        host from its menu in Hosts, or turn on "Back up on login" in a host's
-        settings.
+        No backups yet. A backup reads a device's configuration and keeps a
+        version each time it changed.
       </p>
       <div class="row">
         <FolderSelect

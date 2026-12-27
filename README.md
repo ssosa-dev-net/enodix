@@ -159,7 +159,7 @@ silent installs, the data folders and removing everything.
    tags: [core]
    ```
 
-3. Create the credential profile `northwind-ops` in the **Credentials** view.
+3. Create the credential profile `northwind-ops` in the **Logins** view.
 4. Double-click the host to connect.
 5. Save a snippet and run it on a folder from the **Jobs** view.
 

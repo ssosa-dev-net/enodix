@@ -127,7 +127,7 @@ Nautobot) and writes them as host files of a workspace. It goes one way,
 from the system into the workspace, and it never deletes anything. It is not
 part of the app's window: run it by hand or from a scheduler.
 
-First keep the API token as a named secret of the workspace (**Credentials**,
+First keep the API token as a named secret of the workspace (**Logins**,
 Secrets), say `netbox-token`. The token is never an argument, a variable or a
 file, and never printed. Then look before you write:
 
@@ -590,7 +590,7 @@ command line it does not understand.
 
 Some approvals keep a stored login from going where a workspace edit sends
 it. The app gives them in its card of the logins that wait for a yes and in
-its Credentials view. On a computer that runs only `enodix-cli` or the
+its Logins view. On a computer that runs only `enodix-cli` or the
 Python package (an automation host with no desktop), these commands give
 the same approvals:
 
