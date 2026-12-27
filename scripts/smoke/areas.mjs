@@ -20,6 +20,7 @@
 // shows; CI does so every night.
 
 import { configurationChecks } from "./checks.mjs";
+import { resultTables } from "./tables.mjs";
 import { fileJob, fileTransfers, filesTab } from "./files.mjs";
 import { firstWindow, updateCheck } from "./first-window.mjs";
 import {
@@ -358,6 +359,13 @@ export const AREAS = [
     start: "session",
     needs: ["jobs"],
     run: configurationChecks,
+  },
+  {
+    name: "resultTables",
+    group: "jobs",
+    start: "session",
+    needs: ["jobs"],
+    run: resultTables,
   },
   {
     name: "hostSelection",

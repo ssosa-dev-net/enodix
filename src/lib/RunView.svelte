@@ -28,7 +28,7 @@
     stateText,
   } from "./jobs";
   import { followKeptRuns, liveJob, liveJobs } from "./jobs.svelte";
-  import { runTitles } from "./jobTabs.svelte";
+  import { runsAsTable, runTitles } from "./jobTabs.svelte";
   import {
     goOnAnyway,
     inventory,
@@ -37,6 +37,7 @@
     workspaceHere,
   } from "./inventory.svelte";
   import LoginWarnings from "./LoginWarnings.svelte";
+  import RunTable from "./RunTable.svelte";
   import SaveJobForm from "./SaveJobForm.svelte";
   import { sizeText } from "./files";
   import { pickWorkspaceFolder } from "./workspace";
@@ -91,6 +92,9 @@
   $effect(() => {
     if (run) runTitles[run.id] = stepTitle(run.step);
   });
+  const asTable = $derived(
+    run?.step.kind === "snippet" && runsAsTable[selected] === true,
+  );
   const live = $derived(selected ? liveJob(selected) : undefined);
   const isRunning = (id: string) =>
     running.has(id) || (liveJob(id) !== undefined && !liveJob(id)!.finished);
@@ -482,6 +486,18 @@
             onclick={detach}>Open in window</button
           >
         {/if}
+        {#if run.step.kind === "snippet" && !run.not_run && !isRunning(run.id)}
+          {@const id = run.id}
+          <button
+            type="button"
+            data-run-action="table"
+            title={runsAsTable[id]
+              ? "What each host answered, as it came"
+              : "What the hosts answered, side by side"}
+            onclick={() => (runsAsTable[id] = !runsAsTable[id])}
+            >{runsAsTable[id] ? "Show as text" : "Show as table"}</button
+          >
+        {/if}
         {#if !detached && run.step.kind === "enrich" && run.ended}
           {@const id = run.id}
           <button
@@ -591,103 +607,119 @@
         </dl>
       {/if}
 
-      <div class="hosts">
-        {#each run.hosts as entry (entry.id)}
-          {@const state = stateOf(run, entry.id)}
-          <button
-            type="button"
-            class:selected={entry.id === host}
-            data-run-host={entry.id}
-            data-host-state={state.kind}
-            onclick={() => (host = entry.id)}
-          >
-            <span class="state {state.kind}"
-              >{runState(run) === "interrupted" && !isFinal(state)
-                ? "Not finished"
-                : stateLabel(run, state)}</span
+      {#if asTable}
+        {@const id = run.id}
+        {#key id}
+          <RunTable
+            {workspace}
+            run={id}
+            onhost={(shown) => {
+              host = shown;
+              runsAsTable[id] = false;
+            }}
+          />
+        {/key}
+      {:else}
+        <div class="hosts">
+          {#each run.hosts as entry (entry.id)}
+            {@const state = stateOf(run, entry.id)}
+            <button
+              type="button"
+              class:selected={entry.id === host}
+              data-run-host={entry.id}
+              data-host-state={state.kind}
+              onclick={() => (host = entry.id)}
             >
-            <span>{entry.name}</span>
-            {#if stateReason(state) !== null}
-              <span
-                class="reason"
-                class:quiet={state.kind === "notTried"}
-                data-run-reason>{stateReason(state)}</span
+              <span class="state {state.kind}"
+                >{runState(run) === "interrupted" && !isFinal(state)
+                  ? "Not finished"
+                  : stateLabel(run, state)}</span
               >
-            {/if}
-            {#if live?.waits[entry.id]}
-              <span class="reason quiet" data-run-waits
-                >waits for {live.waits[entry.id]}</span
-              >
-            {/if}
-            {#if entry.destination}
-              <span class="backup" data-run-destination={entry.destination}
-                >{entry.destination}</span
-              >
-            {/if}
-            {#if (live?.bytes[entry.id] ?? entry.bytes) !== undefined}
-              {@const bytes = (live?.bytes[entry.id] ?? entry.bytes)!}
-              <span class="backup" data-run-bytes={bytes}
-                >{sizeText(bytes)}
-                {run.step.kind === "fetchFile" ? "fetched" : "sent"}</span
-              >
-            {/if}
-            {#if live?.fetched[entry.id] ?? entry.fetched}
-              {@const fetched = (live?.fetched[entry.id] ?? entry.fetched)!}
-              <span class="backup" data-run-fetched={fetched.path}
-                >{fetched.path}</span
-              >
-              {#if fetched.hashes}
-                <span class="backup hash" data-run-fetched-sha256
-                  >SHA-256 {fetched.hashes.sha256}</span
+              <span>{entry.name}</span>
+              {#if stateReason(state) !== null}
+                <span
+                  class="reason"
+                  class:quiet={state.kind === "notTried"}
+                  data-run-reason>{stateReason(state)}</span
                 >
               {/if}
-            {/if}
-            {#if (live?.exits[entry.id] ?? entry.exit_status) !== undefined}
-              <span
-                class="backup"
-                data-run-exit-status={live?.exits[entry.id] ??
-                  entry.exit_status}
-                >exit status {live?.exits[entry.id] ?? entry.exit_status}</span
-              >
-            {/if}
-            {#if live?.neighbours[entry.id] ?? entry.neighbours}
-              {@const found = (live?.neighbours[entry.id] ?? entry.neighbours)!}
-              <span class="backup" data-run-neighbours={found.count}
-                >{visible(foundText(found))}</span
-              >
-            {/if}
-            {#if live?.backups[entry.id] ?? entry.backup}
-              {@const outcome = (live?.backups[entry.id] ?? entry.backup)!}
-              <span
-                class="backup"
-                class:shrunk={outcome.kind === "saved" && outcome.shrunk}
-                data-run-backup={outcome.kind}>{outcomeText(outcome)}</span
-              >
-            {/if}
-          </button>
-        {/each}
-        {#each run.targets ?? [] as entry (entry.id)}
-          <div class="skipped" data-run-target={entry.id}>
-            <span class="state">In inventory</span>
-            <span>{entry.name}</span>
-            <span class="reason">{entry.address}</span>
-          </div>
-        {/each}
-        {#each run.skipped as entry (entry.id)}
-          <div class="skipped" data-run-skipped={entry.id}>
-            <span class="state">Skipped</span>
-            <span>{entry.name}</span>
-            <span class="reason">{entry.reason}</span>
-          </div>
-        {/each}
-      </div>
+              {#if live?.waits[entry.id]}
+                <span class="reason quiet" data-run-waits
+                  >waits for {live.waits[entry.id]}</span
+                >
+              {/if}
+              {#if entry.destination}
+                <span class="backup" data-run-destination={entry.destination}
+                  >{entry.destination}</span
+                >
+              {/if}
+              {#if (live?.bytes[entry.id] ?? entry.bytes) !== undefined}
+                {@const bytes = (live?.bytes[entry.id] ?? entry.bytes)!}
+                <span class="backup" data-run-bytes={bytes}
+                  >{sizeText(bytes)}
+                  {run.step.kind === "fetchFile" ? "fetched" : "sent"}</span
+                >
+              {/if}
+              {#if live?.fetched[entry.id] ?? entry.fetched}
+                {@const fetched = (live?.fetched[entry.id] ?? entry.fetched)!}
+                <span class="backup" data-run-fetched={fetched.path}
+                  >{fetched.path}</span
+                >
+                {#if fetched.hashes}
+                  <span class="backup hash" data-run-fetched-sha256
+                    >SHA-256 {fetched.hashes.sha256}</span
+                  >
+                {/if}
+              {/if}
+              {#if (live?.exits[entry.id] ?? entry.exit_status) !== undefined}
+                <span
+                  class="backup"
+                  data-run-exit-status={live?.exits[entry.id] ??
+                    entry.exit_status}
+                  >exit status {live?.exits[entry.id] ??
+                    entry.exit_status}</span
+                >
+              {/if}
+              {#if live?.neighbours[entry.id] ?? entry.neighbours}
+                {@const found = (live?.neighbours[entry.id] ??
+                  entry.neighbours)!}
+                <span class="backup" data-run-neighbours={found.count}
+                  >{visible(foundText(found))}</span
+                >
+              {/if}
+              {#if live?.backups[entry.id] ?? entry.backup}
+                {@const outcome = (live?.backups[entry.id] ?? entry.backup)!}
+                <span
+                  class="backup"
+                  class:shrunk={outcome.kind === "saved" && outcome.shrunk}
+                  data-run-backup={outcome.kind}>{outcomeText(outcome)}</span
+                >
+              {/if}
+            </button>
+          {/each}
+          {#each run.targets ?? [] as entry (entry.id)}
+            <div class="skipped" data-run-target={entry.id}>
+              <span class="state">In inventory</span>
+              <span>{entry.name}</span>
+              <span class="reason">{entry.address}</span>
+            </div>
+          {/each}
+          {#each run.skipped as entry (entry.id)}
+            <div class="skipped" data-run-skipped={entry.id}>
+              <span class="state">Skipped</span>
+              <span>{entry.name}</span>
+              <span class="reason">{entry.reason}</span>
+            </div>
+          {/each}
+        </div>
 
-      <pre
-        class="output"
-        data-run-output={host ?? ""}>{#if host && output === null}<span
-            class="note"
-            data-run-reading>Reading the output…</span
-          >{:else}{output ?? ""}{/if}</pre>
+        <pre
+          class="output"
+          data-run-output={host ?? ""}>{#if host && output === null}<span
+              class="note"
+              data-run-reading>Reading the output…</span
+            >{:else}{output ?? ""}{/if}</pre>
+      {/if}
 
       <form
         class="row"

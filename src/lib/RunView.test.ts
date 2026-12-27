@@ -388,3 +388,50 @@ test("what was found in one run is not shown once another is", async () => {
       .disabled,
   ).toBe(false);
 });
+
+test("a snippet's run shows its table and a host's text again (#712)", async () => {
+  shell.answer("job_run_table", () => ({
+    commands: [{ name: "show clock", hosts: 1 }],
+    untabled: [],
+    table: {
+      name: "show clock",
+      columns: ["time"],
+      rows: [{ host: "r1.yaml", name: "r1", cells: ["10:00"] }],
+      more: 0,
+      emptyColumns: [],
+      without: [],
+    },
+    unread: [],
+    problems: [],
+  }));
+  shell.answer("job_run_output", () => "r1#show clock");
+  const button = () =>
+    document.querySelector<HTMLElement>("[data-run-action=table]");
+  await show(kept({}));
+  expect(button()).toBeNull();
+  unmount(component!);
+
+  const host = { id: "r1.yaml", name: "r1", address: "192.0.2.1" };
+  await show(
+    kept({
+      id: "2026-12-20_03-00-00",
+      step: { kind: "snippet", name: "Clock" } as StoredRun["step"],
+      hosts: [
+        { ...host, state: { kind: "done" }, file: "output/r1.txt" },
+      ] as StoredRun["hosts"],
+    }),
+  );
+  button()!.click();
+  await settle();
+  flushSync();
+  expect(document.querySelector("[data-run-host]")).toBeNull();
+  document.querySelector<HTMLElement>("[data-table-row] button")!.click();
+  await settle();
+  flushSync();
+  expect(document.querySelector("[data-run-table]")).toBeNull();
+  expect(
+    document
+      .querySelector("[data-run-output]")
+      ?.getAttribute("data-run-output"),
+  ).toBe("r1.yaml");
+});

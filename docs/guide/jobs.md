@@ -413,6 +413,8 @@ they count as done all the same.
 
 From a run you can:
 
+- **Show as table**: what the devices answered to a show command, side by side
+  ([Results as a table](#results-as-a-table)).
 - **Search**: type text to search every device's output at once. The result
   lists each device that shows it, with the matching lines and their line
   numbers (up to 100 lines per device are listed; the count covers them all).
@@ -449,6 +451,72 @@ Nothing is encrypted, and nothing is deleted for you unless you ask for it
 before this one held your answers to secret-looking variables in their
 description file; the first start of this version removes them from those
 files (and says how many) and touches nothing else.
+
+### Results as a table
+
+After a snippet has run, **Show as table** (in the finished job, or in its run
+under **Past runs**) puts the answers of all devices in one table, a row for
+each interface, neighbour, route or whatever the command lists. Nothing is sent
+to a device for it: the table is read from the output already kept, so it works
+for older runs too.
+
+- Click a column's name to sort, again to sort the other way, and a third time
+  for the order the devices gave. Ports sort by their numbers.
+- **Filter the rows** keeps the rows that hold every word you type.
+- Click a device's name to see its text; **Show as table** goes back.
+- **Save as CSV…** writes every row, also those filtered out.
+- If the snippet has several show commands, choose one at the top. It does not
+  matter how a command was typed: `sh ip int br` is found as
+  `show ip interface brief`.
+- A device with no row in the table is listed under it, with the reason.
+
+`show version` has the same first columns on Cisco IOS, IOS XE and NX-OS, Arista
+EOS and Juniper Junos: model, version, serial and uptime. The other commands
+have the columns of their platform's template. Columns that are empty for every
+device are left out and named under the table.
+
+**Which commands work.** enodix ships the templates of
+[ntc-templates](https://github.com/networktocode/ntc-templates), about 990 for
+the show commands of many platforms, unchanged. They are written by network
+engineers for the text a device prints, so there is nothing to turn on at the
+device. A command that has no template for the device's platform gives no table
+and says so. That is so for every command of Nokia SR Linux and FRR: nobody has
+published templates for them. A device needs a platform (or one it answered as),
+and an answer in an unusual format may give no rows: the text is always there
+to check.
+
+Two limits: an answer that takes longer than 5 seconds to read is given up, and
+the window shows the first 20,000 rows, while the CSV file has them all.
+
+#### Your own templates
+
+Put TextFSM templates in a folder `_templates` at the top of the workspace, so
+that your team shares them. They come before the shipped ones.
+
+- Name the file after the platform and the command, with `_` for blanks:
+  `_templates/srlinux_show_version.textfsm` reads `show version` on `srlinux`.
+  A file with the name of a shipped template replaces that one.
+- Or add a file `_templates/index`, in the format of ntc-templates, if a
+  template serves several commands or their short forms:
+
+  ```
+  Template, Hostname, Platform, Command
+  my_bgp.textfsm, .*, cisco_ios, sh[[ow]] ip bgp su[[mmary]]
+  ```
+
+A template looks like this; the [TextFSM
+documentation](https://github.com/google/textfsm/wiki/TextFSM) explains the
+rest:
+
+```
+Value INTERFACE (\S+)
+Value STATE (up|down)
+
+Start
+  ^${INTERFACE}\s+is ${STATE} -> Record
+```
+
+If a template cannot be read, the table says which file and line.
 
 ### Deleting old runs
 

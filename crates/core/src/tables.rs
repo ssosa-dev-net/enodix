@@ -1,0 +1,560 @@
+//! What the hosts of a job answered to a command, as one table.
+//!
+//! The templates of ntc-templates are shipped as published
+//! (`data/ntc-templates`), and a workspace has its own in
+//! [`TEMPLATES_FOLDER`]; [`textfsm`] reads them. A template can only read
+//! text: it runs nothing and opens nothing.
+//!
+//! [`TablePlan::new`] takes what is needed from the workspace, so that
+//! [`TablePlan::read`], which reads a file per host, holds nothing. A host
+//! whose answer gives no table is listed with the reason, never left out in
+//! silence and never half read: its text is in the run.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::job::results::{OutputRef, ResultsError, RunStore, StoredRun};
+use crate::workspace::{HostId, Workspace};
+
+mod library;
+pub mod textfsm;
+mod transcript;
+
+pub use library::{shipped_template, shipped_templates, TEMPLATES_FOLDER};
+use library::{Found, Library, Source};
+use textfsm::{Cell, ReadError, Table, Template};
+use transcript::{Answer, Prompts};
+
+/// The longest one answer is read.
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+/// The longest all answers of a table are read.
+const TABLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The columns that have one name on every platform, by the shipped
+/// template: what `show version` calls the same thing.
+const SHARED_COLUMNS: [(&str, [(&str, &str); 4]); 4] = [
+    (
+        "cisco_ios_show_version.textfsm",
+        [
+            ("hardware", "model"),
+            ("version", "version"),
+            ("serial", "serial"),
+            ("uptime", "uptime"),
+        ],
+    ),
+    (
+        "cisco_nxos_show_version.textfsm",
+        [
+            ("platform", "model"),
+            ("os", "version"),
+            ("serial", "serial"),
+            ("uptime", "uptime"),
+        ],
+    ),
+    (
+        "arista_eos_show_version.textfsm",
+        [
+            ("model", "model"),
+            ("image", "version"),
+            ("serial_number", "serial"),
+            ("uptime", "uptime"),
+        ],
+    ),
+    (
+        "juniper_junos_show_version.textfsm",
+        [
+            ("model", "model"),
+            ("junos_version", "version"),
+            ("serial_number", "serial"),
+            ("uptime", "uptime"),
+        ],
+    ),
+];
+
+/// A run's commands, and one of them as a table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTables {
+    /// The commands that have a template, in the order they were sent.
+    pub commands: Vec<TabledCommand>,
+    /// What was typed that has none.
+    pub untabled: Vec<UntabledCommand>,
+    /// The one asked for, or the first.
+    pub table: Option<CommandTable>,
+    /// Hosts nothing can be read from, whatever the command.
+    pub unread: Vec<WithoutTable>,
+    /// What is wrong with the workspace's own templates.
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabledCommand {
+    /// The command in full (`show version`), however it was typed: that is
+    /// how the answers of several platforms come together.
+    pub name: String,
+    pub hosts: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UntabledCommand {
+    pub typed: String,
+    /// How often it was typed, on all hosts.
+    pub times: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandTable {
+    pub name: String,
+    /// In small letters, as in `interface` and `ip_address`.
+    pub columns: Vec<String>,
+    pub rows: Vec<TableRow>,
+    /// Rows left out past the most that was asked for.
+    pub more: usize,
+    /// The columns that no host has anything in.
+    pub empty_columns: Vec<String>,
+    /// The hosts that answered and have no row, and why.
+    pub without: Vec<WithoutTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableRow {
+    pub host: HostId,
+    pub name: String,
+    /// One for each column.
+    pub cells: Vec<Cell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WithoutTable {
+    pub host: HostId,
+    pub name: String,
+    pub reason: String,
+}
+
+/// What is needed to make tables of a run.
+#[derive(Debug)]
+pub struct TablePlan {
+    run: StoredRun,
+    /// The workspace's folder: its own templates are read as they are asked
+    /// for.
+    root: PathBuf,
+    /// As [`StoredRun::hosts`].
+    platforms: Vec<Result<HostPlatform, &'static str>>,
+}
+
+#[derive(Debug, Clone)]
+struct HostPlatform {
+    names: Vec<String>,
+    /// What a job types itself before the snippet: nobody asked for a table
+    /// of it.
+    own_lines: Vec<String>,
+    prompts: Prompts,
+}
+
+/// The answers of a run's hosts to one command.
+struct Asked<'t> {
+    name: String,
+    /// The host's place in the run, the template and what it said.
+    answers: Vec<(usize, Found, Answer<'t>)>,
+}
+
+impl TablePlan {
+    pub fn new(workspace: &Workspace, run: StoredRun) -> Self {
+        // One set of patterns for each platform, not for each host.
+        let mut known: HashMap<String, Result<HostPlatform, &'static str>> = HashMap::new();
+        let platforms = run
+            .hosts
+            .iter()
+            .map(|host| {
+                if run.step.runs_script() {
+                    return Err("a script's output has no commands to tell apart");
+                }
+                if workspace.host(&host.id).is_none() {
+                    return Err("it is no longer in the workspace, so its platform is not known");
+                }
+                let definition = workspace
+                    .host_platform(&host.id)
+                    .ok_or("it has no platform: set one to read its output")?;
+                let read = || {
+                    let ignored = definition.ignored_lines.as_deref();
+                    let prompts = Prompts::new(&definition.prompt, ignored)
+                        .ok_or("the prompt of its platform cannot be read")?;
+                    let mut names = vec![definition.name.clone()];
+                    names.extend(definition.other_names.iter().cloned());
+                    let own = [&definition.privilege_command, &definition.disable_paging];
+                    let own_lines = own.into_iter().flatten().flat_map(|text| text.lines());
+                    Ok(HostPlatform {
+                        names,
+                        own_lines: own_lines.map(|line| line.trim().to_string()).collect(),
+                        prompts,
+                    })
+                };
+                let known = known.entry(definition.name.clone());
+                known.or_insert_with(read).clone()
+            })
+            .collect();
+        Self {
+            root: workspace.root().to_path_buf(),
+            run,
+            platforms,
+        }
+    }
+
+    /// The commands of the run, with the table of `command` (one of their
+    /// names; the first when `None`) and at most `most` of its rows.
+    pub fn read(
+        &self,
+        store: &RunStore,
+        command: Option<&str>,
+        most: usize,
+    ) -> Result<RunTables, ResultsError> {
+        let library = Library::new(&self.root);
+        let mut found = RunTables {
+            problems: library.problems.clone(),
+            ..RunTables::default()
+        };
+        let mut outputs = Vec::new();
+        for (index, host) in self.run.hosts.iter().enumerate() {
+            match &self.platforms[index] {
+                Ok(platform) => {
+                    let output = OutputRef {
+                        run: self.run.id.clone(),
+                        host: host.id.clone(),
+                    };
+                    outputs.push((index, platform, store.output(&self.run.workspace, &output)?));
+                }
+                Err(reason) => found.unread.push(self.without(index, *reason)),
+            }
+        }
+        let mut asked: Vec<Asked<'_>> = Vec::new();
+        for (index, platform, output) in &outputs {
+            let host = &self.run.hosts[*index];
+            let answers = platform.prompts.answers(output);
+            if answers.is_empty() && host.state.is_final() {
+                found
+                    .unread
+                    .push(self.without(*index, "it answered no command"));
+            }
+            for answer in answers {
+                let template = library.find(&host.name, &platform.names, answer.command);
+                let Some(template) = template else {
+                    if !platform.own_lines.iter().any(|l| l == answer.command) {
+                        untabled(&mut found.untabled, answer.command);
+                    }
+                    continue;
+                };
+                let name = template.title.clone();
+                let answer = (*index, template, answer);
+                match asked.iter_mut().find(|asked| asked.name == name) {
+                    Some(asked) => asked.answers.push(answer),
+                    None => asked.push(Asked {
+                        name,
+                        answers: vec![answer],
+                    }),
+                }
+            }
+        }
+        found.commands = asked
+            .iter()
+            .map(|asked| {
+                let mut hosts: Vec<usize> = asked.answers.iter().map(|answer| answer.0).collect();
+                hosts.dedup();
+                TabledCommand {
+                    name: asked.name.clone(),
+                    hosts: hosts.len(),
+                }
+            })
+            .collect();
+        let shown = match command {
+            Some(name) => asked.iter().find(|asked| asked.name == name),
+            None => asked.first(),
+        };
+        found.table = shown.map(|asked| self.table(&library, asked, most));
+        Ok(found)
+    }
+
+    fn without(&self, index: usize, reason: impl Into<String>) -> WithoutTable {
+        let host = &self.run.hosts[index];
+        WithoutTable {
+            host: host.id.clone(),
+            name: host.name.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn table(&self, library: &Library, asked: &Asked<'_>, most: usize) -> CommandTable {
+        let end = Instant::now() + TABLE_LIMIT;
+        let mut whole = CommandTable {
+            name: asked.name.clone(),
+            ..CommandTable::default()
+        };
+        let mut loaded: HashMap<&Source, Result<Template, String>> = HashMap::new();
+        let mut tables = Vec::new();
+        for (index, found, answer) in &asked.answers {
+            for source in &found.sources {
+                loaded.entry(source).or_insert_with(|| library.load(source));
+            }
+            let templates = found.sources.iter().map(|source| loaded[source].as_ref());
+            let left = end.saturating_duration_since(Instant::now());
+            let read = templates
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(Clone::clone)
+                .and_then(|templates| answer_table(&templates, answer, left.min(ANSWER_LIMIT)));
+            match read {
+                Ok(table) if table.rows.is_empty() => {
+                    let reason = "its answer has nothing that the template looks for";
+                    whole.without.push(self.without(*index, reason));
+                }
+                Ok(table) => {
+                    let table = with_shared_names(&found.sources[0].name, table);
+                    tables.push((*index, table));
+                }
+                Err(reason) => whole.without.push(self.without(*index, reason)),
+            }
+        }
+
+        // The columns of all of them, the shared ones first.
+        let mut places: BTreeMap<String, usize> = BTreeMap::new();
+        let shared = SHARED_COLUMNS[0].1.iter().map(|(_, name)| *name);
+        let is_shared = |table: &Table| shared.clone().all(|n| table.header.iter().any(|h| h == n));
+        if tables.iter().any(|(_, table)| is_shared(table)) {
+            whole.columns.extend(shared.clone().map(str::to_string));
+        }
+        for (index, name) in whole.columns.iter().enumerate() {
+            places.insert(name.clone(), index);
+        }
+        for (_, table) in &tables {
+            for name in &table.header {
+                if !places.contains_key(name) {
+                    places.insert(name.clone(), whole.columns.len());
+                    whole.columns.push(name.clone());
+                }
+            }
+        }
+        let mut used = vec![false; whole.columns.len()];
+        for (_, table) in &tables {
+            for row in &table.rows {
+                for (name, cell) in table.header.iter().zip(row) {
+                    used[places[name]] |= !cell.is_empty();
+                }
+            }
+        }
+        for (index, table) in tables {
+            let host = &self.run.hosts[index];
+            for row in table.rows {
+                if whole.rows.len() == most {
+                    whole.more += 1;
+                    continue;
+                }
+                let mut cells = vec![Cell::Text(String::new()); used.len()];
+                for (name, cell) in table.header.iter().zip(row) {
+                    cells[places[name]] = cell;
+                }
+                whole.rows.push(TableRow {
+                    host: host.id.clone(),
+                    name: host.name.clone(),
+                    cells: kept(cells, &used),
+                });
+            }
+        }
+        for (name, used) in whole.columns.iter().zip(&used) {
+            if !used {
+                whole.empty_columns.push(name.clone());
+            }
+        }
+        whole.columns = kept(whole.columns, &used);
+        whole
+    }
+}
+
+fn untabled(untabled: &mut Vec<UntabledCommand>, typed: &str) {
+    match untabled.iter_mut().find(|command| command.typed == typed) {
+        Some(command) => command.times += 1,
+        None => untabled.push(UntabledCommand {
+            typed: typed.to_string(),
+            times: 1,
+        }),
+    }
+}
+
+/// Those of `items` whose column is used.
+fn kept<T>(items: Vec<T>, used: &[bool]) -> Vec<T> {
+    let items = items.into_iter().zip(used);
+    items.filter(|(_, used)| **used).map(|(i, _)| i).collect()
+}
+
+/// What the shipped templates make of `text`, the answer of a device of
+/// `platform` (a name of ntc-templates) to `command`. `None`: they have none
+/// for it. The columns have the templates' own names.
+pub fn shipped_table(platform: &str, command: &str, text: &str) -> Option<Result<Table, String>> {
+    let library = Library::shipped();
+    let found = library.find("", &[platform.to_string()], command)?;
+    let answer = Answer {
+        command,
+        lines: textfsm::lines(text)
+            .enumerate()
+            .map(|(index, line)| (index + 1, line))
+            .collect(),
+        complete: true,
+    };
+    let sources = found.sources.iter().map(|source| library.load(source));
+    let templates: Result<Vec<Template>, String> = sources.collect();
+    Some(templates.and_then(|templates| {
+        let templates: Vec<&Template> = templates.iter().collect();
+        answer_table(&templates, &answer, ANSWER_LIMIT)
+    }))
+}
+
+/// The table `templates` make of an answer, or why they make none.
+fn answer_table(
+    templates: &[&Template],
+    answer: &Answer<'_>,
+    limit: Duration,
+) -> Result<Table, String> {
+    if !answer.complete {
+        return Err("its answer was cut off".into());
+    }
+    let text: Vec<&str> = answer.lines.iter().map(|(_, line)| *line).collect();
+    let text = text.join("\n") + "\n";
+    let in_run = |line: usize| {
+        answer
+            .lines
+            .get(line - 1)
+            .map_or(line, |(number, _)| *number)
+    };
+    let end = Instant::now() + limit;
+    let mut whole: Option<(Table, Vec<bool>)> = None;
+    for template in templates {
+        let left = end.saturating_duration_since(Instant::now());
+        let table = template.read(&text, left).map_err(|error| match error {
+            ReadError::Unknown { line, .. } => {
+                format!(
+                    "the template does not know line {} of its output",
+                    in_run(line)
+                )
+            }
+            ReadError::TooHard { line, .. } | ReadError::TooLong { line } => {
+                format!(
+                    "it takes too long to read: stopped at line {}",
+                    in_run(line)
+                )
+            }
+            ReadError::TooMany => error.to_string(),
+        })?;
+        match &mut whole {
+            None => whole = Some((table, template.keys().collect())),
+            Some((whole, keys)) => extend(whole, keys, table),
+        }
+    }
+    let (mut table, _) = whole.ok_or("it has no template")?;
+    for name in &mut table.header {
+        *name = name.to_lowercase();
+    }
+    Ok(table)
+}
+
+/// Adds the columns of `other` that `table` does not have, taken from the
+/// first row of it with the same `keys` (as said for `table`'s columns), or
+/// from the row at the same place where there are no keys. As TextFSM's own
+/// `clitable` does it.
+fn extend(table: &mut Table, keys: &[bool], other: Table) {
+    let at = |name: &String| other.header.iter().position(|column| column == name);
+    let new: Vec<usize> = (0..other.header.len())
+        .filter(|index| !table.header.contains(&other.header[*index]))
+        .collect();
+    let keys: Vec<(usize, Option<usize>)> = (0..keys.len())
+        .filter(|index| keys[*index])
+        .map(|index| (index, at(&table.header[index])))
+        .collect();
+    for (index, row) in table.rows.iter_mut().enumerate() {
+        let same = |from: &&Vec<Cell>| {
+            let mut keys = keys.iter();
+            keys.all(|(mine, theirs)| theirs.is_some_and(|theirs| row[*mine] == from[theirs]))
+        };
+        let from = if keys.is_empty() {
+            other.rows.get(index)
+        } else {
+            other.rows.iter().find(same)
+        };
+        let cell =
+            |column: &usize| from.map_or(Cell::Text(String::new()), |from| from[*column].clone());
+        let cells: Vec<Cell> = new.iter().map(cell).collect();
+        row.extend(cells);
+    }
+    let names = new.iter().map(|index| other.header[*index].clone());
+    table.header.extend(names);
+}
+
+/// `table` with the names of [`SHARED_COLUMNS`].
+fn with_shared_names(template: &str, mut table: Table) -> Table {
+    let Some((_, names)) = SHARED_COLUMNS.iter().find(|(name, _)| *name == template) else {
+        return table;
+    };
+    for (own, shared) in names {
+        let taken = table.header.iter().any(|name| name == shared);
+        if let Some(name) = table.header.iter_mut().find(|name| name == own) {
+            if !taken {
+                *name = (*shared).to_string();
+            }
+        }
+    }
+    table
+}
+
+/// `cell` in one line.
+pub fn cell_text(cell: &Cell) -> String {
+    match cell {
+        Cell::Text(text) => text.clone(),
+        Cell::List(items) => {
+            let items: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    textfsm::Item::Text(text) => text.clone(),
+                    textfsm::Item::Groups(groups) => {
+                        let groups = groups.iter().filter_map(|(name, text)| {
+                            let text = text.as_deref().filter(|text| !text.is_empty())?;
+                            Some(format!("{name}={text}"))
+                        });
+                        groups.collect::<Vec<_>>().join(" ")
+                    }
+                })
+                .collect();
+            items.join(", ")
+        }
+    }
+}
+
+/// `table` as CSV (UTF-8 with a byte order mark, for spreadsheets): a row
+/// for each row, and one for each host without, which says why.
+pub fn table_csv(table: &CommandTable) -> String {
+    use crate::export::csv_row;
+    let mut text = String::from('\u{feff}');
+    let mut header = vec!["host".to_string()];
+    header.extend(table.columns.iter().cloned());
+    if !table.without.is_empty() {
+        header.push("no table".into());
+    }
+    csv_row(&mut text, &header);
+    let blank = |count| std::iter::repeat_n(String::new(), count);
+    for row in &table.rows {
+        let mut cells = vec![row.host.to_string()];
+        cells.extend(row.cells.iter().map(cell_text));
+        cells.extend(blank(header.len() - cells.len()));
+        csv_row(&mut text, &cells);
+    }
+    for without in &table.without {
+        let mut cells = vec![without.host.to_string()];
+        cells.extend(blank(table.columns.len()));
+        cells.push(without.reason.clone());
+        csv_row(&mut text, &cells);
+    }
+    text
+}

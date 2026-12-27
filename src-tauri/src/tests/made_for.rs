@@ -578,6 +578,10 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         }),
     );
     twins.refuses("config_versions", json!({ "host": host }));
+    twins.refuses(
+        "job_run_table",
+        json!({ "run": "2026-12-27_10-00-00", "command": null }),
+    );
 
     assert_eq!(twins.files(), before, "the open workspace is as it was");
     assert_eq!(twins.app.call("profiles_list", json!({})), profiles);

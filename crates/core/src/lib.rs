@@ -50,6 +50,7 @@ pub mod scrollback;
 pub mod serve;
 pub mod session;
 pub mod steps;
+pub mod tables;
 pub mod template;
 pub mod tunnel;
 pub mod update;

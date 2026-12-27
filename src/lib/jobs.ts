@@ -846,6 +846,63 @@ export function compareOutputs(
   return invoke<DiffLine[]>("job_compare", { workspace, old, new: new_ });
 }
 
+/** A cell of a table: a text, or all that a value of the template found. */
+export type TableCell = string | (string | Record<string, string | null>)[];
+
+/** A host with no row in a table, and why. */
+export interface WithoutTable {
+  host: string;
+  name: string;
+  reason: string;
+}
+
+/** What the hosts of a run answered to a command (#712). */
+export interface CommandTable {
+  /** The command in full, however it was typed. */
+  name: string;
+  columns: string[];
+  rows: { host: string; name: string; cells: TableCell[] }[];
+  /** The rows past those given: a CSV file has them all. */
+  more: number;
+  emptyColumns: string[];
+  without: WithoutTable[];
+}
+
+export interface RunTables {
+  commands: { name: string; hosts: number }[];
+  /** What was typed that has no template. */
+  untabled: { typed: string; times: number }[];
+  table: CommandTable | null;
+  /** Hosts nothing can be read from, whatever the command. */
+  unread: WithoutTable[];
+  /** What is wrong with the workspace's own templates. */
+  problems: string[];
+}
+
+/** The answers to `command` (the run's first when null) as a table. */
+export function runTable(
+  workspace: WorkspaceRoot,
+  run: string,
+  command: string | null,
+) {
+  return invoke<RunTables>("job_run_table", { workspace, run, command });
+}
+
+/** Writes all of the table to the file at `path`, as CSV. */
+export function exportRunTable(
+  workspace: WorkspaceRoot,
+  run: string,
+  command: string,
+  path: string,
+) {
+  return invoke<void>("job_run_table_export", {
+    workspace,
+    run,
+    command,
+    path,
+  });
+}
+
 /** Copies a run into `folder`; the copy's path. */
 export function exportRun(
   workspace: WorkspaceRoot,

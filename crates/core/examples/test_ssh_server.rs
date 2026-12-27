@@ -91,6 +91,12 @@ This is the test server's login banner.
 
 /// The hostname of the `--device` server's shell.
 const DEVICE_HOSTNAME: &str = "lab-r1";
+/// Its interfaces, as an IOS device lists them.
+const INTERFACES: &str = "\
+Interface              IP-Address      OK? Method Status                Protocol
+GigabitEthernet10      unassigned      YES unset  administratively down down
+GigabitEthernet2       192.0.2.1       YES manual up                    up
+";
 /// What it hears over LLDP, asked as an IOS device is.
 const LLDP_NEIGHBOUR: &str = "\
 ------------------------------------------------
@@ -243,6 +249,7 @@ async fn main() {
     if let Some(device) = &device {
         device.set_answer("show lldp", LLDP_NEIGHBOUR);
         device.set_answer("show cdp", "% CDP is not enabled\n");
+        device.set_answer("sh ip int", INTERFACES);
     }
     if let Some(folder) = &sftp_folder {
         std::fs::create_dir_all(folder).expect("the SFTP folder can be created");
