@@ -750,7 +750,10 @@ not on PyPI.
    data folder), installs this release over it and starts it: every file
    must then be in the local data folder, the same bytes, and gone from
    the roaming one, the settings must still be there, and a second start
-   must change nothing (#128). Then it installs this release,
+   must change nothing (#128). A previous release from 0.9.0 on already
+   keeps everything in its place, so there the files are put where that
+   release keeps them, and none may move or change: to check the move too,
+   run it once more with `enodix_0.8.1_x64-setup.exe`. Then it installs this release,
    starts the app and waits for its window, puts two saved logins of the
    app's and one of another program in Credential Manager, upgrades over
    itself in passive mode as the updater would, and uninstalls through the
