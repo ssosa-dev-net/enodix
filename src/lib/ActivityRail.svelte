@@ -8,12 +8,18 @@
 
   /** The rail's views, in order, with their names and shortcuts (Ctrl+Shift
    * and the letter; none of them is a key terminals or tmux rely on). */
-  export const SIDE_VIEWS: { view: SideView; name: string; key: string }[] = [
+  export const SIDE_VIEWS: {
+    view: SideView;
+    name: string;
+    /** Under the icon, where the name is too long. */
+    short?: string;
+    key: string;
+  }[] = [
     { view: "hosts", name: "Hosts", key: "H" },
     { view: "snippets", name: "Snippets", key: "S" },
     { view: "jobs", name: "Jobs", key: "J" },
-    { view: "backups", name: "Config backups", key: "G" },
-    { view: "credentials", name: "Credentials", key: "L" },
+    { view: "backups", name: "Config backups", short: "Backups", key: "G" },
+    { view: "credentials", name: "Credentials", short: "Logins", key: "L" },
   ];
 
   /** Each side view's icon (the rail's, and the palette's). */
@@ -31,6 +37,7 @@
   // view, and clicking the open view's icon folds the side view away.
   import Settings from "@lucide/svelte/icons/settings";
   import { runningCount } from "./jobs.svelte";
+  import { preferences } from "./preferences.svelte";
 
   interface Props {
     /** The view the side view shows (or would show, when folded). */
@@ -53,6 +60,7 @@
     onpreferences,
   }: Props = $props();
 
+  const names = $derived(preferences.current.railNames);
   const running = $derived(runningCount());
   const elsewhere = $derived(runningCount(true));
 
@@ -100,6 +108,7 @@
   aria-label="Side views"
   aria-orientation="vertical"
   data-rail-folded={folded || undefined}
+  class:names
 >
   {#each SIDE_VIEWS as each (each.view)}
     {@const Icon = SIDE_VIEW_ICONS[each.view]}
@@ -119,6 +128,9 @@
       onclick={() => onselect(each.view)}
     >
       <Icon size={20} aria-hidden="true" />
+      {#if names}
+        <span class="label" aria-hidden="true">{each.short ?? each.name}</span>
+      {/if}
       {#if marked}
         <span class="mark {marked}" aria-hidden="true"></span>
       {/if}
@@ -132,6 +144,7 @@
     onclick={onpreferences}
   >
     <Settings size={20} aria-hidden="true" />
+    {#if names}<span class="label" aria-hidden="true">Settings</span>{/if}
   </button>
 </div>
 
@@ -160,6 +173,18 @@
     color: var(--muted);
   }
 
+  .names .icon {
+    align-content: center;
+    gap: var(--space-0-5);
+    width: 58px;
+    height: 48px;
+  }
+
+  .label {
+    font-size: var(--text-xs);
+    line-height: 1.2;
+  }
+
   .icon:hover:not(:disabled) {
     color: var(--text);
     background: var(--surface-raised);
@@ -178,7 +203,7 @@
   .icon.open::before {
     content: "";
     position: absolute;
-    left: calc(-1 * var(--space-1));
+    left: -3px;
     top: 6px;
     bottom: 6px;
     width: 2px;
@@ -188,6 +213,10 @@
 
   .foot {
     margin-top: auto;
+  }
+
+  .names .mark {
+    right: 16px;
   }
 
   .mark {

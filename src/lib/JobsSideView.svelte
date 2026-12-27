@@ -4,7 +4,11 @@
   // progress, the workspace's saved jobs, its schedules on this computer
   // (#329), then every kept run, newest first. A run opens in a tab (its job's own tab if that is still open);
   // a running one can be cancelled from here.
+  import Plus from "@lucide/svelte/icons/plus";
   import Square from "@lucide/svelte/icons/square";
+  import FolderSelect from "./FolderSelect.svelte";
+  import MenuButton from "./MenuButton.svelte";
+  import { newJobEntries } from "./itemMenus";
   import ActivityDay from "./ActivityDay.svelte";
   import SavedJobsPanel from "./SavedJobsPanel.svelte";
   import SchedulesPanel from "./SchedulesPanel.svelte";
@@ -21,6 +25,10 @@
   import { openRunTab } from "./views";
 
   const workspace = $derived(inventory.workspace);
+
+  /** The folder a new job runs on ("" = the whole workspace). */
+  let folder = $state("");
+  const target = $derived({ kind: "folder" as const, path: folder });
 
   let list = $state<RunList | null>(null);
   /** Runs the shell says are still running (by id). */
@@ -172,6 +180,23 @@
       jobs and runs here.
     </p>
   {:else}
+    <div class="new">
+      <FolderSelect
+        tree={workspace.tree}
+        name="new-job-folder"
+        label="Folder the new job runs on"
+        bind:value={folder}
+      />
+      <MenuButton
+        label="New job"
+        icon={Plus}
+        variant="primary"
+        marker="data-new-job"
+        data-new-job-menu
+        entries={newJobEntries(target, jobTargetLabel(target))}
+      />
+    </div>
+
     {#if runningRuns.length > 0}
       <section class="group" data-runs-running={runningRuns.length}>
         <h3>Running</h3>
@@ -193,10 +218,9 @@
         <p class="hint">Loading…</p>
       {:else if list.runs.length === 0 && list.damaged.length === 0}
         <p class="hint" data-runs-empty>
-          No job has run in this workspace yet. Run a snippet, a script or a
-          backup on a folder, a saved filter or a host from its menu in Hosts;
-          every run is kept here until you delete it, or for the days set in
-          Preferences.
+          No job has run in this workspace yet. Start one above, or from the
+          menu of a host, a folder or a selection in Hosts. Its results stay
+          here.
         </p>
       {:else}
         <ul aria-label="Runs, newest first">
@@ -238,6 +262,13 @@
     margin: 0;
     font-size: var(--text-lg);
     font-weight: var(--weight-semibold);
+  }
+
+  .new {
+    display: flex;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid var(--border);
   }
 
   h3 {

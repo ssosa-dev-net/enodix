@@ -45,6 +45,8 @@ export interface Preferences {
   cursorBlink: boolean;
   /** A production pane keeps its red frame with one pane open too. */
   alwaysFrameProduction: boolean;
+  /** The rail shows each view's name under its icon. */
+  railNames: boolean;
   scrollback: number;
   copyOnSelect: boolean;
   rightClickPaste: boolean;
@@ -196,6 +198,7 @@ export const preferences = $state({
     lineHeight: 100,
     cursorBlink: true,
     alwaysFrameProduction: false,
+    railNames: true,
     scrollback: 10_000,
     copyOnSelect: false,
     rightClickPaste: false,

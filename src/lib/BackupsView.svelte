@@ -7,8 +7,14 @@
   // offers to back up a folder.
   import { backedUpHosts, versionTime, type BackedUpHost } from "./jobs";
   import { liveJobs } from "./jobs.svelte";
-  import { inventory, openBackup, openConfigHistory } from "./inventory.svelte";
-  import { findHost, type Folder } from "./workspace";
+  import {
+    inventory,
+    jobTargetLabel,
+    openBackup,
+    openConfigHistory,
+  } from "./inventory.svelte";
+  import FolderSelect from "./FolderSelect.svelte";
+  import { findHost } from "./workspace";
 
   const workspace = $derived(inventory.workspace);
 
@@ -34,11 +40,6 @@
     );
   });
 
-  /** Every folder of the tree, the root first, as paths. */
-  function folders(tree: Folder): Folder[] {
-    return [tree, ...tree.folders.flatMap(folders)];
-  }
-
   const LAST = {
     first: "first backup",
     changed: "changed",
@@ -62,10 +63,8 @@
   }
 
   function backUp() {
-    const tree = workspace?.tree;
-    if (!tree) return;
-    const chosen = folders(tree).find((f) => f.path === folder) ?? tree;
-    openBackup({ kind: "folder", path: chosen.path }, chosen.name);
+    const target = { kind: "folder" as const, path: folder };
+    openBackup(target, jobTargetLabel(target));
   }
 </script>
 
@@ -91,19 +90,12 @@
         settings.
       </p>
       <div class="row">
-        <select
+        <FolderSelect
+          tree={workspace.tree}
           name="backups-folder"
-          aria-label="Folder to back up"
+          label="Folder to back up"
           bind:value={folder}
-        >
-          {#each folders(workspace.tree) as entry (entry.path)}
-            <option value={entry.path}
-              >{entry.path === ""
-                ? `${entry.name} (all hosts)`
-                : entry.path}</option
-            >
-          {/each}
-        </select>
+        />
         <button
           data-backups-back-up
           title="Back up the configuration of every host in this folder"
@@ -232,11 +224,6 @@
     flex-wrap: wrap;
     gap: var(--space-1-5);
     padding: 0 var(--space-3);
-  }
-
-  .row select {
-    flex: 1;
-    min-width: 0;
   }
 
   .hint {

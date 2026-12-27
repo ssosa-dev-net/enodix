@@ -3,18 +3,8 @@
   // The Hosts side view: the workspace's name (opening the switcher), a
   // filter field with the saved filters as chips, the host tree, one add
   // control and a line for the workspace's problems at the foot.
-  import Archive from "@lucide/svelte/icons/archive";
-  import ChevronDown from "@lucide/svelte/icons/chevron-down";
-  import Cpu from "@lucide/svelte/icons/cpu";
-  import FileCode from "@lucide/svelte/icons/file-code";
-  import FileDown from "@lucide/svelte/icons/file-down";
-  import FileUp from "@lucide/svelte/icons/file-up";
-  import Play from "@lucide/svelte/icons/play";
   import Plus from "@lucide/svelte/icons/plus";
   import Search from "@lucide/svelte/icons/search";
-  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
-  import Trash from "@lucide/svelte/icons/trash";
-  import Upload from "@lucide/svelte/icons/upload";
   import TriangleAlert from "@lucide/svelte/icons/triangle-exclamation-point";
   import X from "@lucide/svelte/icons/x";
   import HostTree from "./HostTree.svelte";
@@ -23,34 +13,17 @@
     canMoveInto,
     clearSelection,
     connectHosts,
-    editSettingOf,
     inTreeOrder,
     inventory,
-    jobTargetLabel,
-    move,
-    moveHostsOf,
     moveInto,
     newFilter,
     newFolder,
     newHost,
     openBackup,
-    openEnrich,
-    openNeighbourSearch,
     exportHosts,
-    openCsvImport,
     openJob,
-    openScript,
-    openFetchFile,
-    openSendFile,
-    openNornirImport,
-    openSessionImport,
-    openSshConfigImport,
-    openConfigHistory,
-    openFiles,
-    openForwards,
     remove,
     removeFilter,
-    removeHostsOf,
     rename,
     select,
     targetFolder,
@@ -58,19 +31,26 @@
     workspaceHere,
     type Item,
   } from "./inventory.svelte";
-  import Menu, { type MenuItem } from "./Menu.svelte";
-  import { openTool } from "./probes.svelte";
+  import {
+    filterEntries,
+    folderEntries,
+    hostEntries,
+    importEntries,
+    severalEntries,
+  } from "./itemMenus";
+  import Button from "./Button.svelte";
+  import Menu, { type MenuEntry } from "./Menu.svelte";
+  import MenuButton from "./MenuButton.svelte";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
   import {
     allHosts,
     findHost,
-    openLogFolder,
     resolveSettings,
     type EffectiveSettings,
     type Host,
     type HostSelection,
     type Protocol,
   } from "./workspace";
-  import { otherWays, ownWayBlocked, PROTOCOL_NAMES } from "./ways";
 
   interface Props {
     /** Opens the workspace switcher. */
@@ -119,72 +99,6 @@
   /** Counts the context menus opened, so that a late answer for an
    * earlier one is dropped. */
   let menus = 0;
-  /** Where the add control's menu is open, if it is. */
-  let adding = $state<{ x: number; y: number; opener: Element } | null>(null);
-
-  function openAdd(event: MouseEvent) {
-    if (adding) {
-      adding = null;
-      return;
-    }
-    const opener = event.currentTarget as HTMLElement;
-    const box = opener.getBoundingClientRect();
-    adding = { x: box.left, y: box.bottom + 4, opener };
-  }
-
-  /** The add control's entries: what it creates, in the selected folder
-   * (or the selected host's). */
-  const additions: (MenuItem & { id: string })[] = [
-    { id: "host", label: "New host…", run: () => newHost(targetFolder()) },
-    {
-      id: "folder",
-      label: "New folder…",
-      run: () => newFolder(targetFolder()),
-    },
-    {
-      id: "csv",
-      label: "Import from CSV…",
-      run: () => openCsvImport(targetFolder()),
-      attributes: { "data-open-csv-import": "true" },
-    },
-    {
-      id: "nornir",
-      label: "Import from Nornir…",
-      run: () => openNornirImport(targetFolder()),
-      attributes: { "data-open-nornir-import": "true" },
-    },
-    {
-      id: "ssh-config",
-      label: "Import from SSH config…",
-      run: () => openSshConfigImport(targetFolder()),
-      attributes: { "data-open-ssh-config-import": "true" },
-    },
-    {
-      id: "securecrt",
-      label: "Import from SecureCRT…",
-      run: () => openSessionImport("securecrt", targetFolder()),
-      attributes: { "data-open-securecrt-import": "true" },
-    },
-    {
-      id: "mobaxterm",
-      label: "Import from MobaXterm…",
-      run: () => openSessionImport("mobaxterm", targetFolder()),
-      attributes: { "data-open-mobaxterm-import": "true" },
-    },
-    {
-      id: "putty",
-      label: "Import from PuTTY or KiTTY…",
-      run: () => openSessionImport("putty", targetFolder()),
-      attributes: { "data-open-putty-import": "true" },
-    },
-    {
-      id: "export",
-      label: "Export hosts…",
-      run: () => void exportHosts(),
-      attributes: { "data-export-hosts": "true" },
-    },
-  ];
-
   /** Applies the saved filter `name`, or clears it when it is applied. */
   function toggleFilter(name: string) {
     viewThrough(inventory.activeFilter === name ? null : name);
@@ -335,326 +249,118 @@
     openJob({ kind: "filter", name }, `the hosts of ${name}`);
   }
 
-  /** Runs a script for the hosts the saved filter `name` shows. */
-  function scriptOnFilter(name: string) {
-    openScript({ kind: "filter", name }, `the hosts of ${name}`);
-  }
-
-  /** Sends a file to the hosts the saved filter `name` shows. */
-  function sendFileToFilter(name: string) {
-    openSendFile({ kind: "filter", name }, `the hosts of ${name}`);
-  }
-
-  /** Fetches a file from the hosts the saved filter `name` shows. */
-  function fetchFileFromFilter(name: string) {
-    openFetchFile({ kind: "filter", name }, `the hosts of ${name}`);
-  }
-
   /** Backs up the configs of the hosts the saved filter `name` shows. */
   function backUpFilter(name: string) {
     openBackup({ kind: "filter", name }, `the hosts of ${name}`);
   }
 
-  /** An entry that cannot be used now says why, in place of its tooltip. */
-  function unless(blocked: string | null): Partial<MenuItem> {
-    return blocked === null ? {} : { disabled: true, title: blocked };
-  }
-
-  /** The menu's entries for a selection of several hosts: connecting to
-   * each (#147), the jobs, each on exactly those hosts (#110), and
-   * changing, moving and deleting them (#147). */
-  function severalEntries(ids: string[]): MenuItem[] {
-    const target = { kind: "hosts" as const, ids };
-    const label = jobTargetLabel(target);
-    return [
-      {
-        id: "connect-all",
-        label: "Connect",
-        run: () => void connectAll({ kind: "hosts", ids }),
-      },
-      {
-        id: "run-snippet",
-        label: "Run snippet…",
-        run: () => openJob(target, label),
-      },
-      {
-        id: "run-script",
-        label: "Run script…",
-        run: () => openScript(target, label),
-      },
-      {
-        id: "send-file",
-        label: "Send file…",
-        run: () => openSendFile(target, label),
-      },
-      {
-        id: "fetch-file",
-        label: "Fetch file…",
-        run: () => openFetchFile(target, label),
-      },
-      {
-        id: "back-up",
-        label: "Back up configs",
-        run: () => openBackup(target, label),
-      },
-      {
-        id: "enrich",
-        label: "Fill in from devices…",
-        run: () => openEnrich(target, label),
-      },
-      {
-        id: "neighbours",
-        label: "Find neighbours…",
-        run: () => openNeighbourSearch(target, label),
-      },
-      {
-        id: "edit-setting",
-        label: "Edit setting…",
-        run: () => editSettingOf(ids),
-      },
-      { id: "move", label: "Move to…", run: () => moveHostsOf(ids) },
-      { id: "delete", label: "Delete…", run: () => removeHostsOf(ids) },
-    ];
-  }
-
-  /** The menu's entries for an item: every action of its details too. */
-  function entries(item: Item, settings: EffectiveSettings | null): MenuItem[] {
+  /** The entries of the tree's context menu, for what it opened on. */
+  function menuEntries(at: NonNullable<typeof menu>): MenuEntry[] {
+    const { item, hosts } = at;
+    if (hosts)
+      return severalEntries(
+        hosts,
+        () => void connectAll({ kind: "hosts", ids: hosts }),
+      );
     if (item.kind === "host") {
       const host = workspace ? findHost(workspace.tree, item.id) : null;
-      const name = host?.name ?? item.id;
-      const target = { kind: "hosts" as const, ids: [item.id] };
-      return [
-        {
-          id: "connect",
-          label: "Connect",
-          run: () => connect(item),
-          ...unless(ownWayBlocked(item.id, settings)),
-        },
-        ...otherWays(item.id, settings).map((way) => ({
-          id: `connect-${way.protocol}`,
-          label: `Connect by ${PROTOCOL_NAMES[way.protocol]}`,
-          run: () => connect(item, way.protocol),
-          ...unless(way.blocked),
-        })),
-        { id: "details", label: "Details", run: () => ondetails(item) },
-        {
-          id: "run-snippet",
-          label: "Run snippet…",
-          run: () => openJob(target, name),
-        },
-        {
-          id: "run-script",
-          label: "Run script…",
-          run: () => openScript(target, name),
-        },
-        {
-          id: "send-file",
-          label: "Send file…",
-          run: () => openSendFile(target, name),
-        },
-        {
-          id: "fetch-file",
-          label: "Fetch file…",
-          run: () => openFetchFile(target, name),
-        },
-        {
-          id: "back-up",
-          label: "Back up config",
-          run: () => openBackup(target, name),
-        },
-        {
-          id: "enrich",
-          label: "Fill in from device…",
-          run: () => openEnrich(target, name),
-        },
-        {
-          id: "neighbours",
-          label: "Find neighbours…",
-          run: () => openNeighbourSearch(target, name),
-        },
-        {
-          id: "config-history",
-          label: "Config history",
-          run: () => openConfigHistory(item.id),
-        },
-        // Over SSH: SSH hosts only (#103, #126).
-        ...(settings?.protocol.value === "ssh"
-          ? [
-              {
-                id: "files",
-                label: "Files",
-                run: () => openFiles(item.id),
-              },
-              // Without a terminal (#126).
-              {
-                id: "port-forwards",
-                label: "Port forwards",
-                run: () => openForwards(item.id),
-              },
-            ]
-          : []),
-        // From this computer, whatever the host's protocol (#685).
-        {
-          id: "ping",
-          label: "Ping",
-          run: () => openTool("ping", item.id),
-        },
-        {
-          id: "traceroute",
-          label: "Traceroute",
-          run: () => openTool("trace", item.id),
-        },
-        {
-          id: "log-folder",
-          label: "Open log folder",
-          run: () =>
-            openLogFolder(here, item.id).catch(
-              (error) => (inventory.editError = String(error)),
-            ),
-        },
-        { id: "rename", label: "Rename…", run: () => rename(item) },
-        { id: "move", label: "Move to…", run: () => move(item) },
-        { id: "delete", label: "Delete…", run: () => remove(item) },
-      ];
+      return hostEntries(
+        { id: item.id, name: host?.name ?? item.id },
+        at.settings,
+        { connect: (protocol) => connect(item, protocol) },
+      );
     }
-    const target = { kind: "folder" as const, path: item.path };
-    const label = folderLabel(item.path);
-    const creating: MenuItem[] = [
-      { id: "details", label: "Details", run: () => ondetails(item) },
+    return folderEntries(
+      { path: item.path, name: folderLabel(item.path) },
       {
-        id: "connect-all",
-        label: "Connect to all hosts",
-        run: () => void connectAll({ kind: "folder", path: item.path }),
+        connect: () => void connectAll({ kind: "folder", path: item.path }),
+        details: () => ondetails(item),
       },
-      {
-        id: "new-folder",
-        label: "New folder…",
-        run: () => newFolder(item.path),
-      },
-      { id: "new-host", label: "New host…", run: () => newHost(item.path) },
-      {
-        id: "import-csv",
-        label: "Import CSV…",
-        run: () => openCsvImport(item.path),
-      },
-      {
-        id: "import-nornir",
-        label: "Import Nornir inventory…",
-        run: () => openNornirImport(item.path),
-      },
-      {
-        id: "import-ssh-config",
-        label: "Import SSH config…",
-        run: () => openSshConfigImport(item.path),
-      },
-      {
-        id: "import-securecrt",
-        label: "Import SecureCRT sessions…",
-        run: () => openSessionImport("securecrt", item.path),
-      },
-      {
-        id: "import-mobaxterm",
-        label: "Import MobaXterm sessions…",
-        run: () => openSessionImport("mobaxterm", item.path),
-      },
-      {
-        id: "import-putty",
-        label: "Import PuTTY or KiTTY sessions…",
-        run: () => openSessionImport("putty", item.path),
-      },
-      {
-        id: "run-snippet",
-        label: "Run snippet…",
-        run: () => openJob(target, label),
-      },
-      {
-        id: "run-script",
-        label: "Run script…",
-        run: () => openScript(target, label),
-      },
-      {
-        id: "send-file",
-        label: "Send file…",
-        run: () => openSendFile(target, label),
-      },
-      {
-        id: "fetch-file",
-        label: "Fetch file…",
-        run: () => openFetchFile(target, label),
-      },
-      {
-        id: "back-up",
-        label: "Back up configs",
-        run: () => openBackup(target, label),
-      },
-      {
-        id: "enrich",
-        label: "Fill in from devices…",
-        run: () => openEnrich(target, label),
-      },
-      {
-        id: "neighbours",
-        label: "Find neighbours…",
-        run: () => openNeighbourSearch(target, label),
-      },
-    ];
-    if (item.path === "") return creating;
-    return [
-      ...creating,
-      { id: "rename", label: "Rename…", run: () => rename(item) },
-      { id: "move", label: "Move to…", run: () => move(item) },
-      { id: "delete", label: "Delete", run: () => remove(item) },
-    ];
+    );
   }
+
+  /** What the Add button offers, in the selected folder (or the selected
+   * host's). */
+  const additions: MenuEntry[] = [
+    { id: "host", label: "Host…", run: () => newHost(targetFolder()) },
+    { id: "folder", label: "Folder…", run: () => newFolder(targetFolder()) },
+    { id: "import", label: "Import", entries: importEntries(targetFolder) },
+    { separator: true },
+    {
+      id: "export",
+      label: "Export hosts…",
+      attributes: { "data-export-hosts": "" },
+      title: "Save the hosts the list shows as CSV or JSON",
+      run: () => void exportHosts(),
+    },
+  ];
+
+  /** The menu on the workspace's name: what is about the whole of it. */
+  const workspaceEntries = $derived<MenuEntry[]>([
+    {
+      id: "workspaces",
+      label: workspace ? "Switch workspace…" : "Open a workspace…",
+      attributes: { "data-open-workspaces": "" },
+      shortcut: "Ctrl+Shift+O",
+      title: "Switch to, create or add a workspace",
+      run: onopen,
+    },
+    ...(workspace
+      ? [
+          {
+            id: "search",
+            label: "Search everything…",
+            shortcut: "Ctrl+K",
+            title: "Hosts, snippets and every action",
+            run: () => void (inventory.palette = true),
+          },
+          { separator: true as const },
+          {
+            id: "settings",
+            label: "Workspace settings",
+            title: "What every host inherits (the top folder's settings)",
+            attributes: { "data-workspace-settings": "" },
+            run: () => select({ kind: "folder" as const, path: "" }),
+          },
+          {
+            id: "platforms",
+            label: "Platform definitions",
+            title: "How jobs drive each kind of device",
+            attributes: { "data-open-platforms": "" },
+            run: () => openView("platforms"),
+          },
+          {
+            id: "highlights",
+            label: "Highlight rules",
+            title: "The words coloured in terminals",
+            run: () => openView("highlights"),
+          },
+        ]
+      : []),
+  ]);
 </script>
 
 <svelte:window {onpointermove} {onpointerup} />
 
 <div class="hosts">
   <header data-window-bar data-tauri-drag-region="deep">
-    <button
-      class="name"
-      data-open-workspaces
-      title={`${workspace?.root ?? "No workspace open"}: switch, create or add workspaces (Ctrl+Shift+O)`}
-      onclick={onopen}
-    >
-      <span>{workspace?.tree.name ?? "No workspace"}</span>
-      <ChevronDown size={14} aria-hidden="true" />
-    </button>
-    <IconButton
-      icon={Search}
-      label="Search hosts"
-      title="Search hosts and snippets (Ctrl+K)"
-      disabled={!workspace}
-      onclick={() => (inventory.palette = true)}
+    <MenuButton
+      label={workspace?.tree.name ?? "No workspace"}
+      entries={workspaceEntries}
+      variant="ghost"
+      class="workspace"
+      data-workspace-menu
+      title={workspace?.root ?? "No workspace open"}
     />
-    <IconButton
-      icon={SlidersHorizontal}
-      data-workspace-settings
-      label="Workspace settings"
-      pressed={inventory.selected?.kind === "folder" &&
-        inventory.selected.path === ""}
-      title="Settings of the whole workspace (its top folder)"
-      disabled={!workspace}
-      onclick={() => select({ kind: "folder", path: "" })}
-    />
-    <IconButton
-      icon={Cpu}
-      data-open-platforms
-      label="Platform definitions"
-      title="Platform definitions: how jobs drive each kind of device"
-      disabled={!workspace}
-      onclick={() => openView("platforms")}
-    />
-    <IconButton
-      icon={Plus}
-      data-add-menu
+    <MenuButton
       label="Add"
-      aria-haspopup="menu"
-      aria-expanded={adding !== null}
+      entries={additions}
+      icon={Plus}
+      marker="data-add"
+      data-add-menu
+      menuAttributes={{ "data-add-entries": "" }}
       title="Add a host or folder, or import hosts, in the selected folder"
       disabled={!workspace}
-      onclick={openAdd}
     />
   </header>
 
@@ -666,7 +372,7 @@
           name="host-filter"
           data-host-filter
           type="search"
-          placeholder="Filter hosts"
+          placeholder="Find a host, address or site"
           aria-label="Filter hosts"
           autocomplete="off"
           spellcheck="false"
@@ -704,11 +410,15 @@
           <button
             class="chip save"
             data-save-filter
+            aria-label="Save a filter"
             title={inventory.query.trim()
               ? "Save these words as a filter in the workspace"
               : "Save a filter to the workspace"}
             onclick={() => newFilter(inventory.query.trim())}
-            ><Plus size={12} aria-hidden="true" />Save filter…</button
+            ><Plus
+              size={14}
+              aria-hidden="true"
+            />{#if workspace.filters.length === 0}Save a filter…{/if}</button
           >
         {/if}
       </div>
@@ -722,52 +432,33 @@
                 : `${inventory.filterView.hosts.size} hosts`
               : ""}
           </span>
-          <IconButton
-            icon={Play}
+          <Button
+            size="compact"
+            variant="ghost"
             data-filter-run-snippet
-            label="Run snippet"
             title="Run a saved snippet on the hosts this filter shows, as a job"
             disabled={!inventory.filterView?.hosts.size}
-            onclick={() => runOnFilter(name)}
-          />
-          <IconButton
-            icon={FileCode}
-            data-filter-run-script
-            label="Run script"
-            title="Run a Python script of the workspace for the hosts this filter shows, as a job"
-            disabled={!inventory.filterView?.hosts.size}
-            onclick={() => scriptOnFilter(name)}
-          />
-          <IconButton
-            icon={FileUp}
-            data-filter-send-file
-            label="Send file"
-            title="Send a file from this computer to the hosts this filter shows, as a job"
-            disabled={!inventory.filterView?.hosts.size}
-            onclick={() => sendFileToFilter(name)}
-          />
-          <IconButton
-            icon={FileDown}
-            data-filter-fetch-file
-            label="Fetch file"
-            title="Fetch a named file from the hosts this filter shows into a folder on this computer, as a job"
-            disabled={!inventory.filterView?.hosts.size}
-            onclick={() => fetchFileFromFilter(name)}
-          />
-          <IconButton
-            icon={Archive}
+            onclick={() => runOnFilter(name)}>Run snippet…</Button
+          >
+          <Button
+            size="compact"
+            variant="ghost"
             data-filter-back-up
-            label="Back up configs"
             title="Back up the configuration of the hosts this filter shows"
             disabled={!inventory.filterView?.hosts.size}
-            onclick={() => backUpFilter(name)}
-          />
-          <IconButton
-            icon={Trash}
-            data-filter-delete
-            label="Delete filter"
-            title="Delete this saved filter from the workspace"
-            onclick={() => removeFilter(name)}
+            onclick={() => backUpFilter(name)}>Back up</Button
+          >
+          <MenuButton
+            label="More for this filter"
+            icon={Ellipsis}
+            iconOnly
+            variant="ghost"
+            data-filter-more
+            entries={filterEntries(
+              name,
+              inventory.filterView?.hosts.size ?? 0,
+              () => removeFilter(name),
+            )}
           />
         </div>
       {/if}
@@ -866,15 +557,17 @@
           No hosts yet. Each host is a small file in the workspace folder: add
           one here, or import a list from a CSV file or a Nornir inventory.
         </p>
-        {#each additions.filter(({ id }) => id !== "folder" && id !== "export") as { id, label, run } (id)}
-          <button data-hosts-empty-add={id} onclick={run}>
-            {#if id === "host"}<Plus
-                size={14}
-                aria-hidden="true"
-              />{:else}<Upload size={14} aria-hidden="true" />{/if}
-            {label}
-          </button>
-        {/each}
+        <Button
+          variant="primary"
+          data-hosts-empty-add="host"
+          onclick={() => newHost(targetFolder())}>New host…</Button
+        >
+        <MenuButton
+          label="Import hosts"
+          size="default"
+          entries={importEntries(targetFolder)}
+          data-hosts-empty-import
+        />
       </div>
     {/if}
 
@@ -957,24 +650,9 @@
   </div>
 {/if}
 
-{#if adding}
-  <Menu
-    entries={additions}
-    x={adding.x}
-    y={adding.y}
-    opener={adding.opener}
-    label="Add"
-    marker="data-add"
-    attributes={{ "data-add-entries": "" }}
-    onclose={() => (adding = null)}
-  />
-{/if}
-
 {#if menu}
   <Menu
-    entries={menu.hosts
-      ? severalEntries(menu.hosts)
-      : entries(menu.item, menu.settings)}
+    entries={menuEntries(menu)}
     x={menu.x}
     y={menu.y}
     label={menu.hosts ? `${menu.hosts.length} hosts` : "Actions"}
@@ -1000,31 +678,14 @@
     border-bottom: 1px solid var(--border);
   }
 
-  header .name {
-    flex: 1;
+  /* The workspace's name, as long as there is room; Add stays whole. */
+  header :global(.workspace) {
+    flex: 0 1 auto;
     min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: var(--space-1);
-    border-color: transparent;
-    background: none;
-    justify-content: normal;
+    margin-right: auto;
     padding: 0 var(--space-1-5);
     font-weight: var(--weight-semibold);
     font-size: var(--text-sm);
-    color: var(--text);
-    text-align: left;
-  }
-
-  header .name span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  header .name :global(.lucide-icon) {
-    flex: none;
-    color: var(--muted);
   }
 
   .filtering {
@@ -1077,10 +738,12 @@
     color: var(--muted);
   }
 
+  /* The saved filters, as words over the list: the one applied is
+     underlined. */
   .chips {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--space-1);
+    column-gap: var(--space-3);
   }
 
   .chip {
@@ -1092,26 +755,22 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-height: var(--control-height-small);
-    padding: 0 var(--space-2);
-    border-radius: var(--radius-full);
+    padding: 0;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+    background: none;
     font-size: var(--text-xs);
     color: var(--muted);
   }
 
-  /* Not on a pressed chip, whose text is on the accent (#94: under the
-     mouse it was unreadable). */
-  .chip:hover:not(:disabled, [aria-pressed="true"]) {
+  .chip:hover:not(:disabled) {
     color: var(--text);
   }
 
   .chip[aria-pressed="true"] {
-    color: var(--on-accent);
-    background: var(--accent);
-    border-color: var(--accent);
-  }
-
-  .chip.save {
-    border-style: dashed;
+    color: var(--text);
+    border-bottom-color: var(--accent);
   }
 
   .filter-actions {
@@ -1165,12 +824,6 @@
 
   .empty p {
     margin: 0;
-  }
-
-  .empty button {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-1);
   }
 
   .hint,

@@ -1763,7 +1763,6 @@ export async function sessionWindows({ evaluate, devtools, screenshot, step }) {
     "[data-side-view]",
     "[data-welcome]",
     "[data-new-tab]",
-    "[data-join-pane]",
   ]) {
     if (await window.evaluate(`!!document.querySelector(${json(selector)})`))
       fail(`the session window shows ${selector}`);

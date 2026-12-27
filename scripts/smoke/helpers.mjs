@@ -167,24 +167,6 @@ export async function closePreferences(evaluate) {
   );
 }
 
-/** The menu (Open, Run or More; `data-menu-<name>` is its button) of the
- * host's header that holds each action, by the action's own marker. */
-export const HOST_MENU_OF = {
-  "data-open-files": "open",
-  "data-open-forwards": "open",
-  "data-open-logs": "open",
-  "data-open-config-history": "open",
-  "data-host-run-snippet": "run",
-  "data-host-run-script": "run",
-  "data-host-send-file": "run",
-  "data-host-fetch-file": "run",
-  "data-host-back-up": "run",
-  "data-host-enrich": "run",
-  "data-host-neighbours": "run",
-  "data-host-move": "more",
-  "data-host-delete": "more",
-};
-
 /** Presses `key` in the page with real input events (Escape, Enter,
  * arrows: `code` is the key's name for all of these). */
 export async function pressKey(evaluate, key, code = key, modifiers = 0) {
@@ -218,64 +200,102 @@ export async function pressKey(evaluate, key, code = key, modifiers = 0) {
   });
 }
 
-/** Opens the header menu `name` ("open", "run", "more") of the host shown
- * under `scope` with the mouse, unless it is open; resolves to the menu's
- * selector. */
-export async function openHostMenu(evaluate, name, scope = ".side") {
-  const trigger = `${scope} [data-menu-${name}]`;
-  await until(`the ${name} menu's button`, () =>
-    evaluate(`!!document.querySelector(${JSON.stringify(trigger)})`),
+/** The entry `id` of the menu on screen, whatever it is a menu of. */
+const ENTRY = (id) => `[role=menu] [data-row="${id}"]`;
+
+/** The lists behind an entry, and what each holds (src/lib/itemMenus.ts). */
+const SECOND_MENUS = {
+  "more-jobs": [
+    "run-script",
+    "send-file",
+    "fetch-file",
+    "enrich",
+    "neighbours",
+  ],
+  import: [
+    "import-csv",
+    "import-nornir",
+    "import-ssh-config",
+    "import-securecrt",
+    "import-mobaxterm",
+    "import-putty",
+  ],
+};
+
+/** Clicks the entry `id` of the menu on screen with the mouse, opening the
+ * second list it stands in when it is not in the menu itself. */
+export async function clickEntry(evaluate, id) {
+  const exists = (selector) =>
+    evaluate(`!!document.querySelector(${JSON.stringify(selector)})`);
+  const behind = Object.keys(SECOND_MENUS).find((each) =>
+    SECOND_MENUS[each].includes(id),
   );
-  const menu = `${trigger} + [role=menu]`;
-  if (!(await evaluate(`!!document.querySelector(${JSON.stringify(menu)})`))) {
-    await mouseClick(evaluate, trigger);
+  // An entry that depends on the host's settings (Files: SSH only) is added
+  // once they are resolved, a moment after the menu shows.
+  const where = await until(`${id} in the menu`, async () => {
+    if (await exists(ENTRY(id))) return "first";
+    return behind && (await exists(ENTRY(behind))) ? "second" : null;
+  });
+  if (where === "second") {
+    const entry = `[data-second-menu] [data-row="${id}"]`;
+    await mouseClick(evaluate, ENTRY(behind));
+    await until(`${id} behind ${behind}`, () => exists(entry));
+    await mouseClick(evaluate, entry);
+  } else {
+    await mouseClick(evaluate, ENTRY(id));
   }
-  await until(`the ${name} menu open`, () =>
-    evaluate(`!!document.querySelector(${JSON.stringify(menu)})`),
+  await until(
+    `the menu closed after ${id}`,
+    async () => !(await exists("[role=menu]")),
   );
-  return menu;
 }
 
-/** Closes the host header menus left open (Escape on the open one). */
-export async function closeHostMenus(evaluate, scope = ".side") {
-  const open = `!!document.querySelector(${JSON.stringify(`${scope} [role=menu]`)})`;
-  if (await evaluate(open)) {
-    await pressKey(evaluate, "Escape");
-    await until("the host menu closed", async () => !(await evaluate(open)));
-  }
+/** Opens the menu of the button `trigger` with the mouse, unless it is
+ * open. */
+export async function openMenuOf(evaluate, trigger) {
+  const button = JSON.stringify(trigger);
+  await until(`the menu button ${trigger}`, () =>
+    evaluate(`!!document.querySelector(${button})`),
+  );
+  const open = () =>
+    evaluate(
+      `document.querySelector(${button})?.getAttribute("aria-expanded") === "true"`,
+    );
+  if (!(await open())) await mouseClick(evaluate, trigger);
+  await until(`the menu of ${trigger} open`, open);
 }
 
-/** Whether the host's header offers the action `marker` (`data-open-files`,
- * say): opens the menu that holds it, looks, and closes it again. */
-export async function hostActionOffered(evaluate, marker, scope = ".side") {
-  const menu = await openHostMenu(evaluate, HOST_MENU_OF[marker], scope);
+/** Chooses the entry `id` from the menu of the button `trigger`. */
+export async function chooseEntry(evaluate, trigger, id) {
+  await openMenuOf(evaluate, trigger);
+  await clickEntry(evaluate, id);
+}
+
+/** The "…" of the host's header under `scope` (the details sheet). */
+const hostMenu = (scope) => `${scope} [data-host-menu]`;
+
+/** Whether the host's menu offers the action `id` (files, session-logs…)
+ * itself: opens it, looks, and closes it again. */
+export async function hostActionOffered(evaluate, id, scope = ".side") {
+  await openMenuOf(evaluate, hostMenu(scope));
   const offered = await evaluate(
-    `!!document.querySelector(${JSON.stringify(`${menu} [${marker}]`)})`,
+    `!!document.querySelector(${JSON.stringify(ENTRY(id))})`,
   );
-  await closeHostMenus(evaluate, scope);
+  await pressKey(evaluate, "Escape");
+  await until(
+    "the host's menu closed",
+    async () => !(await evaluate(`!!document.querySelector("[role=menu]")`)),
+  );
   return offered;
 }
 
-/** Runs the host action `marker` of the header under `scope` (the details
- * sheet by default) with the mouse: opens its menu, clicks its entry. */
-export async function hostAction(evaluate, marker, scope = ".side") {
-  const menu = await openHostMenu(evaluate, HOST_MENU_OF[marker], scope);
-  // The host's settings are resolved a moment after the sheet shows, and
-  // an entry that depends on them (Files: SSH only) is added then.
-  await until(`${marker} in the menu`, () =>
-    evaluate(
-      `!!document.querySelector(${JSON.stringify(`${menu} [${marker}]`)})`,
-    ),
-  );
-  await mouseClick(evaluate, `${menu} [${marker}]`);
-  await until(
-    `the menu closed after ${marker}`,
-    async () =>
-      !(await evaluate(
-        `!!document.querySelector(${JSON.stringify(`${scope} [role=menu]`)})`,
-      )),
-  );
-}
+/** Runs the action `id` of the host's menu under `scope`. */
+export const hostAction = (evaluate, id, scope = ".side") =>
+  chooseEntry(evaluate, hostMenu(scope), id);
+
+/** Runs the action `id` of the selected folder's menu in its sheet. */
+export const folderAction = (evaluate, id) =>
+  chooseEntry(evaluate, ".side [data-folder-menu]", id);
 
 /** The host editor tab (#10) on screen. */
 export const HOST_EDITOR = ".slot.view:not([hidden]) [data-view=host]";
@@ -1170,19 +1190,20 @@ export const PANE_TOOLS = {
   "split-right": "[data-split=right]",
   "split-down": "[data-split=down]",
   "close-pane": "[data-close-pane]",
-  "join-pane": "[data-join-pane]",
 };
 
 /**
  * Uses the pane tool `tool` of the tab bar the page expression `bar`
  * gives, with the mouse: its button, or, when the bar has folded its tools
  * (a narrow top-right pane, #100), the "…" button and the entry of its
- * menu. `what` names the pane in a failure. Resolves to whether the tools
- * were folded.
+ * menu, where "join-pane" (#705) always is. `what` names the pane in a
+ * failure. Resolves to whether the tools were folded.
  */
 export async function paneTool(evaluate, bar, tool, what) {
-  const more = `(${bar}).querySelector("[data-pane-tools-more]")`;
-  if (!(await evaluate(`!!${more}`))) {
+  const folded = await evaluate(
+    `!!(${bar}).querySelector("[data-pane-tools-more]")`,
+  );
+  if (!folded && PANE_TOOLS[tool]) {
     await mouseClickElement(
       evaluate,
       `(${bar}).querySelector(${JSON.stringify(PANE_TOOLS[tool])})`,
@@ -1190,13 +1211,17 @@ export async function paneTool(evaluate, bar, tool, what) {
     );
     return false;
   }
-  await mouseClickElement(evaluate, more, `${what}: pane actions`);
+  await mouseClickElement(
+    evaluate,
+    `(${bar}).querySelector("[data-pane-menu]")`,
+    `${what}: pane actions`,
+  );
   const entry = `[data-session-actions] [data-session-action=${tool}]`;
   await until(`${what}: ${tool} in the pane actions`, () =>
     evaluate(`!!document.querySelector(${JSON.stringify(entry)})`),
   );
   await mouseClick(evaluate, entry);
-  return true;
+  return folded;
 }
 
 /**
@@ -2579,10 +2604,7 @@ export async function openScriptJob(evaluate, folder = "Jobs") {
   await until(`the ${folder} folder in the tree`, () => exists(folderRow));
   await mouseClick(evaluate, folderRow);
   await showDetails(evaluate);
-  await until(`the ${folder} folder's run-script button`, () =>
-    exists(".side [data-folder-run-script]"),
-  );
-  await mouseClick(evaluate, `.side [data-folder-run-script]`);
+  await folderAction(evaluate, "run-script");
   await until("the run-script tab", () =>
     exists(`${JOB_TAB}[data-step=script]`),
   );

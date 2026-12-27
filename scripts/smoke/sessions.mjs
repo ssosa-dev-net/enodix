@@ -295,26 +295,31 @@ export async function quickConnections({
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
-      // A quick session can be saved as a host (#132).
-      "save-as-host",
-      "snippets",
-      "duplicate",
-      "open-in-window",
       "select-all",
       "clear-scrollback",
       "save-scrollback",
       "hex-view",
-      // Record the typed lines as a snippet's steps (#162).
-      "record",
-      "disconnect",
       "multi-send",
       // Files to and from the device (#135, #136).
       "send-file",
       "receive-file",
+      // Record the typed lines as a snippet's steps (#162).
+      "record",
+      // A quick session can be saved as a host (#132).
+      "save-as-host",
+      "duplicate",
+      "open-in-window",
+      "disconnect",
     ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
   }
+  // Under their groups' names (#705).
+  const groups = await evaluate(
+    `[...document.querySelectorAll("[data-session-actions] [role=separator]")].map((line) => line.getAttribute("aria-label"))`,
+  );
+  if (JSON.stringify(groups) !== '["Terminal","Send","Session"]')
+    fail(`the header's menu has the groups ${JSON.stringify(groups)}`);
   for (const type of ["keyDown", "keyUp"]) {
     await devtools.send("Input.dispatchKeyEvent", {
       type,
@@ -645,7 +650,7 @@ export async function hostSession({
     fail("the host editor's protocol setting does not offer raw TCP");
   }
   await closeHostEditor(evaluate);
-  if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
+  if (!(await hostActionOffered(evaluate, "session-logs"))) {
     fail("the side panel has no action to open the host's log folder");
   }
   step("sessions were logged as plain text by workspace, path, host and time");

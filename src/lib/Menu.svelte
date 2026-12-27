@@ -425,7 +425,7 @@
         aria-haspopup={group ? "menu" : undefined}
         aria-expanded={group ? open === key : undefined}
         aria-controls={group && open === key ? `${id}-second` : undefined}
-        data-row={first ? key : undefined}
+        data-row={key}
         data-label={entry.label}
         title={entry.title}
         {...{ [marker]: entry.id }}

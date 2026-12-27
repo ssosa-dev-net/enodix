@@ -4,7 +4,6 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Rows2 from "@lucide/svelte/icons/rows-2";
   import SquareX from "@lucide/svelte/icons/square-x";
-  import UsersRound from "@lucide/svelte/icons/users-round";
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
   import type {
@@ -190,9 +189,10 @@
     );
   }
 
-  // In the bar with the window's buttons, the pane's tools give way first;
-  // once they no longer fit, they fold into a "…" button whose menu holds
-  // them and the new-tab button (#100: clipped, they could not be clicked
+  // The "…" holds what is not done every day (adding the pane's tabs to the
+  // multi-send group, #705), and the pane's tools by name. In the bar with
+  // the window's buttons, the tools give way first; once they no longer fit,
+  // they fold into it, with the new-tab button (#100: clipped, they could not be clicked
   // at all; the "…" alone left no room for the window's buttons).
   let bar = $state<HTMLElement>();
   let tools = $state<HTMLElement>();
@@ -213,9 +213,11 @@
       return;
     }
     const gap = parseFloat(getComputedStyle(bar).columnGap) || 0;
-    // Unfolded, the new-tab button comes back too (as wide as the "…").
+    // Unfolded, the new-tab button comes back too (as wide as the "…",
+    // which stays while the pane's tabs can join the multi-send group).
     const button = (more?.offsetWidth ?? 0) + gap;
-    const needed = natural + (connects ? button : 0);
+    const stays = node.kind === "pane" && joinable(node.tabs);
+    const needed = natural + (connects ? button : 0) + (stays ? button : 0);
     // The spacer keeps its least width (room to drag the window, #120).
     const kept = parseFloat(getComputedStyle(spacer).minWidth) || 0;
     if (needed <= spacer.clientWidth - kept + button) folded = false;
@@ -657,18 +659,6 @@
       <!-- Next to the window's buttons, these give way first in a narrow
            pane, then fold into the "…" button (#100). -->
       <div class="tools" class:folded bind:this={tools} inert={folded}>
-        {#if joinable(pane.tabs)}
-          <button
-            class="icon"
-            data-join-pane
-            aria-label="Add this pane's tabs to the multi-send group"
-            title="Add this pane's tabs to the multi-send group"
-            onclick={() => handlers.joinPane(pane.id)}
-            onmousedown={keepKeys}
-          >
-            <UsersRound size={15} aria-hidden="true" />
-          </button>
-        {/if}
         <button
           class="icon"
           data-split="right"
@@ -702,13 +692,14 @@
           </button>
         {/if}
       </div>
-      {#if folded}
+      {#if folded || joinable(pane.tabs)}
         <button
           class="icon"
           bind:this={more}
-          data-pane-tools-more
+          data-pane-menu
+          data-pane-tools-more={folded ? "" : undefined}
           aria-label="Pane actions"
-          title="Pane actions: split, close pane"
+          title="Pane actions: multi-send, split, close pane"
           aria-haspopup="menu"
           aria-expanded={toolsMenu !== null}
           onclick={openToolsMenu}
@@ -717,7 +708,7 @@
           <Ellipsis size={16} aria-hidden="true" />
         </button>
       {/if}
-      {#if toolsMenu && folded}
+      {#if toolsMenu}
         <SessionMenu
           entries={toolEntries(pane.id, pane.tabs)}
           x={toolsMenu.x}

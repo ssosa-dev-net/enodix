@@ -1920,14 +1920,14 @@
   let windowWidth = $state(window.innerWidth);
   /** The terminal area keeps at least this much when the side view widens. */
   const MIN_CENTRE = 320;
-  /** The activity rail's width. */
-  const RAIL = 48;
+  /** The activity rail's width: with names under its icons, or without. */
+  const rail = $derived(preferences.current.railNames ? 64 : 48);
   const sideView = $derived(preferences.current.sideView);
   const leftShown = $derived(!preferences.current.leftPanelHidden);
   const leftWidth = $derived(liveLeft ?? preferences.current.leftPanelWidth);
   /** How wide the side view may get without squeezing the terminal. */
   const widest = $derived(
-    Math.min(PANEL_WIDTHS.max, windowWidth - RAIL - MIN_CENTRE),
+    Math.min(PANEL_WIDTHS.max, windowWidth - rail - MIN_CENTRE),
   );
   // In a narrow window the side view gives way, not the terminals' area:
   // that keeps what its top-right pane needs for the window's buttons
@@ -1935,7 +1935,7 @@
   // its width.
   const columns = $derived(
     [
-      `${RAIL}px`,
+      `${rail}px`,
       leftShown ? `minmax(0, ${leftWidth}px)` : null,
       "minmax(min-content, 1fr)",
     ]
@@ -4035,7 +4035,7 @@
     </section>
 
     {#if leftShown}
-      <div class="edge" style:left="{RAIL + (shownLeft ?? leftWidth)}px">
+      <div class="edge" style:left="{rail + (shownLeft ?? leftWidth)}px">
         <PanelResizer
           side="left"
           width={leftWidth}

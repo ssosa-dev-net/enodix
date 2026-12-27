@@ -20,6 +20,7 @@ import {
   USERNAME,
   appData,
   checkHeaderLine,
+  chooseEntry,
   closeHostEditor,
   expandFolder,
   fail,
@@ -254,25 +255,18 @@ export async function sidePanels({
   const text = async (selector) =>
     evaluate(`document.querySelector(${json(selector)})?.textContent ?? ""`);
   // The sheet fits its width without scrolling sideways, and its height
-  // without scrolling when it has the room (~400 px); the three menus sit
-  // on one row; the summary has no fields.
+  // without scrolling when it has the room (~400 px); the summary has no
+  // fields.
   const fit = await evaluate(`(() => {
     const sheet = document.querySelector("${sheet}");
     const body = sheet.querySelector(".body");
-    const tops = ["open", "run", "more"].map((name) =>
-      Math.round(sheet.querySelector("[data-menu-" + name + "]")?.getBoundingClientRect().top ?? -1));
     return { width: Math.round(sheet.getBoundingClientRect().width),
       height: Math.round(sheet.getBoundingClientRect().height),
       scrollX: body.scrollWidth > body.clientWidth + 1,
       scrollY: body.scrollHeight > body.clientHeight + 1,
-      content: body.scrollHeight, tops };
+      content: body.scrollHeight };
   })()`);
   if (fit.scrollX) fail(`the sheet scrolls sideways: ${JSON.stringify(fit)}`);
-  if (fit.tops.some((top) => top < 0 || top !== fit.tops[0])) {
-    fail(
-      `the Open, Run and More menus are not on one row: ${JSON.stringify(fit)}`,
-    );
-  }
   if (fit.height >= 400 && fit.scrollY) {
     fail(
       `the sheet scrolls although it is ${fit.height} px tall: ${JSON.stringify(fit)}`,
@@ -280,116 +274,97 @@ export async function sidePanels({
   }
   step(`the host's sheet is a summary that fits (${JSON.stringify(fit)})`);
 
-  // The menus: Enter, Space and the arrows open them, the arrows, Home and
-  // End move, Escape closes and returns to the button, Tab closes.
-  const trigger = (name) => `${sheet} [data-menu-${name}]`;
-  const menuOf = (name) => `${trigger(name)} + [role=menu]`;
+  // Its one menu (#705): Enter, Space and the arrows open it, the arrows,
+  // Home and End move, Right and Left go into "More jobs" and back, Escape
+  // closes and returns to the button, Tab closes.
+  const trigger = `${sheet} [data-host-menu]`;
+  const menu = "[role=menu]:not([data-second-menu])";
   const focused = () =>
-    evaluate(`(() => {
-      const item = document.activeElement;
-      return item?.getAttribute("role") === "menuitem"
-        ? [...item.closest("[role=menu]").querySelectorAll("[role=menuitem]")].indexOf(item)
-        : item?.hasAttribute("data-menu-open") ? "open button"
-        : item?.hasAttribute("data-menu-run") ? "run button"
-        : item?.tagName ?? null;
-    })()`);
-  const expanded = (name) =>
     evaluate(
-      `document.querySelector(${json(trigger(name))}).getAttribute("aria-expanded")`,
+      `document.activeElement?.dataset.row ?? (document.activeElement?.matches(${json(trigger)}) ? "the button" : document.activeElement?.tagName)`,
     );
-  const focusButton = (name) =>
-    evaluate(`document.querySelector(${json(trigger(name))}).focus()`);
-  for (const name of ["open", "run", "more"]) {
-    const attributes = await evaluate(`(() => {
-      const button = document.querySelector(${json(trigger(name))});
-      return [button.getAttribute("aria-haspopup"), button.getAttribute("aria-expanded")];
-    })()`);
-    if (json(attributes) !== json(["menu", "false"])) {
-      fail(`the ${name} button's ARIA: ${json(attributes)}`);
-    }
-  }
-  await focusButton("open");
-  await pressKey(evaluate, "Enter");
-  await until("the Open menu opened by Enter", () => exists(menuOf("open")));
-  if ((await expanded("open")) !== "true") fail("Open is not aria-expanded");
-  if ((await focused()) !== 0)
+  const expanded = () =>
+    evaluate(
+      `document.querySelector(${json(trigger)}).getAttribute("aria-expanded")`,
+    );
+  const focusButton = () =>
+    evaluate(`document.querySelector(${json(trigger)}).focus()`);
+  const opened = async (key) => {
+    await focusButton();
+    await pressKey(evaluate, key);
+    await until(`the host's menu opened by ${json(key)}`, () => exists(menu));
+  };
+  const closed = (how) =>
+    until(
+      `the host's menu closed by ${how}`,
+      async () => !(await exists(menu)),
+    );
+  const focusedAfter = async (key, wanted) => {
+    await pressKey(evaluate, key);
+    await until(
+      `${wanted} focused by ${key}`,
+      async () => (await focused()) === wanted,
+    );
+  };
+  const popup = await evaluate(
+    `document.querySelector(${json(trigger)}).getAttribute("aria-haspopup")`,
+  );
+  if (popup !== "menu" || (await expanded()) !== "false")
+    fail(`the host's menu button's ARIA: ${popup}, ${await expanded()}`);
+  await opened("Enter");
+  if ((await expanded()) !== "true") fail("the button is not aria-expanded");
+  const holds = await evaluate(
+    `[...document.querySelectorAll(${json(`${menu} [data-host-action]`)})].map((entry) => entry.dataset.hostAction)`,
+  );
+  if (
+    json(holds) !==
+    json([
+      "files",
+      "port-forwards",
+      "run-snippet",
+      "back-up",
+      "more-jobs",
+      "config-history",
+      "session-logs",
+      "ping",
+      "traceroute",
+      "edit",
+      "move",
+      "delete",
+    ])
+  )
+    fail(`the host's menu holds ${json(holds)}`);
+  if ((await focused()) !== "files")
     fail(`Enter focused ${await focused()}, not the first entry`);
-  await pressKey(evaluate, "ArrowDown");
-  if ((await focused()) !== 1) fail(`ArrowDown focused ${await focused()}`);
-  await pressKey(evaluate, "End");
-  const lastOpen = await evaluate(
-    `document.querySelectorAll(${json(menuOf("open") + " [role=menuitem]")}).length - 1`,
-  );
-  if ((await focused()) !== lastOpen) fail(`End focused ${await focused()}`);
-  await pressKey(evaluate, "ArrowDown");
-  if ((await focused()) !== 0)
-    fail("ArrowDown past the last entry did not wrap");
-  await pressKey(evaluate, "ArrowUp");
-  if ((await focused()) !== lastOpen)
-    fail("ArrowUp from the first did not wrap");
-  await pressKey(evaluate, "Home");
-  if ((await focused()) !== 0) fail("Home did not focus the first entry");
-  await screenshot("details-open-menu");
+  await focusedAfter("ArrowDown", "port-forwards");
+  await focusedAfter("End", "delete");
+  await focusedAfter("ArrowDown", "files");
+  await focusedAfter("ArrowUp", "delete");
+  await focusedAfter("Home", "files");
+  for (const wanted of ["port-forwards", "run-snippet", "back-up", "more-jobs"])
+    await focusedAfter("ArrowDown", wanted);
+  await focusedAfter("ArrowRight", "run-script");
+  await screenshot("details-host-menu");
+  await focusedAfter("ArrowLeft", "more-jobs");
   await pressKey(evaluate, "Escape");
-  await until(
-    "the Open menu closed by Escape",
-    async () => !(await exists(menuOf("open"))),
-  );
-  if ((await focused()) !== "open button")
+  await closed("Escape");
+  if ((await focused()) !== "the button")
     fail("Escape did not return to the button");
   if (!(await exists(sheet))) fail("Escape in the menu closed the sheet");
-  if ((await expanded("open")) !== "false") fail("Open stays aria-expanded");
-  // Space on the Run button, ArrowUp on it opens at the last entry.
-  await focusButton("run");
-  await pressKey(evaluate, " ");
-  await until("the Run menu opened by Space", () => exists(menuOf("run")));
-  const runItems = await evaluate(
-    `[...document.querySelectorAll(${json(menuOf("run") + " [role=menuitem]")})].map((b) => [...b.attributes].find((a) => a.name.startsWith("data-"))?.name)`,
-  );
-  if (
-    json(runItems) !==
-    json([
-      "data-host-run-snippet",
-      "data-host-run-script",
-      "data-host-send-file",
-      "data-host-fetch-file",
-      "data-host-back-up",
-      "data-host-enrich",
-      "data-host-neighbours",
-    ])
-  ) {
-    fail(`the Run menu holds ${json(runItems)}`);
-  }
+  if ((await expanded()) !== "false") fail("the button stays aria-expanded");
+  await opened(" ");
   await pressKey(evaluate, "Tab");
-  await until(
-    "the Run menu closed by Tab",
-    async () => !(await exists(menuOf("run"))),
-  );
-  await focusButton("more");
-  await pressKey(evaluate, "ArrowUp");
-  await until("the More menu opened by ArrowUp", () => exists(menuOf("more")));
-  const more = await evaluate(`(() => {
-    const menu = document.querySelector(${json(menuOf("more"))});
-    const kids = [...menu.children].map((el) => el.getAttribute("role") === "separator" ? "---" : el.textContent.trim());
-    const del = menu.querySelector("[data-host-delete]");
-    return { kids, focusedLast: document.activeElement === del, danger: del && getComputedStyle(del).color };
-  })()`);
-  if (
-    json(more.kids) !== json(["Move…", "---", "Delete…"]) ||
-    !more.focusedLast
-  ) {
-    fail(`the More menu: ${json(more)}`);
-  }
+  await closed("Tab");
+  await opened("ArrowUp");
+  if ((await focused()) !== "delete")
+    fail(`ArrowUp focused ${await focused()}, not the last entry`);
   // A press outside closes it, and nothing is run.
   await mouseClick(evaluate, `${sheet} h2`);
-  await until(
-    "the More menu closed by a press outside",
-    async () => !(await exists(menuOf("more"))),
-  );
+  await closed("a press outside");
   if (await exists("[role=dialog]"))
     fail("a press outside the menu ran an action");
   step(
-    "Open, Run and More menus open with Enter, Space and arrows, move with arrows, Home and End, and close with Escape, Tab or a press outside",
+    "the host's menu opens with Enter, Space and arrows, moves with arrows, Home and End, has the other jobs one step to the right, and closes with Escape, Tab or a press outside",
   );
 
   // Edit host: the sheet's button shows its shortcut; it and the shortcut
@@ -416,9 +391,9 @@ export async function sidePanels({
     `document.querySelector("nav [data-host]").dataset.host`,
   );
   const rootName = await evaluate(
-    `document.querySelector("[data-open-workspaces]").textContent.trim()`,
+    `document.querySelector("[data-workspace-menu]").textContent.trim()`,
   );
-  await mouseClick(evaluate, `[data-workspace-settings]`);
+  await chooseEntry(evaluate, "[data-workspace-menu]", "settings");
   await until(
     "the sheet following the selection to a folder",
     async () =>
@@ -443,7 +418,7 @@ export async function sidePanels({
     "the sheet closed by Ctrl+Shift+D",
     async () => !(await exists(sheet)),
   );
-  // From the context menu, which holds every action of the details.
+  // The context menu holds the same actions as the sheet's.
   await mouseClick(evaluate, "nav [data-host]", { button: "right" });
   await until("the host's context menu", () =>
     exists("[role=menu] [data-menu]"),
@@ -456,13 +431,11 @@ export async function sidePanels({
   );
   for (const entry of [
     "connect",
-    "details",
     "run-snippet",
-    "run-script",
     "back-up",
-    "enrich",
+    "more-jobs",
     "config-history",
-    "log-folder",
+    "edit",
     "move",
     "delete",
   ]) {
@@ -471,8 +444,13 @@ export async function sidePanels({
     }
   }
   await screenshot("host-context-menu");
-  await mouseClick(evaluate, `[role=menu] [data-menu=details]`);
-  await until("the sheet opened from the context menu", () => exists(sheet));
+  await pressKey(evaluate, "Escape");
+  await until(
+    "the context menu closed",
+    async () => !(await exists("[role=menu]")),
+  );
+  await shortcut("D");
+  await until("the sheet opened again", () => exists(sheet));
   // Another side view takes its place; Hosts comes back without it.
   await railClick("snippets");
   await until("the snippets view", () => exists("[data-side-view=snippets]"));

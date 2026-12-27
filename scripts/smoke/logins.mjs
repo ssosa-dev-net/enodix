@@ -28,6 +28,7 @@ import {
   appData,
   checkContrast,
   checkHeaderLine,
+  chooseEntry,
   closeHostEditor,
   closePreferences,
   encryptedKey,
@@ -1768,7 +1769,7 @@ export async function organisationPolicy({
       evaluate,
       'nav button[data-item=folder][data-path="Lab"]',
     );
-    await mouseClick(evaluate, "[data-open-workspaces]");
+    await chooseEntry(evaluate, "[data-workspace-menu]", "workspaces");
     const folders = "[data-dialog=workspaces] [data-held=workspace_folders]";
     await until("the allowed folders in the switcher", () => exists(folders));
     if (!(await text(folders)).includes(allowed)) {

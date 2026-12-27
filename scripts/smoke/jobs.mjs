@@ -40,6 +40,7 @@ import {
   editHostField,
   expandFolder,
   fail,
+  folderAction,
   hostAction,
   invokeShell,
   mouseClick,
@@ -708,8 +709,8 @@ export async function jobs({
 
     await clickOn(hostRow);
     await showDetails(evaluate);
-    await until("jobs-r1's side panel", () => exists(".side [data-menu-run]"));
-    await hostAction(evaluate, "data-host-run-snippet");
+    await until("jobs-r1's side panel", () => exists(".side [data-host-menu]"));
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab for the host", () => atStep("snippet"));
     // Trusted now: no warning.
     await preflight({}, false);
@@ -769,7 +770,7 @@ export async function jobs({
     await sendWaitingLogins(evaluate, "jobs-behind");
     await clickOn(behindRow);
     await showDetails(evaluate);
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab on jobs-behind", () => atStep("snippet"));
     await pickSnippet("Job configure");
     await clickOn(`${dialog} [data-job=plan]`);
@@ -829,10 +830,10 @@ export async function jobs({
     );
     await clickOn(hostRow);
     await showDetails(evaluate);
-    await until("jobs-r1's side panel", () => exists(".side [data-menu-run]"));
+    await until("jobs-r1's side panel", () => exists(".side [data-host-menu]"));
 
     // A command that never returns: cancelled, its output kept.
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab again", () => atStep("snippet"));
 
     // The command guard (#120): pre-flight names the line that can take
@@ -1286,9 +1287,9 @@ export async function jobs({
     await sendWaitingLogins(evaluate, "jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
-    await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
+    await until("jobs-b1's side panel", () => exists(".side [data-host-menu]"));
     const backUp = async () => {
-      await hostAction(evaluate, "data-host-back-up");
+      await hostAction(evaluate, "back-up");
       await until("the backup pre-flight", async () =>
         exists(
           `${dialog}[data-step=preflight] [data-job-host="${backupHost}"]`,
@@ -1341,7 +1342,7 @@ export async function jobs({
       await clickOn(backupRow);
       await showDetails(evaluate);
       await until("jobs-b1's side panel", () =>
-        exists(".side [data-menu-run]"),
+        exists(".side [data-host-menu]"),
       );
     };
     if (!existsSync(join(appData, "configs"))) {
@@ -1407,7 +1408,7 @@ export async function jobs({
 
     // The device's configuration changes (a snippet job), and the next
     // backup keeps a second version.
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab on jobs-b1", () => atStep("snippet"));
     await pickSnippet("Job configure");
     await until("the configure snippet shown", async () =>
@@ -1615,7 +1616,7 @@ export async function jobs({
         `document.querySelectorAll('.slot.view [data-view=config-history][data-host="${backupHost}"]').length`,
       );
     await backToHost();
-    await hostAction(evaluate, "data-open-config-history");
+    await hostAction(evaluate, "config-history");
     await until("the history tab from the details", () => exists(history));
     await mouseClick(evaluate, backupRow, { button: "right" });
     await until("the host's context menu", () =>
@@ -3065,10 +3066,7 @@ export async function neighbours({ evaluate, screenshot, step }) {
     await showSideView(evaluate, "hosts");
     await clickOn('nav button[data-item=folder][data-path="Neighbours"]');
     await showDetails(evaluate);
-    await until("the folder's Find neighbours", () =>
-      exists(".side [data-folder-neighbours]"),
-    );
-    await clickOn(".side [data-folder-neighbours]");
+    await folderAction(evaluate, "neighbours");
     await until("the pre-flight of the search", () =>
       exists(`${JOB_TAB}[data-step=preflight][data-plan]`),
     );

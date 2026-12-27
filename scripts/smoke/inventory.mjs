@@ -24,6 +24,7 @@ import {
   appData,
   checkContrast,
   checkOpenFolderQuestion,
+  chooseEntry,
   clickButton,
   closeHostEditor,
   closeTabOf,
@@ -190,12 +191,8 @@ export async function hostSelection({
       json([
         "connect-all",
         "run-snippet",
-        "run-script",
-        "send-file",
-        "fetch-file",
         "back-up",
-        "enrich",
-        "neighbours",
+        "more-jobs",
         "edit-setting",
         "move",
         "delete",
@@ -206,7 +203,7 @@ export async function hostSelection({
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered Connect, the seven jobs, Edit setting, Move to and Delete",
+      "the context menu on a selected row offered Connect, the jobs, Edit setting, Move to and Delete",
     );
 
     // Edit setting, Move to and Delete on the selection (#147): each asks
@@ -472,7 +469,7 @@ export async function workspaces({
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
-  const openName = () => text("[data-open-workspaces] span");
+  const openName = () => text("[data-workspace-menu] span");
   const second = join(userData, "customers", "customer-b");
   const idOf = (folder) =>
     readFileSync(join(folder, "_workspace.yaml"), "utf8").match(
@@ -483,7 +480,7 @@ export async function workspaces({
       (row) => row.dataset.workspace + (row.dataset.workspaceOpen === undefined ? "" : " (open)"),
     )`);
   const openSwitcher = async () => {
-    await clickOn("[data-open-workspaces]");
+    await chooseEntry(evaluate, "[data-workspace-menu]", "workspaces");
     await until("the workspace switcher", () =>
       exists("[data-dialog=workspaces] [data-workspace]"),
     );
@@ -1323,7 +1320,7 @@ export async function searchAndFilter({
     "the filter bar's Run snippet and Back up configs opened a job tab for the filter's hosts",
   );
 
-  await clickOn("[data-filter-delete]");
+  await chooseEntry(evaluate, "[data-filter-more]", "delete-filter");
   await until("the delete confirmation", () => exists("[role=dialog] form"));
   await clickOn("[role=dialog] form button[type=submit]");
   await until("the filters file removed", () => !existsSync(filters));
@@ -1347,7 +1344,7 @@ export async function searchAndFilter({
       `document.querySelector("[role=dialog] [role=alert]")?.textContent ?? ""`,
     );
   const deleteActiveFilter = async () => {
-    await clickOn("[data-filter-delete]");
+    await chooseEntry(evaluate, "[data-filter-more]", "delete-filter");
     await until("the delete confirmation", () => exists("[role=dialog] form"));
     await clickOn("[role=dialog] form button[type=submit]");
     await until("the filters file removed", () => !existsSync(filters));
@@ -1727,10 +1724,7 @@ export async function editInventory({
   const additions = await evaluate(
     `[...document.querySelectorAll("[data-add-entries] [data-add]")].map((b) => b.dataset.add)`,
   );
-  if (
-    JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty","export"]'
-  ) {
+  if (JSON.stringify(additions) !== '["host","folder","import","export"]') {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }
   await screenshot("add-menu");
@@ -1747,15 +1741,13 @@ export async function editInventory({
   );
 
   // A folder and a host, created from the add control at the top level.
-  await clickOn("[data-workspace-settings]");
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add=folder]");
+  await chooseEntry(evaluate, "[data-workspace-menu]", "settings");
+  await chooseEntry(evaluate, "[data-add-menu]", "folder");
   await until("the new folder dialog", dialogOpen);
   await fillForm({ name: "Edge" }, dialog);
   await until("the Edge folder on disk", () => existsSync(file("Edge")));
   await until("the new folder dialog closed", dialogClosed);
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add=host]");
+  await chooseEntry(evaluate, "[data-add-menu]", "host");
   await until("the new host dialog", dialogOpen);
   await fillForm({ name: "edge-r1", address: "10.9.0.1" }, dialog);
   await until(
@@ -2233,7 +2225,7 @@ export async function editInventory({
     })()`);
   const openPlatforms = async (from) => {
     if (from === "sheet") {
-      await clickOn(".side [data-open-platforms]");
+      await chooseEntry(evaluate, "[data-workspace-menu]", "platforms");
     } else {
       // Ctrl+K, then the palette's command.
       await evaluate(

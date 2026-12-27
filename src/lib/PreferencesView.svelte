@@ -690,6 +690,19 @@
         Blinks
       </label>
 
+      <label for="preference-rail-names">Left rail</label>
+      <label class="check">
+        <input
+          id="preference-rail-names"
+          name="preference-rail-names"
+          type="checkbox"
+          checked={current.railNames}
+          onchange={(event) =>
+            changePreferences({ railNames: event.currentTarget.checked })}
+        />
+        Names under the icons
+      </label>
+
       <label for="preference-always-frame-production">Red frame</label>
       <label class="check">
         <input

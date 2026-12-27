@@ -332,6 +332,8 @@ pub struct Preferences {
     /// Whether a production host's pane has its red frame with one pane open
     /// too, not only when several are and it has the keys (#705).
     pub always_frame_production: bool,
+    /// The rail shows each view's name under its icon (#705).
+    pub rail_names: bool,
     /// Lines each terminal keeps above the screen, `0..=MAX_SCROLLBACK`.
     pub scrollback: u32,
     /// Selecting text in a terminal copies it.
@@ -493,6 +495,7 @@ impl Default for Preferences {
             line_height: MIN_LINE_HEIGHT,
             cursor_blink: true,
             always_frame_production: false,
+            rail_names: true,
             scrollback: DEFAULT_SCROLLBACK,
             copy_on_select: false,
             right_click_paste: false,
@@ -560,6 +563,7 @@ impl Preferences {
             cursor_blink: read(&mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
             always_frame_production: read(&mapping, "always_frame_production")
                 .unwrap_or(defaults.always_frame_production),
+            rail_names: read(&mapping, "rail_names").unwrap_or(defaults.rail_names),
             scrollback: read_number(&mapping, "scrollback", u32::MAX)
                 .unwrap_or(defaults.scrollback),
             copy_on_select: read(&mapping, "copy_on_select").unwrap_or(defaults.copy_on_select),
@@ -669,6 +673,7 @@ impl Preferences {
             "always_frame_production",
             preferences.always_frame_production.into(),
         );
+        put("rail_names", preferences.rail_names.into());
         put("scrollback", preferences.scrollback.into());
         put("copy_on_select", preferences.copy_on_select.into());
         put("right_click_paste", preferences.right_click_paste.into());
