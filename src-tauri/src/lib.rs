@@ -5625,7 +5625,7 @@ fn session_x11(manager: State<'_, SessionManager>, id: u64) -> Option<X11Kind> {
 }
 
 /// Closes the windows of session `id`'s programs, and shows no more of them
-/// until it connects again.
+/// in this tab, reconnected or not.
 #[tauri::command]
 fn session_x11_stop(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
     manager
