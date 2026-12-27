@@ -37,13 +37,16 @@
   sync them from NetBox or Nautobot with `enodix-cli`. What other
   clients have and enodix does not is in
   [Coming from another client](docs/guide/coming-from-another-client.md).
-- **Built for production networks.** Production devices are marked
-  everywhere, ask before a paste or a multi-send reaches them, and a job lists
-  every host it will skip, and why, before it starts.
+- **Built for production networks.** You see at a glance which device your
+  typing goes to and whether it is in production. Production devices ask before
+  a paste or a multi-send reaches them, and a job lists every host it will
+  skip, and why, before it starts.
 - **Passwords never land in your files.** Logins live in Windows Credential
   Manager (on Linux, your desktop's keychain) or the app's own encrypted
   vault. Workspace files only name a
   credential profile.
+- **Quiet, for long days.** Few buttons, short menus, and one key (Ctrl+K) that
+  finds any host and any action. Colour is kept for what needs you.
 - **Local, private and free.** No account, no cloud, no telemetry. GPL-3.0,
   with no paid tier. [Where every login is kept and every connection the app
   makes](docs/trust.md) is written down.
@@ -61,12 +64,14 @@ can move to a window of its own on a second monitor, still connected.
 
 ### Your terminal, your way
 
-A local shell in a tab beside your devices, colour schemes, your own key
-bindings, and keys that send a snippet. Per host or folder: terminal type,
+Eleven themes, dark and light, that colour the whole window: neutral greys for
+long days, a warm one with little blue for the night, one with high contrast.
+A local shell in a tab beside your devices, your own key bindings, and keys that
+send a snippet. Per host or folder: terminal type,
 character encoding, automatic reconnect and SSH port forwards.
-[Sessions guide](docs/guide/sessions.md)
+[Themes and sizes](docs/guide/interface.md#themes-for-your-eyes)
 
-<img alt="Settings with a colour scheme and key bindings, beside a local shell" src="docs/images/preferences.png" width="800">
+<img alt="The theme cards in Settings, beside a local shell" src="docs/images/preferences.png" width="800">
 
 ### Snippets with variables
 
@@ -148,7 +153,7 @@ silent installs, the data folders and removing everything.
 ## Quick start
 
 1. Open enodix and open a folder as your workspace (an empty one is fine).
-2. Add a host with **New host**, or drop a YAML file into the folder:
+2. Add a host with **Add**, **Host…**, or drop a YAML file into the folder:
 
    ```yaml
    # Europe/Madrid/mad-core-1.yaml

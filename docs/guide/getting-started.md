@@ -24,13 +24,14 @@ pick a folder of other things (your Documents folder, by mistake), the app
 asks **Make this folder a workspace?** first. Opening writes one small file,
 `_workspace.yaml`, into it, and **Cancel** writes nothing.
 
-Later, **Workspaces…** in the Hosts view, or Ctrl+Shift+O, switches workspace.
+Later, the workspace's name at the top of the Hosts view opens a menu with
+**Switch workspace…** (Ctrl+Shift+O).
 
 ## 2. Add your first host
 
 In the Hosts view (the first icon on the rail, Ctrl+Shift+H) click **Add**
-and choose **New host…**. Type a **Name** and the **Management address**
-and click **Create**. The host appears in the tree. Use **New folder…** from
+and choose **Host…**. Type a **Name** and the **Management address**
+and click **Create**. The host appears in the tree. Use **Folder…** from
 the same menu to group hosts, for example one folder per site.
 
 You can also write the file yourself. Drop `mad-core-1.yaml` into a folder of
@@ -52,8 +53,8 @@ for the whole file format.
 
 ## 3. Set up a credential profile
 
-Open the Logins view (Ctrl+Shift+L) and click **New credential
-profile**. Give it a **Profile name** (`core-login`), a **Username**, and
+Open the Logins view (Ctrl+Shift+L) and click the **+** at its top (**New
+credential profile**). Give it a **Profile name** (`core-login`), a **Username**, and
 choose **Password**, **Private key** or **SSH agent** under **Log in with**.
 Click **Save**.
 
@@ -86,7 +87,9 @@ details. The first time you reach a device the app shows its host key; check
 the fingerprint with the device, then choose **Trust and remember**. If a
 login is needed, answer it, and the session opens in a tab.
 
-Production hosts are marked, and pasting into one asks for confirmation.
+Production hosts have a solid red line beside their name, their tab and their
+terminal, and pasting into one asks for confirmation. The line at the foot of
+the window says where your typing goes.
 
 ## 5. Split a pane and connect to a second host
 
@@ -98,7 +101,7 @@ between panes to arrange them. To type into several terminals at once, see
 ## 6. Save a snippet and run it on a folder
 
 A snippet is a command, or a few lines, you send often. Open the Snippets
-view (Ctrl+Shift+S) and click **New snippet**. Give it a **Name**, for example
+view (Ctrl+Shift+S) and click the **+** at its top (**New snippet**). Give it a **Name**, for example
 `show version`, and put the commands in **Text**. Variables such as
 `{{address}}` are filled in from the host. Click **Save**.
 
@@ -115,6 +118,17 @@ before they are included.
 The same menu runs a snippet on a few hosts selected with Ctrl+click. In the job
 tab, **Save as job…** keeps the run to repeat later. [jobs.md](jobs.md)
 covers results, saved jobs and the rest.
+
+## 7. Make it easy on your eyes
+
+**Settings** (Ctrl+,) opens with what you see all day: the size of the
+interface and of the terminal's text, and the theme. There are eight dark and
+three light ones, and one of each is in use: the window follows your system
+between them, or stays with the one you choose. See
+[Themes, for your eyes](interface.md#themes-for-your-eyes).
+
+When you don't know where something is, press **Ctrl+K** and type what you want
+to do.
 
 ## Where next
 

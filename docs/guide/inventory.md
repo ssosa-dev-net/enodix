@@ -532,7 +532,7 @@ From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` com
 
 ### From a CSV file
 
-**Import from CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.
+**Add**, **Import**, **CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.
 
 1. Choose the file and the folder to import into, then **Next**.
 2. Map each column. enodix suggests a mapping from the header (`hostname`, `ip address`, `manufacturer`…). A column can fill a host field, a **setting**, a custom field, tags (separated by `,`, `;` or `|`), or a **Folder path** such as `Europe/Madrid`, created under the target folder. Choose ignore for what you do not need.
@@ -566,7 +566,7 @@ A **Username** column proposes credential profiles, one per distinct username. O
 
 ### From a Nornir inventory
 
-**Import from Nornir…** reads a Nornir simple inventory: a hosts file (required), and optionally a groups file and a defaults file.
+**Add**, **Import**, **Nornir inventory…** reads a Nornir simple inventory: a hosts file (required), and optionally a groups file and a defaults file.
 
 - `hostname` becomes the address, `port` the port, `platform` the platform.
 - Values a host does not set come from its groups, then from the defaults.
@@ -583,7 +583,7 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 ### From an SSH config file
 
-**Import from SSH config…** reads an OpenSSH client config, `~/.ssh/config` by default, so the hosts you reach with `ssh name` become hosts of the workspace.
+**Add**, **Import**, **SSH config…** reads an OpenSSH client config, `~/.ssh/config` by default, so the hosts you reach with `ssh name` become hosts of the workspace.
 
 ![The preview of an SSH config import: new hosts, two of them behind a jump host](../images/ssh-config-import.png)
 
@@ -601,7 +601,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From SecureCRT
 
-**Import from SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
+**Add**, **Import**, **SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
 - The host name is the address and the port the port (`[SSH2] Port`, or `Port` for Telnet). The protocol is SSH2, Telnet or Serial, with its line settings (port, baud rate, data bits, parity and stop bits). SSH1 and every other protocol are listed as not supported. The flow control of a serial line is not imported: set it in the host's serial settings.
@@ -617,7 +617,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From MobaXterm
 
-**Import from MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
+**Add**, **Import**, **MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
 - **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port (the description MobaXterm saves after it is left out) and speed; one saved with only a description, such as `(USB Serial Port)` for a device that was unplugged, names no port and is skipped, as is one whose port the app refuses; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
@@ -633,7 +633,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From PuTTY and KiTTY
 
-**Import from PuTTY or KiTTY…** reads the saved sessions of:
+**Add**, **Import**, **PuTTY or KiTTY…** reads the saved sessions of:
 
 - a **`.reg` export** of PuTTY's `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions` key, or of KiTTY's `HKEY_CURRENT_USER\Software\9bis.com\KiTTY\Sessions` (from `regedit`, **Export**);
 - the **registry** itself, with the **Registry** button (Windows only): PuTTY's sessions, then KiTTY's when it is not portable. Host names and usernames with letters outside English come out as written;
@@ -657,7 +657,7 @@ Every import finishes with a report of what was created, replaced, skipped and w
 
 **Export hosts…** in the **Add** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
 
-- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so **Import from CSV…** with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
+- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so the CSV import with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
 - **JSON** is what `enodix-cli inventory` prints for those hosts: the settings as they apply once inherited, the jump hosts in order, the folders and the problems of the workspace.
 
 The CSV holds what each host sets **itself**. A port, tag or environment a host takes from its folder is not written, so after an import the host still inherits it from whatever folder it lands in. The CSV cannot carry:

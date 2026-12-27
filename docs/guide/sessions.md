@@ -608,7 +608,7 @@ connection, so it reconnects by itself; one the device closes does not.
   easier to follow, with fewer lines on the screen. **Cursor** turns its
   blinking off.
 
-![Settings with the Nord colour scheme and the key bindings open, beside a local shell](../images/preferences.png)
+![The theme cards in Settings, beside a local shell](../images/preferences.png)
 
 ## Paste safety
 
