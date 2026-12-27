@@ -11,3 +11,8 @@ export function dateTimeText(date: Date): string {
     `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
   );
 }
+
+/** Its time of day alone, as `05:54:39`. */
+export function timeOfDay(date: Date): string {
+  return dateTimeText(date).slice(11);
+}

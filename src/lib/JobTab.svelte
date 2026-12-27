@@ -1358,7 +1358,7 @@
             bind:checked={anyway}
           />
           <span>
-            Go on anyway if a host refuses the password
+            Go on anyway if a host refuses the password.
             <span class="hint"
               >Otherwise the other hosts with that password are not tried, so
               that it does not lock the account.</span
@@ -1874,9 +1874,9 @@
     gap: var(--space-2);
   }
 
+  /* Beside each other: a host's row stays two lines high. */
   .lines-toggle {
-    display: block;
-    margin-top: var(--space-0-5);
+    margin: var(--space-0-5) var(--space-3) 0 0;
   }
 
   .differs {
@@ -1961,8 +1961,13 @@
   }
 
   .limits {
+    display: inline-block;
     margin-top: var(--space-0-5);
     overflow-wrap: anywhere;
+  }
+
+  .check .hint {
+    color: var(--muted);
   }
 
   .limits summary {
@@ -2044,6 +2049,13 @@
     align-items: baseline;
     padding: var(--space-1) var(--space-2);
     cursor: pointer;
+  }
+
+  /* A host's name in one piece; its reason wraps beside it. */
+  .results summary > .state + span {
+    flex: none;
+    max-width: 40%;
+    overflow-wrap: anywhere;
   }
 
   /* What the devices answer takes the room there is. */

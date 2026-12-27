@@ -295,7 +295,7 @@
   {#if open}
     <div class="body">
       {#if view?.refused}
-        <p class="hint" data-schedules-refused>{view.refused}</p>
+        <p class="hint said" data-schedules-refused>{view.refused}</p>
       {/if}
       {#if scheduleNotice.text}
         <div class="notice" role="status" data-schedules-notice>
@@ -910,5 +910,10 @@
     display: flex;
     justify-content: flex-end;
     gap: var(--space-1);
+  }
+
+  /* The core's words, written to follow others. */
+  .said::first-letter {
+    text-transform: uppercase;
   }
 </style>

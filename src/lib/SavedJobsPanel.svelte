@@ -256,9 +256,14 @@
     color: var(--muted);
   }
 
-  /* The row's actions show on hover or focus. */
+  /* The row's actions show on hover or focus, where the text ends: at rest
+     it has nearly the whole row. */
   li :global(.row-action) {
     visibility: hidden;
+  }
+
+  li:not(:hover, :focus-within) .run {
+    margin-right: calc(-1 * (5.5rem + var(--space-1)));
   }
 
   li:hover :global(.row-action),

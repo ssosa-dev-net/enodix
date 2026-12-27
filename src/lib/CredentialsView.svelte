@@ -5,6 +5,7 @@
   // names that are not stored here stand out and are set up in place.
   // Every form opens in the view itself, in place of the lists; Escape or
   // Cancel goes back to them.
+  import { timeOfDay } from "./when";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
@@ -120,7 +121,7 @@
   });
 
   function when(request: AgentRequest): string {
-    return new Date(request.atMs).toLocaleTimeString();
+    return timeOfDay(new Date(request.atMs));
   }
   let error = $state<string | null>(null);
 

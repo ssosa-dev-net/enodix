@@ -4,6 +4,7 @@
 // lines; both take no answer for a moment after they appear; what scripts
 // hold is listed with Take back, and follows the shell's changes.
 
+import { timeOfDay } from "./when";
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import ScriptSessionCards from "./ScriptSessionCards.svelte";
@@ -132,7 +133,7 @@ test("a grant names the job and the sessions, ticks none, and sends only those t
   await settle();
   flushSync();
   expect(text("[data-script-question-job]")).toContain(
-    `The script job scripts/drive.py (run started ${new Date(STARTED).toLocaleTimeString()}) asks for the open sessions of r1`,
+    `The script job scripts/drive.py (run started ${timeOfDay(new Date(STARTED))}) asks for the open sessions of r1`,
   );
   expect(
     document.querySelectorAll("[data-script-offered] input:checked"),
@@ -278,7 +279,7 @@ test("a session window shows none of it", async () => {
 
 test("each card says when the asking run started, to tell two runs of a script apart", async () => {
   await start();
-  const started = new Date(STARTED).toLocaleTimeString();
+  const started = timeOfDay(new Date(STARTED));
   await shell.emit(SCRIPT_QUESTION_EVENT, grant());
   await settle();
   flushSync();
