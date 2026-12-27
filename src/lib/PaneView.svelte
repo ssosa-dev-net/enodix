@@ -442,7 +442,8 @@
   {@const info = pane.active === null ? null : handlers.tab(pane.active)}
   <div
     class="pane"
-    class:active={several && pane.id === activePane}
+    class:several
+    class:active={pane.id === activePane}
     class:resting={several && pane.id !== activePane}
     class:corner={top && right}
     style:flex-grow={grow}
@@ -991,7 +992,7 @@
 
   /* The pane that has the keys, among several: a bar over its shown tab,
      and the other panes' tabs all quiet. */
-  .pane.active .tab[aria-selected="true"]::before {
+  .pane.several.active .tab[aria-selected="true"]::before {
     content: "";
     position: absolute;
     inset: 0 0 auto;
@@ -1001,7 +1002,7 @@
   }
 
   /* Under the red frame, not covered by it: several panes can be framed. */
-  .pane.active:has(> .frame.on) .tab[aria-selected="true"]::before {
+  .pane.several.active:has(> .frame.on) .tab[aria-selected="true"]::before {
     top: var(--env-line-width);
   }
 

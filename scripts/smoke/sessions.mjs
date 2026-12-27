@@ -277,14 +277,15 @@ export async function quickConnections({
     "[data-session-protocol=ssh]",
     "[data-session-menu]",
   ]);
-  // One click each for what is used most (#705). A quick session has no
-  // host whose files could be shown.
+  // One click each for what is used most (#705); in a pane as narrow as this
+  // one the snippets are in the menu. A quick session has no host whose files
+  // could be shown.
   const headerButtons = await evaluate(
     `[...document.querySelectorAll(${JSON.stringify(`${SHOWN_SESSION} .session header button`)})].map((button) => Object.keys(button.dataset)[0])`,
   );
   if (
     JSON.stringify(headerButtons) !==
-    JSON.stringify(["headerSnippets", "headerSearch", "sessionMenu"])
+    JSON.stringify(["headerSearch", "sessionMenu"])
   ) {
     fail(`the session header's buttons are ${JSON.stringify(headerButtons)}`);
   }
@@ -296,6 +297,7 @@ export async function quickConnections({
     JSON.stringify([
       // A quick session can be saved as a host (#132).
       "save-as-host",
+      "snippets",
       "duplicate",
       "open-in-window",
       "select-all",
