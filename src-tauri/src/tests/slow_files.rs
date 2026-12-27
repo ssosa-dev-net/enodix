@@ -140,7 +140,7 @@ fn with_a_kept_run() -> (TestApp, String, PathBuf, TempDir) {
 /// One host's output is of a size and on a disk nobody knows.
 #[test]
 fn a_kept_run_is_read_beside_the_window() {
-    let (app, run, output, _temp) = with_a_kept_run();
+    let (app, run, output, temp) = with_a_kept_run();
     let host = json!({ "run": run, "host": "core-sw1.yaml" });
     let shown = answer_from_a_slow_disk(&app, &output, "job_run_output", json!({ "output": host }));
     assert_eq!(shown, "hostname core-sw1\n");
@@ -158,6 +158,31 @@ fn a_kept_run_is_read_beside_the_window() {
         json!({ "old": host, "new": host }),
     );
     assert!(lines.to_string().contains("hostname core-sw1"), "{lines}");
+    // As a table (#712): of a platform, and then of a device that answered.
+    let table = json!({ "run": run, "command": null });
+    let found = app.call("job_run_table", table.clone());
+    assert_eq!(found["unread"][0]["name"], "core-sw1", "{found}");
+    let root = temp.path().join("workspace");
+    let host = "address: 192.0.2.1\nplatform: ios\n";
+    fs::write(root.join("core-sw1.yaml"), host).unwrap();
+    app.open_workspace(&root);
+    let ports = "Interface  IP-Address  OK? Method Status  Protocol\n\
+                 Gi0/1      10.0.0.1    YES NVRAM  up      up\n";
+    fs::write(&output, format!("sw#sh ip int br\n{ports}sw#")).unwrap();
+    let found = answer_from_a_slow_disk(&app, &output, "job_run_table", table);
+    assert_eq!(found["commands"][0]["name"], "show ip interface brief");
+    let row = &found["table"]["rows"][0];
+    assert_eq!(row["cells"], json!(["Gi0/1", "10.0.0.1", "up", "up"]));
+    let path = output.with_file_name("table.csv");
+    app.call(
+        "job_run_table_export",
+        json!({ "run": run, "command": "show ip interface brief", "path": path }),
+    );
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.contains("core-sw1.yaml,Gi0/1,10.0.0.1,up,up"),
+        "{saved}"
+    );
 }
 
 /// The app, asked to quit while `answered`'s command writes a file, stays

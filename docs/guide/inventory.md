@@ -378,6 +378,20 @@ ipv6:
 
 Your rules come first, then the built-in ones; where matches overlap, the earlier rule wins. You can also edit them in the app: **Settings**, then **Rules…** beside **Highlight keywords in output**.
 
+### `_checks.yaml`
+
+Rules for what the backed-up configurations must have and must not have. See [config-checks.md](config-checks.md).
+
+```yaml
+No web server:
+  ios:
+    must_not_have: ip http server
+```
+
+### `_templates`
+
+A folder of your own TextFSM templates, which make tables of what show commands answer. See [Results as a table](jobs.md#your-own-templates).
+
 ### `_platforms.yaml`
 
 <a id="platforms"></a>Platform definitions tell jobs how to drive a kind of device: its prompt, how to switch off paging, how to show its configuration. The app ships definitions for common platforms; add your own here, or change a built-in one by naming it.

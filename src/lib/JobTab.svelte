@@ -42,13 +42,20 @@
     type UploadVerification,
   } from "./jobs";
   import { forgetFinished, launchJob, type LiveJob } from "./jobs.svelte";
+  import BackupChecks from "./BackupChecks.svelte";
   import CopyButton from "./CopyButton.svelte";
   import JobRoutes from "./JobRoutes.svelte";
   import JobSpace from "./JobSpace.svelte";
   import JumpLoginCards from "./JumpLoginCards.svelte";
   import LoginWarnings from "./LoginWarnings.svelte";
   import { JumpLogin } from "./jumpLogin.svelte";
-  import { draftTitle, jobDrafts, showPlan, started } from "./jobTabs.svelte";
+  import {
+    draftTitle,
+    jobDrafts,
+    runsAsTable,
+    showPlan,
+    started,
+  } from "./jobTabs.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
   import { goOnAnyway, inventory } from "./inventory.svelte";
   import PlatformReview from "./PlatformReview.svelte";
@@ -1726,6 +1733,9 @@
         </details>
       {/each}
     </div>
+    {#if backingUp && finished}
+      <BackupChecks hosts={plan.hosts.map(({ id }) => id)} />
+    {/if}
     <div class="actions">
       {#if !finished && live !== null}
         {@const id = live.id}
@@ -1749,6 +1759,18 @@
       {/if}
       {#if live !== null}
         {@const run = live.run}
+        {#if finished && plan.step.kind === "snippet"}
+          <button
+            type="button"
+            data-job="table"
+            title="What the hosts answered, side by side"
+            onclick={() => {
+              runsAsTable[run] = true;
+              openView("run", run);
+              close(true);
+            }}>Show as table</button
+          >
+        {/if}
         <button
           type="button"
           data-job="view"

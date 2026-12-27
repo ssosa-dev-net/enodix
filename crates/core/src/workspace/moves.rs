@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use serde_norway::Mapping;
 
+use super::checks::{self, CHECKS_FILE};
 use super::jobs::{self, JOBS_FILE};
 use super::settings::JUMP_HOST;
 use super::{
@@ -135,8 +136,15 @@ impl Workspace {
             });
         }
         if self.root.join(JOBS_FILE).is_file() {
-            self.rewrite_file(JOBS_FILE, moved, |document| {
+            self.rewrite_file(JOBS_FILE, &mut *moved, |document| {
                 jobs::retarget(document, jump, |path| {
+                    folder.as_ref().and_then(|folder| folder.moved(path))
+                })
+            });
+        }
+        if self.root.join(CHECKS_FILE).is_file() {
+            self.rewrite_file(CHECKS_FILE, &mut *moved, |document| {
+                checks::retarget(document, jump, |path| {
                     folder.as_ref().and_then(|folder| folder.moved(path))
                 })
             });

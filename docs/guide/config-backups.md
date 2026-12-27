@@ -71,6 +71,12 @@ fewer) is kept, but the job tab, the run and `enodix-cli` say so: "far smaller
 than the version before it: 80 lines, was 412". Look at it if you did not
 remove that much yourself.
 
+### Check what is in them
+
+You can write rules for what a configuration must have and must not have, and
+enodix checks the latest backup of each host against them after every backup.
+See [Configuration checks](config-checks.md).
+
 ## Back up on login
 
 To capture the state before you touch anything, turn on **Back up on

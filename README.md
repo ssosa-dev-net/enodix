@@ -92,7 +92,8 @@ joins. [Multi-send guide](docs/guide/multi-send.md)
 
 Run a snippet, a Python script or a file transfer on many devices. Before it
 starts you see which hosts will run and which are skipped; afterwards every
-device's output can be searched, compared and saved.
+device's output can be searched, compared and saved, and the answers to a show
+command read as one table.
 [Jobs guide](docs/guide/jobs.md)
 
 <img alt="A job's results, one device per row" src="docs/images/job-results.png" width="800">
@@ -220,6 +221,7 @@ Linux](docs/guide/linux.md) lists the limits.
 - [The inventory](docs/guide/inventory.md), [sessions](docs/guide/sessions.md),
   [snippets](docs/guide/snippets.md), [multi-send](docs/guide/multi-send.md),
   [jobs](docs/guide/jobs.md), [config backups](docs/guide/config-backups.md),
+  [configuration checks](docs/guide/config-checks.md),
   [neighbours](docs/guide/neighbours.md), [files](docs/guide/files.md),
   [network tools](docs/guide/network-tools.md), [credentials](docs/guide/credentials.md)
 - [Coming from another client](docs/guide/coming-from-another-client.md)

@@ -33,6 +33,11 @@ regex = "1"
 # Their syntax, to take the start anchors out of a platform's question
 # (#456); already in the tree through regex.
 regex-syntax = "0.8"
+# The patterns of TextFSM templates that look around them, which `regex`
+# does not do (70 of the 15,000 in ntc-templates).
+fancy-regex = "0.22"
+# Those templates, packed by build.rs; already in the tree through russh.
+flate2 = "1"
 # The update check's one request (the release manifest). The same reqwest and
 # rustls (`ring` provider, the system's certificate store, the system proxy)
 # as tauri-plugin-updater, so there is one TLS stack and no extra build tools.
@@ -95,6 +100,10 @@ uuid = { version = "1", features = ["v4"] }
 # loaded when it is needed) and the window to show it over (#124); the
 # policy file opened and read so that nobody can hold it up (#176: Wdk,
 # Memory, Debug), and the folder it is in (Shell).
+[build-dependencies]
+# Packs the templates of ntc-templates.
+flate2 = "1"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Networking_WindowsWebServices", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
@@ -106,13 +115,14 @@ libc = "0.2"
 # D-Bus, through `secret-service`, the library the keyring project's Secret
 # Service store is built on, used directly: the store unlocks locked items
 # with a prompt that has no timeout and holds a lock meanwhile, which the
-# app must never do. Pure Rust (zbus 5, in the tree already through
-# tauri-plugin-opener, and the RustCrypto ciphers of its session): nothing
-# of the desktop is needed to build it. zbus for a connection whose calls
-# time out.
+# app must never do. Pure Rust (zbus, and the RustCrypto ciphers of its
+# session): nothing of the desktop is needed to build it. zbus for a
+# connection whose calls time out, 6.9 at least (RUSTSEC-2026-0724), and the
+# runtime it uses, for calls that wait: the version zbus takes.
 [target.'cfg(target_os = "linux")'.dependencies]
-secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
-zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
+zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
+zruntime = { version = "0.2.5", default-features = false, features = ["helper"] }
 
 [features]
 # Builds the credential agent's escape tests (`tests/credential_agent_escapes.rs`),
@@ -181,7 +191,7 @@ rsa = "0.10"
 # Items written by another program, or before the app's attribute, in the
 # keychain tests (#97): the same crate the store uses.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-secret-service = { version = "5", features = ["rt-async-io-crypto-rust"] }
+secret-service = { version = "6", features = ["crypto-rust"] }
 
 # The in-process stand-in for Pageant needs Pageant's pipe name; the
 # transfer memory test reads the process's working set; the TCP keepalive

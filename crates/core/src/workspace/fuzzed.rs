@@ -4,7 +4,7 @@ use super::*;
 use crate::fuzzing::Script;
 
 /// The files a script can write, by the number it names them with.
-const FILES: [&str; 12] = [
+const FILES: [&str; 13] = [
     "sw1.yaml",
     "sub/sw2.yaml",
     FOLDER_SETTINGS_FILE,
@@ -17,6 +17,7 @@ const FILES: [&str; 12] = [
     JOBS_FILE,
     FILTERS_FILE,
     WORKSPACE_FILE,
+    CHECKS_FILE,
 ];
 
 /// Makes the folder `root` with a file that gives the built-in highlight

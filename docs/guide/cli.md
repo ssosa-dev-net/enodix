@@ -257,6 +257,33 @@ while the original can be read and is among the hosts the sync looks at: if
 the original's YAML is broken, the copy is taken for the device's host. A device that is not in the result of
 one run is never told apart from one that was deleted.
 
+## Check configurations
+
+`enodix-cli check` checks the latest backup of each host against the
+[configuration checks](config-checks.md) of the workspace. It reads the backups
+kept on this computer and connects to nothing:
+
+```powershell
+enodix-cli check C:\Work\inventory
+enodix-cli check C:\Work\inventory --folder Europe/Madrid --rule "NTP servers"
+enodix-cli check C:\Work\inventory --csv > checks.csv
+```
+
+- `--folder`, `--filter` or `--host` narrow it to those hosts, and `--rule`
+  (which can be repeated) to those rules. A rule that is turned off is left
+  out.
+- It prints how many hosts failed, passed, were not checked and are
+  exceptions, then each host that did not pass with the reason. **New since
+  then** marks a host that passed with the version before its last backup.
+- `--csv` prints a row for each finding, `--json` everything, with `"ok"` and
+  each host's `result` (`passed`, `failed`, `not_checked` or `exception`).
+- It ends with 0 when no host failed, 1 when one did or a rule names a folder,
+  filter, platform or host that is gone, and 2 when the command is wrong. A
+  host that was not checked does not make it fail.
+
+To check after a nightly backup, run it after `enodix-cli backup` in the same
+script.
+
 ## Run saved jobs and config backups without the window
 
 `enodix-cli run` runs a saved job of a workspace, and `enodix-cli backup`

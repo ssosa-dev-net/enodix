@@ -8,11 +8,14 @@ use enodix_core::activity::{ActivityEntry, ActivityLog};
 use enodix_core::diff::DiffLine;
 use enodix_core::job::results::by_age::KnownJobs;
 use enodix_core::job::results::{OutputRef, RunList, RunStore, SearchHit};
+use enodix_core::tables::{table_csv, RunTables, TablePlan};
 use enodix_core::workspace::MadeFor;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
-use super::{edit_off_main, off_app, workspace_id, AppHandle, Runs, Shell, UserPreferences};
+use super::{
+    edit_off_main, off_app, read_of, workspace_id, AppHandle, Runs, Shell, UserPreferences,
+};
 
 /// The event that tells every window how many job runs were deleted by age
 /// (#510): the lists of runs are read again.
@@ -143,6 +146,58 @@ pub(super) async fn job_compare(
     new: OutputRef,
 ) -> Result<Vec<DiffLine>, String> {
     ask_runs(app, workspace, move |runs, id| runs.compare(id, &old, &new)).await
+}
+
+/// The most rows of a table the window is given: it can draw no more, and
+/// the CSV file has all.
+const TABLE_ROWS: usize = 20_000;
+
+/// A kept run's answers to `command` (its first when none) as a table (#712).
+/// The files are read with nothing held.
+fn tables(
+    app: &AppHandle,
+    made_for: &MadeFor,
+    run: &str,
+    command: Option<&str>,
+    most: usize,
+) -> Result<RunTables, String> {
+    let run = asked_of_runs(app, made_for, |runs, id| runs.run(id, run))?;
+    let plan = read_of(&app.state::<Shell>(), made_for, |workspace| {
+        TablePlan::new(workspace, run)
+    })?;
+    plan.read(&app.state::<Runs>().0, command, most)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(super) async fn job_run_table(
+    app: AppHandle,
+    workspace: MadeFor,
+    run: String,
+    command: Option<String>,
+) -> Result<RunTables, String> {
+    off_app(app, move |app| {
+        tables(app, &workspace, &run, command.as_deref(), TABLE_ROWS)
+    })
+    .await?
+}
+
+/// Writes all of the table of `command` to the file the user picked, as CSV.
+#[tauri::command]
+pub(super) async fn job_run_table_export(
+    app: AppHandle,
+    workspace: MadeFor,
+    run: String,
+    command: String,
+    path: PathBuf,
+) -> Result<(), String> {
+    edit_off_main(app, move |app| {
+        let found = tables(app, &workspace, &run, Some(&command), usize::MAX)?;
+        let table = found.table.ok_or("the run has no such table any more")?;
+        enodix_core::scrollback::save_text(&path, &table_csv(&table))
+            .map_err(|error| error.to_string())
+    })
+    .await?
 }
 
 /// Copies a kept run into `folder`; the copy's path.

@@ -8,6 +8,7 @@
 pub mod activity;
 pub mod app_state;
 pub mod approvals;
+pub mod checks;
 pub mod configs;
 pub mod credentials;
 pub mod data_folders;
@@ -49,6 +50,7 @@ pub mod scrollback;
 pub mod serve;
 pub mod session;
 pub mod steps;
+pub mod tables;
 pub mod template;
 pub mod tunnel;
 pub mod update;

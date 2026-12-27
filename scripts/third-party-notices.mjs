@@ -270,6 +270,45 @@ function npmComponents(standard) {
   return components;
 }
 
+/** What the core has of others that is no crate: the templates of command
+ * output it ships and the engine it reads them with, a port of Google's. */
+function tableComponents(standard) {
+  const data = join(ROOT, "crates", "core", "data");
+  const source = JSON.parse(
+    readFileSync(join(data, "ntc-templates.json"), "utf8"),
+  );
+  const apache = {
+    name: "Apache-2.0 (standard text)",
+    text: standard.texts.get("Apache-2.0"),
+  };
+  if (!apache.text)
+    throw new Error("the Rust toolchain has no Apache-2.0 text");
+  return [
+    {
+      kind: "templates",
+      name: "ntc-templates",
+      version: `${source.version} (${source.commit.slice(0, 10)})`,
+      licence: "Apache-2.0",
+      source: source.repository,
+      files: [...licenceFiles(join(data, "ntc-templates")), apache],
+    },
+    {
+      kind: "ported to Rust, changed",
+      name: "TextFSM",
+      version: "2.1.2",
+      licence: "Apache-2.0",
+      source: "https://github.com/google/textfsm",
+      files: [
+        {
+          name: "notice of its source file",
+          text: "Copyright 2010 Google Inc. All Rights Reserved.",
+        },
+        apache,
+      ],
+    },
+  ];
+}
+
 /** The notices as text; `missing` names the components with no licence text. */
 export function thirdPartyNotices({
   target = hostTarget(),
@@ -279,6 +318,7 @@ export function thirdPartyNotices({
   const components = [
     ...rustComponents(target, standard),
     ...npmComponents(standard),
+    ...tableComponents(standard),
     pyeapiNotice(),
   ];
   components.sort(

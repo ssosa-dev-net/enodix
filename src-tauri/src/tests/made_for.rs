@@ -535,7 +535,7 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         json!({ "path": "Site", "name": "Elsewhere" }),
     );
 
-    // The forms for snippets, highlights and platforms.
+    // The forms for snippets, highlights, checks and platforms.
     twins.refuses(
         "snippet_save",
         json!({ "shown": null, "snippet": { "name": "Reload", "text": "reload" } }),
@@ -555,6 +555,14 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         } }),
     );
     twins.refuses(
+        "check_rule_save",
+        json!({ "shown": null, "rule": {
+            "name": "No telnet", "enabled": true,
+            "parts": [{ "platforms": ["ios"], "mustNotHave": ["transport input telnet"] }],
+        } }),
+    );
+    twins.refuses("checks_run", json!({ "rules": null }));
+    twins.refuses(
         "platform_save",
         json!({ "opened": null, "shown": null, "definition": {
             "name": "ios", "otherNames": [], "prompt": "#$",
@@ -570,6 +578,10 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         }),
     );
     twins.refuses("config_versions", json!({ "host": host }));
+    twins.refuses(
+        "job_run_table",
+        json!({ "run": "2026-12-27_10-00-00", "command": null }),
+    );
 
     assert_eq!(twins.files(), before, "the open workspace is as it was");
     assert_eq!(twins.app.call("profiles_list", json!({})), profiles);

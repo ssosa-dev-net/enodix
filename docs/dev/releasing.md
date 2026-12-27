@@ -656,6 +656,12 @@ not on PyPI.
    downloads it from the IEEE and writes `crates/core/data/mac-vendors.txt`
    with its date (`node scripts/mac-vendors.mjs age` says how old it is, and
    fails after 60 days).
+   Renew the templates that make tables of command output:
+   `npm run ntc-templates update` replaces the files of
+   `crates/core/data/ntc-templates` with the newest of ntc-templates, unchanged,
+   and compares what the app makes of each of their samples with what Google's
+   own TextFSM makes of it (needs git, the network and Python 3.10+). A sample
+   that differs is a fault of `crates/core/src/tables`, not of the template.
    Read `docs/trust.md` against the code of this version and correct what
    changed, since it says of itself that it was checked against the source
    code of the version it ships with.

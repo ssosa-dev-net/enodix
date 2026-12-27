@@ -31,6 +31,7 @@ export function workspaceView(
     platform_names: {},
     snippets: [],
     saved_jobs: [],
+    check_rules: [],
     problems: [],
     unavailable: null,
   } as unknown as WorkspaceView;

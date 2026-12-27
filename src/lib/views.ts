@@ -22,6 +22,7 @@ import ListChecks from "@lucide/svelte/icons/list-checks";
 import Network from "@lucide/svelte/icons/network";
 import Package from "@lucide/svelte/icons/package";
 import Settings from "@lucide/svelte/icons/settings";
+import ShieldCheck from "@lucide/svelte/icons/shield-check";
 import SquarePen from "@lucide/svelte/icons/square-pen";
 import type { Component } from "svelte";
 import { following, unsaved } from "./hostDrafts.svelte";
@@ -76,6 +77,8 @@ export const VIEWS: Record<ViewName, ViewInfo> = {
   enrich: { title: () => "Fill in from devices", icon: ClipboardCheck },
   /** What is on which port, as LLDP and CDP told (#684; one tab). */
   neighbours: { title: () => "Neighbours", icon: Network },
+  /** The rules for configurations and what they found (#710; one tab). */
+  checks: { title: () => "Configuration checks", icon: ShieldCheck },
   /** Setting up the app's Python environment (#73; one tab). */
   "python-setup": { title: () => "Python setup", icon: Package },
   /** A host's files over SFTP (#103; subject: the host; one per host,

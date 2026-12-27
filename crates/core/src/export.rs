@@ -311,9 +311,20 @@ fn has_separator(tag: &str) -> bool {
     tag.contains([',', ';', '|'])
 }
 
+/// Adds a row to `text`, a CSV file for spreadsheets. A cell that one would
+/// run as a formula gets a `'` in front.
+pub(crate) fn csv_row<T: AsRef<str>>(text: &mut String, cells: &[T]) {
+    let cells: Vec<String> = cells
+        .iter()
+        .map(|cell| quote(&crate::import::csv::guard(cell.as_ref())))
+        .collect();
+    text.push_str(&cells.join(","));
+    text.push_str("\r\n");
+}
+
 /// A cell, quoted when it holds a separator, a quote or a line break, or
 /// would lose its edges to trimming.
-fn quote(cell: &str) -> String {
+pub(crate) fn quote(cell: &str) -> String {
     let plain = !cell.contains([',', ';', '"', '\n', '\r']) && cell == cell.trim();
     if plain {
         cell.to_owned()
