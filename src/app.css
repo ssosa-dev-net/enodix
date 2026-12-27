@@ -214,14 +214,79 @@ select.compact:not([multiple], [size]) {
     calc(100% - 6px) 50%;
 }
 
+/* Boxes to tick and choices are drawn here too: the native ones follow the
+   system, not the theme, and stand out white on a dark one. */
 input[type="checkbox"],
 input[type="radio"] {
-  accent-color: var(--accent);
+  appearance: none;
+  flex: none;
+  display: inline-grid;
+  place-content: center;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
 }
 
-/* Ports, timeouts and counts line up in columns. */
+input[type="radio"] {
+  border-radius: var(--radius-full);
+}
+
+input[type="checkbox"]::before,
+input[type="radio"]::before {
+  content: "";
+  width: 0.625rem;
+  height: 0.625rem;
+  background: var(--on-accent);
+  clip-path: polygon(14% 47%, 0 62%, 40% 100%, 100% 16%, 84% 3%, 39% 70%);
+  visibility: hidden;
+}
+
+input[type="radio"]::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  clip-path: circle();
+}
+
+input[type="checkbox"]:checked,
+input[type="radio"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type="checkbox"]:checked::before,
+input[type="radio"]:checked::before {
+  visibility: visible;
+}
+
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The system's contrast themes choose the colours: its own controls. */
+@media (forced-colors: active) {
+  input[type="checkbox"],
+  input[type="radio"] {
+    appearance: auto;
+  }
+}
+
+/* Ports, timeouts and counts line up in columns, with no small arrows: the
+   arrow keys still step the number. */
 input[type="number"] {
   font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
 }
 
 input::placeholder,
@@ -234,6 +299,11 @@ textarea:focus-visible,
 select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline-offset: 2px;
 }
 
 kbd {

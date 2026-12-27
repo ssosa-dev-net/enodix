@@ -407,11 +407,9 @@
           {snippetHits.length === 1
             ? "1 snippet"
             : `${snippetHits.length} snippets`}
-        {:else if results && opening}
-          Type a name, an address or what you want to do
-        {:else if results && results.total > results.hits.length}
+        {:else if results && !opening && results.total > results.hits.length}
           {results.hits.length} of {results.total} hosts
-        {:else if results}
+        {:else if results && !opening}
           {results.total === 1 ? "1 host" : `${results.total} hosts`}
         {/if}
       </span>
@@ -496,6 +494,12 @@
   .icon {
     width: 1rem;
     flex: none;
+  }
+
+  /* An icon has no baseline of its own: it sits in the middle of the row. */
+  .icon:has(:global(svg)) {
+    align-self: center;
+    display: flex;
   }
 
   .name {

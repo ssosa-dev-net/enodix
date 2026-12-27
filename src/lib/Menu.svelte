@@ -586,7 +586,7 @@
   }
 
   kbd {
-    padding-left: var(--space-4);
+    margin-left: var(--space-4);
     color: var(--muted);
     font-family: var(--font-ui);
     font-size: var(--text-xs);
