@@ -104,6 +104,27 @@ async fn a_folder_is_listed_when_asked_with_one_login_and_one_command() {
     assert_eq!(server.connections(), connections + 1);
 }
 
+/// IOS-XE 17.3 prints its `banner motd` before the answer (#689).
+#[tokio::test]
+async fn a_login_banner_before_the_listing_does_not_hide_it() {
+    const BANNER: &str = "\r\n*** Lab router ***\r\n% Authorised users only\r\n\r\n";
+    let (server, _remote) = device().await;
+    server.answer_command("dir flash:", &format!("{BANNER}{FLASH}"));
+    server.answer_command(
+        "dir flash:/gone",
+        &format!("{BANNER}%Error opening flash:/gone (No such file or directory)\r\n"),
+    );
+    let browsers = FileBrowsers::new();
+    let ios = platform("ios");
+    let (id, _events, _) = open(&browsers, server.target(), known_hosts(), Some(&ios)).await;
+    let DirAnswer::Listed { listing } = list(&browsers, id, "flash:").await.unwrap() else {
+        panic!("expected a listing");
+    };
+    assert_eq!(listing.entries.len(), 2);
+    let gone = list(&browsers, id, "flash:/gone").await.unwrap_err();
+    assert!(gone.to_string().contains("No such file"), "{gone}");
+}
+
 #[tokio::test]
 async fn an_answer_that_is_not_understood_is_shown_as_it_is() {
     let (server, _remote) = device().await;
