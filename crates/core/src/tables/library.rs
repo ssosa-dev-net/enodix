@@ -628,6 +628,7 @@ mod tests {
     #[test]
     fn a_command_as_the_index_has_it_keeps_its_line() {
         let all: Vec<&Row> = SHIPPED_INDEX.iter().collect();
+        let optional = Regex::new(r"\[\[.+?\]\]").unwrap();
         let mut asked_for = 0;
         for row in SHIPPED_INDEX.iter() {
             let Field::Word(platform) = &row.platform else {
@@ -638,7 +639,6 @@ mod tests {
             if !full.chars().all(plain) {
                 continue;
             }
-            let optional = Regex::new(r"\[\[.+?\]\]").unwrap();
             let least = optional.replace_all(&row.command, "").into_owned();
             for typed in [&full, &least] {
                 for command in [typed.clone(), format!("{typed} 1"), format!("{typed} x")] {
