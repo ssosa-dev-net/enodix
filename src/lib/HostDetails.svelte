@@ -678,8 +678,7 @@
     font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     line-height: 1.6;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    text-transform: capitalize;
   }
 
   .environment.production {

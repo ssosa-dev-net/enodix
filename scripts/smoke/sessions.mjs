@@ -295,6 +295,8 @@ export async function quickConnections({
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
+      // The header's button that has no room in a pane as narrow as this.
+      "snippets",
       "select-all",
       "clear-scrollback",
       "save-scrollback",
