@@ -4108,7 +4108,9 @@
   /* The device's name gives way last: this box gets narrower first, and a
      part with no room left wraps to a second line, out of sight. */
   .extras {
-    flex: 0 1000 auto;
+    /* So much more than the name that the name's share is no part of a
+       pixel: that alone would cut it with an ellipsis. */
+    flex: 0 1000000 auto;
     min-width: 0;
     height: 18px;
     display: flex;
