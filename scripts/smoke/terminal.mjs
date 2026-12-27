@@ -1671,8 +1671,8 @@ export async function pasteSafety({
   );
   const savedClipboard = readClipboard();
   try {
-    // The tree shows each host's environment before connecting: a label
-    // for production, a mark for lab.
+    // The tree shows each host's environment before connecting: a line of
+    // its own style, and the word where the line starts.
     await until("the lab host's mark in the tree", () =>
       exists('[data-host="lab-r9.yaml"] [data-host-environment=lab]'),
     );
@@ -1681,12 +1681,12 @@ export async function pasteSafety({
         evaluate,
         'nav button[data-item=folder][data-path="Prod"]',
       );
-    await until("the production host's label in the tree", async () =>
-      (
-        await text(
-          '[data-host="Prod/prod-r1.yaml"][data-environment=production] [data-host-environment=production]',
-        )
-      ).includes("PROD"),
+    await until("the production host's line and word in the tree", () =>
+      evaluate(`(() => {
+        const row = document.querySelector('[data-host="Prod/prod-r1.yaml"][data-environment=production]');
+        const line = row?.querySelector(".env-line.production[data-host-environment=production]");
+        return !!line && line.getBoundingClientRect().width === 3 && row.textContent.includes("production");
+      })()`),
     );
     step("the tree shows each host's environment");
     // Turned off: from now on only production hosts ask.
@@ -1704,7 +1704,7 @@ export async function pasteSafety({
     await closePreferences(evaluate);
     step("the multi-line paste confirmation was turned off in the preferences");
 
-    // A production session: a red tab with its PROD label, a red frame.
+    // A production session: a red tab with its solid line, a red frame.
     await connectTo("Prod/prod-r1.yaml", "prod-r1");
     const tab = await evaluate(
       `document.querySelector("${SHOWN_SESSION}").dataset.tab`,

@@ -635,7 +635,8 @@ is put in at once: it runs nothing until you press Enter.
 A host marked **Production** in its **Environment** setting changes three
 things:
 
-- its tab and the edge of its terminal are red, and the tab says **PROD**;
+- its tab is red with a solid line at its left (staging's is dashed, lab's
+  dotted), and the edge of its terminal is red;
 - a paste with a line break, a single line with its Enter too, always asks,
   and the card says it is a production device. **Cancel** has the focus;
 - joining it to [multi-send](multi-send.md) asks first.

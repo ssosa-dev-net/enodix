@@ -399,7 +399,7 @@ it, and the terminals in tabs and split panes.
   web engine ends as a whole (every window's page with it), the app ends:
   nothing could be shown or closed any more. Session logs keep every
   line completed until then. Everything that protects you comes along: the
-  production colour and PROD mark, the unencrypted, legacy-crypto,
+  production colour and line, the unencrypted, legacy-crypto,
   logging-failed and backup markers, paste confirmation (over the pane
   pasted in, with the host's line delay), host-key and login questions of
   a reconnect there, and the password login offered after the SSH agent

@@ -22,7 +22,13 @@
     treeRows,
     VIRTUAL_FROM,
   } from "./treeRows";
-  import type { Folder, Host } from "./workspace";
+  import {
+    folderEnvironments,
+    rowEnvironment,
+    type RowEnvironment,
+  } from "./environments";
+  import { ENVIRONMENT_NAMES } from "./paste";
+  import { parentPath, type Folder, type Host } from "./workspace";
 
   interface Props {
     tree: Folder;
@@ -81,10 +87,18 @@
     };
   });
 
+  const environmentOf = (id: string) => hostSafety(id)?.environment ?? null;
+  const folders = $derived(folderEnvironments(tree, environmentOf));
+  /** The first row wholly in sight once the list is scrolled: the row that
+   * said the environment may be above it. -1: not scrolled. */
+  const firstInSight = $derived(
+    scrollTop > listTop ? Math.ceil((scrollTop - listTop) / rowHeight) : -1,
+  );
+
   // The rows drawn tell the height every row is given.
   $effect(() => {
     void shown;
-    if (!virtual || !list) return;
+    if (!list) return;
     let tallest = 0;
     for (const button of list.querySelectorAll<HTMLElement>(
       ":scope > li > button:first-child",
@@ -157,6 +171,26 @@
   >
 {/snippet}
 
+{#snippet environmentMark(says: RowEnvironment, on: "host" | "folder")}
+  {#if says.line}
+    <span
+      class="env-line {says.line}"
+      data-host-environment={on === "host" ? says.line : undefined}
+      data-folder-environment={on === "folder" ? says.line : undefined}
+      aria-hidden="true"
+    ></span>
+    <span
+      class={says.word ? `env ${says.line}` : "visually-hidden"}
+      data-environment-word={says.word ? says.line : undefined}
+      >{ENVIRONMENT_NAMES[says.line].toLowerCase()}</span
+    >
+  {:else if says.someProduction}
+    <span class="env production" data-environment-word="some"
+      >some production</span
+    >
+  {/if}
+{/snippet}
+
 <!-- Rows carry data-item (what is dragged or acted on) and data-drop (the
      folder something dropped on them goes into); HostsView handles
      dragging and the context menu for the whole tree. Under a filter, only
@@ -176,6 +210,13 @@
   {#each rows.slice(shown.start, shown.end) as row, i (rowPath(row))}
     {#if row.kind === "folder"}
       {@const child = row.folder}
+      {@const says = rowEnvironment(
+        row,
+        parentPath(child.path),
+        folders,
+        environmentOf,
+        shown.start + i === firstInSight,
+      )}
       <li
         style:height={virtual ? `${rowHeight}px` : undefined}
         aria-setsize={rows.length}
@@ -200,6 +241,7 @@
               />{/if}</span
           >
           <span class="label">{child.name}</span>
+          {@render environmentMark(says, "folder")}
         </button>
         {@render detailsControl(
           { kind: "folder", path: child.path },
@@ -210,8 +252,17 @@
     {:else}
       {@const host = row.host}
       {@const role = hostRole(host.id)}
-      {@const environment = hostSafety(host.id)?.environment ?? null}
+      {@const environment = environmentOf(host.id)}
       {@const selected = isHostSelected(host.id)}
+      {@const says = rowEnvironment(
+        row,
+        row.parent,
+        folders,
+        environmentOf,
+        selected ||
+          inventory.filterView !== null ||
+          shown.start + i === firstInSight,
+      )}
       <li
         style:height={virtual ? `${rowHeight}px` : undefined}
         aria-setsize={rows.length}
@@ -244,17 +295,7 @@
             <RoleIcon {role} />
           {/if}
           <span class="label">{host.name}</span>
-          {#if environment === "production"}
-            <span class="env production" data-host-environment="production"
-              >PROD</span
-            >
-          {:else if environment}
-            <span
-              class="env {environment}"
-              data-host-environment={environment}
-              aria-hidden="true"
-            ></span>
-          {/if}
+          {@render environmentMark(says, "host")}
           <span class="address">{host.address}</span>
         </button>
         {@render detailsControl(
@@ -271,7 +312,7 @@
   ul {
     list-style: none;
     margin: 0;
-    padding: 0 var(--space-1-5);
+    padding: 0;
   }
 
   li {
@@ -311,9 +352,9 @@
     min-height: 28px;
     justify-content: normal;
     border: 0;
-    border-radius: var(--radius-md);
+    border-radius: 0;
     background: none;
-    padding: var(--space-0-5) var(--space-2);
+    padding: var(--space-0-5) var(--space-3) var(--space-0-5) var(--space-2);
     text-align: left;
     white-space: nowrap;
     user-select: none;
@@ -330,7 +371,11 @@
   .selected,
   .selected:hover:not(:disabled) {
     background: var(--selected);
-    box-shadow: inset 2px 0 var(--accent);
+  }
+
+  .selected .label {
+    font-weight: var(--weight-semibold);
+    color: var(--text);
   }
 
   .drop-target,
@@ -345,7 +390,10 @@
     color: var(--muted);
   }
 
+  /* The name keeps its room until the address has given all of its own. */
   .label {
+    flex: 0 1 auto;
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -355,35 +403,23 @@
     color: var(--muted);
   }
 
-  /* The host's environment, told apart by shape as well as colour: a
-     production label, a staging dot, a lab ring. */
+  /* The environment's word, where its line starts. */
   .env {
     flex: none;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
   }
 
   .env.production {
-    padding: 0 var(--space-1);
-    border-radius: var(--radius-sm);
-    background: var(--env-production);
-    color: var(--on-env-production);
-    font-size: var(--text-2xs);
-    font-weight: var(--weight-semibold);
-    line-height: 1.4;
-  }
-
-  .env.staging,
-  .env.lab {
-    width: 0.5rem;
-    height: 0.5rem;
-    border-radius: 50%;
+    color: var(--env-production-text);
   }
 
   .env.staging {
-    background: var(--env-staging);
+    color: var(--env-staging);
   }
 
   .env.lab {
-    border: 2px solid var(--env-lab);
+    color: var(--env-lab);
   }
 
   .address {
@@ -391,6 +427,10 @@
     padding-left: var(--space-2);
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
+    flex: 0 9999 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

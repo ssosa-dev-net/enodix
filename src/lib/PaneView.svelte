@@ -596,10 +596,14 @@
               {#if info.member}
                 <span class="member" data-tab-multi-send>MULTI</span>
               {/if}
-              {#if info.environment === "production"}
-                <span class="production" data-tab-production>PROD</span>
-              {/if}
               {#if info.environment}
+                <span
+                  class="env-line {info.environment}"
+                  data-tab-production={info.environment === "production"
+                    ? ""
+                    : undefined}
+                  aria-hidden="true"
+                ></span>
                 <span class="visually-hidden"
                   >{ENVIRONMENT_NAMES[info.environment]}</span
                 >
@@ -840,9 +844,8 @@
 
   .tabs {
     display: flex;
-    align-items: center;
-    gap: var(--space-0-5);
-    padding: var(--space-1) 0;
+    align-items: stretch;
+    align-self: stretch;
     min-width: 0;
     flex: 0 1 auto;
     overflow-x: auto;
@@ -854,20 +857,16 @@
   }
 
   .tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
     flex: 0 0 auto;
     max-width: 14rem;
-    min-height: 28px;
-    padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-2-5);
+    padding: 0 var(--space-1-5) 0 var(--space-3);
     font-size: var(--text-sm);
     color: var(--muted);
     background: transparent;
-    border-radius: var(--radius-md);
-    box-shadow:
-      inset 0 2px var(--role-color, transparent),
-      inset 0 -3px var(--env-color, transparent);
     cursor: pointer;
     user-select: none;
     touch-action: none;
@@ -919,35 +918,18 @@
     background: var(--surface-raised);
   }
 
-  .tab[data-environment="lab"] {
-    --env-color: var(--env-lab);
-  }
-
-  .tab[data-environment="staging"] {
-    --env-color: var(--env-staging);
-  }
-
-  /* Production cannot be mistaken for anything else: a red tab. */
+  /* Production cannot be mistaken for anything else: a red ground, shown
+     or not, beside its solid line. */
   .tab[data-environment="production"] {
-    --env-color: var(--env-production);
-    color: var(--text);
-    background: var(--env-production-bg);
+    background: color-mix(
+      in srgb,
+      var(--env-production-bg) 50%,
+      var(--surface)
+    );
   }
 
   .tab[data-environment="production"][aria-selected="true"] {
-    outline: 1px solid var(--env-production);
-    outline-offset: -1px;
-  }
-
-  .production {
-    flex: 0 0 auto;
-    padding: 0 var(--space-1-5);
-    border-radius: var(--radius-sm);
-    color: var(--on-env-production);
-    background: var(--env-production);
-    font-size: var(--text-2xs);
-    font-weight: var(--weight-bold);
-    letter-spacing: 0.06em;
+    background: var(--env-production-bg);
   }
 
   .member {
