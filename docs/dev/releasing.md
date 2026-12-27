@@ -125,8 +125,8 @@ software. So:
 
    - Private key: created 2026-11-22 (key ID `9DF68927ED1EF3E2`, the public
      half is `src-tauri/updater-key.pub`); kept by the maintainer outside
-     the repository, and as the repository secret
-     `TAURI_SIGNING_PRIVATE_KEY` for the release workflow
+     the repository, and as the secret `TAURI_SIGNING_PRIVATE_KEY` of the
+     `release` environment for the release workflow
    - Backups: with the password, in the maintainer's password manager; and
      since 2026-12-27 a copy of the key file in an encrypted vault, made after
      the key and its password were checked to work
@@ -318,8 +318,9 @@ Beside the builds (#175):
    missing or anything else is there.
 4. Make sure the gate's conditions hold ("The release gate" below), then tag
    the merged commit and push the tag; the workflow publishes a pre-release.
-   The signing jobs wait for the maintainer's approval on the run's page
-   (condition 6). The tag is signed, with the key git is configured to sign with:
+   The run waits for the maintainer's approval on its page twice (condition 6):
+   for the Windows builds, then, once the Linux builds are done, for "Sign the
+   Linux packages". Nothing is published before both. The tag is signed, with the key git is configured to sign with:
 
    ```
    git tag -s v<version> -m "<product> <version>"
@@ -341,8 +342,9 @@ Beside the builds (#175):
    components. Then attach the evidence to the release's ticket and promote
    the pre-release (see "The release gate"). Then step 6 below (an installed copy of the
    previous version offers the update), step 7 (the baseline) and step 8 (clean up).
-6. After promoting, run the Distribute workflow by hand (next section). Check
-   that its run is green, and follow the winget pull request it opens until
+6. After promoting, run the Distribute workflow by hand (next section). Approve
+   its "Linux repositories" job when it asks, which it does even while there is
+   no key for the Linux packages. Check that its run is green, and follow the winget pull request it opens until
    Microsoft's moderators merge it.
 
 Tagging, promoting and running Distribute are the maintainer's to do, or an
@@ -503,7 +505,8 @@ repository's settings or offline:
    self-review" off, or the maintainer could not approve a run they started).
    Set on 2026-12-27. The jobs that use the environment then wait for an
    approval before they can read a key, so a pushed tag alone cannot sign
-   anything.
+   anything. This holds only while the keys are secrets of the environment and
+   not of the whole repository.
 2. **A ruleset for `v*` tags** (Settings, Rules, Rulesets, New tag ruleset:
    target `v*`; restrict creations, updates and deletions; "Repository admin"
    on the bypass list, which is the maintainer alone). Set on 2026-12-27 as
