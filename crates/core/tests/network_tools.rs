@@ -438,6 +438,11 @@ fn this_computer_answers_its_pings() {
 }
 
 /// Works on every Linux, allowed to ping or not.
+///
+/// Without leave to ping, each try goes to a UDP port of its own, and nobody
+/// answers for a port that a program has open. Those ports are among the ones
+/// Linux hands to any program that asks for one, another test too: one try
+/// may go unanswered.
 #[test]
 #[cfg(any(windows, target_os = "linux"))]
 fn this_computer_is_one_hop_away() {
@@ -452,19 +457,52 @@ fn this_computer_is_one_hop_away() {
             panic!("{events:?}");
         };
         assert_eq!(note.is_some(), !may_ping, "{note:?}");
+        let mut unanswered = 0;
         for (at, event) in events[1..events.len() - 1].iter().enumerate() {
-            assert!(
-                matches!(event, ProbeEvent::Hop { hop: 1, attempt, answer: Answer::Reply { from, .. } }
-                    if usize::from(*attempt) == at + 1 && from == target),
-                "{event:?}"
-            );
+            let ProbeEvent::Hop {
+                hop: 1,
+                attempt,
+                answer,
+            } = event
+            else {
+                panic!("{event:?}");
+            };
+            assert_eq!(usize::from(*attempt), at + 1);
+            match answer {
+                Answer::Reply { from, .. } => assert_eq!(from, target),
+                Answer::Silent if !may_ping => unanswered += 1,
+                _ => panic!("{event:?}"),
+            }
         }
+        assert!(unanswered <= 1, "{events:?}");
         assert_eq!(events.len(), 5);
         assert_eq!(
             ending(&events),
             (false, &*format!("Reached {target} in 1 hop."))
         );
     }
+}
+
+/// A program on the target that has one of the ports open costs that try its
+/// answer, not the traceroute its end.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_traceroute_gets_there_past_a_port_in_use() {
+    if may_ping() {
+        return;
+    }
+    // The second try's. In use already does as well.
+    let _held = std::net::UdpSocket::bind("127.0.0.1:33436");
+    let events = run(request("127.0.0.1", Probe::Trace));
+    assert_eq!(
+        events[2],
+        ProbeEvent::Hop {
+            hop: 1,
+            attempt: 2,
+            answer: Answer::Silent
+        }
+    );
+    assert_eq!(ending(&events), (false, "Reached 127.0.0.1 in 1 hop."));
 }
 
 #[test]
