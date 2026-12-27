@@ -292,6 +292,12 @@ try {
 
   # As the in-app updater runs the new installer (passive, `/UPDATE`).
   Run $New "/P /UPDATE" "install the new release over it as the updater does"
+  # Where nothing has to move, an update that never happened would look like
+  # one that kept everything.
+  $newVersion = ([string](Get-Item $New).VersionInfo.ProductVersion).Trim()
+  $installed = [string](Get-ItemProperty $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion
+  if (-not $newVersion -or $installed -ne $newVersion) { throw "the update did not happen: installed is '$installed', the new release is '$newVersion'" }
+  Write-Output "installed version after the update: $installed"
   StartAndClose "the new release, first start" 8
 
   $movedLogin = [Win32.Credentials]::Read("${identifier}:ws-1:core")
