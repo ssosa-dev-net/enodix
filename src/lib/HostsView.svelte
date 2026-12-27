@@ -12,7 +12,7 @@
   import {
     canMoveInto,
     clearSelection,
-    connectHosts,
+    connectEach,
     inTreeOrder,
     inventory,
     moveInto,
@@ -226,16 +226,7 @@
 
   /** Connects to each of `selection`'s hosts in a tab of its own (#147). */
   function connectAll(selection: HostSelection) {
-    // From when the first opens: the questions before it take their time.
-    let together: number | undefined;
-    return connectHosts(selection, async (id) => {
-      const host = workspace ? findHost(workspace.tree, id) : null;
-      if (!host) return "gone";
-      together ??= Date.now();
-      return (await onconnect(host, undefined, together)) === false
-        ? "needs-login"
-        : "opened";
-    });
+    return connectEach(selection, onconnect);
   }
 
   /** The name a job tab gives a folder. */
@@ -771,6 +762,17 @@
   .chip[aria-pressed="true"] {
     color: var(--text);
     border-bottom-color: var(--accent);
+  }
+
+  /* A contrast theme paints the transparent line too. */
+  @media (forced-colors: active) {
+    .chip:not([aria-pressed="true"]) {
+      border-bottom-color: Canvas;
+    }
+
+    .chip[aria-pressed="true"] {
+      border-bottom-color: Highlight;
+    }
   }
 
   .filter-actions {

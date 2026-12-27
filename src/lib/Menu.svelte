@@ -54,6 +54,7 @@
   import { onDestroy, tick, untrack } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
   import { keysNow } from "./keys";
+  import { anyOver, ignoreHeld } from "./overWindow";
 
   /** Room below its corner (px) in which a taller menu scrolls rather
    * than move up. */
@@ -264,8 +265,10 @@
     clearTimeout(resting);
     if (open === null) return;
     const row = rowOf(open);
+    // The keys do not go with the entry that had them.
+    const hadKeys = !!second?.contains(document.activeElement);
     open = null;
-    if (refocus) row?.focus();
+    if (refocus || hadKeys) row?.focus();
   }
 
   /** The pointer is on an entry of the first list. */
@@ -284,12 +287,16 @@
     if (entry.disabled) return;
     // The keys are back where they were before the action runs, which may
     // move them on (a dialog, a tab).
+    ignoreHeld();
     giveBack();
     onclose();
     entry.run();
   }
 
+  /** Closed with nothing chosen; a key still held does not go on to what
+   * has the keys now (a terminal). */
   function leave() {
+    ignoreHeld();
     giveBack();
     onclose();
   }
@@ -382,6 +389,15 @@
       onclose();
     };
     const away = () => onclose();
+    // Something else took the keys: a dialog, a question, a tab. The menu
+    // would stay drawn over it.
+    const focused = (event: FocusEvent) => {
+      if (inside(event.target)) return;
+      if (event.target === before && !anyOver()) return;
+      if (opener?.contains(event.target as Node)) return;
+      onclose();
+    };
+    window.addEventListener("focusin", focused);
     window.addEventListener("pointerdown", pressed, true);
     window.addEventListener("scroll", scrolled, true);
     window.addEventListener("keydown", pressedKey);
@@ -393,6 +409,7 @@
       window.removeEventListener("keydown", pressedKey);
       window.removeEventListener("resize", away);
       window.removeEventListener("blur", away);
+      window.removeEventListener("focusin", focused);
     };
   });
 </script>

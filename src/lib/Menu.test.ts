@@ -130,3 +130,30 @@ test("a press outside closes it, and the keys go back where they were", async ()
   await tick();
   await vi.waitFor(() => expect(document.activeElement).toBe(before));
 });
+
+test("it closes when something else takes the keys, a dialog that comes by itself", async () => {
+  const dialog = document.createElement("input");
+  document.body.append(dialog);
+  dialog.focus();
+  expect(onclose).toHaveBeenCalledOnce();
+  await tick();
+  expect(document.activeElement).toBe(dialog);
+});
+
+test("the keys stay in the menu when its second list closes under them", async () => {
+  vi.useFakeTimers();
+  try {
+    press("ArrowDown");
+    press("ArrowDown");
+    press("ArrowRight");
+    await vi.waitFor(() => expect(focused()).toBe("script"));
+    document
+      .querySelector("[data-menu=connect]")!
+      .dispatchEvent(new PointerEvent("pointerenter"));
+    vi.advanceTimersByTime(500);
+    flushSync();
+    expect(focused()).toBe("more-jobs");
+  } finally {
+    vi.useRealTimers();
+  }
+});

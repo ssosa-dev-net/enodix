@@ -122,7 +122,7 @@
       data-problems={each.view === "hosts" && marked ? problems : undefined}
       data-jobs-running={each.view === "jobs" ? running : undefined}
       aria-pressed={each.view === view && !folded}
-      aria-label={each.name}
+      aria-label={each.short ? `${each.short}: ${each.name}` : each.name}
       title={title(each)}
       onmousedown={keepKeys}
       onclick={() => onselect(each.view)}

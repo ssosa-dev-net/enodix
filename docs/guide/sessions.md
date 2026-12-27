@@ -876,8 +876,8 @@ under the log folder in
 `workspaces/<workspace folder>-<short id>/<folders>/<host>/`, one file per
 connection, named after its start time (`2026-11-23_09-15-02.log`) unless you
 chose another name (below). Quick connections go to
-`quick connect/<address or port>/`. **Open log folder**, on a host's details
-sheet or its context menu, opens its folder. The system's own `ssh` tab
+`quick connect/<address or port>/`. **Session logs**, in the "…" menu of a host's
+details, opens its folder. The system's own `ssh` tab
 (**Insecure**, see [Legacy crypto](legacy-crypto.md)) is logged the same way
 when the host's logging is on, as a connection to its host: in the host's
 folder, named by the same template, with the same timestamps and notes of

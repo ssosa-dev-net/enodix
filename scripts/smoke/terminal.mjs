@@ -43,6 +43,7 @@ import {
   until,
   workspace,
   writeClipboard,
+  chooseEntry,
 } from "./helpers.mjs";
 
 /**
@@ -841,7 +842,7 @@ export async function snippets({
 
   // Sent from the palette: `>` searches the snippets, Enter sends.
   await showSideView(evaluate, "hosts");
-  await clickOn('[aria-label="Search hosts"]');
+  await chooseEntry(evaluate, "[data-workspace-menu]", "search");
   await until("the palette", () => exists("input[name=palette-query]"));
   await evaluate(`(() => {
     const input = document.querySelector("input[name=palette-query]");

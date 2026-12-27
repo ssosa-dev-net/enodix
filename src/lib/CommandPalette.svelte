@@ -136,13 +136,13 @@
   });
   /** The hosts listed (before the commands). */
   const hits = $derived(
-    snippetHits || !results
+    snippetHits
       ? []
-      : !opening
-        ? results.hits
-        : recent.length > 0
-          ? recent
-          : results.hits.slice(0, FIRST_HOSTS),
+      : opening && recent.length > 0
+        ? recent
+        : opening
+          ? (results?.hits.slice(0, FIRST_HOSTS) ?? [])
+          : (results?.hits ?? []),
   );
   const hostCount = $derived(hits.length);
   let list = $state<HTMLElement>();
@@ -182,8 +182,13 @@
     search
       .then(() => {
         if (stale) return;
+        // The hosts it opens on did not wait for the core: a line chosen
+        // there meanwhile stays.
+        if (answered !== null || recent.length === 0) {
+          active = 0;
+          onCommand = null;
+        }
         answered = typed;
-        active = 0;
       })
       .catch((error) => {
         if (!stale) inventory.editError = String(error);
@@ -231,20 +236,44 @@
     action.run();
   }
 
+  /** The command on the active line. The commands follow the session in
+   * front, which can end meanwhile: the line stays on its command, or on
+   * none if that is gone. */
+  let onCommand: string | null = null;
+  function keepCommand() {
+    onCommand = commands[active - hostCount]?.id ?? null;
+  }
+  $effect.pre(() => {
+    const listed = commands;
+    const hosts = hostCount;
+    untrack(() => {
+      if (onCommand === null || !upToDate()) return;
+      const at = listed.findIndex((command) => command.id === onCommand);
+      active = at === -1 ? 0 : hosts + at;
+      if (at === -1) onCommand = null;
+    });
+  });
+
   async function move(by: number) {
     const count = snippetHits?.length ?? hostCount + commands.length;
     if (count === 0) return;
     active = (active + by + count) % count;
+    keepCommand();
     await tick();
     list
       ?.querySelector(`[data-index="${active}"]`)
       ?.scrollIntoView({ block: "nearest" });
   }
 
+  /** Whether the lines shown are those of the query as typed now. The hosts
+   * connected to last, on which it opens, need no answer. */
+  const upToDate = () =>
+    answered === query || (answered === null && opening && recent.length > 0);
+
   /** The chosen hit, for the query as typed now: if Enter beats the
    * answer to the last keystroke, the best hit of a fresh search. */
   async function chosen(): Promise<SearchHit | undefined> {
-    if (answered === query) return hits[active];
+    if (upToDate()) return hits[active];
     return (await searchHosts(query, 1)).hits[0];
   }
 
@@ -269,8 +298,7 @@
         return;
       }
       // A command chosen (they follow the hosts listed).
-      const command =
-        answered === query ? commands[active - hostCount] : undefined;
+      const command = upToDate() ? commands[active - hostCount] : undefined;
       if (command) {
         run(command);
         return;

@@ -459,7 +459,7 @@ The same menu acts on the hosts themselves:
 
 - **Connect** opens each selected host in a tab of its own, as clicking **Connect** on each would. On a folder, **Connect to all hosts** does the same for every host in it and below it. More than 5 sessions ask first; production hosts among them ask once more, naming them. Nothing joins multi-send by itself.
 - **Edit setting…** writes one setting (protocol, port, credential profile, jump host, environment, legacy crypto, terminal type, logging or a serial line setting) to every selected host. A second window lists the files that will change before anything is written; hosts that already have the value are left alone. A blank value removes the setting from each host, which then inherits it again. A value no host file could hold, or a file changed outside the app since it was loaded, stops the whole edit with nothing written.
-- **Move to…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
+- **Move…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
 - **Delete…** asks, naming the number of hosts and listing their files, then deletes them (see [Deleting](#deleting)).
 
 If the file system refuses one host after the checks, the others are still done and the Hosts view names the host and the reason.
@@ -470,7 +470,7 @@ Everything in a host file can be changed in the app, and the app writes the YAML
 
 - **New host…** and **New folder…** are in the **Add** menu at the top of the view (as **Host…** and **Folder…**) and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
-- Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
+- Right-click a host or folder for **Move…** and **Delete…**, or drag it onto another folder. **F2** renames the selected one. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
 
 ### Deleting
 

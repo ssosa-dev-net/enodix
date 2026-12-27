@@ -12,7 +12,7 @@ A search is a [job](jobs.md), so it works the same way: pick the hosts, read
 the pre-flight list, confirm any production hosts, start.
 
 - Right-click a folder, a host or several selected hosts in the Hosts view, or
-  open the details sheet, and choose **Find neighbours…**.
+  open the details sheet, and choose **More jobs**, **Find neighbours…**.
 - Or press **Ctrl+K**, choose **Neighbours**, pick a folder and press **Find
   neighbours…**.
 

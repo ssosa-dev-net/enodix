@@ -1,5 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import ListFilter from "@lucide/svelte/icons/list-filter";
   import Calculator from "@lucide/svelte/icons/calculator";
   import EthernetPort from "@lucide/svelte/icons/ethernet-port";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
@@ -53,7 +55,9 @@
   } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { hostSavesDone } from "./lib/hostSaves";
+  import { folderEntries, hostEntries, severalEntries } from "./lib/itemMenus";
   import {
+    itemPaletteActions,
     sessionPaletteActions,
     themePaletteActions,
   } from "./lib/paletteActions";
@@ -180,20 +184,18 @@
     onHostsMoved,
     jobTargetLabel,
     openBackup,
-    openFetchFile,
-    openJob,
-    openScript,
-    openSendFile,
     openConfigHistory,
     openCsvImport,
     openDetails,
     openFiles,
-    openForwards,
     openNornirImport,
     openSessionImport,
     openSshConfigImport,
     select,
     selectedFolder,
+    connectEach,
+    exportHosts,
+    newFilter,
     selectedHost,
     setWorkspace,
     targetFolder,
@@ -328,6 +330,7 @@
     onWorkspaceChanged,
     openWorkspace,
     resolveSettings,
+    type EffectiveSettings,
     restoreWorkspace,
     type Environment,
     type Host,
@@ -1419,101 +1422,72 @@
         : [],
   );
 
-  /** What the palette does with the selected hosts: the jobs of the host
-   * list's menu, by name, and what one host has besides. */
-  const hostActions = $derived.by<PaletteAction[]>(() => {
-    const several = inventory.several;
-    const host = several.length > 0 ? null : selectedHost();
-    const ids = host ? [host.id] : several;
-    if (ids.length === 0) return [];
-    const target = { kind: "hosts" as const, ids };
-    const name = host?.name ?? jobTargetLabel(target);
-    const jobs: PaletteAction[] = [
-      {
-        id: "host-run-snippet",
-        label: `Run snippet on ${name}`,
-        words: "job commands host selected",
-        detail: "A job in a tab",
-        icon: VIEWS.job.icon,
-        run: () => openJob(target, name),
+  /** The settings of the host selected as the palette opened, once the core
+   * gave them: its ways in, and whether it has files. */
+  let paletteHost = $state<{ id: string; settings: EffectiveSettings } | null>(
+    null,
+  );
+  $effect(() => {
+    const id =
+      inventory.palette && inventory.selected?.kind === "host"
+        ? inventory.selected.id
+        : null;
+    paletteHost = null;
+    if (id === null) return;
+    let stale = false;
+    resolveSettings(workspaceHere(), { kind: "host", id }).then(
+      (settings) => {
+        if (!stale) paletteHost = { id, settings };
       },
-      {
-        id: "host-back-up",
-        label: `Back up ${name}`,
-        words: "job config configuration backup host selected",
-        detail: "A job in a tab",
-        icon: SIDE_VIEW_ICONS.backups,
-        run: () => openBackup(target, name),
-      },
-      {
-        id: "host-run-script",
-        label: `Run script for ${name}`,
-        words: "job python host selected",
-        detail: "A job in a tab",
-        icon: VIEWS.job.icon,
-        run: () => openScript(target, name),
-      },
-      {
-        id: "host-send-file",
-        label: `Send file to ${name}`,
-        words: "job upload copy firmware image host selected",
-        detail: "A job in a tab",
-        icon: VIEWS.job.icon,
-        run: () => openSendFile(target, name),
-      },
-      {
-        id: "host-fetch-file",
-        label: `Fetch file from ${name}`,
-        words: "job download copy host selected",
-        detail: "A job in a tab",
-        icon: VIEWS.job.icon,
-        run: () => openFetchFile(target, name),
-      },
-    ];
-    if (!host) return jobs;
-    return [
-      ...jobs,
-      {
-        id: "host-files",
-        label: `Files of ${host.name}`,
-        words: "sftp browse upload download host selected",
-        detail: "Open in a tab",
-        icon: VIEWS.files.icon,
-        run: () => openFiles(host.id),
-      },
-      {
-        id: "host-config-history",
-        label: `Config history of ${host.name}`,
-        words: "backups versions compare diff host selected",
-        detail: "Open in a tab",
-        icon: SIDE_VIEW_ICONS.backups,
-        run: () => openConfigHistory(host.id),
-      },
-      {
-        id: "port-forwards",
-        label: `Port forwards of ${host.name}`,
-        words: "tunnel ssh socks proxy listen without terminal host",
-        detail: "Open them in a tab, without a terminal",
-        icon: VIEWS.forwards.icon,
-        run: () => openForwards(host.id),
-      },
-      {
-        id: "ping-host",
-        label: `Ping ${host.name}`,
-        words: "network tools icmp reachable",
-        detail: "From this computer",
-        icon: Radar,
-        run: () => openTool("ping", host.id),
-      },
-      {
-        id: "trace-host",
-        label: `Traceroute to ${host.name}`,
-        words: "network tools tracert hops path",
-        detail: "From this computer",
-        icon: Route,
-        run: () => openTool("trace", host.id),
-      },
-    ];
+      // Without them it lists what every host has.
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  });
+
+  /** What the palette does with what is selected in the host list: all its
+   * menu has, by name. */
+  const itemActions = $derived.by<PaletteAction[]>(() => {
+    if (!inventory.palette) return [];
+    const { several } = inventory;
+    if (several.length > 0)
+      return itemPaletteActions(
+        severalEntries(
+          several,
+          () => void connectEach({ kind: "hosts", ids: several }, prompt),
+        ),
+        jobTargetLabel({ kind: "hosts", ids: several }),
+      );
+    const host = selectedHost();
+    if (host) {
+      const settings =
+        paletteHost?.id === host.id ? paletteHost.settings : null;
+      return itemPaletteActions(
+        hostEntries(host, settings, {
+          connect: settings
+            ? (protocol) => void prompt(host, protocol ?? null)
+            : undefined,
+          logs: true,
+        }),
+        host.name,
+      );
+    }
+    const folder = selectedFolder();
+    if (!folder) return [];
+    const { path } = folder;
+    const name = jobTargetLabel({ kind: "folder", path });
+    return itemPaletteActions(
+      folderEntries(
+        { path, name },
+        {
+          connect: () => void connectEach({ kind: "folder", path }, prompt),
+          details: () => showDetails({ kind: "folder", path }),
+        },
+      ),
+      name,
+    );
   });
 
   /** The session in front, for the palette: all its menu has. */
@@ -2156,6 +2130,22 @@
       detail: "Open in a tab",
       icon: VIEWS["putty-import"].icon,
       run: () => openSessionImport("putty", targetFolder()),
+    },
+    {
+      id: "export-hosts",
+      label: "Export hosts",
+      words: "save csv json list inventory",
+      detail: "Those the list shows",
+      icon: FileText,
+      run: () => void exportHosts(),
+    },
+    {
+      id: "new-filter",
+      label: "Save a filter",
+      words: "new saved filter condition hosts",
+      detail: "Hosts that meet a condition, as a button in the Hosts view",
+      icon: ListFilter,
+      run: () => newFilter(),
     },
     {
       id: "edit-host",
@@ -4119,7 +4109,7 @@
     actions={[
       ...frontActions,
       ...paletteActions,
-      ...hostActions,
+      ...itemActions,
       ...themePaletteActions(),
       ...shellActions,
       ...vaultActions,

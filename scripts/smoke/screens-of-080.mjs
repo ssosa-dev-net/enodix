@@ -367,7 +367,7 @@ export async function screensOf080({
     await paletteChoose(
       evaluate,
       "port forwards",
-      '[data-palette-command="port-forwards"]',
+      '[data-palette-command="item-port-forwards"]',
     );
     await until(
       "the palette closed",

@@ -117,7 +117,7 @@ it, and the terminals in tabs and split panes.
   script…, Send file…, Fetch file…, Fill in from devices… and Find
   neighbours…), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
-  listed first), Move to… and Delete… (which names the count). A folder's
+  listed first), Move… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. Of the hosts opened in one go, one tries
   a stored password first, and the tabs of the others say so while they
   wait; if it is refused, they close as not tried, or leave a telnet or
@@ -487,16 +487,15 @@ it, and the terminals in tabs and split panes.
   goes by itself. The profile's form says where each secret is kept, and
   Preferences, **Secret managers** shows the program run for each manager
   ([credentials.md](credentials.md#secrets-kept-in-a-secret-manager)).
-- **Palette** (Ctrl+K): finds a host, a snippet (`>`) or anything the window
-  can do, by typing part of its name. As it opens it lists the hosts you
+- **Palette** (Ctrl+K): finds a host, a snippet (`>`) or an action, by typing part
+  of its name. As it opens it lists the hosts you
   connected to last and what fits the session in front. Besides the views,
   the imports, the servers and the network tools it has:
   - **every action of the session in front**, as its menu has them; one that
     cannot be used now says why;
-  - **the jobs of the selected host**, or of the hosts selected, by name (Run
-    snippet on…, Back up…, Run script for…, Send file to…, Fetch file
-    from…), and its files, config history, port forwards, Ping and
-    Traceroute;
+  - **everything in the menu of what is selected** in the host list, a host,
+    several or a folder, with its name (Run snippet on…, Back up…, Files of…,
+    Ping…, Move…);
   - **the themes** (type "theme").
 
   The hosts connected to last are remembered on this computer only, for each

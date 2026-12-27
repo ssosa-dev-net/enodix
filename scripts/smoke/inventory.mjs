@@ -49,6 +49,7 @@ import {
   userData,
   windowOpen,
   workspace,
+  clickEntry,
 } from "./helpers.mjs";
 
 /**
@@ -580,9 +581,12 @@ export async function workspaces({
   await until("the empty workspace's offer", () =>
     exists("[data-side-view=hosts] [data-hosts-empty]"),
   );
-  for (const kind of ["host", "csv", "nornir"]) {
-    if (!(await exists(`[data-hosts-empty] [data-hosts-empty-add=${kind}]`))) {
-      fail(`the empty workspace does not offer ${kind}`);
+  for (const way of [
+    "[data-hosts-empty-add=host]",
+    "[data-hosts-empty-import]",
+  ]) {
+    if (!(await exists(`[data-hosts-empty] ${way}`))) {
+      fail(`the empty workspace does not offer ${way}`);
     }
   }
   await screenshot("empty-workspace");
@@ -2542,7 +2546,7 @@ export async function editInventory({
     );
   };
   await openMenu(folderRow("Edge"));
-  await click("Move to…");
+  await clickEntry(evaluate, "move");
   await until("the move dialog", dialogOpen);
   await fillForm({ folder: "Lab" }, dialog);
   await until("the moved folder", () =>
@@ -2558,10 +2562,10 @@ export async function editInventory({
     ),
   );
   await openMenu(folderRow("Lab/Edge"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the empty folder deleted", () => !existsSync(file("Lab/Edge")));
   await openMenu(folderRow("Lab"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the delete confirmation", async () =>
     /Lab holds \d+ files, 2 of them hosts\./.test(await text("[role=dialog]")),
   );
@@ -2595,7 +2599,7 @@ export async function editInventory({
     exists(folderRow("Conflict")),
   );
   await openMenu(folderRow("Conflict"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the question about the unread host", async () =>
     (await text("[role=dialog]")).includes(
       "Conflict holds 1 file, a host that could not be read.",
