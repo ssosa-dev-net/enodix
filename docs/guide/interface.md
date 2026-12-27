@@ -406,6 +406,10 @@ them all.
 - **Past runs** (the Jobs view): each with what it ran, on what, the saved job
   or schedule it was started from, when, and how it ended, with **git store not
   updated** for a config backup that could not be committed.
+- **Show as table** (a finished snippet job, or its run): the devices' answers
+  to a show command as one table, to sort, filter and save as CSV; a device's
+  name goes back to its text. See [Results as a
+  table](jobs.md#results-as-a-table).
 - **Scheduled runs**: a run that `enodix-cli run` or `backup` made with
   `--scheduled <name>` (a schedule, or see [the headless
   binary](cli.md#on-a-schedule)) names its schedule in the Jobs view's list and

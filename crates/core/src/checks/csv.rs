@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::{CheckReport, Outcome};
-use crate::import::csv::guard;
+use crate::export::csv_row as row;
 use crate::workspace::HostId;
 
 /// `report` as CSV (UTF-8 with a byte order mark, for spreadsheets): a row
@@ -51,13 +51,4 @@ pub fn report_csv(report: &CheckReport) -> String {
         }
     }
     text
-}
-
-fn row<T: AsRef<str>>(text: &mut String, cells: &[T]) {
-    let cells: Vec<String> = cells
-        .iter()
-        .map(|cell| crate::export::quote(&guard(cell.as_ref())))
-        .collect();
-    text.push_str(&cells.join(","));
-    text.push_str("\r\n");
 }

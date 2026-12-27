@@ -7785,6 +7785,8 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             runs::job_run_output,
             runs::job_run_search,
             runs::job_compare,
+            runs::job_run_table,
+            runs::job_run_table_export,
             runs::job_run_export,
             runs::job_run_delete,
             runs::job_runs_older_than,

@@ -50,6 +50,9 @@ export const jobDrafts = $state<Record<string, JobDraft>>({});
  * listed; for the run tabs' names. */
 export const runTitles = $state<Record<string, string>>({});
 
+/** The runs whose tab shows their table rather than their text (#712). */
+export const runsAsTable = $state<Record<string, boolean>>({});
+
 let next = 1;
 
 /** Keeps `draft` under a new subject, which it returns. */

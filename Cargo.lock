@@ -1462,6 +1462,8 @@ dependencies = [
  "chacha20poly1305",
  "chrono",
  "curve25519-dalek",
+ "fancy-regex",
+ "flate2",
  "futures",
  "getrandom 0.3.4",
  "hmac",
@@ -1585,6 +1587,17 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

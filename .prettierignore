@@ -8,6 +8,7 @@
 /.agents/
 package-lock.json
 /crates/core/tests/fixtures/
+/crates/core/data/
 /src/test/paste-plans.json
 # Written by scripts/measure.mjs --save
 /scripts/measure-baseline.json

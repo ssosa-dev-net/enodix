@@ -9,6 +9,7 @@
     "core:event:allow-unlisten",
     "core:window:default",
     "dialog:allow-open",
+    "dialog:allow-save",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
