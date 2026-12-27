@@ -141,7 +141,7 @@ connections](sessions.md#shared-connections-to-jump-hosts)). **Close shared
 connections** does end them: the hosts it is on and those it has not reached yet
 behind that jump host fail.
 
-With sharing off (Preferences, **Share jump host logins**: never), each host
+With sharing off (Settings, **Share jump host logins**: never), each host
 logs in to its jump hosts itself, and nothing can be logged in to beforehand.
 A [schedule](#schedules) never counts on an open connection.
 
@@ -432,7 +432,7 @@ From a run you can:
   nothing to hide, and its output is left as it is.
 - **Delete…**: remove the run from disk.
 
-**Preferences → Session logs → Check the logs** says whether a run is still as it
+**Settings → Session logs → Check the logs** says whether a run is still as it
 was kept: the hash of each output file and of the run's description is in
 [the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
 A file you change here, or a run you delete by hand on the disk, is named there.
@@ -447,7 +447,7 @@ files (and says how many) and touches nothing else.
 ### Deleting old runs
 
 What devices printed is safer gone than lying on the disk for years, and a
-schedule adds a run each time. In **Preferences**, under **Job runs**, set
+schedule adds a run each time. In **Settings**, under **Job runs**, set
 **Delete job runs after** to a number of days. It is 0 as it starts, which
 deletes nothing. If the number you type would delete runs at once, the app
 says how many and asks first.
@@ -541,7 +541,7 @@ files. Until you say yes, the app does not even look whether the file is there.
   workspace are asked on their computers.
 - `enodix-cli run` and a schedule cannot ask: they refuse the job until you
   said yes in the app.
-- **Preferences → Approvals on this computer** lists your yes and takes it
+- **Settings → Approvals on this computer** lists your yes and takes it
   back.
 - The whole path goes into `_jobs.yaml`, which everybody who has the
   workspace can read. A path that is not whole (`images\x.bin`) is refused.
@@ -745,7 +745,7 @@ destination you type does not.
 The approval is kept in the app's data folder, never in the workspace, and
 covers the definition exactly as you read it: when any command, pattern or
 name in it is changed in the workspace, it asks again. The same definition
-in another workspace needs no second approval. Built-in definitions need none. Preferences lists what
+in another workspace needs no second approval. Built-in definitions need none. Settings lists what
 you approved and [takes it back](sessions.md#taking-an-approval-back). Taken
 back while a job runs, the hosts still waiting for their turn are refused and
 nothing is sent to them.
@@ -765,7 +765,7 @@ chosen hosts. The script reaches the devices itself, through the enodix
 Nornir inventory, which shows it only the hosts of this job and hands over
 only their logins. Pre-flight and the production question are the same as
 for any job, and the script's output is kept like the other runs, as one
-output. It needs a Python interpreter chosen in Preferences. How to write
+output. It needs a Python interpreter chosen in Settings. How to write
 such a script is in the [Python guide](../../python/README.md). Your
 organisation can forbid these jobs with a
 [policy](policy.md#what-a-workspace-may-do); the tab then says so.
@@ -919,4 +919,4 @@ Two things to know about the folders:
   each host is at while it runs: the result says where a host stopped.
 - Steps run in a job were tested only against devices simulated inside the
   tests.
-- A script job needs a Python interpreter set in Preferences.
+- A script job needs a Python interpreter set in Settings.

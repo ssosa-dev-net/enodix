@@ -137,7 +137,7 @@ latest 30 seconds later.
 
 1. Install the manager's client and sign in to it as its makers describe
    (the table below). The app does neither for you.
-2. In **Preferences**, **Secret managers**, check that the client was found:
+2. In **Settings**, **Secret managers**, check that the client was found:
    the section shows the full path of the program that will run. If it is
    not on your `PATH`, or you want another one, type its full path or click
    **Browse…**. **Check again** looks once more after you install one.
@@ -479,7 +479,7 @@ meanwhile.
 
 ### Turn the vault on
 
-1. Open **Preferences** (Ctrl+,) and find **Security**. The gear beside the
+1. Open **Settings** (Ctrl+,) and find **Vault and secret managers**. The gear beside the
    status line in the Credentials view takes you there too.
 2. Click **Turn on the vault…**.
 3. Type a **Master password** twice and click **Turn on**.
@@ -515,8 +515,8 @@ keep stays in the vault, and the other is deleted.
 
 Until you choose, the app uses neither: a host with that login does not
 connect with it, and says why. Both stay where they are. **Later** puts the
-card away until the next unlock; the same question is in Preferences,
-Security all the while. The vault cannot be turned off before you chose.
+card away until the next unlock; the same question is in Settings,
+Vault all the while. The vault cannot be turned off before you chose.
 
 If Credential Manager (on Linux, the keyring) cannot be read just when such a
 vault is unlocked, the app cannot know whether it has newer logins. The card
@@ -548,7 +548,7 @@ turned the vault off, the logins you used since are there again.
 To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
 the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
 it lock itself, set **Lock the vault after … minutes without input** under
-Preferences, Security (0, as it starts, is never; time the computer spends
+Settings, Vault (0, as it starts, is never; time the computer spends
 asleep counts). **Lock when the computer locks or sleeps**, beside it and on as
 it starts, locks the vault when you lock the computer (Windows+L) or it goes
 to sleep or hibernates, on Windows and on Linux (through logind, which GNOME,

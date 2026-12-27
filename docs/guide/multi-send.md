@@ -54,7 +54,7 @@ Pastes and snippets are planned once for the whole group:
 - a paste with a line break anywhere asks once, over the pane you pasted
   in, with two or more members, so `reload` and its Enter never reaches
   twelve unmarked switches unasked (turn that off with **Ask before pasting
-  more than one line** in Preferences). With a production member it always
+  more than one line** in Settings). With a production member it always
   asks. The card lists the members, the text, the number of lines and any
   member's line delay; **Paste** sends it to all of them, **Cancel** to none.
   Control characters ask too and are shown as marks, as for one session;
@@ -161,4 +161,4 @@ its card is open.
   command for longer than that, a member that connected meanwhile gets the
   rest. The tab you type in can itself be the one that waits: its keys reach
   its device from the next line.
-- View tabs (Jobs, Files, Preferences and the like) never join.
+- View tabs (Jobs, Files, Settings and the like) never join.

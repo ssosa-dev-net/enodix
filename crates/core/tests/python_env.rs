@@ -35,7 +35,7 @@ fn without_a_choice_python_features_are_off_and_say_how_to_turn_them_on() {
     let PythonStatus::NotSet { message } = &status else {
         panic!("{status:?}");
     };
-    assert!(message.contains("Preferences"), "{message}");
+    assert!(message.contains("Settings"), "{message}");
     assert!(message.contains("own Python environment"), "{message}");
     assert!(message.contains("interpreter of your own"), "{message}");
 }

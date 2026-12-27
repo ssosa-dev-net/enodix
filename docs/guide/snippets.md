@@ -16,7 +16,7 @@ the workspace, so the whole team shares them.
 
 Each line of the snippet is sent as a line of its own, as if you had pasted
 it. So the same rules apply: a snippet of more than one line asks first if
-you keep **Ask before pasting more than one line** on in Preferences, and
+you keep **Ask before pasting more than one line** on in Settings, and
 always asks on a production host, even for one line. See [paste safety](sessions.md#paste-safety).
 A host's **Paste line delay (ms)** spaces the lines out.
 
@@ -193,7 +193,7 @@ and **Run** it (the same rule as a paste: asked unless you turned **Ask
 before pasting more than one line** off, and always on a production host).
 Steps that send a command able to take a device down (`reload`, `write
 erase`) ask first on a production host, and elsewhere when **Ask before a
-line that can take a device down** is on in Preferences (it is by default);
+line that can take a device down** is on in Settings (it is by default);
 the question names the line (see [commands that take a device
 down](sessions.md#commands-that-take-a-device-down)).
 While it runs, a bar under the terminal shows the step and what it waits

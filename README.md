@@ -66,7 +66,7 @@ bindings, and keys that send a snippet. Per host or folder: terminal type,
 character encoding, automatic reconnect and SSH port forwards.
 [Sessions guide](docs/guide/sessions.md)
 
-<img alt="Preferences with a colour scheme and key bindings, beside a local shell" src="docs/images/preferences.png" width="800">
+<img alt="Settings with a colour scheme and key bindings, beside a local shell" src="docs/images/preferences.png" width="800">
 
 ### Snippets with variables
 

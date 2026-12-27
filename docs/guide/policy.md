@@ -103,7 +103,7 @@ change it.
   group everybody is in (Users, Everyone, Authenticated Users, Interactive,
   Domain Users) may be able to change them. The folders above are not looked at.
   Another account that can, such as a group of server administrators, is normal:
-  Preferences and `enodix-cli policy` list it, and nothing else happens.
+  Settings and `enodix-cli policy` list it, and nothing else happens.
 - **Linux:** the file and every folder above it, up to `/`, must belong to root,
   and nobody else may be able to write them. The same goes for the folders a
   link leads through.
@@ -142,7 +142,7 @@ the user could write it.
 **With a file as well**, the rules of both hold. Where both give a setting
 another value (a folder, a number of minutes, `required` and `forbidden`), Group
 Policy's counts. `allowed`, which **Disabled** writes, takes nothing away: a rule
-in the file goes on. Preferences and `enodix-cli policy` then say for each rule
+in the file goes on. Settings and `enodix-cli policy` then say for each rule
 where it comes from.
 
 Try the settings on one computer before you give them to all: run `gpupdate`
@@ -224,7 +224,7 @@ folder on the computer together with `log_syslog`.
 The path must be a full one for the computer that reads it. `D:\Session logs` in
 a file for Linux is not applied, and a notice says so.
 
-**The syslog server** is written as in Preferences: `tls://`, `tcp://` or
+**The syslog server** is written as in Settings: `tls://`, `tcp://` or
 `udp://`, the server and, unless it is the usual one, the port. With `tls://`
 the computer must trust the server's certificate.
 
@@ -258,7 +258,7 @@ who kept their logins in the system's keychain (Credential Manager on Windows)
 when the policy came:
 
 - The user is told in a corner of the window, and turns the vault on under
-  Preferences, Security, with a master password of their own. That moves the
+  Settings, Vault, with a master password of their own. That moves the
   saved logins from the keychain into the vault.
 - Until then the saved logins are listed and can be deleted, but enodix neither
   uses them nor saves another. A host asks for its login instead, in a terminal
@@ -391,12 +391,12 @@ there without a file, enodix looks twice each time it starts, and every
 
 ## What users see
 
-- **Preferences** has a section **Set by your organisation**: what the policy
+- **Settings** has a section **Set by your organisation**: what the policy
   decides, what is not applied and why, where the policy is and when it was last
   read.
 - A setting that the policy decides is locked, with a note beside it: Legacy
   crypto and Logging in the settings of hosts and folders, Legacy crypto in a
-  quick connection too, Agent forwarding, X11 forwarding, and in Preferences the update check, the
+  quick connection too, Agent forwarding, X11 forwarding, and in Settings the update check, the
   log folder, the syslog server, whether the vault locks with the computer and
   whether logins to jump hosts are shared.
 - The port forwards of a host or a folder can still be changed, as the workspace's

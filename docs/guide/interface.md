@@ -23,8 +23,8 @@ it, and the terminals in tabs and split panes.
   menu on hovering Maximize is not offered (a drawn button cannot have
   it); Win+Z and Win+arrow keys still snap.
 - **Activity rail** (left edge): icons for the side views Hosts, Snippets,
-  Jobs, Config backups and Credentials, with Preferences (the gear) at the
-  foot. Their names stand under them; **Left rail** in Preferences turns the
+  Jobs, Config backups and Credentials, with Settings (the gear) at the
+  foot. Their names stand under them; **Left rail** in Settings turns the
   names off, for a narrower rail. Clicking the open view's icon folds the side view away; any icon
   while folded opens its view. The Hosts icon is marked while workspace
   files have problems and the view is not shown; the Jobs icon counts
@@ -161,8 +161,16 @@ it, and the terminals in tabs and split panes.
   connect it, and a card with **Connect all** that leaves production hosts to
   their own tabs. Its session windows open again too, where they were, each
   with its own closed tabs and **Connect all**.
+- **Settings** (Ctrl+, or the gear): one page in sections, with their names at
+  the left where the pane is wide enough. **Find a setting** leaves only what
+  has the words you type. A lock beside a section's name says that your
+  organisation decides something in it. Everything is saved as you change it,
+  and shows at once in the terminal of the pane beside. **Interface size**
+  makes the whole window larger or smaller; **Terminal font size** only the
+  terminals. In the palette, "Settings:" with a section's name opens the page
+  there.
 - **View tabs**: job (pre-flight, running, result), past run, config
-  history (one per host), Preferences, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
+  history (one per host), Settings, CSV import, Nornir import, SSH config import, SecureCRT import, MobaXterm import, PuTTY import, platform
   definitions, highlight rules, fill-in review, neighbours, Python setup, Files
   (one per host), Port forwards (one per host) and Network tools (one per
   host, and one for none). They have an icon and no connection dot, move, split
@@ -178,7 +186,7 @@ it, and the terminals in tabs and split panes.
   unsaved edits, its tab shows both versions, with **Keep mine** and **Take
   theirs**. The host editor does so for each field or entry that both sides
   changed (see [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
-  **Check the logs**, under Session logs in Preferences, compares the session
+  **Check the logs**, under Session logs in Settings, compares the session
   logs, and the job runs and the config history kept here, with the record of
   hashes beside the logs
   ([Checking that the logs were not changed](sessions.md#checking-that-the-logs-were-not-changed)).
@@ -186,14 +194,14 @@ it, and the terminals in tabs and split panes.
   ([Copies of the logs elsewhere](sessions.md#copies-of-the-logs-elsewhere)).
   **Job runs** there says after how many days job runs are deleted
   ([Deleting old runs](jobs.md#deleting-old-runs)).
-  Preferences also holds **Approvals on this computer**: what you allowed
+  Settings also holds **Approvals on this computer**: what you allowed
   for good, each with **Take back**, and **Take all back…**
   ([Taking an approval back](sessions.md#taking-an-approval-back)).
-  On a computer with a [policy](policy.md), Preferences has a section **Set
+  On a computer with a [policy](policy.md), Settings has a section **Set
   by your organisation** with what it decides. What it decides is locked where
   you would set it, with a note beside it: **Legacy crypto** in the settings
   of a host or folder and in a quick connection, **Logging** in the settings of
-  a host or folder, and in Preferences **Check for a new version at start** with
+  a host or folder, and in Settings **Check for a new version at start** with
   **Check now**, **Log folder**, **Syslog server** and **Lock when the computer
   locks or sleeps**. The minutes until the vault locks can be fewer than the
   policy's, not more, and a vault it requires has no **Turn off the vault…**.
@@ -323,7 +331,7 @@ it, and the terminals in tabs and split panes.
   searched with **Find neighbours…** (a host's or folder's menu and details
   sheet), and whether the workspace has it. It opens from the end of a search
   and from the palette. Neighbours the workspace lacks can be ticked and added
-  as hosts in a folder you choose. **Neighbour list** in Preferences lets the
+  as hosts in a folder you choose. **Neighbour list** in Settings lets the
   list renew itself; it is off until you turn it on. See
   [Neighbours](neighbours.md).
 - **Network tools tab**: ping, traceroute, a subnet calculator and a MAC
@@ -459,8 +467,8 @@ it, and the terminals in tabs and split panes.
   ([choose which to keep](credentials.md#when-a-login-is-in-two-places)), or
   the keychain cannot be read to compare them (**Look again**, **Use the
   vault's**), or your organisation's [policy](policy.md#the-vault) requires the
-  vault and it is off (**Turn on in Preferences…**, **Not now**). It
-  blocks nothing; Preferences, Security says the same about a missing file,
+  vault and it is off (**Turn on in Settings…**, **Not now**). It
+  blocks nothing; Settings, Vault says the same about a missing file,
   and has the same choice of logins.
 - **Policy notice** (bottom right, among the bottom notices): something is
   wrong with your organisation's [policy](policy.md), and what it says about
@@ -485,7 +493,7 @@ it, and the terminals in tabs and split panes.
   `pass`). It says which one is asked, for what and for which profile, with
   **Stop**. It comes only when the manager takes more than a moment, and
   goes by itself. The profile's form says where each secret is kept, and
-  Preferences, **Secret managers** shows the program run for each manager
+  Settings, **Secret managers** shows the program run for each manager
   ([credentials.md](credentials.md#secrets-kept-in-a-secret-manager)).
 - **Palette** (Ctrl+K): finds a host, a snippet (`>`) or an action, by typing part
   of its name. As it opens it lists the hosts you
@@ -628,7 +636,7 @@ it, and the terminals in tabs and split panes.
 | Ctrl+Shift+B                          | Fold or unfold the side view        |
 | Ctrl+Shift+D                          | Open or close the details sheet     |
 | Ctrl+Shift+E                          | Edit the selected host in a tab     |
-| Ctrl+,                                | Preferences                         |
+| Ctrl+,                                | Settings                         |
 | Ctrl+Shift+O                          | Workspace switcher                  |
 | Ctrl+Tab / Ctrl+PageDown              | Next tab                            |
 | Ctrl+Shift+Tab / Ctrl+PageUp          | Previous tab                        |

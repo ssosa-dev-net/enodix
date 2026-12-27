@@ -89,7 +89,7 @@ text that looks like another.
 
 ## Refresh by itself
 
-Off unless you turn it on: **Preferences** (**Ctrl+,**), **Neighbour list**,
+Off unless you turn it on: **Settings** (**Ctrl+,**), **Neighbour list**,
 **Refresh by itself**, from every 4 hours to every 7 days. While the app is open
 it then logs in again to hosts you have searched and renews the list.
 

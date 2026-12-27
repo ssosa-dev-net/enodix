@@ -92,7 +92,9 @@
     EDIT_HOST_SHORTCUT,
     openRunTab,
     setViewOpener,
-    VIEWS, openSettings } from "./lib/views";
+    VIEWS,
+    openSettings,
+  } from "./lib/views";
   import {
     closeDetachedWindows,
     closeMainWindow,
@@ -2252,6 +2254,7 @@
         id: `settings-${id}`,
         label: `Settings: ${name}`,
         words: "preferences options",
+        detail: "Open at this section",
         icon: VIEWS.preferences.icon,
         run: () => openSettings(id),
       }),

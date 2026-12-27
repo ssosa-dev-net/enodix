@@ -181,7 +181,7 @@ test("Preferences lists what the organisation has set and where from", async () 
     ),
   );
   await show(PreferencesView, {});
-  expect(text("[data-policy=applied] h3")).toBe(NOTE);
+  expect(text("[data-settings-section=organisation] h3")).toBe(NOTE);
   expect(text("[data-policy-setting=legacy_crypto]")).toContain("forbidden");
   expect(text("[data-policy-setting=update_check]")).toContain("required");
   expect(text("[data-policy-not-applied=unknownKey]")).toBe(

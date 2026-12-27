@@ -119,7 +119,7 @@ When you rename or move a host, or a folder above it, its history follows it.
 ## Keep a copy in a git repository
 
 If your team keeps device configurations in git, name a repository and every
-backup run is committed there. Open **Preferences**, type the folder of a git
+backup run is committed there. Open **Settings**, type the folder of a git
 repository on this computer in **Config git store** (or press **Browse…**) and
 leave it empty to turn it off, which is how it starts. The choice counts for
 the workspace that is open, and is yours on this computer: a shared workspace
@@ -183,7 +183,7 @@ commit.
   [Mask secrets](#mask-secrets)). A repository is made to be read, shared and
   kept forever, and a password committed once stays in git's history even
   after a later commit removes it, so the git store starts with **Mask
-  secrets in the git store** ticked. Clear it in **Preferences** and the
+  secrets in the git store** ticked. Clear it in **Settings** and the
   repository holds exactly what the history holds, unencrypted: then keep it
   as private as the devices, out of a synced folder (OneDrive, Dropbox and
   the like) and off a shared or public remote. Commits made while masking
@@ -197,7 +197,7 @@ commit.
 You can name a subfolder of a repository you already have, such as
 `network-docs/configs` in the repository `network-docs`. The backups are then
 committed into that repository, among your own commits, and the configurations
-go wherever it is pushed. So Preferences says this under **Config git store**
+go wherever it is pushed. So Settings says this under **Config git store**
 and asks once: **Allow commits there**. Until you do, backups are kept as
 always, but nothing is written into the folder, and each run says why.
 
@@ -208,7 +208,7 @@ always, but nothing is written into the folder, and each run says why.
   the place of a folder you allowed.
 - A scheduled backup and `enodix-cli` cannot ask. They refuse until you allowed
   the folder in the app.
-- To take it back, use **Approvals on this computer** in Preferences. What is
+- To take it back, use **Approvals on this computer** in Settings. What is
   committed already stays.
 - Each commit is made on the branch that is checked out and holds only the
   hosts' files. What you changed or staged elsewhere stays as it is. That
@@ -235,7 +235,7 @@ file still reads and compares like the real one: `enable secret 5 <masked>`,
   configurations saved or copied from the history**, cleared as it starts,
   because there you usually ask for the real thing).
 
-Both are in **Preferences**, for this computer, and both are a best effort
+Both are in **Settings**, for this computer, and both are a best effort
 (see below; the boxes say so when you point at them). The versions the app keeps are
 never changed, and the history window shows and compares the real text, so a
 changed password still shows as a change there. In a masked file or
@@ -376,7 +376,7 @@ approval is for that host of that workspace and that value (or a larger one,
 which keeps more). Another host asks for itself, even when a folder later gives
 it the same value, and a smaller value asks again. Until you allow it, backups
 keep every version, and the backup's line in the job tab says why nothing was
-deleted. Preferences lists what you allowed and
+deleted. Settings lists what you allowed and
 [takes it back](sessions.md#taking-an-approval-back).
 
 Deleting by days also stops by itself, and the job tab says why, when one pass
@@ -480,7 +480,7 @@ narrower to see the rest. Characters that show as nothing or turn text around
 
 Type a folder, or press **Browse…**, then **Save to…**. The version is copied
 into that folder as `<host file name without .yaml>_<version>.txt`, with a number added if
-that name is taken. With masking ticked in Preferences the copy has its
+that name is taken. With masking ticked in Settings the copy has its
 secrets masked (see [Mask secrets](#mask-secrets)).
 
 ## Limits

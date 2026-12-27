@@ -67,8 +67,8 @@ kept:
   when the app starts and after the vault locks. If you forget it, nobody can
   recover what is in the vault.
 
-It asks once. To change your mind later, open **Preferences** (Ctrl+,) and turn
-the vault on or off under **Security**; your logins move with it. On a Linux
+It asks once. To change your mind later, open **Settings** (Ctrl+,) and turn
+the vault on or off under **Vault and secret managers**; your logins move with it. On a Linux
 computer without a keychain the vault is the only choice.
 
 Then tell the host to use it: in its details, set **Credential profile** to

@@ -445,7 +445,7 @@
     checked={current.highlighting}
     onchange={(highlighting) => changePreferences({ highlighting })}
   >
-    Colour keywords in output
+    Highlight keywords in output
     {#snippet after()}
       <button
         type="button"
@@ -492,18 +492,18 @@
   </SettingRow>
 
   <SettingCheck
-    label="Selected text"
+    label="Copy"
     name="preference-copy-on-select"
     checked={current.copyOnSelect}
     onchange={(copyOnSelect) => changePreferences({ copyOnSelect })}
-    >Is copied at once</SettingCheck
+    >Copy text when it is selected</SettingCheck
   >
   <SettingCheck
-    label="Right click"
+    label="Paste"
     name="preference-right-click-paste"
     checked={current.rightClickPaste}
     onchange={(rightClickPaste) => changePreferences({ rightClickPaste })}
-    >Pastes in the terminal</SettingCheck
+    >Paste with a right click in the terminal</SettingCheck
   >
 
   <SettingRow label="Bell" for="preference-bell">
@@ -548,7 +548,7 @@
     checked={current.reconnectRestoredTabs}
     onchange={(reconnectRestoredTabs) =>
       changePreferences({ reconnectRestoredTabs })}
-    >Connect at once; production hosts wait for you</SettingCheck
+    >Connect a restored layout's tabs at once; production hosts wait for you</SettingCheck
   >
 {/snippet}
 
@@ -573,7 +573,7 @@
     checked={current.confirmLineBreakPaste}
     onchange={(confirmLineBreakPaste) =>
       changePreferences({ confirmLineBreakPaste })}
-    >Ask before pasting a line that ends with one</SettingCheck
+    >Ask before pasting a line that ends with a line break</SettingCheck
   >
   <SettingCheck
     label="Risky commands"
@@ -586,7 +586,7 @@
 {/snippet}
 
 {#snippet connections()}
-  <SettingRow label="Logins to jump hosts" for="preference-shared-jumps">
+  <SettingRow label="Share jump host logins" for="preference-shared-jumps">
     <span>
       <select
         id="preference-shared-jumps"
@@ -678,7 +678,8 @@
     title="A best effort: the known commands and forms of the built-in platforms, and each platform's secret patterns. Read a masked file before you share it."
     checked={current.configGitMaskSecrets}
     onchange={(configGitMaskSecrets) =>
-      changePreferences({ configGitMaskSecrets })}>Mask secrets</SettingCheck
+      changePreferences({ configGitMaskSecrets })}
+    >Mask secrets in the git store</SettingCheck
   >
   <SettingCheck
     label="Saved or copied"
@@ -687,7 +688,7 @@
     checked={current.configExportMaskSecrets}
     onchange={(configExportMaskSecrets) =>
       changePreferences({ configExportMaskSecrets })}
-    >Mask secrets in configurations taken from the history</SettingCheck
+    >Mask secrets in configurations saved or copied from the history</SettingCheck
   >
 
   <RunRetention />

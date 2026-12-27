@@ -117,7 +117,7 @@ that the app refuses is not made by `enodix-cli` either. The output holds a pass
 read it from a pipe, and do not write it to a file.
 
 `run` and `backup` log in to a jump host once for all the hosts of the run,
-unless Preferences says never to share. Nothing is shared between two runs, or
+unless Settings says never to share. Nothing is shared between two runs, or
 with the app.
 
 ## Keep the inventory in step with NetBox or Nautobot
@@ -280,7 +280,7 @@ enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.
   every host of the workspace without one.
 - Both keep the run with the app's runs (the **Jobs** view lists it) and
   the configurations in the app's config history (and its git store, if
-  you set one in Preferences), as if you had run them from the app. The
+  you set one in Settings), as if you had run them from the app. The
   workspace must have been opened in the app once, which gives it the id
   runs and backups are kept by; nothing is written into the workspace.
 
@@ -459,11 +459,11 @@ job without `--scheduled` (or from the app) and a host accepts the password.
 
 Like a job in the app, `run` and `backup` write a line to the record of the
 session logs for the start, for each host's result and for the end, and to the
-syslog server and the copy that Preferences name
+syslog server and the copy that Settings name
 ([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 At its end the command waits for that, up to 5 seconds for the record and up to
 10 more for the server and the copy; Ctrl+C ends the wait. What is not done by
-then is said on stderr and does not change the status. The record is in the log folder Preferences
+then is said on stderr and does not change the status. The record is in the log folder Settings
 name, in the one the workspace suggests if you approved it, or in the app's own.
 
 If the app's **Delete job runs after** is set, `run` and `backup` also delete
@@ -725,7 +725,7 @@ enodix-cli logs check --copy /mnt/copies/NOC-PC7-1a2b3c4d
 ```
 
 Without a folder it takes the one your organisation set
-([its policy](policy.md#session-logs)), the one in Preferences, or the app's own;
+([its policy](policy.md#session-logs)), the one in Settings, or the app's own;
 a folder a workspace suggests has to be named. It only reads, and needs no
 running app.
 It prints a line for each log that is `missing`, `changed`, `added` or

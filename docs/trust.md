@@ -265,7 +265,7 @@ name.
 
 ### The vault (if you turn it on)
 
-**Preferences, Security** turns the vault on. The app then moves every
+**Settings, Vault** turns the vault on. The app then moves every
 profile and secret of its own (not those of a copy with another data folder,
 unless you ask for the installed app's in the form) out of Credential Manager
 into one file,
@@ -291,8 +291,8 @@ can meet logins in Credential Manager that you changed after you had turned
 the vault off. At the unlock the app moves into the vault what only
 Credential Manager has, and deletes there what is the same in both. A login
 that both have **with different values** stays in both, as the app cannot
-tell which is the newer one: it asks you, in a card and in Preferences,
-Security, naming the login, its workspace, both usernames and in what they
+tell which is the newer one: it asks you, in a card and in Settings,
+Vault, naming the login, its workspace, both usernames and in what they
 differ (never a password). Until you choose, neither is given to anything (a
 session, a job, a script, `enodix-cli`), changing or deleting that login is
 refused, and so is turning the vault off, each saying why. The one you keep
@@ -413,7 +413,7 @@ a share that does not answer.
   until the vault is locked again or the app is closed, the key and the
   opened profiles and secrets stay in the app's memory.
 - **Locking it again:** **Lock** in the status line (or "Lock the vault"
-  in the palette) locks it at once, and Preferences, Security can lock it
+  in the palette) locks it at once, and Settings, Vault can lock it
   after a number of minutes without input (off as it starts; input is a
   key, a click or a wheel turn in any of the app's windows, reported no
   more than every 30 seconds and never with what it was; a window opening
@@ -502,7 +502,7 @@ a share that does not answer.
     `PrepareForSleep`. A desktop without logind, or a screen locker that
     tells it nothing, locks nothing. When the app cannot listen (no system
     bus or logind yet as it starts, a sandbox, a container, no logind
-    session: then only sleep is heard), Preferences, Security says so
+    session: then only sleep is heard), Settings, Vault says so
     beside **Lock when the computer locks or sleeps**, and offers the lock
     after minutes without input instead; the app tries again every few
     seconds, from the start and whenever the system bus restarts. On macOS
@@ -525,7 +525,7 @@ a share that does not answer.
     for a moment (an app started with the login comes before the service
     that sends them): the app asks again every 2 seconds for 2 minutes,
     then every 30 seconds for as long as it is refused, and hears sleep
-    meanwhile. Until it is heard, Preferences, Security says so beside the
+    meanwhile. Until it is heard, Settings, Vault says so beside the
     option.
 - The file roams with a roaming Windows profile, as the rest of the data
   folder does (it is in `%APPDATA%`). It is encrypted, so that is a copy of
@@ -559,7 +559,7 @@ with a fixed list of arguments, never through a shell:
 These lists come from the documentation and sources of those versions. They
 were tested with a stand-in program, not with the real clients.
 
-- **Which program.** The one whose full path you set in Preferences, Secret
+- **Which program.** The one whose full path you set in Settings, Secret
   managers, else the first of that name in the folders of your `PATH`. The
   section shows the full path. The current folder, a folder relative to it,
   a network folder and the workspace's own folders (its own, and the log
@@ -677,7 +677,7 @@ readable by anyone who can read your files:
 | ----------------------------------------- | ----------------------------------------------------- | --------------------------------------- |
 | Profiles and secrets, with the vault      | `<data folder>\credentials.vault`                     | Yes (see above)                         |
 | Profiles and secrets, without the vault   | Windows Credential Manager; on Linux the Secret Service | By the system, for your account       |
-| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Preferences or your organisation set | No |
+| Session logs (on for every host by default) | `<local folder>\logs`, or the folder you chose in Settings or your organisation set | No |
 | The record of the session logs, and of what was sent outside them: job runs, steps, confirmed pastes, scripts, approvals (names and addresses of hosts, names of logs, jobs, snippets, scripts and operators, what each approval covers, sizes, hashes, digests) | `integrity` in the log folder    | No, and not signed                      |
 | Copies of the session logs and their record, if you turn them on | the folder you chose for them  | No                                      |
 | Kept job results (every host's output)    | `<local folder>\jobs`                                 | No                                      |
@@ -730,7 +730,7 @@ It has the hash of each version kept in the config history as well, so the
 check names one that was changed or deleted on disk.
 
 Job results stay until you delete them. **Delete job runs after** in
-Preferences deletes old ones by age
+Settings deletes old ones by age
 ([Deleting old runs](guide/jobs.md#deleting-old-runs)). It is off as it starts.
 
 Telnet and raw TCP send everything, passwords included, in the clear. Such
@@ -1039,7 +1039,7 @@ session can do there anything you could type, within the checks above.
 ## What a config backup runs in your git repository
 
 With a [config git store](guide/config-backups.md#keep-a-copy-in-a-git-repository)
-set in Preferences, every config backup runs the system's `git` as you, and
+set in Settings, every config backup runs the system's `git` as you, and
 commits when a file changed. `git` runs that repository's hooks: most of them
 at the commit, a few at every backup. A hook is a program: it runs with
 everything you can do. This also holds for a backup on login, and for one
@@ -1119,7 +1119,7 @@ with other text, at most 1024 bytes at once).
 | A secret manager's client              | You, by using a profile whose secret is in one                        | Wherever that client connects (it runs as you): its own server or desktop app |
 | The SSH agent                          | You, with a profile that uses it                                      | The agent on this computer (a pipe or local socket, not the network) |
 | A security key                         | You, with a profile whose key file belongs to one                     | The security key plugged in to this computer, through Windows or OpenSSH's `ssh-sk-helper`, not the network |
-| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while a **Syslog server** is set in Preferences or by your organisation's policy, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | That syslog server (TLS, TCP or UDP), or the folder, which can be on a file server |
+| Copies of the session logs and of their record | The app, `enodix-cli run` and `enodix-cli backup` (a schedule too), while a **Syslog server** is set in Settings or by your organisation's policy, as the logs and the record are written; into a folder you set, as each session ends and as the record grows | That syslog server (TLS, TCP or UDP), or the folder, which can be on a file server |
 | Serial                                 | You                                                                   | The serial port (`COM3`, `/dev/ttyUSB0`), not the network      |
 
 Only the name of the first machine this computer connects to (the host,
@@ -1133,9 +1133,9 @@ every connection it carries.
 
 ### Copies of the session logs
 
-Off until you set a folder or a syslog server in Preferences → Session logs, or
+Off until you set a folder or a syslog server in Settings → Session logs, or
 an administrator of this computer names a server in its
-[policy](guide/policy.md#the-settings) (`log_syslog`), which Preferences then
+[policy](guide/policy.md#the-settings) (`log_syslog`), which Settings then
 shows. Neither a workspace nor a job can name one.
 What goes there is what the logs hold, secrets a device shows included, and the
 lines of their record. Those tell of job runs, a snippet's steps, pastes you
@@ -1150,7 +1150,7 @@ schedule runs one of them, so it does both with the app closed too.
   signed by an authority this computer trusts; there is no way to accept
   another. Nothing is sent before that check.
 - Over `tcp://` and `udp://` everything goes in the clear: anyone on the way
-  can read and change it. Preferences says so while one is set.
+  can read and change it. Settings says so while one is set.
 - The server's name is looked up through the system's resolver, and the
   connection is made straight, not through a host's proxy or jump hosts.
 - The app does not log in to the server or the folder with any login it
@@ -1363,7 +1363,7 @@ clear.
 ### Shared connections to jump hosts
 
 The app keeps a logged-in connection to a jump host and uses it again, on by
-default, for as long as something uses it and 5 minutes after (Preferences,
+default, for as long as something uses it and 5 minutes after (Settings,
 **Share jump host logins**, from never to 60 minutes after). Read this if your
 jump host asks for a second factor.
 
@@ -1438,7 +1438,7 @@ fetch the certificate's revocation status from its issuer; on Linux the
 system's certificate authorities).
 
 - It runs once at start, and only if **Check for a new version at start**
-  is on (Preferences; kept as `check_for_updates` in `preferences.yaml`).
+  is on (Settings; kept as `check_for_updates` in `preferences.yaml`).
   **Check now** runs it when you ask, whatever the setting.
 - An administrator can decide it for everybody on a computer
   ([A policy for everybody on a computer](guide/policy.md)). Forbidden, the app
@@ -2172,7 +2172,7 @@ check imports nothing before it has taken that folder off Python's path.
 ## The approvals you gave
 
 A workspace can only ask for the risky settings above. What you allowed for
-good, there or for a folder you chose yourself, is kept on this computer, and **Preferences → Approvals on this
+good, there or for a folder you chose yourself, is kept on this computer, and **Settings → Approvals on this
 computer** lists all of it, for every workspace:
 
 - platform definitions, backup on login, proxy commands, anti-idle texts,
@@ -2400,12 +2400,12 @@ taken as its first and use the logins without asking.
   you saved. A command or file folder holding a character that shows as
   nothing or
   turns the text around is refused, and what is shown for approval
-  writes such characters out. [Preferences lists every approval](#the-approvals-you-gave)
+  writes such characters out. [Settings lists every approval](#the-approvals-you-gave)
   and takes them back. A log folder
   the workspace suggests (`log_folder` in `_workspace.yaml`) is approved the
   same way, for that workspace and that exact path: session logs can hold
   secrets, so they are never written where a workspace says without your yes,
-  and your own folder in Preferences always wins. A suggested folder on a
+  and your own folder in Settings always wins. A suggested folder on a
   network share or a device path (`\\server\share`, `//server/share`,
   `\\?\UNC\...`, `\\.\...`) is refused from its text and never looked at,
   approved or not: looking would send your Windows login to whatever server

@@ -217,7 +217,7 @@ select.compact:not([multiple], [size]) {
 /* Boxes to tick and choices are drawn here too: the native ones follow the
    system, not the theme, and stand out white on a dark one. */
 input[type="checkbox"],
-input[type="radio"] {
+input[type="radio"]:not(.visually-hidden) {
   appearance: none;
   flex: none;
   display: inline-grid;

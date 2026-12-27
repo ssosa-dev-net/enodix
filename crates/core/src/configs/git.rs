@@ -740,7 +740,7 @@ fn claim_repository(repository: &Path, git_folder: &Path, workspace: &str) -> Re
         owner if owner == workspace => Ok(()),
         _ => Err(format!(
             "{} holds the configurations of another workspace, and files of the two could have \
-             the same name: give this workspace a repository of its own in Preferences (or, to \
+             the same name: give this workspace a repository of its own in Settings (or, to \
              use this one for it from now on, delete {})",
             repository.display(),
             mark.display()

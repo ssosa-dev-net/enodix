@@ -310,8 +310,8 @@ Every session is a tab. Several sessions fit side by side:
   empty name gives the host's back.
 - A tab that is not shown is marked with a dot, and its name goes bold, when it
   printed something you have not seen, and with an amber dot when it rang the
-  terminal bell. Showing the tab clears the mark. **Preferences → Terminal
-  bell** chooses what a bell does: nothing, mark the tab (the default), or mark
+  terminal bell. Showing the tab clears the mark. **Settings → Terminal →
+  Bell** chooses what a bell does: nothing, mark the tab (the default), or mark
   it and play a short sound.
 - With many tabs, the arrow beside the **+** button lists every tab of the pane
   with its full name and mark; choose one to show it.
@@ -474,7 +474,7 @@ connection, so it reconnects by itself; one the device closes does not.
   Escape (with focus in the panel) hides the panel. It is display only: nothing is sent to the device, and
   the terminal and the session log are not changed.
 - **Copy**: Ctrl+Shift+C or Ctrl+Insert. Ctrl+C copies only while text is
-  selected; otherwise it goes to the device as usual. In **Preferences**,
+  selected; otherwise it goes to the device as usual. In **Settings**,
   **Copy text when it is selected** copies as soon as you select.
 - **Paste**: Ctrl+V, Ctrl+Shift+V or Shift+Insert. **Paste with a right
   click in the terminal** is a preference.
@@ -493,10 +493,10 @@ connection, so it reconnects by itself; one the device closes does not.
   and stops a snippet's steps. A key binding you set on Ctrl+Shift+6 wins.
 - **Font size**: Ctrl+= and Ctrl+- (or Ctrl+scroll) step the size; Ctrl+0
   resets it. The size, the **Terminal font** and the number of **Scrollback
-  lines** are set in Preferences and apply to every terminal.
-- **Key bindings**: in Preferences, **Key bindings** moves the window's
+  lines** are set in Settings and apply to every terminal.
+- **Key bindings**: in Settings, **Keys** moves the window's
   shortcuts (search, switch workspace, close tab, multi-send group, open in
-  window, side view, Preferences, edit host, details): click a field and
+  window, side view, Settings, edit host, details): click a field and
   press the new keys; **Reset** restores the default. **Snippet keys** bind a
   key to a snippet, sent to the active session like a click in the Snippets
   view; that key no longer reaches the device. A key needs Ctrl or Alt
@@ -507,7 +507,7 @@ connection, so it reconnects by itself; one the device closes does not.
   wins; one press never runs two things. Keys the app keeps (copy and paste,
   search, select all, clear and save scrollback, the tab keys, the font size
   keys, the side view keys) cannot be
-  bound: Preferences says why. A key bound to a snippet sends it once per
+  bound: Settings says why. A key bound to a snippet sends it once per
   press: holding it sends nothing more. Tooltips and the palette still name
   the default keys, and a separate session window keeps its own.
 - **Keymap**: under **Key bindings**, the **Keymap** maps any key to what you
@@ -591,9 +591,9 @@ connection, so it reconnects by itself; one the device closes does not.
   session closes. Escape does not cancel it, because Escape may be the key
   you want to send.
 - **Theme**: a theme colours the whole window, terminals included.
-  **Theme** in Preferences says when the app is dark or light: as the
-  system is (the default), or always one of the two. **When dark** and
-  **When light** say which theme that is. Dark: Graphite, Dusk (mid grey,
+  **Light or dark** in Settings says when the app is dark or light: as the
+  system is (the default), or always one of the two. **Theme when dark** and
+  **Theme when light** say which theme that is. Dark: Graphite, Dusk (mid grey,
   for a bright room), Ember (warm, with little blue), High contrast, Nord,
   Gruvbox Dark, Dracula and Solarized Dark. Light: Daylight, Fog (light
   grey, for eyes that tire of white) and Solarized Light. Which one is
@@ -608,7 +608,7 @@ connection, so it reconnects by itself; one the device closes does not.
   easier to follow, with fewer lines on the screen. **Cursor** turns its
   blinking off.
 
-![Preferences with the Nord colour scheme and the key bindings open, beside a local shell](../images/preferences.png)
+![Settings with the Nord colour scheme and the key bindings open, beside a local shell](../images/preferences.png)
 
 ## Paste safety
 
@@ -618,10 +618,10 @@ lines; **Paste** sends it and **Cancel** drops it. A line with no line break
 is put in at once: it runs nothing until you press Enter.
 
 - A paste of more than one line asks. Turn that off with **Ask before
-  pasting more than one line** in Preferences.
+  pasting more than one line** in Settings.
 - A single line that ends with its line break (`reload` and its Enter) is
   sent at once by default. Turn on **Ask before pasting a line that ends with
-  a line break** in Preferences to be asked about it too.
+  a line break** in Settings to be asked about it too.
 - A production host ignores both settings: any line break, a trailing one
   included, asks.
 - Control characters always ask, on any host: an escape sequence, a
@@ -649,7 +649,7 @@ things:
   and the terminal (staging's is dashed, lab's dotted);
 - with several panes open, the production pane that has the keys has a red
   frame all round, tab included. One pane alone gets it while a paste or a
-  snippet asks before it goes to production; **Red frame** in Preferences
+  snippet asks before it goes to production; **Red frame** in Settings
   keeps it on. The frame is drawn over the pane: the terminal keeps its size.
   Once the session is closed, line and frame turn grey;
 - a paste with a line break, a single line with its Enter too, always asks,
@@ -719,7 +719,7 @@ the same card as the paste's own question, never a second one.
 
 - On a production host it always asks.
 - Elsewhere **Ask before a line that can take a device down, such as
-  reload** in Preferences decides. It is on by default, because most hosts
+  reload** in Settings decides. It is on by default, because most hosts
   are not marked with an environment (an import marks none), and the card
   comes up only for these few commands.
 
@@ -887,7 +887,7 @@ it).
 
 ### Where the logs go and what the files are called
 
-Both are in **Preferences → Session logs**, and are per computer.
+Both are in **Settings → Session logs**, and are per computer.
 
 - **Log folder.** A full path, such as `D:\logs` or `/srv/logs`. Empty: the
   app's own folder (`logs` in its local data folder). Logs are kept below it,
@@ -896,12 +896,12 @@ Both are in **Preferences → Session logs**, and are per computer.
   `_workspace.yaml` (a full path on this computer: a network share such as
   `\\server\logs` is refused, as merely looking at it would send your
   Windows login to that server; set a share as your own folder in
-  Preferences instead). Logs can hold secrets, so a folder a
-  workspace chose is not used until you say yes: Preferences shows the
+  Settings instead). Logs can hold secrets, so a folder a
+  workspace chose is not used until you say yes: Settings shows the
   suggestion with **Use this folder**, and your yes is for that workspace and
   that exact path (a changed path asks again). Your own folder always wins.
 - Your **organisation** can decide the folder with a [policy](policy.md#session-logs).
-  Preferences then shows it locked, and your logs are in a folder of your own
+  Settings then shows it locked, and your logs are in a folder of your own
   in it, named after your account. It comes before your own folder and a
   workspace's. Logs you have already stay where they are.
 - **File name.** A template of text and fields in braces, with `.log` added.
@@ -1042,7 +1042,7 @@ output is read and logged as it arrives, for as long as it runs, so a long
 `show tech`, a debug or `terminal monitor` left in another tab is all in the
 log, and its keepalives and port forwards carry on. When you show the tab,
 the terminal has the last of the output, as much as its scrollback holds
-(**Preferences → Scrollback lines**); the rest is in the log.
+(**Settings → Scrollback lines**); the rest is in the log.
 
 Logging is on by default. Turn it off for a host, or for a folder of hosts, with the
 **Logging** setting. If a log cannot be written, the session carries on and
@@ -1060,7 +1060,7 @@ this version) first names those. The same record tells of the job runs, of
 what else was sent to devices and of the versions in the config history
 ([below](#job-runs-pastes-and-approvals-in-the-record)).
 
-**Preferences → Session logs → Check the logs** compares every log in the log
+**Settings → Session logs → Check the logs** compares every log in the log
 folder, and every job run and every version in the config history kept on this
 computer, with the record. So does
 [`enodix-cli logs check`](cli.md#check-the-session-logs), on any folder,
@@ -1318,7 +1318,7 @@ command or a keepalive text.
 
 ### Copies of the logs elsewhere
 
-**Preferences → Session logs** has two places the session logs can go besides
+**Settings → Session logs** has two places the session logs can go besides
 the log folder. Both are off until you set them, and are settings of this
 computer: a workspace cannot set or suggest one, as the copies hold what the
 logs hold, secrets a device shows included. Your organisation can decide the
@@ -1341,11 +1341,11 @@ record.
   log folder nor hold it, also not by another spelling or through a link.
   While it cannot be
   written (a share that is away), the sessions and their logs go on,
-  Preferences and **Today** in the Jobs view say why, and it is tried again
+  Settings and **Today** in the Jobs view say why, and it is tried again
   at least every minute. What is missing is copied once it is back, or at the
   next start of the app. Nothing waits in memory for that: the log folder has
   it. A log **Keep logs (days)** deletes before it was copied is not copied.
-- If nothing could be copied for 3 minutes for another reason, Preferences and
+- If nothing could be copied for 3 minutes for another reason, Settings and
   **Today** say that too: the folder does not answer, or another program holds
   the file `integrity/.lock` there (anyone who can read the copy can do that).
 - Nothing in the copy is ever deleted or overwritten. **Keep logs (days)** does not
@@ -1375,19 +1375,19 @@ record.
   for itself, it is behind a link, or it is not where the record says and the
   record does not say that it was deleted) is put off, and the ones after it
   are copied. It is looked for again, wherever the record says it is by then,
-  for 3 minutes. Then Today and Preferences say so, and it is tried now and
+  for 3 minutes. Then Today and Settings say so, and it is tried now and
   then (at most every half an hour, when another log is copied, and at each
-  start of the app) for 30 days. After that the copy stays without it, Preferences no
+  start of the app) for 30 days. After that the copy stays without it, Settings no
   longer mentions it, and only the check with `--copy` names it. The file
   `integrity/to-copy.jsonl` in the copy lists the logs that are put off.
 - If the folder you set refuses one log (its path is too long there, or a
-  virus scanner blocks it), the copying stops at that log. Preferences and
+  virus scanner blocks it), the copying stops at that log. Settings and
   **Today** say so, and it goes on once the log can be written.
 - While a log is being copied it is `integrity/log.copying`, and gets its name
   once it is whole. If the app was ended in between, that file stays until the
   next log is copied.
 - Links are not followed. If one is in the way in the folder you set, nothing
-  is copied, and Preferences and Today say so. If one is in the log folder in
+  is copied, and Settings and Today say so. If one is in the log folder in
   the place of a log or of a folder with logs (you moved a host's logs to
   another disk, say), the logs behind it are put off as described above, and
   the others are copied.
@@ -1414,14 +1414,14 @@ the output is not sent, only its hash.
   to the system's list if need be; the app sees it at the next try). A server
   that asks for a certificate of the app itself refuses it: the app has none
   to give. Over TCP and UDP everything goes
-  unencrypted, and Preferences says so while one is set. UDP can also lose
+  unencrypted, and Settings says so while one is set. UDP can also lose
   lines with nobody told, and lines longer than 1,024 bytes go in several
   messages (6,000 bytes over TLS and TCP). The parts of a line of the record
   have the same hash in front. Over UDP the start of a job on more than a few
   hosts is such a line.
 - While the server does not answer, or takes no more, sessions go on and up to
   8 MB of lines wait in memory; it is tried again at least every minute. Lines
-  beyond that are not sent: Preferences counts them, and a `LOST` message tells the server
+  beyond that are not sent: Settings counts them, and a `LOST` message tells the server
   how many are missing. Today says once that the server does not answer.
 - The same goes for a server, or a proxy in front of it, that takes the
   connection and closes it again: the app waits up to a second after the first
@@ -1446,7 +1446,7 @@ The terminal colours words that matter: states such as down, err-disabled,
 up and established, IPv4 and IPv6 addresses, and interface names. Only the
 colours change; what is sent, received and logged is untouched.
 
-Switch it on or off with **Highlight keywords in output** in Preferences.
+Switch it on or off with **Highlight keywords in output** in Settings.
 **Rules…** (or **Highlight rules** in the palette) opens the rules tab, where
 you can add a rule with **New rule…** (name, pattern, colour), edit or delete
 your own rules, change a built-in rule, **Reset** it, or untick any rule. You
@@ -1503,7 +1503,7 @@ command's approval and the key or certificate it logged in with.
   once ask one login: the second waits for the first, and says so. If you
   cancel the first, the second asks for itself.
 - **How long.** As long as something uses it, and 5 minutes after. Change it in
-  Preferences, **Share jump host logins**: never, only while something uses
+  Settings, **Share jump host logins**: never, only while something uses
   it, or 1 to 60 minutes after.
 - **12 hours at most**, or less if [a policy](policy.md) says so. A login serves
   new sessions for 12 hours, however much the connection is used. The next session after that logs in again, and
@@ -1772,7 +1772,7 @@ forward is listed as not open, with why.
   with the addresses its service resolved to, of that host of that workspace
   open from that folder, at that address and port. A copy of the workspace
   in another folder (the same id, a colleague's handed over, say) asks
-  again. Preferences lists it and [takes it back](#taking-an-approval-back).
+  again. Settings lists it and [takes it back](#taking-an-approval-back).
 
 Connecting without it also holds for the tab until it is closed. A host with
 several remote forwards asks about each in turn. Each new question takes no
@@ -1870,7 +1870,7 @@ pane's size.
 ### A shell of your own
 
 Any other program that runs in a terminal can be a local shell too: Nushell,
-an MSYS2 shell, a Python prompt. In **Preferences**, under **Local shell**,
+an MSYS2 shell, a Python prompt. In **Settings**, under **Local shell**,
 choose **Add your own…** and fill in:
 
 - **Program**: its full path, or its name if it is in a folder of the `PATH`.
@@ -1892,7 +1892,7 @@ For example, for a Python prompt of a virtual environment: program
 Windows, that is no program (a `.ps1` or a `.txt`), and says why. After that the shell is listed after the computer's own ones in the
 **Local shell** preference (choose it there to make it the default), in quick
 connect and in the palette. **Edit** and **Remove** are beside it. If its
-program goes missing later, Preferences says so, and a tab that opens it closes
+program goes missing later, Settings says so, and a tab that opens it closes
 with the reason.
 
 - **Kept on this computer only**, in `preferences.yaml` (`own_shells`). A
@@ -2118,7 +2118,7 @@ the host and its address and port:
   the host's address or port changes, another host asks, the same files
   are opened as another workspace, or a copy of the workspace (the same
   id, a colleague's handed over, say) is open from another folder, you are
-  asked again. Preferences lists the answer and
+  asked again. Settings lists the answer and
   [takes it back](#taking-an-approval-back).
 
 Connecting without forwarding also holds for the tab until it is closed;
@@ -2200,7 +2200,7 @@ in its pane, before it logs in:
 - **Always allow for this host**, for `limited` only: kept in the app's data
   folder (`x11_forwarding.json`), never in the workspace, for the same host,
   address, port, workspace and folder as
-  [agent forwarding](#agent-forwarding) keeps it. Preferences lists it and
+  [agent forwarding](#agent-forwarding) keeps it. Settings lists it and
   [takes it back](#taking-an-approval-back).
 
 `full` asks in every tab, a duplicate too.
@@ -2220,7 +2220,7 @@ can [forbid it, or `full` alone](policy.md).
 ## Taking an approval back
 
 Everything you allowed for good because a workspace asked is listed in
-**Preferences → Approvals on this computer**: agents always forwarded, limited
+**Settings → Approvals on this computer**: agents always forwarded, limited
 X11 always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
 CA files, and with them log folders, platform definitions, backups on login, retentions

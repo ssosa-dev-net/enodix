@@ -763,7 +763,7 @@ not on PyPI.
    with the commands of the workflow's `sbom` job; say so in its notes.
 
 6. Check: an installed copy of the previous version shows the notice
-   (**Check now** in Preferences), and installing works. On Linux, install
+   (**Check now** in Settings), and installing works. On Linux, install
    the .deb in WSL and run `npm run test:linux-desktop` (also with
    `--backend x11` and `--app <the AppImage>`), then with
    `--desktop gnome`, and `npm run test:linux-fedora`. Write the version

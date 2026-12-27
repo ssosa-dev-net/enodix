@@ -32,6 +32,7 @@ import {
   openHostEditor,
   openPreferences,
   openedLinks,
+  paletteChoose,
   paneTool,
   pressKey,
   readClipboard,
@@ -2310,6 +2311,65 @@ export async function terminalComforts({
       everyTheme: true,
     });
     step("another theme changed the page and the terminal at once");
+
+    // The search leaves only what has the words typed; a section's name at
+    // the side (or its entry in the palette) goes to it.
+    const searchSettings = (words) =>
+      evaluate(`(() => {
+        const field = document.querySelector("[data-view=preferences] [name=settings-search]");
+        field.focus();
+        field.value = ${JSON.stringify(words)};
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+    const settingsShown = () =>
+      evaluate(
+        `[...document.querySelectorAll("[data-view=preferences] [data-settings-section]")]
+          .filter((part) => part.checkVisibility())
+          .map((part) => part.dataset.settingsSection).join(" ")`,
+      );
+    await searchSettings("right click paste");
+    await until(
+      "only the section with the setting looked for",
+      async () => (await settingsShown()) === "terminal",
+    );
+    await screenshot("settings-search");
+    await searchSettings("");
+    await until("every section again", async () =>
+      /^appearance terminal keys .*approvals/.test(await settingsShown()),
+    );
+    await press("k", "KeyK", 75, CTRL);
+    await until("the palette", () =>
+      evaluate(`!!document.querySelector("input[name=palette-query]")`),
+    );
+    await paletteChoose(
+      evaluate,
+      "Settings: Updates",
+      "[data-palette-command=settings-updates]",
+    );
+    await until("the page at its updates", () =>
+      evaluate(`(() => {
+        const view = document.querySelector("[data-view=preferences]").getBoundingClientRect();
+        const part = document.querySelector("[data-settings-section=updates]").getBoundingClientRect();
+        return part.top >= view.top - 1 && part.bottom <= view.bottom + 1;
+      })()`),
+    );
+    step("the settings were searched, and opened at a section");
+
+    // The whole window larger, and as it was.
+    const widthBefore = await evaluate("window.innerWidth");
+    await setPreference("preference-interface-size", "125");
+    await until(
+      "a larger interface",
+      async () =>
+        (await evaluate("window.innerWidth")) < widthBefore * 0.9 &&
+        /interface_size: 125/.test(preferencesFile()),
+    );
+    await setPreference("preference-interface-size", "100");
+    await until(
+      "the interface as it was",
+      async () => (await evaluate("window.innerWidth")) === widthBefore,
+    );
+    step("the interface size changed the whole window");
 
     // More room between the lines: fewer of them, and the cursor still.
     const rowsBefore = await evaluate(`${terminal}.rows`);

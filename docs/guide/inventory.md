@@ -376,7 +376,7 @@ ipv6:
   enabled: false      # turn a built-in rule off
 ```
 
-Your rules come first, then the built-in ones; where matches overlap, the earlier rule wins. You can also edit them in the app: **Preferences**, then **Rules…** beside **Highlight keywords in output**.
+Your rules come first, then the built-in ones; where matches overlap, the earlier rule wins. You can also edit them in the app: **Settings**, then **Rules…** beside **Highlight keywords in output**.
 
 ### `_platforms.yaml`
 
@@ -438,7 +438,7 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 
 - The **Hosts** view draws a line at the left of every host that has one: solid red for production, dashed for staging, dotted for lab. Tabs have the same line, so you can tell them apart without the colours. The word stands where the line starts: on a folder whose hosts are all of one environment, on a host outside such a folder, on the selected host, and on every host of a filtered list. A closed folder with only some of its hosts in production says **some production**.
 - A terminal has the same line at its left, and production's tabs and header are red. With several panes open, the production pane you type in has a red frame round all of it.
-- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
+- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Settings**.
 - Joining a production session to a multi-send group asks first.
 
 See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this plays out in terminals.
