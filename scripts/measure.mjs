@@ -1086,6 +1086,13 @@ function machine(display) {
   };
 }
 
+/** Whether two display rates are the same one. A rate is measured, so the
+ * same display gives 182 in one run and 184 in the next. */
+function sameRate(a, b) {
+  if (a === null || b === null) return a === b;
+  return Math.abs(a - b) <= 0.03 * Math.max(a, b);
+}
+
 /** Whether two machines are the same for judging: processor, cores,
  * memory, the window's size and pixel ratio, the display's rate. */
 function sameMachine(a, b) {
@@ -1096,7 +1103,7 @@ function sameMachine(a, b) {
     a.cores === b.cores &&
     a.memoryGB === b.memoryGB &&
     JSON.stringify(a.window) === JSON.stringify(b.window) &&
-    a.refreshFps === b.refreshFps
+    sameRate(a.refreshFps, b.refreshFps)
   );
 }
 
