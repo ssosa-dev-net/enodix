@@ -265,9 +265,7 @@
         row.parent,
         folders,
         environmentOf,
-        selected ||
-          inventory.filterView !== null ||
-          shown.start + i === firstInSight,
+        selected || shown.start + i === firstInSight,
       )}
       <li
         style:height={virtual ? `${rowHeight}px` : undefined}

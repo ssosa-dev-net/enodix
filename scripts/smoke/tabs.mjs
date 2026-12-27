@@ -1406,9 +1406,12 @@ export async function tabsAndPanes({
       return Date.now() - since >= 400;
     });
   }
+  // Past the middle of that pane's tab: it goes after it. (On the middle
+  // itself a fraction of a pixel decides.)
   await drag(
     `[data-tab="${c}"]`,
     `.pane[data-pane="${panes[0].pane}"] [data-tab]`,
+    10,
   );
   await until("the tab moved into the first pane", async () => {
     const now = await layout();
