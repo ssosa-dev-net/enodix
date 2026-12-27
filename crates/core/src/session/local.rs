@@ -212,7 +212,7 @@ pub fn local_shell_for(chosen: Option<&str>, own: &[OwnShell]) -> Result<LocalSh
             .iter()
             .find(|shell| shell.is_named(name))
             .map(LocalShell::own)
-            .ok_or_else(|| format!("the preferences no longer have a local shell named {name}"));
+            .ok_or_else(|| format!("the settings no longer have a local shell named {name}"));
     }
     computer_shell_for(chosen).ok_or_else(|| "this computer has no shell to open".into())
 }

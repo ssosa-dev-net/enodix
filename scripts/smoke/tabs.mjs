@@ -432,7 +432,7 @@ export async function sidePanels({
   const menuEntries = await until("the menu's ways in", () =>
     evaluate(`(() => {
       const ids = [...document.querySelectorAll("[role=menu] [data-menu]")].map((b) => b.dataset.menu);
-      return ids.filter((id) => id.startsWith("connect-")).length === 2 && ids;
+      return ids.includes("connect-telnet") && ids;
     })()`),
   );
   for (const entry of [
@@ -1408,7 +1408,7 @@ export async function tabsAndPanes({
   }
   await drag(
     `[data-tab="${c}"]`,
-    `.pane[data-pane="${panes[0].pane}"] [data-new-tab]`,
+    `.pane[data-pane="${panes[0].pane}"] [data-tab]`,
   );
   await until("the tab moved into the first pane", async () => {
     const now = await layout();

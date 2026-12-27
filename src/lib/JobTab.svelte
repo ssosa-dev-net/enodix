@@ -2096,8 +2096,10 @@
   /* The buttons stay in reach while the tab scrolls. */
   .actions {
     position: sticky;
-    bottom: 0;
-    padding-block: var(--space-2);
+    /* Down to the tab's edge: what scrolls by never shows under them. */
+    bottom: calc(-1 * var(--space-3));
+    margin-bottom: calc(-1 * var(--space-3));
+    padding-block: var(--space-2) calc(var(--space-2) + var(--space-3));
     background: var(--bg);
   }
 

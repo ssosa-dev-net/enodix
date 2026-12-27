@@ -207,9 +207,10 @@
       for (const row of rest.querySelectorAll("[data-setting]")) row.remove();
       // Its name, or what stands in it outside its rows.
       const whole = has(said(rest));
+      const name = part.querySelector("h3")?.textContent ?? "";
       let any = whole;
       for (const row of part.querySelectorAll<HTMLElement>("[data-setting]")) {
-        row.hidden = !whole && !has(said(row));
+        row.hidden = !whole && !has(`${name} ${said(row)}`);
         any ||= !row.hidden;
       }
       part.hidden = !any;
@@ -434,7 +435,11 @@
     />
   </SettingRow>
 
-  <SettingRow label="Terminal colours" for="preference-color-scheme">
+  <SettingRow
+    label="Terminal colours"
+    words="scheme palette"
+    for="preference-color-scheme"
+  >
     <select
       id="preference-color-scheme"
       name="preference-color-scheme"

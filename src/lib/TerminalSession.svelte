@@ -3876,7 +3876,7 @@
   {#if safety.environment}
     <span
       class="env-line {safety.environment}"
-      class:ended={status.state === "closed"}
+      class:over={status.state === "closed"}
       data-session-line={safety.environment}
       aria-hidden="true"
     ></span>

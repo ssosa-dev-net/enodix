@@ -51,6 +51,13 @@ test("every section has its link, and the organisation's only with a policy", ()
   ).toEqual(usual);
 });
 
+test("a section's name and a setting's find that setting", () => {
+  find("appearance theme");
+  expect(shownSections()).toContain("appearance");
+  find("color scheme");
+  expect(shownSections()).toEqual(["appearance"]);
+});
+
 test("the search leaves the settings that have every word", () => {
   find("paste right");
   expect(shownSections()).toEqual(["terminal"]);

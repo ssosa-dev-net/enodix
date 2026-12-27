@@ -1477,7 +1477,7 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
 
   // The CLI ways in and the web links, side by side.
   const waysIn = () =>
-    evaluate(`[...document.querySelectorAll(".side [data-ways-in] button")].map(
+    evaluate(`[...document.querySelectorAll(".side [data-ways-in] :is([data-connect], [data-web-link])")].map(
       (b) => b.dataset.connect ?? "link:" + b.dataset.webLink + (b.dataset.refused === undefined ? "" : " (refused)"),
     ).join(", ")`);
   const expectedWays =

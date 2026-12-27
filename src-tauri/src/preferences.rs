@@ -99,7 +99,7 @@ fn adopt_preferences(
         read_copy_settings(logs.root(), &next.log_copy_folder, &next.log_syslog)?;
     }
     next.save(&shell.data_folder)
-        .map_err(|error| format!("the preferences could not be saved: {error}"))?;
+        .map_err(|error| format!("the settings could not be saved: {error}"))?;
     let theme_changed = (next.theme, next.dark_theme, next.light_theme)
         != (before.theme, before.dark_theme, before.light_theme);
     let size_changed = next.interface_size != before.interface_size;

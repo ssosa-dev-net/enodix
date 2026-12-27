@@ -184,7 +184,7 @@
         if (stale) return;
         // The hosts it opens on did not wait for the core: a line chosen
         // there meanwhile stays.
-        if (answered !== null || recent.length === 0) {
+        if (answered !== null || recent.length === 0 || typed.trim() !== "") {
           active = 0;
           onCommand = null;
         }

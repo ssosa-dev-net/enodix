@@ -220,7 +220,17 @@
     const needed = natural + (connects ? button : 0) + (stays ? button : 0);
     // The spacer keeps its least width (room to drag the window, #120).
     const kept = parseFloat(getComputedStyle(spacer).minWidth) || 0;
-    if (needed <= spacer.clientWidth - kept + button) folded = false;
+    // Tabs that scroll give up what they have over their least width.
+    const tabs = bar.querySelector<HTMLElement>(".tabs");
+    const given =
+      tabs && !bar.closest(".pane.corner")
+        ? Math.max(
+            0,
+            tabs.clientWidth -
+              (parseFloat(getComputedStyle(tabs).minWidth) || 0),
+          )
+        : 0;
+    if (needed <= spacer.clientWidth - kept + button + given) folded = false;
   }
 
   $effect(() => {
@@ -604,7 +614,7 @@
               {#if info.environment}
                 <span
                   class="env-line {info.environment}"
-                  class:ended={!info.view && info.state === "disconnected"}
+                  class:over={!info.view && info.state === "disconnected"}
                   data-tab-production={info.environment === "production"
                     ? ""
                     : undefined}
@@ -886,6 +896,24 @@
 
   .tabs:has([data-tab]) {
     min-width: 3.5rem;
+  }
+
+  /* Away from the window's buttons there is more room: many tabs scroll
+     first, and the tools fold only once the pane itself is narrow. */
+  .pane:not(.corner) .tools:not(.folded) {
+    flex-shrink: 1;
+  }
+
+  .pane:not(.corner) .tabs {
+    flex-shrink: 100000;
+  }
+
+  .pane:not(.corner) .tabs:has([data-tab]) {
+    min-width: 6rem;
+  }
+
+  .pane:not(.corner) .tabs:has([data-tab] ~ [data-tab]) {
+    min-width: 12rem;
   }
 
   .tab {

@@ -334,14 +334,14 @@ workspace. At the next start a card offers them (**Restore layout**, or **Not
 now**). The tabs come back **closed**: each shows its host and a **Connect**
 button, and nothing connects by itself. **Connect all** connects every host
 that is not marked production; a production host is connected only from its
-own tab, whose button names it. A preference, **Connect a restored layout's
+own tab, whose button names it. A setting, **Connect a restored layout's
 tabs at once**, connects them as they come back, production hosts excepted.
 The app decides this when you connect, from the host as it is then: a host
 you marked production since, one that gets it from its folder, or one reached
 through a production jump host is left for its own button too.
 
 Only sessions to hosts of the workspace, shells on your computer and the host
-editor, snippets, preferences and similar tabs are kept; a quick connection
+editor, snippets, settings and similar tabs are kept; a quick connection
 is not (it holds a password you typed). A host
 you deleted meanwhile is left out and the app says so. A layout with no tab
 never replaces the one the last run left, so closing every tab on purpose
@@ -477,7 +477,7 @@ connection, so it reconnects by itself; one the device closes does not.
   selected; otherwise it goes to the device as usual. In **Settings**,
   **Copy text when it is selected** copies as soon as you select.
 - **Paste**: Ctrl+V, Ctrl+Shift+V or Shift+Insert. **Paste with a right
-  click in the terminal** is a preference.
+  click in the terminal** is a setting.
 - **A paste that is not sent says so**: a dim line on the terminal, such as
   "Paste not sent: the session is closed", when the session ended before or
   while the paste was asked about, or when the host's `encoding` cannot hold
@@ -516,7 +516,7 @@ connection, so it reconnects by itself; one the device closes does not.
   [Break](#break); where there is none the terminal says so), or one of the app's actions (a
   second key for it). Click the key field, press the keys, choose what it
   does and press **Add**. It is yours alone, kept with your other
-  preferences on this computer; a workspace cannot remap keys. A held key
+  settings on this computer; a workspace cannot remap keys. A held key
   sends once.
   - **Which keys.** A key with Ctrl or Alt, or a function key (F1 to F24) on
     its own. Plain letters, digits and Shift alone are never mapped, so a
@@ -1840,7 +1840,7 @@ a host's forwards counts from the tab's next connection.
 A local shell is a program on your computer in a terminal tab: on Windows
 PowerShell, Command Prompt (cmd), Git Bash when Git for Windows is installed
 and each installed WSL distribution, on Linux your login shell (`$SHELL`) and
-the others `/etc/shells` lists. The **Local shell** preference picks the one a
+the others `/etc/shells` lists. The **Local shell** setting picks the one a
 new tab opens; the quick connect form can pick another for one tab, and the
 palette has an entry for each (**New local shell: Git Bash**). It has the same
 search, copy and paste, font and scrollback as any session, and follows the
@@ -1860,7 +1860,7 @@ pane's size.
 - **No multi-send.** A local shell never joins the multi-send group (the
   session menu does not offer it, and adding a pane's tabs leaves it out).
 - **Pasting.** A paste asks first by the same rules as elsewhere (the
-  questions you can turn off in the preferences).
+  questions you can turn off in Settings).
 - **Left out.** Jobs, config backups and the Files tab work on devices and
   skip a local shell. It has no jump host, host key or login.
 - **When it ends.** Typing `exit` closes the session, which shows why and
@@ -1890,7 +1890,7 @@ For example, for a Python prompt of a virtual environment: program
 
 **Save** refuses a program that does not exist, that you may not run or, on
 Windows, that is no program (a `.ps1` or a `.txt`), and says why. After that the shell is listed after the computer's own ones in the
-**Local shell** preference (choose it there to make it the default), in quick
+**Local shell** setting (choose it there to make it the default), in quick
 connect and in the palette. **Edit** and **Remove** are beside it. If its
 program goes missing later, Settings says so, and a tab that opens it closes
 with the reason.
@@ -1915,9 +1915,9 @@ with the reason.
   arguments of the program that reads it: `pwsh`, with `-NoExit -File
   "C:\my scripts\lab.ps1"`.
 - **A saved layout** remembers a shell of your own by its name. If you rename or
-  remove it, the tab says that the preferences no longer have it.
+  remove it, the tab says that Settings no longer has it.
 - **An older version** of the app does not know these shells: it opens its first
-  one instead, and forgets yours when it saves its preferences.
+  one instead, and forgets yours when it saves its settings.
 - **An entry written by hand** in `preferences.yaml` that the app cannot read as
   a shell is not listed. It stays in the file for you to put right.
 

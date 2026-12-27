@@ -377,7 +377,7 @@ pre {
 }
 
 /* A closed session's line: nothing reaches its host any more. */
-.env-line.ended {
+.env-line.over {
   background: var(--state-disconnected);
 }
 

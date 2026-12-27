@@ -2003,7 +2003,7 @@
     ...SIDE_VIEWS.map((each) => ({
       id: `side-${each.view}`,
       label: each.name,
-      words: `side view show ${each.view}`,
+      words: `side view show ${each.view} ${each.view === "backups" ? "config configuration" : ""}`,
       detail: `Side view · Ctrl+Shift+${each.key}`,
       icon: SIDE_VIEW_ICONS[each.view],
       run: () =>

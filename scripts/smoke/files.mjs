@@ -435,7 +435,7 @@ export async function filesTab({
         const tab = document.querySelector(${json(tabOf(r1))});
         tab.style.width = ${json(width)};
         const bar = tab.querySelector("form");
-        const labels = [...tab.querySelectorAll("form .label, td.actions .label")];
+        const labels = [...tab.querySelectorAll("form .label:not(.first), td.actions .label")];
         const names = [...tab.querySelectorAll("tbody td.name")];
         return {
           words: labels.filter((each) => each.getBoundingClientRect().width > 1).length,

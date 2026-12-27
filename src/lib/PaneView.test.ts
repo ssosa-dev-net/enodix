@@ -130,7 +130,7 @@ describe("the production frame", () => {
     expect(
       document.querySelector("[data-production-frame].ended"),
     ).toBeTruthy();
-    expect(document.querySelector("[data-tab-production].ended")).toBeTruthy();
+    expect(document.querySelector("[data-tab-production].over")).toBeTruthy();
   });
 });
 

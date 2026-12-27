@@ -1,6 +1,6 @@
 Changed
 
-- **Config git store** in **Preferences** now counts for the open workspace
+- **Config git store** in **Settings** now counts for the open workspace
   only, and a repository takes one workspace. Before, two workspaces with a
   host of the same name overwrote each other's file in the one repository.
   **If you use the git store with several workspaces, choose a repository for

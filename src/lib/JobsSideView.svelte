@@ -179,6 +179,7 @@
       Jobs run on the hosts of a workspace: open or create one to see its saved
       jobs and runs here.
     </p>
+    <ActivityDay />
   {:else}
     <div class="new">
       <FolderSelect
@@ -197,51 +198,52 @@
       />
     </div>
 
-    {#if runningRuns.length > 0}
-      <section class="group" data-runs-running={runningRuns.length}>
-        <h3>Running</h3>
-        <ul>
-          {#each runningRuns as entry (entry.id)}
-            {@render row(entry)}
-          {/each}
-        </ul>
+    <div class="lists">
+      {#if runningRuns.length > 0}
+        <section class="group" data-runs-running={runningRuns.length}>
+          <h3>Running</h3>
+          <ul>
+            {#each runningRuns as entry (entry.id)}
+              {@render row(entry)}
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
+      <SavedJobsPanel />
+
+      <SchedulesPanel runs={list?.runs ?? []} />
+
+      <section class="group past" data-runs>
+        <h3>Past runs</h3>
+        {#if list === null}
+          <p class="hint">Loading…</p>
+        {:else if list.runs.length === 0 && list.damaged.length === 0}
+          <p class="hint" data-runs-empty>
+            No job has run in this workspace yet. Start one above, or from the
+            menu of a host, a folder or a selection in Hosts. Its results stay
+            here.
+          </p>
+        {:else}
+          <ul aria-label="Runs, newest first">
+            {#each pastRuns as entry (entry.id)}
+              {@render row(entry)}
+            {/each}
+            {#each list.damaged as entry (entry.id)}
+              <li class="damaged" data-run-damaged={entry.id}>
+                <span class="title">{entry.id}</span>
+                <span class="meta">Cannot be read: {entry.reason}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if error}
+          <p class="error" role="alert" data-runs-error>{error}</p>
+        {/if}
       </section>
-    {/if}
-
-    <SavedJobsPanel />
-
-    <SchedulesPanel runs={list?.runs ?? []} />
-
-    <section class="group past" data-runs>
-      <h3>Past runs</h3>
-      {#if list === null}
-        <p class="hint">Loading…</p>
-      {:else if list.runs.length === 0 && list.damaged.length === 0}
-        <p class="hint" data-runs-empty>
-          No job has run in this workspace yet. Start one above, or from the
-          menu of a host, a folder or a selection in Hosts. Its results stay
-          here.
-        </p>
-      {:else}
-        <ul aria-label="Runs, newest first">
-          {#each pastRuns as entry (entry.id)}
-            {@render row(entry)}
-          {/each}
-          {#each list.damaged as entry (entry.id)}
-            <li class="damaged" data-run-damaged={entry.id}>
-              <span class="title">{entry.id}</span>
-              <span class="meta">Cannot be read: {entry.reason}</span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#if error}
-        <p class="error" role="alert" data-runs-error>{error}</p>
-      {/if}
-    </section>
+      <ActivityDay />
+    </div>
   {/if}
-
-  <ActivityDay />
 </div>
 
 <style>
@@ -285,8 +287,23 @@
     min-height: 0;
   }
 
-  .past {
+  /* The lists keep a height one can read in: a low window scrolls them
+     together, rather than cutting each to a line or two. */
+  .lists {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+  }
+
+  .lists > :global(*) {
+    flex: none;
+  }
+
+  .lists > .past {
     flex: 1 1 auto;
+    min-height: 9rem;
     border-top: 1px solid var(--border);
   }
 

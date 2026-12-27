@@ -8,8 +8,12 @@ Changed
 - The Files tab is calmer: a file's own buttons show on the line the pointer
   or the keyboard is on, and **Upload** and **Download** keep their
   names in a narrower pane [705].
+- Every narrow pane folds its buttons into its **…** menu, not only the one at
+  the window's top right [705].
 
 Fixed
 
 - With the theme on **Same as the system**, a new window no longer shows a
   moment of the wrong ground, nor does an open one keep the old one [705].
+- In a low window the Jobs view scrolls as a whole, where each of its lists
+  was cut to a line or two [705].

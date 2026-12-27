@@ -333,8 +333,8 @@
             profiles in your credential store: one that has a key file refers to
             it where it is, one that uses the SSH agent has no key of its own,
             and an existing profile with the same name is never overwritten. A
-            login that says no key and no agent is left to set up in
-            Credentials. The import copies no key and stores no password.
+            login that says no key and no agent is left to set up in Logins. The
+            import copies no key and stores no password.
           </p>
           {#each preview.proposedProfiles as proposed, index (profileKey(proposed))}
             <label

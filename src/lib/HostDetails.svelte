@@ -355,7 +355,7 @@
       {/each}
     </dl>
     <button
-      class="primary edit-host"
+      class="edit-host"
       data-details-edit
       aria-keyshortcuts="Control+Shift+E"
       title="Edit this host in a tab beside the terminals, with room for every field ({EDIT_HOST_SHORTCUT})"

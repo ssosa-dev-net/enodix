@@ -827,7 +827,7 @@ old key. A silent upgrade (`/S`) of a copy installed elsewhere than
   server. Development builds (`app:dev`, `app:build`) check nothing.
 - At start, if **Check for a new version at start** is on (default), the app
   fetches `latest.json` once (`enodix_core::update`). Off, it makes no
-  connection on its own; **Check now** in the preferences still works.
+  connection on its own; **Check now** in Settings still works.
 - Installed copy: a notice offers **Install and restart**. Nothing is
   downloaded before that click (with open sessions it asks again). The
   Tauri updater then fetches the manifest, refuses anything but the version

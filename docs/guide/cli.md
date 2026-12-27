@@ -58,7 +58,7 @@ team's secret manager (1Password, Bitwarden, HashiCorp Vault or `pass`) is
 read there: by the running app, which shows who is asked, otherwise by
 `enodix-cli` itself, which runs the manager's own command line client and
 says so on stderr (`enodix-cli: asking 1Password for the password of the
-profile lab`). The client is the one set in the app's preferences, else the
+profile lab`). The client is the one set in the app's settings, else the
 one on the `PATH`. One run asks once for each secret, whatever number of
 hosts use it, and forgets it when it ends. A manager that gives nothing
 (it is locked, you are not signed in) is the reason that host is refused or

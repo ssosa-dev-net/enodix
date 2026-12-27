@@ -15,4 +15,4 @@ Changed
   snippet…** and **Back up** by name [705].
 - A session's menu is in three groups: Terminal, Send and Session [705].
 - The names of the views stand under their icons at the left edge; **Left
-  rail** in Preferences turns them off [705].
+  rail** in Settings turns them off [705].
