@@ -817,7 +817,8 @@
         > .slot:not([hidden])
           :is(
             [data-paste-confirm="production"],
-            [data-steps-confirm="production"]
+            [data-steps-confirm="production"],
+            [data-variables-for="production"]
           )
       )
     )
@@ -827,7 +828,7 @@
   }
 
   .frame.ended {
-    border-color: var(--border-strong);
+    border-color: var(--state-disconnected);
   }
 
   .pane {
@@ -990,8 +991,18 @@
 
   /* The pane that has the keys, among several: a bar over its shown tab,
      and the other panes' tabs all quiet. */
-  .pane.active .tab[aria-selected="true"] {
-    box-shadow: inset 0 var(--env-line-width) var(--accent);
+  .pane.active .tab[aria-selected="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    /* A border, which stays in the system's contrast themes. */
+    border-top: var(--env-line-width) solid var(--accent);
+    pointer-events: none;
+  }
+
+  /* Under the red frame, not covered by it: several panes can be framed. */
+  .pane.active:has(> .frame.on) .tab[aria-selected="true"]::before {
+    top: var(--env-line-width);
   }
 
   .pane.resting .tab[aria-selected="true"] {

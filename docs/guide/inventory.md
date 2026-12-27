@@ -437,7 +437,7 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 `environment` marks a host as `production`, `staging` or `lab`. Setting it on a folder marks everything below.
 
 - The **Hosts** view draws a line at the left of every host that has one: solid red for production, dashed for staging, dotted for lab. Tabs have the same line, so you can tell them apart without the colours. The word stands where the line starts: on a folder whose hosts are all of one environment, on a host outside such a folder, on the selected host, and on every host of a filtered list. A closed folder with only some of its hosts in production says **some production**.
-- Sessions get a coloured border, and production's tabs are red, so you see where you are before you type.
+- A terminal has the same line at its left, and production's tabs and header are red. With several panes open, the production pane you type in has a red frame round all of it.
 - A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
 - Joining a production session to a multi-send group asks first.
 

@@ -1771,6 +1771,7 @@ export async function pasteSafety({
     if (sizeAtRest !== sizeFramed)
       fail(`the frame made the terminal ${sizeFramed}, not ${sizeAtRest}`);
     await screenshot("production-frame");
+    await focusTerminal();
     const typing = await text("[data-status-session]");
     if (typing !== "Typing goes to prod-r1")
       fail(`the status line says ${json(typing)}`);
@@ -2128,7 +2129,7 @@ export async function terminalComforts({
         return {
           state: tab.dataset.tabState ?? null,
           icon: !!tab.querySelector(".view-icon svg"),
-          dot: !!tab.querySelector(".state"),
+          dot: !!tab.querySelector(".state-mark"),
           name: tab.querySelector("[data-tab-name]").textContent,
         };
       })()`);

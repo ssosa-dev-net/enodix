@@ -1861,7 +1861,9 @@
   let shownLeft = $state<number | null>(null);
 
   /** The Snippets view, with the session of `tab` as the one they go to. */
-  function showSnippetsFor(tab: TabId) {
+  async function showSnippetsFor(tab: TabId) {
+    // The terminal used last may be another window's (#86).
+    await terminalUsed(tab);
     void edit({ kind: "activate", tab }, undefined, false);
     void changePreferences({ sideView: "snippets", leftPanelHidden: false });
   }
@@ -3585,6 +3587,7 @@
               <SnippetVariables
                 {snippet}
                 target={group ? groupName() : session.name}
+                environment={safetyOf(session).environment}
                 {names}
                 onsend={(answers) => {
                   // Read before clearing `asking`, which these come from.

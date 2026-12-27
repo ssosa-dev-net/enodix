@@ -87,6 +87,7 @@
     onWorkspaceChanged,
     type Environment,
     type Host,
+    type PasteSafety,
   } from "./lib/workspace";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { belongsElsewhere, type WorkspaceRoot } from "./lib/madeFor";
@@ -302,6 +303,7 @@
       const place = at && dropPlace(at, null);
       adopt(taken.layout);
       requestKeys(mark);
+      void followHosts();
       // Dragged here (#209): to the pane and place it was dropped at.
       if (place)
         await edit({ kind: "placeArrived", tab, ...place }, undefined, false);
@@ -336,6 +338,7 @@
       if (closed) await receiveClosed(closed);
       adopt(shown);
       if (closed) openRestored(closed.released, closed.together);
+      void followHosts();
     },
     (reason) => (error = String(reason)),
   );
@@ -372,6 +375,26 @@
     for (const { tab, saved, production } of tabs) {
       const session = closedSession({ saved, workspace, production });
       if (session) sessions[tab] = session;
+    }
+  }
+
+  /** Reads the workspace the app has open, if a session here is to a host of
+   * it: its host's environment then follows what the workspace says
+   * (`safetyOf`), as in the main window. */
+  async function followHosts() {
+    const hosts = Object.values(sessions).filter(
+      ({ record }) =>
+        record.host !== null && record.workspace !== inventory.workspace?.root,
+    );
+    if (hosts.length === 0) return;
+    try {
+      const open = await currentWorkspace();
+      if (open && hosts.some(({ record }) => record.workspace === open.root)) {
+        setWorkspace(open);
+        refreshClosed();
+      }
+    } catch {
+      // Marked as when they opened.
     }
   }
 
@@ -865,7 +888,7 @@
     try {
       // What applies to its pastes, as any window pasting to it sees it.
       const safety =
-        id === null ? sessions[tab].record.safety : await sessionSafety(id);
+        id === null ? safetyOf(sessions[tab].record) : await sessionSafety(id);
       production = await joinConfirmations([{ tab, safety }]);
     } catch {
       return;
@@ -1082,7 +1105,9 @@
     closingWindow = {
       live: live.map((tab) => sessions[tab]?.record.name ?? "A session"),
       production: live.some(
-        (tab) => sessions[tab]?.record.safety.environment === "production",
+        (tab) =>
+          sessions[tab] !== undefined &&
+          safetyOf(sessions[tab].record).environment === "production",
       ),
       transfers,
       edits,
@@ -1247,6 +1272,17 @@
     });
   }
 
+  /** What applies to a session's pastes and colours: its host's, as the
+   * workspace now sets them (a host can become production while this window
+   * is open), else as they were when it opened. */
+  function safetyOf(record: SessionRecord): PasteSafety {
+    const live =
+      record.host !== null && record.workspace === inventory.workspace?.root
+        ? hostSafety(record.host)
+        : null;
+    return live ?? record.safety ?? NO_SAFETY;
+  }
+
   /** The moves offered for `tab`'s session. */
   function movesOf(tab: TabId): SessionMove[] {
     const several = openTabs.length > 1;
@@ -1315,7 +1351,7 @@
         name: layout?.labels?.[tab] ?? session.record.name,
         title: session.record.title,
         role: session.record.role,
-        environment: session.record.safety.environment,
+        environment: safetyOf(session.record).environment,
         state: tabState(tab),
         member: inGroup(tab),
       };
@@ -1472,7 +1508,7 @@
             <ClosedTab
               name={record.name}
               address={record.address}
-              environment={record.safety.environment}
+              environment={safetyOf(record).environment}
               production={session.restored.production}
               {focused}
               onconnect={(production) =>
@@ -1497,7 +1533,7 @@
               jumpHost={record.jumpHost}
               workspace={record.workspace}
               role={record.role}
-              safety={record.safety ?? NO_SAFETY}
+              safety={safetyOf(record)}
               name={record.name}
               {shown}
               {focused}
@@ -1556,6 +1592,7 @@
             <SnippetVariables
               {snippet}
               target={group ? groupName() : record.name}
+              environment={safetyOf(record).environment}
               {names}
               onsend={(answers) => {
                 const send = { snippet, tab, group, workspace };
@@ -1680,7 +1717,7 @@
           <ConfirmClose
             name={sessions[tab].record.name}
             state={state === "disconnected" ? "connected" : state}
-            environment={sessions[tab].record.safety.environment}
+            environment={safetyOf(sessions[tab].record).environment}
             onclose={confirmClose}
             oncancel={() => {
               closing = null;

@@ -238,7 +238,7 @@ select:focus-visible {
 
 kbd {
   font-family: var(--font-ui);
-  font-size: var(--text-2xs);
+  font-size: var(--text-xs);
   color: var(--muted);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
@@ -298,7 +298,7 @@ pre {
 
 /* A closed session's line: nothing reaches its host any more. */
 .env-line.ended {
-  background: var(--border-strong);
+  background: var(--state-disconnected);
 }
 
 /* A session's state, by shape as well as colour: a filled circle is

@@ -221,7 +221,7 @@
         parentPath(child.path),
         folders,
         environmentOf,
-        shown.start + i === firstInSight,
+        folderSelected(child.path) || shown.start + i === firstInSight,
       )}
       <li
         style:height={virtual ? `${rowHeight}px` : undefined}

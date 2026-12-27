@@ -3,6 +3,7 @@
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
+  import { tick } from "svelte";
   import GroupStatus from "./GroupStatus.svelte";
   import ServerStatusItem from "./ServerStatusItem.svelte";
   import { groupView } from "./groupState.svelte";
@@ -77,11 +78,35 @@
 
   /** Where what is typed goes, in words. */
   const typing = $derived.by(() => {
-    if (!session?.connected) return null;
-    const sessions = session.member ? (layout?.groupSize ?? 1) : 1;
-    if (sessions < 2) return `Typing goes to ${session.name}`;
-    const production = groupView.overview?.production ?? 0;
-    return `Typing goes to ${sessions} sessions${production > 0 ? `, ${production} production` : ""}`;
+    if (!session?.connected || !inTerminal) return null;
+    if (!session.member || (layout?.groupSize ?? 1) < 2)
+      return `Typing goes to ${session.name}`;
+    const { overview } = groupView;
+    // Not left out: production may be among them.
+    if (!overview)
+      return `Typing goes to ${layout?.groupSize} sessions, production not known yet`;
+    // One that is connecting or closed gets nothing.
+    const reached = overview.members.filter(({ link }) => link === "connected");
+    const production = reached.filter((member) => member.production).length;
+    return `Typing goes to ${reached.length === 1 ? "1 session" : `${reached.length} sessions`}${production > 0 ? `, ${production} production` : ""}`;
+  });
+
+  /** Whether a terminal has the keyboard: with the cursor in a field or a
+   * list, nothing typed goes to a session. */
+  let inTerminal = $state(false);
+  $effect(() => {
+    const look = () => {
+      inTerminal = !!document.activeElement?.closest(".xterm");
+    };
+    // The focus is nowhere between leaving one element and reaching another.
+    const later = () => void tick().then(look);
+    look();
+    window.addEventListener("focusin", look);
+    window.addEventListener("focusout", later);
+    return () => {
+      window.removeEventListener("focusin", look);
+      window.removeEventListener("focusout", later);
+    };
   });
 
   $effect(() => void followSharedJumps());

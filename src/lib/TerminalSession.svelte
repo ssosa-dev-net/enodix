@@ -4172,7 +4172,7 @@
   .menu-button:hover,
   .menu-button[aria-expanded="true"] {
     color: var(--text);
-    background: var(--surface-raised);
+    background: var(--selected);
   }
 
   .body {
