@@ -5,7 +5,7 @@ every device said so you can search it and compare it afterwards. Use one to
 check a version across a site, change a setting on a folder of switches, or
 run a Python script against a handful of routers.
 
-![The pre-flight list of a job, with the hosts that will run and the ones that are skipped](../images/job-preflight.png)
+![The pre-flight list of a job: what every host is sent, the hosts, and one that will be refused because its host key is not trusted yet](../images/job-preflight.png)
 
 ## What a job does
 
@@ -53,6 +53,12 @@ answer applies to every host that lacks it). Then comes the pre-flight list.
 Before anything connects, enodix works out what would happen and shows it:
 the hosts that **run**, and the hosts that are **skipped**, each with the
 reason. You can read it, go back, or start. Nothing has been sent yet.
+
+Above the hosts stands what every host is sent; **Show lines** on a host has its
+own, to the letter. A host marked **Will be refused** runs, but its host key is
+not trusted on this computer yet, so the job will not log in to it: connect to
+it once in a terminal first. How many hosts run at once, the time limits and
+what counts as an error stand below the hosts.
 
 A host is skipped when:
 

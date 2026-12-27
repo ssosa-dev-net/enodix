@@ -188,6 +188,7 @@
     zoomFont,
     type Preferences,
   } from "./preferences.svelte";
+  import { readable } from "./palettes";
   import {
     discardSession,
     openSession,
@@ -1070,6 +1071,14 @@
    * logs in with now, or why it asks for the login (#130). */
   let noteReconnect: (note: string) => void = () => {};
 
+  /** Enter, or a button for it: tries at once, and the automatic tries start
+   * from the first again (#24). */
+  function reconnectByHand() {
+    if (session) void restartAutoReconnect(session.id);
+    stopCountdown();
+    reconnect();
+  }
+
   /** Opens the closed session again in this terminal: a host's session
    * with the host's settings and profile as they are now (#130).
    * `automatic`: the automatic reconnect (#24), refused when the host's
@@ -1732,7 +1741,7 @@
           shortcut: "Enter",
           disabled: !session,
           run: () => {
-            reconnect();
+            reconnectByHand();
             back();
           },
         },
@@ -2009,6 +2018,9 @@
         if (match) {
           theme.selectionBackground = match;
           theme.selectionInactiveBackground = match;
+          // The scheme's text on the window's colour: the two may not match.
+          const text = theme.foreground;
+          if (text) theme.selectionForeground = readable(text, match);
         }
       }
       options.theme = theme;
@@ -2802,12 +2814,11 @@
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
-        if (session) {
-          if (data === "\r") void restartAutoReconnect(session.id);
-          else void stopAutoReconnect(session.id);
+        if (data === "\r") reconnectByHand();
+        else {
+          if (session) void stopAutoReconnect(session.id);
+          stopCountdown();
         }
-        stopCountdown();
-        if (data === "\r") reconnect();
         return undefined;
       }
       const bytes = binary
@@ -3784,7 +3795,7 @@
           data-session-reconnect
           title="Log in again in this tab (Enter in the terminal)"
           onclick={() => {
-            reconnect();
+            reconnectByHand();
             xterm?.focus();
           }}>Reconnect</button
         >
@@ -3867,6 +3878,7 @@
       {#key hostKey.key}
         <HostKeyCheck
           question={hostKey.question}
+          {workspace}
           ready={session !== null}
           ondecide={decideHostKey}
         />

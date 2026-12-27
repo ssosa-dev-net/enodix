@@ -71,6 +71,11 @@
     if (typed === null) return;
     quickAddress.value = null;
     host = typed;
+    // What was filled in for another device is not for this one.
+    port = 22;
+    telnetPort = 23;
+    password = "";
+    picked = null;
     if (untrack(() => mode) !== "telnet") mode = "ssh";
   });
   let port = $state(22);

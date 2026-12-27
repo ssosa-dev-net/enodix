@@ -41,7 +41,8 @@ The window is quiet, so that the few things that matter stand out.
   dotted for **lab**. The line differs in shape as well as colour. The word
   stands in the header; production's is on red.
 - **Which pane has the keys**: with several panes open, a bar in the accent
-  colour over its tab, and the other panes' tab names are grey.
+  colour over its tab and a thin frame round it, and the other panes' tab names
+  are grey.
 - **Production with the keys**: with several panes open, the production pane
   you type into gets a red frame. **Red frame** in Settings draws it for a
   single pane too.
@@ -176,8 +177,8 @@ workspace apart.
 
 A host's or folder's details, opened when asked for (the row's details control,
 Ctrl+Shift+D, or a folder's context menu), over the lower part of the Hosts
-view. It follows the selection and goes back to the tree with "Back to the
-tree" or Escape. It shows one item only: it closes when several hosts are
+view. It follows the selection and goes back to the tree with **Back to
+the hosts** or Escape. It shows one item only: it closes when several hosts are
 selected.
 
 A host shows as a summary that fits the sheet without scrolling: name,

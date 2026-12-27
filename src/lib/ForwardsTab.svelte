@@ -495,6 +495,7 @@
     {#key hostKey.key}
       <HostKeyCheck
         question={hostKey.question}
+        {workspace}
         ready={connection !== null}
         ondecide={decideKey}
       />

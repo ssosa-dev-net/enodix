@@ -2489,6 +2489,7 @@
     {#key hostKey.key}
       <HostKeyCheck
         question={hostKey.question}
+        {workspace}
         ready={browser !== null}
         ondecide={decide}
       />

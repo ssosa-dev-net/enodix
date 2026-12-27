@@ -337,6 +337,8 @@
       if (!hit) {
         // No host matches: the first command, if one does.
         if (commands[0]) run(commands[0]);
+        else if (onaddress && looksLikeAddress(query.trim()))
+          reach(query.trim());
         return;
       }
       if (reveal) show(hit);

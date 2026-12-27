@@ -144,6 +144,7 @@
       diffCaption = null;
     });
     if (!from || !to || from === to) return;
+    error = null;
     let stale = false;
     diffConfigs(workspace, id, from, to).then(
       (lines) => {

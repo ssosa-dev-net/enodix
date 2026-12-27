@@ -449,7 +449,7 @@ returns it.
 
 ### Compare any two versions
 
-In **Changes**, choose a version in **Compare** and another in **with**.
+In **Changes**, choose the older version in **From** and the newer in **to**.
 Both lists hold every version, so you can compare neighbours or the first and
 the latest. The result shows every line of both
 versions in order, with the line numbers of each side: lines only in the

@@ -98,8 +98,10 @@ function openPalette(actions: PaletteAction[] = []) {
   connectedTo("/ws", "b.yaml");
   connectedTo("/ws", "c.yaml");
   const onconnect = vi.fn();
+  const onaddress = vi.fn();
   const props = $state({
     onconnect,
+    onaddress,
     onsnippet: () => {},
     target: null,
     actions,
@@ -114,7 +116,9 @@ function openPalette(actions: PaletteAction[] = []) {
     await settle();
   };
   return {
+    shell,
     onconnect,
+    onaddress,
     props,
     press,
     close: () => {
@@ -130,6 +134,21 @@ test("Enter as it opens takes the host connected to last, whatever the core stil
   await press("Enter");
   expect(onconnect).toHaveBeenCalledOnce();
   expect(onconnect.mock.calls[0][0].id).toBe("c.yaml");
+  close();
+});
+
+test("Enter right after an address opens Quick connect, before the search answers", async () => {
+  const { shell, onconnect, onaddress, press, close } = openPalette();
+  const field = document.querySelector<HTMLInputElement>(
+    "[name=palette-query]",
+  )!;
+  field.value = "203.0.113.77";
+  field.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  flushSync();
+  shell.answer("workspace_search", () => ({ hits: [], total: 0 }));
+  await press("Enter");
+  expect(onaddress).toHaveBeenCalledWith("203.0.113.77");
+  expect(onconnect).not.toHaveBeenCalled();
   close();
 });
 

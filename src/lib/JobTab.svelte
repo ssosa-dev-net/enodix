@@ -364,7 +364,6 @@
   // Nothing to choose first: straight to pre-flight.
   if (fixed && initial === null) void preflight();
 
-  /** Plans with the answers so far; asks for missing variables first. */
   /** What every host is sent, while it is the same for all; else null: each
    * host's own lines say it. */
   const sameLines = $derived.by(() => {
@@ -378,6 +377,23 @@
       .join("\n");
   });
 
+  /** Whether the lines above leave out what gets a session ready. */
+  const readied = $derived(
+    !!plan?.hosts.some((host) =>
+      (host.lines ?? []).some(
+        ({ kind }) =>
+          kind === "privilege" || kind === "paging" || kind === "enableSecret",
+      ),
+    ),
+  );
+
+  /** Back to the choice of what runs: the tab is named after no plan then. */
+  function chooseAgain() {
+    step = firstStep;
+    draft.step = undefined;
+  }
+
+  /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     space.stop();
     return attempt(async () => {
@@ -669,7 +685,7 @@
               ? `Send a file to ${label}`
               : fetching
                 ? `Fetch a file from ${label}`
-                : plan && plan.step.kind === "snippet"
+                : plan && step !== firstStep && plan.step.kind === "snippet"
                   ? `${stepTitle(plan.step)} on ${label}`
                   : `Run a snippet on ${label}`}
   </h2>
@@ -964,7 +980,7 @@
       {/each}
       <div class="actions">
         {@render dismiss()}
-        <button type="button" onclick={() => (step = "snippet")}>Back</button>
+        <button type="button" onclick={chooseAgain}>Back</button>
         <button type="submit" class="primary" data-job="plan" disabled={busy}
           >Next</button
         >
@@ -1128,6 +1144,12 @@
           >{plan.hosts.length === 1 ? "It is sent" : "Every host is sent"}</span
         >
         <pre>{sameLines}</pre>
+        {#if readied}
+          <span class="details"
+            >and before that, what gets a session ready (privileged mode, no
+            paging): see a host's lines.</span
+          >
+        {/if}
       </div>
     {/if}
     {#if plan.hosts.some((host) => (host.lines ?? []).length > 0)}
@@ -1439,7 +1461,7 @@
     <div class="actions">
       {@render dismiss()}
       {#if !fixed}
-        <button type="button" onclick={() => (step = firstStep)}>Back</button>
+        <button type="button" onclick={chooseAgain}>Back</button>
       {/if}
       {#if space.running}
         <button
@@ -1767,7 +1789,7 @@
   {/if}
 </div>
 <!-- Over the whole tab, however far it is scrolled: in the slot it is in. -->
-<JumpLoginCards login={jumpLogin} />
+<JumpLoginCards login={jumpLogin} {workspace} />
 
 <style>
   .job-tab {
