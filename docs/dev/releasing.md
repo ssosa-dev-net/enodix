@@ -505,8 +505,8 @@ repository's settings or offline:
 3. **An offline copy of the updater key**: the key file and its password on
    a medium that is not online (the encrypted USB stick of step 3 above),
    recorded in the OWNER TODO of "If the updater key is lost or leaks".
-4. **The spare key**, made as [The spare update key](spare-update-key.md)
-   says and kept offline; the app's side is built.
+4. **A second copy of the spare key**, kept somewhere else ([The spare update
+   key](spare-update-key.md)). The key itself is made and built into the app.
 5. **The signing key of the Linux packages, and GitHub Pages** for their
    repositories: the steps are in [Signed Linux
    packages](linux-repositories.md#turn-it-on) (#174).

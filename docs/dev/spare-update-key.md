@@ -5,7 +5,7 @@ key. If that key is lost, no installed copy can update itself again, and
 everybody has to install the next version by hand. A spare key prevents that:
 the app is built with the public halves of **both** keys, and accepts a
 release signed with either. Releases are signed with the release key as
-always; the spare key stays offline until the day it is needed (#175).
+always; the spare key stays put away until the day it is needed (#175).
 
 It helps only copies that were built with it, so make it before a release, not
 after the release key is gone.
@@ -92,7 +92,7 @@ letter Windows gives yours.
    public, so it may be seen by anybody. The checks refuse it if it is not a
    public key, or if it is the release key again. Write in
    [Making a release](releasing.md), beside where the release key is kept,
-   where the two sticks are: in general words, since anybody can read it, and
+   where the two sticks (or the vault) are: in general words, since anybody can read it, and
    never the password.
 
 From then on `npm run release` prints `the app also trusts the spare updater

@@ -1,8 +1,7 @@
 New
 
-- Installed copies from this version on also trust a spare update key, kept
-  offline: if the release key is ever lost, they can still update themselves
-  [175].
+- On Windows, installed copies from this version on also trust a spare update
+  key: if the release key is ever lost, they can still update themselves [175].
 
 For contributors
 
