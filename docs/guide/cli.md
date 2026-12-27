@@ -380,7 +380,7 @@ A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
 new digest. Version 0.9.0 did so: its digest also covers how each host is
-reached. The version after it does so again, for the number of hosts at
+reached. Version 0.10.0 does so again, for the number of hosts at
 once, what the run waits for, what a backup masks and what the workspace
 guards.
 

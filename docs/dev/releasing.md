@@ -654,7 +654,8 @@ not on PyPI.
 ## Each release
 
 1. Set the version in `Cargo.toml` (`[workspace.package] version`) and
-   `package.json` (the script refuses if they differ). Versions are semver;
+   `package.json` (the script refuses if they differ), and `enodix-core`'s
+   line in `fuzz/Cargo.lock`. Versions are semver;
    the app offers only a higher version than its own. In the changelog,
    run `node scripts/changelog.mjs release <version>`: it writes the
    fragments of `changelog.d/` under a new version heading in `CHANGELOG.md`

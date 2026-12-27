@@ -17,8 +17,9 @@ everything. A job can run on a schedule, send and fetch files, and show its
 answers as a table. Your own rules check every config backup, and enodix can
 ask your devices what their neighbours are. Ping, traceroute, a subnet
 calculator and a MAC vendor lookup sit beside the terminals. One login to a
-jump host serves every tab behind it, security keys and team secret managers
-work without an agent, and tabs and files can be dragged out of the window.
+jump host serves every tab behind it, a login can use a security key without
+an SSH agent or come from your team's secret manager, and tabs and files can
+be dragged out of the window.
 There are now builds for ARM64. For organisations there is an administrator's
 policy, and a record that shows when a session log was changed. A wrong
 password no longer goes to every host of a job, and a long list of faults
@@ -26,12 +27,21 @@ that could lose a file, a setting or a line of a paste is gone.
 
 **After the update from 0.9.0:**
 
-- **Scheduled runs of `enodix-cli`** refuse to run until you give them a new
-  digest: run the same command once with `--plan` [504].
+- **Runs of `enodix-cli` with `--expect-digest`** refuse to run until you give
+  them a new digest: run the same command once with `--plan` [504].
 - **A workspace that changes a built-in platform definition** (`ios`, `eos`,
   `frr`, `nxos` or `junos`) asks you to approve it once more, and jobs on its
   hosts wait for that [512] [529].
-- **Local and dynamic port forwards** ask once before they open [98].
+- **Config backups** of `ios`, `eos` and `frr` hosts fail when the
+  configuration does not end with `end`. A Cisco ASA kept as `ios` ends with
+  `: end`: give it a platform of its own, or change `config_end` [512].
+- **Port forwards and agent forwarding** ask once more, also where you had said
+  always [98] [126].
+- **Values that an older version saved shortened**, such as `asn: 65000.10` as
+  `65000.1`, stay short: check such custom fields [515] [593].
+- **A copy with a data folder of its own** (`ENODIX_DATA_DIR`) now has its own
+  saved logins. If you turned the vault on in such a copy, read
+  "A data folder of your own" in the install guide before you update [519].
 - **If you use the config git store**, look through what it has already
   committed for passwords that older versions left readable, and change them:
   they stay in its history. With several workspaces, choose a repository for
