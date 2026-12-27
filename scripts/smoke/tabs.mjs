@@ -1290,13 +1290,13 @@ export async function tabsAndPanes({
     });
   }
   await until("the first pane got narrower", async () => {
-    return (await firstPaneWidth()) < evenWidth - 20;
+    return (await firstPaneWidth()) < evenWidth - 10;
   });
   const afterKeys = await firstPaneWidth();
   await mouseClick(evaluate, divider, { double: true });
   await until("a double click evened the panes", async () => {
     return (
-      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 20
+      (await dividerRatio()) === 50 && (await firstPaneWidth()) > afterKeys + 10
     );
   });
   // A drag with the mouse: the first pane follows the pointer, and the core

@@ -190,10 +190,10 @@
   }
 
   // The "…" holds what is not done every day (adding the pane's tabs to the
-  // multi-send group, #705), and the pane's tools by name. In the bar with
-  // the window's buttons, the tools give way first; once they no longer fit,
-  // they fold into it, with the new-tab button (#100: clipped, they could not be clicked
-  // at all; the "…" alone left no room for the window's buttons).
+  // multi-send group, #705), and the pane's tools by name. In a narrow bar the
+  // tools give way first; once they no longer fit, they fold into it, with
+  // the new-tab button (#100: clipped, they could not be clicked at all; the
+  // "…" alone left no room for the window's buttons).
   let bar = $state<HTMLElement>();
   let tools = $state<HTMLElement>();
   let spacer = $state<HTMLElement>();
@@ -224,7 +224,7 @@
   }
 
   $effect(() => {
-    if (node.kind !== "pane" || !(top && right) || !bar) {
+    if (node.kind !== "pane" || !bar) {
       folded = false;
       return;
     }
@@ -857,30 +857,21 @@
     margin-left: var(--space-1-5);
   }
 
+  /* A narrow pane's tools give way first (clipped), so that the shown tab
+     and the window's buttons stay in sight. */
   .tools {
     display: flex;
     align-items: center;
     gap: var(--space-0-5);
-    flex: none;
-  }
-
-  /* In the bar with the window's buttons, a narrow pane's tools give way
-     first (clipped), so that the shown tab and the window's buttons stay
-     in sight; other bars are as they were. */
-  .bar.framed .tools {
     flex: 0 100 auto;
     min-width: 0;
     overflow: hidden;
   }
 
   /* Folded into the "…" button: no room taken, still measured. */
-  .bar.framed .tools.folded {
+  .tools.folded {
     flex: 0 0 0;
     visibility: hidden;
-  }
-
-  .bar.framed .tabs:has([data-tab]) {
-    min-width: 3.5rem;
   }
 
   .tabs {
@@ -891,6 +882,10 @@
     flex: 0 1 auto;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+
+  .tabs:has([data-tab]) {
+    min-width: 3.5rem;
   }
 
   .tab {

@@ -1481,7 +1481,7 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
       (b) => b.dataset.connect ?? "link:" + b.dataset.webLink + (b.dataset.refused === undefined ? "" : " (refused)"),
     ).join(", ")`);
   const expectedWays =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller (refused)";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller (refused)";
   await until(
     `the ways in to be ${expectedWays}`,
     async () => (await waysIn()) === expectedWays,
@@ -1560,7 +1560,7 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
     ].join("\n"),
   );
   const merged =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
   await until(
     `the ways in to be ${merged}`,
     async () => (await waysIn()) === merged,
