@@ -221,6 +221,8 @@
   let closingFiles = $state<{ tab: TabId } | null>(null);
   /** Whether the palette is open (#88). */
   let palette = $state(false);
+  /** What the palette opens with: ">" for the snippets. */
+  let paletteQuery = $state("");
   /** Tabs opened here whose record was fetched from the app (#88). */
   const recordsFetched = new Set<TabId>();
   /** A paste to the multi-send group waiting for the user's yes (#87). */
@@ -1157,7 +1159,7 @@
 
   /** Opens the palette with the workspace open now (read afresh: this
    * window is not told when the main window switches workspace). */
-  async function openPalette() {
+  async function openPalette(query = "") {
     try {
       const open = await currentWorkspace();
       if (open === null || open.root !== inventory.workspace?.root)
@@ -1168,6 +1170,7 @@
       error = `Cannot read the workspace: ${reason}`;
       return;
     }
+    paletteQuery = query;
     palette = true;
   }
 
@@ -1478,6 +1481,10 @@
           {:else}
             <TerminalSession
               bind:this={terminals[tab]}
+              onsnippets={() => {
+                void edit({ kind: "activate", tab }, undefined, false);
+                void openPalette(">");
+              }}
               source={session.source}
               {tab}
               groupSize={inGroup(tab) ? layout.groupSize : null}
@@ -1725,6 +1732,7 @@
 
 {#if palette}
   <CommandPalette
+    initial={paletteQuery}
     onconnect={(host) => void connectHost(host)}
     onsnippet={(name) => {
       if (activeTab !== null)

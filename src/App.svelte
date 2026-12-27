@@ -1860,6 +1860,12 @@
   /** The side view's width as shown, which a narrow window may cut. */
   let shownLeft = $state<number | null>(null);
 
+  /** The Snippets view, with the session of `tab` as the one they go to. */
+  function showSnippetsFor(tab: TabId) {
+    void edit({ kind: "activate", tab }, undefined, false);
+    void changePreferences({ sideView: "snippets", leftPanelHidden: false });
+  }
+
   function toggleSideView() {
     void changePreferences({
       leftPanelHidden: !preferences.current.leftPanelHidden,
@@ -3545,6 +3551,7 @@
                 ondetails={detailsOf(session)}
                 onsaveashost={saveAsHostOf(session)}
                 onfiles={filesOf(session)}
+                onsnippets={() => showSnippetsFor(tab)}
                 onrecorded={inventory.workspace ? showRecorded : undefined}
                 moves={windowMoves(
                   (into) => void openInWindow(tab, into),

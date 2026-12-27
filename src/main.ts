@@ -1,9 +1,13 @@
 import { mount } from "svelte";
-// The interface typeface, bundled (no font is fetched at run time).
-import "@fontsource-variable/inter/wght.css";
+// The interface's typeface and the terminal's, bundled (no font is fetched
+// from anywhere else at run time).
+import "@fontsource-variable/atkinson-hyperlegible-next/wght.css";
+import "@fontsource/cascadia-mono/400.css";
+import "@fontsource/cascadia-mono/700.css";
 import "@xterm/xterm/css/xterm.css";
 import "./themes.css";
 import "./app.css";
+import { terminalFontReady } from "./lib/fonts";
 import { noPageMenu } from "./lib/pageMenu";
 import { showSmokeBanner } from "./lib/smokeRun";
 import { detachedView, isSessionWindow } from "./lib/windows";
@@ -22,20 +26,23 @@ const target = document.getElementById("app")!;
 const view = detachedView();
 // A run started with `--smoke` says so in every window, for the whole run
 // (#98). Known before the view is there: a test run's has handles (#493).
-const smokeKnown = showSmokeBanner(document.body);
+const ready = Promise.all([
+  showSmokeBanner(document.body),
+  terminalFontReady(),
+]);
 async function start() {
   if (isSessionWindow()) {
     const { default: SessionWindow } = await import("./SessionWindow.svelte");
-    await smokeKnown;
+    await ready;
     return mount(SessionWindow, { target });
   }
   if (view !== null) {
     const { default: Detached } = await import("./Detached.svelte");
-    await smokeKnown;
+    await ready;
     return mount(Detached, { target, props: { view } });
   }
   const { default: App } = await import("./App.svelte");
-  await smokeKnown;
+  await ready;
   return mount(App, { target });
 }
 

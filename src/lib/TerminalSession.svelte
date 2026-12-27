@@ -127,6 +127,8 @@
     type SessionMove,
   } from "./SessionMenu.svelte";
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import Search from "@lucide/svelte/icons/search";
+  import { onFontPart } from "./fonts";
   import { TRANSPORT_NAMES } from "./ways";
   import NegotiationFailure from "./NegotiationFailure.svelte";
   import PasteConfirm from "./PasteConfirm.svelte";
@@ -307,6 +309,8 @@
      * workspace) there is none.
      */
     onfiles?: () => void;
+    /** Shows the snippets, to send one to this session. */
+    onsnippets?: () => void;
     /**
      * Moving the session to another window (#84, #85): into a new window
      * or an open session window, or back to the main window. Offered in
@@ -360,6 +364,7 @@
     ondetails,
     onsaveashost,
     onfiles,
+    onsnippets,
     moves = [],
     windowQuestion = null,
     nextKeyArmed = false,
@@ -1264,6 +1269,48 @@
           : `${results.index + 1} of ${results.count}`,
   );
 
+  let headerWidth = $state(0);
+  /** Which of the header's buttons are in its menu instead, in a narrow
+   * pane: the names and the markers come first. 0: not laid out yet. */
+  const folds = $derived({
+    snippets: headerWidth > 0 && headerWidth < 620,
+    files: headerWidth > 0 && headerWidth < 520,
+    search: headerWidth > 0 && headerWidth < 360,
+  });
+  const offersFiles = $derived(!!onfiles && session?.transport === "ssh");
+  /** Where the title's `user@` ends; 0: it names no user. */
+  const userEnd = $derived(title.indexOf("@") + 1);
+
+  /** How long what went well stays in the header; the title's tooltip and
+   * screen readers keep it. */
+  const NOTED_MS = 5000;
+  let loginSeen = $state(false);
+  $effect(() => {
+    loginSeen = false;
+    if (!loginAnswered || status.state !== "connected") return;
+    const timer = setTimeout(() => (loginSeen = true), NOTED_MS);
+    return () => clearTimeout(timer);
+  });
+  let backupSeen = $state(false);
+  $effect(() => {
+    backupSeen = false;
+    if (backup?.kind !== "saved" && backup?.kind !== "unchanged") return;
+    const timer = setTimeout(() => (backupSeen = true), NOTED_MS);
+    return () => clearTimeout(timer);
+  });
+  const titleHint = $derived(
+    [
+      name === title ? title : `${name}: ${title}`,
+      role?.name,
+      loginSeen && loginAnswered
+        ? `Login answered from the credential profile ${loginAnswered.profile}`
+        : null,
+      backupSeen && backup ? backupTitle(backup) : null,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+
   function openSearch() {
     searching = true;
     // Once shown (or again, if already open): the input takes the keys.
@@ -1539,12 +1586,29 @@
         run: save,
       });
     }
-    if (onfiles && session?.transport === "ssh") {
+    if (onfiles && offersFiles) {
       list.push({
         id: "files",
         label: "Files",
         title: "Browse this host's files over SFTP, in a tab of this window",
         run: onfiles,
+      });
+    }
+    // The header's own buttons, while it is too narrow for them.
+    if (onsnippets && folds.snippets) {
+      list.push({
+        id: "snippets",
+        label: "Snippets",
+        title: "Choose a snippet to send to this session",
+        run: onsnippets,
+      });
+    }
+    if (folds.search) {
+      list.push({
+        id: "search",
+        label: "Search the scrollback",
+        shortcut: "Ctrl+Shift+F",
+        run: openSearch,
       });
     }
     if (onduplicate) {
@@ -1866,6 +1930,8 @@
     // renderer draws no text into the page) and the highlighted cells.
     testHandles(container, { xterm: terminal, highlights });
     const webgl = webglRenderer(terminal);
+    // Characters drawn before their part of the font came are drawn again.
+    const fontParts = onFontPart(() => terminal.clearTextureAtlas());
     /** Input with its origin; set up below, once the session handlers are. */
     let input: TerminalInput | null = null;
 
@@ -2951,6 +3017,7 @@
       }
       stopCountdown();
       clearTimeout(hexTimer);
+      fontParts();
       highlights.dispose();
       input?.dispose();
       webgl.dispose();
@@ -2986,6 +3053,17 @@
   });
 </script>
 
+{#snippet environmentWord(environment: Environment)}
+  <span
+    class="marker environment {environment}"
+    data-environment-badge={environment}
+    title={environment === "production"
+      ? "A production device: a paste with a line break always asks first"
+      : `Marked as ${ENVIRONMENT_NAMES[environment].toLowerCase()}`}
+    >{ENVIRONMENT_NAMES[environment]}</span
+  >
+{/snippet}
+
 <div
   class="session"
   class:grouped={groupSize !== null}
@@ -2997,14 +3075,19 @@
       ? "receiving"
       : "not-receiving"}
 >
-  <header style:--role-color={role?.color} data-session-header>
+  <header data-session-header bind:clientWidth={headerWidth}>
+    {#if safety.environment === "production"}
+      {@render environmentWord("production")}
+    {/if}
     {#if role}
       <span class="role" data-session-role={role.id} title={role.name}>
         <RoleIcon {role} />
-        <span class="role-name">{role.name}</span>
       </span>
     {/if}
-    <span class="title" title={name === title ? undefined : title}>{title}</span
+    <!-- As a prompt: who, on which device, at which address, through what. -->
+    <span class="title" title={titleHint}
+      >{#if userEnd > 0}<span class="user">{title.slice(0, userEnd)}</span
+        >{/if}{title.slice(userEnd)}</span
     >
     {#if address}
       <span class="detail" data-session-address>{address}</span>
@@ -3037,20 +3120,15 @@
       >
     {/if}
     {#if session}
-      <span class="protocol" data-session-protocol={session.transport}
+      <!-- SSH is what is expected: said to screen readers only. -->
+      <span
+        class={session.transport === "ssh" ? "visually-hidden" : "protocol"}
+        data-session-protocol={session.transport}
         >{TRANSPORT_NAMES[session.transport]}</span
       >
     {/if}
-    {#if safety.environment}
-      <span
-        class="marker environment"
-        data-environment-badge={safety.environment}
-        title={safety.environment === "production"
-          ? "A production device: a paste with a line break always asks first"
-          : `Marked as ${ENVIRONMENT_NAMES[safety.environment].toLowerCase()}`}
-      >
-        {ENVIRONMENT_NAMES[safety.environment]}
-      </span>
+    {#if safety.environment && safety.environment !== "production"}
+      {@render environmentWord(safety.environment)}
     {/if}
     {#if session?.record.insecure}
       <span
@@ -3076,6 +3154,7 @@
     {#if loginAnswered && status.state === "connected"}
       <span
         class="marker answered"
+        class:visually-hidden={loginSeen}
         data-login-answered={loginAnswered.enable
           ? "enable"
           : loginAnswered.password
@@ -3146,6 +3225,7 @@
     {#if backup}
       <span
         class="marker backup {backup.kind}"
+        class:visually-hidden={backupSeen}
         data-login-backup={backup.kind}
         data-version={backup.kind === "saved" || backup.kind === "unchanged"
           ? backup.version
@@ -3205,18 +3285,53 @@
     {/if}
     <span
       class="status"
+      class:quiet={status.state === "connected"}
       role="status"
       title={statusText}
       data-session-waiting={status.state === "connecting"
         ? (status.waiting ?? undefined)
         : undefined}
-      ><span
-        class="state-mark {status.state === 'closed'
-          ? 'disconnected'
-          : status.state}"
-        aria-hidden="true"
-      ></span>{statusText}</span
+      >{#if status.state === "connected"}<span class="visually-hidden"
+          >{statusText}</span
+        >{:else}<span
+          class="state-mark {status.state === 'closed'
+            ? 'disconnected'
+            : status.state}"
+          aria-hidden="true"
+        ></span>{statusText}{/if}</span
     >
+    {#if offersFiles && !folds.files}
+      <button
+        type="button"
+        class="tool"
+        data-header-files
+        title="Browse this host's files over SFTP, in a tab of this window"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={onfiles}>Files</button
+      >
+    {/if}
+    {#if onsnippets && !folds.snippets}
+      <button
+        type="button"
+        class="tool"
+        data-header-snippets
+        title="Choose a snippet to send to this session"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={onsnippets}>Snippets</button
+      >
+    {/if}
+    {#if !folds.search}
+      <button
+        type="button"
+        class="menu-button"
+        data-header-search
+        aria-label="Search the scrollback"
+        title="Search the scrollback (Ctrl+Shift+F)"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => (searching ? closeSearch() : openSearch())}
+        ><Search size={15} aria-hidden="true" /></button
+      >
+    {/if}
     <button
       class="menu-button"
       data-session-menu
@@ -3857,8 +3972,7 @@
     gap: var(--space-2);
     padding: 0 var(--space-1) 0 var(--space-3);
     overflow: hidden;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    background: var(--surface-raised);
     font-size: var(--text-xs);
     white-space: nowrap;
   }
@@ -3872,14 +3986,8 @@
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
-    color: var(--role-color);
-  }
-
-  /* The role's own colour is the workspace's choice and may not stand out
-     from the header: the icon carries it, the name stays readable. */
-  .role-name {
     color: var(--muted);
+    font-size: var(--text-md);
   }
 
   .title {
@@ -3887,9 +3995,19 @@
     min-width: 3rem;
     overflow: hidden;
     text-overflow: ellipsis;
+    font-family: var(--font-mono);
     font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
+    font-weight: var(--weight-bold);
     color: var(--text);
+  }
+
+  .user {
+    font-weight: normal;
+    color: var(--muted);
+  }
+
+  .detail {
+    font-family: var(--font-mono);
   }
 
   .detail,
@@ -3905,12 +4023,12 @@
     flex: none;
   }
 
+  /* What is worth knowing of this session, in words: no boxes, but for
+     production and the multi-send group. */
   .marker {
     flex: none;
-    padding: 0 var(--space-1-5);
     line-height: 18px;
-    border: 1px solid currentColor;
-    border-radius: var(--radius-full);
+    font-weight: var(--weight-medium);
     cursor: help;
   }
 
@@ -3943,11 +4061,12 @@
   }
 
   .environment {
-    border-color: var(--env-color);
     color: var(--env-color);
   }
 
-  .session[data-environment="production"] .environment {
+  .environment.production {
+    padding: 0 var(--space-1-5);
+    border-radius: var(--radius-sm);
     color: var(--on-env-production);
     background: var(--env-production);
     font-weight: var(--weight-bold);
@@ -3966,7 +4085,9 @@
   }
 
   .multi-send {
-    border-color: var(--multi-send);
+    padding: 0 var(--space-1-5);
+    border: 1px solid var(--multi-send);
+    border-radius: var(--radius-sm);
     background: var(--multi-send-bg);
     color: var(--text);
     font-weight: var(--weight-semibold);
@@ -3976,14 +4097,9 @@
     color: var(--warning);
   }
 
-  .backup {
-    color: var(--muted);
-    border-color: var(--border-strong);
-  }
-
+  .backup,
   .answered {
     color: var(--muted);
-    border-color: var(--border-strong);
   }
 
   .backup-failed {
@@ -4011,6 +4127,27 @@
     text-overflow: ellipsis;
     color: var(--muted);
     text-align: right;
+  }
+
+  /* Connected is what is expected: the tab's mark says it. */
+  .status.quiet {
+    position: relative;
+  }
+
+  .tool {
+    flex: none;
+    min-height: 0;
+    height: var(--control-height-small);
+    padding: 0 var(--space-2);
+    border-color: transparent;
+    background: none;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+
+  .tool:hover {
+    color: var(--text);
+    background: var(--selected);
   }
 
   .status .state-mark {

@@ -260,7 +260,7 @@
 
   .badge {
     padding: 0 var(--space-1-5);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     color: var(--on-env-production);
     background: var(--env-production);

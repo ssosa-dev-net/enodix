@@ -322,7 +322,7 @@
     display: none;
     grid-column: 2 / -1;
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -338,7 +338,7 @@
 
   .tag {
     color: var(--warning);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
   }
 
   .forget {

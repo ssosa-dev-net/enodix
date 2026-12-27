@@ -491,7 +491,6 @@
               title={info.view
                 ? info.title
                 : `${info.title} (${STATE_TEXT[info.state]}${info.environment ? `, ${ENVIRONMENT_NAMES[info.environment]}` : ""}${info.member ? ", in the multi-send group" : ""})`}
-              style:--role-color={info.role?.color}
               {@attach (element) => {
                 // The shown tab stays in sight when the tabs overflow.
                 if (pane.active === tab)
@@ -984,7 +983,7 @@
     border-radius: var(--radius-sm);
     color: var(--multi-send-text);
     background: var(--multi-send-bg);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-bold);
     letter-spacing: 0.06em;
   }
@@ -1028,7 +1027,6 @@
 
   .role {
     display: inline-flex;
-    color: var(--role-color);
   }
 
   .close {

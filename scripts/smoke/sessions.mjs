@@ -824,7 +824,9 @@ export async function hostSession({
     orange,
   );
   if (
-    !(await text(`${SHOWN_SESSION} .session header`)).includes("Lab router")
+    (await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} [data-session-role]`)})?.title`,
+    )) !== "Lab router"
   ) {
     fail("the session header does not name the host's role");
   }

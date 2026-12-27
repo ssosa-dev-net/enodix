@@ -34,11 +34,13 @@
   --radius-lg: 10px;
   --radius-full: 999px;
 
-  /* Type: the interface's own typeface (bundled), and a monospaced one for
-     addresses and output in the interface (terminals use the user's). */
-  --font-ui: "Inter Variable", "Segoe UI", system-ui, sans-serif;
+  /* Type, both bundled: Atkinson Hyperlegible Next for the interface, made
+     to keep 1, l and I or 0 and O apart, and Cascadia Mono for addresses
+     and output (and terminals, unless the user chose another). Nothing is
+     set smaller than --text-xs. */
+  --font-ui:
+    "Atkinson Hyperlegible Next Variable", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
-  --text-2xs: 11px;
   --text-xs: 12px;
   --text-sm: 13px;
   --text-md: 14px;
