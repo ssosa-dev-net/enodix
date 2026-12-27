@@ -490,10 +490,7 @@ computer was not quiet. Commit the file in a pull request. Between releases,
 computer only.
 
 The baseline in the repository was made on 27 December 2026, before the release
-after 0.9.0. It has the figures of the Hosts view only: the script could not
-measure the terminals of that build, and the older figures of the terminals
-came from before the script wrote down the computer's state. The script lists
-the terminals' figures as `new` until the baseline is made again.
+after 0.9.0, with the figures of the Hosts view and of the terminals.
 
 ### What the maintainer sets by hand (#175)
 

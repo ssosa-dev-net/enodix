@@ -1,7 +1,6 @@
 {
   "date": "2026-12-27",
   "runs": 5,
-  "note": "The Hosts view only: scripts/measure.mjs could not measure the terminals of this build. The figures of the terminals come with the next --save without --parts.",
   "machine": {
     "processor": "13th Gen Intel(R) Core(TM) i9-13900K",
     "cores": 32,
@@ -16,154 +15,169 @@
   },
   "build": {
     "file": "target\\release\\enodix.exe",
-    "size": 66455552,
-    "modified": "2026-12-27T13:32:05.565Z",
-    "sha256": "c5f4cc2ad76ce54f",
-    "commit": "73177b19",
+    "size": 67941888,
+    "modified": "2026-12-27T17:44:33.290Z",
+    "sha256": "0e94604bfb9a5f46",
+    "commit": "c24cce7a",
     "olderThanSources": false
   },
   "conditions": {
-    "backgroundCpuPercent": 1.4,
-    "backgroundCpuPercentMax": 2,
+    "backgroundCpuPercent": 4.3,
+    "backgroundCpuPercentMax": 5.6,
     "buildProcessesMax": 0,
-    "calibrationNodeMs": 14.8,
-    "calibrationPageMs": 15.7
+    "calibrationNodeMs": 14.7,
+    "calibrationPageMs": 15.4
   },
   "metrics": {
-    "hosts.20000x200.startToTreeMs": 5754,
-    "hosts.20000x200.pageToTreeMs": 5474,
-    "hosts.20000x200.domContentLoadedMs": 20.9,
-    "hosts.20000x200.filterAllMs": 35.6,
-    "hosts.20000x200.filterAllLongestFrameMs": 26.1,
-    "hosts.20000x200.filterAllDomNodes": 20565,
-    "hosts.20000x200.keystrokeBlockMs": 10.7,
-    "hosts.20000x200.keystrokeBlockWorstMs": 16.1,
-    "hosts.20000x200.keystrokeSettleMs": 15.9,
-    "hosts.20000x200.scrollFps": 183,
-    "hosts.20000x200.scrollLongestFrameMs": 8.6,
+    "hosts.20000x200.startToTreeMs": 5871,
+    "hosts.20000x200.pageToTreeMs": 5591,
+    "hosts.20000x200.domContentLoadedMs": 24.4,
+    "hosts.20000x200.filterAllMs": 34.4,
+    "hosts.20000x200.filterAllLongestFrameMs": 25.9,
+    "hosts.20000x200.filterAllDomNodes": 20566,
+    "hosts.20000x200.keystrokeBlockMs": 10.4,
+    "hosts.20000x200.keystrokeBlockWorstMs": 15.3,
+    "hosts.20000x200.keystrokeSettleMs": 18.4,
+    "hosts.20000x200.scrollFps": 182,
+    "hosts.20000x200.scrollLongestFrameMs": 8.5,
     "hosts.20000x200.heapStartMB": 76.8,
     "hosts.20000x200.heapAfterFiltersMB": 77.6,
-    "hosts.20000x200.saveHostMs": 266,
+    "hosts.20000x200.saveHostMs": 255,
     "displayFps": 182,
-    "hosts.5000x100.startToTreeMs": 1600,
-    "hosts.5000x100.pageToTreeMs": 1333,
-    "hosts.5000x100.domContentLoadedMs": 23,
-    "hosts.5000x100.filterAllMs": 19.3,
-    "hosts.5000x100.filterAllLongestFrameMs": 14.5,
-    "hosts.5000x100.filterAllDomNodes": 5565,
-    "hosts.5000x100.keystrokeBlockMs": 6.4,
-    "hosts.5000x100.keystrokeBlockWorstMs": 15.6,
-    "hosts.5000x100.keystrokeSettleMs": 11.2,
-    "hosts.5000x100.scrollFps": 183,
-    "hosts.5000x100.scrollLongestFrameMs": 8.6,
+    "hosts.5000x100.startToTreeMs": 1633,
+    "hosts.5000x100.pageToTreeMs": 1363,
+    "hosts.5000x100.domContentLoadedMs": 22.6,
+    "hosts.5000x100.filterAllMs": 19.8,
+    "hosts.5000x100.filterAllLongestFrameMs": 14.9,
+    "hosts.5000x100.filterAllDomNodes": 5566,
+    "hosts.5000x100.keystrokeBlockMs": 6.2,
+    "hosts.5000x100.keystrokeBlockWorstMs": 14.8,
+    "hosts.5000x100.keystrokeSettleMs": 10,
+    "hosts.5000x100.scrollFps": 182,
+    "hosts.5000x100.scrollLongestFrameMs": 9.3,
     "hosts.5000x100.heapStartMB": 23.7,
     "hosts.5000x100.heapAfterFiltersMB": 24.5,
-    "hosts.5000x100.saveHostMs": 74.9
+    "hosts.5000x100.saveHostMs": 74.7,
+    "terminal.throughputMBps": 13.7,
+    "terminal.throughputLongestFrameMs": 27.4,
+    "terminal.highlightThroughputMBps": 13.4,
+    "terminal.highlightLongestFrameMs": 25.9,
+    "terminal.highlightFps": 158,
+    "terminal.scrollback100kFillMs": 339,
+    "terminal.scrollback100kHeapMB": 25.3,
+    "terminal.scrollback100kScrollFps": 182,
+    "terminal.scrollback100kScrollLongestFrameMs": 6.2,
+    "terminal.panes20Ms": 617,
+    "terminal.panes20MBps": 7.1,
+    "terminal.panes20Fps": 17.4,
+    "terminal.panes20LongestFrameMs": 116,
+    "terminal.panes20WebglCount": 8,
+    "terminal.panes20DomCount": 12
   },
   "spread": {
     "hosts.20000x200.startToTreeMs": [
-      5678,
-      7639
+      5819,
+      7950
     ],
     "hosts.20000x200.pageToTreeMs": [
-      5403,
-      7385
+      5543,
+      7636
     ],
     "hosts.20000x200.domContentLoadedMs": [
-      19.7,
-      22.5
+      21.9,
+      27
     ],
     "hosts.20000x200.filterAllMs": [
-      35.1,
-      40.5
+      33.9,
+      35.8
     ],
     "hosts.20000x200.filterAllLongestFrameMs": [
-      25.3,
-      27.2
+      25.4,
+      27.8
     ],
     "hosts.20000x200.filterAllDomNodes": [
-      20565,
-      20565
+      20566,
+      20566
     ],
     "hosts.20000x200.keystrokeBlockMs": [
-      9.1,
-      11.4
+      9.2,
+      11.1
     ],
     "hosts.20000x200.keystrokeBlockWorstMs": [
-      15.3,
-      16.8
+      14.5,
+      16.5
     ],
     "hosts.20000x200.keystrokeSettleMs": [
-      14.5,
-      17.6
+      14.4,
+      18.9
     ],
     "hosts.20000x200.scrollFps": [
-      183,
-      184
+      182,
+      183
     ],
     "hosts.20000x200.scrollLongestFrameMs": [
-      7.5,
-      10.8
+      7.3,
+      9.1
     ],
     "hosts.20000x200.heapStartMB": [
       76.8,
-      76.8
+      76.9
     ],
     "hosts.20000x200.heapAfterFiltersMB": [
       77.6,
       77.6
     ],
     "hosts.20000x200.saveHostMs": [
-      256,
-      271
+      249,
+      259
     ],
     "displayFps": [
       182,
-      184
+      183
     ],
     "hosts.5000x100.startToTreeMs": [
-      1571,
-      2157
+      1620,
+      2249
     ],
     "hosts.5000x100.pageToTreeMs": [
-      1306,
-      1871
+      1344,
+      1943
     ],
     "hosts.5000x100.domContentLoadedMs": [
-      21.1,
-      23.5
+      21.8,
+      28.6
     ],
     "hosts.5000x100.filterAllMs": [
-      18.1,
-      25.5
+      19.7,
+      20.1
     ],
     "hosts.5000x100.filterAllLongestFrameMs": [
-      13.8,
-      16.4
+      14.2,
+      15.4
     ],
     "hosts.5000x100.filterAllDomNodes": [
-      5565,
-      5565
+      5566,
+      5566
     ],
     "hosts.5000x100.keystrokeBlockMs": [
-      6.2,
-      6.8
+      6.1,
+      6.3
     ],
     "hosts.5000x100.keystrokeBlockWorstMs": [
-      14.1,
-      15.9
+      13.3,
+      16.7
     ],
     "hosts.5000x100.keystrokeSettleMs": [
-      10,
-      11.8
+      9.8,
+      12.1
     ],
     "hosts.5000x100.scrollFps": [
-      183,
+      182,
       183
     ],
     "hosts.5000x100.scrollLongestFrameMs": [
-      7.4,
-      10.3
+      6.9,
+      9.6
     ],
     "hosts.5000x100.heapStartMB": [
       23.7,
@@ -174,8 +188,68 @@
       24.5
     ],
     "hosts.5000x100.saveHostMs": [
-      73.2,
-      76.5
+      72,
+      78.3
+    ],
+    "terminal.throughputMBps": [
+      13.4,
+      14.9
+    ],
+    "terminal.throughputLongestFrameMs": [
+      25,
+      28.3
+    ],
+    "terminal.highlightThroughputMBps": [
+      13.4,
+      14.8
+    ],
+    "terminal.highlightLongestFrameMs": [
+      23.6,
+      27.1
+    ],
+    "terminal.highlightFps": [
+      156,
+      163
+    ],
+    "terminal.scrollback100kFillMs": [
+      333,
+      350
+    ],
+    "terminal.scrollback100kHeapMB": [
+      25.2,
+      25.3
+    ],
+    "terminal.scrollback100kScrollFps": [
+      182,
+      183
+    ],
+    "terminal.scrollback100kScrollLongestFrameMs": [
+      6.1,
+      6.5
+    ],
+    "terminal.panes20Ms": [
+      590,
+      641
+    ],
+    "terminal.panes20MBps": [
+      6.8,
+      7.4
+    ],
+    "terminal.panes20Fps": [
+      16.4,
+      18.9
+    ],
+    "terminal.panes20LongestFrameMs": [
+      114,
+      123
+    ],
+    "terminal.panes20WebglCount": [
+      8,
+      8
+    ],
+    "terminal.panes20DomCount": [
+      12,
+      12
     ]
   }
 }
