@@ -207,9 +207,7 @@ Its private half (key ID `EE556494E82196E4`, made 2026-12-27) is kept by the
 maintainer in an encrypted vault, not in GitHub's secrets.
 
 > **OWNER TODO:** confirm here that a second copy is kept somewhere else, and
-> that it was opened once. A backup of the release key is in an encrypted vault
-> too: if both keys are in the same one, whoever opens it has both, and losing
-> it loses both backups.
+> that it was opened once.
 
 ## Checking the update path
 
@@ -414,8 +412,9 @@ one. Nothing is tagged until all of this holds:
 6. **The maintainer approves the signing.** The jobs that hold a key (the two
    Windows builds and "Sign the Linux packages") wait on the run's page until
    the maintainer approves them under "Review deployments"; a run by hand waits
-   too, and so does the Distribute job that signs the Linux repositories. Only an administrator of the repository can push the `v*` tag that
-   starts it (#175, and "What the maintainer sets by hand" below).
+   too, and so does the Distribute job that signs the Linux repositories. Only
+   an administrator of the repository can push the `v*` tag that starts a
+   release (#175, and "What the maintainer sets by hand" below).
 
 The maintainer, or an agent acting on the maintainer's instruction, checks
 these, tags, promotes and runs Distribute.
