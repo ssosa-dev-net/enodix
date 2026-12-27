@@ -135,7 +135,13 @@ fn shortened(command: &str) -> String {
     let chars: Vec<char> = command.chars().collect();
     let mut text = String::new();
     let mut at = 0;
-    let quantified = |at: usize| chars.get(at).is_some_and(|c| "?*+{".contains(*c));
+    // Whether a word ends there: a pattern that may go on without a blank
+    // would take the rest of any longer word.
+    let ends = |at: usize| match chars.get(at) {
+        None => true,
+        Some('\\') => chars.get(at + 1) == Some(&'s') && chars.get(at + 2) == Some(&'+'),
+        Some(c) => " )|$".contains(*c),
+    };
     while let Some(&c) = chars.get(at) {
         let mut end = at + 1;
         if c == '\\' {
@@ -162,7 +168,7 @@ fn shortened(command: &str) -> String {
                 }
                 end += 1;
             }
-            if !quantified(end) {
+            if ends(end) {
                 text.push(word[0]);
                 word[1..].iter().for_each(|c| text.extend(['(', *c]));
                 text.push_str(&")?".repeat(word.len() - 1));
@@ -601,8 +607,59 @@ mod tests {
             let found = library.find("", &[platform.to_string()], command);
             found.map(|found| found.title)
         };
+        // The rest of a longer word is no argument of `display inter[[face]]`.
+        for typed in [
+            "display isis peer 1",
+            "disp isis p x",
+            "di ip vpn x",
+            "dis ipv6 n x",
+        ] {
+            let found = title("huawei_vrp", typed);
+            assert_ne!(found.as_deref(), Ok("display interface"), "{typed}");
+        }
         // brief or breakout, which the index tells apart by a third letter.
         assert_eq!(title("cisco_nxos", "sh int br"), Err(NoTemplate::Unclear));
         assert_eq!(title("cisco_ios", "sh nothing"), Err(NoTemplate::None));
+    }
+
+    /// Every line of the index that is made of plain words, typed in full and
+    /// as short as it says, also with an argument: what its pattern alone
+    /// finds is found.
+    #[test]
+    fn a_command_as_the_index_has_it_keeps_its_line() {
+        let all: Vec<&Row> = SHIPPED_INDEX.iter().collect();
+        let mut asked_for = 0;
+        for row in SHIPPED_INDEX.iter() {
+            let Field::Word(platform) = &row.platform else {
+                continue;
+            };
+            let full = row.command.replace("[[", "").replace("]]", "");
+            let plain = |c: char| c.is_ascii_alphanumeric() || " -_/".contains(c);
+            if !full.chars().all(plain) {
+                continue;
+            }
+            let optional = Regex::new(r"\[\[.+?\]\]").unwrap();
+            let least = optional.replace_all(&row.command, "").into_owned();
+            for typed in [&full, &least] {
+                for command in [typed.clone(), format!("{typed} 1"), format!("{typed} x")] {
+                    let asked = Asked {
+                        host: "",
+                        platforms: std::slice::from_ref(platform),
+                        command,
+                    };
+                    let by_pattern = SHIPPED_INDEX.iter().find(|row| row.is_for(&asked, false));
+                    if by_pattern.is_none_or(|found| found.templates != row.templates) {
+                        continue;
+                    }
+                    asked_for += 1;
+                    let found = closest(first(&SHIPPED_INDEX, &asked), &all, &asked)
+                        .ok()
+                        .flatten();
+                    let found = found.map(|found| &found.templates);
+                    assert_eq!(found, Some(&row.templates), "{platform} {}", asked.command);
+                }
+            }
+        }
+        assert!(asked_for > 3000, "{asked_for}");
     }
 }

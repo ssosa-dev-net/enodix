@@ -304,7 +304,7 @@ fn a_host_without_a_table_says_why() {
             ("c".into(), "its answer was cut off".into()),
             (
                 "f".into(),
-                "nothing it was sent has a template that makes this table".into()
+                "it was sent no command that has this table".into()
             ),
         ] as [(String, String); 3]
     );

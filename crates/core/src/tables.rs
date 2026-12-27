@@ -318,7 +318,7 @@ impl TablePlan {
                 // It may be on its way there.
                 None if !self.run.hosts[*index].state.is_final() => continue,
                 None if typed.iter().any(|(_, table)| table.is_err()) => {
-                    "nothing it was sent has a template that makes this table".into()
+                    "it was sent no command that has this table".into()
                 }
                 None => "it was not sent this command".into(),
             };
