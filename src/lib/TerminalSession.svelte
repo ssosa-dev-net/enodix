@@ -1869,6 +1869,9 @@
    * own copy: what the session log recorded stays in its file.
    */
   function clearScrollback() {
+    // At the end first: else xterm.js takes the terminal for scrolled up, and
+    // it no longer follows the output.
+    xterm?.scrollToBottom();
     xterm?.clear();
   }
 
