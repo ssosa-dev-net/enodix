@@ -1,20 +1,11 @@
 <script lang="ts" module>
-  /** One of a session's actions, as its header's menu and its tab's
-   * context menu offer them (#67). */
-  export interface SessionAction {
+  import type { MenuEntry, MenuItem } from "./Menu.svelte";
+
+  /** One of a session's actions, as its header's menu, its tab's context
+   * menu and the palette offer them (#67). */
+  export interface SessionAction extends MenuItem {
     /** Its `data-session-action`. */
     id: string;
-    label: string;
-    /** The key that does the same, shown beside the label. */
-    shortcut?: string;
-    /** More about it, as the entry's tooltip. */
-    title?: string;
-    disabled?: boolean;
-    /** Set for a switch: whether it is on (the entry is then a checkbox). */
-    checked?: boolean;
-    /** Extra attributes for the entry (markers the smoke test uses). */
-    attributes?: Record<string, string>;
-    run: () => void;
   }
 
   /** A way the window offers to move a session to another window (#84,
@@ -27,152 +18,94 @@
      * reasons; null: it can. */
     refusal?: () => string | null;
   }
+
+  /** The groups of a session's menu, by name, and what is in each; the rest
+   * (the moves to other windows, say) is about the session. */
+  const GROUPS: [string, readonly string[]][] = [
+    // The tab's own, then the header's buttons that no longer fit there.
+    ["", ["rename-tab", "duplicate", "files", "snippets", "search"]],
+    [
+      "Terminal",
+      ["select-all", "clear-scrollback", "save-scrollback", "hex-view"],
+    ],
+    [
+      "Send",
+      [
+        "multi-send",
+        "end-group",
+        "send-break",
+        "send-file",
+        "receive-file",
+        "cancel-transfer",
+        "record",
+        "record-stop",
+        "record-discard",
+      ],
+    ],
+  ];
+  /** The end of the last group: what ends or replaces the session. */
+  const LAST = [
+    "reconnect",
+    "new-connection",
+    "disconnect",
+    "close-shared-jumps",
+    "close-tab",
+  ];
+
+  /** A session's actions under their groups' names. Other lists (the tabs of
+   * a pane, a pane's buttons) stay as they are. */
+  export function grouped(entries: SessionAction[]): MenuEntry[] {
+    if (!entries.some(({ id }) => id === "select-all")) return entries;
+    const known = GROUPS.flatMap(([, ids]) => ids);
+    const last = LAST.flatMap(
+      (id) => entries.find((entry) => entry.id === id) ?? [],
+    );
+    const session = entries.filter(
+      (entry) => !known.includes(entry.id) && !last.includes(entry),
+    );
+    const groups: [string, SessionAction[]][] = [
+      ...GROUPS.map(([name, ids]): [string, SessionAction[]] => [
+        name,
+        ids.flatMap((id) => entries.filter((entry) => entry.id === id)),
+      ]),
+      ["Session", [...session, ...last]],
+    ];
+    return groups.flatMap(([name, list]) =>
+      list.length === 0
+        ? []
+        : name
+          ? [{ separator: true as const, label: name }, ...list]
+          : list,
+    );
+  }
 </script>
 
 <script lang="ts">
-  import { tick } from "svelte";
-
-  /** Room below its corner (px) in which a taller menu scrolls rather
-   * than move up. */
-  const ROOM_TO_SCROLL = 160;
+  import Menu from "./Menu.svelte";
 
   interface Props {
     entries: SessionAction[];
     /** Where it opens: its top left corner, kept inside the window. */
     x: number;
     y: number;
+    /** `x` is its right edge instead. */
+    alignRight?: boolean;
     /** The control that opens it, whose own click toggles it. */
     opener?: Element | null;
     onclose: () => void;
   }
 
-  let { entries, x, y, opener = null, onclose }: Props = $props();
-
-  let menu = $state<HTMLDivElement>();
-  let left = $state(0);
-  let top = $state(0);
-  /** False until the menu is clamped inside the window: it is measured
-   * but not shown at the raw corner. */
-  let placed = $state(false);
-  /** Set when the menu scrolls within the room below its corner. */
-  let maxHeight = $state<number | null>(null);
-
-  // Inside the window, whatever the size of the menu.
-  $effect(() => {
-    left = x;
-    top = y;
-    maxHeight = null;
-    placed = false;
-    void tick()
-      .then(() => {
-        if (!menu) return;
-        const box = menu.getBoundingClientRect();
-        left = Math.max(4, Math.min(x, window.innerWidth - box.width - 4));
-        const below = window.innerHeight - y - 4;
-        if (box.height <= below) {
-          top = y;
-        } else if (below >= ROOM_TO_SCROLL) {
-          // Taller than the room below: it stays where it opens and
-          // scrolls, rather than move up over the control that opened it
-          // (and the session's header).
-          top = y;
-          maxHeight = below;
-        } else {
-          top = Math.max(4, window.innerHeight - box.height - 4);
-        }
-        placed = true;
-        return tick();
-      })
-      .then(() => {
-        menu
-          ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
-          ?.focus();
-      });
-  });
+  let { entries, x, y, alignRight, opener = null, onclose }: Props = $props();
 </script>
 
-<svelte:window
-  onpointerdown={(event) => {
-    const target = event.target as Element;
-    if (target.closest("[data-session-actions]")) return;
-    if (opener?.contains(target)) return;
-    onclose();
-  }}
-  onkeydown={(event) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      onclose();
-    }
-  }}
-  onblur={onclose}
+<Menu
+  entries={grouped(entries)}
+  {x}
+  {y}
+  {alignRight}
+  {opener}
+  {onclose}
+  label="Session"
+  marker="data-session-action"
+  attributes={{ "data-session-actions": "" }}
 />
-
-<div
-  class="menu"
-  role="menu"
-  data-session-actions
-  bind:this={menu}
-  style:left="{left}px"
-  style:top="{top}px"
-  style:max-height={maxHeight === null ? undefined : `${maxHeight}px`}
-  style:visibility={placed ? "visible" : "hidden"}
->
-  {#each entries as entry (entry.id)}
-    <button
-      role={entry.checked === undefined ? "menuitem" : "menuitemcheckbox"}
-      aria-checked={entry.checked}
-      data-session-action={entry.id}
-      disabled={entry.disabled}
-      title={entry.title}
-      {...entry.attributes}
-      onclick={() => {
-        onclose();
-        entry.run();
-      }}
-    >
-      <span>{entry.label}</span>
-      {#if entry.shortcut}<kbd>{entry.shortcut}</kbd>{/if}
-    </button>
-  {/each}
-</div>
-
-<style>
-  .menu {
-    position: fixed;
-    z-index: 25;
-    display: grid;
-    min-width: 12rem;
-    padding: var(--space-1);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-    max-height: calc(100vh - 8px);
-    overflow-y: auto;
-  }
-
-  button {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-4);
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: none;
-    text-align: left;
-    min-height: 0;
-    padding: var(--space-1-5) var(--space-2-5);
-  }
-
-  button:hover:not(:disabled),
-  button:focus-visible {
-    background: var(--selected);
-  }
-
-  kbd {
-    color: var(--muted);
-    font-family: var(--font-ui);
-    font-size: var(--text-xs);
-  }
-</style>

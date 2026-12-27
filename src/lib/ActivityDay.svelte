@@ -6,6 +6,7 @@
   // only shows it. It is fetched when the view opens, when a job starts or
   // finishes, by Refresh (steps and pastes announce nothing), on focus or
   // visibility, and when the date changes.
+  import { timeOfDay } from "./when";
   import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import IconButton from "./IconButton.svelte";
   import {
@@ -69,7 +70,7 @@
 
   function time(stamp: string) {
     const date = new Date(stamp);
-    return Number.isNaN(date.getTime()) ? stamp : date.toLocaleTimeString();
+    return Number.isNaN(date.getTime()) ? stamp : timeOfDay(date);
   }
 </script>
 
@@ -171,7 +172,7 @@
 
   .meta {
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
 

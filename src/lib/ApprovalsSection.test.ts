@@ -3,6 +3,7 @@
 // back by what identifies it, all of them only once confirmed; what went
 // wrong is said, file by file.
 
+import { dateTimeText } from "./when";
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import ApprovalsSection from "./ApprovalsSection.svelte";
@@ -79,7 +80,7 @@ test("each approval shows what it covers and when it was given", async () => {
   const platform = "[data-approval=platform]";
   expect(text(`${platform} summary`)).toContain("Platform definition mine");
   expect(text(`${platform} [data-approval-given]`)).toBe(
-    `given ${new Date(GIVEN).toLocaleString()}`,
+    `given ${dateTimeText(new Date(GIVEN))}`,
   );
   expect(text(`${platform} dl`)).toContain("ab".repeat(32));
   // Kept before dates were: said, never made up.

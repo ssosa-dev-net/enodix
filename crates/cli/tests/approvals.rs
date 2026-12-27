@@ -1,5 +1,5 @@
 //! The headless binary's `logins` and `proxy-login` commands (#387): the
-//! approvals the app gives in its card and its Credentials view, given
+//! approvals the app gives in its card and its Logins view, given
 //! from the command line. The built binary runs against a temporary
 //! workspace and data folder, the app closed; logins are read from the
 //! keychain under this test's own `enodix-test-*` prefix (removed at the

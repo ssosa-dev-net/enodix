@@ -28,6 +28,7 @@ import {
   appData,
   checkContrast,
   checkHeaderLine,
+  chooseEntry,
   closeHostEditor,
   closePreferences,
   encryptedKey,
@@ -56,7 +57,7 @@ import {
 
 const KEY_PASSPHRASE = "key phrase";
 
-/** A credential profile is created in the Credentials view and assigned to
+/** A credential profile is created in the Logins view and assigned to
  * a host, which then connects without a prompt; a profile the workspace
  * names but nobody set up is asked for, saved and used; no secret reaches
  * a file. The app runs with its in-memory credential store, so the
@@ -101,14 +102,14 @@ export async function credentialProfiles({
       .map((path) => readFileSync(path, "utf8"))
       .join("\n");
 
-  // With no profiles, the Credentials view says what one is and offers
+  // With no profiles, the Logins view says what one is and offers
   // the first, which is created there.
   await openProfiles(evaluate);
-  const empty = await until("the empty Credentials view", () =>
+  const empty = await until("the empty Logins view", () =>
     text(`${profilesDialog} [data-profiles-empty]`),
   );
   if (!/credential profile is a login/.test(empty))
-    fail(`the empty Credentials view: ${empty}`);
+    fail(`the empty Logins view: ${empty}`);
   await clickOn(`${profilesDialog} [data-profile-first]`);
   await until("the profile form", () =>
     exists(`${profilesDialog} [name=profile-name]`),
@@ -150,7 +151,7 @@ export async function credentialProfiles({
   if (await exists("[data-dialog=profiles]")) fail("a profiles dialog is left");
   await screenshot("profiles");
   await showSideView(evaluate, "hosts");
-  step("the first credential profile was created in the Credentials view");
+  step("the first credential profile was created in the Logins view");
 
   // Assigned to a host, the profile logs in without a prompt.
   await until("the host in the tree", () => exists(hostRow));
@@ -164,7 +165,7 @@ export async function credentialProfiles({
   if (
     !(
       await text(`${HOST_EDITOR} [data-setting-note=credential_profile]`)
-    ).includes("a profile in the Credentials view, or a new name")
+    ).includes("a profile in the Logins view, or a new name")
   ) {
     fail("the Credential profile setting does not say what it takes");
   }
@@ -186,7 +187,7 @@ export async function credentialProfiles({
   step("a host with a profile connected without a prompt");
 
   // A wrong password in the profile fails with what to check; corrected in
-  // the Credentials view, Enter reconnects with the corrected one (#130).
+  // the Logins view, Enter reconnects with the corrected one (#130).
   const editPassword = async (password) => {
     await openProfiles(evaluate);
     await clickOn(`${profileRow("lab-login")} [data-profile-edit]`);
@@ -217,7 +218,7 @@ export async function credentialProfiles({
   const endedBar = `${SHOWN_SESSION} [data-session-ended]`;
   await until("its advice", async () =>
     (await text(`${endedBar} [data-session-advice]`)).includes(
-      "change them in the Credentials view, then reconnect",
+      "change them in the Logins view, then reconnect",
     ),
   );
   if (!(await text(endedBar)).includes("Press Enter to reconnect.")) {
@@ -230,7 +231,7 @@ export async function credentialProfiles({
   await showSideView(evaluate, "hosts");
   await showDetails(evaluate);
   step(
-    "a profile's password corrected in the Credentials view was used by Enter's reconnect",
+    "a profile's password corrected in the Logins view was used by Enter's reconnect",
   );
 
   // A pulled change gives the host another address (#93): Enter's
@@ -351,7 +352,7 @@ export async function credentialProfiles({
   await connected();
   step("a profile that was not set up was asked for by name, saved and used");
 
-  // Profiles are edited, renamed and deleted in the Credentials view; a
+  // Profiles are edited, renamed and deleted in the Logins view; a
   // profile the workspace names that is no longer stored shows as missing.
   await sessionAction(evaluate, "disconnect");
   await openProfiles(evaluate);
@@ -405,9 +406,7 @@ export async function credentialProfiles({
       "not set up",
     ),
   );
-  step(
-    "a profile was edited, renamed and another deleted in the Credentials view",
-  );
+  step("a profile was edited, renamed and another deleted in the Logins view");
 
   // Named secrets: added, value replaced, refused twice by name, deleted;
   // the dialog shows names only, and a profile of the same name is kept
@@ -1085,7 +1084,7 @@ export async function agentAndKeyboardInteractive({
     )) !== "Unchanged"
   ) {
     fail(
-      "the passphrase was not saved in the key-asks profile, or the Credentials view did not show it",
+      "the passphrase was not saved in the key-asks profile, or the Logins view did not show it",
     );
   }
   await evaluate(`[...document.querySelectorAll("${profilesDialog} form.profile button")]
@@ -1768,7 +1767,7 @@ export async function organisationPolicy({
       evaluate,
       'nav button[data-item=folder][data-path="Lab"]',
     );
-    await mouseClick(evaluate, "[data-open-workspaces]");
+    await chooseEntry(evaluate, "[data-workspace-menu]", "workspaces");
     const folders = "[data-dialog=workspaces] [data-held=workspace_folders]";
     await until("the allowed folders in the switcher", () => exists(folders));
     if (!(await text(folders)).includes(allowed)) {

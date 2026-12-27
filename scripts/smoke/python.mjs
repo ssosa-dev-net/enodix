@@ -23,6 +23,7 @@ import {
   closeTabOf,
   expandFolder,
   fail,
+  folderAction,
   hostAction,
   mouseClick,
   mouseClickElement,
@@ -371,7 +372,7 @@ except enodix.CliFailed:
  * card names the job and the session, ticks none, and takes no answer at
  * first; ticked and allowed, the script holds it and the card lists it
  * with Take back; taken back, the script is told and can send nothing. The
- * Credentials view then lists the session and the refused send (#484).
+ * Logins view then lists the session and the refused send (#484).
  * SKIPPED without Python.
  */
 export async function scriptDrivesASession({
@@ -547,7 +548,7 @@ export async function scriptDrivesASession({
     await screenshot("script-session-asked");
     await showSideView(evaluate, "hosts");
     step(
-      "the Credentials view lists the session a script was let into, and what it was refused there, without what it sent (#484)",
+      "the Logins view lists the session a script was let into, and what it was refused there, without what it sent (#484)",
     );
   } finally {
     if (tab !== null) {
@@ -641,22 +642,12 @@ export async function enrichment({ evaluate, screenshot, step, ready }) {
     // Written on disk, so their stored logins wait for a yes (#343).
     await sendWaitingLogins(evaluate, "the Enrich hosts");
 
-    /** Fill in from the side panel's `button`; resolves at the review. */
-    const fillIn = async (row, button, hosts) => {
+    /** Fill in from the side panel (`action`: hostAction or folderAction);
+     * resolves at the review. */
+    const fillIn = async (row, action, hosts) => {
       await clickOn(row);
       await showDetails(evaluate);
-      if (button.startsWith("[data-host-")) {
-        // The host's header holds it in its Run menu.
-        await until("the side panel's Run menu", () =>
-          exists(".side [data-menu-run]"),
-        );
-        await hostAction(evaluate, button.slice(1, -1));
-      } else {
-        await until("the side panel's Fill in button", () =>
-          exists(`.side ${button}`),
-        );
-        await clickOn(`.side ${button}`);
-      }
+      await action(evaluate, "enrich");
       const plan = await until("the fill-in pre-flight", () =>
         evaluate(`(() => {
           const d = document.querySelector("${dialog}[data-step=preflight]");
@@ -721,7 +712,7 @@ export async function enrichment({ evaluate, screenshot, step, ready }) {
 
     // Without NAPALM: every host fails, saying so.
     rmSync(fakeNapalm, { recursive: true, force: true });
-    const plan = await fillIn(folderRow, "[data-folder-enrich]", [
+    const plan = await fillIn(folderRow, folderAction, [
       "Enrich/enrich-r1.yaml",
       "Enrich/enrich-r2.yaml",
     ]);
@@ -752,7 +743,7 @@ export async function enrichment({ evaluate, screenshot, step, ready }) {
     mkdirSync(fakeNapalm, { recursive: true });
     writeFileSync(join(fakeNapalm, "__init__.py"), FAKE_NAPALM);
     const before = readFileSync(r1File, "utf8");
-    await fillIn(folderRow, "[data-folder-enrich]", [
+    await fillIn(folderRow, folderAction, [
       "Enrich/enrich-r1.yaml",
       "Enrich/enrich-r2.yaml",
     ]);
@@ -816,7 +807,7 @@ export async function enrichment({ evaluate, screenshot, step, ready }) {
     await expandFolder(evaluate, folderRow);
     const hostRow = 'nav [data-host="Enrich/enrich-r1.yaml"]';
     await until("enrich-r1 in the tree", () => exists(hostRow));
-    await fillIn(hostRow, "[data-host-enrich]", ["Enrich/enrich-r1.yaml"]);
+    await fillIn(hostRow, hostAction, ["Enrich/enrich-r1.yaml"]);
     const again = (await rows())["Enrich/enrich-r1.yaml"];
     if (json(again?.changes) !== json(["vendor:replace"]))
       fail(`the second review of enrich-r1: ${json(again)}`);
@@ -913,10 +904,7 @@ export async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
 
   await clickOn("[data-open-preferences]");
   const off = await untilStatus("Python off before it is set up", "notSet");
-  if (
-    !/Python features are off/.test(off.text) ||
-    !/Preferences/.test(off.text)
-  )
+  if (!/Python features are off/.test(off.text) || !/Settings/.test(off.text))
     fail(`the message while Python is not set: ${json(off)}`);
   step("Python features are off until set up, saying how to turn them on");
 

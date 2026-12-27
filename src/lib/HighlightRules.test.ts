@@ -35,7 +35,6 @@ beforeEach(async () => {
   inventory.workspace = holding(IDLE);
   component = mount(HighlightRules, {
     target: document.body,
-    props: { onclose: () => {} },
   });
   await settle();
 });

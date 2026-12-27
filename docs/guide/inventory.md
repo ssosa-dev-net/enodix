@@ -45,7 +45,7 @@ Click the workspace name at the top of the **Hosts** view, or press **Ctrl+Shift
 - create a new empty workspace in a folder (the folder is created if it does not exist);
 - open an existing folder, such as a git clone of your team's inventory.
 
-Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Credentials** and under **Schedules**, those for highlight rules and platform definitions, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). If something you typed in one of those forms, in an import past its file, or in a job you have not started is not saved, the app asks before it switches; **Cancel** keeps it all. A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
+Two workspaces can have a host or a credential profile of the same name, for different devices. So what you had open for the workspace you leave closes when you switch: the closed tabs of a restored layout, a host's login form, the forms open in **Logins** and under **Schedules**, those for highlight rules, platform definitions and neighbours to add as hosts, the jump host picked in Quick connect, and the question whether a comment may go from a file (nothing is saved). If something you typed in one of those forms, in an import past its file, or in a job you have not started is not saved, the app asks before it switches; **Cancel** keeps it all. A notice at the bottom right says what closed. Nothing made for one workspace connects, saves or sends a login in another: if something is still open after the switch, it is refused, and the message names the workspace to open again. Live sessions are asked about, and stay open if you keep them.
 
 **Remove** takes a workspace off the list; it never deletes the folder. On a first start, with no workspace open, the same choices are on the welcome screen.
 
@@ -90,7 +90,7 @@ custom:
 | `vendor`, `model`, `serial_number` | What the device is. |
 | `platform` | The kind of device (`eos`, `srlinux`…). Jobs use it to drive the device; see [Platform definitions](#_platformsyaml). |
 | `site`, `building`, `room`, `rack`, `rack_unit` | Where it is. `rack_unit` is text, so `U12` and `12-13` both work. |
-| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon and colour; see [Roles](#_rolesyaml). |
+| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon; see [Roles](#_rolesyaml). |
 | `description` | Free text. |
 | `tags` | A list of tags. Folders can add more (see [Inheritance](#folders-and-inheritance)). |
 | `custom` | Your own fields, a mapping of names to text. |
@@ -105,10 +105,10 @@ These keys can be written in a host file or in a `_folder.yaml`, and the nearest
 | --- | --- | --- |
 | `protocol` | `ssh`, `telnet`, `raw` or `serial`: what a plain **Connect** uses. `raw` is a TCP connection that carries bytes as they are, with no negotiation and no login answers (see [Sessions](sessions.md#raw-tcp-and-line-options)); it has no default port | `ssh` |
 | `port` | 1 to 65535 | the protocol's own port |
-| `credential_profile` | The name of a profile in the **Credentials** view. Never a secret. | none: the login is asked at each connection |
+| `credential_profile` | The name of a profile in the **Logins** view. Never a secret. | none: the login is asked at each connection |
 | `jump_host` | The id of another host (see [Jump hosts](#jump-hosts)) | none: direct |
 | `proxy` | `socks5://host:port`, `http://host:port`, or `off`: the proxy this computer reaches the host (or its first jump host) through; never with a login in it (see [Proxies](sessions.md#proxies)) | none: direct |
-| `proxy_login` | The name of a secret in the **Credentials** view holding the proxy's login as `username:password`. Never the login itself | none: no login |
+| `proxy_login` | The name of a secret in the **Logins** view holding the proxy's login as `username:password`. Never the login itself | none: no login |
 | `proxy_command` | A program and its arguments that carry the first connection over their input and output, with `%h`, `%p` and `%r` for the host, port and user (`ssh -W %h:%p bastion`); never run in a shell, and only once you approve it on this computer. Not with `proxy` in the same file (see [Proxy commands](sessions.md#proxy-commands)) | none |
 | `legacy_crypto` | `true` or `false`: allow the old algorithms an old device may need (see [legacy-crypto.md](legacy-crypto.md)) | `false` |
 | `agent_forwarding` | `true` or `false`: let the device use your SSH agent (see [Agent forwarding](sessions.md#agent-forwarding)) | `false` |
@@ -283,9 +283,9 @@ The rules are short:
 
 On a host's or folder's details, each setting shows its effective value and where it came from: **default**, **set on this host**, **from Europe/Madrid** or **from the workspace root**. Inherited values are shown as a chip. Click **Override** to give the host its own value, and the small clear button next to a value to go back to the inherited one. Tags and web links show their origin in the same way.
 
-![A host's connection settings in its editor: reconnect inherited from its folder, and its port forwards](../images/host-settings.png)
+![A host's connection settings in its editor: what it inherits, its web links and its port forwards](../images/host-settings.png)
 
-To edit the settings of a whole folder, select it and use its details, or click the **Workspace settings** button at the top of the Hosts view for the top folder (the workspace root).
+To edit the settings of a whole folder, select it and use its details, or choose **Workspace settings** in the menu of the workspace's name, at the top of the Hosts view, for the top folder (the workspace root).
 
 ## Other files at the workspace root
 
@@ -303,7 +303,7 @@ enodix keeps the credential profiles of a workspace under this identifier on eac
 
 ### `_filters.yaml`
 
-Saved filters, shown as chips under the filter box. Each filter is a name and the conditions a host must all meet:
+Saved filters, shown as words under the filter box. Each filter is a name and the conditions a host must all meet:
 
 ```yaml
 Arista in Madrid:
@@ -376,7 +376,7 @@ ipv6:
   enabled: false      # turn a built-in rule off
 ```
 
-Your rules come first, then the built-in ones; where matches overlap, the earlier rule wins. You can also edit them in the app: **Preferences**, then **Rules…** beside **Highlight keywords in output**.
+Your rules come first, then the built-in ones; where matches overlap, the earlier rule wins. You can also edit them in the app: **Settings**, then **Rules…** beside **Highlight keywords in output**.
 
 ### `_platforms.yaml`
 
@@ -398,7 +398,7 @@ A `file_folder` must be a path SCP can take, even on a device that offers SFTP, 
 
 ### `_roles.yaml`
 
-<a id="roles"></a>Roles say where a device sits in the network, and give it an icon and a colour in the tree. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
+<a id="roles"></a>Roles say where a device sits in the network, and give it an icon in the tree. The app's own roles have the quiet colour of the text, so that colour is left to say something (production, a problem); a role you add to the workspace is drawn in its own colour. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
 
 ```yaml
 spine:
@@ -436,8 +436,9 @@ When you rename or move a host or a folder in the app, every `jump_host` that na
 
 `environment` marks a host as `production`, `staging` or `lab`. Setting it on a folder marks everything below.
 
-- Sessions get a coloured tab and border, red for production, so you see where you are before you type.
-- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Preferences**.
+- The **Hosts** view draws a line at the left of every host that has one: solid red for production, dashed for staging, dotted for lab. Tabs have the same line, so you can tell them apart without the colours. The word stands where the line starts: on a folder whose hosts are all of one environment, on a host outside such a folder, on the selected host, and on every host of a filtered list. A closed folder with only some of its hosts in production says **some production**.
+- A terminal has the same line at its left, and production's tabs and header are red. With several panes open, the production pane you type in has a red frame round all of it.
+- A paste with a line break into a production host, one line with its Enter included, always asks first, even if you turned those questions off in **Settings**.
 - Joining a production session to a multi-send group asks first.
 
 See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this plays out in terminals.
@@ -446,7 +447,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 **Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it: the folders go back to how they were open before you typed (the host you selected meanwhile stays in view). The tree stays quick with tens of thousands of hosts: while it is still finding the hosts for what you typed, the keys you type meanwhile are taken together.
 
-**Saved filters.** The chips under the box show the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied you can run a snippet or script, send a file or back up configs on exactly the hosts it shows, or delete the filter.
+**Saved filters.** The words under the box are the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied, **Run snippet…** and **Back up** beside it work on exactly the hosts it shows; its "…" has the other jobs and **Delete filter…**.
 
 **Search palette.** **Ctrl+K** opens the command palette to search hosts and snippets from anywhere. Matches on the name come first, then address, tags and other fields.
 
@@ -458,7 +459,7 @@ The same menu acts on the hosts themselves:
 
 - **Connect** opens each selected host in a tab of its own, as clicking **Connect** on each would. On a folder, **Connect to all hosts** does the same for every host in it and below it. More than 5 sessions ask first; production hosts among them ask once more, naming them. Nothing joins multi-send by itself.
 - **Edit setting…** writes one setting (protocol, port, credential profile, jump host, environment, legacy crypto, terminal type, logging or a serial line setting) to every selected host. A second window lists the files that will change before anything is written; hosts that already have the value are left alone. A blank value removes the setting from each host, which then inherits it again. A value no host file could hold, or a file changed outside the app since it was loaded, stops the whole edit with nothing written.
-- **Move to…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
+- **Move…** moves the hosts into a folder; the references to them (jump hosts, saved jobs) follow, as with one host. If a name is taken in that folder, nothing is moved.
 - **Delete…** asks, naming the number of hosts and listing their files, then deletes them (see [Deleting](#deleting)).
 
 If the file system refuses one host after the checks, the others are still done and the Hosts view names the host and the reason.
@@ -467,9 +468,9 @@ If the file system refuses one host after the checks, the others are still done 
 
 Everything in a host file can be changed in the app, and the app writes the YAML for you.
 
-- **New host…** and **New folder…** are in the **+** menu at the top of the view and in the tree's context menu. They create in the selected folder.
+- **New host…** and **New folder…** are in the **Add** menu at the top of the view (as **Host…** and **Folder…**) and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
-- Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
+- Right-click a host or folder for **Move…** and **Delete…**, or drag it onto another folder. **F2** renames the selected one. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
 
 ### Deleting
 
@@ -503,7 +504,7 @@ Because the files are the only source of truth, a workspace fits git well:
 - review inventory changes like code: a change to one host touches one file;
 - use branches and pull requests for bigger reorganisations.
 
-**No password is ever written to a workspace file.** A host holds the *name* of a credential profile (`credential_profile`), never the login itself; the passwords live in the **Credentials** view, on each person's computer (see [../trust.md](../trust.md)). Imports skip password columns too. Even so, keep secrets out of your own `custom` fields and web links.
+**No password is ever written to a workspace file.** A host holds the *name* of a credential profile (`credential_profile`), never the login itself; the passwords live in the **Logins** view, on each person's computer (see [../trust.md](../trust.md)). Imports skip password columns too. Even so, keep secrets out of your own `custom` fields and web links.
 
 ### Problems in files
 
@@ -525,17 +526,17 @@ The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder fi
 
 ## Import hosts
 
-Right-click a folder, or use the **+** menu, to import into it.
+Right-click a folder, or use **Add**, **Import** at the top of the view, to import into it.
 
 From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` command syncs their devices into the workspace, one way and without deleting anything (see [the headless binary](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot)).
 
 ### From a CSV file
 
-**Import from CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.
+**Add**, **Import**, **CSV…** reads a spreadsheet exported as CSV. Commas or semicolons both work, quoted values are fine, and files saved by Excel open as they are.
 
 1. Choose the file and the folder to import into, then **Next**.
 2. Map each column. enodix suggests a mapping from the header (`hostname`, `ip address`, `manufacturer`…). A column can fill a host field, a **setting**, a custom field, tags (separated by `,`, `;` or `|`), or a **Folder path** such as `Europe/Madrid`, created under the target folder. Choose ignore for what you do not need.
-3. **Preview** shows what would happen to every row: new, already in the workspace, empty or in error. Nothing is written yet.
+3. **Preview** shows what would happen to every row: new, already in the workspace, empty or in error. Nothing is written yet. A new row with the address of a host you already have under another name says so.
 4. **Import**.
 
 A host that already exists (same folder and name) is never overwritten unless you tick **Replace** for it. An address column is required, and the name defaults to the address when no name is mapped. Columns that look like passwords are never imported.
@@ -561,11 +562,11 @@ A jump host that is not found fails its row, and so does a row that names a row 
 
 **Split a port written after the address** (a checkbox on the mapping step) turns `10.0.0.1:2222` (or `[2001:db8::1]:830`) into the address and the port. With a Port column too, the two must agree. Without the box, such a row fails, as New host refuses it.
 
-A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username, made different from the others; empty means none), and the hosts get that profile name. A profile name is one name whatever its case, so two usernames cannot share one, and a name that is already a profile for another username is refused: the preview says so, and the rows of those usernames fail until you choose other names. A name that is already a profile for the same username is used as it is. enodix never imports a password: the report lists the profiles still to set up in **Credentials**, each with its username and how many hosts use it.
+A **Username** column proposes credential profiles, one per distinct username. On the preview you name the profile each username logs in with (it starts as the username, made different from the others; empty means none), and the hosts get that profile name. A profile name is one name whatever its case, so two usernames cannot share one, and a name that is already a profile for another username is refused: the preview says so, and the rows of those usernames fail until you choose other names. A name that is already a profile for the same username is used as it is. enodix never imports a password: the report lists the profiles still to set up in **Logins**, each with its username and how many hosts use it.
 
 ### From a Nornir inventory
 
-**Import from Nornir…** reads a Nornir simple inventory: a hosts file (required), and optionally a groups file and a defaults file.
+**Add**, **Import**, **Nornir inventory…** reads a Nornir simple inventory: a hosts file (required), and optionally a groups file and a defaults file.
 
 - `hostname` becomes the address, `port` the port, `platform` the platform.
 - Values a host does not set come from its groups, then from the defaults.
@@ -582,7 +583,7 @@ As with CSV, you see a preview first, and existing hosts are replaced only if yo
 
 ### From an SSH config file
 
-**Import from SSH config…** reads an OpenSSH client config, `~/.ssh/config` by default, so the hosts you reach with `ssh name` become hosts of the workspace.
+**Add**, **Import**, **SSH config…** reads an OpenSSH client config, `~/.ssh/config` by default, so the hosts you reach with `ssh name` become hosts of the workspace.
 
 ![The preview of an SSH config import: new hosts, two of them behind a jump host](../images/ssh-config-import.png)
 
@@ -600,7 +601,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From SecureCRT
 
-**Import from SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
+**Add**, **Import**, **SecureCRT…** reads SecureCRT's XML export (**Tools, Export Settings**) or its `Sessions` folder of `.ini` files, so that someone with hundreds of saved sessions does not retype them.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
 - The host name is the address and the port the port (`[SSH2] Port`, or `Port` for Telnet). The protocol is SSH2, Telnet or Serial, with its line settings (port, baud rate, data bits, parity and stop bits). SSH1 and every other protocol are listed as not supported. The flow control of a serial line is not imported: set it in the host's serial settings.
@@ -608,7 +609,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 - **Algorithms and Legacy crypto.** SecureCRT's algorithm lists are not imported, and **Legacy crypto is never turned on for you**: its default lists hold old algorithms next to modern ones, and turning it on from them would weaken every host. When a session's list holds only old algorithms, the preview says so, and you turn Legacy crypto on in that host's settings if the device needs it. Logon scripts and send strings are listed as left out and never read.
 - A firewall of the kind `Session:<path>` that names another session of the file becomes the **jump host**. Any other firewall is listed as left out.
 - The **username** of each session proposes a credential profile, one per username, as in the CSV import: you name them on the preview, and a name that is taken by another username, or is a profile for another username, is refused.
-- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Credentials**.
+- **A stored password or passphrase is never read.** Its obfuscated value is dropped as the file is read, never decoded and never written, shown or logged; the preview says, for each session that had one, that the stored login was left behind. The report lists the credential profiles to set up in **Logins**.
 
 As with the other imports, you see a preview first, and existing hosts are replaced only if you tick them.
 
@@ -616,7 +617,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From MobaXterm
 
-**Import from MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
+**Add**, **Import**, **MobaXterm…** reads a `.mxtsessions` export (**Sessions, Export**) or the `[Bookmarks]` sections of `MobaXterm.ini`.
 
 - Folders become folders, below the folder you import into. A session becomes a host named after it.
 - **SSH**, **Telnet** and **Serial** sessions are imported: host, port, username, the terminal type when there is an equivalent, and the comment as the description. A serial session gives its port (the description MobaXterm saves after it is left out) and speed; one saved with only a description, such as `(USB Serial Port)` for a device that was unplugged, names no port and is skipped, as is one whose port the app refuses; its data bits, parity, stop bits and flow control are listed as left out. Every other kind (RDP, VNC, SFTP, FTP, a shell, a browser, ...) is listed as not supported.
@@ -632,7 +633,7 @@ As with the other imports, you see a preview first, and existing hosts are repla
 
 ### From PuTTY and KiTTY
 
-**Import from PuTTY or KiTTY…** reads the saved sessions of:
+**Add**, **Import**, **PuTTY or KiTTY…** reads the saved sessions of:
 
 - a **`.reg` export** of PuTTY's `HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions` key, or of KiTTY's `HKEY_CURRENT_USER\Software\9bis.com\KiTTY\Sessions` (from `regedit`, **Export**);
 - the **registry** itself, with the **Registry** button (Windows only): PuTTY's sessions, then KiTTY's when it is not portable. Host names and usernames with letters outside English come out as written;
@@ -654,9 +655,9 @@ Every import finishes with a report of what was created, replaced, skipped and w
 
 ## Exporting hosts
 
-**Export hosts…** in the **+** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
+**Export hosts…** in the **Add** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
 
-- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so **Import from CSV…** with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
+- **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so the CSV import with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
 - **JSON** is what `enodix-cli inventory` prints for those hosts: the settings as they apply once inherited, the jump hosts in order, the folders and the problems of the workspace.
 
 The CSV holds what each host sets **itself**. A port, tag or environment a host takes from its folder is not written, so after an import the host still inherits it from whatever folder it lands in. The CSV cannot carry:

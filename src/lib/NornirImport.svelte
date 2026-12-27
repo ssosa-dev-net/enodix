@@ -176,6 +176,12 @@
   }
 </script>
 
+{#snippet dismiss()}
+  <button type="button" data-nornir="cancel" disabled={busy} onclick={onclose}
+    >Cancel</button
+  >
+{/snippet}
+
 <div class="import" data-view="nornir-import" data-step={step}>
   <div class="inner">
     <h2>Import hosts from a Nornir inventory</h2>
@@ -261,6 +267,7 @@
           imported. Connection options give the port and an SSH or Telnet transport.
         </p>
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -360,6 +367,7 @@
         </table>
       </div>
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "files")}>Back</button>
         <button
           type="button"
@@ -415,16 +423,6 @@
 
     {#if error}
       <p class="error" role="alert" data-nornir-error>{error}</p>
-    {/if}
-    {#if step !== "report"}
-      <footer>
-        <button
-          type="button"
-          data-nornir="cancel"
-          disabled={busy}
-          onclick={onclose}>Cancel</button
-        >
-      </footer>
     {/if}
   </div>
 </div>
@@ -559,8 +557,7 @@
     padding: 0 var(--space-2);
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);

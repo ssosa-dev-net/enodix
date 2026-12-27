@@ -9,6 +9,7 @@ import {
   SIDE_PANEL_WIDTH,
   SIDE_VIEW_KEPT,
   browserEnded,
+  chooseEntry,
   connectDevTools,
   evaluateIn,
   fail,
@@ -55,7 +56,10 @@ export async function restart({
   const restarted = await connectDevTools();
   const evaluateAgain = evaluateIn(restarted);
   await until("the light theme after a restart", () =>
-    evaluateAgain(`document.documentElement.dataset.theme === "light"`),
+    // The attribute is there before the page is drawn; the button is not.
+    evaluateAgain(
+      `document.documentElement.dataset.theme === "light" && !!document.querySelector("[data-open-preferences]")`,
+    ),
   );
   await openPreferences(evaluateAgain);
   const expected = {
@@ -113,10 +117,10 @@ export async function restart({
     "the smoke workspace reopened",
     async () =>
       (await evaluateAgain(
-        `document.querySelector("[data-open-workspaces]")?.textContent.trim()`,
+        `document.querySelector("[data-workspace-menu]")?.textContent.trim()`,
       )) === "smoke-workspace",
   );
-  await mouseClick(evaluateAgain, "[data-open-workspaces]");
+  await chooseEntry(evaluateAgain, "[data-workspace-menu]", "workspaces");
   const listed = await until("the switcher after a restart", () =>
     evaluateAgain(`(() => {
       const rows = [...document.querySelectorAll("[data-workspace]")];

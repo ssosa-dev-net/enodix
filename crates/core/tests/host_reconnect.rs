@@ -176,7 +176,7 @@ async fn a_password_corrected_in_the_profile_is_used_by_the_reconnect() {
     let (id, mut events) = lab.open(&manager, "r1.yaml", PROFILE);
     assert_eq!(failed(&mut events).await, OpenError::AuthenticationFailed);
 
-    // The user corrects it in the Credentials view, then presses Enter.
+    // The user corrects it in the Logins view, then presses Enter.
     lab.profile("lab", PASSWORD);
     let (session, mut events) = lab.reconnect(&manager, id);
 
@@ -406,7 +406,7 @@ async fn a_host_whose_profile_went_asks_for_the_login() {
     connected(&mut events).await;
     exit(&manager, id, &mut events).await;
 
-    // The profile is removed from the Credentials view: not set up now.
+    // The profile is removed from the Logins view: not set up now.
     lab.profiles().delete("lab").unwrap();
     let Reconnection::Again(session) = lab.reconnection(&manager, id).unwrap() else {
         panic!("the host is in the open workspace");
@@ -416,7 +416,7 @@ async fn a_host_whose_profile_went_asks_for_the_login() {
         session.note.as_deref(),
         Some(
             "The credential profile lab is not set up on this computer: type the username and \
-             password asked for, or set the profile up in the Credentials view."
+             password asked for, or set the profile up in the Logins view."
         )
     );
 

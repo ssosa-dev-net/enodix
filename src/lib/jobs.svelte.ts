@@ -8,7 +8,8 @@
 // broadcasts its events numbered (`job-event`). A window reads the record
 // when it starts (`startLiveJobs`), so a reloaded page or a detached
 // window opened late shows what already happened, then applies only the
-// events numbered after what it read.
+// events numbered after what it read. A job that the app started by itself
+// is forgotten as it ends (`job-forgotten`): no tab closes on it.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -161,8 +162,13 @@ export function apply(job: LiveJob, event: JobEvent) {
   }
 }
 
+/** The jobs that the shell forgot by itself: a record read before that may
+ * be answered after it. */
+const forgotten = new Set<number>();
+
 /** Takes in a job's record, unless the one held is as new. */
 function adopt(record: LiveJob) {
+  if (forgotten.has(record.id)) return;
   const index = liveJobs.jobs.findIndex((job) => job.id === record.id);
   if (index < 0) {
     liveJobs.jobs.push(record);
@@ -185,6 +191,13 @@ function receive({ id, number, event }: JobBroadcast) {
   }
   job.events = number;
   apply(job, event);
+}
+
+/** Lets go of a job that the shell forgot. Its run is on disk. */
+function forget(id: number) {
+  forgotten.add(id);
+  liveJobs.jobs = liveJobs.jobs.filter((job) => job.id !== id);
+  liveJobs.revision += 1;
 }
 
 async function reload() {
@@ -244,6 +257,7 @@ export function startLiveJobs(): Promise<void> {
     let loaded = false;
     const early: JobBroadcast[] = [];
     await listen<LiveJob>("job-started", (event) => adopt(event.payload));
+    await listen<number>("job-forgotten", (event) => forget(event.payload));
     // A backup on login, from any window's terminal (#78; not awaited:
     // the live jobs are read meanwhile).
     void listen("config-saved", () => noteBackup());

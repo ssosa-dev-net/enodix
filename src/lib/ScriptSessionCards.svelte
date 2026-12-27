@@ -178,7 +178,7 @@
   }
 
   .badge {
-    color: var(--env-production);
+    color: var(--env-production-text);
     font-size: var(--text-xs);
   }
 

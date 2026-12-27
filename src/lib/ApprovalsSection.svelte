@@ -3,6 +3,7 @@
   // (#211), whichever file it is in: what each covers and when it was
   // given, taking one back, and taking all back once confirmed. The core
   // writes out the hidden characters of what a workspace wrote.
+  import { dateTimeText } from "./when";
   import {
     approvalChanges,
     approvalsChanged,
@@ -61,7 +62,7 @@
     const date = new Date(given);
     return Number.isNaN(date.getTime())
       ? "date not recorded"
-      : `given ${date.toLocaleString()}`;
+      : `given ${dateTimeText(date)}`;
   }
 
   async function take(approval: KeptApproval) {
@@ -90,7 +91,7 @@
       message:
         `${count === 1 ? "The 1 approval" : `All ${count} approvals`} kept on this computer, for every workspace. ` +
         "Whatever needs one asks again, and is refused where nobody can answer (a scheduled job, a script). " +
-        "Sessions already open keep their forwards, the forwarded agent, their proxy command, anti-idle text and log folder until they end.",
+        "Sessions already open keep their forwards, the forwarded agent, X11 forwarding, their proxy command, anti-idle text and log folder until they end.",
       fields: [],
       confirm: "Take all back",
       danger: true,
@@ -119,19 +120,19 @@
 />
 
 <section class="approvals" data-approvals={list ? count : undefined}>
-  <h3>Approvals on this computer</h3>
   <p class="hint">
     What you allowed for good when the app asked. Take one back and it asks
     again from the next connection, job or backup on. What is already running
     keeps it until it ends: an open session goes on with its forwards, the
-    forwarded agent, its proxy command, its anti-idle text and the log folder it
-    writes to (Stop in the session's Forwarding list closes a forward sooner).
-    Old logs stop being deleted at once, and Send break asks again at once.
+    forwarded agent, X11 forwarding, its proxy command, its anti-idle text and
+    the log folder it writes to (Stop in the session's Forwarding list closes a
+    forward sooner, Stop beside X11 its windows). Old logs stop being deleted at
+    once, and Send break asks again at once.
   </p>
   <p class="hint">
     Not in this list: your own forwards (in the host's settings), trusted host
     keys and certificates, the folders a workspace may use stored logins from,
-    and the secrets marked as proxy logins (in Credentials).
+    and the secrets marked as proxy logins (in Logins).
   </p>
 
   {#each list?.unreadable ?? [] as bad (bad.file)}
@@ -227,16 +228,7 @@
   .approvals {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
-  }
-
-  h3 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
   }
 
   p {

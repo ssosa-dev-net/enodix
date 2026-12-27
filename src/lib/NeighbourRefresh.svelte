@@ -22,8 +22,8 @@
   }
 </script>
 
-<section class="refresh" data-neighbour-refresh={current}>
-  <h3>Neighbour list</h3>
+<section class="refresh" data-setting data-neighbour-refresh={current}>
+  <h4>Neighbour list</h4>
   <div class="row">
     <label for="preference-neighbour-refresh">Refresh by itself</label>
     <select
@@ -52,12 +52,10 @@
   .refresh {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
   }
 
-  h3 {
+  h4 {
     margin: 0;
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);

@@ -82,6 +82,7 @@
     position: absolute;
     inset: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     place-items: center;
     padding: var(--space-4);
     background: var(--backdrop);
@@ -111,7 +112,7 @@
   }
 
   .warning {
-    color: var(--env-production);
+    color: var(--env-production-text);
     font-weight: var(--weight-semibold);
   }
 
@@ -125,6 +126,7 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--space-2);
   }

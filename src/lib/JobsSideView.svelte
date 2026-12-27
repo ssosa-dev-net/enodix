@@ -1,10 +1,15 @@
 <script lang="ts">
+  import { dateTimeText } from "./when";
   import IconButton from "./IconButton.svelte";
   // The Jobs side view (#69): the jobs running here at the top with their
   // progress, the workspace's saved jobs, its schedules on this computer
   // (#329), then every kept run, newest first. A run opens in a tab (its job's own tab if that is still open);
   // a running one can be cancelled from here.
+  import Plus from "@lucide/svelte/icons/plus";
   import Square from "@lucide/svelte/icons/square";
+  import FolderSelect from "./FolderSelect.svelte";
+  import MenuButton from "./MenuButton.svelte";
+  import { newJobEntries } from "./itemMenus";
   import ActivityDay from "./ActivityDay.svelte";
   import SavedJobsPanel from "./SavedJobsPanel.svelte";
   import SchedulesPanel from "./SchedulesPanel.svelte";
@@ -21,6 +26,10 @@
   import { openRunTab } from "./views";
 
   const workspace = $derived(inventory.workspace);
+
+  /** The folder a new job runs on ("" = the whole workspace). */
+  let folder = $state("");
+  const target = $derived({ kind: "folder" as const, path: folder });
 
   let list = $state<RunList | null>(null);
   /** Runs the shell says are still running (by id). */
@@ -121,7 +130,7 @@
 
   function when(stamp: string) {
     const date = new Date(stamp);
-    return Number.isNaN(date.getTime()) ? stamp : date.toLocaleString();
+    return Number.isNaN(date.getTime()) ? stamp : dateTimeText(date);
   }
 
   function cancel(id: string) {
@@ -171,53 +180,71 @@
       Jobs run on the hosts of a workspace: open or create one to see its saved
       jobs and runs here.
     </p>
+    <ActivityDay />
   {:else}
-    {#if runningRuns.length > 0}
-      <section class="group" data-runs-running={runningRuns.length}>
-        <h3>Running</h3>
-        <ul>
-          {#each runningRuns as entry (entry.id)}
-            {@render row(entry)}
-          {/each}
-        </ul>
+    <div class="new">
+      <FolderSelect
+        tree={workspace.tree}
+        name="new-job-folder"
+        label="Folder the new job runs on"
+        bind:value={folder}
+      />
+      <MenuButton
+        label="New job"
+        icon={Plus}
+        variant="primary"
+        marker="data-new-job"
+        data-new-job-menu
+        entries={newJobEntries(target, jobTargetLabel(target))}
+      />
+    </div>
+
+    <div class="lists">
+      {#if runningRuns.length > 0}
+        <section class="group" data-runs-running={runningRuns.length}>
+          <h3>Running</h3>
+          <ul>
+            {#each runningRuns as entry (entry.id)}
+              {@render row(entry)}
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
+      <SavedJobsPanel />
+
+      <SchedulesPanel runs={list?.runs ?? []} />
+
+      <section class="group past" data-runs>
+        <h3>Past runs</h3>
+        {#if list === null}
+          <p class="hint">Loading…</p>
+        {:else if list.runs.length === 0 && list.damaged.length === 0}
+          <p class="hint" data-runs-empty>
+            No job has run in this workspace yet. Start one above, or from the
+            menu of a host, a folder or a selection in Hosts. Its results stay
+            here.
+          </p>
+        {:else}
+          <ul aria-label="Runs, newest first">
+            {#each pastRuns as entry (entry.id)}
+              {@render row(entry)}
+            {/each}
+            {#each list.damaged as entry (entry.id)}
+              <li class="damaged" data-run-damaged={entry.id}>
+                <span class="title">{entry.id}</span>
+                <span class="meta">Cannot be read: {entry.reason}</span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if error}
+          <p class="error" role="alert" data-runs-error>{error}</p>
+        {/if}
       </section>
-    {/if}
-
-    <SavedJobsPanel />
-
-    <SchedulesPanel runs={list?.runs ?? []} />
-
-    <section class="group past" data-runs>
-      <h3>Past runs</h3>
-      {#if list === null}
-        <p class="hint">Loading…</p>
-      {:else if list.runs.length === 0 && list.damaged.length === 0}
-        <p class="hint" data-runs-empty>
-          No job has run in this workspace yet. Run a snippet, a script or a
-          backup on a folder, a saved filter or a host from its menu in Hosts;
-          every run is kept here until you delete it, or for the days set in
-          Preferences.
-        </p>
-      {:else}
-        <ul aria-label="Runs, newest first">
-          {#each pastRuns as entry (entry.id)}
-            {@render row(entry)}
-          {/each}
-          {#each list.damaged as entry (entry.id)}
-            <li class="damaged" data-run-damaged={entry.id}>
-              <span class="title">{entry.id}</span>
-              <span class="meta">Cannot be read: {entry.reason}</span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#if error}
-        <p class="error" role="alert" data-runs-error>{error}</p>
-      {/if}
-    </section>
+      <ActivityDay />
+    </div>
   {/if}
-
-  <ActivityDay />
 </div>
 
 <style>
@@ -240,6 +267,13 @@
     font-weight: var(--weight-semibold);
   }
 
+  .new {
+    display: flex;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
+    border-bottom: 1px solid var(--border);
+  }
+
   h3 {
     margin: 0;
     padding: var(--space-1-5) var(--space-3) var(--space-0-5);
@@ -254,8 +288,23 @@
     min-height: 0;
   }
 
-  .past {
+  /* The lists keep a height one can read in: a low window scrolls them
+     together, rather than cutting each to a line or two. */
+  .lists {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+  }
+
+  .lists > :global(*) {
+    flex: none;
+  }
+
+  .lists > .past {
     flex: 1 1 auto;
+    min-height: 9rem;
     border-top: 1px solid var(--border);
   }
 
@@ -311,7 +360,7 @@
 
   .meta {
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-variant-numeric: tabular-nums;
   }
 

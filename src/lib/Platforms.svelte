@@ -22,12 +22,6 @@
     type SavedPlatform,
   } from "./workspace";
 
-  interface Props {
-    /** Closes the tab. */
-    onclose: () => void;
-  }
-
-  let { onclose }: Props = $props();
   /** The workspace it was opened in (#518). */
   const workspace = workspaceHere();
 
@@ -644,7 +638,6 @@
       </ul>
       <div class="actions">
         <button data-platform-action="new" onclick={add}>New platform…</button>
-        <button data-platform-action="close" onclick={onclose}>Close</button>
       </div>
     {/if}
   </section>

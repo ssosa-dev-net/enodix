@@ -1,4 +1,3 @@
-# Changes to the repository's automation (workflows) need the owner's
-# approval. Enforced only once "Require review from Code Owners" is on in the
-# main branch ruleset.
-/.github/ @ssosa-dev-net
+# Nothing goes into `main` from anyone else without the owner's approval: the
+# ruleset "main" has "Require review from Code Owners" on.
+* @ssosa-dev-net

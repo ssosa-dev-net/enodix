@@ -39,6 +39,8 @@
     type PaneHandlers,
     type TabInfo,
   } from "./lib/PaneView.svelte";
+  import { sessionPaletteActions } from "./lib/paletteActions";
+  import { connectedTo } from "./lib/recentHosts";
   import SessionMenu, {
     type SessionAction,
     type SessionMove,
@@ -87,6 +89,7 @@
     onWorkspaceChanged,
     type Environment,
     type Host,
+    type PasteSafety,
   } from "./lib/workspace";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { belongsElsewhere, type WorkspaceRoot } from "./lib/madeFor";
@@ -100,7 +103,7 @@
   } from "./lib/inventory.svelte";
   import {
     fontStack,
-    isDark,
+    showTheme,
     loadPreferences,
     preferences,
     zoomFont,
@@ -221,6 +224,8 @@
   let closingFiles = $state<{ tab: TabId } | null>(null);
   /** Whether the palette is open (#88). */
   let palette = $state(false);
+  /** What the palette opens with: ">" for the snippets. */
+  let paletteQuery = $state("");
   /** Tabs opened here whose record was fetched from the app (#88). */
   const recordsFetched = new Set<TabId>();
   /** A paste to the multi-send group waiting for the user's yes (#87). */
@@ -247,7 +252,7 @@
   trackSessionWindows();
 
   $effect(() => {
-    document.documentElement.dataset.theme = isDark() ? "dark" : "light";
+    showTheme();
     document.documentElement.style.setProperty(
       "--font-mono",
       fontStack(preferences.current.fontFamily),
@@ -300,6 +305,7 @@
       const place = at && dropPlace(at, null);
       adopt(taken.layout);
       requestKeys(mark);
+      void followHosts();
       // Dragged here (#209): to the pane and place it was dropped at.
       if (place)
         await edit({ kind: "placeArrived", tab, ...place }, undefined, false);
@@ -334,6 +340,7 @@
       if (closed) await receiveClosed(closed);
       adopt(shown);
       if (closed) openRestored(closed.released, closed.together);
+      void followHosts();
     },
     (reason) => (error = String(reason)),
   );
@@ -370,6 +377,26 @@
     for (const { tab, saved, production } of tabs) {
       const session = closedSession({ saved, workspace, production });
       if (session) sessions[tab] = session;
+    }
+  }
+
+  /** Reads the workspace the app has open, if a session here is to a host of
+   * it: its host's environment then follows what the workspace says
+   * (`safetyOf`), as in the main window. */
+  async function followHosts() {
+    const hosts = Object.values(sessions).filter(
+      ({ record }) =>
+        record.host !== null && record.workspace !== inventory.workspace?.root,
+    );
+    if (hosts.length === 0) return;
+    try {
+      const open = await currentWorkspace();
+      if (open && hosts.some(({ record }) => record.workspace === open.root)) {
+        setWorkspace(open);
+        refreshClosed();
+      }
+    } catch {
+      // Marked as when they opened.
     }
   }
 
@@ -610,7 +637,14 @@
 
   const statusSession = $derived.by(() => {
     const size = activeTab === null ? undefined : sizes[activeTab];
-    return size && activeName ? { name: activeName, ...size } : null;
+    return activeTab !== null && size && activeName
+      ? {
+          name: activeName,
+          connected: states[activeTab] === "connected",
+          member: inGroup(activeTab),
+          ...size,
+        }
+      : null;
   });
 
   function tabState(tab: TabId): TabInfo["state"] {
@@ -856,7 +890,7 @@
     try {
       // What applies to its pastes, as any window pasting to it sees it.
       const safety =
-        id === null ? sessions[tab].record.safety : await sessionSafety(id);
+        id === null ? safetyOf(sessions[tab].record) : await sessionSafety(id);
       production = await joinConfirmations([{ tab, safety }]);
     } catch {
       return;
@@ -1073,7 +1107,9 @@
     closingWindow = {
       live: live.map((tab) => sessions[tab]?.record.name ?? "A session"),
       production: live.some(
-        (tab) => sessions[tab]?.record.safety.environment === "production",
+        (tab) =>
+          sessions[tab] !== undefined &&
+          safetyOf(sessions[tab].record).environment === "production",
       ),
       transfers,
       edits,
@@ -1150,7 +1186,7 @@
 
   /** Opens the palette with the workspace open now (read afresh: this
    * window is not told when the main window switches workspace). */
-  async function openPalette() {
+  async function openPalette(query = "") {
     try {
       const open = await currentWorkspace();
       if (open === null || open.root !== inventory.workspace?.root)
@@ -1161,6 +1197,7 @@
       error = `Cannot read the workspace: ${reason}`;
       return;
     }
+    paletteQuery = query;
     palette = true;
   }
 
@@ -1207,6 +1244,7 @@
       role: hostRole(host.id),
       insecure: null,
     };
+    connectedTo(workspace, host.id);
     askForKeys(mark);
     await edit(
       {
@@ -1235,6 +1273,17 @@
     void sessionRecord(id).then((record) => {
       if (record && sessions[tab]) sessions[tab].record = record;
     });
+  }
+
+  /** What applies to a session's pastes and colours: its host's, as the
+   * workspace now sets them (a host can become production while this window
+   * is open), else as they were when it opened. */
+  function safetyOf(record: SessionRecord): PasteSafety {
+    const live =
+      record.host !== null && record.workspace === inventory.workspace?.root
+        ? hostSafety(record.host)
+        : null;
+    return live ?? record.safety ?? NO_SAFETY;
   }
 
   /** The moves offered for `tab`'s session. */
@@ -1305,7 +1354,7 @@
         name: layout?.labels?.[tab] ?? session.record.name,
         title: session.record.title,
         role: session.record.role,
-        environment: session.record.safety.environment,
+        environment: safetyOf(session.record).environment,
         state: tabState(tab),
         member: inGroup(tab),
       };
@@ -1462,7 +1511,7 @@
             <ClosedTab
               name={record.name}
               address={record.address}
-              environment={record.safety.environment}
+              environment={safetyOf(record).environment}
               production={session.restored.production}
               {focused}
               onconnect={(production) =>
@@ -1471,6 +1520,10 @@
           {:else}
             <TerminalSession
               bind:this={terminals[tab]}
+              onsnippets={() => {
+                void edit({ kind: "activate", tab }, undefined, false);
+                void openPalette(">");
+              }}
               source={session.source}
               {tab}
               groupSize={inGroup(tab) ? layout.groupSize : null}
@@ -1483,7 +1536,7 @@
               jumpHost={record.jumpHost}
               workspace={record.workspace}
               role={record.role}
-              safety={record.safety ?? NO_SAFETY}
+              safety={safetyOf(record)}
               name={record.name}
               {shown}
               {focused}
@@ -1542,6 +1595,7 @@
             <SnippetVariables
               {snippet}
               target={group ? groupName() : record.name}
+              environment={safetyOf(record).environment}
               {names}
               onsend={(answers) => {
                 const send = { snippet, tab, group, workspace };
@@ -1666,7 +1720,7 @@
           <ConfirmClose
             name={sessions[tab].record.name}
             state={state === "disconnected" ? "connected" : state}
-            environment={sessions[tab].record.safety.environment}
+            environment={safetyOf(sessions[tab].record).environment}
             onclose={confirmClose}
             oncancel={() => {
               closing = null;
@@ -1718,13 +1772,19 @@
 
 {#if palette}
   <CommandPalette
+    initial={paletteQuery}
     onconnect={(host) => void connectHost(host)}
     onsnippet={(name) => {
       if (activeTab !== null)
         void sendSnippet(workspaceHere(), activeTab, name);
     }}
     target={snippetTarget}
-    actions={[]}
+    actions={activeTab !== null && sessions[activeTab]
+      ? sessionPaletteActions(
+          terminals[activeTab]?.actions(true) ?? [],
+          sessions[activeTab].record.name,
+        )
+      : []}
     reveals={false}
     onclose={() => {
       palette = false;

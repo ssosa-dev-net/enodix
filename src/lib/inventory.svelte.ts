@@ -379,7 +379,7 @@ function askAboutFileJob(
       : "Let this job write files on this computer?",
     message:
       `The saved job ${visible(question.job)} is part of the workspace, which others may have written. ` +
-      "This is what it does. Your yes covers exactly this, on this computer, also for a schedule and the command line; it is kept in Preferences, under Approvals.",
+      "This is what it does. Your yes covers exactly this, on this computer, also for a schedule and the command line; it is kept in Settings, under Approvals.",
     list: [
       `${sends ? "Reads the file" : "Writes into the folder"} ${visible(question.local)}`,
       sends
@@ -1562,6 +1562,29 @@ function reportFailures(what: string, hosts: api.HostFailure[]) {
   inventory.editError =
     `${what} for ${hosts.length} of the hosts: ` +
     hosts.map((each) => `${each.host} (${each.reason})`).join("; ");
+}
+
+/** `connectHosts` with what connects a host in a tab: `false` from it says
+ * that the host waits for a login. */
+export function connectEach(
+  selection: api.HostSelection,
+  connect: (
+    host: api.Host,
+    protocol: undefined,
+    together: number,
+  ) => Promise<boolean | void> | boolean | void,
+) {
+  // From when the first opens: the questions before it take their time.
+  let together: number | undefined;
+  return connectHosts(selection, async (id) => {
+    const tree = inventory.workspace?.tree;
+    const host = tree ? api.findHost(tree, id) : null;
+    if (!host) return "gone";
+    together ??= Date.now();
+    return (await connect(host, undefined, together)) === false
+      ? "needs-login"
+      : "opened";
+  });
 }
 
 /**

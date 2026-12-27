@@ -4,6 +4,7 @@
 // arrive on a Channel; each call adding transfers gives another for their
 // states. The shell closes them with `files_close_host` or with the window.
 
+import { dateTimeText } from "./when";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { AddressChange } from "./credentials";
 import type { TypedLogin } from "./tabLogin";
@@ -450,9 +451,9 @@ export function sizeTexts(a: number, b: number): [string, string] {
   return [`${a.toLocaleString("en-US")} B`, `${b.toLocaleString("en-US")} B`];
 }
 
-/** A modification time in the computer's own format. */
+/** A modification time, in this computer's time. */
 export function timeText(seconds: number | null): string {
-  return seconds === null ? "" : new Date(seconds * 1000).toLocaleString();
+  return seconds === null ? "" : dateTimeText(new Date(seconds * 1000));
 }
 
 export type Direction = "upload" | "download";

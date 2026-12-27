@@ -1,6 +1,6 @@
 New
 
-- Preferences lists every approval kept on this computer, for every
+- Settings list every approval kept on this computer, for every
   workspace: platform definitions, backups on login, proxy commands,
   forwarded agents, port forwards, anti-idle texts, CA files, log folders
   and retentions that delete. Each says what it covers and when you gave it

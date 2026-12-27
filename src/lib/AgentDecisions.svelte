@@ -3,7 +3,8 @@
   // (#95): each handed its program a key that answers it with no question,
   // in its workspace, until taken back, the app closes, or its time is up.
   // **Take back** makes that key worth nothing: the program is asked again.
-  // In the Credentials view.
+  // In the Logins view.
+  import { timeOfDay } from "./when";
   import { onMount } from "svelte";
   import {
     agentDecisions,
@@ -17,10 +18,7 @@
 
   /** When the yes stops holding, as the user's clock says. */
   function until(decision: AgentDecision): string {
-    return new Date(decision.untilMs).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    return timeOfDay(new Date(decision.untilMs)).slice(0, 5);
   }
 
   function reload() {
@@ -116,7 +114,7 @@
 
   small {
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
   }
 
   button {

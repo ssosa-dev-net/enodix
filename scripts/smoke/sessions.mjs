@@ -254,6 +254,13 @@ export async function quickConnections({
       "Press Enter to reconnect",
     ),
   );
+  if (
+    !(await evaluate(
+      `!!document.querySelector("${SHOWN_SESSION} [data-session-reconnect]")`,
+    ))
+  ) {
+    fail("a closed session has no Reconnect button");
+  }
   if (!(await screen()).includes("line 3")) {
     fail("the scrollback is gone after the connection dropped");
   }
@@ -277,12 +284,17 @@ export async function quickConnections({
     "[data-session-protocol=ssh]",
     "[data-session-menu]",
   ]);
+  // One click each for what is used most (#705); in a pane as narrow as this
+  // one the snippets are in the menu. A quick session has no host whose files
+  // could be shown.
+  const headerButtons = await evaluate(
+    `[...document.querySelectorAll(${JSON.stringify(`${SHOWN_SESSION} .session header button`)})].map((button) => Object.keys(button.dataset)[0])`,
+  );
   if (
-    (await evaluate(
-      `document.querySelectorAll(${JSON.stringify(`${SHOWN_SESSION} .session header button`)}).length`,
-    )) !== 1
+    JSON.stringify(headerButtons) !==
+    JSON.stringify(["headerSearch", "sessionMenu"])
   ) {
-    fail("the session header has buttons besides its menu");
+    fail(`the session header's buttons are ${JSON.stringify(headerButtons)}`);
   }
   await mouseClick(evaluate, `${SHOWN_SESSION} [data-session-menu]`);
   await until("the header's menu", () => menuEntries(evaluate));
@@ -290,25 +302,33 @@ export async function quickConnections({
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
-      // A quick session can be saved as a host (#132).
-      "save-as-host",
       "duplicate",
-      "open-in-window",
+      // The header's button that has no room in a pane as narrow as this.
+      "snippets",
       "select-all",
       "clear-scrollback",
       "save-scrollback",
       "hex-view",
-      // Record the typed lines as a snippet's steps (#162).
-      "record",
-      "disconnect",
       "multi-send",
       // Files to and from the device (#135, #136).
       "send-file",
       "receive-file",
+      // Record the typed lines as a snippet's steps (#162).
+      "record",
+      // A quick session can be saved as a host (#132).
+      "save-as-host",
+      "open-in-window",
+      "disconnect",
     ])
   ) {
     fail(`the header's menu offers ${JSON.stringify(headerEntries)}`);
   }
+  // Under their groups' names (#705).
+  const groups = await evaluate(
+    `[...document.querySelectorAll("[data-session-actions] [role=separator]")].map((line) => line.getAttribute("aria-label"))`,
+  );
+  if (JSON.stringify(groups) !== '["Terminal","Send","Session"]')
+    fail(`the header's menu has the groups ${JSON.stringify(groups)}`);
   for (const type of ["keyDown", "keyUp"]) {
     await devtools.send("Input.dispatchKeyEvent", {
       type,
@@ -357,7 +377,7 @@ export async function quickConnections({
       `document.querySelectorAll("[role=tab]")[${index}]`,
       `tab ${index}`,
     );
-  // From the tab's context menu: the header's actions, Rename tab (#106), then Close tab.
+  // From the tab's context menu: Rename tab (#106), the header's actions, then Close tab.
   await mouseClick(evaluate, "[role=tab][aria-selected=true]", {
     button: "right",
   });
@@ -365,7 +385,7 @@ export async function quickConnections({
   const tabEntries = await menuEntries(evaluate);
   if (
     JSON.stringify(tabEntries) !==
-    JSON.stringify([...headerEntries, "rename-tab", "close-tab"])
+    JSON.stringify(["rename-tab", ...headerEntries, "close-tab"])
   ) {
     fail(`the tab's context menu offers ${JSON.stringify(tabEntries)}`);
   }
@@ -639,7 +659,7 @@ export async function hostSession({
     fail("the host editor's protocol setting does not offer raw TCP");
   }
   await closeHostEditor(evaluate);
-  if (!(await hostActionOffered(evaluate, "data-open-logs"))) {
+  if (!(await hostActionOffered(evaluate, "session-logs"))) {
     fail("the side panel has no action to open the host's log folder");
   }
   step("sessions were logged as plain text by workspace, path, host and time");
@@ -824,7 +844,9 @@ export async function hostSession({
     orange,
   );
   if (
-    !(await text(`${SHOWN_SESSION} .session header`)).includes("Lab router")
+    (await evaluate(
+      `document.querySelector(${JSON.stringify(`${SHOWN_SESSION} [data-session-role]`)})?.title`,
+    )) !== "Lab router"
   ) {
     fail("the session header does not name the host's role");
   }

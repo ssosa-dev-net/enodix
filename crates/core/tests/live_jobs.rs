@@ -257,6 +257,25 @@ fn forgetting_finished_jobs_keeps_running_ones_and_the_one_asked_for() {
 }
 
 #[test]
+fn one_finished_job_is_forgotten_by_its_id_and_a_running_one_stays() {
+    let mut jobs = LiveJobs::default();
+    started(&mut jobs, 1, "run-a");
+    started(&mut jobs, 2, "run-b");
+    let ended = JobEvent::Finished(JobReport {
+        hosts: Vec::new(),
+        file: None,
+        logins: Vec::new(),
+    });
+    assert!(!jobs.forget(1), "it runs");
+    jobs.record(1, &ended);
+    jobs.record(2, &ended);
+    assert!(jobs.forget(1));
+    assert!(!jobs.forget(1));
+    let runs: Vec<_> = jobs.jobs().iter().map(|job| job.run.as_str()).collect();
+    assert_eq!(runs, ["run-b"]);
+}
+
+#[test]
 fn the_record_serialises_as_the_interface_reads_it() {
     let mut jobs = LiveJobs::default();
     started(&mut jobs, 7, "run-a");

@@ -13,17 +13,16 @@ There is one multi-send group for the whole app. Add a terminal to it:
 
 - in the session menu, **Join the multi-send group**, or press
   Ctrl+Shift+M with the terminal active;
-- with the group button in a pane's tab bar (**Add this pane's tabs to the
-  multi-send group**, or in the pane's "…" menu **Add this pane's tabs to
-  multi-send**), which adds every session tab of the pane at once.
+- with **Add this pane's tabs to multi-send** in a pane's "…" menu, which
+  adds every session tab of the pane at once.
 
 A local shell never joins: the session menu does not offer it, and adding a
 pane's tabs leaves it out.
 
-A member shows **MULTI** on its tab, a dashed outline around the tab, a line
+A member shows **Multi** on its tab, a dashed outline around the tab, a line
 under its header and a **Multi-send** marker with the size of the group. Its
-terminal has a dashed frame in the multi-send colour, inside the solid edge
-a production host has, so a production member shows both. While a member is
+terminal has a dashed frame in the multi-send colour. A production member
+always has the red frame round its pane as well, with the dashed one inside. While a member is
 connecting or disconnected the marker says **not receiving**.
 
 The status line at the foot of every window says **Multi-send: n sessions, m
@@ -55,7 +54,7 @@ Pastes and snippets are planned once for the whole group:
 - a paste with a line break anywhere asks once, over the pane you pasted
   in, with two or more members, so `reload` and its Enter never reaches
   twelve unmarked switches unasked (turn that off with **Ask before pasting
-  more than one line** in Preferences). With a production member it always
+  more than one line** in Settings). With a production member it always
   asks. The card lists the members, the text, the number of lines and any
   member's line delay; **Paste** sends it to all of them, **Cancel** to none.
   Control characters ask too and are shown as marks, as for one session;
@@ -162,4 +161,4 @@ its card is open.
   command for longer than that, a member that connected meanwhile gets the
   rest. The tab you type in can itself be the one that waits: its keys reach
   its device from the next line.
-- View tabs (Jobs, Files, Preferences and the like) never join.
+- View tabs (Jobs, Files, Settings and the like) never join.

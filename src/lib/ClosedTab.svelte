@@ -53,7 +53,7 @@
 
 <div class="closed" data-closed-tab data-environment={environment ?? undefined}>
   <div class="bar">
-    <span class="dot" aria-hidden="true"></span>
+    <span class="state-mark disconnected" aria-hidden="true"></span>
     <span class="name">{name}</span>
     {#if address}<span class="address">{address}</span>{/if}
     {#if production}<span class="production">Production</span>{/if}
@@ -98,13 +98,6 @@
     background: var(--surface);
     border-bottom: 1px solid var(--border);
     font-size: var(--text-sm);
-  }
-
-  .dot {
-    width: 0.5rem;
-    height: 0.5rem;
-    border-radius: 50%;
-    background: var(--state-disconnected);
   }
 
   .name {

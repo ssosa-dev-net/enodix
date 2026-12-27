@@ -737,7 +737,7 @@ pub(crate) fn plan_profiles<'a>(
     }
 }
 
-/// A credential profile name as the Credentials view takes one: not blank,
+/// A credential profile name as the Logins view takes one: not blank,
 /// no control characters, at most [`crate::credentials::MAX_PROFILE_NAME`]
 /// characters.
 pub(crate) fn check_profile_name(name: &str) -> Result<(), String> {

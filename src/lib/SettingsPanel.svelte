@@ -276,7 +276,7 @@
       effective: (e) => e.credential_profile,
       unset: "none",
       note:
-        "The login to use: the name of a profile in the Credentials view, or " +
+        "The login to use: the name of a profile in the Logins view, or " +
         "a new name, set up the first time you connect. Without one, the " +
         "login is asked at each connection.",
     },
@@ -339,7 +339,7 @@
       effective: (e) => e.proxy_login,
       unset: "none",
       note:
-        "The name of a secret in the Credentials view holding the proxy's " +
+        "The name of a secret in the Logins view holding the proxy's " +
         "login as username:password; the login itself is never written in " +
         "the workspace. Both SOCKS5 and HTTP proxies are sent it " +
         "unencrypted: anyone on the network between this computer and the " +
@@ -1845,7 +1845,7 @@
   }
 
   .origin {
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     color: var(--muted);
     overflow-wrap: anywhere;
   }
@@ -1856,7 +1856,7 @@
     margin: var(--space-0-5) 0 0;
     padding: var(--space-1) var(--space-1-5);
     border-left: 2px solid var(--border-strong);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     line-height: 1.5;
     color: var(--muted);
   }

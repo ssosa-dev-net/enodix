@@ -1246,28 +1246,28 @@ export async function safetyInSessionWindows({
     there(`!!document.querySelector(".slot[data-active] .terminal")`),
   );
 
-  // Its production marks: the red edge, PROD on its tab, the badge.
+  // Its production marks: the solid line on its tab and terminal, the badge.
   const marks = await there(`(() => {
     const tab = document.querySelector("[data-window-bar] [role=tab]");
     const session = document.querySelector("${shown} .session");
-    const style = getComputedStyle(session);
+    const line = session.querySelector("[data-session-line=production]");
     return {
       tab: tab?.dataset.environment,
       label: !!tab?.querySelector("[data-tab-production]"),
       badge: session.querySelector("[data-environment-badge]")?.dataset.environmentBadge,
-      border: style.borderTopWidth,
-      borderColor: style.borderTopColor,
+      line: line && getComputedStyle(line).width,
+      lineColor: line && getComputedStyle(line).backgroundColor,
     };
   })()`);
   if (
     marks.tab !== "production" ||
     !marks.label ||
     marks.badge !== "production" ||
-    marks.border !== "3px" ||
-    !/^rgb\((229, 72, 77|110, 15, 15)\)$/.test(marks.borderColor)
+    marks.line !== "3px" ||
+    !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.lineColor)
   )
     fail(`prod-r1 lost its production marks in its window: ${json(marks)}`);
-  step(`prod-r1 kept its red edge, PROD mark and badge in ${label}`);
+  step(`prod-r1 kept its red line and badge in ${label}`);
 
   const screenThere = () => screenOf(there, shown);
   const ranThere = async (marker) =>
@@ -1763,7 +1763,6 @@ export async function sessionWindows({ evaluate, devtools, screenshot, step }) {
     "[data-side-view]",
     "[data-welcome]",
     "[data-new-tab]",
-    "[data-join-pane]",
   ]) {
     if (await window.evaluate(`!!document.querySelector(${json(selector)})`))
       fail(`the session window shows ${selector}`);
@@ -2129,7 +2128,7 @@ export async function sessionWindows({ evaluate, devtools, screenshot, step }) {
     const refused = await until("the menu's Open in window", () =>
       evaluate(`(() => {
         const entry = document.querySelector("[data-session-actions] [data-session-action=open-in-window]");
-        return entry && { disabled: entry.disabled, title: entry.title };
+        return entry && { disabled: entry.ariaDisabled === "true", title: entry.title };
       })()`),
     );
     await clickOn(menu);
@@ -2745,7 +2744,7 @@ export async function severalInAWindow({
       const entry = await until("the menu", () =>
         window.evaluate(`(() => {
           const entry = document.querySelector("[data-session-actions] [data-session-action=dock-all]");
-          return entry ? { title: entry.title, disabled: entry.disabled } : document.querySelector("[data-session-actions]") && "none";
+          return entry ? { title: entry.title, disabled: entry.ariaDisabled === "true" } : document.querySelector("[data-session-actions]") && "none";
         })()`),
       );
       fail(`${error.message}: ${json(entry)}`);

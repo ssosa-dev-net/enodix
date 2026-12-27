@@ -159,7 +159,7 @@ fn a_subfolder_of_another_repository_is_refused_until_it_is_allowed() {
 
     let reason = failed(back_up_r1(&store));
     assert!(reason.contains("inside another git repository"), "{reason}");
-    assert!(reason.contains("Preferences"), "{reason}");
+    assert!(reason.contains("Settings"), "{reason}");
     assert!(!folder.join("Site").exists(), "nothing is written there");
     assert!(!repo.join(".git/enodix-workspace").exists());
     assert_eq!(commits(&repo), 1);
@@ -1061,7 +1061,7 @@ fn two_workspaces_never_write_into_one_repository() {
     committed(store.commit_run("acme", &hosts, "Config backup"));
     let reason = failed(store.commit_run("other", &hosts, "Config backup"));
     assert!(reason.contains("another workspace"), "{reason}");
-    assert!(reason.contains("Preferences"), "{reason}");
+    assert!(reason.contains("Settings"), "{reason}");
     assert_eq!(file(&repo), "hostname acme\n");
     assert_eq!(commits(&repo), 1);
     // What says whose it is does not show up in the user's repository.

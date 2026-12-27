@@ -3,8 +3,10 @@
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
   import KeyRound from "@lucide/svelte/icons/key-round";
+  import { tick } from "svelte";
   import GroupStatus from "./GroupStatus.svelte";
   import ServerStatusItem from "./ServerStatusItem.svelte";
+  import { groupView } from "./groupState.svelte";
   import { followFtp, ftp, ftpListening, stopFtp } from "./ftp.svelte";
   import { followSftp, sftp, stopSftp } from "./sftp.svelte";
   import { followTftp, listening, stopTftp, tftp } from "./tftp.svelte";
@@ -20,8 +22,16 @@
   interface Props {
     /** The vault's state; null until known. */
     vault: VaultStatus | null;
-    /** The active session's name and terminal size; null: none shown. */
-    session: { name: string; cols: number; rows: number } | null;
+    /** The active session's name and terminal size, whether what is typed
+     * goes out (it is connected), and whether to the whole multi-send
+     * group; null: none shown. */
+    session: {
+      name: string;
+      cols: number;
+      rows: number;
+      connected: boolean;
+      member: boolean;
+    } | null;
     /** This window's layout, for the multi-send group (#117): the item
      * shows while the group has members, in every window. */
     layout?: { groupSize: number; groupRevision: number } | null;
@@ -59,12 +69,46 @@
   };
 
   const VAULT_TITLE: Record<VaultStatus, string> = {
-    off: "The vault is off (Preferences turns it on)",
+    off: "The vault is off (Settings turns it on)",
     locked: "The vault is locked",
     unlocked: "Credentials are kept in the vault, unlocked",
     missing:
       "The vault was on, but its file is gone: saved logins wait until it is back or the vault is turned off",
   };
+
+  /** Where what is typed goes, in words. */
+  const typing = $derived.by(() => {
+    if (!session?.connected || !inTerminal) return null;
+    if (!session.member || (layout?.groupSize ?? 1) < 2)
+      return `Typing goes to ${session.name}`;
+    const { overview } = groupView;
+    // Every member counts, connected or not: whether one is connected can
+    // change without the overview being read again, and production must not
+    // be left out.
+    const sessions = `Typing goes to ${layout?.groupSize} sessions`;
+    if (!overview) return `${sessions}, production not known yet`;
+    return overview.production > 0
+      ? `${sessions}, ${overview.production} production`
+      : sessions;
+  });
+
+  /** Whether a terminal has the keyboard: with the cursor in a field or a
+   * list, nothing typed goes to a session. */
+  let inTerminal = $state(false);
+  $effect(() => {
+    const look = () => {
+      inTerminal = !!document.activeElement?.closest(".xterm");
+    };
+    // The focus is nowhere between leaving one element and reaching another.
+    const later = () => void tick().then(look);
+    look();
+    window.addEventListener("focusin", look);
+    window.addEventListener("focusout", later);
+    return () => {
+      window.removeEventListener("focusin", look);
+      window.removeEventListener("focusout", later);
+    };
+  });
 
   $effect(() => void followSharedJumps());
 </script>
@@ -148,7 +192,9 @@
   />
   <span class="spacer"></span>
   {#if session}
-    <span class="item name" data-status-session>{session.name}</span>
+    <span class="item name" data-status-session={session.name}
+      >{typing ?? session.name}</span
+    >
     <span
       class="item"
       data-status-size
@@ -172,7 +218,7 @@
     background: var(--surface);
     border-top: 1px solid var(--border);
     color: var(--muted);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     white-space: nowrap;
   }
 
@@ -199,7 +245,7 @@
   .action {
     height: 18px;
     padding: 0 var(--space-2);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
   }
 
   .name {

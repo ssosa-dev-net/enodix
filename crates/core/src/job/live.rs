@@ -189,6 +189,14 @@ impl LiveJobs {
         self.jobs.iter().find(|job| job.id == id)
     }
 
+    /// Forgets the job `id` if it has finished (its run stays on disk);
+    /// whether it did.
+    pub fn forget(&mut self, id: u64) -> bool {
+        let before = self.jobs.len();
+        self.jobs.retain(|job| job.id != id || !job.finished);
+        self.jobs.len() < before
+    }
+
     /// Forgets the finished jobs, except the one keeping the run `keep`
     /// (their runs stay on disk).
     pub fn forget_finished(&mut self, keep: Option<&str>) {

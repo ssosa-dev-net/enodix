@@ -63,7 +63,7 @@
     <button
       type="button"
       data-undecided="later"
-      title="It is in Preferences, Security until you choose"
+      title="It is in Settings, Vault until you choose"
       onmousedown={(event) => event.preventDefault()}
       onclick={onlater}>Later</button
     >

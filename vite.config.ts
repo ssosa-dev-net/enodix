@@ -20,8 +20,8 @@ export default defineConfig(({ mode }) => ({
     include: ["src/**/*.test.ts"],
     setupFiles: ["src/test/setup.ts"],
     // The components' own styles, so that a test can read where one is
-    // placed (`BottomNotices.test.ts`); jsdom still does no layout.
-    css: { include: [/\.svelte/] },
+    // placed (`BottomNotices.test.ts`), and the themes' colours; jsdom still does no layout.
+    css: { include: [/\.svelte/, /themes\.css/] },
   },
   // Svelte's browser build in the tests too, as in the app.
   resolve: mode === "test" ? { conditions: ["browser"] } : undefined,

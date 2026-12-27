@@ -58,7 +58,7 @@ team's secret manager (1Password, Bitwarden, HashiCorp Vault or `pass`) is
 read there: by the running app, which shows who is asked, otherwise by
 `enodix-cli` itself, which runs the manager's own command line client and
 says so on stderr (`enodix-cli: asking 1Password for the password of the
-profile lab`). The client is the one set in the app's preferences, else the
+profile lab`). The client is the one set in the app's settings, else the
 one on the `PATH`. One run asks once for each secret, whatever number of
 hosts use it, and forgets it when it ends. A manager that gives nothing
 (it is locked, you are not signed in) is the reason that host is refused or
@@ -117,7 +117,7 @@ that the app refuses is not made by `enodix-cli` either. The output holds a pass
 read it from a pipe, and do not write it to a file.
 
 `run` and `backup` log in to a jump host once for all the hosts of the run,
-unless Preferences says never to share. Nothing is shared between two runs, or
+unless Settings says never to share. Nothing is shared between two runs, or
 with the app.
 
 ## Keep the inventory in step with NetBox or Nautobot
@@ -127,7 +127,7 @@ Nautobot) and writes them as host files of a workspace. It goes one way,
 from the system into the workspace, and it never deletes anything. It is not
 part of the app's window: run it by hand or from a scheduler.
 
-First keep the API token as a named secret of the workspace (**Credentials**,
+First keep the API token as a named secret of the workspace (**Logins**,
 Secrets), say `netbox-token`. The token is never an argument, a variable or a
 file, and never printed. Then look before you write:
 
@@ -280,7 +280,7 @@ enodix-cli run C:\Work\inventory "Madrid versions" --host Europe/Madrid/core-r1.
   every host of the workspace without one.
 - Both keep the run with the app's runs (the **Jobs** view lists it) and
   the configurations in the app's config history (and its git store, if
-  you set one in Preferences), as if you had run them from the app. The
+  you set one in Settings), as if you had run them from the app. The
   workspace must have been opened in the app once, which gives it the id
   runs and backups are kept by; nothing is written into the workspace.
 
@@ -459,11 +459,11 @@ job without `--scheduled` (or from the app) and a host accepts the password.
 
 Like a job in the app, `run` and `backup` write a line to the record of the
 session logs for the start, for each host's result and for the end, and to the
-syslog server and the copy that Preferences name
+syslog server and the copy that Settings name
 ([Job runs, pastes and approvals in the record](sessions.md#job-runs-pastes-and-approvals-in-the-record)).
 At its end the command waits for that, up to 5 seconds for the record and up to
 10 more for the server and the copy; Ctrl+C ends the wait. What is not done by
-then is said on stderr and does not change the status. The record is in the log folder Preferences
+then is said on stderr and does not change the status. The record is in the log folder Settings
 name, in the one the workspace suggests if you approved it, or in the app's own.
 
 If the app's **Delete job runs after** is set, `run` and `backup` also delete
@@ -590,7 +590,7 @@ command line it does not understand.
 
 Some approvals keep a stored login from going where a workspace edit sends
 it. The app gives them in its card of the logins that wait for a yes and in
-its Credentials view. On a computer that runs only `enodix-cli` or the
+its Logins view. On a computer that runs only `enodix-cli` or the
 Python package (an automation host with no desktop), these commands give
 the same approvals:
 
@@ -725,7 +725,7 @@ enodix-cli logs check --copy /mnt/copies/NOC-PC7-1a2b3c4d
 ```
 
 Without a folder it takes the one your organisation set
-([its policy](policy.md#session-logs)), the one in Preferences, or the app's own;
+([its policy](policy.md#session-logs)), the one in Settings, or the app's own;
 a folder a workspace suggests has to be named. It only reads, and needs no
 running app.
 It prints a line for each log that is `missing`, `changed`, `added` or

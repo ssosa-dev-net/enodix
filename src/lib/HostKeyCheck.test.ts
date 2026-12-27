@@ -4,7 +4,10 @@
 
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { pastCardHold } from "../test/shell";
+import { fakeShell, pastCardHold, settle } from "../test/shell";
+import { rootAt, workspaceView } from "../test/workspace";
+import { inventory } from "./inventory.svelte";
+import type { WorkspaceRoot } from "./madeFor";
 import HostKeyCheck from "./HostKeyCheck.svelte";
 import type { HostKeyQuestion } from "./session";
 
@@ -326,3 +329,46 @@ test("Enter held down from the card before never takes Trust once (#350)", async
   expect(enter({}).defaultPrevented).toBe(false);
   expect(pressed).toHaveBeenCalledOnce();
 });
+
+// Trust is decided by this card: it names a host only where the address can
+// be no other device.
+test.each<[string, Partial<HostKeyQuestion>, WorkspaceRoot | null, string]>([
+  ["its own host", {}, rootAt("/ws"), "sw1 (10.0.0.7:22)"],
+  ["another port", { port: 2202 }, rootAt("/ws"), "10.0.0.7:2202"],
+  ["another workspace's session", {}, rootAt("/other"), "10.0.0.7:22"],
+  ["a quick connection", {}, null, "10.0.0.7:22"],
+  [
+    "an address of two hosts",
+    { host: "10.0.0.8" },
+    rootAt("/ws"),
+    "10.0.0.8:22",
+  ],
+])(
+  "the card names the host of %s, or the address",
+  async (_, asked, workspace, named) => {
+    const shell = fakeShell();
+    shell.answer("settings_resolve", () => ({
+      port: { value: 22, origin: "default" },
+    }));
+    inventory.workspace = workspaceView("/ws", [
+      { id: "a.yaml", name: "sw1", address: "10.0.0.7" },
+      { id: "b.yaml", name: "sw2", address: "10.0.0.8" },
+      { id: "c.yaml", name: "sw3", address: "10.0.0.8" },
+    ]);
+    shown = mount(HostKeyCheck, {
+      target,
+      props: {
+        question: { ...question, ...asked },
+        ready: true,
+        workspace,
+        ondecide: () => {},
+      },
+    });
+    flushSync();
+    await settle();
+    expect(target.querySelector("h2")?.textContent?.trim()).toBe(
+      `First connection to ${named}`,
+    );
+    inventory.workspace = null;
+  },
+);

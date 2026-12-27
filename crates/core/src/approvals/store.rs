@@ -1,6 +1,6 @@
 //! How a file of approvals is read and written (#211): `approvals.json`,
-//! `agent_forwarding.json` and `remote_forwards.json`, each a JSON object
-//! of lists of what the user approved.
+//! `agent_forwarding.json`, `x11_forwarding.json` and `remote_forwards.json`,
+//! each a JSON object of lists of what the user approved.
 //!
 //! - A change is made on the file as it is, not on what this version
 //!   understands of it: an entry that is not changed is written back as it

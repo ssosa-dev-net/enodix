@@ -326,7 +326,7 @@
   <header>
     <h2>Port forwards of {name}</h2>
     {#if production}
-      <span class="production" data-forwards-production>PROD</span>
+      <span class="production" data-forwards-production>Production</span>
     {/if}
     <span class="status" role="status" data-forwards-status>
       {#if phase.kind === "connecting" && listening > 0}
@@ -376,7 +376,7 @@
         onclick={() => openView("host", host)}>Edit host</Button
       >
       <Button data-forwards-action="look-again" onclick={() => void start()}
-        >Look again</Button
+        >Refresh</Button
       >
     </div>
   {:else if phase.kind === "lost"}
@@ -495,6 +495,7 @@
     {#key hostKey.key}
       <HostKeyCheck
         question={hostKey.question}
+        {workspace}
         ready={connection !== null}
         ondecide={decideKey}
       />
@@ -550,7 +551,7 @@
   .production {
     padding: 0 var(--space-1);
     border-radius: var(--radius-sm);
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     font-weight: var(--weight-bold);
     color: var(--on-env-production);
     background: var(--env-production);

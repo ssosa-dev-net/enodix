@@ -4,7 +4,6 @@
   import Plus from "@lucide/svelte/icons/plus";
   import Rows2 from "@lucide/svelte/icons/rows-2";
   import SquareX from "@lucide/svelte/icons/square-x";
-  import UsersRound from "@lucide/svelte/icons/users-round";
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
   import type {
@@ -87,6 +86,7 @@
   import { tick, untrack } from "svelte";
   import PaneView from "./PaneView.svelte";
   import { edgePane, panesOf } from "./layout";
+  import { preferences } from "./preferences.svelte";
   import SplitDivider from "./SplitDivider.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import { VIEWS } from "./views";
@@ -189,10 +189,11 @@
     );
   }
 
-  // In the bar with the window's buttons, the pane's tools give way first;
-  // once they no longer fit, they fold into a "…" button whose menu holds
-  // them and the new-tab button (#100: clipped, they could not be clicked
-  // at all; the "…" alone left no room for the window's buttons).
+  // The "…" holds what is not done every day (adding the pane's tabs to the
+  // multi-send group, #705), and the pane's tools by name. In a narrow bar the
+  // tools give way first; once they no longer fit, they fold into it, with
+  // the new-tab button (#100: clipped, they could not be clicked at all; the
+  // "…" alone left no room for the window's buttons).
   let bar = $state<HTMLElement>();
   let tools = $state<HTMLElement>();
   let spacer = $state<HTMLElement>();
@@ -212,16 +213,28 @@
       return;
     }
     const gap = parseFloat(getComputedStyle(bar).columnGap) || 0;
-    // Unfolded, the new-tab button comes back too (as wide as the "…").
+    // Unfolded, the new-tab button comes back too (as wide as the "…",
+    // which stays while the pane's tabs can join the multi-send group).
     const button = (more?.offsetWidth ?? 0) + gap;
-    const needed = natural + (connects ? button : 0);
+    const stays = node.kind === "pane" && joinable(node.tabs);
+    const needed = natural + (connects ? button : 0) + (stays ? button : 0);
     // The spacer keeps its least width (room to drag the window, #120).
     const kept = parseFloat(getComputedStyle(spacer).minWidth) || 0;
-    if (needed <= spacer.clientWidth - kept + button) folded = false;
+    // Tabs that scroll give up what they have over their least width.
+    const tabs = bar.querySelector<HTMLElement>(".tabs");
+    const given =
+      tabs && !bar.closest(".pane.corner")
+        ? Math.max(
+            0,
+            tabs.clientWidth -
+              (parseFloat(getComputedStyle(tabs).minWidth) || 0),
+          )
+        : 0;
+    if (needed <= spacer.clientWidth - kept + button + given) folded = false;
   }
 
   $effect(() => {
-    if (node.kind !== "pane" || !(top && right) || !bar) {
+    if (node.kind !== "pane" || !bar) {
       folded = false;
       return;
     }
@@ -438,9 +451,12 @@
   </div>
 {:else}
   {@const pane = node}
+  {@const info = pane.active === null ? null : handlers.tab(pane.active)}
   <div
     class="pane"
+    class:several
     class:active={pane.id === activePane}
+    class:resting={several && pane.id !== activePane}
     class:corner={top && right}
     style:flex-grow={grow}
     data-pane={pane.id}
@@ -488,14 +504,21 @@
               title={info.view
                 ? info.title
                 : `${info.title} (${STATE_TEXT[info.state]}${info.environment ? `, ${ENVIRONMENT_NAMES[info.environment]}` : ""}${info.member ? ", in the multi-send group" : ""})`}
-              style:--role-color={info.role?.color}
               {@attach (element) => {
-                // The shown tab stays in sight when the tabs overflow.
-                if (pane.active === tab)
+                // The shown tab stays in sight when the tabs overflow, and
+                // as the pane gets narrower.
+                if (pane.active !== tab) return;
+                const show = () =>
                   element.scrollIntoView({
                     block: "nearest",
                     inline: "nearest",
                   });
+                show();
+                const strip = element.parentElement;
+                if (!strip) return;
+                const sizes = new ResizeObserver(show);
+                sizes.observe(strip);
+                return () => sizes.disconnect();
               }}
               onpointerdown={(event) => onpointerdown(event, tab)}
               {onpointermove}
@@ -538,7 +561,7 @@
                   ><Icon size={14} aria-hidden="true" /></span
                 >
               {:else}
-                <span class="state {info.state}" aria-hidden="true"></span>
+                <span class="state-mark {info.state}" aria-hidden="true"></span>
               {/if}
               {#if info.role}
                 <span class="role"><RoleIcon role={info.role} /></span>
@@ -594,12 +617,17 @@
                 >
               {/if}
               {#if info.member}
-                <span class="member" data-tab-multi-send>MULTI</span>
-              {/if}
-              {#if info.environment === "production"}
-                <span class="production" data-tab-production>PROD</span>
+                <span class="member" data-tab-multi-send>Multi</span>
               {/if}
               {#if info.environment}
+                <span
+                  class="env-line {info.environment}"
+                  class:over={!info.view && info.state === "disconnected"}
+                  data-tab-production={info.environment === "production"
+                    ? ""
+                    : undefined}
+                  aria-hidden="true"
+                ></span>
                 <span class="visually-hidden"
                   >{ENVIRONMENT_NAMES[info.environment]}</span
                 >
@@ -649,18 +677,6 @@
       <!-- Next to the window's buttons, these give way first in a narrow
            pane, then fold into the "…" button (#100). -->
       <div class="tools" class:folded bind:this={tools} inert={folded}>
-        {#if joinable(pane.tabs)}
-          <button
-            class="icon"
-            data-join-pane
-            aria-label="Add this pane's tabs to the multi-send group"
-            title="Add this pane's tabs to the multi-send group"
-            onclick={() => handlers.joinPane(pane.id)}
-            onmousedown={keepKeys}
-          >
-            <UsersRound size={15} aria-hidden="true" />
-          </button>
-        {/if}
         <button
           class="icon"
           data-split="right"
@@ -694,13 +710,14 @@
           </button>
         {/if}
       </div>
-      {#if folded}
+      {#if folded || joinable(pane.tabs)}
         <button
           class="icon"
           bind:this={more}
-          data-pane-tools-more
+          data-pane-menu
+          data-pane-tools-more={folded ? "" : undefined}
           aria-label="Pane actions"
-          title="Pane actions: split, close pane"
+          title="Pane actions: multi-send, split, close pane"
           aria-haspopup="menu"
           aria-expanded={toolsMenu !== null}
           onclick={openToolsMenu}
@@ -709,7 +726,7 @@
           <Ellipsis size={16} aria-hidden="true" />
         </button>
       {/if}
-      {#if toolsMenu && folded}
+      {#if toolsMenu}
         <SessionMenu
           entries={toolEntries(pane.id, pane.tabs)}
           x={toolsMenu.x}
@@ -740,6 +757,29 @@
         </div>
       {/if}
     </div>
+    <!-- Drawn over the pane, tab and all: it never changes the terminal's
+         size. One pane alone gets it while a question about production is
+         open (the style below). -->
+    {#if info?.environment === "production"}
+      <div
+        class="frame"
+        class:on={info.member ||
+          preferences.current.alwaysFrameProduction ||
+          (several && pane.id === activePane)}
+        class:alone={!several}
+        class:ended={info.state === "disconnected"}
+        data-production-frame={pane.id}
+        aria-hidden="true"
+      ></div>
+    {:else if several && pane.id === activePane}
+      <!-- The keys go here: the same frame, without production's colour. -->
+      <div
+        class="frame on calm"
+        class:lined={!!info?.environment}
+        data-active-frame={pane.id}
+        aria-hidden="true"
+      ></div>
+    {/if}
   </div>
 {/if}
 
@@ -779,7 +819,47 @@
     flex-direction: column;
   }
 
+  /* Production has the keys, and there is another pane to mistake it for. */
+  .frame {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: none;
+    pointer-events: none;
+    border: var(--env-line-width) solid var(--env-production);
+  }
+
+  .frame.calm {
+    border-color: var(--border-strong);
+  }
+
+  /* Its environment's line is that side of the frame. */
+  .frame.calm.lined {
+    border-left-color: transparent;
+  }
+
+  .frame.on,
+  :global(
+      :has(
+        > .slot:not([hidden])
+          :is(
+            [data-paste-confirm="production"],
+            [data-steps-confirm="production"],
+            [data-variables-for="production"]
+          )
+      )
+    )
+    > .pane
+    > .frame.alone {
+    display: block;
+  }
+
+  .frame.ended {
+    border-color: var(--state-disconnected);
+  }
+
   .pane {
+    position: relative;
     flex: 1 1 0;
     min-width: 0;
     min-height: 0;
@@ -812,62 +892,66 @@
     margin-left: var(--space-1-5);
   }
 
+  /* A narrow pane's tools give way first (clipped), so that the shown tab
+     and the window's buttons stay in sight. */
   .tools {
     display: flex;
     align-items: center;
     gap: var(--space-0-5);
-    flex: none;
-  }
-
-  /* In the bar with the window's buttons, a narrow pane's tools give way
-     first (clipped), so that the shown tab and the window's buttons stay
-     in sight; other bars are as they were. */
-  .bar.framed .tools {
     flex: 0 100 auto;
     min-width: 0;
     overflow: hidden;
   }
 
   /* Folded into the "…" button: no room taken, still measured. */
-  .bar.framed .tools.folded {
+  .tools.folded {
     flex: 0 0 0;
     visibility: hidden;
   }
 
-  .bar.framed .tabs:has([data-tab]) {
-    min-width: 3.5rem;
-  }
-
   .tabs {
     display: flex;
-    align-items: center;
-    gap: var(--space-0-5);
-    padding: var(--space-1) 0;
+    align-items: stretch;
+    align-self: stretch;
     min-width: 0;
     flex: 0 1 auto;
     overflow-x: auto;
     scrollbar-width: none;
   }
 
-  .pane.active .bar {
-    border-bottom-color: var(--accent);
+  .tabs:has([data-tab]) {
+    min-width: 3.5rem;
+  }
+
+  /* Away from the window's buttons there is more room: many tabs scroll
+     first, and the tools fold only once the pane itself is narrow. */
+  .pane:not(.corner) .tools:not(.folded) {
+    flex-shrink: 1;
+  }
+
+  .pane:not(.corner) .tabs {
+    flex-shrink: 100000;
+  }
+
+  .pane:not(.corner) .tabs:has([data-tab]) {
+    min-width: 6rem;
+  }
+
+  .pane:not(.corner) .tabs:has([data-tab] ~ [data-tab]) {
+    min-width: 12rem;
   }
 
   .tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
     flex: 0 0 auto;
     max-width: 14rem;
-    min-height: 28px;
-    padding: var(--space-0-5) var(--space-1) var(--space-0-5) var(--space-2-5);
+    padding: 0 var(--space-1-5) 0 var(--space-3);
     font-size: var(--text-sm);
     color: var(--muted);
     background: transparent;
-    border-radius: var(--radius-md);
-    box-shadow:
-      inset 0 2px var(--role-color, transparent),
-      inset 0 -3px var(--env-color, transparent);
     cursor: pointer;
     user-select: none;
     touch-action: none;
@@ -919,35 +1003,18 @@
     background: var(--surface-raised);
   }
 
-  .tab[data-environment="lab"] {
-    --env-color: var(--env-lab);
-  }
-
-  .tab[data-environment="staging"] {
-    --env-color: var(--env-staging);
-  }
-
-  /* Production cannot be mistaken for anything else: a red tab. */
+  /* Production cannot be mistaken for anything else: a red ground, shown
+     or not, beside its solid line. */
   .tab[data-environment="production"] {
-    --env-color: var(--env-production);
-    color: var(--text);
-    background: var(--env-production-bg);
+    background: color-mix(
+      in srgb,
+      var(--env-production-bg) 50%,
+      var(--surface)
+    );
   }
 
   .tab[data-environment="production"][aria-selected="true"] {
-    outline: 1px solid var(--env-production);
-    outline-offset: -1px;
-  }
-
-  .production {
-    flex: 0 0 auto;
-    padding: 0 var(--space-1-5);
-    border-radius: var(--radius-sm);
-    color: var(--on-env-production);
-    background: var(--env-production);
-    font-size: var(--text-2xs);
-    font-weight: var(--weight-bold);
-    letter-spacing: 0.06em;
+    background: var(--env-production-bg);
   }
 
   .member {
@@ -957,9 +1024,28 @@
     border-radius: var(--radius-sm);
     color: var(--multi-send-text);
     background: var(--multi-send-bg);
-    font-size: var(--text-2xs);
-    font-weight: var(--weight-bold);
-    letter-spacing: 0.06em;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+  }
+
+  /* The pane that has the keys, among several: a bar over its shown tab,
+     and the other panes' tabs all quiet. */
+  .pane.several.active .tab[aria-selected="true"]::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    /* A border, which stays in the system's contrast themes. */
+    border-top: var(--env-line-width) solid var(--accent);
+    pointer-events: none;
+  }
+
+  /* Under the red frame, not covered by it: several panes can be framed. */
+  .pane.several.active:has(> .frame.on) .tab[aria-selected="true"]::before {
+    top: var(--env-line-width);
+  }
+
+  .pane.resting .tab[aria-selected="true"] {
+    color: var(--muted);
   }
 
   .tab[data-multi-send] {
@@ -991,30 +1077,6 @@
 
   .role {
     display: inline-flex;
-    color: var(--role-color);
-  }
-
-  /* The session state: hollow while connecting, filled once connected,
-     darker once closed (lightness differs, not only hue). */
-  .state {
-    flex: 0 0 auto;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--state-connecting);
-  }
-
-  .state.connecting {
-    background: transparent;
-    border: 1.5px solid var(--state-connecting);
-  }
-
-  .state.connected {
-    background: var(--state-connected);
-  }
-
-  .state.disconnected {
-    background: var(--state-disconnected);
   }
 
   .close {
@@ -1030,7 +1092,7 @@
 
   .close:hover:not(:disabled) {
     color: var(--text);
-    background: var(--border-strong);
+    background: var(--selected);
   }
 
   .icon {

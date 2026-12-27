@@ -196,10 +196,11 @@
 
 <section
   class="security"
+  data-setting
   data-vault-status={status}
   data-vault-keychain={keychain}
 >
-  <h3>Security</h3>
+  <h4>Vault</h4>
   {#if status === "off" && !keychain}
     <p data-vault-no-keychain>
       This system has no keychain the app can use, so credential profiles and
@@ -488,8 +489,6 @@
   .security {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
   }
 
@@ -510,7 +509,7 @@
     gap: var(--space-2);
   }
 
-  h3 {
+  h4 {
     margin: 0;
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);

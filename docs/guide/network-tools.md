@@ -7,7 +7,7 @@ install or a website, and none runs until you start it.
 ## Open them
 
 - **For a host**: right-click it in the tree and choose **Ping** or
-  **Traceroute**, or use **Open** in its details sheet. The palette (Ctrl+K)
+  **Traceroute**, or use the "…" of its details sheet. The palette (Ctrl+K)
   has both for the selected host.
 - **For anything else**: the palette's **Ping an address**, **Traceroute to an
   address**, **Subnet calculator** and **MAC vendor lookup**.

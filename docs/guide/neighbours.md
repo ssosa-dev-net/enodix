@@ -12,7 +12,7 @@ A search is a [job](jobs.md), so it works the same way: pick the hosts, read
 the pre-flight list, confirm any production hosts, start.
 
 - Right-click a folder, a host or several selected hosts in the Hosts view, or
-  open the details sheet, and choose **Find neighbours…**.
+  open the details sheet, and choose **More jobs**, **Find neighbours…**.
 - Or press **Ctrl+K**, choose **Neighbours**, pick a folder and press **Find
   neighbours…**.
 
@@ -89,7 +89,7 @@ text that looks like another.
 
 ## Refresh by itself
 
-Off unless you turn it on: **Preferences** (**Ctrl+,**), **Neighbour list**,
+Off unless you turn it on: **Settings** (**Ctrl+,**), **Neighbour list**,
 **Refresh by itself**, from every 4 hours to every 7 days. While the app is open
 it then logs in again to hosts you have searched and renews the list.
 

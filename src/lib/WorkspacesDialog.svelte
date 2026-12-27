@@ -353,7 +353,7 @@
   }
 
   .tag {
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     color: var(--muted);
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);

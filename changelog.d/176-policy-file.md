@@ -7,7 +7,7 @@ New
   SSH connection to modern algorithms, whatever a workspace says, and closes
   the tab with the system's ssh. `update_check: forbidden` stops the app from
   looking for and installing newer versions; `required` makes it look at each
-  start. The window locks what the policy decides and lists it in Preferences
+  start. The window locks what the policy decides and lists it in Settings
   under **Set by your organisation**. A mistake in the file closes nothing
   else, and a notice stays until it is put right. The policy guides the
   installed program; it does not stop a user who runs another one. Without a

@@ -1,4 +1,4 @@
-// The Credentials view shows the profiles as they are, not as they were
+// The Logins view shows the profiles as they are, not as they were
 // when the list was last fetched (#121): a session can save a key's
 // passphrase in its profile, and the view, opened or open, follows.
 

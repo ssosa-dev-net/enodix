@@ -25,12 +25,6 @@
     type ListedRule,
   } from "./workspace";
 
-  interface Props {
-    /** Closes the tab. */
-    onclose: () => void;
-  }
-
-  let { onclose }: Props = $props();
   /** The workspace it was opened in (#518). */
   const workspace = workspaceHere();
 
@@ -362,7 +356,6 @@
         {#if editable}
           <button data-rule="new" onclick={add}>New rule…</button>
         {/if}
-        <button data-rule="close" onclick={onclose}>Close</button>
       </div>
     {/if}
   </section>

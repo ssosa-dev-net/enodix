@@ -169,6 +169,10 @@ const JOB_STARTED_EVENT: &str = "job-started";
 /// (`JobBroadcast`).
 const JOB_EVENT: &str = "job-event";
 
+/// The event that tells every window that the record of a finished job is
+/// gone (its id): one that the app started by itself.
+const JOB_FORGOTTEN_EVENT: &str = "job-forgotten";
+
 /// The event that asks the main window to show a run docked back from its
 /// own window (the run id).
 const DOCK_RUN_EVENT: &str = "dock-run";
@@ -191,7 +195,7 @@ const FORWARDS_CHANGED_EVENT: &str = "forwards-changed";
 /// Sent when a session starts or stops forwarding X11 (#687).
 const X11_CHANGED_EVENT: &str = "x11-changed";
 /// Told to every window when the core changed a profile on its own, as a
-/// session saving a key's passphrase in it (#121): the Credentials view
+/// session saving a key's passphrase in it (#121): the Logins view
 /// asks for the profiles again.
 const PROFILES_CHANGED_EVENT: &str = "profiles-changed";
 /// The vault was locked or unlocked (#96), or another copy of the app turned
@@ -1860,7 +1864,7 @@ struct ProfilesView {
     /// (#176).
     needs_vault: bool,
     /// Why there is no keychain (on Linux, no Secret Service in this
-    /// session, #97), said plainly in the Credentials view; `None` when
+    /// session, #97), said plainly in the Logins view; `None` when
     /// there is one.
     no_keychain: Option<String>,
 }
@@ -2382,7 +2386,7 @@ fn app_quit(app: AppHandle) {
 #[tauri::command]
 async fn profiles_list(app: AppHandle) -> Result<ProfilesView, String> {
     off_main(app, |shell| {
-        // The Credentials view is opening: a keychain not found earlier is
+        // The Logins view is opening: a keychain not found earlier is
         // looked for again (#356), here, before `with_profiles` holds the
         // workspace.
         KeychainStore::look_again();
@@ -3816,6 +3820,11 @@ async fn job_start(
 /// Follows `job`, which just started, to its end: keeps its run with
 /// `recorder` and tells the windows. `plan` is what it was started from, its
 /// hosts' lines left out.
+///
+/// The record of a finished job goes when its tab closes
+/// (`jobs_forget_finished`). A job with a schedule's name (the refresh of the
+/// neighbour list) has no such tab, and there is one after another for as long
+/// as the app is open: its record, with every host's output, goes as it ends.
 fn follow_job(
     app: &AppHandle,
     mut job: Job,
@@ -3825,6 +3834,7 @@ fn follow_job(
     plan: JobPlan,
     label: String,
 ) -> StartedJob {
+    let by_itself = recorder.run().schedule.is_some();
     // Running until its end is kept; closing the app ends it (#124).
     let mut recorder = app.state::<RunningJobs>().follow(job.canceller(), recorder);
     let id = recorder.id();
@@ -3860,6 +3870,9 @@ fn follow_job(
         }
         // Ended: its own run counts as one now.
         drop(recorder);
+        if by_itself && live.lock().forget(id) {
+            let _ = app.emit(JOB_FORGOTTEN_EVENT, id);
+        }
         delete_old_runs(&app);
     });
     StartedJob { id, run }
@@ -5612,7 +5625,7 @@ fn session_x11(manager: State<'_, SessionManager>, id: u64) -> Option<X11Kind> {
 }
 
 /// Closes the windows of session `id`'s programs, and shows no more of them
-/// until it connects again.
+/// in this tab, reconnected or not.
 #[tauri::command]
 fn session_x11_stop(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
     manager
@@ -7259,7 +7272,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
                         .save_key_passphrase(owner, key_file, passphrase)
                         .map_err(|error| error.to_string())?;
                 }
-                // The Credentials view shows whether a passphrase is stored.
+                // The Logins view shows whether a passphrase is stored.
                 let _ = saving.emit(PROFILES_CHANGED_EVENT, ());
                 Ok(())
             });
@@ -7489,7 +7502,7 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             let main = pages::window(app.handle(), MAIN_WINDOW)
                 .title(title)
                 .inner_size(1100.0, 720.0)
-                .min_inner_size(480.0, 320.0)
+                .min_inner_size(pages::MAIN_WINDOW_MIN_SIZE.0, pages::MAIN_WINDOW_MIN_SIZE.1)
                 .theme(theme)
                 // The app draws its own frame (#80): its top bar drags the
                 // window and holds the window's buttons. The shadow keeps
@@ -7519,6 +7532,17 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             // changed unseen meanwhile (#543).
             if matches!(event, tauri::WindowEvent::Focused(true)) {
                 window.state::<Shell>().look_for_changes();
+            }
+            // With the theme on "same as the system": what the page does not
+            // cover follows it too.
+            if let tauri::WindowEvent::ThemeChanged(_) = event {
+                let chosen = window
+                    .state::<preferences::UserPreferences>()
+                    .lock()
+                    .clone();
+                for webview in window.webviews() {
+                    pages::show_ground(&webview, &chosen);
+                }
             }
             if !matches!(event, tauri::WindowEvent::Destroyed) {
                 return;

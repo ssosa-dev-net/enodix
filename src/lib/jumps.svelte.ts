@@ -4,6 +4,7 @@
 // says they changed, `shared-jumps-changed`), which of them each session
 // goes over, and carries "Log in now" of a job's pre-flight.
 
+import { timeOfDay } from "./when";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { HostKeyDecision, HostKeyQuestion, LoginPrompt } from "./session";
@@ -137,14 +138,9 @@ export async function askToCloseJumps(): Promise<void> {
   closingJumps.asked = asked;
 }
 
-const clock = new Intl.DateTimeFormat(undefined, {
-  hour: "2-digit",
-  minute: "2-digit",
-});
-
 /** `bastion as admin, logged in at 14:05`. */
 export function jumpText(jump: SharedJumpUse): string {
-  return `${jump.jumpHost} as ${jump.user}, logged in at ${clock.format(jump.since)}`;
+  return `${jump.jumpHost} as ${jump.user}, logged in at ${timeOfDay(new Date(jump.since)).slice(0, 5)}`;
 }
 
 /** One way through jump hosts of a planned job (`JobRoute` in the core). */

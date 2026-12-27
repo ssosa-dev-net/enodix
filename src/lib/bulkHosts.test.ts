@@ -171,12 +171,8 @@ describe("the menu of a selection of several hosts", () => {
     expect(entries()).toEqual([
       "connect-all",
       "run-snippet",
-      "run-script",
-      "send-file",
-      "fetch-file",
       "back-up",
-      "enrich",
-      "neighbours",
+      "more-jobs",
       "edit-setting",
       "move",
       "delete",

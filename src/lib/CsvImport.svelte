@@ -14,6 +14,7 @@
   } from "./inventory.svelte";
   import {
     allFolders,
+    allHosts,
     pickCsvFile,
     previewCsv,
     readCsv,
@@ -160,6 +161,16 @@
       row.outcome.kind === "exists" ? [row.outcome.id] : [],
     ) ?? [],
   );
+  /** The hosts of the workspace by address: a row that is new by its name
+   * may be a host you already have under another one. */
+  const byAddress = $derived.by(() => {
+    const tree = inventory.workspace?.tree;
+    return new Map(
+      (tree ? allHosts(tree) : [])
+        .filter((host) => host.address)
+        .map((host) => [host.address, host]),
+    );
+  });
   const confirmed = $derived(existing.filter((id) => replace[id]));
   const counts = $derived.by(() => {
     const count = { create: 0, exists: 0, skip: 0, fail: 0 };
@@ -303,6 +314,12 @@
   }
 </script>
 
+{#snippet dismiss()}
+  <button type="button" data-csv="cancel" disabled={busy} onclick={onclose}
+    >Cancel</button
+  >
+{/snippet}
+
 <div class="import" data-view="csv-import" data-step={step}>
   <div class="inner">
     <h2>Import hosts from CSV</h2>
@@ -326,14 +343,17 @@
             spellcheck="false"
           />
           <button type="button" onclick={browse}>Browse…</button>
-          <button type="submit" data-csv="read" disabled={busy || !path.trim()}
-            >Next</button
-          >
         </div>
         <p class="note">
           The first row names the columns. Commas or semicolons, quoted values
           and UTF-8 or Windows-1252 text are all fine.
         </p>
+        <div class="actions">
+          {@render dismiss()}
+          <button type="submit" data-csv="read" disabled={busy || !path.trim()}
+            >Next</button
+          >
+        </div>
       </form>
     {:else if step === "map" && file}
       <p class="note" tabindex="-1" {@attach giveToView}>
@@ -427,6 +447,7 @@
         next step. Password columns are never imported.
       </p>
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "file")}>Back</button>
         <button
           type="button"
@@ -458,7 +479,7 @@
             Credential profiles for the usernames of the file. Name the one each
             username logs in with, or leave the name empty for none. Nothing but
             the name is written to the hosts: the import stores no password, so
-            you set the profiles up in Credentials afterwards.
+            you set the profiles up in Logins afterwards.
           </p>
           {#each preview.proposedProfiles as proposed, index (proposed.username)}
             <label
@@ -552,6 +573,12 @@
                       ? ` · ${summary(row)}`
                       : ""}
                   {:else}
+                    {@const same = byAddress.get(row.host?.address ?? "")}
+                    {#if same}
+                      <span class="same" data-same-address={same.id}
+                        >Same address as {same.name}, which you already have</span
+                      >{summary(row) ? " · " : ""}
+                    {/if}
                     {summary(row)}
                   {/if}
                 </td>
@@ -561,6 +588,7 @@
         </table>
       </div>
       <div class="actions">
+        {@render dismiss()}
         <button type="button" onclick={() => (step = "map")}>Back</button>
         <button
           type="button"
@@ -595,7 +623,7 @@
           <section data-report-profiles>
             <h3>Credential profiles to set up</h3>
             <p class="note">
-              Set these up in Credentials with their password or key: the import
+              Set these up in Logins with their password or key: the import
               stored none.
             </p>
             <ul>
@@ -637,16 +665,6 @@
 
     {#if error}
       <p class="error" role="alert" data-csv-error>{error}</p>
-    {/if}
-    {#if step !== "report"}
-      <footer>
-        <button
-          type="button"
-          data-csv="cancel"
-          disabled={busy}
-          onclick={onclose}>Cancel</button
-        >
-      </footer>
     {/if}
   </div>
 </div>
@@ -750,6 +768,10 @@
     color: var(--warning);
   }
 
+  .same {
+    color: var(--warning);
+  }
+
   tr.skip td {
     color: var(--muted);
   }
@@ -799,8 +821,7 @@
     padding: 0 var(--space-2);
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);

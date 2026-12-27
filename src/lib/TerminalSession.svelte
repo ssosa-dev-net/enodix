@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { fileStem } from "./closedTabs";
   import { stopPasteInCore } from "./paste";
 
   /**
@@ -127,6 +128,8 @@
     type SessionMove,
   } from "./SessionMenu.svelte";
   import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import Search from "@lucide/svelte/icons/search";
+  import { onFontPart } from "./fonts";
   import { TRANSPORT_NAMES } from "./ways";
   import NegotiationFailure from "./NegotiationFailure.svelte";
   import PasteConfirm from "./PasteConfirm.svelte";
@@ -178,12 +181,14 @@
   import {
     fontStack,
     isDark,
+    palette,
     preferences,
     preferencesSaved,
     terminalTheme,
     zoomFont,
     type Preferences,
   } from "./preferences.svelte";
+  import { readable } from "./palettes";
   import {
     discardSession,
     openSession,
@@ -306,6 +311,8 @@
      * workspace) there is none.
      */
     onfiles?: () => void;
+    /** Shows the snippets, to send one to this session. */
+    onsnippets?: () => void;
     /**
      * Moving the session to another window (#84, #85): into a new window
      * or an open session window, or back to the main window. Offered in
@@ -359,6 +366,7 @@
     ondetails,
     onsaveashost,
     onfiles,
+    onsnippets,
     moves = [],
     windowQuestion = null,
     nextKeyArmed = false,
@@ -1063,6 +1071,14 @@
    * logs in with now, or why it asks for the login (#130). */
   let noteReconnect: (note: string) => void = () => {};
 
+  /** Enter, or a button for it: tries at once, and the automatic tries start
+   * from the first again (#24). */
+  function reconnectByHand() {
+    if (session) void restartAutoReconnect(session.id);
+    stopCountdown();
+    reconnect();
+  }
+
   /** Opens the closed session again in this terminal: a host's session
    * with the host's settings and profile as they are now (#130).
    * `automatic`: the automatic reconnect (#24), refused when the host's
@@ -1263,6 +1279,48 @@
           : `${results.index + 1} of ${results.count}`,
   );
 
+  let headerWidth = $state(0);
+  /** Which of the header's buttons are in its menu instead, in a narrow
+   * pane: the names and the markers come first. 0: not laid out yet. */
+  const folds = $derived({
+    snippets: headerWidth > 0 && headerWidth < 620,
+    files: headerWidth > 0 && headerWidth < 520,
+    search: headerWidth > 0 && headerWidth < 360,
+  });
+  const offersFiles = $derived(!!onfiles && session?.transport === "ssh");
+  /** Where the title's `user@` ends; 0: it names no user. */
+  const userEnd = $derived(title.indexOf("@") + 1);
+
+  /** How long what went well stays in the header; the title's tooltip and
+   * screen readers keep it. */
+  const NOTED_MS = 5000;
+  let loginSeen = $state(false);
+  $effect(() => {
+    loginSeen = false;
+    if (!loginAnswered || status.state !== "connected") return;
+    const timer = setTimeout(() => (loginSeen = true), NOTED_MS);
+    return () => clearTimeout(timer);
+  });
+  let backupSeen = $state(false);
+  $effect(() => {
+    backupSeen = false;
+    if (backup?.kind !== "saved" && backup?.kind !== "unchanged") return;
+    const timer = setTimeout(() => (backupSeen = true), NOTED_MS);
+    return () => clearTimeout(timer);
+  });
+  const titleHint = $derived(
+    [
+      name === title ? title : `${name}: ${title}`,
+      role?.name,
+      loginSeen && loginAnswered
+        ? `Login answered from the credential profile ${loginAnswered.profile}`
+        : null,
+      backupSeen && backup ? backupTitle(backup) : null,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+
   function openSearch() {
     searching = true;
     // Once shown (or again, if already open): the input takes the keys.
@@ -1282,7 +1340,8 @@
   function onsearchkey(event: KeyboardEvent) {
     if (event.key === "Enter" || event.key === "F3") {
       event.preventDefault();
-      find(event.shiftKey ? "previous" : "next");
+      // From the prompt upwards: what is looked for came by just now.
+      find(event.shiftKey ? "next" : "previous");
     }
   }
 
@@ -1513,8 +1572,9 @@
   /**
    * The session's actions as things stand, for the header's menu and the
    * tab's context menu (#67). Their shortcuts are the window's (App).
+   * `all`: with those the header has buttons for (the palette's).
    */
-  export function actions(): SessionAction[] {
+  export function actions(all = false): SessionAction[] {
     const back = () => xterm?.focus();
     const list: SessionAction[] = [];
     if (ondetails) {
@@ -1538,12 +1598,29 @@
         run: save,
       });
     }
-    if (onfiles && session?.transport === "ssh") {
+    if (onfiles && offersFiles) {
       list.push({
         id: "files",
         label: "Files",
         title: "Browse this host's files over SFTP, in a tab of this window",
         run: onfiles,
+      });
+    }
+    // The header's own buttons, while it is too narrow for them.
+    if (onsnippets && (all || folds.snippets)) {
+      list.push({
+        id: "snippets",
+        label: "Snippets",
+        title: "Choose a snippet to send to this session",
+        run: onsnippets,
+      });
+    }
+    if (all || folds.search) {
+      list.push({
+        id: "search",
+        label: "Search the scrollback",
+        shortcut: "Ctrl+Shift+F",
+        run: openSearch,
       });
     }
     if (onduplicate) {
@@ -1664,7 +1741,7 @@
           shortcut: "Enter",
           disabled: !session,
           run: () => {
-            reconnect();
+            reconnectByHand();
             back();
           },
         },
@@ -1813,18 +1890,28 @@
     }
   }
 
+  /** The menu of a right click in the terminal, where it was clicked. */
+  let pointMenu = $state<{
+    x: number;
+    y: number;
+    entries: SessionAction[];
+  } | null>(null);
+
   function toggleMenu(event: MouseEvent) {
     if (menuAt) {
       menuAt = null;
       return;
     }
     const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    // Right-aligned under the button (SessionMenu keeps it in the window).
-    menuAt = { x: box.right - 192, y: box.bottom + 2 };
+    menuAt = { x: box.right, y: box.bottom + 2 };
   }
 
   /** Gives the terminal the font, scrollback and colours chosen. */
-  let applyPreferences: (chosen: Preferences, dark: boolean) => void = () => {};
+  let applyPreferences: (
+    chosen: Preferences,
+    dark: boolean,
+    finding: boolean,
+  ) => void = () => {};
   /** Turns keyword highlighting on or off, for the theme's colours. */
   let updateHighlights: (on: boolean, dark: boolean) => void = () => {};
 
@@ -1833,9 +1920,10 @@
   onMount(() => {
     const chosen = untrack(() => preferences.current);
     const terminal = new Terminal({
-      cursorBlink: true,
+      cursorBlink: chosen.cursorBlink,
       fontFamily: fontStack(chosen.fontFamily),
       fontSize: chosen.fontSize,
+      lineHeight: chosen.lineHeight / 100,
       scrollback: chosen.scrollback,
       theme: terminalTheme(untrack(isDark)),
       // For the search addon's match highlighting and count (decorations).
@@ -1864,6 +1952,8 @@
     // renderer draws no text into the page) and the highlighted cells.
     testHandles(container, { xterm: terminal, highlights });
     const webgl = webglRenderer(terminal);
+    // Characters drawn before their part of the font came are drawn again.
+    const fontParts = onFontPart(() => terminal.clearTextureAtlas());
     /** Input with its origin; set up below, once the session handlers are. */
     let input: TerminalInput | null = null;
 
@@ -1902,18 +1992,38 @@
     };
     if (untrack(() => shown)) reveal();
 
-    applyPreferences = (chosen, dark) => {
+    applyPreferences = (chosen, dark, finding) => {
       const options = terminal.options;
       const fontFamily = fontStack(chosen.fontFamily);
       const resized =
         options.fontFamily !== fontFamily ||
-        options.fontSize !== chosen.fontSize;
+        options.fontSize !== chosen.fontSize ||
+        options.lineHeight !== chosen.lineHeight / 100;
       if (options.fontFamily !== fontFamily) options.fontFamily = fontFamily;
       if (options.fontSize !== chosen.fontSize)
         options.fontSize = chosen.fontSize;
+      if (options.lineHeight !== chosen.lineHeight / 100)
+        options.lineHeight = chosen.lineHeight / 100;
+      if (options.cursorBlink !== chosen.cursorBlink)
+        options.cursorBlink = chosen.cursorBlink;
       if (options.scrollback !== chosen.scrollback)
         options.scrollback = chosen.scrollback;
-      options.theme = terminalTheme(dark);
+      const theme = terminalTheme(dark);
+      if (finding) {
+        // The match found is selected: in the colour of a match, so that it
+        // stands out from the others and from a selection.
+        const match = getComputedStyle(document.documentElement)
+          .getPropertyValue("--highlight-match-active")
+          .trim();
+        if (match) {
+          theme.selectionBackground = match;
+          theme.selectionInactiveBackground = match;
+          // The scheme's text on the window's colour: the two may not match.
+          const text = theme.foreground;
+          if (text) theme.selectionForeground = readable(text, match);
+        }
+      }
+      options.theme = theme;
       // A new cell size changes how many rows and columns fit.
       if (resized && live && !catchingUp) fit.fit();
     };
@@ -1929,7 +2039,7 @@
         results = null;
         return;
       }
-      // The colours are the theme's --highlight-* tokens (app.css), read
+      // The colours are the theme's --highlight-* tokens (themes.css), read
       // now: the window sets the theme on the root before this runs again.
       const style = getComputedStyle(document.documentElement);
       const token = (name: string) =>
@@ -2562,9 +2672,56 @@
       window.addEventListener("mouseup", onmouseup, { once: true });
     };
     const oncontextmenu = (event: MouseEvent) => {
-      if (!untrack(() => preferences.current.rightClickPaste)) return;
       event.preventDefault();
-      void paste();
+      if (untrack(() => preferences.current.rightClickPaste)) {
+        void paste();
+        return;
+      }
+      // A program on the device that asked for the mouse gets the click.
+      if (terminal.modes.mouseTrackingMode !== "none" && !event.shiftKey)
+        return;
+      const back = () => terminal.focus();
+      pointMenu = {
+        x: event.clientX,
+        y: event.clientY,
+        entries: [
+          {
+            id: "copy",
+            label: "Copy",
+            shortcut: "Ctrl+Shift+C",
+            disabled: !terminal.hasSelection(),
+            run: () => {
+              copySelection();
+              back();
+            },
+          },
+          {
+            id: "paste",
+            label: "Paste",
+            shortcut: "Ctrl+Shift+V",
+            disabled: untrack(() => status.state) !== "connected",
+            run: () => {
+              void paste();
+              back();
+            },
+          },
+          {
+            id: "select-everything",
+            label: "Select all",
+            shortcut: "Ctrl+Shift+A",
+            run: () => {
+              selectAll();
+              back();
+            },
+          },
+          {
+            id: "find",
+            label: "Search the scrollback",
+            shortcut: "Ctrl+Shift+F",
+            run: openSearch,
+          },
+        ],
+      };
     };
     // Ctrl+scroll sizes the font (every terminal's: it is a preference). A
     // mouse wheel's notch is one step; a touchpad's small steps add up.
@@ -2657,12 +2814,11 @@
       // A closed session keeps its scrollback; Enter reconnects it.
       if (status.state === "closed") {
         // Any key stops the automatic tries; Enter reconnects at once.
-        if (session) {
-          if (data === "\r") void restartAutoReconnect(session.id);
-          else void stopAutoReconnect(session.id);
+        if (data === "\r") reconnectByHand();
+        else {
+          if (session) void stopAutoReconnect(session.id);
+          stopCountdown();
         }
-        stopCountdown();
-        if (data === "\r") reconnect();
         return undefined;
       }
       const bytes = binary
@@ -2944,6 +3100,7 @@
       }
       stopCountdown();
       clearTimeout(hexTimer);
+      fontParts();
       highlights.dispose();
       input?.dispose();
       webgl.dispose();
@@ -2957,7 +3114,7 @@
     else conceal();
   });
 
-  $effect(() => applyPreferences(preferences.current, isDark()));
+  $effect(() => applyPreferences(preferences.current, isDark(), searching));
 
   $effect(() => {
     void highlighting.version;
@@ -2969,15 +3126,26 @@
   $effect(() => {
     void caseSensitive;
     void regex;
-    void isDark();
+    void palette();
     // After the window's own effect has set the root's theme (the colours
     // are read from it), so on the next frame.
     const frame = requestAnimationFrame(() => {
-      if (untrack(() => searching)) untrack(() => find("next", true));
+      if (untrack(() => searching)) untrack(() => find("previous", true));
     });
     return () => cancelAnimationFrame(frame);
   });
 </script>
+
+{#snippet environmentWord(environment: Environment)}
+  <span
+    class="marker environment {environment}"
+    data-environment-badge={environment}
+    title={environment === "production"
+      ? "A production device: a paste with a line break always asks first"
+      : `Marked as ${ENVIRONMENT_NAMES[environment].toLowerCase()}`}
+    >{ENVIRONMENT_NAMES[environment]}</span
+  >
+{/snippet}
 
 <div
   class="session"
@@ -2990,64 +3158,83 @@
       ? "receiving"
       : "not-receiving"}
 >
-  <header
-    class:has-role={role}
-    style:--role-color={role?.color}
-    data-session-header
-  >
+  <header data-session-header bind:clientWidth={headerWidth}>
+    {#if safety.environment === "production"}
+      {@render environmentWord("production")}
+    {/if}
     {#if role}
       <span class="role" data-session-role={role.id} title={role.name}>
         <RoleIcon {role} />
-        <span class="role-name">{role.name}</span>
       </span>
     {/if}
-    <span class="title" title={name === title ? undefined : title}>{title}</span
+    <!-- As a prompt: who, on which device, at which address, through what. -->
+    <span class="title" title={titleHint}
+      >{#if userEnd > 0}<span class="user">{title.slice(0, userEnd)}</span
+        >{/if}<span class="device">{title.slice(userEnd)}</span></span
     >
-    {#if address}
-      <span class="detail" data-session-address>{address}</span>
-    {/if}
-    {#if jumpHost}
-      <span
-        class="detail"
-        data-session-jump-host={jumpHost}
-        title="Reached through the jump host {jumpHost}">via {jumpHost}</span
-      >
-    {/if}
-    {#if goesOver.length > 0}
-      <span
-        class="detail"
-        data-session-shared-jump={goesOver
-          .map((jump) => jump.jumpHost)
-          .join(" ")}
-        title={`Over a shared connection to ${goesOver.map(jumpText).join("; and to ")}. Closing it ends this session.`}
-        >shared connection</span
-      >
-    {/if}
-    {#if session?.record.proxy}
-      {@const proxy = session.record.proxy}
-      <span
-        class="detail"
-        data-session-proxy={proxy}
-        title={jumpHost
-          ? `The first jump host is reached through the proxy ${proxy}`
-          : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
-      >
-    {/if}
+    <!-- Each part is shown whole or not at all. -->
+    <span class="extras">
+      {#if address}
+        <span class="detail" data-session-address>{address}</span>
+      {/if}
+      {#if jumpHost}
+        <span
+          class="detail"
+          data-session-jump-host={jumpHost}
+          title="Reached through the jump host {jumpHost}"
+          >via {fileStem(jumpHost)}</span
+        >
+      {/if}
+      {#if goesOver.length > 0}
+        <span
+          class="detail"
+          data-session-shared-jump={goesOver
+            .map((jump) => jump.jumpHost)
+            .join(" ")}
+          title={`Over a shared connection to ${goesOver.map(jumpText).join("; and to ")}. Closing it ends this session.`}
+          >shared connection</span
+        >
+      {/if}
+      {#if session?.record.proxy}
+        {@const proxy = session.record.proxy}
+        <span
+          class="detail"
+          data-session-proxy={proxy}
+          title={jumpHost
+            ? `The first jump host is reached through the proxy ${proxy}`
+            : `Reached through the proxy ${proxy}`}>via proxy {proxy}</span
+        >
+      {/if}
+      {#if backup}
+        <span
+          class="marker backup {backup.kind}"
+          class:visually-hidden={backupSeen}
+          data-login-backup={backup.kind}
+          data-version={backup.kind === "saved" || backup.kind === "unchanged"
+            ? backup.version
+            : undefined}
+          title={backupTitle(backup)}
+        >
+          {backup.kind === "saved" || backup.kind === "unchanged"
+            ? "Backed up"
+            : backup.kind === "started"
+              ? "Backing up"
+              : backup.kind === "asking"
+                ? "Back up?"
+                : "Not backed up"}
+        </span>
+      {/if}
+    </span>
     {#if session}
-      <span class="protocol" data-session-protocol={session.transport}
+      <!-- SSH is what is expected: said to screen readers only. -->
+      <span
+        class={session.transport === "ssh" ? "visually-hidden" : "protocol"}
+        data-session-protocol={session.transport}
         >{TRANSPORT_NAMES[session.transport]}</span
       >
     {/if}
-    {#if safety.environment}
-      <span
-        class="marker environment"
-        data-environment-badge={safety.environment}
-        title={safety.environment === "production"
-          ? "A production device: a paste with a line break always asks first"
-          : `Marked as ${ENVIRONMENT_NAMES[safety.environment].toLowerCase()}`}
-      >
-        {ENVIRONMENT_NAMES[safety.environment]}
-      </span>
+    {#if safety.environment && safety.environment !== "production"}
+      {@render environmentWord(safety.environment)}
     {/if}
     {#if session?.record.insecure}
       <span
@@ -3073,6 +3260,7 @@
     {#if loginAnswered && status.state === "connected"}
       <span
         class="marker answered"
+        class:visually-hidden={loginSeen}
         data-login-answered={loginAnswered.enable
           ? "enable"
           : loginAnswered.password
@@ -3140,24 +3328,6 @@
         {/if}
       </span>
     {/if}
-    {#if backup}
-      <span
-        class="marker backup {backup.kind}"
-        data-login-backup={backup.kind}
-        data-version={backup.kind === "saved" || backup.kind === "unchanged"
-          ? backup.version
-          : undefined}
-        title={backupTitle(backup)}
-      >
-        {backup.kind === "saved" || backup.kind === "unchanged"
-          ? "Backed up"
-          : backup.kind === "started"
-            ? "Backing up"
-            : backup.kind === "asking"
-              ? "Back up?"
-              : "Not backed up"}
-      </span>
-    {/if}
     {#if recording}
       <span
         class="marker recording"
@@ -3201,13 +3371,54 @@
       </span>
     {/if}
     <span
-      class="status {status.state}"
+      class="status"
+      class:quiet={status.state === "connected"}
       role="status"
       title={statusText}
       data-session-waiting={status.state === "connecting"
         ? (status.waiting ?? undefined)
-        : undefined}>{statusText}</span
+        : undefined}
+      >{#if status.state === "connected"}<span class="visually-hidden"
+          >{statusText}</span
+        >{:else}<span
+          class="state-mark {status.state === 'closed'
+            ? 'disconnected'
+            : status.state}"
+          aria-hidden="true"
+        ></span>{statusText}{/if}</span
     >
+    {#if offersFiles && !folds.files}
+      <button
+        type="button"
+        class="tool"
+        data-header-files
+        title="Browse this host's files over SFTP, in a tab of this window"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={onfiles}>Files</button
+      >
+    {/if}
+    {#if onsnippets && !folds.snippets}
+      <button
+        type="button"
+        class="tool"
+        data-header-snippets
+        title="Choose a snippet to send to this session"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={onsnippets}>Snippets</button
+      >
+    {/if}
+    {#if !folds.search}
+      <button
+        type="button"
+        class="menu-button"
+        data-header-search
+        aria-label="Search the scrollback"
+        title="Search the scrollback (Ctrl+Shift+F)"
+        onmousedown={(event) => event.preventDefault()}
+        onclick={() => (searching ? closeSearch() : openSearch())}
+        ><Search size={15} aria-hidden="true" /></button
+      >
+    {/if}
     <button
       class="menu-button"
       data-session-menu
@@ -3225,9 +3436,21 @@
       entries={actions()}
       x={menuAt.x}
       y={menuAt.y}
+      alignRight
       opener={menuButton}
       onclose={() => {
         menuAt = null;
+        xterm?.focus();
+      }}
+    />
+  {/if}
+  {#if pointMenu}
+    <SessionMenu
+      entries={pointMenu.entries}
+      x={pointMenu.x}
+      y={pointMenu.y}
+      onclose={() => {
+        pointMenu = null;
         xterm?.focus();
       }}
     />
@@ -3245,8 +3468,8 @@
       />
     {/if}
     {#if groupSize !== null}
-      <!-- A dashed frame in the multi-send colour, inside the environment's
-           border: the terminal of a member cannot pass for any other, and a
+      <!-- A dashed frame in the multi-send colour, inside production's red
+           frame: the terminal of a member cannot pass for any other, and a
            production member shows both (#117). -->
       <div class="group-frame" aria-hidden="true"></div>
       {#if focused && groupProduction > 0}
@@ -3267,7 +3490,7 @@
         onkeydown={onsearchbarkey}
         onsubmit={(event) => {
           event.preventDefault();
-          find("next");
+          find("previous");
         }}
       >
         <input
@@ -3279,7 +3502,7 @@
           spellcheck="false"
           bind:this={searchInput}
           bind:value={query}
-          oninput={() => find("next", true)}
+          oninput={() => find("previous", true)}
           onkeydown={onsearchkey}
         />
         <span class="results" data-search-results aria-live="polite"
@@ -3301,7 +3524,7 @@
           type="button"
           class="compact"
           data-search="previous"
-          title="Previous match (Shift+Enter)"
+          title="Match above (Enter)"
           aria-label="Previous match"
           onmousedown={keepSearchKeys}
           onclick={() => find("previous")}>&uarr;</button
@@ -3310,7 +3533,7 @@
           type="button"
           class="compact"
           data-search="next"
-          title="Next match (Enter)"
+          title="Match below (Shift+Enter)"
           aria-label="Next match"
           onmousedown={keepSearchKeys}
           onclick={() => find("next")}>&darr;</button
@@ -3568,6 +3791,14 @@
           >
         {/if}
         <span>Press <kbd>Enter</kbd> to reconnect.</span>
+        <button
+          data-session-reconnect
+          title="Log in again in this tab (Enter in the terminal)"
+          onclick={() => {
+            reconnectByHand();
+            xterm?.focus();
+          }}>Reconnect</button
+        >
         <button data-session-new-connection onclick={ondismiss}
           >New connection</button
         >
@@ -3647,6 +3878,7 @@
       {#key hostKey.key}
         <HostKeyCheck
           question={hostKey.question}
+          {workspace}
           ready={session !== null}
           ondecide={decideHostKey}
         />
@@ -3748,6 +3980,14 @@
       </div>
     {/if}
   </div>
+  {#if safety.environment}
+    <span
+      class="env-line {safety.environment}"
+      class:over={status.state === "closed"}
+      data-session-line={safety.environment}
+      aria-hidden="true"
+    ></span>
+  {/if}
 </div>
 
 <style>
@@ -3756,23 +3996,19 @@
     display: grid;
     grid-template-rows: auto 1fr;
     grid-template-columns: minmax(0, 1fr);
-    border: 0 solid var(--env-color, transparent);
+    position: relative;
   }
 
-  /* The environment's colour frames the session; production the most. */
   .session[data-environment="lab"] {
     --env-color: var(--env-lab);
-    border-width: 1px;
   }
 
   .session[data-environment="staging"] {
     --env-color: var(--env-staging);
-    border-width: 1px;
   }
 
   .session[data-environment="production"] {
     --env-color: var(--env-production);
-    border-width: 3px;
   }
 
   .session[data-environment="production"] header {
@@ -3844,14 +4080,9 @@
     gap: var(--space-2);
     padding: 0 var(--space-1) 0 var(--space-3);
     overflow: hidden;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
+    background: var(--surface-raised);
     font-size: var(--text-xs);
     white-space: nowrap;
-  }
-
-  header.has-role {
-    box-shadow: inset 3px 0 var(--role-color);
   }
 
   /* A multi-send member: a line under the header (no extra height). */
@@ -3859,42 +4090,77 @@
     box-shadow: inset 0 -2px var(--multi-send);
   }
 
-  .session.grouped header.has-role {
-    box-shadow:
-      inset 3px 0 var(--role-color),
-      inset 0 -2px var(--multi-send);
-  }
-
   .role {
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: var(--space-1);
-    color: var(--role-color);
-  }
-
-  /* The role's own colour is the workspace's choice and may not stand out
-     from the header: the icon carries it, the name stays readable. */
-  .role-name {
     color: var(--muted);
+    font-size: var(--text-md);
   }
 
+  /* The user goes whole, before a letter of the name does: with no room for
+     both, the device wraps to a second line, and only the last line shows. */
   .title {
     flex: 0 1 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-end;
     min-width: 3rem;
+    height: 18px;
+    overflow: hidden;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    line-height: 18px;
+    font-weight: var(--weight-bold);
+    color: var(--text);
+  }
+
+  .user {
+    font-weight: normal;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+
+  /* The margin forgives a rounded pixel. */
+  .device {
+    max-width: 100%;
+    margin-right: -1px;
     overflow: hidden;
     text-overflow: ellipsis;
-    font-size: var(--text-sm);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
+    white-space: nowrap;
+  }
+
+  /* The device's name gives way last: this box gets narrower first, and a
+     part with no room left wraps to a second line, out of sight. */
+  .extras {
+    /* So much more than the name that the name's share is no part of a
+       pixel: that alone would cut it with an ellipsis. */
+    flex: 0 1000000 auto;
+    min-width: 0;
+    height: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: var(--space-2);
+    overflow: hidden;
+    line-height: 18px;
+  }
+
+  /* So that the first part can wrap too. */
+  .extras::before {
+    content: "";
+    width: 0;
+    height: 18px;
+    margin-right: calc(-1 * var(--space-2));
+  }
+
+  .detail {
+    flex: none;
+    font-family: var(--font-mono);
   }
 
   .detail,
   .protocol {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: var(--muted);
   }
 
@@ -3902,12 +4168,12 @@
     flex: none;
   }
 
+  /* What is worth knowing of this session, in words: no boxes, but for
+     production and the multi-send group. */
   .marker {
     flex: none;
-    padding: 0 var(--space-1-5);
     line-height: 18px;
-    border: 1px solid currentColor;
-    border-radius: var(--radius-full);
+    font-weight: var(--weight-medium);
     cursor: help;
   }
 
@@ -3940,11 +4206,12 @@
   }
 
   .environment {
-    border-color: var(--env-color);
     color: var(--env-color);
   }
 
-  .session[data-environment="production"] .environment {
+  .environment.production {
+    padding: 0 var(--space-1-5);
+    border-radius: var(--radius-sm);
     color: var(--on-env-production);
     background: var(--env-production);
     font-weight: var(--weight-bold);
@@ -3963,7 +4230,9 @@
   }
 
   .multi-send {
-    border-color: var(--multi-send);
+    padding: 0 var(--space-1-5);
+    border: 1px solid var(--multi-send);
+    border-radius: var(--radius-sm);
     background: var(--multi-send-bg);
     color: var(--text);
     font-weight: var(--weight-semibold);
@@ -3973,14 +4242,9 @@
     color: var(--warning);
   }
 
-  .backup {
-    color: var(--muted);
-    border-color: var(--border-strong);
-  }
-
+  .backup,
   .answered {
     color: var(--muted);
-    border-color: var(--border-strong);
   }
 
   .backup-failed {
@@ -4010,25 +4274,30 @@
     text-align: right;
   }
 
-  .status::before {
-    content: "";
+  /* Connected is what is expected: the tab's mark says it. */
+  .status.quiet {
+    position: relative;
+  }
+
+  .tool {
+    flex: none;
+    min-height: 0;
+    height: var(--control-height-small);
+    padding: 0 var(--space-2);
+    border-color: transparent;
+    background: none;
+    color: var(--muted);
+    font-size: var(--text-xs);
+  }
+
+  .tool:hover {
+    color: var(--text);
+    background: var(--selected);
+  }
+
+  .status .state-mark {
     display: inline-block;
-    width: 8px;
-    height: 8px;
     margin-right: var(--space-1-5);
-    border-radius: 50%;
-    box-sizing: border-box;
-    border: 1.5px solid var(--state-connecting);
-  }
-
-  .status.connected::before {
-    border: 0;
-    background: var(--state-connected);
-  }
-
-  .status.closed::before {
-    border: 0;
-    background: var(--state-disconnected);
   }
 
   .menu-button {
@@ -4047,7 +4316,7 @@
   .menu-button:hover,
   .menu-button[aria-expanded="true"] {
     color: var(--text);
-    background: var(--surface-raised);
+    background: var(--selected);
   }
 
   .body {
@@ -4058,11 +4327,11 @@
   }
 
   /* The multi-send frame (#117): dashed, in the multi-send colour, inside
-     the environment's solid border (production keeps its 3px edge): both
+     the environment's line and production's red frame (`PaneView`): both
      show together. It takes no clicks. */
   .group-frame {
     position: absolute;
-    inset: 0;
+    inset: 0 var(--env-line-width) var(--env-line-width);
     z-index: 2;
     pointer-events: none;
     border: 2px dashed var(--multi-send);
@@ -4178,8 +4447,11 @@
     overflow-wrap: anywhere;
   }
 
+  .ended .reason {
+    flex: 1 1 14rem;
+  }
+
   .ended button {
-    margin-left: auto;
     min-height: var(--control-height-small);
     padding: 0 var(--space-2);
     font-size: var(--text-xs);
@@ -4240,9 +4512,15 @@
   }
 
   .terminal {
+    /* xterm's fit addon reads this element's height and width without its
+       padding, or the last line is cut off. */
+    box-sizing: content-box;
     min-height: 0;
     min-width: 0;
-    padding: var(--space-1) 0 0 var(--space-1-5);
+    /* Room for the environment's line, and for the frame the pane may get:
+       always there, so that neither changes the terminal's size. */
+    padding: var(--space-1) var(--env-line-width) var(--env-line-width)
+      var(--space-2-5);
     background: var(--terminal);
     overflow: hidden;
     /* xterm's layers carry z-indexes (the WebGL addon's canvases, inline);

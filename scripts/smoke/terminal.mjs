@@ -12,6 +12,7 @@ import {
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  checkContrast,
   HOST_EDITOR,
   PASSWORD,
   SHOWN_SESSION,
@@ -31,6 +32,7 @@ import {
   openHostEditor,
   openPreferences,
   openedLinks,
+  paletteChoose,
   paneTool,
   pressKey,
   readClipboard,
@@ -42,6 +44,7 @@ import {
   until,
   workspace,
   writeClipboard,
+  chooseEntry,
 } from "./helpers.mjs";
 
 /**
@@ -840,7 +843,7 @@ export async function snippets({
 
   // Sent from the palette: `>` searches the snippets, Enter sends.
   await showSideView(evaluate, "hosts");
-  await clickOn('[aria-label="Search hosts"]');
+  await chooseEntry(evaluate, "[data-workspace-menu]", "search");
   await until("the palette", () => exists("input[name=palette-query]"));
   await evaluate(`(() => {
     const input = document.querySelector("input[name=palette-query]");
@@ -1474,11 +1477,11 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
 
   // The CLI ways in and the web links, side by side.
   const waysIn = () =>
-    evaluate(`[...document.querySelectorAll(".side [data-ways-in] button")].map(
+    evaluate(`[...document.querySelectorAll(".side [data-ways-in] :is([data-connect], [data-web-link])")].map(
       (b) => b.dataset.connect ?? "link:" + b.dataset.webLink + (b.dataset.refused === undefined ? "" : " (refused)"),
     ).join(", ")`);
   const expectedWays =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller (refused)";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller (refused)";
   await until(
     `the ways in to be ${expectedWays}`,
     async () => (await waysIn()) === expectedWays,
@@ -1557,7 +1560,7 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
     ].join("\n"),
   );
   const merged =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
   await until(
     `the ways in to be ${merged}`,
     async () => (await waysIn()) === merged,
@@ -1670,8 +1673,8 @@ export async function pasteSafety({
   );
   const savedClipboard = readClipboard();
   try {
-    // The tree shows each host's environment before connecting: a label
-    // for production, a mark for lab.
+    // The tree shows each host's environment before connecting: a line of
+    // its own style, and the word where the line starts.
     await until("the lab host's mark in the tree", () =>
       exists('[data-host="lab-r9.yaml"] [data-host-environment=lab]'),
     );
@@ -1680,12 +1683,12 @@ export async function pasteSafety({
         evaluate,
         'nav button[data-item=folder][data-path="Prod"]',
       );
-    await until("the production host's label in the tree", async () =>
-      (
-        await text(
-          '[data-host="Prod/prod-r1.yaml"][data-environment=production] [data-host-environment=production]',
-        )
-      ).includes("PROD"),
+    await until("the production host's line and word in the tree", () =>
+      evaluate(`(() => {
+        const row = document.querySelector('[data-host="Prod/prod-r1.yaml"][data-environment=production]');
+        const line = row?.querySelector(".env-line.production[data-host-environment=production]");
+        return !!line && line.getBoundingClientRect().width === 3 && row.textContent.includes("production");
+      })()`),
     );
     step("the tree shows each host's environment");
     // Turned off: from now on only production hosts ask.
@@ -1703,7 +1706,8 @@ export async function pasteSafety({
     await closePreferences(evaluate);
     step("the multi-line paste confirmation was turned off in the preferences");
 
-    // A production session: a red tab with its PROD label, a red frame.
+    // A production session: a red tab and a terminal with their solid line,
+    // and the red frame once another pane is open and this one has the keys.
     await connectTo("Prod/prod-r1.yaml", "prod-r1");
     const tab = await evaluate(
       `document.querySelector("${SHOWN_SESSION}").dataset.tab`,
@@ -1711,22 +1715,24 @@ export async function pasteSafety({
     const marks = await evaluate(`(() => {
       const tab = document.querySelector('[data-tab-bar] [data-tab="${tab}"]');
       const session = document.querySelector("${SHOWN_SESSION} .session");
-      const style = getComputedStyle(session);
+      const line = session.querySelector("[data-session-line=production]");
       return {
         tab: tab.dataset.environment,
         label: !!tab.querySelector("[data-tab-production]"),
         tabBackground: getComputedStyle(tab).backgroundColor,
         badge: session.querySelector("[data-environment-badge]")?.dataset.environmentBadge,
-        border: style.borderTopWidth,
-        borderColor: style.borderTopColor,
+        line: line && getComputedStyle(line).width,
+        lineColor: line && getComputedStyle(line).backgroundColor,
+        framed: !!document.querySelector("[data-production-frame].on"),
       };
     })()`);
     if (
       marks.tab !== "production" ||
       !marks.label ||
       marks.badge !== "production" ||
-      marks.border !== "3px" ||
-      !/^rgb\((229, 72, 77|110, 15, 15)\)$/.test(marks.borderColor) ||
+      marks.line !== "3px" ||
+      marks.framed ||
+      !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.lineColor) ||
       marks.tabBackground === "rgba(0, 0, 0, 0)"
     ) {
       fail(`the production session is not marked: ${json(marks)}`);
@@ -1735,7 +1741,62 @@ export async function pasteSafety({
       "[data-environment-badge=production]",
     ]);
     await screenshot("production-session");
-    step("a production session has a red tab (PROD) and a red border");
+    step("a production session has a red tab and its solid line");
+
+    // With another pane open, the production pane has its red frame while it
+    // has the keys, and the terminal keeps its size.
+    const framed = () =>
+      evaluate(`(() => {
+        const frame = document.querySelector("[data-production-frame]");
+        return !!frame && getComputedStyle(frame).display !== "none";
+      })()`);
+    const size = () =>
+      evaluate(`(() => {
+        const { cols, rows } = document.querySelector('.slot[data-tab="${tab}"] .terminal').xterm;
+        return cols + "x" + rows;
+      })()`);
+    const focusTerminal = () =>
+      evaluate(
+        `document.querySelector("${SHOWN_SESSION} .xterm-helper-textarea").focus()`,
+      );
+    const ownBar = `document.querySelector('[data-tab-bar] [data-tab="${tab}"]').closest("[data-tab-bar]")`;
+    const panes = () =>
+      evaluate(`document.querySelectorAll("[data-tab-bar]").length`);
+    // The session goes to the new pane and keeps the keys.
+    await paneTool(evaluate, ownBar, "split-down", "production");
+    await until(
+      "the production session in a framed pane of its own",
+      async () => (await panes()) === 2 && (await framed()),
+    );
+    await clickOn(
+      `[data-tab-bar] [role=tab][aria-selected=true]:not([data-tab="${tab}"])`,
+    );
+    await until(
+      "the production pane without the keys and without the frame",
+      async () => !(await framed()),
+    );
+    await sleep(500);
+    const sizeAtRest = await size();
+    await clickOn(`[data-tab-bar] [data-tab="${tab}"]`);
+    await until("the frame round the production pane", framed);
+    await sleep(500);
+    const sizeFramed = await size();
+    if (sizeAtRest !== sizeFramed)
+      fail(`the frame made the terminal ${sizeFramed}, not ${sizeAtRest}`);
+    await screenshot("production-frame");
+    await focusTerminal();
+    const typing = await text("[data-status-session]");
+    if (typing !== "Typing goes to prod-r1")
+      fail(`the status line says ${json(typing)}`);
+    await paneTool(evaluate, ownBar, "close-pane", "production");
+    await until(
+      "one pane, unframed",
+      async () => (await panes()) === 1 && !(await framed()),
+    );
+    await focusTerminal();
+    step(
+      "the production pane has a red frame while it has the keys among several, and its terminal kept its size",
+    );
 
     // A multi-line paste still asks on production; Cancel sends nothing.
     writeClipboard("later 0 prod-one\nlater 0 prod-two\n");
@@ -1752,6 +1813,8 @@ export async function pasteSafety({
     if (json(asked) !== json(expected)) {
       fail(`the production paste confirmation shows ${json(asked)}`);
     }
+    if (!(await framed()))
+      fail("no frame round a production pane asked about a paste");
     await screenshot("production-paste");
     await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
     await until("the confirmation gone", async () => !(await confirmation()));
@@ -1876,10 +1939,10 @@ export async function pasteSafety({
       return {
         tab: tab.dataset.environment,
         label: !!tab.querySelector("[data-tab-production]"),
-        border: getComputedStyle(session).borderTopWidth,
+        line: session.querySelector("[data-session-line]")?.dataset.sessionLine,
       };
     })()`);
-    if (json(labMarks) !== json({ tab: "lab", label: false, border: "1px" })) {
+    if (json(labMarks) !== json({ tab: "lab", label: false, line: "lab" })) {
       fail(`the lab session is marked ${json(labMarks)}`);
     }
     writeClipboard("later 0 lab-one\nlater 0 lab-two\n");
@@ -2071,7 +2134,7 @@ export async function terminalComforts({
         return {
           state: tab.dataset.tabState ?? null,
           icon: !!tab.querySelector(".view-icon svg"),
-          dot: !!tab.querySelector(".state"),
+          dot: !!tab.querySelector(".state-mark"),
           name: tab.querySelector("[data-tab-name]").textContent,
         };
       })()`);
@@ -2079,7 +2142,7 @@ export async function terminalComforts({
         look.state !== null ||
         !look.icon ||
         look.dot ||
-        look.name !== "Preferences"
+        look.name !== "Settings"
       )
         fail(`the Preferences tab looks like a session's: ${json(look)}`);
       // The tab shortcuts work on it: move, next, previous.
@@ -2183,6 +2246,11 @@ export async function terminalComforts({
       ),
     );
   };
+  /** Picks a theme by its card, with the mouse. */
+  const chooseTheme = async (kind, theme) => {
+    const card = `[data-view=preferences] label:has(> [name=preference-${kind}-theme][value=${theme}])`;
+    await mouseClick(evaluate, card);
+  };
   const savedClipboard = readClipboard();
 
   try {
@@ -2192,7 +2260,7 @@ export async function terminalComforts({
       "the light theme from the system",
       async () =>
         (await pageTheme()) === "light" &&
-        (await option("theme.background")) === "#fbfbfc",
+        (await option("theme.background")) === "#fbfbfa",
     );
     await screenshot("theme-light");
     await emulateSystem("dark");
@@ -2200,7 +2268,7 @@ export async function terminalComforts({
       "the dark theme from the system",
       async () =>
         (await pageTheme()) === "dark" &&
-        (await option("theme.background")) === "#0b0d10",
+        (await option("theme.background")) === "#161818",
     );
     step("the theme followed the system setting, live");
 
@@ -2211,16 +2279,115 @@ export async function terminalComforts({
       "the light theme chosen, on the terminal beside",
       async () =>
         (await pageTheme()) === "light" &&
-        (await option("theme.background")) === "#fbfbfc" &&
+        (await option("theme.background")) === "#fbfbfa" &&
         /theme: light/.test(preferencesFile()),
     );
     const colours = await evaluate(
       `getComputedStyle(document.documentElement).backgroundColor`,
     );
-    if (colours !== "rgb(246, 247, 249)") {
+    if (colours !== "rgb(236, 238, 238)") {
       fail(`the page is not light: ${colours}`);
     }
     step("choosing the light theme applied it to the whole app and saved it");
+
+    // Another light theme, on the page and in the terminal; each is told
+    // apart, and every one of them reads.
+    await chooseTheme("light", "fog");
+    await until(
+      "the Fog theme, on the terminal beside",
+      async () =>
+        (await evaluate(`document.documentElement.dataset.palette`)) ===
+          "fog" &&
+        (await option("theme.background")) === "#d6d9da" &&
+        /light_theme: fog/.test(preferencesFile()),
+    );
+    await screenshot("theme-fog");
+    await chooseTheme("light", "daylight");
+    await until(
+      "Daylight again",
+      async () => (await option("theme.background")) === "#fbfbfa",
+    );
+    await checkContrast(evaluate, "Preferences beside a terminal", {
+      everyTheme: true,
+    });
+    step("another theme changed the page and the terminal at once");
+
+    // The search leaves only what has the words typed; a section's name at
+    // the side (or its entry in the palette) goes to it.
+    const searchSettings = (words) =>
+      evaluate(`(() => {
+        const field = document.querySelector("[data-view=preferences] [name=settings-search]");
+        field.focus();
+        field.value = ${JSON.stringify(words)};
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+    const settingsShown = () =>
+      evaluate(
+        `[...document.querySelectorAll("[data-view=preferences] [data-settings-section]")]
+          .filter((part) => part.checkVisibility())
+          .map((part) => part.dataset.settingsSection).join(" ")`,
+      );
+    await searchSettings("right click paste");
+    await until(
+      "only the section with the setting looked for",
+      async () => (await settingsShown()) === "terminal",
+    );
+    await screenshot("settings-search");
+    await searchSettings("");
+    await until("every section again", async () =>
+      /^appearance terminal keys .*approvals/.test(await settingsShown()),
+    );
+    await press("k", "KeyK", 75, CTRL);
+    await until("the palette", () =>
+      evaluate(`!!document.querySelector("input[name=palette-query]")`),
+    );
+    await paletteChoose(
+      evaluate,
+      "Settings: Updates",
+      "[data-palette-command=settings-updates]",
+    );
+    await until("the page at its updates", () =>
+      evaluate(`(() => {
+        const view = document.querySelector("[data-view=preferences]").getBoundingClientRect();
+        const part = document.querySelector("[data-settings-section=updates]").getBoundingClientRect();
+        return part.top >= view.top - 1 && part.bottom <= view.bottom + 1;
+      })()`),
+    );
+    step("the settings were searched, and opened at a section");
+
+    // The whole window larger, and as it was.
+    const widthBefore = await evaluate("window.innerWidth");
+    await setPreference("preference-interface-size", "125");
+    await until(
+      "a larger interface",
+      async () =>
+        (await evaluate("window.innerWidth")) < widthBefore * 0.9 &&
+        /interface_size: 125/.test(preferencesFile()),
+    );
+    await setPreference("preference-interface-size", "100");
+    await until(
+      "the interface as it was",
+      async () => (await evaluate("window.innerWidth")) === widthBefore,
+    );
+    step("the interface size changed the whole window");
+
+    // More room between the lines: fewer of them, and the cursor still.
+    const rowsBefore = await evaluate(`${terminal}.rows`);
+    await setPreference("preference-line-height", "150");
+    await setPreference("preference-cursor-blink", false);
+    await until(
+      "fewer, higher lines and a cursor that stays",
+      async () =>
+        (await evaluate(`${terminal}.rows`)) < rowsBefore &&
+        (await option("cursorBlink")) === false,
+    );
+    await setPreference("preference-line-height", "100");
+    await setPreference("preference-cursor-blink", true);
+    await until(
+      "the lines as they were",
+      async () => (await evaluate(`${terminal}.rows`)) === rowsBefore,
+    );
+    step("the line height and the cursor's blinking followed Preferences");
 
     // The terminal's font, size and scrollback, from Preferences.
     const columnsBefore = await evaluate(`${terminal}.cols`);
@@ -2335,17 +2502,16 @@ export async function terminalComforts({
     const current = async () =>
       Number((await results()).match(/^(\d+) of/)?.[1]);
     const first = await current();
+    // The search starts at the prompt and goes up from there.
+    if (first !== 100) fail(`the search started at match ${first}, not 100`);
     await press("Enter", "Enter", 13);
-    await until(
-      "the next match",
-      async () => (await current()) === (first % 100) + 1,
-    );
+    await until("the match above", async () => (await current()) === 99);
     await press("Enter", "Enter", 13, SHIFT);
-    await until("the previous match", async () => (await current()) === first);
-    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=next]`);
+    await until("the match below", async () => (await current()) === 100);
+    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=previous]`);
     await until(
-      "the next match (button)",
-      async () => (await current()) === (first % 100) + 1,
+      "the match above (button)",
+      async () => (await current()) === 99,
     );
     const selected = await evaluate(`${terminal}.getSelection()`);
     if (selected !== "line 29") fail(`the match is not selected: ${selected}`);
@@ -2523,6 +2689,21 @@ export async function terminalComforts({
     if (!same(readClipboard(), "not a selection")) {
       fail(`selecting copied while copy-on-select is off: ${readClipboard()}`);
     }
+
+    // A right-click opens the terminal's own short menu, and Escape gives the
+    // keys back.
+    await rightClick();
+    await until("the menu of the terminal", () =>
+      evaluate(
+        `["copy", "paste", "select-everything", "find"].every((id) => document.querySelector("[data-session-action=" + id + "]"))`,
+      ),
+    );
+    await press("Escape", "Escape", 27);
+    await until("the menu of the terminal closed", () =>
+      evaluate(
+        `!document.querySelector("[data-session-action=select-everything]") && !!document.activeElement?.closest(".terminal")`,
+      ),
+    );
 
     await openPreferencesBeside();
     await setPreference("preference-copy-on-select", true);

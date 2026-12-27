@@ -526,7 +526,7 @@ impl Item {
                 message: format!(
                     "the app's Python environment stays in {} for now: it is on another drive \
                      than {}, and an environment is not copied. It goes on working there. To \
-                     have it in the local folder, set it up again (Preferences, Python): it is \
+                     have it in the local folder, set it up again (Settings, Python): it is \
                      made in {} and the old one is then removed",
                     self.src.display(),
                     self.local().display(),

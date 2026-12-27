@@ -497,7 +497,7 @@ test("the form of a profile closes with its workspace", async () => {
 
   expect(find("[data-credentials-form]")).toBeNull();
   expect(notice()).toContain(
-    "Closed with the workspace site-a: “Edit admin” in Credentials.",
+    "Closed with the workspace site-a: “Edit admin” in Logins.",
   );
   // And what the view does now is for the one open.
   await click('[data-profile="admin"] [data-profile-edit]');
@@ -520,7 +520,7 @@ test("a form with something typed is asked about before the switch", async () =>
   await chooseB();
   const question = find("[data-confirm-switch]")!;
   expect(question.textContent!.replace(/\s+/g, " ")).toContain(
-    "“Edit admin” in Credentials is not saved; switching closes it and drops what you typed.",
+    "“Edit admin” in Logins is not saved; switching closes it and drops what you typed.",
   );
   expect(document.activeElement).toBe(find("[data-switch=cancel]"));
   await click("[data-switch=cancel]");

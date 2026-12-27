@@ -80,7 +80,7 @@ pub fn run(args: &[String]) -> Result<(), Failure> {
             .map_err(|error| Failure::Error(error.to_string()))?
             .ok_or_else(|| {
                 Failure::Error(format!(
-                    "there is no secret called {} in this workspace: add it in the Credentials view",
+                    "there is no secret called {} in this workspace: add it in the Logins view",
                     options.secret
                 ))
             })?

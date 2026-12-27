@@ -246,7 +246,7 @@
     border: 0;
     border-radius: var(--radius-sm);
     font: inherit;
-    font-size: var(--text-2xs);
+    font-size: var(--text-xs);
     cursor: pointer;
   }
 

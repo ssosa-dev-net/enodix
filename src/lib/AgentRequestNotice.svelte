@@ -7,7 +7,7 @@
   // takes focus, shown until dismissed. What was handed out stays on it
   // until then, however many requests that got nothing follow (an asker
   // cannot push it out); those are counted, the last one named. A job's own processes are not
-  // shown: the user started the job. The Credentials view lists them all.
+  // shown: the user started the job. The Logins view lists them all.
   import { onMount } from "svelte";
   import {
     askedFor,
@@ -88,7 +88,7 @@
     {/if}
     <p class="hint">
       It did not ask as a job of the app. If you do not know it, close it. The
-      Credentials view lists what was asked lately.
+      Logins view lists what was asked lately.
     </p>
     <div class="actions">
       <button

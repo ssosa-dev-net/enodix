@@ -3,6 +3,7 @@
   // port of the hosts that were asked, and whether the workspace has it.
   // What it lacks can be chosen, named and added as hosts; what may be a
   // host already is only shown as such. Nothing is written before "Add".
+  import { dateTimeText } from "./when";
   import {
     addNeighbours,
     inventory,
@@ -60,8 +61,9 @@
   let report = $state<AddReport | null>(null);
 
   closesWithWorkspace(
-    () => (adding ? "the neighbours to add as hosts" : null),
+    () => (adding ? "the form for the neighbours to add as hosts" : null),
     () => adding !== null,
+    "neighbours",
   );
 
   const tree = $derived(inventory.workspace?.tree);
@@ -168,7 +170,7 @@
     (list?.hosts ?? []).filter((host) => host.failed || host.notes.length > 0),
   );
 
-  const when = (at: string) => new Date(at).toLocaleString();
+  const when = (at: string) => dateTimeText(new Date(at));
 
   const EVIDENCE = {
     serial: "serial number",

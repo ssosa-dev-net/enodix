@@ -24,6 +24,7 @@ import {
   appData,
   checkContrast,
   checkOpenFolderQuestion,
+  chooseEntry,
   clickButton,
   closeHostEditor,
   closeTabOf,
@@ -48,6 +49,7 @@ import {
   userData,
   windowOpen,
   workspace,
+  clickEntry,
 } from "./helpers.mjs";
 
 /**
@@ -190,12 +192,8 @@ export async function hostSelection({
       json([
         "connect-all",
         "run-snippet",
-        "run-script",
-        "send-file",
-        "fetch-file",
         "back-up",
-        "enrich",
-        "neighbours",
+        "more-jobs",
         "edit-setting",
         "move",
         "delete",
@@ -206,7 +204,7 @@ export async function hostSelection({
       fail("the right-click changed the selection");
     await screenshot("host-selection-menu");
     step(
-      "the context menu on a selected row offered Connect, the seven jobs, Edit setting, Move to and Delete",
+      "the context menu on a selected row offered Connect, the jobs, Edit setting, Move to and Delete",
     );
 
     // Edit setting, Move to and Delete on the selection (#147): each asks
@@ -472,7 +470,7 @@ export async function workspaces({
   const exists = (selector) =>
     evaluate(`!!document.querySelector(${json(selector)})`);
   const clickOn = (selector) => mouseClick(evaluate, selector);
-  const openName = () => text("[data-open-workspaces] span");
+  const openName = () => text("[data-workspace-menu] span");
   const second = join(userData, "customers", "customer-b");
   const idOf = (folder) =>
     readFileSync(join(folder, "_workspace.yaml"), "utf8").match(
@@ -483,7 +481,7 @@ export async function workspaces({
       (row) => row.dataset.workspace + (row.dataset.workspaceOpen === undefined ? "" : " (open)"),
     )`);
   const openSwitcher = async () => {
-    await clickOn("[data-open-workspaces]");
+    await chooseEntry(evaluate, "[data-workspace-menu]", "workspaces");
     await until("the workspace switcher", () =>
       exists("[data-dialog=workspaces] [data-workspace]"),
     );
@@ -583,9 +581,12 @@ export async function workspaces({
   await until("the empty workspace's offer", () =>
     exists("[data-side-view=hosts] [data-hosts-empty]"),
   );
-  for (const kind of ["host", "csv", "nornir"]) {
-    if (!(await exists(`[data-hosts-empty] [data-hosts-empty-add=${kind}]`))) {
-      fail(`the empty workspace does not offer ${kind}`);
+  for (const way of [
+    "[data-hosts-empty-add=host]",
+    "[data-hosts-empty-import]",
+  ]) {
+    if (!(await exists(`[data-hosts-empty] ${way}`))) {
+      fail(`the empty workspace does not offer ${way}`);
     }
   }
   await screenshot("empty-workspace");
@@ -1027,6 +1028,26 @@ export async function paletteActions({
     // Every side view and view tab is checked for contrast (#79).
     await checkContrast(evaluate, `side view ${view}`);
   }
+
+  // An address no host has: Quick connect with it filled in; then back to
+  // the session.
+  await key(ctrlK);
+  await until("the palette's input focused", () =>
+    evaluate(`document.activeElement?.name === "palette-query"`),
+  );
+  await type("203.0.113.77");
+  await until("the row for an address", () =>
+    exists(`${palette} [data-palette-address][aria-selected=true]`),
+  );
+  await key(enter);
+  await until("Quick connect with the address", () =>
+    evaluate(
+      `[...document.querySelectorAll("input[name=host]")].some((input) => input.value === "203.0.113.77" && input.checkVisibility())`,
+    ),
+  );
+  await mouseClick(evaluate, "[role=tab][data-tab-state=connected]");
+  await until("the session shown again", () => exists(SHOWN_SESSION));
+
   await run("fold-side-view", "fold side view");
   await until("the side view folded from the palette", () =>
     exists("[data-rail-folded]"),
@@ -1097,6 +1118,46 @@ export async function paletteActions({
   await until(
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
+  );
+
+  // Before anything is typed: the hosts connected to last, and what fits the
+  // session in front (#705).
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
+  await key(ctrlK);
+  await until("the palette's first list", () =>
+    exists(`${palette} ${action("session-duplicate")}`),
+  );
+  await checkContrast(evaluate, "palette as it opens");
+  await key(escape);
+  await until("the palette closed", async () => !(await exists(palette)));
+
+  // A theme by its name, and the system's again.
+  const shownPalette = () =>
+    evaluate("document.documentElement.dataset.palette");
+  const themeBefore = await shownPalette();
+  await run("theme-ember", "theme ember", "enter");
+  await until(
+    "Ember from the palette",
+    async () => (await shownPalette()) === "ember",
+  );
+  await run("theme-graphite", "theme graphite");
+  await run("theme-system", "theme system");
+  await until(
+    "the system's theme from the palette",
+    async () => (await shownPalette()) === themeBefore,
+  );
+
+  // An action of the session in front, which has no key to remember.
+  await run("session-hex-view", "hex view");
+  await until("the hex view from the palette", () =>
+    exists(`${SHOWN_SESSION} [data-hex-view]`),
+  );
+  await run("session-hex-view", "hex view");
+  await until(
+    "the hex view closed from the palette",
+    async () => !(await exists(`${SHOWN_SESSION} [data-hex-view]`)),
   );
 }
 
@@ -1283,7 +1344,7 @@ export async function searchAndFilter({
     "the filter bar's Run snippet and Back up configs opened a job tab for the filter's hosts",
   );
 
-  await clickOn("[data-filter-delete]");
+  await chooseEntry(evaluate, "[data-filter-more]", "delete-filter");
   await until("the delete confirmation", () => exists("[role=dialog] form"));
   await clickOn("[role=dialog] form button[type=submit]");
   await until("the filters file removed", () => !existsSync(filters));
@@ -1307,7 +1368,7 @@ export async function searchAndFilter({
       `document.querySelector("[role=dialog] [role=alert]")?.textContent ?? ""`,
     );
   const deleteActiveFilter = async () => {
-    await clickOn("[data-filter-delete]");
+    await chooseEntry(evaluate, "[data-filter-more]", "delete-filter");
     await until("the delete confirmation", () => exists("[role=dialog] form"));
     await clickOn("[role=dialog] form button[type=submit]");
     await until("the filters file removed", () => !existsSync(filters));
@@ -1687,10 +1748,7 @@ export async function editInventory({
   const additions = await evaluate(
     `[...document.querySelectorAll("[data-add-entries] [data-add]")].map((b) => b.dataset.add)`,
   );
-  if (
-    JSON.stringify(additions) !==
-    '["host","folder","csv","nornir","ssh-config","securecrt","mobaxterm","putty","export"]'
-  ) {
+  if (JSON.stringify(additions) !== '["host","folder","import","export"]') {
     fail(`the add control offers ${JSON.stringify(additions)}`);
   }
   await screenshot("add-menu");
@@ -1707,15 +1765,13 @@ export async function editInventory({
   );
 
   // A folder and a host, created from the add control at the top level.
-  await clickOn("[data-workspace-settings]");
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add=folder]");
+  await chooseEntry(evaluate, "[data-workspace-menu]", "settings");
+  await chooseEntry(evaluate, "[data-add-menu]", "folder");
   await until("the new folder dialog", dialogOpen);
   await fillForm({ name: "Edge" }, dialog);
   await until("the Edge folder on disk", () => existsSync(file("Edge")));
   await until("the new folder dialog closed", dialogClosed);
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add=host]");
+  await chooseEntry(evaluate, "[data-add-menu]", "host");
   await until("the new host dialog", dialogOpen);
   await fillForm({ name: "edge-r1", address: "10.9.0.1" }, dialog);
   await until(
@@ -2193,7 +2249,7 @@ export async function editInventory({
     })()`);
   const openPlatforms = async (from) => {
     if (from === "sheet") {
-      await clickOn(".side [data-open-platforms]");
+      await chooseEntry(evaluate, "[data-workspace-menu]", "platforms");
     } else {
       // Ctrl+K, then the palette's command.
       await evaluate(
@@ -2217,7 +2273,7 @@ export async function editInventory({
     await until(`the platforms tab (from the ${from})`, platformsShown);
   };
   const closePlatforms = async () => {
-    await clickOn(`${platformsDialog} [data-platform-action=close]`);
+    await closeTabOf(evaluate, platformsDialog);
     await until(
       "the platforms tab closed",
       async () =>
@@ -2245,6 +2301,14 @@ export async function editInventory({
       fail(`the built-in platform ${name} is not listed as built in`);
     }
   }
+  // The file is written a moment before its row offers to reset it.
+  const resetEos = async () => {
+    const button = `${platformRow("eos")} [data-platform-action=reset]`;
+    await until("eos offering to be reset", () =>
+      evaluate(`!!document.querySelector(${JSON.stringify(button)})`),
+    );
+    await clickOn(button);
+  };
   await clickOn(`${platformsDialog} [data-platform-action=new]`);
   await until("the new platform form", formOpen);
   if (
@@ -2319,7 +2383,7 @@ export async function editInventory({
     "eos listed as changed",
     async () => (await platformSource("eos")) === "changed",
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the reset built-in gone from the platforms file",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2343,7 +2407,7 @@ export async function editInventory({
   await until("the added guarded command in the platforms file", () =>
     contents(platformsFile)?.endsWith("eos:\n  guarded_commands: kill all\n"),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the guarded command gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2363,7 +2427,7 @@ export async function editInventory({
       contents(platformsFile) ?? "",
     ),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the secret pattern gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2385,7 +2449,7 @@ export async function editInventory({
       contents(platformsFile) ?? "",
     ),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the least number of lines gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2510,7 +2574,7 @@ export async function editInventory({
     );
   };
   await openMenu(folderRow("Edge"));
-  await click("Move to…");
+  await clickEntry(evaluate, "move");
   await until("the move dialog", dialogOpen);
   await fillForm({ folder: "Lab" }, dialog);
   await until("the moved folder", () =>
@@ -2526,10 +2590,10 @@ export async function editInventory({
     ),
   );
   await openMenu(folderRow("Lab/Edge"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the empty folder deleted", () => !existsSync(file("Lab/Edge")));
   await openMenu(folderRow("Lab"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the delete confirmation", async () =>
     /Lab holds \d+ files, 2 of them hosts\./.test(await text("[role=dialog]")),
   );
@@ -2563,7 +2627,7 @@ export async function editInventory({
     exists(folderRow("Conflict")),
   );
   await openMenu(folderRow("Conflict"));
-  await click("Delete");
+  await clickEntry(evaluate, "delete");
   await until("the question about the unread host", async () =>
     (await text("[role=dialog]")).includes(
       "Conflict holds 1 file, a host that could not be read.",

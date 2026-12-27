@@ -1,9 +1,10 @@
 //! Every approval kept on this computer, in one list, and taking one or
 //! all of them back (#211).
 //!
-//! [`KeptApprovals`] reads the three files approvals are kept in: the
-//! nine kinds of [`super::Approvals`], the hosts the SSH agent is always
-//! forwarded to ([`AgentApprovals`]) and the port forwards always opened
+//! [`KeptApprovals`] reads the four files approvals are kept in: the
+//! kinds of [`super::Approvals`], the hosts the SSH agent is always
+//! forwarded to ([`AgentApprovals`]), those whose programs always show
+//! their windows here ([`X11Approvals`]) and the port forwards always opened
 //! ([`RemoteForwardApprovals`]). Each is given with what it lets happen and
 //! exactly what it covers, in words, and with when it was given if the file
 //! says (approvals kept before #211 have no date, and that is what is
@@ -13,7 +14,7 @@
 //! what the entry holds and never from its place in the file, so it takes
 //! what the user saw or nothing. It counts from the next check: the next
 //! connection, job, host of a running job or backup. **What already runs
-//! under it is left alone**: an open forward, a forwarded agent, a proxy
+//! under it is left alone**: an open forward, a forwarded agent, X11, a proxy
 //! command and the anti-idle text of a session end with that session. A
 //! connection cannot be told apart from what it was approved for without
 //! closing it under the user's hands, and a forward can be stopped by

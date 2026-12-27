@@ -29,6 +29,8 @@ export interface JobDraft {
   label: string;
   /** A plan already made (Run again, a saved job): starts at pre-flight. */
   planned: ShownPlan | null;
+  /** What its pre-flight shows now (its tab is named after it). */
+  step?: JobPlan["step"];
   /** "Go on anyway" was pressed (#488): the pre-flight has it ticked. */
   goOnAnyway?: boolean;
   /** The id of the plan its pre-flight shows now, which the shell keeps
@@ -115,12 +117,13 @@ export function draftTitle(subject: string | null): string {
   if (draft.kind === "backup") return `Back up ${draft.label}`;
   if (draft.kind === "enrich") return `Fill in ${draft.label}`;
   if (draft.kind === "neighbours") return `Neighbours of ${draft.label}`;
-  if (draft.kind === "file" && !draft.planned)
+  if (draft.kind === "file" && !draft.planned && !draft.step)
     return `Send file to ${draft.label}`;
-  if (draft.kind === "fetch" && !draft.planned)
+  if (draft.kind === "fetch" && !draft.planned && !draft.step)
     return `Fetch file from ${draft.label}`;
-  const what = draft.planned
-    ? stepTitle(draft.planned.step)
+  const step = draft.step ?? draft.planned?.step;
+  const what = step
+    ? stepTitle(step)
     : draft.kind === "script"
       ? "Script"
       : "Snippet";
