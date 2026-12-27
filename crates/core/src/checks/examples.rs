@@ -77,6 +77,11 @@ pub fn example_rules() -> Vec<CheckRule> {
                     must_not_have: all(&["feature telnet"]),
                     ..part(&["nxos"])
                 },
+                // Telnet is off there until this block turns it on.
+                CheckPart {
+                    must_not_have: all(&["management telnet"]),
+                    ..part(&["eos"])
+                },
                 CheckPart {
                     must_not_have: all(&["set system services telnet *"]),
                     ..part(&["junos"])
