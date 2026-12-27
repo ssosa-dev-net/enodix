@@ -285,7 +285,7 @@ On a host's or folder's details, each setting shows its effective value and wher
 
 ![A host's connection settings in its editor: reconnect inherited from its folder, and its port forwards](../images/host-settings.png)
 
-To edit the settings of a whole folder, select it and use its details, or click the **Workspace settings** button at the top of the Hosts view for the top folder (the workspace root).
+To edit the settings of a whole folder, select it and use its details, or choose **Workspace settings** in the menu of the workspace's name, at the top of the Hosts view, for the top folder (the workspace root).
 
 ## Other files at the workspace root
 
@@ -303,7 +303,7 @@ enodix keeps the credential profiles of a workspace under this identifier on eac
 
 ### `_filters.yaml`
 
-Saved filters, shown as chips under the filter box. Each filter is a name and the conditions a host must all meet:
+Saved filters, shown as words under the filter box. Each filter is a name and the conditions a host must all meet:
 
 ```yaml
 Arista in Madrid:
@@ -447,7 +447,7 @@ See [sessions.md](sessions.md) and [multi-send.md](multi-send.md) for how this p
 
 **Filter box.** The **Filter hosts** box at the top of the **Hosts** view narrows the tree as you type. Every word you type must be found in some field of the host: its name, address, tags (inherited ones included), vendor, model, platform, role, site, any other detail or a custom field value. Press **Escape** to clear it: the folders go back to how they were open before you typed (the host you selected meanwhile stays in view). The tree stays quick with tens of thousands of hosts: while it is still finding the hosts for what you typed, the keys you type meanwhile are taken together.
 
-**Saved filters.** The chips under the box show the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied you can run a snippet or script, send a file or back up configs on exactly the hosts it shows, or delete the filter.
+**Saved filters.** The words under the box are the filters of `_filters.yaml`. Click one to show only its hosts (click again to show everything). While a filter is applied, **Run snippet…** and **Back up** beside it work on exactly the hosts it shows; its "…" has the other jobs and **Delete filter…**.
 
 **Search palette.** **Ctrl+K** opens the command palette to search hosts and snippets from anywhere. Matches on the name come first, then address, tags and other fields.
 
@@ -468,7 +468,7 @@ If the file system refuses one host after the checks, the others are still done 
 
 Everything in a host file can be changed in the app, and the app writes the YAML for you.
 
-- **New host…** and **New folder…** are in the **+** menu at the top of the view and in the tree's context menu. They create in the selected folder.
+- **New host…** and **New folder…** are in the **Add** menu at the top of the view (as **Host…** and **Folder…**) and in the tree's context menu. They create in the selected folder.
 - Select a host to see its details sheet; **Edit host** (**Ctrl+Shift+E**) opens an editor in a tab with room for every field: Device, Location, Connection, Tags, Custom fields and Description.
 - Right-click a host or folder for **Rename…**, **Move to…** and **Delete…**, or drag it onto another folder. Names cannot start with `.` or `_`, contain characters that file names cannot hold, or be longer than 245 bytes (245 plain letters, fewer with accents or in other scripts); every import checks its host and folder names the same way.
 
@@ -526,7 +526,7 @@ The [pre-flight list](jobs.md#the-pre-flight-list) of a job names each folder fi
 
 ## Import hosts
 
-Right-click a folder, or use the **+** menu, to import into it.
+Right-click a folder, or use **Add**, **Import** at the top of the view, to import into it.
 
 From NetBox or Nautobot there is no window: the headless `enodix-cli netbox` command syncs their devices into the workspace, one way and without deleting anything (see [the headless binary](cli.md#keep-the-inventory-in-step-with-netbox-or-nautobot)).
 
@@ -655,7 +655,7 @@ Every import finishes with a report of what was created, replaced, skipped and w
 
 ## Exporting hosts
 
-**Export hosts…** in the **+** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
+**Export hosts…** in the **Add** menu of the Hosts view saves the hosts the tree shows: everything, or what the typed words and the active saved filter leave. Name the file `.csv` or `.json` in the save dialog.
 
 - **CSV** uses the columns of the CSV import (`name`, `address`, `vendor`, `platform`, `tags`, `folder`, the settings, your custom fields…), so **Import from CSV…** with the suggested mapping brings the hosts back, folders included. A column nobody fills is left out.
 - **JSON** is what `enodix-cli inventory` prints for those hosts: the settings as they apply once inherited, the jump hosts in order, the folders and the problems of the workspace.

@@ -5,6 +5,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { inventory } from "./inventory.svelte";
+import { jobDrafts } from "./jobTabs.svelte";
 import JobsSideView from "./JobsSideView.svelte";
 import { liveJobs, RUNS_LOOK_MS } from "./jobs.svelte";
 import type { RunList, StoredRun } from "./jobs";
@@ -154,4 +155,38 @@ test("a reading that answers late never replaces a later one", async () => {
   flushSync();
   expect(row("now")).not.toBeNull();
   expect(row("before")).toBeNull();
+});
+
+test("New job starts one on the folder chosen beside it", async () => {
+  const view = workspaceView("/ws");
+  view.tree.folders = [{ ...view.tree, path: "Site", name: "Site" }];
+  inventory.workspace = view;
+  await open();
+  const select = document.querySelector<HTMLSelectElement>(
+    "[name=new-job-folder]",
+  )!;
+  expect([...select.options].map((option) => option.value)).toEqual([
+    "",
+    "Site",
+  ]);
+  select.value = "Site";
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  flushSync();
+  document.querySelector<HTMLElement>("[data-new-job-menu]")!.click();
+  flushSync();
+  const kinds = [...document.querySelectorAll<HTMLElement>("[data-new-job]")];
+  expect(kinds.map((entry) => entry.dataset.newJob)).toEqual([
+    "run-snippet",
+    "back-up",
+    "run-script",
+    "send-file",
+    "fetch-file",
+    "enrich",
+    "neighbours",
+  ]);
+  kinds[0].click();
+  flushSync();
+  expect(
+    Object.values(jobDrafts).map(({ kind, target }) => [kind, target]),
+  ).toEqual([["snippet", { kind: "folder", path: "Site" }]]);
 });

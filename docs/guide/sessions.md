@@ -1796,7 +1796,7 @@ channel opens none of them.
 ### Port forwards without a terminal
 
 To use a host's forwards and nothing else, as `ssh -N` does, choose **Port
-forwards** in its context menu in the Hosts view, under **Open** in its
+forwards** in its context menu in the Hosts view, in the "…" of its
 details, or in the command palette (**Port forwards of** *host*, for the
 selected host). It is offered for SSH hosts. A tab opens with a connection
 of its own, through the host's jump hosts and proxy and with its credential

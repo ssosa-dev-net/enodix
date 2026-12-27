@@ -132,6 +132,12 @@ export async function sidePanels({
   // The toolbar of text buttons is gone.
   if (await exists(".toolbar")) fail("the toolbar is still there");
   step(`the rail has ${icons.length} named icons with tooltips`);
+  // Their names stand under them (#705), none cut.
+  const names = await evaluate(`[...document.querySelectorAll(
+    "[data-rail] .label, [data-open-preferences] .label")].map((label) => ({
+      name: label.textContent, cut: label.scrollWidth > label.parentElement.clientWidth }))`);
+  if (names.length !== 6 || names.some((label) => !label.name || label.cut))
+    fail(`the names under the rail's icons: ${JSON.stringify(names)}`);
 
   // Each icon shows its view; the open one folds it; any icon brings it back.
   for (const view of ["snippets", "jobs", "backups", "credentials", "hosts"]) {

@@ -609,8 +609,8 @@ which would start a download nobody asked for.
 
 ## Send a file to many hosts
 
-**Send file…** is beside Run snippet and Run script: on a folder's or
-host's details sheet, in the tree's context menu and on a saved filter.
+**Send file…** is under **More jobs** in the menu of a host or a folder, in
+the "…" of a saved filter, and under **New job** in the Jobs view.
 Like every job it takes a folder, a saved filter, one host or a few
 chosen hosts: select them in the tree with Ctrl+click or Shift+click,
 then use the context menu on one of them. It opens a job tab:

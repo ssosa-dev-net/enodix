@@ -35,10 +35,12 @@ The hosts are one of:
 
 ## Start a job
 
-Right-click a folder or a host in the Hosts view, or open its details
-sheet, and choose **Run snippet…**, **Run script…**, **Send file…**,
-**Fetch file…** or **Back up configs**. A saved filter has the same
-buttons beside it.
+Right-click a folder or a host in the Hosts view and choose **Run
+snippet…**, **Back up configs** or, under **More jobs**, **Run script…**,
+**Send file…** or **Fetch file…**. The "…" of its details sheet has the same
+entries. The active saved filter has **Run snippet…** and **Back up** beside
+it and the others in its "…". Or press **New job** at the top of the Jobs
+view, which runs on the folder chosen beside it.
 With several hosts selected, the context menu offers only the jobs, each on
 exactly those hosts.
 
@@ -697,8 +699,8 @@ of the other names shown:
 
 ### Correcting them in the app
 
-Click the **Platform definitions** button in the toolbar of the Hosts
-view. The tab lists every definition, marked as built in, changed or your
+Choose **Platform definitions** in the menu of the workspace's name, at the
+top of the Hosts view. The tab lists every definition, marked as built in, changed or your
 own. One that no real device has been tried with yet, only the vendor's
 manuals (`nxos` so far), says **not verified on a real device** there and
 where you choose a host's platform. **Edit** changes one, **New platform…** adds your own, **Reset** puts a

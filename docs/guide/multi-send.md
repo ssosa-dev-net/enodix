@@ -13,9 +13,8 @@ There is one multi-send group for the whole app. Add a terminal to it:
 
 - in the session menu, **Join the multi-send group**, or press
   Ctrl+Shift+M with the terminal active;
-- with the group button in a pane's tab bar (**Add this pane's tabs to the
-  multi-send group**, or in the pane's "…" menu **Add this pane's tabs to
-  multi-send**), which adds every session tab of the pane at once.
+- with **Add this pane's tabs to multi-send** in a pane's "…" menu, which
+  adds every session tab of the pane at once.
 
 A local shell never joins: the session menu does not offer it, and adding a
 pane's tabs leaves it out.

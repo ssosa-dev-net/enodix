@@ -24,7 +24,8 @@ it, and the terminals in tabs and split panes.
   it); Win+Z and Win+arrow keys still snap.
 - **Activity rail** (left edge): icons for the side views Hosts, Snippets,
   Jobs, Config backups and Credentials, with Preferences (the gear) at the
-  foot. Clicking the open view's icon folds the side view away; any icon
+  foot. Their names stand under them; **Left rail** in Preferences turns the
+  names off, for a narrower rail. Clicking the open view's icon folds the side view away; any icon
   while folded opens its view. The Hosts icon is marked while workspace
   files have problems and the view is not shown; the Jobs icon counts
   running jobs; Credentials is marked while profiles are missing. The
@@ -79,17 +80,32 @@ it, and the terminals in tabs and split panes.
 - **Side view**: what the rail selected, resizable by its edge
   (double-click resets it). The side view, its width and whether it is
   folded are remembered.
-- **Export hosts…** is the last entry of the Hosts view's **+** menu: it saves the hosts the tree shows (the typed words and the active filter) as CSV or JSON; a notice under the filter says how many were saved and what was left out (see [inventory](inventory.md#exporting-hosts)).
+- **Workspace menu**: the workspace's name at the top of the Hosts view opens
+  **Switch workspace…**, **Search everything…**, **Workspace settings** (what
+  every host inherits), **Platform definitions** and **Highlight rules**.
+- **Add** (top of the Hosts view): **Host…**, **Folder…**, **Import** (CSV,
+  Nornir, SSH config, SecureCRT, MobaXterm, PuTTY or KiTTY) and **Export
+  hosts…**, all in the selected folder.
+- **Saved filters** stand under the search field as words; the one applied is
+  underlined, with **Run snippet…** and **Back up** on the hosts it shows. Its
+  "…" has the other jobs and **Delete filter…**.
+- **Export hosts…** is the last entry of the Hosts view's **Add** menu: it saves the hosts the tree shows (the typed words and the active filter) as CSV or JSON; a notice under the filter says how many were saved and what was left out (see [inventory](inventory.md#exporting-hosts)).
 - **Details sheet**: a host's or folder's details, opened when asked for
-  (the row's details control, the tree's context menu, Ctrl+Shift+D, or
-  Details in a session's menu), over the lower part of the Hosts view. It
+  (the row's details control, Ctrl+Shift+D, or a folder's context menu), over the lower part of the Hosts view. It
   follows the selection and goes back to the tree with "Back to the tree"
   or Escape. It shows one item only: it closes when several hosts are
   selected. A host shows as a summary that fits the sheet without
   scrolling: name, environment, address, jump host and proxy, Connect (and the
-  other protocols), the Open, Run and More menus, a short list (vendor,
+  other protocols), a "…" menu, a short list (vendor,
   model, site, platform, credential profile) and Edit host (Ctrl+Shift+E),
   which opens the host editor tab with every field.
+- **A host's menu** is the same list in the tree (a right click) and behind the
+  "…" of its details: Files and Port forwards, Run snippet…, Back up config,
+  **More jobs** (Run script…, Send file…, Fetch file…, Fill in from device…,
+  Find neighbours…), Config history, Ping, Traceroute, Edit…, Move… and
+  Delete…; the tree's starts with Connect, the details have Session logs. A
+  folder's menu has New host…, New folder…, **Import**, the same jobs and its
+  settings.
 - **Several hosts**: Ctrl+click in the Hosts view's tree adds a
   host to the selection or takes it out; Shift+click selects the hosts
   between the last one clicked and this one, as the tree shows them (open
@@ -97,8 +113,9 @@ it, and the terminals in tabs and split panes.
   Hosts view says how many are selected, with a button to clear them;
   Escape in the tree clears them too. The context menu on one of them
   offers Connect (a tab for each host; more than 5 ask first, production
-  hosts ask again), the jobs (Run snippet…, Run script…, Send file…, Fetch
-  file…, Back up configs, Fill in from devices, Find neighbours), each on exactly those hosts, and
+  hosts ask again), the jobs (Run snippet…, Back up configs and, behind **More jobs**, Run
+  script…, Send file…, Fetch file…, Fill in from devices… and Find
+  neighbours…), each on exactly those hosts, and
   Edit setting… (one setting written to each, the files that will change
   listed first), Move to… and Delete… (which names the count). A folder's
   menu has Connect to all hosts. Of the hosts opened in one go, one tries
@@ -124,7 +141,8 @@ it, and the terminals in tabs and split panes.
   knowing of it (markers) and, unless it is connected, its status. At its
   right end are **Files** (this host's files, for SSH), **Snippets** (to send
   one to this session), the search of the terminal and a "…" menu with every
-  action; in a narrow pane the buttons move into the menu. The same menu is
+  action, in three groups: **Terminal**, **Send** and **Session**; in a narrow
+  pane the buttons move into the menu. The same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
   offset, hex and ASCII (see [Sessions](sessions.md)). Its **Record…** entry
@@ -136,8 +154,8 @@ it, and the terminals in tabs and split panes.
   session, each with **Stop**, your own marked **(yours)** (see [Port forwards](sessions.md#port-forwards)); before a port forward of a workspace host first opens (local, dynamic or remote), the session's pane asks whether to open it. Forwards are added, changed and removed in the host editor's **Port forwards**, and your own (kept on this computer only) under **Your forwards, on this computer** (see [Port forwards](inventory.md#port-forwards)). While a device's programs may show their windows here, the header says **X11** or **X11 full** with **Stop** (see [X11 forwarding](sessions.md#x11-forwarding)); before that is on, the session's pane asks. With back up on login, the header says **Back up?** while the backup asks its first question (a bar under the terminal names the lines it would send), **Backing up** while it runs out of sight, then **Backed up** or **Not backed up** (see [Back up on login](config-backups.md#back-up-on-login)). A telnet or serial session that answered the device's login questions from the credential profile says **Login answered**, or **Login and enable answered** once it entered privileged mode with the profile's enable secret (see [Sessions](sessions.md)). A session that goes over a [shared connection to a jump host](sessions.md#shared-connections-to-jump-hosts) says **shared connection** after the jump host's name, and its menu has **Close shared connections…**. An empty pane offers the palette and quick
   connect (SSH with a password, a key file or the agent, Telnet, serial or a local shell on your own computer; so the **+**
   button of a pane reaches a local shell too). In a narrow pane at the window's top-right, the pane's
-  buttons (new connection, multi-send, split right and down, close pane)
-  fold into a "…" button that lists them. The divider between two panes
+  buttons (new connection, split right and down, close pane) fold into its
+  "…" menu, which also adds the pane's tabs to the multi-send group. The divider between two panes
   drags, moves with the arrow keys, and a double click evens the two. A
   restored layout (see Sessions) shows each tab closed, with one button to
   connect it, and a card with **Connect all** that leaves production hosts to
@@ -209,6 +227,8 @@ it, and the terminals in tabs and split panes.
 - **A saved job that moves files**: one click on it asks first, with what it
   does with files of this computer, unless you saved it here or said yes
   before ([Saved jobs that move files](jobs.md#saved-jobs-that-move-files)).
+- **New job** (top of the Jobs view): every kind of job, on the folder chosen
+  beside it (the whole workspace at first).
 - **Schedules** (the Jobs view, under Saved jobs): the workspace's
   schedules on this computer, each with what it runs, when, when it is
   next due and how its last run went (click it to open that run); **New…**
@@ -258,9 +278,8 @@ it, and the terminals in tabs and split panes.
   listed too ("Session log", with its file), as it may be missing its end.
   The user is the account the app runs as, asked of the system; a name the
   system did not give (taken from the environment) is marked so.
-- **Send a file to many hosts**: **Send file…** sits beside Run snippet
-  and Run script (a folder's or host's details sheet, the tree's context
-  menu, a saved filter's actions) and opens a job tab with a pre-flight
+- **Send a file to many hosts**: **Send file…** is under **More jobs** in the menu of a host, a folder or
+  several hosts, in a saved filter's "…" and under **New job** in Jobs, and opens a job tab with a pre-flight
   list and a per-host result. **Check the free space of every device first**
   in the pre-flight asks each device before anything is sent, and lets you
   decide when the file does not fit on one or one does not say
@@ -295,8 +314,7 @@ it, and the terminals in tabs and split panes.
   each platform needs, transfers and the limits.
 - **Port forwards tab**: an SSH host's port forwards on a connection of
   their own, with no terminal, titled "Forwards" and the host's name. Open it
-  from the host's details sheet (**Open**), the tree's context menu, or the
-  palette, which names the selected host. It lists each forward with its
+  from the host's menu or the palette, which names the selected host. It lists each forward with its
   state and **Stop** or **Start**, says why a connection was lost and offers
   **Connect again**; closing it closes the connection and every port. It
   opens in the main window only. See
@@ -310,8 +328,7 @@ it, and the terminals in tabs and split panes.
   [Neighbours](neighbours.md).
 - **Network tools tab**: ping, traceroute, a subnet calculator and a MAC
   vendor lookup, titled "Tools" and the host's name, or "Network tools". Open
-  it with **Ping** or **Traceroute** in the tree's context menu or under
-  **Open** in the host's details sheet, or from the palette, which has all
+  it with **Ping** or **Traceroute** in the host's menu, or from the palette, which has all
   four. It opens in the main window only. See [Network tools](network-tools.md).
 - **Real windows**: a job run and a host's config history can open in a
   window of their own ("Open in window") and dock back. Closing the main

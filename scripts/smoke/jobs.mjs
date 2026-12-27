@@ -30,6 +30,7 @@ import {
   checkContrast,
   checkHeaderLine,
   checkOwnFrame,
+  chooseEntry,
   clickButton,
   closeHostEditor,
   closePreferences,
@@ -360,6 +361,22 @@ export async function jobs({
     exists('[data-snippet="Job check"]'),
   );
   await showSideView(evaluate, "hosts");
+
+  // From the Jobs view (#705), on the folder chosen beside New job.
+  await showSideView(evaluate, "jobs");
+  await evaluate(`(() => {
+    const select = document.querySelector("[name=new-job-folder]");
+    select.value = "Jobs";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await chooseEntry(evaluate, "[data-new-job-menu]", "run-snippet");
+  await until("the run-snippet tab from New job", () => atStep("snippet"));
+  const newJobTitle = await text(`${JOB_TAB} h2`);
+  if (!newJobTitle.includes("Jobs"))
+    fail(`New job on the Jobs folder opened "${newJobTitle}"`);
+  await closeTabOf(evaluate, JOB_TAB);
+  await showSideView(evaluate, "hosts");
+  step("New job in the Jobs view opened a job on the folder chosen beside it");
 
   const runFromFolder = async () => {
     await clickOn(folderRow);
