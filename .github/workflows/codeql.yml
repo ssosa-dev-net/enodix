@@ -1,0 +1,57 @@
+# CodeQL looks for security faults in the code that ships and in the
+# workflows; .github/codeql/config.yml says what it leaves out. Its alerts
+# are under "Security and quality" > "Code scanning". Also every Monday, so
+# that a new CodeQL query reaches code that did not change.
+#
+# GitHub refuses these results while the repository's own "default setup" of
+# CodeQL is on (Settings > Advanced Security): keep that off.
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "43 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To hand in the results.
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, javascript-typescript, python, rust]
+    env:
+      # Leaves out `#[cfg(test)]` code, which CodeQL looks at otherwise.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rust-toolchain.toml)
+        if: matrix.language == 'rust'
+        run: |
+          rustup toolchain install --no-self-update
+          rustc --version
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          config-file: ./.github/codeql/config.yml
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:${{ matrix.language }}"
