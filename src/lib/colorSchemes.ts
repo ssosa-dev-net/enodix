@@ -15,7 +15,7 @@ export type ColorScheme =
   | "gruvbox-dark";
 
 export const COLOR_SCHEMES: { id: ColorScheme; name: string }[] = [
-  { id: "default", name: "Same as the app's theme" },
+  { id: "default", name: "Same as the theme" },
   { id: "solarized-dark", name: "Solarized Dark" },
   { id: "solarized-light", name: "Solarized Light" },
   { id: "dracula", name: "Dracula" },
@@ -62,7 +62,7 @@ export function themeKey(name: ColorName): keyof ITheme {
 
 /** One scheme from its terminal colours and its 16 ANSI colours (normal
  * black to white, then bright black to white). */
-function scheme(
+export function scheme(
   [background, foreground, cursor, selection]: [string, string, string, string],
   ansi: string[],
 ): ITheme {

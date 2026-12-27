@@ -2,6 +2,7 @@ import { mount } from "svelte";
 // The interface typeface, bundled (no font is fetched at run time).
 import "@fontsource-variable/inter/wght.css";
 import "@xterm/xterm/css/xterm.css";
+import "./themes.css";
 import "./app.css";
 import { noPageMenu } from "./lib/pageMenu";
 import { showSmokeBanner } from "./lib/smokeRun";

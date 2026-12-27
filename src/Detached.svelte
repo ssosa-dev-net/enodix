@@ -17,7 +17,7 @@
   } from "./lib/inventory.svelte";
   import {
     fontStack,
-    isDark,
+    showTheme,
     loadPreferences,
     preferences,
     type Preferences,
@@ -48,7 +48,7 @@
   });
 
   $effect(() => {
-    document.documentElement.dataset.theme = isDark() ? "dark" : "light";
+    showTheme();
     document.documentElement.style.setProperty(
       "--font-mono",
       fontStack(preferences.current.fontFamily),

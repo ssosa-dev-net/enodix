@@ -6,9 +6,9 @@ use std::fs;
 use std::time::Duration;
 
 use enodix_core::preferences::{
-    normalize_chord, reserved_key, Bell, ColorScheme, FontZoom, Preferences, SideView, Theme,
-    DEFAULT_FONT_SIZE, DEFAULT_LEFT_PANEL_WIDTH, MAX_FONT_SIZE, MAX_PANEL_WIDTH, MAX_SCROLLBACK,
-    MIN_FONT_SIZE, MIN_PANEL_WIDTH, RESERVED_KEYS,
+    normalize_chord, reserved_key, Bell, ColorScheme, DarkTheme, FontZoom, LightTheme, Preferences,
+    SideView, Theme, DEFAULT_FONT_SIZE, DEFAULT_LEFT_PANEL_WIDTH, MAX_FONT_SIZE, MAX_PANEL_WIDTH,
+    MAX_SCROLLBACK, MIN_FONT_SIZE, MIN_PANEL_WIDTH, RESERVED_KEYS,
 };
 use enodix_core::session::{join_arguments, split_arguments, JumpSharing, OwnShell};
 use tempfile::TempDir;
@@ -423,8 +423,12 @@ right_panel_hidden: true
         loaded,
         Preferences {
             theme: Theme::Light,
+            dark_theme: DarkTheme::Graphite,
+            light_theme: LightTheme::Daylight,
             font_family: "JetBrains Mono".into(),
             font_size: 18,
+            line_height: 100,
+            cursor_blink: true,
             scrollback: 2500,
             copy_on_select: true,
             right_click_paste: true,
@@ -775,6 +779,61 @@ fn the_default_follows_an_own_shell_that_is_renamed_or_removed() {
     chosen.remove_own_shell("Uno");
     assert!(chosen.own_shells.is_empty());
     assert_eq!(chosen.local_shell, "");
+}
+
+#[test]
+fn the_themes_and_the_eye_settings_are_remembered() {
+    let data = TempDir::new().unwrap();
+    let chosen = Preferences {
+        dark_theme: DarkTheme::HighContrast,
+        light_theme: LightTheme::SolarizedLight,
+        line_height: 125,
+        cursor_blink: false,
+        ..Preferences::default()
+    };
+    chosen.save(data.path()).unwrap();
+
+    assert_eq!(Preferences::load(data.path()), chosen);
+    let text = fs::read_to_string(data.path().join("preferences.yaml")).unwrap();
+    assert!(text.contains("dark_theme: high-contrast"), "{text}");
+    assert!(text.contains("light_theme: solarized-light"), "{text}");
+}
+
+#[test]
+fn a_choice_of_a_newer_version_is_kept_for_it() {
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "theme: dark\nfuture_choice:\n  one: 1\ncustom_colors:\n  red: '#aabbcc'\n",
+    )
+    .unwrap();
+
+    // This version's own choices go when they are taken back.
+    let mut loaded = Preferences::load(data.path());
+    loaded.custom_colors.clear();
+    loaded.save(data.path()).unwrap();
+
+    let text = fs::read_to_string(data.path().join("preferences.yaml")).unwrap();
+    assert!(text.contains("future_choice:\n  one: 1"), "{text}");
+    assert!(!text.contains("custom_colors"), "{text}");
+}
+
+#[test]
+fn a_theme_this_version_does_not_know_costs_only_that_choice() {
+    let data = TempDir::new().unwrap();
+    fs::write(
+        data.path().join("preferences.yaml"),
+        "theme: dark\ndark_theme: fog\nlight_theme: fog\nline_height: 900\ncolor_scheme: nord\n",
+    )
+    .unwrap();
+
+    let loaded = Preferences::load(data.path());
+
+    assert_eq!(loaded.theme, Theme::Dark);
+    assert_eq!(loaded.dark_theme, DarkTheme::Graphite);
+    assert_eq!(loaded.light_theme, LightTheme::Fog);
+    assert_eq!(loaded.line_height, 160);
+    assert_eq!(loaded.color_scheme, ColorScheme::Nord);
 }
 
 #[test]

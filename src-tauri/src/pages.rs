@@ -4,10 +4,34 @@
 //! Which commands a page may call is in `permissions/`, one list per kind of
 //! window, and `capabilities/` says which windows get which list.
 
+use enodix_core::preferences::{DarkTheme, LightTheme, Preferences, Theme};
 use tauri::webview::NewWindowResponse;
+use tauri::window::Color;
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 
+use crate::preferences::UserPreferences;
 use crate::{AppHandle, Runtime, TestRun, HTTPS_SCHEME};
+
+/// The ground of the theme chosen, which a new window has until its page is
+/// drawn. `None` when it is the system's to say: the page knows first.
+/// These are the `--bg` of `src/themes.css`.
+pub(crate) fn ground(chosen: &Preferences) -> Option<Color> {
+    let (red, green, blue) = match (chosen.theme, chosen.dark_theme, chosen.light_theme) {
+        (Theme::System, _, _) => return None,
+        (Theme::Dark, DarkTheme::Graphite, _) => (0x1a, 0x1c, 0x1c),
+        (Theme::Dark, DarkTheme::Dusk, _) => (0x2a, 0x2e, 0x33),
+        (Theme::Dark, DarkTheme::Ember, _) => (0x1d, 0x19, 0x16),
+        (Theme::Dark, DarkTheme::HighContrast, _) => (0x00, 0x00, 0x00),
+        (Theme::Dark, DarkTheme::Nord, _) => (0x2e, 0x34, 0x40),
+        (Theme::Dark, DarkTheme::GruvboxDark, _) => (0x28, 0x28, 0x28),
+        (Theme::Dark, DarkTheme::Dracula, _) => (0x28, 0x2a, 0x36),
+        (Theme::Dark, DarkTheme::SolarizedDark, _) => (0x00, 0x2b, 0x36),
+        (Theme::Light, _, LightTheme::Daylight) => (0xec, 0xee, 0xee),
+        (Theme::Light, _, LightTheme::Fog) => (0xc9, 0xcd, 0xce),
+        (Theme::Light, _, LightTheme::SolarizedLight) => (0xee, 0xe8, 0xd5),
+    };
+    Some(Color(red, green, blue, 255))
+}
 
 /// WebKitGTK's page about its own graphics, which the Linux desktop check
 /// (`scripts/linux-desktop-check.mjs`) reads in a run started with `--smoke`.
@@ -29,6 +53,13 @@ pub(crate) fn window(
         .general_autofill_enabled(false)
         .on_navigation(move |to| may_go(&own, to, smoke))
         .on_new_window(|_, _| NewWindowResponse::Deny);
+    let ground = app
+        .try_state::<UserPreferences>()
+        .and_then(|preferred| ground(&preferred.lock()));
+    let window = match ground {
+        Some(ground) => window.background_color(ground),
+        None => window,
+    };
     // What the engine is started with (#447). A window without it would be
     // started otherwise than the others, which the engine refuses.
     #[cfg(all(windows, not(test)))]

@@ -12,6 +12,7 @@ import {
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  checkContrast,
   HOST_EDITOR,
   PASSWORD,
   SHOWN_SESSION,
@@ -2192,7 +2193,7 @@ export async function terminalComforts({
       "the light theme from the system",
       async () =>
         (await pageTheme()) === "light" &&
-        (await option("theme.background")) === "#fbfbfc",
+        (await option("theme.background")) === "#fbfbfa",
     );
     await screenshot("theme-light");
     await emulateSystem("dark");
@@ -2200,7 +2201,7 @@ export async function terminalComforts({
       "the dark theme from the system",
       async () =>
         (await pageTheme()) === "dark" &&
-        (await option("theme.background")) === "#0b0d10",
+        (await option("theme.background")) === "#161818",
     );
     step("the theme followed the system setting, live");
 
@@ -2211,16 +2212,56 @@ export async function terminalComforts({
       "the light theme chosen, on the terminal beside",
       async () =>
         (await pageTheme()) === "light" &&
-        (await option("theme.background")) === "#fbfbfc" &&
+        (await option("theme.background")) === "#fbfbfa" &&
         /theme: light/.test(preferencesFile()),
     );
     const colours = await evaluate(
       `getComputedStyle(document.documentElement).backgroundColor`,
     );
-    if (colours !== "rgb(246, 247, 249)") {
+    if (colours !== "rgb(236, 238, 238)") {
       fail(`the page is not light: ${colours}`);
     }
     step("choosing the light theme applied it to the whole app and saved it");
+
+    // Another light theme, on the page and in the terminal; each is told
+    // apart, and every one of them reads.
+    await setPreference("preference-light-theme", "fog");
+    await until(
+      "the Fog theme, on the terminal beside",
+      async () =>
+        (await evaluate(`document.documentElement.dataset.palette`)) ===
+          "fog" &&
+        (await option("theme.background")) === "#d6d9da" &&
+        /light_theme: fog/.test(preferencesFile()),
+    );
+    await screenshot("theme-fog");
+    await setPreference("preference-light-theme", "daylight");
+    await until(
+      "Daylight again",
+      async () => (await option("theme.background")) === "#fbfbfa",
+    );
+    await checkContrast(evaluate, "Preferences beside a terminal", {
+      everyTheme: true,
+    });
+    step("another theme changed the page and the terminal at once");
+
+    // More room between the lines: fewer of them, and the cursor still.
+    const rowsBefore = await evaluate(`${terminal}.rows`);
+    await setPreference("preference-line-height", "150");
+    await setPreference("preference-cursor-blink", false);
+    await until(
+      "fewer, higher lines and a cursor that stays",
+      async () =>
+        (await evaluate(`${terminal}.rows`)) < rowsBefore &&
+        (await option("cursorBlink")) === false,
+    );
+    await setPreference("preference-line-height", "100");
+    await setPreference("preference-cursor-blink", true);
+    await until(
+      "the lines as they were",
+      async () => (await evaluate(`${terminal}.rows`)) === rowsBefore,
+    );
+    step("the line height and the cursor's blinking followed Preferences");
 
     // The terminal's font, size and scrollback, from Preferences.
     const columnsBefore = await evaluate(`${terminal}.cols`);
