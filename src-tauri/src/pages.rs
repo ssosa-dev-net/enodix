@@ -40,6 +40,52 @@ fn ground(chosen: &Preferences, system: tauri::Theme) -> Color {
     Color(red, green, blue, 255)
 }
 
+/// The ground a window is built with, if it is known by then: a theme that
+/// is chosen is, the system's own only where `system` says it. Otherwise the
+/// window is asked once there is one (`as_opened`).
+fn first_ground(chosen: &Preferences, system: Option<tauri::Theme>) -> Option<Color> {
+    let known = system.or((chosen.theme != Theme::System).then_some(tauri::Theme::Light))?;
+    Some(ground(chosen, known))
+}
+
+/// Whether Windows shows its apps dark, asked before there is a window: the
+/// engine takes over half a second to show the first page, and a window that
+/// only then gets its ground is white until then (#705).
+#[cfg(windows)]
+fn system_theme() -> Option<tauri::Theme> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut light = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: both names end with a nul, and `light` has the `size` given.
+    let error = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut light).cast(),
+            &mut size,
+        )
+    };
+    // Not there: light, as Windows itself takes it.
+    Some(if error == 0 && light == 0 {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    })
+}
+
+/// Elsewhere only a window can be asked.
+#[cfg(not(windows))]
+fn system_theme() -> Option<tauri::Theme> {
+    None
+}
+
 /// Gives `webview` and its window the ground of the theme chosen, so that a
 /// new window does not flash white, nor an old one its former theme.
 pub(crate) fn show_ground(webview: &tauri::Webview<Runtime>, chosen: &Preferences) {
@@ -87,14 +133,11 @@ pub(crate) fn window(
         .general_autofill_enabled(false)
         .on_navigation(move |to| may_go(&own, to, smoke))
         .on_new_window(|_, _| NewWindowResponse::Deny);
-    // A theme that is chosen is known before there is a window. The
-    // system's own is asked for once there is one (`as_opened`).
     let chosen = app
         .try_state::<UserPreferences>()
-        .map(|preferred| preferred.lock().clone())
-        .filter(|chosen| chosen.theme != Theme::System);
-    let window = match chosen {
-        Some(chosen) => window.background_color(ground(&chosen, tauri::Theme::Light)),
+        .map(|preferred| preferred.lock().clone());
+    let window = match chosen.and_then(|chosen| first_ground(&chosen, system_theme())) {
+        Some(ground) => window.background_color(ground),
         None => window,
     };
     // What the engine is started with (#447). A window without it would be
@@ -189,6 +232,33 @@ mod tests {
             ] {
                 assert!(!goes(own, elsewhere, false), "{own} to {elsewhere}");
             }
+        }
+    }
+
+    #[test]
+    fn a_window_is_built_with_the_ground_it_is_known_to_get() {
+        use tauri::Theme::{Dark, Light};
+        let with = |theme| Preferences {
+            theme,
+            ..Preferences::default()
+        };
+        let system = with(Theme::System);
+        assert_eq!(first_ground(&system, None), None);
+        for theme in [Dark, Light] {
+            assert_eq!(
+                first_ground(&system, Some(theme)),
+                Some(ground(&system, theme))
+            );
+        }
+        assert_ne!(ground(&system, Dark), ground(&system, Light));
+        // A theme that is chosen counts, whatever the system's is.
+        for (chosen, other) in [(Theme::Dark, Light), (Theme::Light, Dark)] {
+            let chosen = with(chosen);
+            assert_eq!(first_ground(&chosen, None), Some(ground(&chosen, other)));
+            assert_eq!(
+                first_ground(&chosen, Some(other)),
+                Some(ground(&chosen, other))
+            );
         }
     }
 

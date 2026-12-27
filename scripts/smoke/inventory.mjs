@@ -1937,7 +1937,7 @@ export async function editInventory({
   // Keepalive and anti-idle (#111): rows in the same panel, written to the
   // host's file, the anti-idle string with its warning always in view.
   await shows("keepalive", "one per connect timeout", inEditor);
-  await shows("keepalive_max", "2 · default", inEditor);
+  await shows("keepalive_max", "11 · default", inEditor);
   await shows("anti_idle", "off · default", inEditor);
   await editorSave("[name=setting-keepalive]", "off");
   await editorSave("[name=setting-keepalive_max]", "4");

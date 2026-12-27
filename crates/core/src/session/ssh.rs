@@ -48,7 +48,8 @@ use crate::policy::{self, LegacyCrypto};
 use zeroize::Zeroize;
 
 /// How many keepalives a jump host's connection lets go unanswered before
-/// it counts as lost (the target's are [`SshTarget::keepalive_max`]).
+/// it counts as lost (the target's are [`SshTarget::keepalive_max`]). Few: a
+/// jump host only passes on what others say, and runs no slow commands.
 const KEEPALIVES_UNANSWERED: u32 = super::DEFAULT_KEEPALIVE_MAX;
 
 /// The client side of the connection: checks the server's host key.

@@ -188,7 +188,7 @@
     zoomFont,
     type Preferences,
   } from "./preferences.svelte";
-  import { followOutput } from "./followOutput";
+  import { followOutput, showNewest } from "./followOutput";
   import { readable } from "./palettes";
   import {
     discardSession,
@@ -1871,8 +1871,9 @@
   function clearScrollback() {
     // At the end first: else xterm.js takes the terminal for scrolled up, and
     // it no longer follows the output.
-    xterm?.scrollToBottom();
-    xterm?.clear();
+    if (!xterm) return;
+    showNewest(xterm);
+    xterm.clear();
   }
 
   /**
@@ -4527,7 +4528,9 @@
     padding: var(--space-1) var(--env-line-width) var(--env-line-width)
       var(--space-2-5);
     background: var(--terminal);
-    overflow: hidden;
+    /* Not `hidden`: the browser may still scroll that, to reach xterm's
+       hidden text field. */
+    overflow: clip;
     /* xterm's layers carry z-indexes (the WebGL addon's canvases, inline);
        kept inside the terminal, so that the questions drawn over it get
        the clicks. */

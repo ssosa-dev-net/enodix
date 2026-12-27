@@ -2516,8 +2516,8 @@ and a serial line send what the terminal does, the keypad included. The Backspac
   names them; a device that names its address differently than it was asked
   has its connections refused. Remote forwards to a Unix socket and remote
   SOCKS (`ssh -R port` alone) are not supported.
-- [X11 forwarding](#x11-forwarding) has been tried on Linux; on Windows it is
-  built but not yet tried with an X server. There is no built-in X server.
+- [X11 forwarding](#x11-forwarding) has been tried on Linux, and on Windows with
+  VcXsrv. There is no built-in X server.
 - Session windows have been checked on Windows, and on Linux with XFCE: a
   session moves to a window of its own and back. Other Linux desktops have not
   been tried.

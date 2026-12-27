@@ -88,7 +88,7 @@ pub use algorithms::{
 };
 pub use anti_idle::{
     AntiIdle, AntiIdleQuestion, AntiIdleText, Keepalive, MultiSendSessions, SessionSet,
-    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+    ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX, SILENCE_ALLOWED,
 };
 pub use auto_reconnect::{
     AutoReconnect, AutoReconnects, Retry, AUTO_RECONNECT_DELAYS, AUTO_RECONNECT_STABLE,
@@ -580,7 +580,7 @@ pub struct SshTarget {
     /// jump hosts keep sending one per their own connect timeout.
     pub keepalive: Keepalive,
     /// How many keepalives may go unanswered before the connection is
-    /// lost ([`DEFAULT_KEEPALIVE_MAX`] when nothing sets it, 1 at least).
+    /// lost ([`Keepalive::default_max`] when nothing sets it, 1 at least).
     pub keepalive_max: u32,
     /// What the session sends every so often while it is open, to keep the
     /// device from logging the user out (#111).

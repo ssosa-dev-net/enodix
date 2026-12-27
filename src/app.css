@@ -279,6 +279,49 @@ input[type="radio"]:disabled {
   input[type="radio"]::before {
     content: none;
   }
+
+  /* The arrow drawn above is made of colours, which are all one here. */
+  select:not([multiple], [size]) {
+    appearance: auto;
+    background-image: none;
+  }
+
+  /* What is selected, shown elsewhere by its ground alone: in the colours
+     the contrast theme has for it. Over the components' own styles, whose
+     grounds are all one here. */
+  [aria-selected="true"],
+  [aria-pressed="true"],
+  [aria-current="true"],
+  .selected,
+  [data-selected] > td {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText !important;
+  }
+
+  :is(
+      [aria-selected="true"],
+      [aria-pressed="true"],
+      [aria-current="true"],
+      .selected,
+      [data-selected] > td
+    )
+    :not(input, select, option) {
+    background: transparent !important;
+    border-color: HighlightText !important;
+    color: HighlightText !important;
+  }
+
+  /* The keys' place stays visible on it. */
+  :is(
+    [aria-selected="true"],
+    [aria-pressed="true"],
+    [aria-current="true"],
+    .selected
+  ):is(:focus-visible, :has(:focus-visible)) {
+    outline: 2px solid CanvasText;
+    outline-offset: -4px;
+  }
 }
 
 /* Ports, timeouts and counts line up in columns, with no small arrows: the

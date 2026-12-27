@@ -3,9 +3,9 @@
 //! answer, and a file job reads the free space from it.
 //!
 //! The words are the device's, and they differ between models and releases.
-//! So nothing is guessed: a listing is given only when every line of the
-//! answer is understood and its end is there ([`parse`]); otherwise the
-//! caller has the text itself, to show as it is. The free space has a
+//! So nothing is guessed: a listing is given only when every line of it is
+//! understood and its end is there ([`parse`]); otherwise the caller has the
+//! text itself, to show as it is. The free space has a
 //! reader of its own ([`free_bytes`]), which needs no more than its one
 //! line.
 
@@ -131,19 +131,22 @@ pub(super) fn command(path: &str) -> Result<String, String> {
 
 /// The line in which the device refused `dir` (`%Error opening flash:/x (No
 /// such file or directory)`, `% Invalid input detected`), when it gave no
-/// listing at all.
+/// listing at all: the last such line, as a login banner comes before it.
 pub(super) fn refusal(answer: &str) -> Option<&str> {
     let lines = || answer.lines().map(str::trim);
     if lines().any(|line| HEADER.is_match(line)) {
         return None;
     }
-    lines().find(|line| line.starts_with('%'))
+    lines().rfind(|line| line.starts_with('%'))
 }
 
 /// The folder in what `dir` printed, or why it cannot be read with
-/// certainty: every line must be the header, an entry, the line of the
-/// file system's space or one `ignored` matches (a clock line before each
-/// answer), and the last of them must be there, or the answer was cut.
+/// certainty: every line from the header on must be the header, an entry,
+/// the line of the file system's space or one `ignored` matches (a clock
+/// line before each answer), and the last of them must be there, or the
+/// answer was cut. What comes before the header is no part of the listing:
+/// IOS-XE prints the login banner there. A header that a banner holds makes
+/// the list unread, as the device's own comes after it.
 pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String> {
     let mut folder: Option<String> = None;
     let mut entries: Vec<DirEntry> = Vec::new();
@@ -162,7 +165,9 @@ pub fn parse(answer: &str, ignored: Option<&Regex>) -> Result<DirListing, String
             return Err(odd());
         }
         if folder.is_none() {
-            let header = HEADER.captures(line.trim()).ok_or_else(odd)?;
+            let Some(header) = HEADER.captures(line.trim()) else {
+                continue;
+            };
             let named = header[1].to_owned();
             // `dir` of a file names the file here, with no `/` at the end.
             if !(named.ends_with('/') || named.ends_with(':')) {
@@ -391,8 +396,27 @@ mod tests {
         let answer = format!(
             "Load for five secs: 1%/0%; one minute: 1%\nTime source is NTP, 10:41:05.123 UTC\n\n{C2960}"
         );
-        assert!(parse(&answer, None).is_err());
         assert_eq!(parse(&answer, Some(&ignored)).unwrap().entries.len(), 3);
+        // Inside the listing only a line that the platform names is.
+        let inside = C2960.replace("\r\n\r\n", "\r\nTime source is NTP, 10:41\r\n");
+        assert!(parse(&inside, None).is_err());
+        assert_eq!(parse(&inside, Some(&ignored)).unwrap().entries.len(), 3);
+    }
+
+    /// IOS-XE 17.3 with `banner motd` prints it before the answer to a
+    /// command that has a channel of its own.
+    #[test]
+    fn a_login_banner_before_the_listing_is_left_out() {
+        let banner = "\r\n*** Lab router ***\r\n% Authorised users only\r\n";
+        let answer = format!("{banner}{CSR}");
+        assert_eq!(parse(&answer, None), parse(CSR, None));
+        assert_eq!(refusal(&answer), None);
+        assert_eq!(free_bytes(&answer), Ok(6_785_331_200));
+        // One that looks like a listing: which is the device's cannot be told.
+        let posing = format!("{C2960}{CSR}");
+        assert!(parse(&posing, None).is_err());
+        assert!(parse(&format!("Directory of flash:/\r\n{CSR}"), None).is_err());
+        assert_eq!(parse(banner, None).unwrap_err(), "it holds no listing");
     }
 
     #[test]
@@ -408,6 +432,9 @@ mod tests {
             Some("% Invalid input detected at '^' marker.")
         );
         assert_eq!(refusal(&format!("{C2960}%Error reading")), None);
+        // Not what a banner before it says.
+        let bannered = format!("% Authorised users only\r\n{gone}");
+        assert_eq!(refusal(&bannered), refusal(gone));
     }
 
     #[test]
