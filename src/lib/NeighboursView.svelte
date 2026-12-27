@@ -60,8 +60,9 @@
   let report = $state<AddReport | null>(null);
 
   closesWithWorkspace(
-    () => (adding ? "the neighbours to add as hosts" : null),
+    () => (adding ? "the form for the neighbours to add as hosts" : null),
     () => adding !== null,
+    "neighbours",
   );
 
   const tree = $derived(inventory.workspace?.tree);

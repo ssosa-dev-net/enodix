@@ -169,6 +169,10 @@ const JOB_STARTED_EVENT: &str = "job-started";
 /// (`JobBroadcast`).
 const JOB_EVENT: &str = "job-event";
 
+/// The event that tells every window that the record of a finished job is
+/// gone (its id): one that the app started by itself.
+const JOB_FORGOTTEN_EVENT: &str = "job-forgotten";
+
 /// The event that asks the main window to show a run docked back from its
 /// own window (the run id).
 const DOCK_RUN_EVENT: &str = "dock-run";
@@ -3816,6 +3820,11 @@ async fn job_start(
 /// Follows `job`, which just started, to its end: keeps its run with
 /// `recorder` and tells the windows. `plan` is what it was started from, its
 /// hosts' lines left out.
+///
+/// The record of a finished job goes when its tab closes
+/// (`jobs_forget_finished`). A job with a schedule's name (the refresh of the
+/// neighbour list) has no such tab, and there is one after another for as long
+/// as the app is open: its record, with every host's output, goes as it ends.
 fn follow_job(
     app: &AppHandle,
     mut job: Job,
@@ -3825,6 +3834,7 @@ fn follow_job(
     plan: JobPlan,
     label: String,
 ) -> StartedJob {
+    let by_itself = recorder.run().schedule.is_some();
     // Running until its end is kept; closing the app ends it (#124).
     let mut recorder = app.state::<RunningJobs>().follow(job.canceller(), recorder);
     let id = recorder.id();
@@ -3860,6 +3870,9 @@ fn follow_job(
         }
         // Ended: its own run counts as one now.
         drop(recorder);
+        if by_itself && live.lock().forget(id) {
+            let _ = app.emit(JOB_FORGOTTEN_EVENT, id);
+        }
         delete_old_runs(&app);
     });
     StartedJob { id, run }
@@ -5612,7 +5625,7 @@ fn session_x11(manager: State<'_, SessionManager>, id: u64) -> Option<X11Kind> {
 }
 
 /// Closes the windows of session `id`'s programs, and shows no more of them
-/// until it connects again.
+/// in this tab, reconnected or not.
 #[tauri::command]
 fn session_x11_stop(manager: State<'_, SessionManager>, id: u64) -> Result<(), String> {
     manager

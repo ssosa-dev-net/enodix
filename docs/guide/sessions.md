@@ -354,7 +354,7 @@ Opening one replaces the tabs, so close the open sessions first. A session
 window with a session or a Files tab stays open beside those of the layout;
 one with nothing but closed tabs goes. It asks before
 it closes a host or snippet editor with unsaved changes, a platform or highlight
-rule form that is not saved, an import past its file, a job you filled in and
+rule form that is not saved, neighbours you chose and did not add, an import past its file, a job you filled in and
 did not start, or a Files tab with unsaved text or a transfer
 running or waiting; **Cancel** keeps your tabs as they are. It waits for an import
 that is still running. **Delete layout** forgets it.
@@ -2198,7 +2198,8 @@ Everything you allowed for good because a workspace asked is listed in
 X11 always forwarded, port
 forwards always opened, proxy commands, anti-idle texts, break sequences and
 CA files, and with them log folders, platform definitions, backups on login, retentions
-that delete old history and saved jobs that move files of this computer. Open a row to read exactly what it covers. Each
+that delete old history, saved jobs that move files of this computer and folders
+inside another git repository for config backups. Open a row to read exactly what it covers. Each
 says when you gave it, or "date not recorded" for one given before the app
 kept dates.
 
@@ -2206,9 +2207,9 @@ kept dates.
 them all, for every workspace. The question comes back at the next
 connection (a reconnect in the same tab included), job or backup. A job that
 is running finishes the hosts it is at work on and refuses those still
-waiting. A session that is already open keeps its forwards, the forwarded agent, its proxy
-command, its anti-idle text and its log folder until it ends: close the tab,
-or stop a forward in the session's header, to end it now. **Send break** asks
+waiting. A session that is already open keeps its forwards, the forwarded agent, X11
+forwarding, its proxy command, its anti-idle text and its log folder until it
+ends: close the tab, or stop a forward or X11 in the session's header, to end it now. **Send break** asks
 again at once, also in an open session. Old logs stop being
 deleted at once, an open Files tab stops running the checksum command of a
 definition you took back, and an open telnet or serial session gives no

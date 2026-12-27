@@ -90,7 +90,7 @@
       message:
         `${count === 1 ? "The 1 approval" : `All ${count} approvals`} kept on this computer, for every workspace. ` +
         "Whatever needs one asks again, and is refused where nobody can answer (a scheduled job, a script). " +
-        "Sessions already open keep their forwards, the forwarded agent, their proxy command, anti-idle text and log folder until they end.",
+        "Sessions already open keep their forwards, the forwarded agent, X11 forwarding, their proxy command, anti-idle text and log folder until they end.",
       fields: [],
       confirm: "Take all back",
       danger: true,
@@ -124,9 +124,10 @@
     What you allowed for good when the app asked. Take one back and it asks
     again from the next connection, job or backup on. What is already running
     keeps it until it ends: an open session goes on with its forwards, the
-    forwarded agent, its proxy command, its anti-idle text and the log folder it
-    writes to (Stop in the session's Forwarding list closes a forward sooner).
-    Old logs stop being deleted at once, and Send break asks again at once.
+    forwarded agent, X11 forwarding, its proxy command, its anti-idle text and
+    the log folder it writes to (Stop in the session's Forwarding list closes a
+    forward sooner, Stop beside X11 its windows). Old logs stop being deleted at
+    once, and Send break asks again at once.
   </p>
   <p class="hint">
     Not in this list: your own forwards (in the host's settings), trusted host

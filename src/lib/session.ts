@@ -1276,7 +1276,7 @@ export function x11Of(id: number): Promise<X11Kind | null> {
 }
 
 /** Closes the windows of the session's programs, and shows no more of them
- * until it connects again. */
+ * in this tab, reconnected or not. */
 export function stopX11(id: number): Promise<void> {
   return invoke("session_x11_stop", { id });
 }

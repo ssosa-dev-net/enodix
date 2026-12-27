@@ -2207,7 +2207,7 @@ The tab says after each save whether it approved.
 
 - **Taking one back** removes exactly the approval you were shown. If it is
   no longer in the file as shown, nothing is removed and the list is read
-  again. **Take all back** asks first, covers all three files, and names any
+  again. **Take all back** asks first, covers all four files, and names any
   file it could not change.
 - **It counts from the next check**: the next connection (a reconnect in the
   same tab too), job, host of a running job or backup asks again, or is
@@ -2225,9 +2225,9 @@ The tab says after each save whether it approved.
     enable mode with them; the next upload of an open Files tab does not run
     its checksum command ("Not verified").
 - **What already runs is not stopped.** An open session keeps its forwards,
-  the forwarded agent, its proxy command, its anti-idle text and the log
-  folder it writes to until it ends. Close the tab to end them now; one
-  forward can be stopped in the session's header. A running job finishes the
+  the forwarded agent, X11 forwarding, its proxy command, its anti-idle text
+  and the log folder it writes to until it ends. Close the tab to end them now;
+  one forward, or X11, can be stopped in the session's header. A running job finishes the
   hosts it is at work on. It looks at the approval again when a host's turn
   comes, however long the host waited for its place, a serial port or a
   secret manager, and once more after logging in, before the first command or
