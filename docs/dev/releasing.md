@@ -484,9 +484,11 @@ computer was not quiet. Commit the file in a pull request. Between releases,
 `npm run measure:hidden` alone compares the current build with it, on the same
 computer only.
 
-The baseline in the repository is still the one of 28 November 2026, made
-before the script wrote down the computer's state. The script therefore judges
-nothing against it; the first `--save` ends that.
+The baseline in the repository was made on 27 December 2026, before the release
+after 0.9.0. It has the figures of the Hosts view only: the script could not
+measure the terminals of that build, and the older figures of the terminals
+came from before the script wrote down the computer's state. The script lists
+the terminals' figures as `new` until the baseline is made again.
 
 ### What the maintainer sets by hand (#175)
 

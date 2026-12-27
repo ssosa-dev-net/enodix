@@ -2131,10 +2131,13 @@ crash, and the app with the setting connected nowhere in the 15 seconds after
 it (the version of WebView2 that day was not written down). The end-to-end
 test now watches for this on every change: with WebView2 158.0.4370.61, on
 26 December 2026, the app connected nowhere by itself in the 15 seconds after
-two crashes. What was sent before could not be read, as it is encrypted
-(issue #447). This is only about the
-crash of a WebView2 process: what Windows itself reports when any
-other program crashes is set in Windows.
+two crashes. On 27 December 2026 a whole run on a Windows signed in with a
+Microsoft account, with WebView2 159.0.4402.78, the newest version checked,
+saw no connection but the test's own, those 15 seconds included.
+
+What was sent before could not be read, as it is encrypted (issue #447).
+This is only about the crash of a WebView2 process: what Windows itself
+reports when any other program crashes is set in Windows.
 
 ### The installer
 
