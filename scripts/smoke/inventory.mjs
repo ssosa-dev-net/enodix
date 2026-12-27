@@ -1098,6 +1098,46 @@ export async function paletteActions({
     "the switcher closed",
     async () => !(await exists("[data-dialog=workspaces]")),
   );
+
+  // Before anything is typed: the hosts connected to last, and what fits the
+  // session in front (#705).
+  await evaluate(
+    `document.querySelector("${SHOWN_SESSION} .xterm textarea")?.focus()`,
+  );
+  await key(ctrlK);
+  await until("the palette's first list", () =>
+    exists(`${palette} ${action("session-duplicate")}`),
+  );
+  await checkContrast(evaluate, "palette as it opens");
+  await key(escape);
+  await until("the palette closed", async () => !(await exists(palette)));
+
+  // A theme by its name, and the system's again.
+  const shownPalette = () =>
+    evaluate("document.documentElement.dataset.palette");
+  const themeBefore = await shownPalette();
+  await run("theme-ember", "theme ember", "enter");
+  await until(
+    "Ember from the palette",
+    async () => (await shownPalette()) === "ember",
+  );
+  await run("theme-graphite", "theme graphite");
+  await run("theme-system", "theme system");
+  await until(
+    "the system's theme from the palette",
+    async () => (await shownPalette()) === themeBefore,
+  );
+
+  // An action of the session in front, which has no key to remember.
+  await run("session-hex-view", "hex view");
+  await until("the hex view from the palette", () =>
+    exists(`${SHOWN_SESSION} [data-hex-view]`),
+  );
+  await run("session-hex-view", "hex view");
+  await until(
+    "the hex view closed from the palette",
+    async () => !(await exists(`${SHOWN_SESSION} [data-hex-view]`)),
+  );
 }
 
 /** Ctrl+K finds a host from the terminal, connects to it or shows it in the

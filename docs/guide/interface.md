@@ -470,14 +470,24 @@ it, and the terminals in tabs and split panes.
   goes by itself. The profile's form says where each secret is kept, and
   Preferences, **Secret managers** shows the program run for each manager
   ([credentials.md](credentials.md#secrets-kept-in-a-secret-manager)).
-- **Palette** (Ctrl+K): hosts, snippets (`>`), and every action that has
-  no button of its own any more: each side view, fold the side view, new
-  host or folder, a new local shell (the default, or any one by name), the imports (CSV, Nornir, SSH config,
-  SecureCRT, MobaXterm, PuTTY or KiTTY), Command window, TFTP server, SFTP server, FTP server,
-  Ping, Traceroute, Subnet calculator, MAC vendor lookup, Lock
-  or Unlock the vault, Close shared connections, Save layout as… and each saved layout's Open and
-  Delete, switch workspace, Preferences, platform definitions, highlight
-  rules, Python setup.
+- **Palette** (Ctrl+K): finds a host, a snippet (`>`) or anything the window
+  can do, by typing part of its name. As it opens it lists the hosts you
+  connected to last and what fits the session in front. Besides the views,
+  the imports, the servers and the network tools it has:
+  - **every action of the session in front**, as its menu has them; one that
+    cannot be used now says why;
+  - **the jobs of the selected host**, or of the hosts selected, by name (Run
+    snippet on…, Back up…, Run script for…, Send file to…, Fetch file
+    from…), and its files, config history, port forwards, Ping and
+    Traceroute;
+  - **the themes** (type "theme").
+
+  The hosts connected to last are remembered on this computer only, for each
+  workspace apart.
+- **Menus** all work alike: the arrows, Home and End move, a letter goes to
+  the next entry that begins with it, Right opens the list behind an entry
+  with an arrow and Left leaves it, Escape closes and gives the keys back.
+  Shift+F10 or the menu key opens the menu of a row of the host list.
 - **Questions**: those about one terminal (host key, a telnet device's TLS certificate, login questions, the
   ticket for the log file's name,
   a host whose address (or profile, way of logging in, TLS) changed since
