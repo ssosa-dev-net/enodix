@@ -2158,7 +2158,7 @@
                   <td class="number"
                     >{entry.kind === "folder" ? "" : sizeText(entry.size)}</td
                   >
-                  <td>{timeText(entry.modified)}</td>
+                  <td class="when">{timeText(entry.modified)}</td>
                   <td class="mono">{entry.permissions ?? ""}</td>
                   <td class="actions">
                     <div>
@@ -2939,6 +2939,10 @@
 
   .number {
     text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .when {
     font-variant-numeric: tabular-nums;
   }
 

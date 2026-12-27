@@ -5,9 +5,9 @@ Changed
 - In a job and in every import, **Back**, **Next** and **Cancel** stand
   together at the end. The highlight rules and the platform definitions close
   with their tab, like every other view [705].
-- The Files tab is calmer: a file's own buttons show on the line the pointer
-  or the keyboard is on, and **Upload** and **Download** keep their
-  names in a narrower pane [705].
+- The Files tab is calmer: a file's own buttons are quiet words until the
+  pointer or the keyboard is on them, and **Upload** and **Download** keep
+  their names in a narrower pane [705].
 - Every narrow pane folds its buttons into its **…** menu, not only the one at
   the window's top right [705].
 

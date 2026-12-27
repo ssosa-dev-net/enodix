@@ -265,7 +265,7 @@
         row.parent,
         folders,
         environmentOf,
-        selected || shown.start + i === firstInSight,
+        shown.start + i === firstInSight,
       )}
       <li
         style:height={virtual ? `${rowHeight}px` : undefined}
