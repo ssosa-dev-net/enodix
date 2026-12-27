@@ -243,7 +243,26 @@ export async function highlighting({
 
   // A workspace rule, added in the rules' tab beside the terminal, is
   // saved to the workspace and shows on that terminal.
-  await openRulesBeside();
+  // On a computer that is never idle, as a busy one: xterm.js then gives a
+  // terminal its new size only once it is on screen, and it is not to stay
+  // above its newest output for that (#710).
+  await evaluate(`(() => {
+    window.wasIdle = window.requestIdleCallback;
+    window.requestIdleCallback = (then) => setTimeout(() => window.wasIdle(then), 1500);
+  })()`);
+  try {
+    await openRulesBeside();
+  } finally {
+    await evaluate(`(() => {
+      window.requestIdleCallback = window.wasIdle;
+      delete window.wasIdle;
+    })()`);
+  }
+  await until("the split terminal at its newest line", async () => {
+    const now = await scrolled();
+    const { viewportY, baseY } = JSON.parse(now);
+    return viewportY === baseY || Promise.reject(now);
+  });
   await mouseClick(evaluate, `[data-rule=new]`);
   await until("the rule form", () => exists("[data-rule-form]"));
   await evaluate(`(() => {
@@ -2141,9 +2160,12 @@ export async function terminalComforts({
     existsSync(join(appData, "preferences.yaml"))
       ? readFileSync(join(appData, "preferences.yaml"), "utf8")
       : "";
-  const emulateSystem = (scheme) =>
+  const emulateSystem = (scheme, contrastTheme = false) =>
     devtools.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-color-scheme", value: scheme }],
+      features: [
+        { name: "prefers-color-scheme", value: scheme },
+        { name: "forced-colors", value: contrastTheme ? "active" : "none" },
+      ],
     });
   // Preferences open as a tab (#68), dragged here into a pane of its own
   // beside the terminal, so that each change shows on that terminal at once.
@@ -2293,6 +2315,25 @@ export async function terminalComforts({
         (await option("theme.background")) === "#161818",
     );
     step("the theme followed the system setting, live");
+
+    // A contrast theme of the system makes every ground the same: what is
+    // selected has the one it keeps for that (#705).
+    await emulateSystem("dark", true);
+    await until("the shown tab stands out in a contrast theme", () =>
+      evaluate(`(() => {
+        const ground = (e) => getComputedStyle(e).backgroundColor;
+        const probe = document.createElement("i");
+        probe.style.cssText = "forced-color-adjust: none; background: Highlight";
+        document.body.append(probe);
+        const selected = ground(probe);
+        probe.remove();
+        const tabs = [...document.querySelectorAll("[data-tab-bar] [aria-selected=true]")];
+        return tabs.length > 0 && selected !== ground(document.body) &&
+          tabs.every((tab) => ground(tab) === selected);
+      })()`),
+    );
+    await emulateSystem("dark");
+    step("in a contrast theme the shown tab has the colour of a selection");
 
     // A chosen theme wins over the system's, and is saved.
     await openPreferencesBeside({ shortcuts: true });
