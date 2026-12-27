@@ -2301,6 +2301,14 @@ export async function editInventory({
       fail(`the built-in platform ${name} is not listed as built in`);
     }
   }
+  // The file is written a moment before its row offers to reset it.
+  const resetEos = async () => {
+    const button = `${platformRow("eos")} [data-platform-action=reset]`;
+    await until("eos offering to be reset", () =>
+      evaluate(`!!document.querySelector(${JSON.stringify(button)})`),
+    );
+    await clickOn(button);
+  };
   await clickOn(`${platformsDialog} [data-platform-action=new]`);
   await until("the new platform form", formOpen);
   if (
@@ -2375,7 +2383,7 @@ export async function editInventory({
     "eos listed as changed",
     async () => (await platformSource("eos")) === "changed",
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the reset built-in gone from the platforms file",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2399,7 +2407,7 @@ export async function editInventory({
   await until("the added guarded command in the platforms file", () =>
     contents(platformsFile)?.endsWith("eos:\n  guarded_commands: kill all\n"),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the guarded command gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2419,7 +2427,7 @@ export async function editInventory({
       contents(platformsFile) ?? "",
     ),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the secret pattern gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
@@ -2441,7 +2449,7 @@ export async function editInventory({
       contents(platformsFile) ?? "",
     ),
   );
-  await clickOn(`${platformRow("eos")} [data-platform-action=reset]`);
+  await resetEos();
   await until(
     "the least number of lines gone with the reset",
     () => !contents(platformsFile)?.includes("eos:"),
