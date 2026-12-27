@@ -467,11 +467,15 @@ for older runs too.
 - **Save as CSV…** writes every row, also those filtered out.
 - If the snippet has several show commands, choose one at the top. It does not
   matter how a command was typed: `sh ip int br` is found as
-  `show ip interface brief`.
-- A device with no row in the table is listed under it, with the reason.
+  `show ip interface brief`. Where it is short for several commands that have
+  templates, none is guessed (`sh int br` on NX-OS: `brief` or `breakout`), and
+  the reason is listed: type more of it.
+- A device with no row in the table is listed under it, with the reason: its
+  platform has no template for the command, say, or it was not sent it.
 
 `show version` has the same first columns on Cisco IOS, IOS XE and NX-OS, Arista
-EOS and Juniper Junos: model, version, serial and uptime. The other commands
+EOS and Juniper Junos: model, version, serial and uptime. (Junos Evolved prints
+lines that the template does not know, so it gives no table.) The other commands
 have the columns of their platform's template. Columns that are empty for every
 device are left out and named under the table.
 
@@ -484,6 +488,13 @@ and says so. That is so for every command of Nokia SR Linux and FRR: nobody has
 published templates for them. A device needs a platform (or one it answered as),
 and an answer in an unusual format may give no rows: the text is always there
 to check.
+
+A template fits the software it was written for. When a device prints a line
+that its template does not know, enodix makes no table of that answer instead of
+one with holes, and says which line it was. We know of `show version`,
+`show interfaces` and `show system uptime` on Junos Evolved 25.4, and
+`show ip route` on Arista EOS 4.36. A template of your own can take the place of
+the shipped one, and ntc-templates takes corrections from anyone.
 
 Two limits: an answer that takes longer than 5 seconds to read is given up, and
 the window shows the first 20,000 rows, while the CSV file has them all.

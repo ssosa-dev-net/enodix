@@ -868,10 +868,18 @@ export interface CommandTable {
   without: WithoutTable[];
 }
 
+/** A command that has no table, with the names of the hosts it was sent to. */
+export interface UntabledCommand {
+  typed: string;
+  /** It is short for several commands, so none was guessed. */
+  unclear: boolean;
+  hosts: string[];
+}
+
 export interface RunTables {
   commands: { name: string; hosts: number }[];
-  /** What was typed that has no template. */
-  untabled: { typed: string; times: number }[];
+  /** What was typed that has no table. */
+  untabled: UntabledCommand[];
   table: CommandTable | null;
   /** Hosts nothing can be read from, whatever the command. */
   unread: WithoutTable[];

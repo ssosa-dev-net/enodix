@@ -24,6 +24,8 @@
 
   /** The rows drawn at first, and with each "Show more". */
   const STEP = 300;
+  /** The hosts named for a command that has no template. */
+  const NAMED = 10;
 
   let found = $state.raw<RunTables | null>(null);
   let command = $state<string | null>(null);
@@ -35,6 +37,8 @@
 
   const table = $derived(found?.table ?? null);
   const rows = $derived(table ? shownRows(table.rows, filter, sort) : []);
+  const unknown = $derived(found?.untabled.filter((c) => !c.unclear) ?? []);
+  const unclear = $derived(found?.untabled.filter((c) => c.unclear) ?? []);
   const without = $derived([
     ...(table?.without ?? []),
     ...(found?.unread ?? []),
@@ -124,17 +128,23 @@
     {/each}
     {#if table === null}
       <p class="note" data-table-none>
-        {#if found.untabled.length > 0}
-          enodix has no template for what these hosts were asked ({found.untabled
+        {#if unknown.length > 0}
+          enodix has no template for what these hosts were asked ({unknown
             .slice(0, 5)
             .map(({ typed }) => visible(typed))
-            .join(", ")}{found.untabled.length > 5 ? "…" : ""}), so there is no
-          table of it. You can add your own in the workspace's
+            .join(", ")}{unknown.length > 5 ? "…" : ""}), so there is no table
+          of it. You can add your own in the workspace's
           <code>_templates</code> folder.
-        {:else}
+        {:else if unclear.length === 0}
           There is no output to make a table of.
         {/if}
       </p>
+      {#each unclear as { typed } (typed)}
+        <p class="note" data-table-unclear>
+          <code>{visible(typed)}</code> is short for several commands: type more of
+          it to get a table.
+        </p>
+      {/each}
     {:else}
       <div class="bar">
         {#if found.commands.length > 1}
@@ -226,7 +236,17 @@
       {#if found.untabled.length > 0}
         <details class="note" data-table-untabled={found.untabled.length}>
           <summary>Commands without a template</summary>
-          {found.untabled.map(({ typed }) => visible(typed)).join(", ")}
+          <ul>
+            {#each found.untabled as { typed, unclear, hosts } (`${typed} ${unclear}`)}
+              <li>
+                <code>{visible(typed)}</code>:
+                {hosts.slice(0, NAMED).map(visible).join(", ")}{hosts.length >
+                NAMED
+                  ? ` and ${hosts.length - NAMED} more`
+                  : ""}{unclear ? " (short for several commands)" : ""}
+              </li>
+            {/each}
+          </ul>
         </details>
       {/if}
     {/if}

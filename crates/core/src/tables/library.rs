@@ -4,7 +4,9 @@
 //! An index is ntc-templates' own format: a line for each command, naming
 //! the template (several joined by `:` make one table), and patterns for the
 //! host's name, the platform and the command, where `sh[[ow]]` stands for
-//! `sh`, `sho` and `show`. The first line that matches is taken.
+//! `sh`, `sho` and `show`. The first line that matches is taken, unless the
+//! command goes on after what the line has, and those words are short for
+//! another line's (`sh ip bgp su`, where an index asks for `sum` at least).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -71,6 +73,9 @@ struct Row {
     command: String,
     /// With its case, and without.
     compiled: [OnceLock<Option<Commands>>; 2],
+    /// All of a command, with its last word as short as one likes, and with
+    /// every word so.
+    short: [OnceLock<Option<Pattern>>; 2],
 }
 
 #[derive(Debug)]
@@ -124,6 +129,58 @@ fn completed(pattern: &str) -> Cow<'_, str> {
     })
 }
 
+/// `command` of an index as a pattern in which each word may be cut short,
+/// also those the index has in full: `ip bgp sum[[mary]]` takes `i b s`.
+fn shortened(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut text = String::new();
+    let mut at = 0;
+    let quantified = |at: usize| chars.get(at).is_some_and(|c| "?*+{".contains(*c));
+    while let Some(&c) = chars.get(at) {
+        let mut end = at + 1;
+        if c == '\\' {
+            end += 1;
+        } else if c == '(' && chars.get(end) == Some(&'?') {
+            // What kind of group it is, up to its `:`, `=` or `!`.
+            while chars.get(end).is_some_and(|c| !":=!>)".contains(*c)) {
+                end += 1;
+            }
+            end += 1;
+        } else if c == '[' && chars.get(end) != Some(&'[') {
+            while chars.get(end).is_some_and(|c| *c != ']') {
+                end += 1 + usize::from(chars[end] == '\\');
+            }
+            end += 1;
+        } else if c.is_ascii_alphabetic() {
+            let mut word = vec![c];
+            while let Some(&next) = chars.get(end) {
+                match next {
+                    '[' if chars.get(end + 1) == Some(&'[') => end += 1,
+                    ']' if chars.get(end + 1) == Some(&']') => end += 1,
+                    next if next.is_ascii_alphanumeric() || next == '-' => word.push(next),
+                    _ => break,
+                }
+                end += 1;
+            }
+            if !quantified(end) {
+                text.push(word[0]);
+                word[1..].iter().for_each(|c| text.extend(['(', *c]));
+                text.push_str(&")?".repeat(word.len() - 1));
+                at = end;
+                continue;
+            }
+            let as_written: String = chars[at..end].iter().collect();
+            text.push_str(&completed(&as_written));
+            at = end;
+            continue;
+        }
+        end = end.min(chars.len());
+        text.extend(&chars[at..end]);
+        at = end;
+    }
+    text
+}
+
 fn rows(index: &str) -> Vec<Row> {
     let mut columns: Vec<String> = ["Template", "Hostname", "Platform", "Command"]
         .map(str::to_string)
@@ -152,16 +209,19 @@ fn rows(index: &str) -> Vec<Row> {
             platform: Field::new(cell("Platform").unwrap_or_default()),
             command: command.to_string(),
             compiled: [OnceLock::new(), OnceLock::new()],
+            short: [OnceLock::new(), OnceLock::new()],
         });
     }
     rows
 }
 
 impl Row {
-    fn is_for(&self, asked: &Asked<'_>, any_case: bool) -> bool {
-        if !self.host.is(asked.host) || !asked.platforms.iter().any(|p| self.platform.is(p)) {
-            return false;
-        }
+    /// Whether it is for the host and its platform, whatever the command.
+    fn is_about(&self, asked: &Asked<'_>) -> bool {
+        self.host.is(asked.host) && asked.platforms.iter().any(|p| self.platform.is(p))
+    }
+
+    fn commands(&self, any_case: bool) -> Option<&Commands> {
         let compiled = self.compiled[usize::from(any_case)].get_or_init(|| {
             let flag = if any_case { "(?i)" } else { "" };
             let command = completed(&self.command);
@@ -170,7 +230,11 @@ impl Row {
                 whole: Pattern::new(&format!(r"{flag}(?:{command})\s*\z")).ok()?,
             })
         });
-        let Some(command) = compiled else {
+        compiled.as_ref()
+    }
+
+    fn is_for(&self, asked: &Asked<'_>, any_case: bool) -> bool {
+        let Some(command) = self.commands(any_case).filter(|_| self.is_about(asked)) else {
             return false;
         };
         // What a `|` leaves of an output is not what the template was
@@ -182,6 +246,25 @@ impl Row {
         };
         matches(Some(pattern), &asked.command)
     }
+
+    fn is_all_of(&self, asked: &Asked<'_>) -> bool {
+        let command = self.commands(true).map(|command| &command.whole);
+        matches(command, &asked.command)
+    }
+
+    fn is_short_for(&self, asked: &Asked<'_>, every_word: bool) -> bool {
+        let short = || {
+            let command = match self.command.rsplit_once(' ') {
+                Some((before, last)) if !every_word => {
+                    completed(before).into_owned() + " " + &shortened(last)
+                }
+                _ => shortened(&self.command),
+            };
+            Pattern::new(&format!(r"(?i)(?:{command})\s*\z")).ok()
+        };
+        let pattern = &self.short[usize::from(every_word)];
+        self.is_about(asked) && matches(pattern.get_or_init(short).as_ref(), &asked.command)
+    }
 }
 
 /// The first line of an index for what is asked: as the command is written,
@@ -191,6 +274,61 @@ fn first<'r>(rows: &'r [Row], asked: &Asked<'_>) -> Option<&'r Row> {
     found(false).or_else(|| found(true))
 }
 
+/// `found`, the first line for what is asked, unless the command is short for
+/// another one of `rows`. That is looked for where the command goes on after
+/// that line, or its last word is only an argument there (`sh int tr`, the
+/// port `tr`), or there is no such line. Its last word may be short for the
+/// other line's, or all of them.
+fn closest<'r>(
+    found: Option<&'r Row>,
+    rows: &[&'r Row],
+    asked: &Asked<'_>,
+) -> Result<Option<&'r Row>, NoTemplate> {
+    let whole = found.is_some_and(|row| row.is_all_of(asked));
+    // A line that has this too takes anything as the last word.
+    let before = asked
+        .command
+        .rsplit_once(' ')
+        .map_or("", |(before, _)| before);
+    let anything = asked.with(format!("{before} \u{1}"));
+    if whole && !found.is_some_and(|row| row.is_all_of(&anything)) {
+        return Ok(found);
+    }
+    let mut arguments = Vec::new();
+    for every_word in [false, true] {
+        let short = |row: &&Row| row.is_short_for(asked, every_word);
+        let keyword = |row: &&Row| !row.is_short_for(&anything, every_word);
+        let short = rows.iter().copied().filter(short);
+        let (keywords, others): (Vec<&Row>, Vec<&Row>) = short.partition(keyword);
+        if !keywords.is_empty() {
+            return the_one(&keywords);
+        }
+        if arguments.is_empty() {
+            arguments = others;
+        }
+    }
+    if whole || arguments.is_empty() {
+        Ok(found)
+    } else {
+        the_one(&arguments)
+    }
+}
+
+/// The line of `rows`, if they all name the same templates.
+fn the_one<'r>(rows: &[&'r Row]) -> Result<Option<&'r Row>, NoTemplate> {
+    let same = rows.iter().all(|row| row.templates == rows[0].templates);
+    same.then_some(rows.first().copied())
+        .ok_or(NoTemplate::Unclear)
+}
+
+/// Why no template is found for a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoTemplate {
+    None,
+    /// What was typed is short for several commands.
+    Unclear,
+}
+
 /// What a template is looked for.
 struct Asked<'a> {
     host: &'a str,
@@ -198,12 +336,18 @@ struct Asked<'a> {
     command: String,
 }
 
+impl Asked<'_> {
+    fn with(&self, command: String) -> Self {
+        Self { command, ..*self }
+    }
+}
+
 /// A template file, and where it is from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Source {
     pub name: String,
     /// In the workspace's folder; else shipped.
-    own: bool,
+    pub own: bool,
 }
 
 /// The templates that make a table of a command, the first one leading.
@@ -290,14 +434,24 @@ impl Library {
     /// the names of its platform. The workspace's own come first: by its
     /// index, by a file's name (`<platform>_<command>.textfsm`), and in the
     /// place of a shipped one with the same name.
-    pub fn find(&self, host: &str, platforms: &[String], command: &str) -> Option<Found> {
+    pub fn find(
+        &self,
+        host: &str,
+        platforms: &[String],
+        command: &str,
+    ) -> Result<Found, NoTemplate> {
         let asked = Asked {
             host,
             platforms,
             command: plain_command(command),
         };
-        if let Some(row) = first(&self.index, &asked) {
-            return Some(self.found(&row.templates, platforms));
+        let own: Vec<&Row> = self.index.iter().collect();
+        let found = first(&self.index, &asked);
+        // One of its own that has the command is never passed over for a
+        // shipped one.
+        if found.is_some() {
+            let row = closest(found, &own, &asked)?.expect("it has found one");
+            return Ok(self.found(&row.templates, platforms));
         }
         let wanted: Vec<String> = platforms
             .iter()
@@ -308,10 +462,12 @@ impl Library {
             wanted.contains(&stem)
         };
         if let Some(name) = self.own.iter().find(named) {
-            return Some(self.found(std::slice::from_ref(name), platforms));
+            return Ok(self.found(std::slice::from_ref(name), platforms));
         }
-        let row = first(&SHIPPED_INDEX, &asked)?;
-        Some(self.found(&row.templates, platforms))
+        let all: Vec<&Row> = own.into_iter().chain(SHIPPED_INDEX.iter()).collect();
+        let row = closest(first(&SHIPPED_INDEX, &asked), &all, &asked)?;
+        let row = row.ok_or(NoTemplate::None)?;
+        Ok(self.found(&row.templates, platforms))
     }
 
     fn found(&self, templates: &[String], platforms: &[String]) -> Found {
@@ -352,7 +508,7 @@ impl Library {
 
 /// `command` with single spaces, without the `| no-more` that only turns the
 /// pager off.
-fn plain_command(command: &str) -> String {
+pub(super) fn plain_command(command: &str) -> String {
     let words: Vec<&str> = command.split_whitespace().collect();
     let command = words.join(" ");
     let parts = command.rsplit_once('|');
@@ -392,8 +548,61 @@ mod tests {
             for field in [&row.host, &row.platform] {
                 assert!(!matches!(field, Field::Pattern(None)), "{row:?}");
             }
-            let command = completed(&row.command);
-            Pattern::new(&format!("(?i){command}")).unwrap();
+            for command in [
+                completed(&row.command).into_owned(),
+                shortened(&row.command),
+            ] {
+                Pattern::new(&format!("(?i){command}")).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn a_short_command_finds_the_line_it_is_short_for() {
+        let library = Library::shipped();
+        let title = |platform: &str, command: &str| {
+            let found = library.find("", &[platform.to_string()], command);
+            found.map(|found| found.title)
+        };
+        for (platform, typed, command) in [
+            ("cisco_ios", "sh ip bgp su", "show ip bgp summary"),
+            ("cisco_ios", "sh ip bgp all su", "show ip bgp summary"),
+            ("cisco_ios", "sh ip bgp", "show ip bgp"),
+            ("cisco_ios", "sh ip bgp 10.0.0.0", "show ip bgp"),
+            ("cisco_ios", "sh ip int b", "show ip interface brief"),
+            ("cisco_ios", "s inv", "show inventory"),
+            ("cisco_ios", "sh int tr", "show interface transceiver"),
+            ("cisco_ios", "sh int Gi0/1", "show interfaces"),
+            ("cisco_ios", "s int Gi0/1", "show interfaces"),
+            ("cisco_ios", "sh int Gi0/1 st", "show interfaces status"),
+            ("cisco_ios", "sh vlan", "show vlan"),
+            ("arista_eos", "sh ip bgp su", "show ip bgp summary"),
+        ] {
+            let found = title(platform, typed);
+            assert_eq!(found.as_deref(), Ok(command), "{typed}");
+        }
+        // A line of the workspace's own is not taken for a command that a
+        // shipped one has as it is typed.
+        let mut library = Library::shipped();
+        library.index = rows("mine.textfsm, .*, cisco_ios, show interfaces statistics\n");
+        let title = |command: &str| {
+            let found = library.find("", &["cisco_ios".to_string()], command);
+            found.unwrap().title
+        };
+        assert_eq!(title("sh int stat"), "show interfaces status");
+        assert_eq!(title("show interfaces statistics"), "mine");
+        assert_eq!(title("sh int stati"), "mine");
+    }
+
+    #[test]
+    fn a_command_that_is_short_for_several_has_no_template() {
+        let library = Library::shipped();
+        let title = |platform: &str, command: &str| {
+            let found = library.find("", &[platform.to_string()], command);
+            found.map(|found| found.title)
+        };
+        // brief or breakout, which the index tells apart by a third letter.
+        assert_eq!(title("cisco_nxos", "sh int br"), Err(NoTemplate::Unclear));
+        assert_eq!(title("cisco_ios", "sh nothing"), Err(NoTemplate::None));
     }
 }
