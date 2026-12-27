@@ -44,7 +44,7 @@ On Linux, in the folder holding the downloads and `SHA256SUMS.txt`:
 sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
 
-**Where it was built.** For releases after 0.9.0, GitHub keeps a signed
+**Where it was built.** From 0.10.0 on, GitHub keeps a signed
 statement (an attestation) for every file of a release, the bills of
 materials and `SHA256SUMS.txt` included: that the repository's release
 workflow built it on GitHub's own runners, and from which commit. Check one

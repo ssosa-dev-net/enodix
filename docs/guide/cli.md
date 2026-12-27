@@ -380,7 +380,7 @@ A new version can change what the digest covers: then every digest taken
 before no longer matches, and each scheduled run is refused (exit 1, both
 digests printed) until you run `--plan` again and give the scheduler the
 new digest. Version 0.9.0 did so: its digest also covers how each host is
-reached. The version after it does so again, for the number of hosts at
+reached. Version 0.10.0 does so again, for the number of hosts at
 once, what the run waits for, what a backup masks and what the workspace
 guards.
 
@@ -842,7 +842,7 @@ are under names of its own, and stay. To remove those, run the command with
 `ENODIX_DATA_DIR` set to that folder: it then removes only them, none of the
 installed app's, and says which folder's they are. It removes nothing and
 ends with status 1 when that folder has no logins of its own (it is not there,
-or the app was never started with it in a version after 0.9.0), and when the
+or the app was never started with it in version 0.10.0 or later), and when the
 folder was moved or copied since the app was last started with it. A copy or a
 backup you can just delete then: the logins it names are those of the folder it
 was copied from. If you moved the folder, start the app with it once, then run
