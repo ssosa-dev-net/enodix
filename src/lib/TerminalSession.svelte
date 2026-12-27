@@ -4010,9 +4010,10 @@
     font-family: var(--font-mono);
   }
 
+  /* The device's name gives way last. */
   .detail,
   .protocol {
-    flex: 0 1 auto;
+    flex: 0 1000 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;

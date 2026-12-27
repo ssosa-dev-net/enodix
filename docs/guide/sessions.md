@@ -48,14 +48,24 @@ protocol** setting: SSH, telnet, raw TCP or serial) and opens in a new tab.
 
 ![Connecting to a host from the Hosts view](../images/connect.gif)
 
-The tab shows the host's name with a dot for its state. The header line above
-the terminal shows the host's role, name, address, protocol and its markers:
-**Production** (or Staging, Lab), **Unencrypted** for telnet, **Legacy
-crypto**, **Insecure** (the system's ssh client, see
-[Legacy crypto](legacy-crypto.md), which also says which devices it can and
-cannot reach), **Multi-send**, and **Not logging**. A **Session actions** button at
-its right end opens the session menu, which is also the tab's right-click
-menu.
+The tab shows the host's name and its state: a filled green circle when
+connected, a ring while connecting, a grey cross once closed. The header line
+above the terminal reads as a prompt: **Production** first, filled, for a
+production host, then the sign of the host's role (hold the pointer on it for
+its name), the host's name (after its username for a quick connection), its address and the
+jump host it goes through. After them come the words worth knowing:
+**Staging** or **Lab**, **Unencrypted** for telnet, **Legacy crypto**,
+**Insecure** (the system's ssh client, see [Legacy crypto](legacy-crypto.md),
+which also says which devices it can and cannot reach), **Multi-send**, and
+**Not logging**. **Login answered** and **Backed up** go after a few seconds;
+hold the pointer on the name to read them again. A narrow pane shortens the
+address first and the name last.
+
+At the right end, **Files** opens the host's files in a tab, **Snippets**
+shows your snippets to send one here, and the magnifier searches the
+terminal. The **Session actions** button ("…") opens the session menu, which
+is also the tab's right-click menu; in a narrow pane it holds the buttons
+that no longer fit.
 
 ## Host keys
 

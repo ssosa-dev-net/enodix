@@ -90,7 +90,7 @@ custom:
 | `vendor`, `model`, `serial_number` | What the device is. |
 | `platform` | The kind of device (`eos`, `srlinux`…). Jobs use it to drive the device; see [Platform definitions](#_platformsyaml). |
 | `site`, `building`, `room`, `rack`, `rack_unit` | Where it is. `rack_unit` is text, so `U12` and `12-13` both work. |
-| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon and colour; see [Roles](#_rolesyaml). |
+| `role` | The id of a role, such as `core` or `firewall`. The role gives the host its icon; see [Roles](#_rolesyaml). |
 | `description` | Free text. |
 | `tags` | A list of tags. Folders can add more (see [Inheritance](#folders-and-inheritance)). |
 | `custom` | Your own fields, a mapping of names to text. |
@@ -398,7 +398,7 @@ A `file_folder` must be a path SCP can take, even on a device that offers SFTP, 
 
 ### `_roles.yaml`
 
-<a id="roles"></a>Roles say where a device sits in the network, and give it an icon and a colour in the tree. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
+<a id="roles"></a>Roles say where a device sits in the network, and give it an icon in the tree. The app's own roles have the quiet colour of the text, so that colour is left to say something (production, a problem); a role you add to the workspace is drawn in its own colour. The app ships a starter list: `core`, `distribution`, `access`, `edge_router`, `firewall`, `load_balancer`, `wireless_controller`, `access_point`, `console_server` and `server`. Add your own, or replace a built-in one by using its id:
 
 ```yaml
 spine:

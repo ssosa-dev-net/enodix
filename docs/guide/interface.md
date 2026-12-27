@@ -119,8 +119,12 @@ it, and the terminals in tabs and split panes.
 - **Terminal area**: tabs and split panes. A tab holds a session or a view.
   A session's tab can be renamed, is marked when it printed or rang while not
   shown, and a pane with several tabs has a list of them (see Sessions).
-  Each session has one header line (role, name, address, jump host, proxy,
-  protocol, markers, status) and a menu with its actions; the same menu is
+  Each session has one header line that reads as a prompt: the environment,
+  the role's sign, the name, the address, what it goes through, what is worth
+  knowing of it (markers) and, unless it is connected, its status. At its
+  right end are **Files** (this host's files, for SSH), **Snippets** (to send
+  one to this session), the search of the terminal and a "…" menu with every
+  action; in a narrow pane the buttons move into the menu. The same menu is
   the tab's context menu. Its **Hex view** entry opens a panel below the
   terminal with the last 64 KiB the session received, from then on, as
   offset, hex and ASCII (see [Sessions](sessions.md)). Its **Record…** entry

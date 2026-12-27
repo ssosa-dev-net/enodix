@@ -171,8 +171,14 @@
   >
 {/snippet}
 
-{#snippet environmentMark(says: RowEnvironment, on: "host" | "folder")}
+{#snippet environmentMark(
+  says: RowEnvironment,
+  on: "host" | "folder",
+  name: string,
+)}
   {#if says.line}
+    <!-- A folder called "Lab" says it already. -->
+    {@const word = says.word && name.toLowerCase() !== says.line}
     <span
       class="env-line {says.line}"
       data-host-environment={on === "host" ? says.line : undefined}
@@ -180,8 +186,8 @@
       aria-hidden="true"
     ></span>
     <span
-      class={says.word ? `env ${says.line}` : "visually-hidden"}
-      data-environment-word={says.word ? says.line : undefined}
+      class={word ? `env ${says.line}` : "visually-hidden"}
+      data-environment-word={word ? says.line : undefined}
       >{ENVIRONMENT_NAMES[says.line].toLowerCase()}</span
     >
   {:else if says.someProduction}
@@ -241,7 +247,7 @@
               />{/if}</span
           >
           <span class="label">{child.name}</span>
-          {@render environmentMark(says, "folder")}
+          {@render environmentMark(says, "folder", child.name)}
         </button>
         {@render detailsControl(
           { kind: "folder", path: child.path },
@@ -295,7 +301,7 @@
             <RoleIcon {role} />
           {/if}
           <span class="label">{host.name}</span>
-          {@render environmentMark(says, "host")}
+          {@render environmentMark(says, "host", host.name)}
           <span class="address">{host.address}</span>
         </button>
         {@render detailsControl(
