@@ -191,6 +191,10 @@ if ($checked -ne 0) { Problem "check-installer.ps1 failed" }
 # installed over it and started, and every file must then be in the local
 # folder, the same bytes, and gone from the roaming one. What stays in the
 # roaming folder (the settings) must still be there.
+#
+# An older release from 0.9.0 on already keeps its data under the app's own
+# name (#185), each thing in its place: the files are put there, and nothing
+# may move or change.
 
 # Every file below $folder: its path from there and its SHA-256.
 # Every file under $folder with its hash; the mark of the kept runs'
@@ -219,8 +223,8 @@ function StartAndClose([string]$what, [int]$seconds) {
 }
 
 try {
-  Step "the data of an older version moves at the first start of the new one (#128, #185)"
-  # The older release keeps its data under the former identifier; the new
+  Step "the data of an older version is whole after the first start of the new one (#128, #185)"
+  # Up to 0.8.1 a release keeps its data under the former identifier; the new
   # one moves it under its own (#185), then the three of #128 from the
   # roaming folder to the local one.
   $roaming = Join-Path $env:APPDATA $identifier
@@ -229,8 +233,16 @@ try {
   $formerLocal = Join-Path $env:LOCALAPPDATA $former
   Run $Old "/S" "install the older release silently"
   StartAndClose "the older release" 5
-  $settingsBefore = @(Get-ChildItem $formerRoaming -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
-  Write-Output "the older release left in ${formerRoaming}: $($settingsBefore -join ', ')"
+  # Which of the names the older release uses: the folders it made say so.
+  $moves = (Test-Path $formerRoaming) -or (Test-Path $formerLocal)
+  if (-not $moves -and -not (Test-Path $roaming) -and -not (Test-Path $local)) { throw "the older release made no data folder under $former or $identifier" }
+  $oldName = if ($moves) { $former } else { $identifier }
+  $oldRoaming = if ($moves) { $formerRoaming } else { $roaming }
+  # Where the three of #128 are put.
+  $oldData = if ($moves) { $formerRoaming } else { $local }
+  Write-Output "the older release keeps its data under ${oldName}: $(if ($moves) { 'the new one must move it' } else { 'nothing may move' })"
+  $settingsBefore = @(Get-ChildItem $oldRoaming -Force -ErrorAction SilentlyContinue | ForEach-Object Name)
+  Write-Output "the older release left in ${oldRoaming}: $($settingsBefore -join ', ')"
 
   # What a version up to 0.4.1 kept there, made up: nested folders, a name
   # with a space and one outside ASCII, an empty file, a file of 3 MiB.
@@ -247,44 +259,51 @@ try {
     "python\Lib\site-packages\marker.txt"           = "moved with the rest`n"
   }
   foreach ($path in $seed.Keys) {
-    $file = Join-Path $formerRoaming $path
+    $file = Join-Path $oldData $path
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
     [System.IO.File]::WriteAllText($file, $seed[$path], (New-Object System.Text.UTF8Encoding($false)))
   }
-  $big = Join-Path $formerRoaming "jobs\ws-1\2026-11-03_09-00-00\output\big.txt"
+  $big = Join-Path $oldData "jobs\ws-1\2026-11-03_09-00-00\output\big.txt"
   $bytes = New-Object byte[] (3 * 1024 * 1024)
   (New-Object System.Random 128).NextBytes($bytes)
   [System.IO.File]::WriteAllBytes($big, $bytes)
 
   # And one thing that stays in the roaming folder: a trusted host key.
-  $formerKept = Join-Path $formerRoaming "known_hosts"
+  New-Item -ItemType Directory -Force -Path $oldRoaming | Out-Null
+  $oldKept = Join-Path $oldRoaming "known_hosts"
   $kept = Join-Path $roaming "known_hosts"
-  [System.IO.File]::WriteAllText($formerKept, "[192.0.2.10]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkjyJ0Q7mqyl3W7Xk9oQqk0dA4mS8pV0mJbq0dY3x7N`n", (New-Object System.Text.UTF8Encoding($false)))
-  $keptHash = (Get-FileHash $formerKept -Algorithm SHA256).Hash
+  [System.IO.File]::WriteAllText($oldKept, "[192.0.2.10]:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDkjyJ0Q7mqyl3W7Xk9oQqk0dA4mS8pV0mJbq0dY3x7N`n", (New-Object System.Text.UTF8Encoding($false)))
+  $keptHash = (Get-FileHash $oldKept -Algorithm SHA256).Hash
   # A vault file (its bytes only: the app opens it only when asked to
   # unlock it), and what the older release itself wrote there (its
   # preferences and state): every file of the roaming folder by its hash.
-  [System.IO.File]::WriteAllBytes((Join-Path $formerRoaming "credentials.vault"), [byte[]](1..200 | ForEach-Object { $_ }))
-  $roamingFiles = @(Get-ChildItem $formerRoaming -File -Force | Where-Object { $_.Name -notlike ".data-*.lock" } | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" })
-  Write-Output "files of ${formerRoaming}: $(($roamingFiles | ForEach-Object { $_.Split(' ')[0] }) -join ', ')"
+  [System.IO.File]::WriteAllBytes((Join-Path $oldRoaming "credentials.vault"), [byte[]](1..200 | ForEach-Object { $_ }))
+  $roamingFiles = @(Get-ChildItem $oldRoaming -File -Force | Where-Object { $_.Name -notlike ".data-*.lock" } | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" })
+  Write-Output "files of ${oldRoaming}: $(($roamingFiles | ForEach-Object { $_.Split(' ')[0] }) -join ', ')"
   # A saved login, written as the older release writes one.
   $login = [System.Text.Encoding]::UTF8.GetBytes('{"scope":"ws-1","profile":{"name":"core","username":"noc","auth":{"kind":"password","password":"sandbox-test-only"},"enable_secret":null}}')
-  [Win32.Credentials]::Write("${former}:ws-1:core", "noc", "Credential profile (written by the app; edit it there)", $login)
+  [Win32.Credentials]::Write("${oldName}:ws-1:core", "noc", "Credential profile (written by the app; edit it there)", $login)
   $before = @{}
-  foreach ($name in $moved) { $before[$name] = Tree (Join-Path $formerRoaming $name) }
-  Write-Output "put in the roaming folder: $(($moved | ForEach-Object { "$_ ($($before[$_].Count) files)" }) -join ', ')"
+  foreach ($name in $moved) { $before[$name] = Tree (Join-Path $oldData $name) }
+  Write-Output "put in ${oldData}: $(($moved | ForEach-Object { "$_ ($($before[$_].Count) files)" }) -join ', ')"
   # The older release itself, kept aside to be started after the move.
   $oldCopy = Join-Path $env:TEMP "older-release"
   Copy-Item $install $oldCopy -Recurse -Force
 
   # As the in-app updater runs the new installer (passive, `/UPDATE`).
   Run $New "/P /UPDATE" "install the new release over it as the updater does"
+  # Where nothing has to move, an update that never happened would look like
+  # one that kept everything.
+  $newVersion = ([string](Get-Item $New).VersionInfo.ProductVersion).Trim()
+  $installed = [string](Get-ItemProperty $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion
+  if (-not $newVersion -or $installed -ne $newVersion) { throw "the update did not happen: installed is '$installed', the new release is '$newVersion'" }
+  Write-Output "installed version after the update: $installed"
   StartAndClose "the new release, first start" 8
 
   $movedLogin = [Win32.Credentials]::Read("${identifier}:ws-1:core")
   if ($null -eq $movedLogin) { Problem "the saved login is not under ${identifier}:ws-1:core after the first start" }
-  elseif ([System.Convert]::ToBase64String($movedLogin) -ne [System.Convert]::ToBase64String($login)) { Problem "the saved login under $identifier is not the one written under $former" }
-  else { Write-Output "the saved login moved to ${identifier}:ws-1:core, the same bytes" }
+  elseif ([System.Convert]::ToBase64String($movedLogin) -ne [System.Convert]::ToBase64String($login)) { Problem "the saved login under $identifier is not the one written under $oldName" }
+  else { Write-Output "the saved login is under ${identifier}:ws-1:core, the same bytes" }
   if ($null -ne [Win32.Credentials]::Read("${former}:ws-1:core")) { Problem "the saved login is still under ${former}:ws-1:core after the first start" }
   # The vault and the host keys by their bytes; what the app may rewrite
   # when it starts (its preferences, its state) by its presence.
@@ -298,19 +317,21 @@ try {
   Write-Output "every file of the older release's roaming folder is in ${roaming}, the vault and known_hosts with the same bytes: $($roamingFiles.Count) files"
 
   foreach ($name in $moved) {
-    $now = Tree (Join-Path $local $name)
+    $now = @(Tree (Join-Path $local $name))
     $old = Join-Path $roaming $name
     if (Compare-Object $before[$name] $now) {
       Problem "$name is not whole in $local after the first start: was $($before[$name].Count) files, is $($now.Count); differences: $((Compare-Object $before[$name] $now | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; ')"
     } elseif (Test-Path $old) {
       Problem "$name is in $local, the same bytes, but still in ${roaming} too: $((Get-ChildItem $old -Recurse -Force | ForEach-Object Name) -join ', ')"
     } else {
-      Write-Output "$name moved whole to ${local}: $($now.Count) files, the same bytes, none left in $roaming"
+      Write-Output "$name is whole in ${local}: $($now.Count) files, the same bytes, none left in $roaming"
     }
   }
-  # In place of each former folder, the note that says where the data went.
+  # In place of each former folder, the note that says where the data went
+  # (no such folder at all where nothing had to move).
   foreach ($folder in $formerRoaming, $formerLocal) {
-    if (Test-Path $folder -PathType Leaf) { Write-Output "$folder is the note: $((Get-Content $folder -Raw) -replace '\s+', ' ')" }
+    if (-not $moves) { if (Test-Path $folder) { Problem "$folder appeared, though the older release kept nothing there" } }
+    elseif (Test-Path $folder -PathType Leaf) { Write-Output "$folder is the note: $((Get-Content $folder -Raw) -replace '\s+', ' ')" }
     elseif (Test-Path $folder) { Problem "$folder is still a folder after the first start: $((Get-ChildItem $folder -Force | ForEach-Object Name) -join ', ')" }
     else { Problem "$folder is gone, and no note stands in its place" }
   }
@@ -334,44 +355,46 @@ try {
   }
   Write-Output "a second start changed nothing"
 
-  # The older release started after the move: it cannot make its folder
-  # where the note stands, so it must not begin again with empty folders;
-  # nothing of the moved data changes.
-  $movedNow = @{}
-  foreach ($name in $moved) { $movedNow[$name] = Tree (Join-Path $local $name) }
-  $oldApp = Join-Path $oldCopy "$product.exe"
-  $started = Get-Date
-  $process = Start-Process -FilePath $oldApp -PassThru
-  $window = WaitWindow "$product*" 20
-  Start-Sleep -Seconds 5
-  $shown = if ($window) { "showed a window" } else { "showed no window within 20 s" }
-  $ended = if ($process.HasExited) { "ended by itself, exit code $($process.ExitCode)" } else { "was still running" }
-  Write-Output "the older release started after the move $shown and $ended after $(Elapsed $started) s"
-  # What it says (0.8.1: WebView2 cannot use its folder, where the note
-  # stands), then its message closed so that no later step meets it.
-  $windows = $automation::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
-  foreach ($other in $windows) {
-    try {
-      if ($other.Current.ClassName -eq "#32770" -and (Control $other "OK")) {
-        Write-Output "the older release said: $(Texts $other)"
-        Press $other "OK"
-      }
-    } catch {}
+  if ($moves) {
+    # The older release started after the move: it cannot make its folder
+    # where the note stands, so it must not begin again with empty folders;
+    # nothing of the moved data changes.
+    $movedNow = @{}
+    foreach ($name in $moved) { $movedNow[$name] = Tree (Join-Path $local $name) }
+    $oldApp = Join-Path $oldCopy "$product.exe"
+    $started = Get-Date
+    $process = Start-Process -FilePath $oldApp -PassThru
+    $window = WaitWindow "$product*" 20
+    Start-Sleep -Seconds 5
+    $shown = if ($window) { "showed a window" } else { "showed no window within 20 s" }
+    $ended = if ($process.HasExited) { "ended by itself, exit code $($process.ExitCode)" } else { "was still running" }
+    Write-Output "the older release started after the move $shown and $ended after $(Elapsed $started) s"
+    # What it says (0.8.1: WebView2 cannot use its folder, where the note
+    # stands), then its message closed so that no later step meets it.
+    $windows = $automation::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($other in $windows) {
+      try {
+        if ($other.Current.ClassName -eq "#32770" -and (Control $other "OK")) {
+          Write-Output "the older release said: $(Texts $other)"
+          Press $other "OK"
+        }
+      } catch {}
+    }
+    if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+    Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($oldCopy) } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    foreach ($folder in $formerRoaming, $formerLocal) {
+      if (Test-Path $folder -PathType Container) { Problem "the older release made a folder at $folder after the move: $((Get-ChildItem $folder -Force | ForEach-Object Name) -join ', ')" }
+      elseif (-not (Test-Path $folder -PathType Leaf)) { Problem "the note at $folder is gone after the older release started" }
+    }
+    foreach ($name in $moved) {
+      if (Compare-Object $movedNow[$name] (Tree (Join-Path $local $name))) { Problem "$name in $local changed when the older release started" }
+    }
+    if ($null -eq [Win32.Credentials]::Read("${identifier}:ws-1:core")) { Problem "the saved login is gone after the older release started" }
+    Write-Output "the older release found the notes, made no folder and changed none of the moved data"
   }
-  if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
-  Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($oldCopy) } | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 2
-  foreach ($folder in $formerRoaming, $formerLocal) {
-    if (Test-Path $folder -PathType Container) { Problem "the older release made a folder at $folder after the move: $((Get-ChildItem $folder -Force | ForEach-Object Name) -join ', ')" }
-    elseif (-not (Test-Path $folder -PathType Leaf)) { Problem "the note at $folder is gone after the older release started" }
-  }
-  foreach ($name in $moved) {
-    if (Compare-Object $movedNow[$name] (Tree (Join-Path $local $name))) { Problem "$name in $local changed when the older release started" }
-  }
-  if ($null -eq [Win32.Credentials]::Read("${identifier}:ws-1:core")) { Problem "the saved login is gone after the older release started" }
-  Write-Output "the older release found the notes, made no folder and changed none of the moved data"
 } catch {
-  Problem "the data move check stopped: $($_.Exception.Message)"
+  Problem "the data check stopped: $($_.Exception.Message)"
 }
 
 # --- 2. What only a throwaway Windows allows ---------------------------------
