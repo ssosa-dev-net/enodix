@@ -1910,11 +1910,21 @@ async function systemSsh(page) {
   await until("the old device's prompt", async () =>
     (await screen(page, slot)).includes("sw-old>"),
   );
+  // Now and then the driver's keys reach the terminal's field as key presses
+  // that WebKitGTK turns into no text (seen right after a click, in builds
+  // from before #705 as well). A line that never showed is typed once more.
+  const answered = async () =>
+    (await screen(page, slot)).includes("answer to show version");
   await focusTerminal(page, slot);
   await page.typeKeys("show version\r");
-  await until("the old device's answer", async () =>
-    (await screen(page, slot)).includes("answer to show version"),
-  );
+  if (!(await settles(answered, 10000))) {
+    if ((await screen(page, slot)).includes("show version"))
+      fail("the old device did not answer a line that was typed");
+    console.log("the typed line never showed: typing it once more");
+    await focusTerminal(page, slot);
+    await page.typeKeys("show version\r");
+  }
+  await until("the old device's answer", answered);
   const agreed = readFileSync(oldDeviceLog, "utf8").match(
     /kex: client->server cipher: (\S+) MAC: (\S+)/g,
   );

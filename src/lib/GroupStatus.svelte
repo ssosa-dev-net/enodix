@@ -188,6 +188,7 @@
   }
 
   .item {
+    min-height: 0;
     padding: 0 var(--space-1-5);
     font: inherit;
     line-height: 14px;

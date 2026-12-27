@@ -1277,8 +1277,6 @@
     snippets: headerWidth > 0 && headerWidth < 620,
     files: headerWidth > 0 && headerWidth < 520,
     search: headerWidth > 0 && headerWidth < 360,
-    // The user name gives way before the address and the device's name.
-    user: headerWidth > 0 && headerWidth < 400 + 8 * title.length,
   });
   const offersFiles = $derived(!!onfiles && session?.transport === "ssh");
   /** Where the title's `user@` ends; 0: it names no user. */
@@ -3160,9 +3158,9 @@
     {/if}
     <!-- As a prompt: who, on which device, at which address, through what. -->
     <span class="title" title={titleHint}
-      >{#if userEnd > 0 && !folds.user}<span class="user"
-          >{title.slice(0, userEnd)}</span
-        >{/if}{title.slice(userEnd)}</span
+      >{#if userEnd > 0}<span class="user"
+          ><span>{title.slice(0, userEnd)}</span></span
+        >{/if}<span class="device">{title.slice(userEnd)}</span></span
     >
     <!-- Each part is shown whole or not at all. -->
     <span class="extras">
@@ -4091,18 +4089,40 @@
 
   .title {
     flex: 0 1 auto;
+    display: flex;
     min-width: 3rem;
     overflow: hidden;
-    text-overflow: ellipsis;
     font-family: var(--font-mono);
     font-size: var(--text-sm);
     font-weight: var(--weight-bold);
     color: var(--text);
   }
 
+  /* Whole or not at all, and before a letter of the name goes. */
   .user {
+    flex: 0 1000000 auto;
+    min-width: 0;
+    height: 18px;
+    display: flex;
+    flex-wrap: wrap;
+    overflow: hidden;
+    line-height: 18px;
     font-weight: normal;
     color: var(--muted);
+  }
+
+  .user::before {
+    content: "";
+    width: 0;
+    height: 18px;
+  }
+
+  .device {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    line-height: 18px;
   }
 
   /* The device's name gives way last: this box gets narrower first, and a
