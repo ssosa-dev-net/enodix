@@ -702,7 +702,7 @@ impl Body {
         };
         if waits {
             return Err(StoreError(format!(
-                "the {kind} {name} is in the vault and in the system's keychain with different values, and which one is right was not chosen yet: choose in the app (Preferences, Security)"
+                "the {kind} {name} is in the vault and in the system's keychain with different values, and which one is right was not chosen yet: choose in the app (Settings, Vault)"
             )));
         }
         Ok(())
@@ -1253,7 +1253,7 @@ impl Vault {
         match &*self.comparison.withheld() {
             None => Ok(()),
             Some(why) => Err(StoreError(format!(
-                "no login of the vault is used yet: the vault's file came back, the system's keychain may have newer ones, and it cannot be read ({why}); look again, or use the vault's, in the app (Preferences, Security)"
+                "no login of the vault is used yet: the vault's file came back, the system's keychain may have newer ones, and it cannot be read ({why}); look again, or use the vault's, in the app (Settings, Vault)"
             ))),
         }
     }

@@ -430,6 +430,7 @@ right_panel_hidden: true
             line_height: 100,
             cursor_blink: true,
             always_frame_production: false,
+            interface_size: 100,
             rail_names: true,
             scrollback: 2500,
             copy_on_select: true,
@@ -792,6 +793,7 @@ fn the_themes_and_the_eye_settings_are_remembered() {
         line_height: 125,
         cursor_blink: false,
         always_frame_production: true,
+        interface_size: 125,
         rail_names: false,
         ..Preferences::default()
     };

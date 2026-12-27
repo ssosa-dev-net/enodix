@@ -8,6 +8,7 @@
     "core:default",
     "dialog:allow-open",
     "dialog:allow-save",
+    "core:webview:allow-set-webview-zoom",
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",

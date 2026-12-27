@@ -139,8 +139,8 @@
   <button
     class="icon foot"
     data-open-preferences
-    aria-label="Preferences"
-    title="Preferences: theme, terminal font, scrollback, copy and paste (Ctrl+,)"
+    aria-label="Settings"
+    title="Settings: theme, terminal font, scrollback, copy and paste (Ctrl+,)"
     onclick={onpreferences}
   >
     <Settings size={20} aria-hidden="true" />

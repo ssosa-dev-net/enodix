@@ -536,7 +536,7 @@ pub enum PythonStatus {
 }
 
 /// What the Python features say while no interpreter is chosen.
-pub const NOT_SET_MESSAGE: &str = "Python features are off. To turn them on, open Preferences → \
+pub const NOT_SET_MESSAGE: &str = "Python features are off. To turn them on, open Settings → \
      Python and either let the app create its own Python environment or choose an interpreter \
      of your own.";
 

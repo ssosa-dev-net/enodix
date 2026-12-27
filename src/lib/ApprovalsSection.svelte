@@ -119,7 +119,6 @@
 />
 
 <section class="approvals" data-approvals={list ? count : undefined}>
-  <h3>Approvals on this computer</h3>
   <p class="hint">
     What you allowed for good when the app asked. Take one back and it asks
     again from the next connection, job or backup on. What is already running
@@ -228,16 +227,7 @@
   .approvals {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
-  }
-
-  h3 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
   }
 
   p {

@@ -906,7 +906,7 @@ export async function pythonSetup({ evaluate, fillForm, screenshot, step }) {
   const off = await untilStatus("Python off before it is set up", "notSet");
   if (
     !/Python features are off/.test(off.text) ||
-    !/Preferences/.test(off.text)
+    !/Settings/.test(off.text)
   )
     fail(`the message while Python is not set: ${json(off)}`);
   step("Python features are off until set up, saying how to turn them on");

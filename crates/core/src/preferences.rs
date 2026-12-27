@@ -36,6 +36,8 @@ pub const MAX_FONT_SIZE: u16 = 36;
 /// The height of a terminal line, in percent of the font's own.
 pub const MIN_LINE_HEIGHT: u16 = 100;
 pub const MAX_LINE_HEIGHT: u16 = 160;
+pub const MIN_INTERFACE_SIZE: u16 = 80;
+pub const MAX_INTERFACE_SIZE: u16 = 200;
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
 /// Lines kept per terminal at most; each terminal holds its own.
 pub const MAX_SCROLLBACK: u32 = 100_000;
@@ -332,6 +334,9 @@ pub struct Preferences {
     /// Whether a production host's pane has its red frame with one pane open
     /// too, not only when several are and it has the keys (#705).
     pub always_frame_production: bool,
+    /// The size of everything in the window, in percent,
+    /// `MIN_INTERFACE_SIZE..=MAX_INTERFACE_SIZE` (#705).
+    pub interface_size: u16,
     /// The rail shows each view's name under its icon (#705).
     pub rail_names: bool,
     /// Lines each terminal keeps above the screen, `0..=MAX_SCROLLBACK`.
@@ -495,6 +500,7 @@ impl Default for Preferences {
             line_height: MIN_LINE_HEIGHT,
             cursor_blink: true,
             always_frame_production: false,
+            interface_size: 100,
             rail_names: true,
             scrollback: DEFAULT_SCROLLBACK,
             copy_on_select: false,
@@ -563,6 +569,8 @@ impl Preferences {
             cursor_blink: read(&mapping, "cursor_blink").unwrap_or(defaults.cursor_blink),
             always_frame_production: read(&mapping, "always_frame_production")
                 .unwrap_or(defaults.always_frame_production),
+            interface_size: read_number(&mapping, "interface_size", u16::MAX)
+                .unwrap_or(defaults.interface_size),
             rail_names: read(&mapping, "rail_names").unwrap_or(defaults.rail_names),
             scrollback: read_number(&mapping, "scrollback", u32::MAX)
                 .unwrap_or(defaults.scrollback),
@@ -673,6 +681,7 @@ impl Preferences {
             "always_frame_production",
             preferences.always_frame_production.into(),
         );
+        put("interface_size", preferences.interface_size.into());
         put("rail_names", preferences.rail_names.into());
         put("scrollback", preferences.scrollback.into());
         put("copy_on_select", preferences.copy_on_select.into());
@@ -831,6 +840,9 @@ impl Preferences {
     pub fn normalized(mut self) -> Self {
         self.font_size = self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.line_height = self.line_height.clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+        self.interface_size = self
+            .interface_size
+            .clamp(MIN_INTERFACE_SIZE, MAX_INTERFACE_SIZE);
         self.scrollback = self.scrollback.min(MAX_SCROLLBACK);
         self.vault_lock_minutes = self
             .vault_lock_minutes

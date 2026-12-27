@@ -179,7 +179,6 @@
 {/snippet}
 
 <section class="logs" data-log-settings>
-  <h3>Session logs</h3>
   <div class="fields">
     <label for="preference-log-folder">Log folder</label>
     <span class="row">
@@ -456,16 +455,7 @@
   .logs {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
-  }
-
-  h3 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
   }
 
   p {

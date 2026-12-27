@@ -3,6 +3,7 @@
 // (edited in the Preferences view tab, #68). The interface applies them: the theme to the
 // whole page, the rest to every terminal.
 
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { invoke } from "@tauri-apps/api/core";
 import type { ITheme } from "@xterm/xterm";
 import {
@@ -45,6 +46,8 @@ export interface Preferences {
   cursorBlink: boolean;
   /** A production pane keeps its red frame with one pane open too. */
   alwaysFrameProduction: boolean;
+  /** The size of the whole window's content, in percent. */
+  interfaceSize: number;
   /** The rail shows each view's name under its icon. */
   railNames: boolean;
   scrollback: number;
@@ -199,6 +202,7 @@ export const preferences = $state({
     cursorBlink: true,
     alwaysFrameProduction: false,
     railNames: true,
+    interfaceSize: 100,
     scrollback: 10_000,
     copyOnSelect: false,
     rightClickPaste: false,
@@ -249,6 +253,43 @@ systemDark.addEventListener(
   (event) => (preferences.systemDark = event.matches),
 );
 
+/** The sections of the settings, by the id each has in the page. */
+export type SettingsSection =
+  | "appearance"
+  | "terminal"
+  | "keys"
+  | "safety"
+  | "connections"
+  | "jobs"
+  | "logs"
+  | "vault"
+  | "python"
+  | "updates"
+  | "approvals"
+  | "organisation";
+
+/** The sections, in page order; the last only where a policy is set. */
+export const SETTINGS_SECTIONS: [SettingsSection, string][] = [
+  ["appearance", "Appearance"],
+  ["terminal", "Terminal"],
+  ["keys", "Keys"],
+  ["safety", "Paste safety"],
+  ["connections", "Connections"],
+  ["jobs", "Jobs and backups"],
+  ["logs", "Session logs"],
+  ["vault", "Vault and secret managers"],
+  ["python", "Python"],
+  ["updates", "Updates"],
+  ["approvals", "Approvals on this computer"],
+  ["organisation", "Set by your organisation"],
+];
+
+/** The section the settings are to show once they are on screen; null: they
+ * stay where they are. */
+export const settingsAt = $state<{ section: SettingsSection | null }>({
+  section: null,
+});
+
 /** Whether the app is dark now: the preference, or the system's. */
 export function isDark(): boolean {
   const theme = preferences.current.theme;
@@ -272,6 +313,19 @@ export function showTheme() {
   } catch {
     // Only the first moment of the next start goes by it.
   }
+}
+
+let shownSize = 100;
+
+/** Gives the window the interface size chosen: the web view's own zoom, so
+ * that everything in it keeps its proportions. */
+export function showInterfaceSize() {
+  const size = preferences.current.interfaceSize;
+  if (size === shownSize) return;
+  shownSize = size;
+  void getCurrentWebview()
+    .setZoom(size / 100)
+    .catch(() => (shownSize = 100));
 }
 
 // Requests go to the core one at a time, in order, so that a zoom never

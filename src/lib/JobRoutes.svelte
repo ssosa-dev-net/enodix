@@ -65,7 +65,7 @@
           <strong>{visible(last(route))}</strong>{through(route)} asks something or
           needs a touch of a security key, and nobody answers while a job runs.
           {#if !route.canLogIn}
-            Logins to jump hosts are not shared now (Preferences).
+            Logins to jump hosts are not shared now (Settings).
           {/if}
         {:else}
           {hosts(route.hosts)}

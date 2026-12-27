@@ -768,7 +768,7 @@ fn stored_here(data: &Path, app_locked: bool) -> Result<Box<dyn CredentialStore>
     // The same keychain the app uses, or none, for the same reason (#97).
     if let Some(reason) = KeychainStore::unavailable() {
         return Err(Failure::Error(format!(
-            "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Preferences, Security)"
+            "no credentials are stored: {PRODUCT} has no keychain here ({reason}), so it keeps them only in its vault, which is not turned on (Settings, Vault)"
         )));
     }
     Ok(Box::new(keychain(data)))

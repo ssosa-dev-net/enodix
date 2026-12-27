@@ -42,8 +42,8 @@
   }
 </script>
 
-<section class="managers" data-secret-managers>
-  <h3>Secret managers</h3>
+<section class="managers" data-setting data-secret-managers>
+  <h4>Secret managers</h4>
   <p class="hint">
     A credential profile can name an item of your team's secret manager in place
     of a password. The manager's own command line client then reads it when a
@@ -116,12 +116,10 @@
   .managers {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
   }
 
-  h3 {
+  h4 {
     margin: 0;
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);

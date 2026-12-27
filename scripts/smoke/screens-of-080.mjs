@@ -1166,7 +1166,6 @@ export async function screensOf080({
   const backgroundBefore = await themeOf();
   await openPreferences(evaluate);
   const bindings = `${PREFERENCES} [data-key-bindings]`;
-  await mouseClick(evaluate, `${bindings} summary`);
   const field = (action) => `${bindings} [name=preference-key-${action}]`;
   const valueOf = (selector) =>
     evaluate(`document.querySelector(${JSON.stringify(selector)}).value`);
@@ -1293,8 +1292,6 @@ export async function screensOf080({
   // key the app keeps is refused in the editor; "send the next key as it
   // is" makes Ctrl+V reach the device as 0x16 instead of pasting.
   await openPreferences(evaluate);
-  if (!(await exists(`${bindings}[open]`)))
-    await mouseClick(evaluate, `${bindings} summary`);
   const mapKey = `${bindings} [name=preference-new-keymap-key]`;
   await mouseClick(evaluate, mapKey);
   await pressKey(evaluate, "V", "KeyV", CTRL);
@@ -1373,8 +1370,6 @@ export async function screensOf080({
   step("send the next key as it is sent Ctrl+V to the device as 0x16");
 
   await openPreferences(evaluate);
-  if (!(await exists(`${bindings}[open]`)))
-    await mouseClick(evaluate, `${bindings} summary`);
   await mouseClickElement(
     evaluate,
     `document.querySelector(${JSON.stringify(`${bindings} [data-keymap-row="F5"] button`)})`,
@@ -1393,8 +1388,6 @@ export async function screensOf080({
     "the default colours again",
     async () => (await themeOf()) === backgroundBefore,
   );
-  if (!(await exists(`${bindings}[open]`)))
-    await mouseClick(evaluate, `${bindings} summary`);
   await mouseClickElement(
     evaluate,
     `document.querySelector(${JSON.stringify(field("quick-open"))}).parentElement.querySelector("button")`,

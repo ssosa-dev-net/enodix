@@ -12,7 +12,8 @@ const css = themes.replace(/\/\*[\s\S]*?\*\//g, "");
 /** The tokens of each block, by its selector. */
 const blocks = new Map(
   [...css.matchAll(/([^{}]+)\{([^{}]+)\}/g)].map(([, selector, body]) => [
-    selector.trim(),
+    // What the cards in Settings show is the same block.
+    selector.split(",")[0].trim(),
     Object.fromEntries(
       [...body.matchAll(/--([\w-]+):\s*([^;]+);/g)].map(([, name, value]) => [
         name,

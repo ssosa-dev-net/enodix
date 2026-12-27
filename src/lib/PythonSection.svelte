@@ -43,7 +43,6 @@
 </script>
 
 <section class="python" data-python-section>
-  <h3>Python</h3>
   {#if status}
     <p class="status" data-python-status={status.kind}>
       {status.message}
@@ -123,16 +122,7 @@
   .python {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
-  }
-
-  h3 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
   }
 
   p {

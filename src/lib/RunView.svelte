@@ -816,7 +816,7 @@
   {/if}
   <p class="note">
     Runs are kept on this computer, outside the workspace, until you delete
-    them, or for the days set in Preferences. Device output can hold secrets the
+    them, or for the days set in Settings. Device output can hold secrets the
     device shows.
   </p>
 </div>

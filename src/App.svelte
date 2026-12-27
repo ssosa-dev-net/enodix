@@ -92,8 +92,7 @@
     EDIT_HOST_SHORTCUT,
     openRunTab,
     setViewOpener,
-    VIEWS,
-  } from "./lib/views";
+    VIEWS, openSettings } from "./lib/views";
   import {
     closeDetachedWindows,
     closeMainWindow,
@@ -249,6 +248,8 @@
   import {
     changePreferences,
     fontStack,
+    SETTINGS_SECTIONS,
+    showInterfaceSize,
     showTheme,
     loadPreferences,
     loadReservedKeys,
@@ -2209,7 +2210,7 @@
       [
         [
           "preferences",
-          "Preferences",
+          "Settings",
           "settings theme font scrollback python updates",
           "Ctrl+,",
         ],
@@ -2246,6 +2247,15 @@
       icon: VIEWS[view].icon,
       run: () => openViewTab({ view, subject: null }),
     })),
+    ...SETTINGS_SECTIONS.filter(([id]) => id !== "organisation").map(
+      ([id, name]) => ({
+        id: `settings-${id}`,
+        label: `Settings: ${name}`,
+        words: "preferences options",
+        icon: VIEWS.preferences.icon,
+        run: () => openSettings(id),
+      }),
+    ),
   ];
 
   // The tree's filters apply whichever side view is shown.
@@ -2306,6 +2316,7 @@
   // The whole app follows the theme (themes.css), the system's by default.
   $effect(() => {
     showTheme();
+    showInterfaceSize();
     // Text shown in monospace (outputs, configs) in the terminal font,
     // here and in detached windows.
     document.documentElement.style.setProperty(

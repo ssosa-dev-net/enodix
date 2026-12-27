@@ -48,10 +48,8 @@
 {#if report}
   <section
     class="policy"
-    aria-labelledby="policy-heading"
     data-policy={report.fullyApplied ? "applied" : "not-applied"}
   >
-    <h3 id="policy-heading">Set by your organisation</h3>
     {#each report.notices as notice (notice)}
       <p class="problem" data-policy-problem>{notice}</p>
     {/each}
@@ -111,21 +109,14 @@
   .policy {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
   }
 
-  h3,
   h4 {
     margin: 0;
-    font-size: var(--text-md);
+    font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
     color: var(--text);
-  }
-
-  h4 {
-    font-size: var(--text-sm);
   }
 
   p {

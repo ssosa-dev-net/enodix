@@ -1680,7 +1680,7 @@ impl OpenError {
                 again. If this device has another account of its own, connect to it by itself: \
                 a host you connect to by hand is always tried."
                 .into(),
-            Self::NotLogged { .. } => "See where logs go in Preferences, Session logs, and that \
+            Self::NotLogged { .. } => "See where logs go in Settings, Session logs, and that \
                 this folder can be written; if your organisation set it, tell your administrator."
                 .into(),
             Self::JumpHost { name, error } => {

@@ -28,6 +28,7 @@ import { following, unsaved } from "./hostDrafts.svelte";
 import { inventory, selectedHost } from "./inventory.svelte";
 import type { ViewName, ViewRef } from "./layout";
 import { findHost } from "./workspace";
+import { settingsAt, type SettingsSection } from "./preferences.svelte";
 import { isRecorded } from "./recordedSnippets";
 import {
   addDraft,
@@ -45,7 +46,7 @@ export interface ViewInfo {
 }
 
 export const VIEWS: Record<ViewName, ViewInfo> = {
-  preferences: { title: () => "Preferences", icon: Settings },
+  preferences: { title: () => "Settings", icon: Settings },
   /** A job from its start: choice, pre-flight, running, results (#69). */
   job: { title: draftTitle, icon: ListChecks },
   /** A kept run: output, search, compare, save, delete, run again (#69). */
@@ -135,6 +136,12 @@ export function setViewOpener(open: (view: ViewRef) => void) {
  * active pane. */
 export function openView(view: ViewName, subject: string | null = null) {
   opener?.({ view, subject });
+}
+
+/** Shows the settings, at `section` (`SECTIONS` in PreferencesView). */
+export function openSettings(section: SettingsSection) {
+  settingsAt.section = section;
+  openView("preferences");
 }
 
 /** The window's shortcut for the host editor (Ctrl+Shift and a letter no

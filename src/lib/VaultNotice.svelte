@@ -9,7 +9,7 @@
   import { vaultRequired } from "./policy.svelte";
   import { followUndecided, undecided } from "./undecided.svelte";
   import UndecidedLogins from "./UndecidedLogins.svelte";
-  import { openView } from "./views";
+  import { openSettings } from "./views";
   import {
     acceptVaultFile,
     forgetMissingVault,
@@ -151,7 +151,7 @@
         type="button"
         data-vault-notice="open"
         onmousedown={(event) => event.preventDefault()}
-        onclick={() => openView("preferences")}>Turn on in Preferences…</button
+        onclick={() => openSettings("vault")}>Turn on in Settings…</button
       >
     </div>
   </aside>

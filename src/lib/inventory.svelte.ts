@@ -379,7 +379,7 @@ function askAboutFileJob(
       : "Let this job write files on this computer?",
     message:
       `The saved job ${visible(question.job)} is part of the workspace, which others may have written. ` +
-      "This is what it does. Your yes covers exactly this, on this computer, also for a schedule and the command line; it is kept in Preferences, under Approvals.",
+      "This is what it does. Your yes covers exactly this, on this computer, also for a schedule and the command line; it is kept in Settings, under Approvals.",
     list: [
       `${sends ? "Reads the file" : "Writes into the folder"} ${visible(question.local)}`,
       sends

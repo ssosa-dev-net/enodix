@@ -56,8 +56,8 @@
     n === 1 ? `1 ${what}` : `${n} ${what}s`;
 </script>
 
-<section class="runs" data-run-retention>
-  <h3>Job runs</h3>
+<section class="runs" data-setting data-run-retention>
+  <h4>Job runs</h4>
   <div class="keep">
     <label for="preference-run-keep-days">Delete job runs after</label>
     <input
@@ -106,12 +106,10 @@
   .runs {
     display: grid;
     gap: var(--space-2);
-    padding-top: var(--space-2);
-    border-top: 1px solid var(--border);
     font-size: var(--text-sm);
   }
 
-  h3 {
+  h4 {
     margin: 0;
     font-size: var(--text-md);
     font-weight: var(--weight-semibold);

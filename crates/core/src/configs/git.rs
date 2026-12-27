@@ -328,7 +328,7 @@ impl ConfigStore {
                 };
                 return Err(format!(
                     "{} {what} and committing there has not been allowed: allow it in the app, \
-                     in Preferences under Config git store, or choose another folder there",
+                     in Settings under Config git store, or choose another folder there",
                     repository.display()
                 ));
             }

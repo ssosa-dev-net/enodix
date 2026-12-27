@@ -27,7 +27,7 @@
   } from "./credentials";
   import { inventory, workspaceHere } from "./inventory.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { openView } from "./views";
+  import { openSettings } from "./views";
   import { onlyTheVault } from "./policy.svelte";
   import ProfileForm from "./ProfileForm.svelte";
   import {
@@ -282,9 +282,9 @@
           icon={Settings}
           size="compact"
           data-open-vault
-          label="The vault, in Preferences"
-          title="The vault, in Preferences"
-          onclick={() => openView("preferences")}
+          label="The vault, in Settings"
+          title="The vault, in Settings"
+          onclick={() => openSettings("vault")}
         />
       </div>
       {#if view.no_keychain}
@@ -295,8 +295,8 @@
       {/if}
       {#if view.needs_vault}
         <p class="note" data-profiles-needs-vault>
-          The vault is off, so nothing can be saved yet. Turn it on in
-          Preferences, Security; saving a profile offers it too.
+          The vault is off, so nothing can be saved yet. Turn it on in Settings,
+          Vault; saving a profile offers it too.
         </p>
       {/if}
       {#if profiles.error}

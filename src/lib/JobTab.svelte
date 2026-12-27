@@ -59,7 +59,7 @@
   import SaveJobForm from "./SaveJobForm.svelte";
   import { approvalsChanged } from "./approvals.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
-  import { openView } from "./views";
+  import { openSettings, openView } from "./views";
   import { detachRun } from "./windows";
   import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
@@ -178,7 +178,7 @@
 
   /** Opens Preferences (its Python section) in a tab of its own. */
   function openPreferences() {
-    openView("preferences");
+    openSettings("python");
   }
   let snippet = $state(
     untrack(() => initialStep?.name ?? snippets[0]?.name ?? ""),
@@ -654,7 +654,7 @@
       <button
         type="button"
         data-job-python-preferences
-        onclick={openPreferences}>Open Preferences</button
+        onclick={openPreferences}>Open Settings</button
       >
     </div>
   {/if}
@@ -811,9 +811,9 @@
         </label>
         <p class="note" data-job-script-note>
           The script runs once, on this computer, with the Python chosen in
-          Preferences, in the workspace folder. Its inventory (the enodix
-          package and its Nornir plugin) holds only the hosts of this job, with
-          the logins of their credential profiles; it connects to them itself.
+          Settings, in the workspace folder. Its inventory (the enodix package
+          and its Nornir plugin) holds only the hosts of this job, with the
+          logins of their credential profiles; it connects to them itself.
           Nothing runs before you start.
         </p>
         <div class="actions">
@@ -947,8 +947,8 @@
     {#if enriching}
       <p class="note" data-job-enrich-note>
         Each host is asked for its vendor, model, serial number and OS version
-        with NAPALM (in the Python chosen in Preferences), logging in with its
-        own credential profile. Nothing is written yet: you see what the devices
+        with NAPALM (in the Python chosen in Settings), logging in with its own
+        credential profile. Nothing is written yet: you see what the devices
         report and choose what to fill in afterwards.
       </p>
     {/if}

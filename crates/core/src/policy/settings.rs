@@ -560,6 +560,7 @@ impl Policy {
             line_height: _,
             cursor_blink: _,
             always_frame_production: _,
+            interface_size: _,
             rail_names: _,
             scrollback: _,
             copy_on_select: _,

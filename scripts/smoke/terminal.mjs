@@ -2141,7 +2141,7 @@ export async function terminalComforts({
         look.state !== null ||
         !look.icon ||
         look.dot ||
-        look.name !== "Preferences"
+        look.name !== "Settings"
       )
         fail(`the Preferences tab looks like a session's: ${json(look)}`);
       // The tab shortcuts work on it: move, next, previous.
@@ -2245,6 +2245,11 @@ export async function terminalComforts({
       ),
     );
   };
+  /** Picks a theme by its card, with the mouse. */
+  const chooseTheme = async (kind, theme) => {
+    const card = `[data-view=preferences] label:has(> [name=preference-${kind}-theme][value=${theme}])`;
+    await mouseClick(evaluate, card);
+  };
   const savedClipboard = readClipboard();
 
   try {
@@ -2286,7 +2291,7 @@ export async function terminalComforts({
 
     // Another light theme, on the page and in the terminal; each is told
     // apart, and every one of them reads.
-    await setPreference("preference-light-theme", "fog");
+    await chooseTheme("light", "fog");
     await until(
       "the Fog theme, on the terminal beside",
       async () =>
@@ -2296,7 +2301,7 @@ export async function terminalComforts({
         /light_theme: fog/.test(preferencesFile()),
     );
     await screenshot("theme-fog");
-    await setPreference("preference-light-theme", "daylight");
+    await chooseTheme("light", "daylight");
     await until(
       "Daylight again",
       async () => (await option("theme.background")) === "#fbfbfa",

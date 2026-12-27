@@ -531,7 +531,7 @@ pub enum Forbidden {
     /// A login read from or saved in the keychain (#176).
     #[error(
         "your organisation requires the vault, and it is off: turn it on in the app \
-         (Preferences, Security) to use saved logins and to save any"
+         (Settings, Vault) to use saved logins and to save any"
     )]
     LoginsInKeychain,
     /// The same, while the policy could not be read yet.
