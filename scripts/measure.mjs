@@ -813,8 +813,15 @@ async function quickConnect(client, pane) {
         const terminal = document.querySelector(${JSON.stringify(`${slotOf(pane)} .terminal`)})?.xterm;
         if (!terminal) return false;
         const buffer = terminal.buffer.active;
+        // A narrow pane shows the prompt over several rows: joined first.
+        let line = "";
         for (let y = buffer.length - 1; y >= Math.max(0, buffer.length - terminal.rows); y--) {
-          if (buffer.getLine(y)?.translateToString(true).startsWith(${JSON.stringify(PROMPT)})) return true;
+          const row = buffer.getLine(y);
+          if (!row) continue;
+          line = row.translateToString(true) + line;
+          if (row.isWrapped) continue;
+          if (line.startsWith(${JSON.stringify(PROMPT)})) return true;
+          line = "";
         }
         return false;
       })()`),
@@ -841,6 +848,11 @@ function streamLines(client, panes, n) {
       return false;
     };
     for (const terminal of terminals) terminal.clear();
+    // Key by key, as typed: text with an Enter in one piece is a paste, and
+    // the app asks before it sends one. Enter comes last, when the time starts.
+    for (const terminal of terminals)
+      for (const key of "lines ${n}") terminal.input(key, true);
+    await new Promise((resolve) => setTimeout(resolve, 500));
     await m.frame();
     const recorder = m.frames();
     const start = performance.now();
@@ -855,7 +867,7 @@ function streamLines(client, panes, n) {
           });
         }),
     );
-    for (const terminal of terminals) terminal.input("lines ${n}\\r", true);
+    for (const terminal of terminals) terminal.input("\\r", true);
     const timeout = new Promise((_, reject) =>
       setTimeout(() => reject(new Error("the output never ended")), 300000),
     );
@@ -987,12 +999,21 @@ async function measureTwentyPanes(workspace) {
     return after.find((id) => !before.includes(id));
   };
   const [first] = await panesNow(client);
-  const columns = [first];
-  for (let i = 1; i < 4; i++)
-    columns.push(await split(columns.at(-1), "right"));
+  // Each split halves a pane, so the widest and the tallest are split: four
+  // columns of one width, each with panes as tall as five allow.
+  const second = await split(first, "right");
+  const columns = [
+    first,
+    await split(first, "right"),
+    second,
+    await split(second, "right"),
+  ];
   for (const column of columns) {
-    let last = column;
-    for (let i = 1; i < PANES / 4; i++) last = await split(last, "down");
+    const heights = [column];
+    for (let i = 1; i < PANES / 4; i++) {
+      const tallest = heights.shift();
+      heights.push(tallest, await split(tallest, "down"));
+    }
   }
   const panes = await panesNow(client);
   if (panes.length !== PANES) fail(`${panes.length} panes instead of ${PANES}`);
@@ -1065,6 +1086,13 @@ function machine(display) {
   };
 }
 
+/** Whether two display rates are the same one. A rate is measured, so the
+ * same display gives 182 in one run and 184 in the next. */
+function sameRate(a, b) {
+  if (a === null || b === null) return a === b;
+  return Math.abs(a - b) <= 0.03 * Math.max(a, b);
+}
+
 /** Whether two machines are the same for judging: processor, cores,
  * memory, the window's size and pixel ratio, the display's rate. */
 function sameMachine(a, b) {
@@ -1075,7 +1103,7 @@ function sameMachine(a, b) {
     a.cores === b.cores &&
     a.memoryGB === b.memoryGB &&
     JSON.stringify(a.window) === JSON.stringify(b.window) &&
-    a.refreshFps === b.refreshFps
+    sameRate(a.refreshFps, b.refreshFps)
   );
 }
 
@@ -1481,6 +1509,15 @@ async function main() {
       spread: { ...(keepOld ? baseline.spread : {}), ...result.spread },
     };
     delete merged.reference;
+    // Never without a word: a part that was not measured is guarded by nothing.
+    const dropped = Object.keys(baseline?.metrics ?? {}).filter(
+      (name) => !(name in merged.metrics),
+    );
+    if (dropped.length > 0) {
+      console.log(
+        `the old baseline is of another machine or display; dropped with it, as they were not measured now: ${dropped.join(", ")}`,
+      );
+    }
     writeFileSync(options.baseline, `${JSON.stringify(merged, null, 2)}\n`);
     console.log(`saved as the baseline in ${options.baseline}`);
   }
