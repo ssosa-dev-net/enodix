@@ -132,7 +132,7 @@
   let resting: ReturnType<typeof setTimeout> | undefined;
 
   /** What had the keys as it opened: they go back there. */
-  const before =
+  let before =
     document.activeElement instanceof HTMLElement &&
     document.activeElement !== document.body
       ? document.activeElement
@@ -395,6 +395,17 @@
       if (inside(event.target)) return;
       if (event.target === before && !anyOver()) return;
       if (opener?.contains(event.target as Node)) return;
+      // The terminal of the tab the menu just brought forward asks for the
+      // keys a moment later: it gets them once the menu closes.
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.matches(".xterm-helper-textarea") &&
+        !anyOver()
+      ) {
+        before = event.target;
+        enter(list, "first");
+        return;
+      }
       onclose();
     };
     window.addEventListener("focusin", focused);

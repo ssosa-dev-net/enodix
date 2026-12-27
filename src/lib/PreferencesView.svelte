@@ -833,6 +833,7 @@
 
   .layout {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-4) var(--space-6);
     width: min(38rem, 100%);
     margin: 0 auto;
@@ -872,6 +873,7 @@
   .form,
   section {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-3);
     min-width: 0;
   }
@@ -936,7 +938,7 @@
 
   .swatches {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(11rem, 100%), 1fr));
     gap: var(--space-2);
     padding-top: var(--space-2);
   }

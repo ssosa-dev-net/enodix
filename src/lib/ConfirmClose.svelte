@@ -118,6 +118,7 @@
     position: absolute;
     inset: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     place-items: center;
     padding: var(--space-4);
     background: var(--backdrop);
@@ -127,6 +128,7 @@
   form {
     width: min(24rem, 100%);
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-3);
     padding: var(--space-4);
     background: var(--dialog);
@@ -148,6 +150,7 @@
 
   .actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--space-2);
   }

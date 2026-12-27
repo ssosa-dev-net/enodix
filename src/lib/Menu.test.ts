@@ -140,6 +140,15 @@ test("it closes when something else takes the keys, a dialog that comes by itsel
   expect(document.activeElement).toBe(dialog);
 });
 
+test("the terminal of the tab it was opened on does not close it", () => {
+  const terminal = document.createElement("textarea");
+  terminal.className = "xterm-helper-textarea";
+  document.body.append(terminal);
+  terminal.focus();
+  expect(onclose).not.toHaveBeenCalled();
+  expect(document.activeElement?.closest("[role=menu]")).not.toBeNull();
+});
+
 test("the keys stay in the menu when its second list closes under them", async () => {
   vi.useFakeTimers();
   try {
