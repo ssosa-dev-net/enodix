@@ -147,9 +147,18 @@ fn neighbours_are_searched_added_and_refreshed_only_as_the_user_says() {
     let kept = app.data_folder().join("neighbours");
     make_old(&kept);
     device.set_answer("show cdp", "Total cdp entries displayed : 0\n");
+    let forgotten = app.hears_saying("job-forgotten");
     assert_eq!(app.refresh_neighbours(), Ok(true));
     let ended = until_ended(&app, 2);
     assert!(ended.iter().any(|run| run["schedule"].is_string()));
+    // No tab closes on it, so its record goes by itself: only the search
+    // started by hand is left, and every window is told.
+    let id = forgotten.recv_timeout(Duration::from_secs(30)).unwrap();
+    let live = app.call("jobs_live", json!({}));
+    let live = live.as_array().unwrap();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0]["label"], "all");
+    assert_ne!(id, live[0]["id"].to_string());
     assert_eq!(list(&app)["links"], json!([]));
     assert_eq!(files(&root), after, "a refresh changes no file");
 
