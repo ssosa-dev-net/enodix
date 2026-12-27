@@ -59,7 +59,7 @@ beforeEach(async () => {
   shell = fakeShell();
   shell.answer("platform_save", () => ({ workspace, result: answer() }));
   const target = document.body.appendChild(document.createElement("div"));
-  component = mount(Platforms, { target, props: { onclose: () => {} } });
+  component = mount(Platforms, { target });
   flushSync();
   await settle();
 });

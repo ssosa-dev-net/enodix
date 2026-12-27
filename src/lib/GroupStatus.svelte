@@ -188,9 +188,10 @@
   }
 
   .item {
+    min-height: 0;
     padding: 0 var(--space-1-5);
     font: inherit;
-    line-height: 16px;
+    line-height: 14px;
     color: var(--multi-send-text);
     background: var(--multi-send-bg);
     border: 1px solid var(--multi-send);

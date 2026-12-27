@@ -207,6 +207,23 @@ test("Enter on a host puts the keyboard in its login form", async () => {
   expect(document.activeElement).toBe(find("[name=username]"));
 });
 
+test("a login form is gone once its host connected", async () => {
+  const host = () => find<HTMLElement>(`[data-host="${HOST}"]`)!;
+  host().focus();
+  await press("Enter");
+  expect(find("[data-credentials-hint]")).not.toBeNull();
+  // Set up meanwhile: the host connects, and its tab is closed again.
+  shell.answer("host_login", () => ({
+    kind: "profile",
+    profile: "lab",
+    username: "admin",
+  }));
+  shell.answer("layout_edit", () => ({ layout: LAYOUT, created: 7 }));
+  host().focus();
+  await press("Enter");
+  expect(find("[data-credentials-hint]")).toBeNull();
+});
+
 test("a login form that comes under a dialog leaves the keyboard there", async () => {
   const login = pending();
   shell.answer("host_login", () => login.promise);

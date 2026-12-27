@@ -763,7 +763,7 @@ not on PyPI.
    with the commands of the workflow's `sbom` job; say so in its notes.
 
 6. Check: an installed copy of the previous version shows the notice
-   (**Check now** in Preferences), and installing works. On Linux, install
+   (**Check now** in Settings), and installing works. On Linux, install
    the .deb in WSL and run `npm run test:linux-desktop` (also with
    `--backend x11` and `--app <the AppImage>`), then with
    `--desktop gnome`, and `npm run test:linux-fedora`. Write the version
@@ -827,7 +827,7 @@ old key. A silent upgrade (`/S`) of a copy installed elsewhere than
   server. Development builds (`app:dev`, `app:build`) check nothing.
 - At start, if **Check for a new version at start** is on (default), the app
   fetches `latest.json` once (`enodix_core::update`). Off, it makes no
-  connection on its own; **Check now** in the preferences still works.
+  connection on its own; **Check now** in Settings still works.
 - Installed copy: a notice offers **Install and restart**. Nothing is
   downloaded before that click (with open sessions it asks again). The
   Tauri updater then fetches the manifest, refuses anything but the version

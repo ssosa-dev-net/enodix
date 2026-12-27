@@ -1,29 +1,16 @@
 <script lang="ts">
   import X from "@lucide/svelte/icons/x";
-  import Archive from "@lucide/svelte/icons/archive";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
   import ExternalLink from "@lucide/svelte/icons/external-link";
-  import FileCode from "@lucide/svelte/icons/file-code";
-  import FileDown from "@lucide/svelte/icons/file-down";
-  import FileUp from "@lucide/svelte/icons/file-up";
-  import FolderInput from "@lucide/svelte/icons/folder-input";
-  import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
-  import FolderOpen from "@lucide/svelte/icons/folder-open";
-  import Logs from "@lucide/svelte/icons/logs";
-  import Play from "@lucide/svelte/icons/play";
-  import Radar from "@lucide/svelte/icons/radar";
-  import RotateCcwClock from "@lucide/svelte/icons/rotate-ccw-clock";
-  import Network from "@lucide/svelte/icons/network";
-  import Route from "@lucide/svelte/icons/route";
-  import ScanSearch from "@lucide/svelte/icons/scan-search";
   import SquarePen from "@lucide/svelte/icons/square-pen";
-  import Trash from "@lucide/svelte/icons/trash";
   import IconButton from "./IconButton.svelte";
-  import MenuButton, { type MenuEntry } from "./MenuButton.svelte";
+  import MenuButton from "./MenuButton.svelte";
+  import { fileStem } from "./closedTabs";
+  import { hostEntries } from "./itemMenus";
   import CopyButton from "./CopyButton.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
   import TagEditor from "./TagEditor.svelte";
-  import { openTool } from "./probes.svelte";
   import { ENVIRONMENT_NAMES } from "./paste";
   import { proxyOf } from "./proxy";
   import { EDIT_HOST_SHORTCUT, openHostEditor } from "./views";
@@ -38,18 +25,6 @@
     effectiveSettings,
     hostRole,
     inventory,
-    move,
-    openBackup,
-    openEnrich,
-    openNeighbourSearch,
-    openConfigHistory,
-    openFiles,
-    openForwards,
-    openJob,
-    openScript,
-    openFetchFile,
-    openSendFile,
-    remove,
     renameTo,
     saveHost,
     workspaceHere,
@@ -58,7 +33,6 @@
     allHosts,
     HOST_TEXT_FIELDS,
     hostWebLinks,
-    openLogFolder,
     openWebLink,
     type CustomField,
     type Host,
@@ -120,139 +94,6 @@
   const proxy = $derived(jumpHost ? null : proxyOf(effective.current));
   const unreadable = $derived(unreadableWay(host.id, effective.current));
   const environment = $derived(effective.current?.environment?.value ?? null);
-
-  const target = $derived({ kind: "hosts" as const, ids: [host.id] });
-
-  /** Where the host's own things open: tabs and the file manager. */
-  const openEntries = $derived<MenuEntry[]>([
-    ...(effective.current?.protocol.value === "ssh"
-      ? [
-          {
-            label: "Files",
-            icon: FolderOpen,
-            title: "Browse this host's files over SFTP, in a tab",
-            attributes: { "data-open-files": "" },
-            run: () => openFiles(host.id),
-          },
-          {
-            label: "Port forwards",
-            icon: ArrowRightLeft,
-            title:
-              "Open this host's port forwards in a tab, without a terminal",
-            attributes: { "data-open-forwards": "" },
-            run: () => openForwards(host.id),
-          },
-        ]
-      : []),
-    {
-      label: "Ping",
-      icon: Radar,
-      title: "Ping this host's address from this computer, in a tab",
-      attributes: { "data-open-ping": "" },
-      run: () => openTool("ping", host.id),
-    },
-    {
-      label: "Traceroute",
-      icon: Route,
-      title: "Trace the way from this computer to this host's address",
-      attributes: { "data-open-trace": "" },
-      run: () => openTool("trace", host.id),
-    },
-    {
-      label: "Session logs",
-      icon: Logs,
-      title: "Show this host's session logs in the file manager",
-      attributes: { "data-open-logs": "" },
-      run: () =>
-        openLogFolder(workspace, host.id).catch(
-          (error) => (inventory.editError = String(error)),
-        ),
-    },
-    {
-      label: "Config history",
-      icon: RotateCcwClock,
-      title:
-        "Earlier versions of this host's configuration, kept by config backups",
-      attributes: { "data-open-config-history": "" },
-      run: () => openConfigHistory(host.id),
-    },
-  ]);
-
-  /** What runs on the host as a job, without a terminal. */
-  const runEntries = $derived<MenuEntry[]>([
-    {
-      label: "Snippet…",
-      icon: Play,
-      title: "Run a saved snippet on this host as a job, without a terminal",
-      attributes: { "data-host-run-snippet": "" },
-      run: () => openJob(target, host.name),
-    },
-    {
-      label: "Script…",
-      icon: FileCode,
-      title: "Run a Python script of the workspace for this host, as a job",
-      attributes: { "data-host-run-script": "" },
-      run: () => openScript(target, host.name),
-    },
-    {
-      label: "Send file…",
-      icon: FileUp,
-      title: "Send a file from this computer to this host, as a job",
-      attributes: { "data-host-send-file": "" },
-      run: () => openSendFile(target, host.name),
-    },
-    {
-      label: "Fetch file…",
-      icon: FileDown,
-      title:
-        "Fetch a named file from this host into a folder on this computer, as a job",
-      attributes: { "data-host-fetch-file": "" },
-      run: () => openFetchFile(target, host.name),
-    },
-    {
-      label: "Back up config",
-      icon: Archive,
-      title:
-        "Fetch this host's configuration and keep it in its config history if it changed",
-      attributes: { "data-host-back-up": "" },
-      run: () => openBackup(target, host.name),
-    },
-    {
-      label: "Fill in from device…",
-      icon: ScanSearch,
-      title:
-        "Ask the device for its vendor, model, serial number and OS version (NAPALM), then review what to fill in",
-      attributes: { "data-host-enrich": "" },
-      run: () => openEnrich(target, host.name),
-    },
-    {
-      label: "Find neighbours…",
-      icon: Network,
-      title:
-        "Ask the device what is connected to its ports, over LLDP and CDP; the workspace stays as it is",
-      attributes: { "data-host-neighbours": "" },
-      run: () => openNeighbourSearch(target, host.name),
-    },
-  ]);
-
-  const moreEntries = $derived<MenuEntry[]>([
-    {
-      label: "Move…",
-      icon: FolderInput,
-      title: "Move this host to another folder",
-      attributes: { "data-host-move": "" },
-      run: () => move(item),
-    },
-    { separator: true },
-    {
-      label: "Delete…",
-      icon: Trash,
-      danger: true,
-      title: "Delete this host",
-      attributes: { "data-host-delete": "" },
-      run: () => remove(item),
-    },
-  ]);
 
   /** What the short form lists: the fields that say what the device is,
    * and the settings that are inherited (the values that apply). */
@@ -436,8 +277,8 @@
       {/if}
       <span class="address">{host.address}</span>
       {#if jumpHost}
-        <span class="via" title="Reached through this jump host"
-          >via {jumpHost}</span
+        <span class="via" title="Reached through the jump host {jumpHost}"
+          >via {fileStem(jumpHost)}</span
         >
       {/if}
       {#if proxy}
@@ -485,17 +326,24 @@
           >{link.name} <ExternalLink size={12} aria-hidden="true" /></button
         >
       {/each}
+      <MenuButton
+        label="More actions"
+        icon={Ellipsis}
+        iconOnly
+        size="default"
+        marker="data-host-action"
+        data-host-menu
+        entries={hostEntries(host, effective.current, {
+          logs: true,
+          edit: summary,
+        })}
+      />
     </div>
     {#if webLinkError ?? webLinksUnavailable}
       <p class="error" role="alert" data-web-link-error>
         {webLinkError ?? webLinksUnavailable}
       </p>
     {/if}
-    <div class="actions menus" aria-label="Actions">
-      <MenuButton label="Open" entries={openEntries} data-menu-open />
-      <MenuButton label="Run" entries={runEntries} data-menu-run />
-      <MenuButton label="More" entries={moreEntries} data-menu-more />
-    </div>
   </header>
 
   {#if summary}
@@ -508,7 +356,7 @@
       {/each}
     </dl>
     <button
-      class="primary edit-host"
+      class="edit-host"
       data-details-edit
       aria-keyshortcuts="Control+Shift+E"
       title="Edit this host in a tab beside the terminals, with room for every field ({EDIT_HOST_SHORTCUT})"
@@ -831,8 +679,7 @@
     font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
     line-height: 1.6;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    text-transform: capitalize;
   }
 
   .environment.production {

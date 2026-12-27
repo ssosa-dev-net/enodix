@@ -10,7 +10,7 @@ app's headless binary, `enodix-cli`, and needs nothing else; the Nornir
 plugin needs Nornir, which you install yourself (with the libraries you
 use).
 
-The app's own Python environment (Preferences → Python), which installs
+The app's own Python environment (Settings → Python), which installs
 the package and the libraries you tick, needs Python 3.12 or newer when it
 is made from a Windows ARM64 Python: PyYAML, which Netmiko and NAPALM
 need, has Windows ARM64 builds only from 3.12. Elsewhere, and in an
@@ -163,7 +163,7 @@ standard input (never in the environment, an argument or a file), so your
 script is asked once; Nornir's threads wait for that one answer rather
 than each asking. The next run of your script asks again, and so does
 `enodix-cli` run by hand, each time. The key holds until you take it back
-in the app's Credentials view, the app closes, or 8 hours pass. Without an answer within a
+in the app's Logins view, the app closes, or 8 hours pass. Without an answer within a
 minute, or with the window hidden or the vault locked, it is refused; a
 login of another workspace is always refused while the app runs. With the app closed, from the keychain, or from the vault after asking for
 its master password in your terminal. Without a terminal (or with a console
@@ -182,7 +182,7 @@ is marked as a proxy login. Until then `enodix-cli` refuses that host's
 login (and its tunnel), with the reason, which names the command to run.
 
 The app gives these approvals in its card of the logins that wait and in
-its Credentials view. On a host that runs only the package (a Linux
+its Logins view. On a host that runs only the package (a Linux
 automation server with no desktop), give them with `enodix-cli`, as the
 same user, in a terminal on that host (an SSH session will do):
 
@@ -501,7 +501,7 @@ keeps a script to the rule; it cannot hold a script that goes round it.
 
 The app runs a script of the workspace (any `.py` file in the workspace
 folder or below it) as a job: "Run script…" on a folder, a saved filter or a
-host. It uses the Python chosen in Preferences → Python, runs the script
+host. It uses the Python chosen in Settings → Python, runs the script
 once in the workspace folder, shows its output (stdout and stderr) as it
 comes and keeps it with the other job results; exit status 0 counts as
 succeeded, anything else as failed. Cancel ends the process.
@@ -595,7 +595,7 @@ text goes to the binary on its standard input, never on a command line.
 "Fill in from devices…" on a folder (or "Fill in from device…" on a host)
 asks each device for its vendor, model, serial number and OS version. The
 app runs this package's own script, `python -m enodix.enrich`, as a script
-job with the Python chosen in Preferences; it needs
+job with the Python chosen in Settings; it needs
 [NAPALM](https://napalm.readthedocs.io/) in that Python (`pip install
 napalm`, or tick NAPALM in the app's Python setup). Pre-flight keeps the
 hosts reached over SSH with a stored credential profile whose platform

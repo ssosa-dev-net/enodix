@@ -2,6 +2,7 @@
   // The log of a temporary server (#137), TFTP, SFTP or FTP, newest first, and
   // what ended it. Its markers are named after the server:
   // `data-tftp-log-row`, `data-sftp-outcome`...
+  import { timeOfDay } from "./when";
   import {
     ENDED_TEXT,
     type ServerEnd,
@@ -29,7 +30,7 @@
   }
 
   function time(at: number): string {
-    return new Date(at).toLocaleTimeString();
+    return timeOfDay(new Date(at));
   }
 </script>
 

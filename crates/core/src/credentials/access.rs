@@ -42,7 +42,7 @@
 //! A token that is unknown, of a job that ended, or shown by a program
 //! outside its job is refused outright: never treated as no token.
 //!
-//! What was asked is kept for the Credentials view ([`AgentAccess::recent`])
+//! What was asked is kept for the Logins view ([`AgentAccess::recent`])
 //! so that an asker cannot wipe it: what handed something out is kept
 //! apart from what did not (refused, or nothing there), so a flood of the
 //! latter never pushes out what was given; repeats of the latter are
@@ -154,7 +154,7 @@ pub struct AgentQuestion {
 }
 
 /// A yes the user gave that still holds: the [`AgentApproval`] it handed
-/// out, as the Credentials view lists it (never the secret itself).
+/// out, as the Logins view lists it (never the secret itself).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentDecision {
@@ -267,7 +267,7 @@ pub enum AgentSessionUse {
 }
 
 /// One request the agent was asked (or several the same, refused), as the
-/// Credentials view shows it.
+/// Logins view shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRequest {

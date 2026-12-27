@@ -3266,6 +3266,21 @@ describe("the automatic reconnect of a session that moves (#537)", () => {
     ).toEqual([]);
   });
 
+  test("the Reconnect button tries at once and starts the tries again, as Enter does", async () => {
+    shell.answer("session_auto_reconnect_restart", () => {});
+    const tab = await openTab();
+    await tab.connect();
+    tab.events.lost(LOST.retry);
+    await settle();
+    document
+      .querySelector<HTMLButtonElement>("[data-session-reconnect]")!
+      .click();
+    await settle();
+    expect(tries()).toEqual([false]);
+    expect(shell.called("session_auto_reconnect_restart")).toHaveLength(1);
+    expect(countdown()).toBeUndefined();
+  });
+
   test("the window it left does not reconnect it", async () => {
     const tab = await openTab();
     await tab.connect();

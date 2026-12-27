@@ -62,11 +62,11 @@
   --pane-tool-size: 28px;
   /* The narrowest the top-right pane gets (#120), so that the window's
      three buttons never leave the window: the bar's padding, one tab, room
-     to drag the window by, the pane's "…" button, the gap before the
-     window's buttons and the buttons, with the bar's four gaps. */
+     to drag the window by, the list of tabs, the pane's "…" button, the gap
+     before the window's buttons and the buttons, with the bar's five gaps. */
   --corner-pane-min: calc(
-    var(--space-1-5) + 3.5rem + var(--space-6) + var(--pane-tool-size) +
-      var(--space-1-5) + 3 * var(--window-control-width) + 4 * var(--space-0-5)
+    var(--space-1-5) + 3.5rem + var(--space-6) + 2 * var(--pane-tool-size) +
+      var(--space-1-5) + 3 * var(--window-control-width) + 5 * var(--space-0-5)
   );
 
   /* The rem is a layout unit only (dialog widths, field sizes); text
@@ -214,14 +214,84 @@ select.compact:not([multiple], [size]) {
     calc(100% - 6px) 50%;
 }
 
+/* Boxes to tick and choices are drawn here too: the native ones follow the
+   system, not the theme, and stand out white on a dark one. */
 input[type="checkbox"],
-input[type="radio"] {
-  accent-color: var(--accent);
+input[type="radio"]:not(.visually-hidden) {
+  appearance: none;
+  flex: none;
+  display: inline-grid;
+  place-content: center;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  padding: 0;
+  vertical-align: middle;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
 }
 
-/* Ports, timeouts and counts line up in columns. */
+input[type="radio"] {
+  border-radius: var(--radius-full);
+}
+
+input[type="checkbox"]::before,
+input[type="radio"]::before {
+  content: "";
+  width: 0.625rem;
+  height: 0.625rem;
+  background: var(--on-accent);
+  clip-path: polygon(14% 47%, 0 62%, 40% 100%, 100% 16%, 84% 3%, 39% 70%);
+  visibility: hidden;
+}
+
+input[type="radio"]::before {
+  width: 0.375rem;
+  height: 0.375rem;
+  clip-path: circle();
+}
+
+input[type="checkbox"]:checked,
+input[type="radio"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type="checkbox"]:checked::before,
+input[type="radio"]:checked::before {
+  visibility: visible;
+}
+
+input[type="checkbox"]:disabled,
+input[type="radio"]:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The system's contrast themes choose the colours: its own controls. */
+@media (forced-colors: active) {
+  input[type="checkbox"],
+  input[type="radio"] {
+    appearance: auto;
+  }
+
+  input[type="checkbox"]::before,
+  input[type="radio"]::before {
+    content: none;
+  }
+}
+
+/* Ports, timeouts and counts line up in columns, with no small arrows: the
+   arrow keys still step the number. */
 input[type="number"] {
   font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
 }
 
 input::placeholder,
@@ -234,6 +304,16 @@ textarea:focus-visible,
 select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+  outline-offset: 2px;
+}
+
+/* Prose no wider than the eye follows from one line to the next. */
+:where(p.hint, p.note, p.lead, p.empty) {
+  max-width: 75ch;
 }
 
 kbd {
@@ -296,9 +376,11 @@ pre {
   );
 }
 
-/* A closed session's line: nothing reaches its host any more. */
-.env-line.ended {
-  background: var(--state-disconnected);
+/* A closed session's line keeps its style, without its colour: nothing
+   reaches its host any more. */
+.env-line.over {
+  filter: grayscale(1);
+  opacity: 0.7;
 }
 
 /* A session's state, by shape as well as colour: a filled circle is

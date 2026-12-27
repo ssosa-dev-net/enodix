@@ -9,6 +9,7 @@ import {
   SIDE_PANEL_WIDTH,
   SIDE_VIEW_KEPT,
   browserEnded,
+  chooseEntry,
   connectDevTools,
   evaluateIn,
   fail,
@@ -116,10 +117,10 @@ export async function restart({
     "the smoke workspace reopened",
     async () =>
       (await evaluateAgain(
-        `document.querySelector("[data-open-workspaces]")?.textContent.trim()`,
+        `document.querySelector("[data-workspace-menu]")?.textContent.trim()`,
       )) === "smoke-workspace",
   );
-  await mouseClick(evaluateAgain, "[data-open-workspaces]");
+  await chooseEntry(evaluateAgain, "[data-workspace-menu]", "workspaces");
   const listed = await until("the switcher after a restart", () =>
     evaluateAgain(`(() => {
       const rows = [...document.querySelectorAll("[data-workspace]")];

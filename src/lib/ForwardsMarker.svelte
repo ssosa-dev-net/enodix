@@ -161,9 +161,10 @@
   }
 
   .marker {
+    min-height: 0;
     padding: 0 var(--space-1-5);
     font: inherit;
-    line-height: 18px;
+    line-height: 16px;
     color: var(--accent);
     background: transparent;
     border: 1px solid currentColor;

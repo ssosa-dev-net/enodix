@@ -59,7 +59,7 @@
   import SaveJobForm from "./SaveJobForm.svelte";
   import { approvalsChanged } from "./approvals.svelte";
   import { approvePlatform, type PlatformInUse } from "./workspace";
-  import { openView } from "./views";
+  import { openSettings, openView } from "./views";
   import { detachRun } from "./windows";
   import { policyRule } from "./policy.svelte";
   import { python, pythonOff, refreshPython } from "./python.svelte";
@@ -178,7 +178,7 @@
 
   /** Opens Preferences (its Python section) in a tab of its own. */
   function openPreferences() {
-    openView("preferences");
+    openSettings("python");
   }
   let snippet = $state(
     untrack(() => initialStep?.name ?? snippets[0]?.name ?? ""),
@@ -364,6 +364,35 @@
   // Nothing to choose first: straight to pre-flight.
   if (fixed && initial === null) void preflight();
 
+  /** What every host is sent, while it is the same for all; else null: each
+   * host's own lines say it. */
+  const sameLines = $derived.by(() => {
+    const first = plan?.hosts[0]?.lines ?? [];
+    if (first.length === 0 || plan?.hosts.some((host) => host.differs))
+      return null;
+    return first
+      .filter((line) => line.kind !== "privilege" && line.kind !== "paging")
+      .filter((line) => line.kind !== "enableSecret")
+      .map((line) => visible(line.text))
+      .join("\n");
+  });
+
+  /** Whether the lines above leave out what gets a session ready. */
+  const readied = $derived(
+    !!plan?.hosts.some((host) =>
+      (host.lines ?? []).some(
+        ({ kind }) =>
+          kind === "privilege" || kind === "paging" || kind === "enableSecret",
+      ),
+    ),
+  );
+
+  /** Back to the choice of what runs: the tab is named after no plan then. */
+  function chooseAgain() {
+    step = firstStep;
+    draft.step = undefined;
+  }
+
   /** Plans with the answers so far; asks for missing variables first. */
   function preflight() {
     space.stop();
@@ -382,6 +411,7 @@
         byItself(() => (parallel = planned.defaultParallel));
       }
       plan = planned;
+      draft.step = planned.step;
       productionConfirmed = false;
       guardedConfirmed = false;
       refused = false;
@@ -615,7 +645,24 @@
     }
     return count;
   });
+
+  /** Whether the step shown has no buttons of its own: it only waits, or
+   * there is nothing to choose. */
+  const noButtons = $derived(
+    (step === "script" && !scripts?.length) ||
+      (step === "snippet" && snippets.length === 0) ||
+      (step === "preflight" && !plan),
+  );
 </script>
+
+{#snippet dismiss()}
+  <button
+    type="button"
+    data-job="dismiss"
+    disabled={busy}
+    onclick={() => close()}>Cancel</button
+  >
+{/snippet}
 
 <div
   class="job-tab"
@@ -638,7 +685,9 @@
               ? `Send a file to ${label}`
               : fetching
                 ? `Fetch a file from ${label}`
-                : `Run a snippet on ${label}`}
+                : plan && step !== firstStep && plan.step.kind === "snippet"
+                  ? `${stepTitle(plan.step)} on ${label}`
+                  : `Run a snippet on ${label}`}
   </h2>
 
   {#if notAllowed && step !== "running"}
@@ -654,7 +703,7 @@
       <button
         type="button"
         data-job-python-preferences
-        onclick={openPreferences}>Open Preferences</button
+        onclick={openPreferences}>Open Settings</button
       >
     </div>
   {/if}
@@ -716,6 +765,7 @@
         on. Nothing is fetched before you start.
       </p>
       <div class="actions">
+        {@render dismiss()}
         <button
           type="submit"
           class="primary"
@@ -774,6 +824,7 @@
         you start.
       </p>
       <div class="actions">
+        {@render dismiss()}
         <button
           type="submit"
           class="primary"
@@ -811,12 +862,13 @@
         </label>
         <p class="note" data-job-script-note>
           The script runs once, on this computer, with the Python chosen in
-          Preferences, in the workspace folder. Its inventory (the enodix
-          package and its Nornir plugin) holds only the hosts of this job, with
-          the logins of their credential profiles; it connects to them itself.
+          Settings, in the workspace folder. Its inventory (the enodix package
+          and its Nornir plugin) holds only the hosts of this job, with the
+          logins of their credential profiles; it connects to them itself.
           Nothing runs before you start.
         </p>
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -882,6 +934,7 @@
           </p>
         {/if}
         <div class="actions">
+          {@render dismiss()}
           <button
             type="submit"
             class="primary"
@@ -926,7 +979,8 @@
         </label>
       {/each}
       <div class="actions">
-        <button type="button" onclick={() => (step = "snippet")}>Back</button>
+        {@render dismiss()}
+        <button type="button" onclick={chooseAgain}>Back</button>
         <button type="submit" class="primary" data-job="plan" disabled={busy}
           >Next</button
         >
@@ -947,8 +1001,8 @@
     {#if enriching}
       <p class="note" data-job-enrich-note>
         Each host is asked for its vendor, model, serial number and OS version
-        with NAPALM (in the Python chosen in Preferences), logging in with its
-        own credential profile. Nothing is written yet: you see what the devices
+        with NAPALM (in the Python chosen in Settings), logging in with its own
+        credential profile. Nothing is written yet: you see what the devices
         report and choose what to fill in afterwards.
       </p>
     {/if}
@@ -1083,6 +1137,21 @@
         </div>
       </div>
     {/each}
+    {#if sameLines}
+      <!-- What will be sent, before who gets it. -->
+      <div class="sends" data-job-sends>
+        <span class="details"
+          >{plan.hosts.length === 1 ? "It is sent" : "Every host is sent"}</span
+        >
+        <pre>{sameLines}</pre>
+        {#if readied}
+          <span class="details"
+            >and before that, what gets a session ready (privileged mode, no
+            paging): see a host's lines.</span
+          >
+        {/if}
+      </div>
+    {/if}
     {#if plan.hosts.some((host) => (host.lines ?? []).length > 0)}
       <div class="lines-bar" data-job-lines-bar>
         <span class="details"
@@ -1112,20 +1181,23 @@
             <tr
               data-job-host={host.id}
               class:production={host.environment === "production"}
+              class:refused={!!host.hostKeys}
             >
               <td class="outcome"
-                >{enriching || finding
-                  ? "Asked"
-                  : scripting
-                    ? "In inventory"
-                    : sending
-                      ? "Gets it"
-                      : fetching
-                        ? "Fetches"
-                        : "Runs"}</td
+                >{host.hostKeys
+                  ? "Will be refused"
+                  : enriching || finding
+                    ? "Asked"
+                    : scripting
+                      ? "In inventory"
+                      : sending
+                        ? "Gets it"
+                        : fetching
+                          ? "Fetches"
+                          : "Runs"}</td
               >
-              <td>{host.name}</td>
-              <td>{host.address}</td>
+              <td class="host">{host.name}</td>
+              <td class="host">{host.address}</td>
               <td
                 class="details"
                 data-job-destination={host.destination}
@@ -1139,8 +1211,6 @@
                   host.platform
                     ? `Platform ${host.platform}${sourceText(host.platformInUse)}`
                     : "",
-                  errorRuleText(host.onError),
-                  timesText(host.timeouts),
                   spaceReadingText(host.spaceReading),
                   verificationText(host.verification),
                   host.environment === "production" ? "production" : "",
@@ -1162,6 +1232,14 @@
                       >Differs from the other hosts</span
                     >
                   {/if}
+                {/if}
+                {#if host.onError || host.timeouts}
+                  <details class="limits" data-job-limits>
+                    <summary>Errors and time limits</summary>
+                    {[errorRuleText(host.onError), timesText(host.timeouts)]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </details>
                 {/if}
                 {#if (host.protocol === "telnet" && !host.tls) || host.protocol === "raw"}
                   <span class="unencrypted" data-job-unencrypted
@@ -1302,10 +1380,10 @@
             bind:checked={anyway}
           />
           <span>
-            Go on anyway if a host refuses the password
+            Go on anyway if a host refuses the password.
             <span class="hint"
-              >otherwise the other hosts with that password are not tried, so
-              that it does not lock the account</span
+              >Otherwise the other hosts with that password are not tried, so
+              that it does not lock the account.</span
             >
           </span>
         </label>
@@ -1381,8 +1459,9 @@
       <JobSpace {plan} check={space} />
     {/if}
     <div class="actions">
+      {@render dismiss()}
       {#if !fixed}
-        <button type="button" onclick={() => (step = firstStep)}>Back</button>
+        <button type="button" onclick={chooseAgain}>Back</button>
       {/if}
       {#if space.running}
         <button
@@ -1430,6 +1509,9 @@
               : fetching
                 ? "Fetch from"
                 : "Run on"}
+        {#if untrustedKeys > 0 && !space.done}
+          {plan.hosts.length - untrustedKeys} of
+        {/if}
         {plan.hosts.length - (space.done ? short : 0)}
         {plan.hosts.length - (space.done ? short : 0) === 1
           ? "host"
@@ -1524,7 +1606,7 @@
       {/if}
       <button
         type="button"
-        class="primary"
+        class:primary={finished && !enriching}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"
@@ -1689,7 +1771,7 @@
       {/if}
       <button
         type="button"
-        class:primary={!(finding && finished)}
+        class:primary={finished && !finding}
         data-job="close"
         title={finished
           ? "Close this tab; the run is kept in Jobs"
@@ -1702,19 +1784,12 @@
   {#if error}
     <p class="error" role="alert" data-job-error>{error}</p>
   {/if}
-  {#if step !== "running"}
-    <footer>
-      <button
-        type="button"
-        data-job="dismiss"
-        disabled={busy}
-        onclick={() => close()}>Cancel</button
-      >
-    </footer>
+  {#if noButtons}
+    <div class="actions">{@render dismiss()}</div>
   {/if}
 </div>
 <!-- Over the whole tab, however far it is scrolled: in the slot it is in. -->
-<JumpLoginCards login={jumpLogin} />
+<JumpLoginCards login={jumpLogin} {workspace} />
 
 <style>
   .job-tab {
@@ -1809,6 +1884,11 @@
     color: var(--muted);
   }
 
+  /* Read whole: the details beside them wrap. */
+  td.host {
+    white-space: nowrap;
+  }
+
   .lines-bar {
     display: flex;
     flex-wrap: wrap;
@@ -1816,9 +1896,9 @@
     gap: var(--space-2);
   }
 
+  /* Beside each other: a host's row stays two lines high. */
   .lines-toggle {
-    display: block;
-    margin-top: var(--space-0-5);
+    margin: var(--space-0-5) var(--space-3) 0 0;
   }
 
   .differs {
@@ -1894,9 +1974,40 @@
     justify-content: flex-end;
   }
 
-  tr.production .outcome {
-    color: var(--env-production-text);
+  .outcome {
     font-weight: var(--weight-semibold);
+  }
+
+  tr.refused .outcome {
+    color: var(--warning);
+  }
+
+  .limits {
+    display: inline-block;
+    margin-top: var(--space-0-5);
+    overflow-wrap: anywhere;
+  }
+
+  .check .hint {
+    color: var(--muted);
+  }
+
+  .limits summary {
+    width: max-content;
+    max-width: 100%;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .sends {
+    display: grid;
+    gap: var(--space-1);
+  }
+
+  .sends pre {
+    max-height: 8rem;
+    overflow: auto;
+    font-size: var(--text-sm);
   }
 
   .times {
@@ -1962,9 +2073,23 @@
     cursor: pointer;
   }
 
+  /* A host's name in one piece; its reason wraps beside it. */
+  .results summary > .state + span {
+    flex: none;
+    max-width: 40%;
+    overflow-wrap: anywhere;
+  }
+
+  /* What the devices answer takes the room there is. */
+  .scroll.results {
+    flex: 1 0 9rem;
+    max-height: none;
+    overflow: visible;
+  }
+
   .results pre {
     margin: 0 var(--space-2) var(--space-1-5);
-    max-height: 20rem;
+    max-height: 60vh;
     overflow: auto;
   }
 
@@ -2066,8 +2191,7 @@
     align-items: center;
   }
 
-  .actions,
-  footer {
+  .actions {
     display: flex;
     justify-content: flex-end;
     gap: var(--space-2);
@@ -2076,8 +2200,10 @@
   /* The buttons stay in reach while the tab scrolls. */
   .actions {
     position: sticky;
-    bottom: 0;
-    padding-block: var(--space-2);
+    /* Down to the tab's edge: what scrolls by never shows under them. */
+    bottom: calc(-1 * var(--space-3));
+    margin-bottom: calc(-1 * var(--space-3));
+    padding-block: var(--space-2) calc(var(--space-2) + var(--space-3));
     background: var(--bg);
   }
 

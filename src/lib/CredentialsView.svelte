@@ -1,10 +1,11 @@
 <script lang="ts">
-  // The Credentials side view: the open workspace's credential profiles
+  // The Logins side view: the open workspace's credential profiles
   // (no secrets shown), the names of its secrets and where both are kept
   // (the keychain, or the vault and its state). Profiles the workspace
   // names that are not stored here stand out and are set up in place.
   // Every form opens in the view itself, in place of the lists; Escape or
   // Cancel goes back to them.
+  import { timeOfDay } from "./when";
   import KeyRound from "@lucide/svelte/icons/key-round";
   import Lock from "@lucide/svelte/icons/lock";
   import LockOpen from "@lucide/svelte/icons/lock-open";
@@ -27,7 +28,7 @@
   } from "./credentials";
   import { inventory, workspaceHere } from "./inventory.svelte";
   import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { openView } from "./views";
+  import { openSettings } from "./views";
   import { onlyTheVault } from "./policy.svelte";
   import ProfileForm from "./ProfileForm.svelte";
   import {
@@ -80,7 +81,7 @@
     typed = false;
   });
   closesWithWorkspace(
-    () => heading && `“${heading}” in Credentials`,
+    () => heading && `“${heading}” in Logins`,
     () => typed,
   );
   /** What the credential agent was asked lately (#95), newest first. */
@@ -120,7 +121,7 @@
   });
 
   function when(request: AgentRequest): string {
-    return new Date(request.atMs).toLocaleTimeString();
+    return timeOfDay(new Date(request.atMs));
   }
   let error = $state<string | null>(null);
 
@@ -186,7 +187,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="credentials" data-credentials data-mode={mode.kind} {onkeydown}>
   <header data-window-bar data-tauri-drag-region="deep">
-    <h2>Credentials</h2>
+    <h2>Logins</h2>
     <IconButton
       icon={Plus}
       data-profile-new
@@ -282,9 +283,9 @@
           icon={Settings}
           size="compact"
           data-open-vault
-          label="The vault, in Preferences"
-          title="The vault, in Preferences"
-          onclick={() => openView("preferences")}
+          label="The vault, in Settings"
+          title="The vault, in Settings"
+          onclick={() => openSettings("vault")}
         />
       </div>
       {#if view.no_keychain}
@@ -295,8 +296,8 @@
       {/if}
       {#if view.needs_vault}
         <p class="note" data-profiles-needs-vault>
-          The vault is off, so nothing can be saved yet. Turn it on in
-          Preferences, Security; saving a profile offers it too.
+          The vault is off, so nothing can be saved yet. Turn it on in Settings,
+          Vault; saving a profile offers it too.
         </p>
       {/if}
       {#if profiles.error}

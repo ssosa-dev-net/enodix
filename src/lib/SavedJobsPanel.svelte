@@ -154,7 +154,7 @@
     display: flex;
     align-items: center;
     gap: var(--space-1-5);
-    padding: var(--space-1) var(--space-2);
+    padding: var(--space-1) var(--space-3);
     background: var(--surface);
   }
 
@@ -162,11 +162,12 @@
     flex: 1;
     display: flex;
     align-items: center;
+    justify-content: flex-start;
     gap: var(--space-1-5);
     border-color: transparent;
     background: none;
     min-height: 0;
-    padding: var(--space-0-5) var(--space-0-5);
+    padding: var(--space-0-5) 0;
     font-weight: var(--weight-semibold);
     text-align: left;
   }
@@ -190,7 +191,7 @@
   }
 
   .hint {
-    margin: var(--space-1-5) var(--space-2);
+    margin: var(--space-1-5) var(--space-3);
     color: var(--muted);
     font-size: var(--text-xs);
     line-height: 1.5;
@@ -255,9 +256,14 @@
     color: var(--muted);
   }
 
-  /* The row's actions show on hover or focus. */
+  /* The row's actions show on hover or focus, where the text ends: at rest
+     it has nearly the whole row. */
   li :global(.row-action) {
     visibility: hidden;
+  }
+
+  li:not(:hover, :focus-within) .run {
+    margin-right: calc(-1 * (5.5rem + var(--space-1)));
   }
 
   li:hover :global(.row-action),
@@ -266,7 +272,7 @@
   }
 
   .error {
-    margin: var(--space-1-5) var(--space-2);
+    margin: var(--space-1-5) var(--space-3);
     color: var(--danger);
     font-size: var(--text-xs);
     overflow-wrap: anywhere;

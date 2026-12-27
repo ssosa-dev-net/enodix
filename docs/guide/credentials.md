@@ -6,7 +6,7 @@ a named login (a username and a way to prove it) that lives on your computer.
 Hosts only carry the profile's *name*, so the workspace can be shared with
 your team while everyone keeps their own secrets under the same name.
 
-![The Credentials view, with profiles, secrets and where they are kept](../images/credentials.png)
+![The Logins view, with profiles, secrets and where they are kept](../images/credentials.png)
 
 Open the view from the rail (the key icon) or with Ctrl+Shift+L.
 
@@ -67,7 +67,7 @@ Profile names are matched ignoring case, and each workspace has its own set:
 
 ## Create a profile
 
-1. Open the Credentials view and click **New credential profile** (the plus
+1. Open the Logins view and click **New credential profile** (the plus
    at the top), or **New profile** if the list is empty.
 2. Type a **Profile name**, for example `core-login`, and the **Username**.
 3. Choose how to log in under **Log in with**: **Password**, **Private
@@ -137,7 +137,7 @@ latest 30 seconds later.
 
 1. Install the manager's client and sign in to it as its makers describe
    (the table below). The app does neither for you.
-2. In **Preferences**, **Secret managers**, check that the client was found:
+2. In **Settings**, **Secret managers**, check that the client was found:
    the section shows the full path of the program that will run. If it is
    not on your `PATH`, or you want another one, type its full path or click
    **Browse…**. **Check again** looks once more after you install one.
@@ -312,7 +312,7 @@ A key made for something other than SSH (its application does not start with
   for the login. Fill it in and click **Save and connect**; it is kept for
   next time. **Log in once without saving a profile** connects without
   keeping anything. Profiles a workspace names that are missing here are
-  also listed in the Credentials view, marked with a warning, with a
+  also listed in the Logins view, marked with a warning, with a
   **Set up…** button.
 - **The host has no profile**: the login is asked at every connection
   (**Username** and **Password**, then **Connect**). To keep it, name a
@@ -429,7 +429,7 @@ A **named secret** is a name and a text value, such as an API token for your
 inventory system. Scripts ask for it by name instead of having it written in
 the script.
 
-Under **Secrets** in the Credentials view, click the plus, give it a **Secret
+Under **Secrets** in the Logins view, click the plus, give it a **Secret
 name** and a **Value**, and **Save**. Only the names are shown afterwards; the
 pencil replaces a value and the trash can deletes the secret.
 
@@ -460,7 +460,7 @@ A profile whose secret is in a secret manager is kept there too, with the
 reference in place of the secret.
 
 If you prefer, the **vault** keeps them in one encrypted file behind a master
-password you choose. The line at the top of the Credentials view says which
+password you choose. The line at the top of the Logins view says which
 store is in use: kept in the keychain, kept in the vault (unlocked or
 locked).
 
@@ -471,7 +471,7 @@ keychain are listed, but not used, and none can be saved. **Turn on the vault…
 moves them into it.
 
 On **Linux** without a Secret Service (a headless or SSH session, WSL, a
-desktop without a keyring), the Credentials view says "No keychain is
+desktop without a keyring), the Logins view says "No keychain is
 available here" and why, and the vault is the only store: it must be on
 before a profile can be saved. The first time you save one, the app
 explains this and offers **Turn on the vault…**; what you typed is kept
@@ -479,8 +479,8 @@ meanwhile.
 
 ### Turn the vault on
 
-1. Open **Preferences** (Ctrl+,) and find **Security**. The gear beside the
-   status line in the Credentials view takes you there too.
+1. Open **Settings** (Ctrl+,) and find **Vault and secret managers**. The gear beside the
+   status line in the Logins view takes you there too.
 2. Click **Turn on the vault…**.
 3. Type a **Master password** twice and click **Turn on**.
 
@@ -515,8 +515,8 @@ keep stays in the vault, and the other is deleted.
 
 Until you choose, the app uses neither: a host with that login does not
 connect with it, and says why. Both stay where they are. **Later** puts the
-card away until the next unlock; the same question is in Preferences,
-Security all the while. The vault cannot be turned off before you chose.
+card away until the next unlock; the same question is in Settings,
+Vault all the while. The vault cannot be turned off before you chose.
 
 If Credential Manager (on Linux, the keyring) cannot be read just when such a
 vault is unlocked, the app cannot know whether it has newer logins. The card
@@ -548,7 +548,7 @@ turned the vault off, the logins you used since are there again.
 To lock it again while the app runs, click **Lock** beside "Vault unlocked" in
 the status line, or choose **Lock the vault** in the palette (Ctrl+K). To have
 it lock itself, set **Lock the vault after … minutes without input** under
-Preferences, Security (0, as it starts, is never; time the computer spends
+Settings, Vault (0, as it starts, is never; time the computer spends
 asleep counts). **Lock when the computer locks or sleeps**, beside it and on as
 it starts, locks the vault when you lock the computer (Windows+L) or it goes
 to sleep or hibernates, on Windows and on Linux (through logind, which GNOME,
@@ -596,10 +596,10 @@ script that uses the `enodix` Python package keeps that key in memory while
 it runs, so it is asked once; `enodix-cli` run by hand asks each time. Any
 other program is asked again. **Refuse**, no answer within a minute, a
 hidden window or a locked vault refuse that request; the next one is asked
-again. The Credentials view lists the yeses that still hold, and **Take
+again. The Logins view lists the yeses that still hold, and **Take
 back** makes one worth nothing. The question
 protects your logins only with the vault on: with it off on Windows, any
-program of yours can read Credential Manager directly. Each request shows in a notice, and the Credentials view
+program of yours can read Credential Manager directly. Each request shows in a notice, and the Logins view
 lists, under **Asked by programs**, what was asked lately, by which
 program, and whether it was given; also the tunnels the app opened for a job's
 script, and through which jump hosts.
@@ -662,5 +662,5 @@ system keychain itself.
   refuses it.
 - On Linux without a Secret Service in the session, the vault is the only
   store. A keyring that starts after the app is found without a restart:
-  the app looks again when the Credentials view opens and when a login is
+  the app looks again when the Logins view opens and when a login is
   next needed, at most every half minute.

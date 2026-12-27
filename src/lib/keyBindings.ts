@@ -39,7 +39,7 @@ export const SHORTCUT_ACTIONS: ShortcutAction[] = [
     name: "Fold or show the side view",
     chord: "Ctrl+Shift+B",
   },
-  { id: "preferences", name: "Preferences", chord: "Ctrl+," },
+  { id: "preferences", name: "Settings", chord: "Ctrl+," },
   { id: "edit-host", name: "Edit the selected host", chord: "Ctrl+Shift+E" },
   { id: "details", name: "Details of the selection", chord: "Ctrl+Shift+D" },
   {

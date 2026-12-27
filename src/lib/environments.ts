@@ -51,7 +51,7 @@ export interface RowEnvironment {
 /**
  * What `row` says. The word is on the topmost folder whose hosts are all of
  * one environment, on a host outside such a folder, and on `always` rows:
- * those of a filtered list, the selected row and the first one in sight.
+ * the first one in sight and a selected folder.
  */
 export function rowEnvironment(
   row: TreeRow,

@@ -3,7 +3,7 @@
 
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, expect, test, vi } from "vitest";
-import SessionMenu from "./SessionMenu.svelte";
+import SessionMenu, { grouped } from "./SessionMenu.svelte";
 
 let component: ReturnType<typeof mount> | null = null;
 
@@ -54,4 +54,37 @@ test("a menu taller than the room below its button scrolls there, not over the b
   await vi.waitFor(() => expect(menu.style.visibility).toBe("visible"));
   expect(menu.style.top).toBe("64px");
   expect(menu.style.maxHeight).toBe("452px");
+});
+
+test("a session's actions stand under Terminal, Send and Session", () => {
+  const ids = (entries: ReturnType<typeof grouped>) =>
+    entries.map((entry) =>
+      "separator" in entry ? `- ${entry.label}` : entry.id,
+    );
+  const actions = [
+    "files",
+    "duplicate",
+    "move-to-3",
+    "select-all",
+    "record",
+    "disconnect",
+    "multi-send",
+    "close-tab",
+  ].map((id) => ({ id, label: id, run: () => {} }));
+  expect(ids(grouped(actions))).toEqual([
+    "duplicate",
+    "files",
+    "- Terminal",
+    "select-all",
+    "- Send",
+    "multi-send",
+    "record",
+    "- Session",
+    "move-to-3",
+    "disconnect",
+    "close-tab",
+  ]);
+  // Another menu of the kind (the tabs of a pane) stays as it is.
+  const tabs = actions.filter(({ id }) => id !== "select-all");
+  expect(ids(grouped(tabs))).toEqual(tabs.map(({ id }) => id));
 });

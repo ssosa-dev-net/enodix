@@ -469,6 +469,24 @@ function mountPlan(plan: ShownPlan) {
   });
 }
 
+test("pre-flight shows what every host is sent only while it is the same, and says what else goes", async () => {
+  mountPlan(withLines());
+  await settle();
+  expect(document.querySelector("[data-job-sends]")).toBe(null);
+  unmount(component!);
+  component = null;
+
+  const plan = withLines();
+  plan.hosts = [plan.hosts[0]];
+  mountPlan(plan);
+  await settle();
+  const sends = document.querySelector("[data-job-sends]")!;
+  expect(sends.querySelector("pre")?.textContent).toBe(
+    "no ip route 0.0.0.0 0.0.0.0 192.0.2.254",
+  );
+  expect(sends.textContent).toContain("what gets a session ready");
+});
+
 test("a host's row opens the exact lines it will be sent and marks the host that differs (#158)", async () => {
   mountPlan(withLines());
   await settle();

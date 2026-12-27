@@ -1,18 +1,24 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { cardHold } from "./cardHold.svelte";
+  import { inventory } from "./inventory.svelte";
   import { giveToCard } from "./keys";
   import type { HostKeyDecision, HostKeyQuestion } from "./session";
+  import type { WorkspaceRoot } from "./madeFor";
+  import { allHosts, resolveSettings } from "./workspace";
 
   interface Props {
     /** The key to decide on; a new question needs a new component. */
     question: HostKeyQuestion;
     /** False until the decision can be sent. */
     ready: boolean;
+    /** The workspace of the host connected to, by its root; null or none: it
+     * is no workspace's, and no name is given. */
+    workspace?: WorkspaceRoot | null;
     ondecide: (decision: HostKeyDecision) => void;
   }
 
-  let { question, ready, ondecide }: Props = $props();
+  let { question, ready, workspace = null, ondecide }: Props = $props();
   // No answer for a moment after the card appears (#350): a double-click
   // on the card before lands nowhere.
   const hold = cardHold();
@@ -31,6 +37,30 @@
   const visibleSpaces = $derived(antiIdle?.shown.replaceAll(" ", "␠") ?? "");
   const rememberable = $derived(!question.cannotRemember);
   const where = $derived(`${question.host}:${question.port}`);
+  /** The host of the workspace at that address and port: a jump host on the
+   * way, say, whose address the user did not choose. Trust is decided by it,
+   * so none is named where it could be another device: several hosts have the
+   * address, the session is another workspace's or a quick connection's (the
+   * same private address is a different device there), or the port differs. */
+  let known = $state<string | null>(null);
+  $effect(() => {
+    known = null;
+    const { host: address, port } = question;
+    const shown = inventory.workspace;
+    if (!shown || workspace === null || shown.root !== workspace) return;
+    const at = allHosts(shown.tree).filter((host) => host.address === address);
+    if (at.length !== 1) return;
+    let stale = false;
+    resolveSettings(workspace, { kind: "host", id: at[0].id }).then(
+      (settings) => {
+        if (!stale && (settings.port?.value ?? 22) === port) known = at[0].name;
+      },
+      () => {
+        // The address alone, then.
+      },
+    );
+    return () => (stale = true);
+  });
   let card: HTMLElement;
 
   // The terminal has focus; take it once the buttons work. On a changed key,
@@ -183,7 +213,9 @@
         </dd>
       </dl>
     {:else if changed}
-      <h2>Warning: the host key of {where} has changed</h2>
+      <h2>
+        Warning: the host key of {known ? `${known} (${where})` : where} has changed
+      </h2>
       <p>
         The device presents a different key from the one trusted before. Someone
         may be intercepting the connection, or the device was replaced or given
@@ -204,7 +236,9 @@
         </dd>
       </dl>
     {:else}
-      <h2>First connection to {where}</h2>
+      <h2>
+        First connection to {known ? `${known} (${where})` : where}
+      </h2>
       <p>
         This device's host key is not known yet. Check its fingerprint with the
         device before trusting it.

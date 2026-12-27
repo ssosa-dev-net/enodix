@@ -23,7 +23,7 @@
 //!   ([`super::Profiles::logins_waiting`]).
 //! - **The named secrets marked as proxy logins** (#344,
 //!   [`LoginPlaces::is_proxy_login`]): only a secret the user marked in the
-//!   Credentials view is ever sent to a proxy a host names, and its first
+//!   Logins view is ever sent to a proxy a host names, and its first
 //!   use at a proxy waits for the yes like a moved one.
 //! - **The folders a workspace identifier was approved at**
 //!   ([`LoginPlaces::folder_access`]): the first folder an identifier is

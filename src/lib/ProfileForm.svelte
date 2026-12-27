@@ -278,7 +278,7 @@
         // Turned on since the question came up, in another window or by a
         // turn on that went wrong half way: the keychain is not used now.
         offerNote =
-          "The vault was turned on meanwhile, so your logins are kept there. Preferences can turn it off.";
+          "The vault was turned on meanwhile, so your logins are kept there. Settings can turn it off.";
         offer = "note";
         busy = false;
         return;
@@ -397,7 +397,7 @@
       </div>
     {:else}
       <p bind:this={question} tabindex="-1">
-        Where should your logins be kept? This is asked once; Preferences can
+        Where should your logins be kept? This is asked once; Settings can
         change it later. What you typed is kept meanwhile.
       </p>
       <div class="place">

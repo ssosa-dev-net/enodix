@@ -2,7 +2,7 @@ New
 
 - The app keeps a record of the session logs beside them: a chain of
   SHA-256 hashes, one file per day in the log folder's `integrity` folder.
-  **Check the logs** (Preferences, Session logs) and `enodix-cli logs check`
+  **Check the logs** (Settings, Session logs) and `enodix-cli logs check`
   compare the logs with it and name each one that is missing, changed or
   added. The record is not signed, so it does not find a change by someone
   who rewrote it too: keep the hash the check prints somewhere else and give

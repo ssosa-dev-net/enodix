@@ -219,10 +219,52 @@ test("a plain compare after comparing hosts shows no host caption", async () => 
   click("compare-host");
   await settle();
   expect(document.querySelector("[data-diff-caption]")).not.toBeNull();
-  click("diff");
+  click("show-changes");
   await settle();
   expect(document.querySelector("[data-diff]")).not.toBeNull();
   expect(document.querySelector("[data-diff-caption]")).toBeNull();
+});
+
+test("the history opens on what the newest version changed", async () => {
+  shell.answer("config_versions", () => [
+    { id: "2026-05-02_10-00-00Z", lines: 2 },
+    { id: "2026-05-01_10-00-00Z", lines: 1 },
+  ]);
+  shell.answer("config_version", () => "hostname r1");
+  shell.answer("config_backed_up", () => []);
+  shell.answer("config_diff", () => [
+    { kind: "same", old: 1, new: 1, text: "hostname r1" },
+    { kind: "added", new: 2, text: "ntp server 192.0.2.1" },
+  ]);
+  component = mount(ConfigHistory, {
+    target: document.body,
+    props: { host: "r1.yaml" },
+  });
+  await settle();
+  const diff = () => document.querySelector("[data-diff]");
+  const text = () => document.querySelector<HTMLElement>("[data-config-text]")!;
+  expect(diff()?.getAttribute("data-diff-changes")).toBe("1");
+  expect(text().hidden).toBe(true);
+
+  document
+    .querySelector<HTMLButtonElement>("[data-config-action=show-text]")!
+    .click();
+  await settle();
+  expect(text().hidden).toBe(false);
+  expect(text().textContent).toBe("hostname r1");
+
+  // The oldest version has nothing before it.
+  document
+    .querySelector<HTMLButtonElement>("[data-config-action=show-changes]")!
+    .click();
+  document
+    .querySelector<HTMLButtonElement>(
+      '[data-config-version="2026-05-01_10-00-00Z"]',
+    )!
+    .click();
+  await settle();
+  expect(diff()).toBeNull();
+  expect(document.querySelector("[data-config-first]")).not.toBeNull();
 });
 
 test("the search opens from the history and needs a click", async () => {

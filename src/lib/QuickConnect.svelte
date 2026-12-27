@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { untrack } from "svelte";
+  import { quickAddress } from "./address.svelte";
   import type { WorkspaceRoot } from "./madeFor";
   import Search from "@lucide/svelte/icons/search";
   import SerialPortList from "./SerialPortList.svelte";
@@ -63,6 +65,19 @@
   }
 
   let host = $state("");
+  // One typed in the palette comes with the form, or while it is open.
+  $effect.pre(() => {
+    const typed = quickAddress.value;
+    if (typed === null) return;
+    quickAddress.value = null;
+    host = typed;
+    // What was filled in for another device is not for this one.
+    port = 22;
+    telnetPort = 23;
+    password = "";
+    picked = null;
+    if (untrack(() => mode) !== "telnet") mode = "ssh";
+  });
   let port = $state(22);
   let telnetPort = $state(23);
   let username = $state("");

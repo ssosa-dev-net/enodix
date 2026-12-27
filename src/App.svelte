@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { quickAddress } from "./lib/address.svelte";
   import { tick, untrack } from "svelte";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import ListFilter from "@lucide/svelte/icons/list-filter";
   import Calculator from "@lucide/svelte/icons/calculator";
   import EthernetPort from "@lucide/svelte/icons/ethernet-port";
   import FolderOpen from "@lucide/svelte/icons/folder-open";
@@ -53,6 +56,13 @@
   } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { hostSavesDone } from "./lib/hostSaves";
+  import { folderEntries, hostEntries, severalEntries } from "./lib/itemMenus";
+  import {
+    itemPaletteActions,
+    sessionPaletteActions,
+    themePaletteActions,
+  } from "./lib/paletteActions";
+  import { connectedTo } from "./lib/recentHosts";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
   import AddressCheck from "./lib/AddressCheck.svelte";
@@ -84,6 +94,7 @@
     openRunTab,
     setViewOpener,
     VIEWS,
+    openSettings,
   } from "./lib/views";
   import {
     closeDetachedWindows,
@@ -173,17 +184,20 @@
     newHost,
     saveQuickHost,
     onHostsMoved,
+    jobTargetLabel,
     openBackup,
     openConfigHistory,
     openCsvImport,
     openDetails,
     openFiles,
-    openForwards,
     openNornirImport,
     openSessionImport,
     openSshConfigImport,
     select,
     selectedFolder,
+    connectEach,
+    exportHosts,
+    newFilter,
     selectedHost,
     setWorkspace,
     targetFolder,
@@ -237,6 +251,7 @@
   import {
     changePreferences,
     fontStack,
+    SETTINGS_SECTIONS,
     showTheme,
     loadPreferences,
     loadReservedKeys,
@@ -271,6 +286,7 @@
     saveLayoutNamed,
     type Layout,
     type LayoutEdit,
+    type LayoutNode,
     type LayoutSource,
     type OfferedLayout,
     type PaneId,
@@ -318,6 +334,7 @@
     onWorkspaceChanged,
     openWorkspace,
     resolveSettings,
+    type EffectiveSettings,
     restoreWorkspace,
     type Environment,
     type Host,
@@ -1409,37 +1426,83 @@
         : [],
   );
 
-  /** What the palette does with the selected host, beside editing it: its
-   * port forwards without a terminal (#126). */
-  const hostActions = $derived.by<PaletteAction[]>(() => {
+  /** The settings of the host selected as the palette opened, once the core
+   * gave them: its ways in, and whether it has files. */
+  let paletteHost = $state<{ id: string; settings: EffectiveSettings } | null>(
+    null,
+  );
+  $effect(() => {
+    const id =
+      inventory.palette && inventory.selected?.kind === "host"
+        ? inventory.selected.id
+        : null;
+    paletteHost = null;
+    if (id === null) return;
+    let stale = false;
+    resolveSettings(workspaceHere(), { kind: "host", id }).then(
+      (settings) => {
+        if (!stale) paletteHost = { id, settings };
+      },
+      // Without them it lists what every host has.
+      () => {},
+    );
+    return () => {
+      stale = true;
+    };
+  });
+
+  /** What the palette does with what is selected in the host list: all its
+   * menu has, by name. */
+  const itemActions = $derived.by<PaletteAction[]>(() => {
+    if (!inventory.palette) return [];
+    const { several } = inventory;
+    if (several.length > 0)
+      return itemPaletteActions(
+        severalEntries(
+          several,
+          () => void connectEach({ kind: "hosts", ids: several }, prompt),
+        ),
+        jobTargetLabel({ kind: "hosts", ids: several }),
+      );
     const host = selectedHost();
-    if (!host) return [];
-    return [
-      {
-        id: "port-forwards",
-        label: `Port forwards of ${host.name}`,
-        words: "tunnel ssh socks proxy listen without terminal host",
-        detail: "Open them in a tab, without a terminal",
-        icon: VIEWS.forwards.icon,
-        run: () => openForwards(host.id),
-      },
-      {
-        id: "ping-host",
-        label: `Ping ${host.name}`,
-        words: "network tools icmp reachable",
-        detail: "From this computer",
-        icon: Radar,
-        run: () => openTool("ping", host.id),
-      },
-      {
-        id: "trace-host",
-        label: `Traceroute to ${host.name}`,
-        words: "network tools tracert hops path",
-        detail: "From this computer",
-        icon: Route,
-        run: () => openTool("trace", host.id),
-      },
-    ];
+    if (host) {
+      const settings =
+        paletteHost?.id === host.id ? paletteHost.settings : null;
+      return itemPaletteActions(
+        hostEntries(host, settings, {
+          connect: settings
+            ? (protocol) => void prompt(host, protocol ?? null)
+            : undefined,
+          logs: true,
+        }),
+        host.name,
+      );
+    }
+    const folder = selectedFolder();
+    if (!folder) return [];
+    const { path } = folder;
+    const name = jobTargetLabel({ kind: "folder", path });
+    return itemPaletteActions(
+      folderEntries(
+        { path, name },
+        {
+          connect: () => void connectEach({ kind: "folder", path }, prompt),
+          details: () => showDetails({ kind: "folder", path }),
+        },
+      ),
+      name,
+    );
+  });
+
+  /** The session in front, for the palette: all its menu has. */
+  const frontActions = $derived.by<PaletteAction[]>(() => {
+    const tab = activePane?.active ?? null;
+    const session = tab === null ? undefined : sessions[tab];
+    if (!inventory.palette || tab === null || !session) return [];
+    return sessionPaletteActions(
+      terminals[tab]?.actions(true) ?? [],
+      session.name,
+    );
   });
 
   /** The palette's entries for kept layouts. */
@@ -1833,25 +1896,33 @@
   // and folder details are a sheet over the Hosts view (#64).
   let liveLeft = $state<number | null>(null);
   let windowWidth = $state(window.innerWidth);
-  /** The terminal area keeps at least this much when the side view widens. */
-  const MIN_CENTRE = 320;
-  /** The activity rail's width. */
-  const RAIL = 48;
+  /** Whether two panes stand side by side in `node`. */
+  const sideBySide = (node: LayoutNode): boolean =>
+    node.kind === "split" &&
+    (node.direction === "right" || node.children.some(sideBySide));
+  /** The terminal area keeps at least this much when the side view widens:
+   * more with panes side by side, where the top-right one takes what the
+   * window's buttons need and would leave the other a dozen columns. */
+  const minCentre = $derived(layout && sideBySide(layout.root) ? 520 : 320);
+  /** The activity rail's width: with names under its icons, or without. */
+  const rail = $derived(preferences.current.railNames ? 64 : 48);
   const sideView = $derived(preferences.current.sideView);
   const leftShown = $derived(!preferences.current.leftPanelHidden);
   const leftWidth = $derived(liveLeft ?? preferences.current.leftPanelWidth);
   /** How wide the side view may get without squeezing the terminal. */
   const widest = $derived(
-    Math.min(PANEL_WIDTHS.max, windowWidth - RAIL - MIN_CENTRE),
+    Math.min(PANEL_WIDTHS.max, windowWidth - rail - minCentre),
   );
   // In a narrow window the side view gives way, not the terminals' area:
   // that keeps what its top-right pane needs for the window's buttons
-  // (#120: they left the window), so the side view may be narrower than
-  // its width.
+  // (#120: they left the window) and a terminal worth reading, so the side
+  // view may be narrower than its width.
+  const MIN_SIDE = 200;
+  const fittingLeft = $derived(Math.min(leftWidth, Math.max(MIN_SIDE, widest)));
   const columns = $derived(
     [
-      `${RAIL}px`,
-      leftShown ? `minmax(0, ${leftWidth}px)` : null,
+      `${rail}px`,
+      leftShown ? `minmax(0, ${fittingLeft}px)` : null,
       "minmax(min-content, 1fr)",
     ]
       .filter(Boolean)
@@ -1942,7 +2013,7 @@
     ...SIDE_VIEWS.map((each) => ({
       id: `side-${each.view}`,
       label: each.name,
-      words: `side view show ${each.view}`,
+      words: `side view show ${each.view} ${each.view === "backups" ? "config configuration" : ""}`,
       detail: `Side view · Ctrl+Shift+${each.key}`,
       icon: SIDE_VIEW_ICONS[each.view],
       run: () =>
@@ -2073,6 +2144,22 @@
       run: () => openSessionImport("putty", targetFolder()),
     },
     {
+      id: "export-hosts",
+      label: "Export hosts",
+      words: "save csv json list inventory",
+      detail: "Those the list shows",
+      icon: FileText,
+      run: () => void exportHosts(),
+    },
+    {
+      id: "new-filter",
+      label: "Save a filter",
+      words: "new saved filter condition hosts",
+      detail: "Hosts that meet a condition, as a button in the Hosts view",
+      icon: ListFilter,
+      run: () => newFilter(),
+    },
+    {
       id: "edit-host",
       label: "Edit host",
       words: "host details settings change edit form",
@@ -2134,8 +2221,8 @@
       [
         [
           "preferences",
-          "Preferences",
-          "settings theme font scrollback python updates",
+          "Settings",
+          "settings preferences options theme font scrollback python updates",
           "Ctrl+,",
         ],
         [
@@ -2171,6 +2258,16 @@
       icon: VIEWS[view].icon,
       run: () => openViewTab({ view, subject: null }),
     })),
+    ...SETTINGS_SECTIONS.filter(([id]) => id !== "organisation").map(
+      ([id, name]) => ({
+        id: `settings-${id}`,
+        label: `Settings: ${name}`,
+        words: "preferences options",
+        detail: "Open at this section",
+        icon: VIEWS.preferences.icon,
+        run: () => openSettings(id),
+      }),
+    ),
   ];
 
   // The tree's filters apply whichever side view is shown.
@@ -2639,6 +2736,7 @@
       hostId && shown && shown.root === workspace
         ? findHost(shown.tree, hostId)
         : null;
+    if (hostId !== null) connectedTo(workspace, hostId);
     askForKeys(mark);
     void edit(
       {
@@ -2659,6 +2757,14 @@
           role: hostId ? hostRole(hostId) : null,
           profileLogin,
         };
+        // What was asked about this host is answered: an empty pane must
+        // not show it again once the tab is closed.
+        if (
+          view.kind !== "quick" &&
+          view.host.id === hostId &&
+          view.workspace === workspace
+        )
+          view = { kind: "quick" };
         // Serial and a local shell never go through one (`throughJumpHost`).
         if (hostId && workspace !== null && throughJumpHost(target)) {
           resolveSettings(workspace, { kind: "host", id: hostId }).then(
@@ -3725,14 +3831,11 @@
             {:else if item.view === "platforms" && inventory.workspace}
               <!-- Its form is for this workspace's definitions (#518). -->
               {#key inventory.workspace.root}
-                <Lazy
-                  load={views.loadPlatforms}
-                  props={{ onclose: () => closeViewTab(item.tab, true) }}
-                />
+                <Lazy load={views.loadPlatforms} props={{}} />
               {/key}
             {:else if item.view === "highlights"}
               {#key inventory.workspace?.root}
-                <HighlightRules onclose={() => closeViewTab(item.tab, true)} />
+                <HighlightRules />
               {/key}
             {:else if item.view === "enrich" && item.subject && inventory.workspace}
               <Lazy
@@ -3949,7 +4052,7 @@
     </section>
 
     {#if leftShown}
-      <div class="edge" style:left="{RAIL + (shownLeft ?? leftWidth)}px">
+      <div class="edge" style:left="{rail + (shownLeft ?? leftWidth)}px">
         <PanelResizer
           side="left"
           width={leftWidth}
@@ -4031,12 +4134,18 @@
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
     actions={[
+      ...frontActions,
       ...paletteActions,
-      ...hostActions,
+      ...itemActions,
+      ...themePaletteActions(),
       ...shellActions,
       ...vaultActions,
       ...layoutActions,
     ]}
+    onaddress={(address) => {
+      quickAddress.value = address;
+      void showConnectView({ kind: "quick" });
+    }}
     onclose={() => (inventory.palette = false)}
   />
 {/if}

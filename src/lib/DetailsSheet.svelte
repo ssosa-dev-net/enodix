@@ -54,9 +54,9 @@
     <button
       class="back"
       data-details-close
-      title="Back to the tree (Ctrl+Shift+D)"
+      title="Close the details (Ctrl+Shift+D)"
       onclick={onclose}
-      ><ChevronLeft size={14} aria-hidden="true" /> Back to the tree</button
+      ><ChevronLeft size={14} aria-hidden="true" /> Back to the hosts</button
     >
     <span class="what">{host ? "Host" : "Folder"} details</span>
   </div>

@@ -1,7 +1,7 @@
 New
 
 - A local shell of your own: any program, with its arguments, added in
-  Preferences under **Local shell** and listed beside the computer's shells
+  Settings under **Local shell** and listed beside the computer's shells
   there, in quick connect and in the palette. It is kept on this computer only,
   never in a workspace, and a program that does not exist or is no program is
   refused with the reason [210].

@@ -332,7 +332,7 @@ impl App {
         self.lab.folder("data")
     }
 
-    /// The requests kept for the Credentials view, oldest first.
+    /// The requests kept for the Logins view, oldest first.
     fn asked(&self) -> Vec<AgentRequest> {
         let mut recent = self.access.recent();
         recent.reverse();

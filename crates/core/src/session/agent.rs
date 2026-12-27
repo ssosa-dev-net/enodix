@@ -108,7 +108,7 @@ pub(super) struct Agent {
     pub keys: Vec<Held>,
 }
 
-/// The keys of the agents `which` names, for the Credentials view to pick
+/// The keys of the agents `which` names, for the Logins view to pick
 /// from. An agent holding no key lists none.
 pub async fn list_agent_keys(which: &SshAgent) -> Result<Vec<AgentKey>, AgentError> {
     match open(which, None).await {

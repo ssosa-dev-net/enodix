@@ -160,7 +160,7 @@ test("it asks once the edits are written, and Cancel keeps it open", async () =>
 test("it asks about a form that is not saved", async () => {
   const { shell } = await opened();
   const target = document.body.appendChild(document.createElement("div"));
-  const platforms = mount(Platforms, { target, props: { onclose() {} } });
+  const platforms = mount(Platforms, { target });
   flushSync();
   target.querySelector<HTMLElement>("[data-platform-action=new]")!.click();
   flushSync();

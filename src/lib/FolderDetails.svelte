@@ -1,18 +1,8 @@
 <script lang="ts">
-  import Archive from "@lucide/svelte/icons/archive";
-  import FileCode from "@lucide/svelte/icons/file-code";
-  import FileDown from "@lucide/svelte/icons/file-down";
-  import FileInput from "@lucide/svelte/icons/file-input";
-  import FileUp from "@lucide/svelte/icons/file-up";
-  import FolderInput from "@lucide/svelte/icons/folder-input";
-  import FolderPlus from "@lucide/svelte/icons/folder-plus";
-  import Play from "@lucide/svelte/icons/play";
-  import Network from "@lucide/svelte/icons/network";
-  import ScanSearch from "@lucide/svelte/icons/scan-search";
-  import ServerPlus from "@lucide/svelte/icons/server-plus";
-  import Table from "@lucide/svelte/icons/table";
-  import Trash from "@lucide/svelte/icons/trash";
-  import IconButton from "./IconButton.svelte";
+  import Button from "./Button.svelte";
+  import MenuButton from "./MenuButton.svelte";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import { folderEntries, importEntries } from "./itemMenus";
   import CopyButton from "./CopyButton.svelte";
   import FolderDescription from "./FolderDescription.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
@@ -20,21 +10,8 @@
   import {
     effectiveSettings,
     inventory,
-    move,
-    newFolder,
     newHost,
-    openBackup,
-    openEnrich,
-    openNeighbourSearch,
-    openCsvImport,
     openJob,
-    openScript,
-    openFetchFile,
-    openSendFile,
-    openNornirImport,
-    openSessionImport,
-    openSshConfigImport,
-    remove,
     renameTo,
     saveFolderSettings,
     setFolderTags,
@@ -75,134 +52,33 @@
       {isRoot ? inventory.workspace?.root : folder.path}
       · {hosts === 1 ? "1 host" : `${hosts} hosts`}
     </span>
-    <div class="actions more" aria-label="Actions">
-      <IconButton
-        icon={FolderPlus}
-        label="New folder…"
-        title="New folder in this folder"
-        onclick={() => newFolder(folder.path)}
+    <div class="actions" aria-label="Actions">
+      <Button size="compact" onclick={() => newHost(folder.path)}
+        >New host…</Button
+      >
+      <MenuButton
+        label="Import"
+        entries={importEntries(() => folder.path)}
+        marker="data-folder-import"
+        data-folder-import-menu
+        title="Import hosts into this folder"
       />
-      <IconButton
-        icon={ServerPlus}
-        label="New host…"
-        title="New host in this folder"
-        onclick={() => newHost(folder.path)}
-      />
-      <IconButton
-        icon={Table}
-        label="Import CSV…"
-        data-folder-import
-        title="Import hosts from a CSV file into this folder"
-        onclick={() => openCsvImport(folder.path)}
-      />
-      <IconButton
-        icon={FileInput}
-        label="Import Nornir…"
-        data-folder-nornir-import
-        title="Import hosts from a Nornir inventory into this folder"
-        onclick={() => openNornirImport(folder.path)}
-      />
-      <IconButton
-        icon={FileInput}
-        label="Import SSH config…"
-        data-folder-ssh-config-import
-        title="Import hosts from an OpenSSH config file (~/.ssh/config) into this folder"
-        onclick={() => openSshConfigImport(folder.path)}
-      />
-      <IconButton
-        icon={FileInput}
-        label="Import SecureCRT…"
-        data-folder-securecrt-import
-        title="Import sessions from a SecureCRT export or Sessions folder into this folder"
-        onclick={() => openSessionImport("securecrt", folder.path)}
-      />
-      <IconButton
-        icon={FileInput}
-        label="Import MobaXterm…"
-        data-folder-mobaxterm-import
-        title="Import sessions from a MobaXterm export or MobaXterm.ini into this folder"
-        onclick={() => openSessionImport("mobaxterm", folder.path)}
-      />
-      <IconButton
-        icon={FileInput}
-        label="Import PuTTY or KiTTY…"
-        data-folder-putty-import
-        title="Import sessions from PuTTY or KiTTY into this folder"
-        onclick={() => openSessionImport("putty", folder.path)}
-      />
-      <IconButton
-        icon={Play}
-        label="Run snippet…"
+      <Button
+        size="compact"
         data-folder-run-snippet
         title="Run a saved snippet on every host in this folder, as a job"
         onclick={() =>
           openJob({ kind: "folder", path: folder.path }, folder.name)}
+        >Run snippet…</Button
+      >
+      <MenuButton
+        label="More actions"
+        icon={Ellipsis}
+        iconOnly
+        marker="data-folder-action"
+        data-folder-menu
+        entries={folderEntries(folder, {})}
       />
-      <IconButton
-        icon={FileCode}
-        label="Run script…"
-        data-folder-run-script
-        title="Run a Python script of the workspace for every host in this folder, as a job"
-        onclick={() =>
-          openScript({ kind: "folder", path: folder.path }, folder.name)}
-      />
-      <IconButton
-        icon={FileUp}
-        label="Send file…"
-        data-folder-send-file
-        title="Send a file from this computer to every host in this folder, as a job"
-        onclick={() =>
-          openSendFile({ kind: "folder", path: folder.path }, folder.name)}
-      />
-      <IconButton
-        icon={FileDown}
-        label="Fetch file…"
-        data-folder-fetch-file
-        title="Fetch a named file from every host in this folder into a folder on this computer, as a job"
-        onclick={() =>
-          openFetchFile({ kind: "folder", path: folder.path }, folder.name)}
-      />
-      <IconButton
-        icon={Archive}
-        label="Back up configs"
-        data-folder-back-up
-        title="Fetch the configuration of every host in this folder and keep each in its host's config history if it changed"
-        onclick={() =>
-          openBackup({ kind: "folder", path: folder.path }, folder.name)}
-      />
-      <IconButton
-        icon={ScanSearch}
-        label="Fill in from devices…"
-        data-folder-enrich
-        title="Ask every host in this folder for its vendor, model, serial number and OS version (NAPALM), then review what to fill in"
-        onclick={() =>
-          openEnrich({ kind: "folder", path: folder.path }, folder.name)}
-      />
-      <IconButton
-        icon={Network}
-        label="Find neighbours…"
-        data-folder-neighbours
-        title="Ask every host in this folder what is connected to its ports, over LLDP and CDP; the workspace stays as it is"
-        onclick={() =>
-          openNeighbourSearch(
-            { kind: "folder", path: folder.path },
-            folder.name,
-          )}
-      />
-      {#if !isRoot}
-        <button title="Move this folder" onclick={() => move(item)}
-          ><FolderInput size={15} aria-hidden="true" /><span
-            class="visually-hidden">Move…</span
-          ></button
-        >
-        <IconButton
-          icon={Trash}
-          variant="danger"
-          label="Delete"
-          title="Delete this folder"
-          onclick={() => remove(item)}
-        />
-      {/if}
     </div>
   </header>
 
@@ -309,12 +185,6 @@
     flex-wrap: wrap;
     gap: var(--space-1-5);
     margin-top: var(--space-1);
-  }
-
-  /* One quiet row of icons: each button keeps its name for screen readers
-     and shows it as its tooltip. */
-  .actions.more {
-    gap: var(--space-0-5);
   }
 
   .field {

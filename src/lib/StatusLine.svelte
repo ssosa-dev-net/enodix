@@ -69,7 +69,7 @@
   };
 
   const VAULT_TITLE: Record<VaultStatus, string> = {
-    off: "The vault is off (Preferences turns it on)",
+    off: "The vault is off (Settings turns it on)",
     locked: "The vault is locked",
     unlocked: "Credentials are kept in the vault, unlocked",
     missing:

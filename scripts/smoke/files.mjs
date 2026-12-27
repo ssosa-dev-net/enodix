@@ -28,10 +28,12 @@ import {
   TIMEOUT_MS,
   USERNAME,
   appData,
+  clickEntry,
   closeTabOf,
   closeWithButton,
   expandFolder,
   fail,
+  folderAction,
   hostAction,
   hostActionOffered,
   menuEntries,
@@ -150,7 +152,7 @@ export async function filesTab({
   const contextMenu = async (host) => {
     await mouseClick(evaluate, row(host), { button: "right" });
     await until(`${host}'s context menu`, () =>
-      exists("[role=menu] [data-menu=details]"),
+      exists("[role=menu] [data-menu=edit]"),
     );
   };
   const closeMenu = async () => {
@@ -325,8 +327,8 @@ export async function filesTab({
     // A stored profile: no question; the platform's file folder.
     await clickOn(row(r1));
     await showDetails(evaluate);
-    await until("Files in the details", () => exists(".side [data-menu-open]"));
-    await hostAction(evaluate, "data-open-files");
+    await until("Files in the details", () => exists(".side [data-host-menu]"));
+    await hostAction(evaluate, "files");
     await listed(r1, "/flash");
     if (json(await names(r1)) !== json(["boot.bin"]))
       fail(`/flash lists ${json(await names(r1))}`);
@@ -433,7 +435,7 @@ export async function filesTab({
         const tab = document.querySelector(${json(tabOf(r1))});
         tab.style.width = ${json(width)};
         const bar = tab.querySelector("form");
-        const labels = [...tab.querySelectorAll("form .label, td.actions .label")];
+        const labels = [...tab.querySelectorAll("form .label:not(.first), td.actions .label")];
         const names = [...tab.querySelectorAll("tbody td.name")];
         return {
           words: labels.filter((each) => each.getBoundingClientRect().width > 1).length,
@@ -925,8 +927,8 @@ export async function filesTab({
     // over its connection; the window's upload below runs over it.
     await clickOn(row(r1));
     await showDetails(evaluate);
-    await until("Files in the details", () => exists(".side [data-menu-open]"));
-    await hostAction(evaluate, "data-open-files");
+    await until("Files in the details", () => exists(".side [data-host-menu]"));
+    await hostAction(evaluate, "files");
     await listed(r1, "/flash");
     await showWindowFiles();
     const doneBefore = (await windowTransfers()).length;
@@ -1040,7 +1042,7 @@ export async function filesTab({
       await clickOn(row(host));
       await showDetails(evaluate);
       await sleep(500);
-      if (await hostActionOffered(evaluate, "data-open-files"))
+      if (await hostActionOffered(evaluate, "files"))
         fail(`${host}'s details offer Files`);
     }
     // The active pane's new-tab button (folded into "…" when narrow).
@@ -2784,10 +2786,7 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
     // From the folder's panel, a third kind beside snippet and script.
     await clickOn(folderRow);
     await showDetails(evaluate);
-    await until("the Staging folder's side panel", () =>
-      exists(".side [data-folder-send-file]"),
-    );
-    await clickOn(".side [data-folder-send-file]");
+    await folderAction(evaluate, "send-file");
     await until("the send-file tab", () => atStep("file"));
     await fillForm({ "job-file": localFile }, `${JOB_TAB} form`);
     await until("the pre-flight list", () => atStep("preflight"));
@@ -2964,9 +2963,9 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
     );
     await mouseClick(evaluate, hostRow(r1), { button: "right" });
     await until("the selection's menu", () =>
-      exists("[role=menu][data-menu-hosts='2'] [data-menu=send-file]"),
+      exists("[role=menu][data-menu-hosts='2'] [data-menu=more-jobs]"),
     );
-    await clickOn("[role=menu] [data-menu=send-file]");
+    await clickEntry(evaluate, "send-file");
     await until("the send-file tab on the selection", () => atStep("file"));
     const tabs = await evaluate(
       `[...document.querySelectorAll("[data-tab-view=job]")].map((t) => t.textContent.trim()).join(" | ")`,
@@ -2999,10 +2998,7 @@ export async function fileJob({ evaluate, fillForm, screenshot, step }) {
     const landed = (host, name) => join(fetchedInto, host, name);
     await clickOn(folderRow);
     await showDetails(evaluate);
-    await until("the Staging folder's Fetch file button", () =>
-      exists(".side [data-folder-fetch-file]"),
-    );
-    await clickOn(".side [data-folder-fetch-file]");
+    await folderAction(evaluate, "fetch-file");
     await until("the fetch tab", () => atStep("file"));
     if (!(await exists(`${JOB_TAB} [data-job-fetch-form]`)))
       fail("Fetch file… opened the send form");

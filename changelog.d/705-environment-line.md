@@ -2,7 +2,7 @@ Changed
 
 - With several panes open, a production pane has a red frame round all of it,
   tab included, while it has the keys. A production pane alone has it while a
-  paste or snippet asks, or always with **Red frame** in Preferences. Before,
+  paste or snippet asks, or always with **Red frame** in Settings. Before,
   the red border was always on, and on the terminal only [705].
 - The pane that has the keys has a bar over its tab, the status line says
   where typing goes, and a session's state is told by shape too: a filled

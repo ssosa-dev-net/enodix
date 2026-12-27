@@ -39,6 +39,8 @@
     type PaneHandlers,
     type TabInfo,
   } from "./lib/PaneView.svelte";
+  import { sessionPaletteActions } from "./lib/paletteActions";
+  import { connectedTo } from "./lib/recentHosts";
   import SessionMenu, {
     type SessionAction,
     type SessionMove,
@@ -1242,6 +1244,7 @@
       role: hostRole(host.id),
       insecure: null,
     };
+    connectedTo(workspace, host.id);
     askForKeys(mark);
     await edit(
       {
@@ -1776,7 +1779,12 @@
         void sendSnippet(workspaceHere(), activeTab, name);
     }}
     target={snippetTarget}
-    actions={[]}
+    actions={activeTab !== null && sessions[activeTab]
+      ? sessionPaletteActions(
+          terminals[activeTab]?.actions(true) ?? [],
+          sessions[activeTab].record.name,
+        )
+      : []}
     reveals={false}
     onclose={() => {
       palette = false;

@@ -4,6 +4,8 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  chooseEntry,
+  clickEntry,
   fail,
   mouseClick,
   openRoot,
@@ -66,8 +68,7 @@ export async function puttyImport({
       "",
     ].join("\r\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-putty-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-putty");
   await until("the PuTTY import tab", () => atStep("file"));
   await evaluate(`(() => {
     const target = document.querySelector("${dialog} select[name=session-target]");
@@ -157,8 +158,7 @@ export async function sshConfigImport({
       "",
     ].join("\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-ssh-config-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-ssh-config");
   await until("the SSH config import tab", () => atStep("file"));
   await evaluate(`(() => {
     const target = document.querySelector("${dialog} select[name=ssh-config-target]");
@@ -258,8 +258,7 @@ export async function mobaXtermImport({
       "",
     ].join("\r\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-mobaxterm-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-mobaxterm");
   await until("the MobaXterm import tab", () => atStep("file"));
   await evaluate(`(() => {
     const target = document.querySelector("${dialog} select[name=session-target]");
@@ -341,8 +340,7 @@ export async function secureCrtImport({
       "</key></VanDyke>",
     ].join("\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-securecrt-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-securecrt");
   await until("the SecureCRT import tab", () => atStep("file"));
   await evaluate(`(() => {
     const target = document.querySelector("${dialog} select[name=session-target]");
@@ -542,8 +540,7 @@ export async function csvImport({
   // menu (`fromFolder`), whose folder is then the target.
   const readFile = async (fromFolder) => {
     if (fromFolder === undefined) {
-      await clickOn("[data-add-menu]");
-      await clickOn("[data-add-entries] [data-open-csv-import]");
+      await chooseEntry(evaluate, "[data-add-menu]", "import-csv");
     } else {
       await mouseClick(
         evaluate,
@@ -551,9 +548,9 @@ export async function csvImport({
         { button: "right" },
       );
       await until("the folder's context menu", () =>
-        exists("[role=menu] [data-menu=import-csv]"),
+        exists("[role=menu] [data-menu=import]"),
       );
-      await clickOn("[role=menu] [data-menu=import-csv]");
+      await clickEntry(evaluate, "import-csv");
     }
     await until("the CSV import tab", () => atStep("file"));
     if (
@@ -696,8 +693,7 @@ export async function csvImport({
   );
   writeFileSync(oddFile, oddBefore);
   await readFile("Europe");
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-csv-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-csv");
   await until("the CSV import still at its mapping", () => atStep("map"));
   if ((await importTabs()) !== 1)
     fail(`opening the CSV import twice made ${await importTabs()} tabs`);
@@ -743,8 +739,7 @@ export async function csvImport({
   // (#116); a file that is not there is said plainly.
   const headless = join(userData, "no-header.csv");
   writeFileSync(headless, "r7,10.9.0.7,ISR4321\r\nr8,10.9.0.8,ISR4321\r\n");
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-csv-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-csv");
   await until("the CSV import tab", () => atStep("file"));
   await fillForm({ "csv-file": join(userData, "gone.csv") }, `${dialog} form`);
   await until("the missing file said", async () =>
@@ -781,8 +776,7 @@ export async function csvImport({
       "",
     ].join("\r\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-csv-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-csv");
   await until("the CSV import tab", () => atStep("file"));
   await fillForm({ "csv-file": settingsFile }, `${dialog} form`);
   await until("the column mapping", () => atStep("map"));
@@ -920,12 +914,11 @@ export async function nornirImport({
         { button: "right" },
       );
       await until("the folder's context menu", () =>
-        exists("[role=menu] [data-menu=import-nornir]"),
+        exists("[role=menu] [data-menu=import]"),
       );
-      await clickOn("[role=menu] [data-menu=import-nornir]");
+      await clickEntry(evaluate, "import-nornir");
     } else {
-      await clickOn("[data-add-menu]");
-      await clickOn("[data-add-entries] [data-open-nornir-import]");
+      await chooseEntry(evaluate, "[data-add-menu]", "import-nornir");
     }
     await until("the Nornir import tab", () => atStep("files"));
     if (
@@ -1079,8 +1072,7 @@ export async function ansibleImport({
       "",
     ].join("\n"),
   );
-  await clickOn("[data-add-menu]");
-  await clickOn("[data-add-entries] [data-open-nornir-import]");
+  await chooseEntry(evaluate, "[data-add-menu]", "import-nornir");
   await until("the Nornir import tab for Ansible", () => atStep("files"));
   await evaluate(`(() => {
     const set = (name, value) => {

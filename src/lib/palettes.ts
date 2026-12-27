@@ -180,3 +180,41 @@ export const TERMINAL_THEMES: Record<Palette, ITheme> = {
   ),
   "solarized-light": SCHEME_THEMES["solarized-light"],
 };
+
+/** The relative luminance of `#rrggbb` (WCAG). */
+function luminance(color: string): number {
+  const [r, g, b] = [1, 3, 5].map((at) => {
+    const part = parseInt(color.slice(at, at + 2), 16) / 255;
+    return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** The contrast between two colours, 1 to 21 (WCAG). */
+export function contrast(one: string, other: string): number {
+  const [a, b] = [luminance(one), luminance(other)];
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+/** `color` moved towards black or white (whichever `background` is far from)
+ * until it is easy to read on it. Some of the schemes people know have a red
+ * or green too faint for small text. */
+export function readable(color: string, background: string): string {
+  const HEX = /^#[0-9a-f]{6}$/i;
+  if (!HEX.test(color) || !HEX.test(background)) return color;
+  const towards = luminance(background) < 0.18 ? 255 : 0;
+  let shade = color;
+  for (let step = 1; contrast(shade, background) < 4.5 && step <= 20; step++) {
+    shade =
+      "#" +
+      [1, 3, 5]
+        .map((at) => {
+          const part = parseInt(color.slice(at, at + 2), 16);
+          return Math.round(part + ((towards - part) * step) / 20)
+            .toString(16)
+            .padStart(2, "0");
+        })
+        .join("");
+  }
+  return shade;
+}

@@ -32,6 +32,7 @@ import {
   openHostEditor,
   openPreferences,
   openedLinks,
+  paletteChoose,
   paneTool,
   pressKey,
   readClipboard,
@@ -43,6 +44,7 @@ import {
   until,
   workspace,
   writeClipboard,
+  chooseEntry,
 } from "./helpers.mjs";
 
 /**
@@ -841,7 +843,7 @@ export async function snippets({
 
   // Sent from the palette: `>` searches the snippets, Enter sends.
   await showSideView(evaluate, "hosts");
-  await clickOn('[aria-label="Search hosts"]');
+  await chooseEntry(evaluate, "[data-workspace-menu]", "search");
   await until("the palette", () => exists("input[name=palette-query]"));
   await evaluate(`(() => {
     const input = document.querySelector("input[name=palette-query]");
@@ -1475,11 +1477,11 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
 
   // The CLI ways in and the web links, side by side.
   const waysIn = () =>
-    evaluate(`[...document.querySelectorAll(".side [data-ways-in] button")].map(
+    evaluate(`[...document.querySelectorAll(".side [data-ways-in] :is([data-connect], [data-web-link])")].map(
       (b) => b.dataset.connect ?? "link:" + b.dataset.webLink + (b.dataset.refused === undefined ? "" : " (refused)"),
     ).join(", ")`);
   const expectedWays =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller (refused)";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller (refused)";
   await until(
     `the ways in to be ${expectedWays}`,
     async () => (await waysIn()) === expectedWays,
@@ -1558,7 +1560,7 @@ export async function webLinks({ evaluate, text, screenshot, step }) {
     ].join("\n"),
   );
   const merged =
-    "default, telnet, serial, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
+    "default, telnet, link:GUI, link:Explorer (refused), link:Controller, link:Grafana";
   await until(
     `the ways in to be ${merged}`,
     async () => (await waysIn()) === merged,
@@ -2140,7 +2142,7 @@ export async function terminalComforts({
         look.state !== null ||
         !look.icon ||
         look.dot ||
-        look.name !== "Preferences"
+        look.name !== "Settings"
       )
         fail(`the Preferences tab looks like a session's: ${json(look)}`);
       // The tab shortcuts work on it: move, next, previous.
@@ -2244,6 +2246,11 @@ export async function terminalComforts({
       ),
     );
   };
+  /** Picks a theme by its card, with the mouse. */
+  const chooseTheme = async (kind, theme) => {
+    const card = `[data-view=preferences] label:has(> [name=preference-${kind}-theme][value=${theme}])`;
+    await mouseClick(evaluate, card);
+  };
   const savedClipboard = readClipboard();
 
   try {
@@ -2285,7 +2292,7 @@ export async function terminalComforts({
 
     // Another light theme, on the page and in the terminal; each is told
     // apart, and every one of them reads.
-    await setPreference("preference-light-theme", "fog");
+    await chooseTheme("light", "fog");
     await until(
       "the Fog theme, on the terminal beside",
       async () =>
@@ -2295,7 +2302,7 @@ export async function terminalComforts({
         /light_theme: fog/.test(preferencesFile()),
     );
     await screenshot("theme-fog");
-    await setPreference("preference-light-theme", "daylight");
+    await chooseTheme("light", "daylight");
     await until(
       "Daylight again",
       async () => (await option("theme.background")) === "#fbfbfa",
@@ -2304,6 +2311,65 @@ export async function terminalComforts({
       everyTheme: true,
     });
     step("another theme changed the page and the terminal at once");
+
+    // The search leaves only what has the words typed; a section's name at
+    // the side (or its entry in the palette) goes to it.
+    const searchSettings = (words) =>
+      evaluate(`(() => {
+        const field = document.querySelector("[data-view=preferences] [name=settings-search]");
+        field.focus();
+        field.value = ${JSON.stringify(words)};
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+    const settingsShown = () =>
+      evaluate(
+        `[...document.querySelectorAll("[data-view=preferences] [data-settings-section]")]
+          .filter((part) => part.checkVisibility())
+          .map((part) => part.dataset.settingsSection).join(" ")`,
+      );
+    await searchSettings("right click paste");
+    await until(
+      "only the section with the setting looked for",
+      async () => (await settingsShown()) === "terminal",
+    );
+    await screenshot("settings-search");
+    await searchSettings("");
+    await until("every section again", async () =>
+      /^appearance terminal keys .*approvals/.test(await settingsShown()),
+    );
+    await press("k", "KeyK", 75, CTRL);
+    await until("the palette", () =>
+      evaluate(`!!document.querySelector("input[name=palette-query]")`),
+    );
+    await paletteChoose(
+      evaluate,
+      "Settings: Updates",
+      "[data-palette-command=settings-updates]",
+    );
+    await until("the page at its updates", () =>
+      evaluate(`(() => {
+        const view = document.querySelector("[data-view=preferences]").getBoundingClientRect();
+        const part = document.querySelector("[data-settings-section=updates]").getBoundingClientRect();
+        return part.top >= view.top - 1 && part.bottom <= view.bottom + 1;
+      })()`),
+    );
+    step("the settings were searched, and opened at a section");
+
+    // The whole window larger, and as it was.
+    const widthBefore = await evaluate("window.innerWidth");
+    await setPreference("preference-interface-size", "125");
+    await until(
+      "a larger interface",
+      async () =>
+        (await evaluate("window.innerWidth")) < widthBefore * 0.9 &&
+        /interface_size: 125/.test(preferencesFile()),
+    );
+    await setPreference("preference-interface-size", "100");
+    await until(
+      "the interface as it was",
+      async () => (await evaluate("window.innerWidth")) === widthBefore,
+    );
+    step("the interface size changed the whole window");
 
     // More room between the lines: fewer of them, and the cursor still.
     const rowsBefore = await evaluate(`${terminal}.rows`);
@@ -2436,17 +2502,16 @@ export async function terminalComforts({
     const current = async () =>
       Number((await results()).match(/^(\d+) of/)?.[1]);
     const first = await current();
+    // The search starts at the prompt and goes up from there.
+    if (first !== 100) fail(`the search started at match ${first}, not 100`);
     await press("Enter", "Enter", 13);
-    await until(
-      "the next match",
-      async () => (await current()) === (first % 100) + 1,
-    );
+    await until("the match above", async () => (await current()) === 99);
     await press("Enter", "Enter", 13, SHIFT);
-    await until("the previous match", async () => (await current()) === first);
-    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=next]`);
+    await until("the match below", async () => (await current()) === 100);
+    await mouseClick(evaluate, `${SHOWN_SESSION} [data-search=previous]`);
     await until(
-      "the next match (button)",
-      async () => (await current()) === (first % 100) + 1,
+      "the match above (button)",
+      async () => (await current()) === 99,
     );
     const selected = await evaluate(`${terminal}.getSelection()`);
     if (selected !== "line 29") fail(`the match is not selected: ${selected}`);
@@ -2624,6 +2689,21 @@ export async function terminalComforts({
     if (!same(readClipboard(), "not a selection")) {
       fail(`selecting copied while copy-on-select is off: ${readClipboard()}`);
     }
+
+    // A right-click opens the terminal's own short menu, and Escape gives the
+    // keys back.
+    await rightClick();
+    await until("the menu of the terminal", () =>
+      evaluate(
+        `["copy", "paste", "select-everything", "find"].every((id) => document.querySelector("[data-session-action=" + id + "]"))`,
+      ),
+    );
+    await press("Escape", "Escape", 27);
+    await until("the menu of the terminal closed", () =>
+      evaluate(
+        `!document.querySelector("[data-session-action=select-everything]") && !!document.activeElement?.closest(".terminal")`,
+      ),
+    );
 
     await openPreferencesBeside();
     await setPreference("preference-copy-on-select", true);

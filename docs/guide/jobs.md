@@ -5,7 +5,7 @@ every device said so you can search it and compare it afterwards. Use one to
 check a version across a site, change a setting on a folder of switches, or
 run a Python script against a handful of routers.
 
-![The pre-flight list of a job, with the hosts that will run and the ones that are skipped](../images/job-preflight.png)
+![The pre-flight list of a job: what every host is sent, the hosts, and one that will be refused because its host key is not trusted yet](../images/job-preflight.png)
 
 ## What a job does
 
@@ -35,10 +35,12 @@ The hosts are one of:
 
 ## Start a job
 
-Right-click a folder or a host in the Hosts view, or open its details
-sheet, and choose **Run snippet…**, **Run script…**, **Send file…**,
-**Fetch file…** or **Back up configs**. A saved filter has the same
-buttons beside it.
+Right-click a folder or a host in the Hosts view and choose **Run
+snippet…**, **Back up configs** or, under **More jobs**, **Run script…**,
+**Send file…** or **Fetch file…**. The "…" of its details sheet has the same
+entries. The active saved filter has **Run snippet…** and **Back up** beside
+it and the others in its "…". Or press **New job** at the top of the Jobs
+view, which runs on the folder chosen beside it.
 With several hosts selected, the context menu offers only the jobs, each on
 exactly those hosts.
 
@@ -51,6 +53,12 @@ answer applies to every host that lacks it). Then comes the pre-flight list.
 Before anything connects, enodix works out what would happen and shows it:
 the hosts that **run**, and the hosts that are **skipped**, each with the
 reason. You can read it, go back, or start. Nothing has been sent yet.
+
+Above the hosts stands what every host is sent; **Show lines** on a host has its
+own, to the letter. A host marked **Will be refused** runs, but its host key is
+not trusted on this computer yet, so the job will not log in to it: connect to
+it once in a terminal first. How many hosts run at once, the time limits and
+what counts as an error stand below the hosts.
 
 A host is skipped when:
 
@@ -139,7 +147,7 @@ connections](sessions.md#shared-connections-to-jump-hosts)). **Close shared
 connections** does end them: the hosts it is on and those it has not reached yet
 behind that jump host fail.
 
-With sharing off (Preferences, **Share jump host logins**: never), each host
+With sharing off (Settings, **Share jump host logins**: never), each host
 logs in to its jump hosts itself, and nothing can be logged in to beforehand.
 A [schedule](#schedules) never counts on an open connection.
 
@@ -430,7 +438,7 @@ From a run you can:
   nothing to hide, and its output is left as it is.
 - **Delete…**: remove the run from disk.
 
-**Preferences → Session logs → Check the logs** says whether a run is still as it
+**Settings → Session logs → Check the logs** says whether a run is still as it
 was kept: the hash of each output file and of the run's description is in
 [the record of the logs](sessions.md#job-runs-pastes-and-approvals-in-the-record).
 A file you change here, or a run you delete by hand on the disk, is named there.
@@ -445,7 +453,7 @@ files (and says how many) and touches nothing else.
 ### Deleting old runs
 
 What devices printed is safer gone than lying on the disk for years, and a
-schedule adds a run each time. In **Preferences**, under **Job runs**, set
+schedule adds a run each time. In **Settings**, under **Job runs**, set
 **Delete job runs after** to a number of days. It is 0 as it starts, which
 deletes nothing. If the number you type would delete runs at once, the app
 says how many and asks first.
@@ -539,7 +547,7 @@ files. Until you say yes, the app does not even look whether the file is there.
   workspace are asked on their computers.
 - `enodix-cli run` and a schedule cannot ask: they refuse the job until you
   said yes in the app.
-- **Preferences → Approvals on this computer** lists your yes and takes it
+- **Settings → Approvals on this computer** lists your yes and takes it
   back.
 - The whole path goes into `_jobs.yaml`, which everybody who has the
   workspace can read. A path that is not whole (`images\x.bin`) is refused.
@@ -596,7 +604,7 @@ How the app runs it:
   a credential profile's password in the last run, the next runs log in to no
   device with that profile: those devices show as **Not tried**, with which
   device refused the password and when, and the Schedules list counts them.
-  It goes on once you change the profile in the Credentials view, or once you
+  It goes on once you change the profile in the Logins view, or once you
   run the same job yourself and a device accepts the password. Do that too
   when you changed a password in a secret manager and not in the app, which
   cannot see that change.
@@ -697,8 +705,8 @@ of the other names shown:
 
 ### Correcting them in the app
 
-Click the **Platform definitions** button in the toolbar of the Hosts
-view. The tab lists every definition, marked as built in, changed or your
+Choose **Platform definitions** in the menu of the workspace's name, at the
+top of the Hosts view. The tab lists every definition, marked as built in, changed or your
 own. One that no real device has been tried with yet, only the vendor's
 manuals (`nxos` so far), says **not verified on a real device** there and
 where you choose a host's platform. **Edit** changes one, **New platform…** adds your own, **Reset** puts a
@@ -743,7 +751,7 @@ destination you type does not.
 The approval is kept in the app's data folder, never in the workspace, and
 covers the definition exactly as you read it: when any command, pattern or
 name in it is changed in the workspace, it asks again. The same definition
-in another workspace needs no second approval. Built-in definitions need none. Preferences lists what
+in another workspace needs no second approval. Built-in definitions need none. Settings lists what
 you approved and [takes it back](sessions.md#taking-an-approval-back). Taken
 back while a job runs, the hosts still waiting for their turn are refused and
 nothing is sent to them.
@@ -763,7 +771,7 @@ chosen hosts. The script reaches the devices itself, through the enodix
 Nornir inventory, which shows it only the hosts of this job and hands over
 only their logins. Pre-flight and the production question are the same as
 for any job, and the script's output is kept like the other runs, as one
-output. It needs a Python interpreter chosen in Preferences. How to write
+output. It needs a Python interpreter chosen in Settings. How to write
 such a script is in the [Python guide](../../python/README.md). Your
 organisation can forbid these jobs with a
 [policy](policy.md#what-a-workspace-may-do); the tab then says so.
@@ -917,4 +925,4 @@ Two things to know about the folders:
   each host is at while it runs: the result says where a host stopped.
 - Steps run in a job were tested only against devices simulated inside the
   tests.
-- A script job needs a Python interpreter set in Preferences.
+- A script job needs a Python interpreter set in Settings.

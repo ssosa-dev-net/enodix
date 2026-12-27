@@ -4,7 +4,7 @@ New
   put on a schedule and run with `enodix-cli run`. Such a job names files on
   your computer, and the workspace may come from somebody else, so the app
   shows what it would do and asks before it runs one here for the first time,
-  and again when the job changes. Your yes is listed in Preferences under
+  and again when the job changes. Your yes is listed in Settings under
   Approvals [686].
 - Before a job sends a file, the app asks every device how much room it has,
   and nothing is sent until all have answered. When the file does not fit on a

@@ -4,6 +4,7 @@
 // the paste preferences), and sees and takes back what scripts drive. The
 // rules are the core's (`script_sessions.rs`); this only carries them.
 
+import { timeOfDay } from "./when";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -136,7 +137,7 @@ export function onScriptGrantsChanged(changed: () => void) {
 /** When the run asking `question` started, for the user: `run started
  * 9:05:07 AM`. */
 export function runStartedText(question: ScriptQuestion): string {
-  return `run started ${new Date(question.runStartedMs).toLocaleTimeString()}`;
+  return `run started ${timeOfDay(new Date(question.runStartedMs))}`;
 }
 
 /** What the run asked for, for the user: `r1 and r2`, or any session. */

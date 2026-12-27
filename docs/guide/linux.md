@@ -45,14 +45,14 @@ The app appears in the application menu with its icon.
   desktop's keychain, the **Secret Service** (GNOME Keyring, or KWallet),
   where Seahorse ("Passwords and Keys") lists them. Where no Secret Service
   answers (a headless or SSH session, WSL, a desktop without a keyring),
-  the Credentials view says so and why, and the app's own encrypted vault is
+  the Logins view says so and why, and the app's own encrypted vault is
   the only store: until it is turned on the app lists no profiles, saving a
   profile explains that and offers to turn the vault on (the profile you
   typed is then saved into it), and turning the vault off is refused, since
   there is no other store to move the profiles to. `enodix-cli` finds the
   keychain the same way, and says why when it finds none. A keyring that
   starts after the app (a desktop still logging in) is found without a
-  restart: the app looks again when the Credentials view opens, and when a
+  restart: the app looks again when the Logins view opens, and when a
   login is next needed, at most every half minute.
 - **Files only you can read.** The data folder is yours alone (0700), and
   session logs, job results, config versions and the known host keys are

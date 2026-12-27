@@ -102,7 +102,7 @@ Run the installer, or unpack the portable zip and run `enodix.exe`. The
 installer puts the program in `%LOCALAPPDATA%\enodix` and adds Start menu
 and desktop shortcuts.
 
-On Windows on ARM, the Python environment the app sets up (Preferences →
+On Windows on ARM, the Python environment the app sets up (Settings →
 Python) needs **Python 3.12 or newer** when that Python is an ARM64 one:
 Netmiko and NAPALM need PyYAML, whose Windows ARM64 builds start at
 Python 3.12, and the setup installs only ready-made builds. With an older
@@ -227,7 +227,7 @@ for the day the release key is lost).
 
 ### Turn the update check off
 
-Open **Preferences** (the gear at the foot of the rail, or Ctrl+,) and clear
+Open **Settings** (the gear at the foot of the rail, or Ctrl+,) and clear
 **Check for a new version at start**. With it off, the app makes no network
 connection that you did not start (sessions, file transfers, jobs, scripts,
 a Python setup you confirmed, **Check now**; web links open in your
@@ -296,7 +296,7 @@ page. That deletes:
 - `%APPDATA%\dev.enodix.enodix`: settings, the vault, known host keys, the
   list of workspaces and the Python choice;
 - `%LOCALAPPDATA%\dev.enodix.enodix`: session logs (unless you chose another
-  log folder in Preferences, which is never deleted), config backups, kept job
+  log folder in Settings, which is never deleted), config backups, kept job
   results, the Python environment and the window's web view data;
 - the saved logins (credential profiles and named secrets) in Windows
   Credential Manager, the entries whose names start with
@@ -331,7 +331,7 @@ version moves them there, once, before it shows anything:
   roaming folder is on another drive (redirected to a server), the backups
   and results are copied, each file checked, and only then removed from
   the old place. The Python environment is not copied but goes on working
-  where it is until you set it up again (Preferences, Python), which makes
+  where it is until you set it up again (Settings, Python), which makes
   it in the local folder and removes the old one.
 - A move that is cut short (the computer switched off, a full disk) loses
   nothing: the next start finishes it or starts it again. A move that

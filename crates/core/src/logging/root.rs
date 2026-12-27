@@ -182,7 +182,7 @@ pub(super) fn choose(
 /// on a share; a workspace's suggestion may not.
 fn network_problem(path: &str) -> Option<&'static str> {
     if crate::session::is_network_path(path) {
-        Some("it is on a network share or a device path, which a workspace may not suggest: choose a folder on a share in the preferences instead")
+        Some("it is on a network share or a device path, which a workspace may not suggest: choose a folder on a share in Settings instead")
     } else if crate::session::device_name(path).is_some() {
         Some("it names a Windows device")
     } else {

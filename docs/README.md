@@ -20,7 +20,7 @@ workspace, add a host and connect, in about ten minutes.
 | [Credentials](guide/credentials.md)           | Credential profiles, named secrets, the vault and Windows Credential Manager   |
 | [Legacy crypto](guide/legacy-crypto.md)       | Reaching old devices that only speak outdated SSH algorithms                    |
 | [A policy for everybody on a computer](guide/policy.md) | What an administrator can decide for all users, and where the file goes |
-| [The window and shortcuts](guide/interface.md) | The window, panes and tabs, the palette, keyboard shortcuts           |
+| [The window and shortcuts](guide/interface.md) | A map of the window, menus and the palette, themes, keyboard shortcuts|
 | [The headless `enodix-cli`](guide/cli.md)     | Running jobs and backups from a shell or a scheduler, NetBox sync              |
 | [Linux](guide/linux.md)                       | The Linux packages and what is known about them                                |
 | [Python and Nornir](../python/README.md)      | Your workspace as a Nornir inventory, scripts, Fill in from devices            |

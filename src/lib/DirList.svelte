@@ -3,6 +3,7 @@
   // `dir` (#689, IOS and IOS-XE): asked for by the user, one login each time.
   // Read-only: a file is fetched from its row, nothing is changed. An answer
   // the core does not understand whole is shown as the device wrote it.
+  import { timeOfDay } from "./when";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import Download from "@lucide/svelte/icons/download";
   import FileIcon from "@lucide/svelte/icons/file";
@@ -104,7 +105,7 @@
   {/if}
   {#if dir && (listing || unread)}
     <p class="note" data-files-dir-at>
-      As it was at {dir.at.toLocaleTimeString()}
+      As it was at {timeOfDay(dir.at)}
     </p>
   {/if}
   {#if listing}

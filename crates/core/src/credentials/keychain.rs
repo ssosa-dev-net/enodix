@@ -77,7 +77,7 @@ impl KeychainStore {
 
     /// Forgets why the last look found no keychain, so that the next call
     /// ([`unavailable`](Self::unavailable), or any store call) looks again
-    /// at once: what the app does when the Credentials view is opened
+    /// at once: what the app does when the Logins view is opened
     /// (#356). Nothing on systems whose answer cannot change.
     pub fn look_again() {
         os::look_again();

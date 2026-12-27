@@ -1910,11 +1910,21 @@ async function systemSsh(page) {
   await until("the old device's prompt", async () =>
     (await screen(page, slot)).includes("sw-old>"),
   );
+  // Now and then the driver's keys reach the terminal's field as key presses
+  // that WebKitGTK turns into no text (seen right after a click, in builds
+  // from before #705 as well). A line that never showed is typed once more.
+  const answered = async () =>
+    (await screen(page, slot)).includes("answer to show version");
   await focusTerminal(page, slot);
   await page.typeKeys("show version\r");
-  await until("the old device's answer", async () =>
-    (await screen(page, slot)).includes("answer to show version"),
-  );
+  if (!(await settles(answered, 10000))) {
+    if ((await screen(page, slot)).includes("show version"))
+      fail("the old device did not answer a line that was typed");
+    console.log("the typed line never showed: typing it once more");
+    await focusTerminal(page, slot);
+    await page.typeKeys("show version\r");
+  }
+  await until("the old device's answer", answered);
   const agreed = readFileSync(oldDeviceLog, "utf8").match(
     /kex: client->server cipher: (\S+) MAC: (\S+)/g,
   );
@@ -2076,13 +2086,15 @@ async function python(page) {
   if (!(await page.exists('nav [data-host="Jobs/jobs-r1.yaml"]')))
     await page.click('nav [data-item=folder][data-path="Jobs"]');
   await page.click('nav [data-item=folder][data-path="Jobs"]');
-  if (!(await page.exists(".side [data-folder-run-script]"))) {
+  if (!(await page.exists(".side [data-folder-menu]"))) {
     await page.js(
       `document.querySelector('nav [data-item=folder][data-path="Jobs"]').parentElement.querySelector(":scope > [data-row-details]")?.setAttribute("data-check-details", "")`,
     );
     await page.click("[data-check-details]");
   }
-  await page.click(".side [data-folder-run-script]");
+  await page.click(".side [data-folder-menu]");
+  await page.click('[role=menu] [data-folder-action="more-jobs"]');
+  await page.click('[data-second-menu] [data-folder-action="run-script"]');
   const job = ".slot.view:not([hidden]) [data-view=job]";
   await until("the script listed", () =>
     page.exists(`${job} [name=job-script] option[value="Jobs/linux_check.py"]`),
@@ -2181,13 +2193,13 @@ async function opener(page) {
   }
   // The folder before the link: a browser's window that comes up closes an
   // open menu.
-  await until('"Session logs" in the host\'s Open menu', async () => {
-    if (await page.exists("[data-details-sheet] [role=menu] [data-open-logs]"))
-      return true;
-    await page.click("[data-details-sheet] [data-menu-open]");
+  const logs = '[role=menu] [data-host-action="session-logs"]';
+  await until('"Session logs" in the host\'s menu', async () => {
+    if (await page.exists(logs)) return true;
+    await page.click("[data-details-sheet] [data-host-menu]");
     return false;
   });
-  await page.click("[data-details-sheet] [role=menu] [data-open-logs]");
+  await page.click(logs);
   // Under WSL as a Windows path (\\wsl$\<distribution>\tmp\...).
   await until("the log folder handed to the opener", () =>
     readFileSync(openedFile, "utf8")

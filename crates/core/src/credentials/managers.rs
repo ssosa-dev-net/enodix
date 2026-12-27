@@ -448,7 +448,7 @@ impl FailureReason {
                 "pass does not run on Windows; keep the secret in another manager, or on this computer".into()
             }
             Self::NotInstalled => format!(
-                "its command line client ({program}) was not found on the PATH. Install it, or choose the program in Preferences, Secret managers"
+                "its command line client ({program}) was not found on the PATH. Install it, or choose the program in Settings, Vault and secret managers"
             ),
             Self::ProgramRefused { why } => format!("its client is not run: {why}"),
             Self::NotStarted { why } => format!("its client could not be started ({why})"),

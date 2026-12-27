@@ -1,6 +1,8 @@
 /* The themes: every colour of the interface, one block a theme. Graphite is
    the dark base and Daylight the light one; `data-theme` says dark or light
    and `data-palette` which theme (`showTheme` in preferences.svelte.ts).
+   Any other element with `data-palette` shows that theme (the cards in
+   Settings), over the base of its kind around it.
    A theme's terminal colours are in `palettes.ts`; its `--terminal` is the
    same ground. `themes.test.ts` checks the contrast of every pair that is
    drawn, in every theme: change a colour and it says what no longer reads.
@@ -9,7 +11,8 @@
    apart by these colours alone. */
 
 /* Graphite */
-:root {
+:root,
+[data-palette="graphite"] {
   --bg: #1a1c1c;
   --surface: #202323;
   --surface-raised: #2c3030;
@@ -55,7 +58,8 @@
 }
 
 /* Daylight */
-:root[data-theme="light"] {
+:root[data-theme="light"],
+[data-palette="daylight"] {
   --bg: #eceeee;
   --surface: #f4f5f5;
   --surface-raised: #dfe3e4;
@@ -101,7 +105,8 @@
 }
 
 /* Dusk */
-:root[data-theme="dark"][data-palette="dusk"] {
+:root[data-theme="dark"][data-palette="dusk"],
+[data-palette="dusk"] {
   --bg: #2a2e33;
   --surface: #30353a;
   --surface-raised: #3b4147;
@@ -143,7 +148,8 @@
 }
 
 /* Ember */
-:root[data-theme="dark"][data-palette="ember"] {
+:root[data-theme="dark"][data-palette="ember"],
+[data-palette="ember"] {
   --bg: #1d1916;
   --surface: #241f1b;
   --surface-raised: #322b25;
@@ -185,7 +191,8 @@
 }
 
 /* High contrast */
-:root[data-theme="dark"][data-palette="high-contrast"] {
+:root[data-theme="dark"][data-palette="high-contrast"],
+[data-palette="high-contrast"] {
   --bg: #000000;
   --surface: #000000;
   --surface-raised: #26292c;
@@ -227,7 +234,8 @@
 }
 
 /* Nord */
-:root[data-theme="dark"][data-palette="nord"] {
+:root[data-theme="dark"][data-palette="nord"],
+[data-palette="nord"] {
   --bg: #2e3440;
   --surface: #343b49;
   --surface-raised: #434c5e;
@@ -269,7 +277,8 @@
 }
 
 /* Gruvbox Dark */
-:root[data-theme="dark"][data-palette="gruvbox-dark"] {
+:root[data-theme="dark"][data-palette="gruvbox-dark"],
+[data-palette="gruvbox-dark"] {
   --bg: #282828;
   --surface: #2f2d2b;
   --surface-raised: #3c3836;
@@ -311,7 +320,8 @@
 }
 
 /* Dracula */
-:root[data-theme="dark"][data-palette="dracula"] {
+:root[data-theme="dark"][data-palette="dracula"],
+[data-palette="dracula"] {
   --bg: #282a36;
   --surface: #2e303e;
   --surface-raised: #3b3e50;
@@ -353,7 +363,8 @@
 }
 
 /* Solarized Dark */
-:root[data-theme="dark"][data-palette="solarized-dark"] {
+:root[data-theme="dark"][data-palette="solarized-dark"],
+[data-palette="solarized-dark"] {
   --bg: #002b36;
   --surface: #03323e;
   --surface-raised: #0b414f;
@@ -395,7 +406,8 @@
 }
 
 /* Fog */
-:root[data-theme="light"][data-palette="fog"] {
+:root[data-theme="light"][data-palette="fog"],
+[data-palette="fog"] {
   --bg: #c9cdce;
   --surface: #d1d5d6;
   --surface-raised: #bfc4c6;
@@ -437,7 +449,8 @@
 }
 
 /* Solarized Light */
-:root[data-theme="light"][data-palette="solarized-light"] {
+:root[data-theme="light"][data-palette="solarized-light"],
+[data-palette="solarized-light"] {
   --bg: #eee8d5;
   --surface: #f5efdc;
   --surface-raised: #e2dcc8;

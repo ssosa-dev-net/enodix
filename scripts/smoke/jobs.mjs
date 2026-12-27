@@ -30,6 +30,7 @@ import {
   checkContrast,
   checkHeaderLine,
   checkOwnFrame,
+  chooseEntry,
   clickButton,
   closeHostEditor,
   closePreferences,
@@ -40,6 +41,7 @@ import {
   editHostField,
   expandFolder,
   fail,
+  folderAction,
   hostAction,
   invokeShell,
   mouseClick,
@@ -359,6 +361,22 @@ export async function jobs({
     exists('[data-snippet="Job check"]'),
   );
   await showSideView(evaluate, "hosts");
+
+  // From the Jobs view (#705), on the folder chosen beside New job.
+  await showSideView(evaluate, "jobs");
+  await evaluate(`(() => {
+    const select = document.querySelector("[name=new-job-folder]");
+    select.value = "Jobs";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await chooseEntry(evaluate, "[data-new-job-menu]", "run-snippet");
+  await until("the run-snippet tab from New job", () => atStep("snippet"));
+  const newJobTitle = await text(`${JOB_TAB} h2`);
+  if (!newJobTitle.includes("Jobs"))
+    fail(`New job on the Jobs folder opened "${newJobTitle}"`);
+  await closeTabOf(evaluate, JOB_TAB);
+  await showSideView(evaluate, "hosts");
+  step("New job in the Jobs view opened a job on the folder chosen beside it");
 
   const runFromFolder = async () => {
     await clickOn(folderRow);
@@ -708,8 +726,8 @@ export async function jobs({
 
     await clickOn(hostRow);
     await showDetails(evaluate);
-    await until("jobs-r1's side panel", () => exists(".side [data-menu-run]"));
-    await hostAction(evaluate, "data-host-run-snippet");
+    await until("jobs-r1's side panel", () => exists(".side [data-host-menu]"));
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab for the host", () => atStep("snippet"));
     // Trusted now: no warning.
     await preflight({}, false);
@@ -769,7 +787,7 @@ export async function jobs({
     await sendWaitingLogins(evaluate, "jobs-behind");
     await clickOn(behindRow);
     await showDetails(evaluate);
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab on jobs-behind", () => atStep("snippet"));
     await pickSnippet("Job configure");
     await clickOn(`${dialog} [data-job=plan]`);
@@ -829,10 +847,10 @@ export async function jobs({
     );
     await clickOn(hostRow);
     await showDetails(evaluate);
-    await until("jobs-r1's side panel", () => exists(".side [data-menu-run]"));
+    await until("jobs-r1's side panel", () => exists(".side [data-host-menu]"));
 
     // A command that never returns: cancelled, its output kept.
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab again", () => atStep("snippet"));
 
     // The command guard (#120): pre-flight names the line that can take
@@ -1286,9 +1304,9 @@ export async function jobs({
     await sendWaitingLogins(evaluate, "jobs-b1");
     await clickOn(backupRow);
     await showDetails(evaluate);
-    await until("jobs-b1's side panel", () => exists(".side [data-menu-run]"));
+    await until("jobs-b1's side panel", () => exists(".side [data-host-menu]"));
     const backUp = async () => {
-      await hostAction(evaluate, "data-host-back-up");
+      await hostAction(evaluate, "back-up");
       await until("the backup pre-flight", async () =>
         exists(
           `${dialog}[data-step=preflight] [data-job-host="${backupHost}"]`,
@@ -1320,7 +1338,7 @@ export async function jobs({
       if (result.state !== "done") fail(`the backup failed: ${json(result)}`);
       return result;
     };
-    // The Config backups side view (#70): what each backed-up host's last
+    // The Backups side view (#70): what each backed-up host's last
     // backup did; the Hosts view and the host's details come back after.
     const backupsView = "[data-side-view=backups] [data-backups-view]";
     const backupsEntry = async (expected) => {
@@ -1341,7 +1359,7 @@ export async function jobs({
       await clickOn(backupRow);
       await showDetails(evaluate);
       await until("jobs-b1's side panel", () =>
-        exists(".side [data-menu-run]"),
+        exists(".side [data-host-menu]"),
       );
     };
     if (!existsSync(join(appData, "configs"))) {
@@ -1407,7 +1425,7 @@ export async function jobs({
 
     // The device's configuration changes (a snippet job), and the next
     // backup keeps a second version.
-    await hostAction(evaluate, "data-host-run-snippet");
+    await hostAction(evaluate, "run-snippet");
     await until("the run-snippet tab on jobs-b1", () => atStep("snippet"));
     await pickSnippet("Job configure");
     await until("the configure snippet shown", async () =>
@@ -1478,7 +1496,7 @@ export async function jobs({
     if (shown.includes("lab-r1#") || !shown.startsWith("! Command:")) {
       fail(`the version holds more than the configuration: ${json(shown)}`);
     }
-    await clickOn(`${history} [data-config-action=diff]`);
+    await clickOn(`${history} [data-config-action=show-changes]`);
     await until("the versions' diff", () => exists(`${history} [data-diff]`));
     const added = await evaluate(
       `[...document.querySelectorAll('${history} [data-diff-line="added"] .text')].map((l) => l.textContent)`,
@@ -1615,7 +1633,7 @@ export async function jobs({
         `document.querySelectorAll('.slot.view [data-view=config-history][data-host="${backupHost}"]').length`,
       );
     await backToHost();
-    await hostAction(evaluate, "data-open-config-history");
+    await hostAction(evaluate, "config-history");
     await until("the history tab from the details", () => exists(history));
     await mouseClick(evaluate, backupRow, { button: "right" });
     await until("the host's context menu", () =>
@@ -1689,7 +1707,7 @@ export async function jobs({
     }
     await mouseClick(
       configWindow.evaluate,
-      `${inConfigWindow} [data-config-action=diff]`,
+      `${inConfigWindow} [data-config-action=show-changes]`,
     );
     await until("the diff in the history's window", async () =>
       (
@@ -3065,10 +3083,7 @@ export async function neighbours({ evaluate, screenshot, step }) {
     await showSideView(evaluate, "hosts");
     await clickOn('nav button[data-item=folder][data-path="Neighbours"]');
     await showDetails(evaluate);
-    await until("the folder's Find neighbours", () =>
-      exists(".side [data-folder-neighbours]"),
-    );
-    await clickOn(".side [data-folder-neighbours]");
+    await folderAction(evaluate, "neighbours");
     await until("the pre-flight of the search", () =>
       exists(`${JOB_TAB}[data-step=preflight][data-plan]`),
     );

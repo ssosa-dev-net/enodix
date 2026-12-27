@@ -7,4 +7,4 @@ New
   nothing [176].
 - `log_folder` and `log_syslog` in the policy say where session logs go: a
   folder, in which each user has one of their own, and a syslog server that
-  gets them as they are written. Preferences shows both, locked [176].
+  gets them as they are written. Settings show both, locked [176].

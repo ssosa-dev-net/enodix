@@ -14,6 +14,7 @@ import {
 import {
   DARK_THEMES,
   LIGHT_THEMES,
+  readable,
   TERMINAL_THEMES,
   type DarkTheme,
   type LightTheme,
@@ -45,6 +46,10 @@ export interface Preferences {
   cursorBlink: boolean;
   /** A production pane keeps its red frame with one pane open too. */
   alwaysFrameProduction: boolean;
+  /** The size of the whole window's content, in percent. */
+  interfaceSize: number;
+  /** The rail shows each view's name under its icon. */
+  railNames: boolean;
   scrollback: number;
   copyOnSelect: boolean;
   rightClickPaste: boolean;
@@ -196,6 +201,8 @@ export const preferences = $state({
     lineHeight: 100,
     cursorBlink: true,
     alwaysFrameProduction: false,
+    railNames: true,
+    interfaceSize: 100,
     scrollback: 10_000,
     copyOnSelect: false,
     rightClickPaste: false,
@@ -245,6 +252,43 @@ systemDark.addEventListener(
   "change",
   (event) => (preferences.systemDark = event.matches),
 );
+
+/** The sections of the settings, by the id each has in the page. */
+export type SettingsSection =
+  | "appearance"
+  | "terminal"
+  | "keys"
+  | "safety"
+  | "connections"
+  | "jobs"
+  | "logs"
+  | "vault"
+  | "python"
+  | "updates"
+  | "approvals"
+  | "organisation";
+
+/** The sections, in page order; the last only where a policy is set. */
+export const SETTINGS_SECTIONS: [SettingsSection, string][] = [
+  ["appearance", "Appearance"],
+  ["terminal", "Terminal"],
+  ["keys", "Keys"],
+  ["safety", "Paste safety"],
+  ["connections", "Connections"],
+  ["jobs", "Jobs and backups"],
+  ["logs", "Session logs"],
+  ["vault", "Vault and secret managers"],
+  ["python", "Python"],
+  ["updates", "Updates"],
+  ["approvals", "Approvals on this computer"],
+  ["organisation", "Set by your organisation"],
+];
+
+/** The section the settings are to show once they are on screen; null: they
+ * stay where they are. */
+export const settingsAt = $state<{ section: SettingsSection | null }>({
+  section: null,
+});
 
 /** Whether the app is dark now: the preference, or the system's. */
 export function isDark(): boolean {
@@ -431,11 +475,15 @@ export function paletteKey(): string {
 
 /**
  * A highlight rule's colour as `#rrggbb`: a palette name (`bright-cyan`)
- * becomes the theme's colour.
+ * becomes the theme's colour, in a shade that reads well on the terminal's
+ * background. The user's own colour stays as it is.
  */
 export function highlightColor(color: string, dark: boolean): string {
   if (color.startsWith("#")) return color;
   const key = color.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
-  const value = terminalTheme(dark)[key as keyof ITheme];
-  return typeof value === "string" ? value : terminalTheme(dark).foreground!;
+  const theme = terminalTheme(dark);
+  const value = theme[key as keyof ITheme];
+  if (typeof value !== "string") return theme.foreground!;
+  const own = Object.values(preferences.current.customColors).includes(value);
+  return own ? value : readable(value, theme.background!);
 }

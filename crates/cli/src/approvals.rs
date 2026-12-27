@@ -1,5 +1,5 @@
 //! `logins` and `proxy-login` (#387): the approvals the app gives in its
-//! card of the logins that wait for a yes and in its Credentials view,
+//! card of the logins that wait for a yes and in its Logins view,
 //! given from the command line on a computer that runs only `enodix-cli`
 //! (an automation host with no desktop), with the same safeguards:
 //!
