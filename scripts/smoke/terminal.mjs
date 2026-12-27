@@ -2695,7 +2695,7 @@ export async function terminalComforts({
     await rightClick();
     await until("the menu of the terminal", () =>
       evaluate(
-        `["copy", "paste", "select-everything", "search"].every((id) => document.querySelector("[data-session-action=" + id + "]"))`,
+        `["copy", "paste", "select-everything", "find"].every((id) => document.querySelector("[data-session-action=" + id + "]"))`,
       ),
     );
     await press("Escape", "Escape", 27);

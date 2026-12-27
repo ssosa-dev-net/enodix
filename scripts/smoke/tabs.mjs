@@ -1282,8 +1282,9 @@ export async function tabsAndPanes({
     );
   const evenWidth = await firstPaneWidth();
   if ((await dividerRatio()) !== 50) fail("the split did not start even");
-  // One key at a time, each answered by the core before the next.
-  for (let i = 1; i <= 5; i += 1) {
+  // One key at a time, each answered by the core before the next. In a window
+  // this narrow the first keys only give the top-right pane its least width.
+  for (let i = 1; i <= 10; i += 1) {
     await keyDivider("ArrowLeft");
     await until(`key ${i} moved the divider to ${50 - 2 * i}%`, async () => {
       return (await dividerRatio()) === 50 - 2 * i;

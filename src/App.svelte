@@ -286,6 +286,7 @@
     saveLayoutNamed,
     type Layout,
     type LayoutEdit,
+    type LayoutNode,
     type LayoutSource,
     type OfferedLayout,
     type PaneId,
@@ -1895,8 +1896,14 @@
   // and folder details are a sheet over the Hosts view (#64).
   let liveLeft = $state<number | null>(null);
   let windowWidth = $state(window.innerWidth);
-  /** The terminal area keeps at least this much when the side view widens. */
-  const MIN_CENTRE = 320;
+  /** Whether two panes stand side by side in `node`. */
+  const sideBySide = (node: LayoutNode): boolean =>
+    node.kind === "split" &&
+    (node.direction === "right" || node.children.some(sideBySide));
+  /** The terminal area keeps at least this much when the side view widens:
+   * more with panes side by side, where the top-right one takes what the
+   * window's buttons need and would leave the other a dozen columns. */
+  const minCentre = $derived(layout && sideBySide(layout.root) ? 520 : 320);
   /** The activity rail's width: with names under its icons, or without. */
   const rail = $derived(preferences.current.railNames ? 64 : 48);
   const sideView = $derived(preferences.current.sideView);
@@ -1904,7 +1911,7 @@
   const leftWidth = $derived(liveLeft ?? preferences.current.leftPanelWidth);
   /** How wide the side view may get without squeezing the terminal. */
   const widest = $derived(
-    Math.min(PANEL_WIDTHS.max, windowWidth - rail - MIN_CENTRE),
+    Math.min(PANEL_WIDTHS.max, windowWidth - rail - minCentre),
   );
   // In a narrow window the side view gives way, not the terminals' area:
   // that keeps what its top-right pane needs for the window's buttons

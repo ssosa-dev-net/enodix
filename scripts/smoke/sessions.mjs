@@ -377,7 +377,7 @@ export async function quickConnections({
       `document.querySelectorAll("[role=tab]")[${index}]`,
       `tab ${index}`,
     );
-  // From the tab's context menu: the header's actions, Rename tab (#106), then Close tab.
+  // From the tab's context menu: Rename tab (#106), the header's actions, then Close tab.
   await mouseClick(evaluate, "[role=tab][aria-selected=true]", {
     button: "right",
   });
@@ -385,7 +385,7 @@ export async function quickConnections({
   const tabEntries = await menuEntries(evaluate);
   if (
     JSON.stringify(tabEntries) !==
-    JSON.stringify([...headerEntries, "rename-tab", "close-tab"])
+    JSON.stringify(["rename-tab", ...headerEntries, "close-tab"])
   ) {
     fail(`the tab's context menu offers ${JSON.stringify(tabEntries)}`);
   }
