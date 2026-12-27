@@ -294,6 +294,51 @@ pre {
   );
 }
 
+/* A closed session's line: nothing reaches its host any more. */
+.env-line.ended {
+  background: var(--border-strong);
+}
+
+/* A session's state, by shape as well as colour: a filled circle is
+   connected, a ring connecting, a cross closed. */
+.state-mark {
+  flex: none;
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  forced-color-adjust: none;
+}
+
+.state-mark.connecting {
+  border: 1.5px solid var(--state-connecting);
+}
+
+.state-mark.connected {
+  background: var(--state-connected);
+}
+
+.state-mark.disconnected {
+  width: 9px;
+  height: 9px;
+  border-radius: 0;
+  background: var(--state-disconnected);
+  clip-path: polygon(
+    15% 0,
+    50% 35%,
+    85% 0,
+    100% 15%,
+    65% 50%,
+    100% 85%,
+    85% 100%,
+    50% 65%,
+    15% 100%,
+    0 85%,
+    35% 50%,
+    0 15%
+  );
+}
+
 /* Icons from the bundled set (lucide) take the text's colour and size. */
 .lucide-icon {
   flex: none;

@@ -1704,7 +1704,8 @@ export async function pasteSafety({
     await closePreferences(evaluate);
     step("the multi-line paste confirmation was turned off in the preferences");
 
-    // A production session: a red tab with its solid line, a red frame.
+    // A production session: a red tab and a terminal with their solid line,
+    // and the red frame once another pane is open and this one has the keys.
     await connectTo("Prod/prod-r1.yaml", "prod-r1");
     const tab = await evaluate(
       `document.querySelector("${SHOWN_SESSION}").dataset.tab`,
@@ -1712,22 +1713,24 @@ export async function pasteSafety({
     const marks = await evaluate(`(() => {
       const tab = document.querySelector('[data-tab-bar] [data-tab="${tab}"]');
       const session = document.querySelector("${SHOWN_SESSION} .session");
-      const style = getComputedStyle(session);
+      const line = session.querySelector("[data-session-line=production]");
       return {
         tab: tab.dataset.environment,
         label: !!tab.querySelector("[data-tab-production]"),
         tabBackground: getComputedStyle(tab).backgroundColor,
         badge: session.querySelector("[data-environment-badge]")?.dataset.environmentBadge,
-        border: style.borderTopWidth,
-        borderColor: style.borderTopColor,
+        line: line && getComputedStyle(line).width,
+        lineColor: line && getComputedStyle(line).backgroundColor,
+        framed: !!document.querySelector("[data-production-frame].on"),
       };
     })()`);
     if (
       marks.tab !== "production" ||
       !marks.label ||
       marks.badge !== "production" ||
-      marks.border !== "3px" ||
-      !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.borderColor) ||
+      marks.line !== "3px" ||
+      marks.framed ||
+      !/^rgb\((226, 101, 92|176, 51, 42)\)$/.test(marks.lineColor) ||
       marks.tabBackground === "rgba(0, 0, 0, 0)"
     ) {
       fail(`the production session is not marked: ${json(marks)}`);
@@ -1736,7 +1739,58 @@ export async function pasteSafety({
       "[data-environment-badge=production]",
     ]);
     await screenshot("production-session");
-    step("a production session has a red tab (PROD) and a red border");
+    step("a production session has a red tab and its solid line");
+
+    // With another pane open, the production pane has its red frame while it
+    // has the keys, and the terminal keeps its size.
+    const framed = () =>
+      evaluate(`(() => {
+        const frame = document.querySelector("[data-production-frame]");
+        return !!frame && getComputedStyle(frame).display !== "none";
+      })()`);
+    const size = () =>
+      evaluate(`(() => {
+        const { cols, rows } = document.querySelector('.slot[data-tab="${tab}"] .terminal').xterm;
+        return cols + "x" + rows;
+      })()`);
+    const ownBar = `document.querySelector('[data-tab-bar] [data-tab="${tab}"]').closest("[data-tab-bar]")`;
+    await paneTool(evaluate, ownBar, "split-down", "production");
+    await until(
+      "the production pane without the keys and without the frame",
+      async () =>
+        (await evaluate(
+          `document.querySelectorAll("[data-tab-bar]").length`,
+        )) === 2 && !(await framed()),
+    );
+    await sleep(500);
+    const sizeAtRest = await size();
+    await clickOn(`[data-tab-bar] [data-tab="${tab}"]`);
+    await until("the frame round the production pane", framed);
+    await sleep(500);
+    const sizeFramed = await size();
+    if (sizeAtRest !== sizeFramed)
+      fail(`the frame made the terminal ${sizeFramed}, not ${sizeAtRest}`);
+    await screenshot("production-frame");
+    const typing = await text("[data-status-session]");
+    if (typing !== "Typing goes to prod-r1")
+      fail(`the status line says ${json(typing)}`);
+    await paneTool(
+      evaluate,
+      `[...document.querySelectorAll("[data-tab-bar]")].find((bar) => bar !== ${ownBar})`,
+      "close-pane",
+      "the empty pane",
+    );
+    await until(
+      "one pane, unframed",
+      async () =>
+        (await evaluate(
+          `document.querySelectorAll("[data-tab-bar]").length`,
+        )) === 1 && !(await framed()),
+    );
+    await focusTerminal();
+    step(
+      "the production pane has a red frame while it has the keys among several, and its terminal kept its size",
+    );
 
     // A multi-line paste still asks on production; Cancel sends nothing.
     writeClipboard("later 0 prod-one\nlater 0 prod-two\n");
@@ -1753,6 +1807,8 @@ export async function pasteSafety({
     if (json(asked) !== json(expected)) {
       fail(`the production paste confirmation shows ${json(asked)}`);
     }
+    if (!(await framed()))
+      fail("no frame round a production pane asked about a paste");
     await screenshot("production-paste");
     await clickOn(`${SHOWN_SESSION} [data-paste=cancel]`);
     await until("the confirmation gone", async () => !(await confirmation()));
@@ -1877,10 +1933,10 @@ export async function pasteSafety({
       return {
         tab: tab.dataset.environment,
         label: !!tab.querySelector("[data-tab-production]"),
-        border: getComputedStyle(session).borderTopWidth,
+        line: session.querySelector("[data-session-line]")?.dataset.sessionLine,
       };
     })()`);
-    if (json(labMarks) !== json({ tab: "lab", label: false, border: "1px" })) {
+    if (json(labMarks) !== json({ tab: "lab", label: false, line: "lab" })) {
       fail(`the lab session is marked ${json(labMarks)}`);
     }
     writeClipboard("later 0 lab-one\nlater 0 lab-two\n");

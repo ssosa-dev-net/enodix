@@ -2997,11 +2997,7 @@
       ? "receiving"
       : "not-receiving"}
 >
-  <header
-    class:has-role={role}
-    style:--role-color={role?.color}
-    data-session-header
-  >
+  <header style:--role-color={role?.color} data-session-header>
     {#if role}
       <span class="role" data-session-role={role.id} title={role.name}>
         <RoleIcon {role} />
@@ -3208,12 +3204,18 @@
       </span>
     {/if}
     <span
-      class="status {status.state}"
+      class="status"
       role="status"
       title={statusText}
       data-session-waiting={status.state === "connecting"
         ? (status.waiting ?? undefined)
-        : undefined}>{statusText}</span
+        : undefined}
+      ><span
+        class="state-mark {status.state === 'closed'
+          ? 'disconnected'
+          : status.state}"
+        aria-hidden="true"
+      ></span>{statusText}</span
     >
     <button
       class="menu-button"
@@ -3252,8 +3254,8 @@
       />
     {/if}
     {#if groupSize !== null}
-      <!-- A dashed frame in the multi-send colour, inside the environment's
-           border: the terminal of a member cannot pass for any other, and a
+      <!-- A dashed frame in the multi-send colour, inside production's red
+           frame: the terminal of a member cannot pass for any other, and a
            production member shows both (#117). -->
       <div class="group-frame" aria-hidden="true"></div>
       {#if focused && groupProduction > 0}
@@ -3755,6 +3757,14 @@
       </div>
     {/if}
   </div>
+  {#if safety.environment}
+    <span
+      class="env-line {safety.environment}"
+      class:ended={status.state === "closed"}
+      data-session-line={safety.environment}
+      aria-hidden="true"
+    ></span>
+  {/if}
 </div>
 
 <style>
@@ -3763,23 +3773,19 @@
     display: grid;
     grid-template-rows: auto 1fr;
     grid-template-columns: minmax(0, 1fr);
-    border: 0 solid var(--env-color, transparent);
+    position: relative;
   }
 
-  /* The environment's colour frames the session; production the most. */
   .session[data-environment="lab"] {
     --env-color: var(--env-lab);
-    border-width: 1px;
   }
 
   .session[data-environment="staging"] {
     --env-color: var(--env-staging);
-    border-width: 1px;
   }
 
   .session[data-environment="production"] {
     --env-color: var(--env-production);
-    border-width: 3px;
   }
 
   .session[data-environment="production"] header {
@@ -3857,19 +3863,9 @@
     white-space: nowrap;
   }
 
-  header.has-role {
-    box-shadow: inset 3px 0 var(--role-color);
-  }
-
   /* A multi-send member: a line under the header (no extra height). */
   .session.grouped header {
     box-shadow: inset 0 -2px var(--multi-send);
-  }
-
-  .session.grouped header.has-role {
-    box-shadow:
-      inset 3px 0 var(--role-color),
-      inset 0 -2px var(--multi-send);
   }
 
   .role {
@@ -4017,25 +4013,9 @@
     text-align: right;
   }
 
-  .status::before {
-    content: "";
+  .status .state-mark {
     display: inline-block;
-    width: 8px;
-    height: 8px;
     margin-right: var(--space-1-5);
-    border-radius: 50%;
-    box-sizing: border-box;
-    border: 1.5px solid var(--state-connecting);
-  }
-
-  .status.connected::before {
-    border: 0;
-    background: var(--state-connected);
-  }
-
-  .status.closed::before {
-    border: 0;
-    background: var(--state-disconnected);
   }
 
   .menu-button {
@@ -4065,11 +4045,11 @@
   }
 
   /* The multi-send frame (#117): dashed, in the multi-send colour, inside
-     the environment's solid border (production keeps its 3px edge): both
+     the environment's line and production's red frame (`PaneView`): both
      show together. It takes no clicks. */
   .group-frame {
     position: absolute;
-    inset: 0;
+    inset: 0 var(--env-line-width) var(--env-line-width);
     z-index: 2;
     pointer-events: none;
     border: 2px dashed var(--multi-send);
@@ -4249,7 +4229,10 @@
   .terminal {
     min-height: 0;
     min-width: 0;
-    padding: var(--space-1) 0 0 var(--space-1-5);
+    /* Room for the environment's line, and for the frame the pane may get:
+       always there, so that neither changes the terminal's size. */
+    padding: var(--space-1) var(--env-line-width) var(--env-line-width)
+      var(--space-2-5);
     background: var(--terminal);
     overflow: hidden;
     /* xterm's layers carry z-indexes (the WebGL addon's canvases, inline);

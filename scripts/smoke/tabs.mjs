@@ -2022,7 +2022,7 @@ export async function multiSend({
     const frames = await evaluate(`(() => {
       const session = document.querySelector(${json(`${slot(d)} .session`)});
       const frame = session.querySelector(".group-frame");
-      const own = getComputedStyle(session);
+      const own = getComputedStyle(document.querySelector("[data-production-frame].on"));
       const dashed = getComputedStyle(frame);
       return {
         environment: session.dataset.environment,

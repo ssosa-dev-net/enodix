@@ -610,7 +610,14 @@
 
   const statusSession = $derived.by(() => {
     const size = activeTab === null ? undefined : sizes[activeTab];
-    return size && activeName ? { name: activeName, ...size } : null;
+    return activeTab !== null && size && activeName
+      ? {
+          name: activeName,
+          connected: states[activeTab] === "connected",
+          member: inGroup(activeTab),
+          ...size,
+        }
+      : null;
   });
 
   function tabState(tab: TabId): TabInfo["state"] {

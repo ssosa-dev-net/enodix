@@ -5,6 +5,7 @@
   import KeyRound from "@lucide/svelte/icons/key-round";
   import GroupStatus from "./GroupStatus.svelte";
   import ServerStatusItem from "./ServerStatusItem.svelte";
+  import { groupView } from "./groupState.svelte";
   import { followFtp, ftp, ftpListening, stopFtp } from "./ftp.svelte";
   import { followSftp, sftp, stopSftp } from "./sftp.svelte";
   import { followTftp, listening, stopTftp, tftp } from "./tftp.svelte";
@@ -20,8 +21,16 @@
   interface Props {
     /** The vault's state; null until known. */
     vault: VaultStatus | null;
-    /** The active session's name and terminal size; null: none shown. */
-    session: { name: string; cols: number; rows: number } | null;
+    /** The active session's name and terminal size, whether what is typed
+     * goes out (it is connected), and whether to the whole multi-send
+     * group; null: none shown. */
+    session: {
+      name: string;
+      cols: number;
+      rows: number;
+      connected: boolean;
+      member: boolean;
+    } | null;
     /** This window's layout, for the multi-send group (#117): the item
      * shows while the group has members, in every window. */
     layout?: { groupSize: number; groupRevision: number } | null;
@@ -65,6 +74,15 @@
     missing:
       "The vault was on, but its file is gone: saved logins wait until it is back or the vault is turned off",
   };
+
+  /** Where what is typed goes, in words. */
+  const typing = $derived.by(() => {
+    if (!session?.connected) return null;
+    const sessions = session.member ? (layout?.groupSize ?? 1) : 1;
+    if (sessions < 2) return `Typing goes to ${session.name}`;
+    const production = groupView.overview?.production ?? 0;
+    return `Typing goes to ${sessions} sessions${production > 0 ? `, ${production} production` : ""}`;
+  });
 
   $effect(() => void followSharedJumps());
 </script>
@@ -148,7 +166,9 @@
   />
   <span class="spacer"></span>
   {#if session}
-    <span class="item name" data-status-session>{session.name}</span>
+    <span class="item name" data-status-session={session.name}
+      >{typing ?? session.name}</span
+    >
     <span
       class="item"
       data-status-size

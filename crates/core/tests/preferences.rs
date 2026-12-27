@@ -429,6 +429,7 @@ right_panel_hidden: true
             font_size: 18,
             line_height: 100,
             cursor_blink: true,
+            always_frame_production: false,
             scrollback: 2500,
             copy_on_select: true,
             right_click_paste: true,
@@ -789,6 +790,7 @@ fn the_themes_and_the_eye_settings_are_remembered() {
         light_theme: LightTheme::SolarizedLight,
         line_height: 125,
         cursor_blink: false,
+        always_frame_production: true,
         ..Preferences::default()
     };
     chosen.save(data.path()).unwrap();

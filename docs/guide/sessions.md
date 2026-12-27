@@ -632,11 +632,16 @@ is put in at once: it runs nothing until you press Enter.
   bracketed-paste end marker (`ESC [ 201 ~`) is never sent: it would end the
   terminal's paste early, so the paste is cleaned of it and the card says so.
 
-A host marked **Production** in its **Environment** setting changes three
+A host marked **Production** in its **Environment** setting changes these
 things:
 
-- its tab is red with a solid line at its left (staging's is dashed, lab's
-  dotted), and the edge of its terminal is red;
+- its tab and header are red, with a solid red line at the left of the tab
+  and the terminal (staging's is dashed, lab's dotted);
+- with several panes open, the production pane that has the keys has a red
+  frame all round, tab included. One pane alone gets it while a paste or a
+  snippet asks before it goes to production; **Red frame** in Preferences
+  keeps it on. The frame is drawn over the pane: the terminal keeps its size.
+  Once the session is closed, line and frame turn grey;
 - a paste with a line break, a single line with its Enter too, always asks,
   and the card says it is a production device. **Cancel** has the focus;
 - joining it to [multi-send](multi-send.md) asks first.

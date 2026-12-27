@@ -690,6 +690,22 @@
         Blinks
       </label>
 
+      <label for="preference-always-frame-production">Red frame</label>
+      <label class="check">
+        <input
+          id="preference-always-frame-production"
+          name="preference-always-frame-production"
+          type="checkbox"
+          checked={current.alwaysFrameProduction}
+          title="With several panes open, the production pane that has the keys always gets the red frame"
+          onchange={(event) =>
+            changePreferences({
+              alwaysFrameProduction: event.currentTarget.checked,
+            })}
+        />
+        Round production with one pane too
+      </label>
+
       <label for="preference-scrollback">Scrollback lines</label>
       <input
         id="preference-scrollback"

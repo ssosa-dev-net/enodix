@@ -548,7 +548,14 @@
     const tab = activePane?.active ?? null;
     const session = tab === null ? undefined : sessions[tab];
     const size = tab === null ? undefined : sizes[tab];
-    return session && size ? { name: session.name, ...size } : null;
+    return tab !== null && session && size
+      ? {
+          name: session.name,
+          connected: states[tab] === "connected",
+          member: inGroup(tab),
+          ...size,
+        }
+      : null;
   });
   /**
    * The terminal used last (#86), when it is in a session window: the

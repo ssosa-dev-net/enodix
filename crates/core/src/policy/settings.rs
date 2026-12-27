@@ -559,6 +559,7 @@ impl Policy {
             font_size: _,
             line_height: _,
             cursor_blink: _,
+            always_frame_production: _,
             scrollback: _,
             copy_on_select: _,
             right_click_paste: _,

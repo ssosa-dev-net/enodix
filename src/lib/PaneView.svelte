@@ -87,6 +87,7 @@
   import { tick, untrack } from "svelte";
   import PaneView from "./PaneView.svelte";
   import { edgePane, panesOf } from "./layout";
+  import { preferences } from "./preferences.svelte";
   import SplitDivider from "./SplitDivider.svelte";
   import RoleIcon from "./RoleIcon.svelte";
   import { VIEWS } from "./views";
@@ -438,9 +439,11 @@
   </div>
 {:else}
   {@const pane = node}
+  {@const info = pane.active === null ? null : handlers.tab(pane.active)}
   <div
     class="pane"
-    class:active={pane.id === activePane}
+    class:active={several && pane.id === activePane}
+    class:resting={several && pane.id !== activePane}
     class:corner={top && right}
     style:flex-grow={grow}
     data-pane={pane.id}
@@ -538,7 +541,7 @@
                   ><Icon size={14} aria-hidden="true" /></span
                 >
               {:else}
-                <span class="state {info.state}" aria-hidden="true"></span>
+                <span class="state-mark {info.state}" aria-hidden="true"></span>
               {/if}
               {#if info.role}
                 <span class="role"><RoleIcon role={info.role} /></span>
@@ -599,6 +602,7 @@
               {#if info.environment}
                 <span
                   class="env-line {info.environment}"
+                  class:ended={!info.view && info.state === "disconnected"}
                   data-tab-production={info.environment === "production"
                     ? ""
                     : undefined}
@@ -744,6 +748,21 @@
         </div>
       {/if}
     </div>
+    <!-- Drawn over the pane, tab and all: it never changes the terminal's
+         size. One pane alone gets it while a question about production is
+         open (the style below). -->
+    {#if info?.environment === "production"}
+      <div
+        class="frame"
+        class:on={info.member ||
+          preferences.current.alwaysFrameProduction ||
+          (several && pane.id === activePane)}
+        class:alone={!several}
+        class:ended={info.state === "disconnected"}
+        data-production-frame={pane.id}
+        aria-hidden="true"
+      ></div>
+    {/if}
   </div>
 {/if}
 
@@ -783,7 +802,37 @@
     flex-direction: column;
   }
 
+  /* Production has the keys, and there is another pane to mistake it for. */
+  .frame {
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    display: none;
+    pointer-events: none;
+    border: var(--env-line-width) solid var(--env-production);
+  }
+
+  .frame.on,
+  :global(
+      :has(
+        > .slot:not([hidden])
+          :is(
+            [data-paste-confirm="production"],
+            [data-steps-confirm="production"]
+          )
+      )
+    )
+    > .pane
+    > .frame.alone {
+    display: block;
+  }
+
+  .frame.ended {
+    border-color: var(--border-strong);
+  }
+
   .pane {
+    position: relative;
     flex: 1 1 0;
     min-width: 0;
     min-height: 0;
@@ -850,10 +899,6 @@
     flex: 0 1 auto;
     overflow-x: auto;
     scrollbar-width: none;
-  }
-
-  .pane.active .bar {
-    border-bottom-color: var(--accent);
   }
 
   .tab {
@@ -944,6 +989,16 @@
     letter-spacing: 0.06em;
   }
 
+  /* The pane that has the keys, among several: a bar over its shown tab,
+     and the other panes' tabs all quiet. */
+  .pane.active .tab[aria-selected="true"] {
+    box-shadow: inset 0 var(--env-line-width) var(--accent);
+  }
+
+  .pane.resting .tab[aria-selected="true"] {
+    color: var(--muted);
+  }
+
   .tab[data-multi-send] {
     outline: 1px dashed var(--multi-send);
     outline-offset: -2px;
@@ -974,29 +1029,6 @@
   .role {
     display: inline-flex;
     color: var(--role-color);
-  }
-
-  /* The session state: hollow while connecting, filled once connected,
-     darker once closed (lightness differs, not only hue). */
-  .state {
-    flex: 0 0 auto;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--state-connecting);
-  }
-
-  .state.connecting {
-    background: transparent;
-    border: 1.5px solid var(--state-connecting);
-  }
-
-  .state.connected {
-    background: var(--state-connected);
-  }
-
-  .state.disconnected {
-    background: var(--state-disconnected);
   }
 
   .close {

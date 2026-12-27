@@ -423,7 +423,13 @@ it, and the terminals in tabs and split panes.
   server ([its section](files.md#an-sftp-server-for-devices-that-fetch-files)),
   **FTP address:port · n min** with **Stop** for an FTP server
   ([its section](files.md#an-ftp-server-for-old-devices))
-  and the active session's size.
+  and, for the session that has the keys, **Typing goes to** its name (or to
+  how many sessions of the multi-send group, and how many of those are in
+  production) and its size.
+- **Which pane has the keys**: with several panes open, a bar in the accent
+  colour over its tab, and the other panes' tab names are grey.
+- **State of a session** (on its tab and header): a filled circle is
+  connected, a ring connecting, a cross closed.
 - **Vault card** (bottom right, among the bottom notices): when the vault
   is on but its file is gone (**Look again**, **Turn the vault off**), or
   when the vault file just unlocked is older than the one this computer
