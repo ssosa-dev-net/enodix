@@ -84,7 +84,7 @@ Read the issue before you spend time on one of these; it has the state of today.
 
 | What | Issue |
 | --- | --- |
-| One key signs the updates of every installed copy. The app can trust a [spare one](spare-update-key.md), but the maintainer has not made it yet. The tags that start a release are not protected. | [#175](https://github.com/ssosa-dev-net/enodix/issues/175) |
+| One key signs the updates of every installed copy. Copies newer than 0.9.0 also trust a [spare one](spare-update-key.md), kept apart from it and never used by the workflow; 0.9.0 and older do not. The tags that start a release are not protected. | [#175](https://github.com/ssosa-dev-net/enodix/issues/175) |
 | The programs for Windows have no code signature, so Windows warns. | [#169](https://github.com/ssosa-dev-net/enodix/issues/169) |
 | The Linux packages have no signature until the maintainer makes the key. | [#174](https://github.com/ssosa-dev-net/enodix/issues/174) |
 | An RSA login key may still sign with SHA-1 on a device that offers nothing better. The app warns; a later release refuses. | [#497](https://github.com/ssosa-dev-net/enodix/issues/497) |

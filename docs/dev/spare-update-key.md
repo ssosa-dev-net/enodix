@@ -5,7 +5,7 @@ key. If that key is lost, no installed copy can update itself again, and
 everybody has to install the next version by hand. A spare key prevents that:
 the app is built with the public halves of **both** keys, and accepts a
 release signed with either. Releases are signed with the release key as
-always; the spare key stays offline until the day it is needed (#175).
+always; the spare key stays put away until the day it is needed (#175).
 
 It helps only copies that were built with it, so make it before a release, not
 after the release key is gone.
@@ -81,11 +81,18 @@ letter Windows gives yours.
    this computer. Don't put the private file in the password manager, in cloud
    storage, in an email or in a chat, and don't add it to GitHub's secrets.
 
+   An encrypted vault (a folder that a program encrypts and opens with a
+   password) can take the place of the sticks: make the key inside the opened
+   vault, and use its drive letter in the steps above. The vault itself may lie
+   in cloud storage, since what is in it is encrypted there. Then keep a copy of
+   the whole vault somewhere else too, and be sure that you can open it without
+   this computer and without the password manager.
+
 8. Put `src-tauri/updater-spare-key.pub` into `main` with a pull request. It is
    public, so it may be seen by anybody. The checks refuse it if it is not a
    public key, or if it is the release key again. Write in
    [Making a release](releasing.md), beside where the release key is kept,
-   where the two sticks are: in general words, since anybody can read it, and
+   where the two sticks (or the vault) are: in general words, since anybody can read it, and
    never the password.
 
 From then on `npm run release` prints `the app also trusts the spare updater
