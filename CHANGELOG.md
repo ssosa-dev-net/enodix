@@ -8,6 +8,1691 @@ in the project's tracker.
 Entries wait as one file per pull request in `changelog.d/` and are added here
 at release time.
 
+## 0.10.0
+
+This release is about everyday work on many devices at once, and about
+trusting the app with it. The window has a new design: calmer colours, eleven
+themes, shorter menus, a searchable Settings and a palette that reaches
+everything. A job can run on a schedule, send and fetch files, and show its
+answers as a table. Your own rules check every config backup, and enodix can
+ask your devices what their neighbours are. Ping, traceroute, a subnet
+calculator and a MAC vendor lookup sit beside the terminals. One login to a
+jump host serves every tab behind it, security keys and team secret managers
+work without an agent, and tabs and files can be dragged out of the window.
+There are now builds for ARM64. For organisations there is an administrator's
+policy, and a record that shows when a session log was changed. A wrong
+password no longer goes to every host of a job, and a long list of faults
+that could lose a file, a setting or a line of a paste is gone.
+
+**After the update from 0.9.0:**
+
+- **Scheduled runs of `enodix-cli`** refuse to run until you give them a new
+  digest: run the same command once with `--plan` [504].
+- **A workspace that changes a built-in platform definition** (`ios`, `eos`,
+  `frr`, `nxos` or `junos`) asks you to approve it once more, and jobs on its
+  hosts wait for that [512] [529].
+- **Local and dynamic port forwards** ask once before they open [98].
+- **If you use the config git store**, look through what it has already
+  committed for passwords that older versions left readable, and change them:
+  they stay in its history. With several workspaces, choose a repository for
+  each [489] [531].
+- **Logins with an RSA key that a device takes only with SHA-1** still work
+  and now show a warning. A coming release will refuse them unless Legacy
+  crypto is on for the host [497].
+- **The record of session logs and job runs** starts with this version: older
+  runs are counted but cannot be checked [495].
+
+### Security
+
+- On Linux, another user of the same computer could send enodix a message over
+  D-Bus that stopped it, for some seconds each time, from hearing that the
+  screen locks or the computer goes to sleep, which lock the vault. The D-Bus
+  library it uses is updated to a version that ignores such messages
+  (RUSTSEC-2026-0724) [96].
+- `enodix-cli` honours `ENODIX_KEYCHAIN_PREFIX` and
+  `ENODIX_FORMER_KEYCHAIN_PREFIXES`, its tests' keychain names, only when
+  it is run with `--test-run`, as the app does with `--smoke`, and then
+  says on standard error that a test prefix is in use. Set without it,
+  they are ignored, with a warning on standard error, and the app's own
+  keychain entries are read; `clear-keychain` refuses to run. This narrows
+  how a wrapper that sets these variables can point scripts and the Nornir
+  plugin at logins planted under another name; it does not close it, since
+  `ENODIX_DATA_DIR` (a data folder whose credential agent is its own
+  process) and `ENODIX_CLI` (the Python package's binary) are still
+  honoured [98].
+- The app honours `ENODIX_CREDENTIAL_STORE` and `ENODIX_WEB_LINKS_TO` only
+  when it is started with `--smoke`, the test runs' switch, and every window
+  then shows a banner saying it is a test run. Set without it, they are
+  ignored, with a warning printed on standard error (a Windows release
+  build has no console to show it). `ENODIX_UPDATE_ENDPOINT` is
+  honoured only for an `https://` address or one on this computer; any
+  other value is ignored with a warning, and the release's own update
+  address is asked, so a bad value no longer turns the update check off.
+  `ENODIX_DATA_DIR` is unchanged and now documented as the switch for a
+  portable install or separate profiles [98].
+- A workspace's local and dynamic port forwards (`L`, `D`) now ask before
+  they open, as its remote forwards do: the session's pane names where this
+  computer would listen and what a connection reaches (for a dynamic
+  forward, that it is a SOCKS proxy with no login), and nothing listens
+  until you open it for the session or always. An "always" is kept on this
+  computer, never in the workspace, and covers only that forward exactly as
+  written for that host; a changed or added forward asks again. Forwards
+  that opened without a question before this release each ask once [98].
+- "Always open this forward" and "Always forward to this host" (agent
+  forwarding) now cover the workspace only in the folder they were said
+  in: a copy of the workspace in another folder, with the same id, asks
+  again about each of its forwards (local, dynamic and remote) and about
+  forwarding the agent. Answers kept before this ask once again; the old
+  ones stay in the file [126].
+- An anti-idle text with a control key is never sent, nor asked about, when
+  its letters could make a guarded command: `load`, `^A` and `re` run
+  `reload` on a device that edits its command line as Emacs does, and so do
+  `re`, `^]` and `xload`. Nor is one that makes a guarded command once a
+  console server took its escape out of it (`~breload`). The same goes for a
+  break sequence [136].
+- A platform definition adds at most 1000 commands to the command guard
+  (`guarded_commands`), each of at most 256 bytes. With more it is reported
+  and not used, and the first 1000 stay guarded: a shared workspace could
+  make the app slow with them [136].
+- The TFTP server no longer serves a file by its Windows 8.3 short name
+  (`R1CFG~1.ENO`): a device could fetch an upload not yet whole, or a file
+  whose own name it refuses (a leading blank, a character that shows as
+  nothing), by that other name. A file or folder is now served only by its
+  own name [137].
+- Masked configurations no longer show secrets of platforms that are not built
+  in, in the forms their manuals describe: Cisco ASA (`failover key`, the key
+  of an `aaa-server` host, `logging ftp-server` and more), IOS-XR (SNMP hosts
+  under `snmp-server vrf`, HSRP and VRRP keys), FortiOS (SNMP community names),
+  PAN-OS (SNMPv3 passwords, trap communities), AOS-CX and RouterOS (values such
+  as `auth-key=`, and any secret on a line that the export breaks with `\`).
+  An HSRP key in clear text on NX-OS is masked now too. This was checked
+  against the manuals, not on devices. If you added one of these platforms and
+  use the git store, look for such secrets in what is already committed [160].
+- Masked configurations no longer show secrets of six more platforms that are
+  not built in, in the forms their manuals describe: Check Point Gaia
+  (`auth-pass-phrase`, `authtype simple`), Huawei VRP (routing and SNMPv3
+  keys after `authentication-mode`, SNMP trap hosts), ArubaOS-Switch (`encrypted-key`,
+  `key-value`), VyOS (`md5-key`), Cumulus with NVUE (SNMP communities and keys,
+  also in YAML) and SONiC (`config_db.json`). This was checked against the
+  manuals, not on devices. If you added one of these platforms and use the git
+  store, look for such secrets in what is already committed [160].
+- A YMODEM receive now checks each file name the device gives by the same
+  rule as ZMODEM, the TFTP server and the Files tab, and skips a name that
+  fails it instead of cleaning it up. Skipped are a name with a folder in
+  it, with `:` or one of `<>"|?*` or a control character, that starts with
+  a blank or ends in a dot or a blank, a Windows device name, a name over
+  236 bytes, and a character that shows as nothing or turns the text
+  around (U+202E can make `cfg.exe` read as `exe.gfc`). Each one is listed
+  on the bar in ZMODEM's words, and the rest of the batch still comes.
+  These names used to be saved under a cleaned name: `flash:config.text`
+  as `flash_config.text`, `NUL.txt` as `_NUL.txt`, and a name with
+  folders as its last part. Rename such a file on the device before
+  sending it [421].
+- The command guard asks about a command with a `?` in it. Cisco IOS shows
+  help at a `?` and keeps it out of the line, so a pasted `reload?` and
+  Enter ran `reload` with no question, and so did a snippet, a mapped key
+  or a script job that sent it. A line is now also read with every `?`
+  taken out, on every host, and one that begins with a `?` also without
+  the key that ends the device's list of commands (`?qreload`) [446].
+- An anti-idle text with a character the host's encoding cannot hold is no
+  longer sent, nor asked about: the character reached the device as `?`, so
+  such a text could run a guarded command unseen [446].
+- On Windows, the engine that draws the app's windows (Microsoft's WebView2)
+  is now told not to send Microsoft a report when one of its processes
+  crashes.
+  By default it does, as far as Windows' setting for diagnostic data allows,
+  and such a report can hold text a terminal showed. The reports now stay on
+  your computer; the page about trust says where [447].
+- The Files tab asks before it sends a password you typed to a host whose
+  address changed since, with the question a terminal shows. **Reconnect**
+  sent it to the new address without asking [453].
+- A password you typed in the Files tab is not sent again once the device
+  may have refused it, also when the device then let you in with another
+  answer (a passcode, a new password), or a transfer over SCP was refused:
+  the tab asks for it again. Before, every Reconnect and every SCP transfer
+  sent it again, a failed attempt each time that could lock the account.
+  The interface no longer keeps the password; the core does, until the tab
+  closes or the vault locks [453].
+- On a telnet host with local echo and login answers from the profile, what
+  you type at a password or privilege question of its platform's own (such
+  as `PIN:`) is no longer shown nor written to the session log, also when
+  the device asks it on the line of its prompt or of a refusal, and when you
+  have not approved the platform's definition on this computer. Only
+  questions with the usual words, such as `Password:`, were hidden [456].
+- The command guard asks about a command with a tab inside a word. After an
+  ambiguous start of a word, Cisco IOS leaves the line as it was at a tab,
+  so a pasted `re`, tab, `load` and Enter ran `reload` with no question. A
+  line with tabs is now also read without them, on every host. A pasted table
+  or an indented configuration asks nothing for its tabs, unless the first
+  cells of a row join up into such a command [462].
+- An anti-idle text that runs a guarded command only when it is typed again
+  is never sent, nor asked about: `"load\rre"` left `re` on the line, and
+  the next interval completed `reload`. Keypad Enter counts as an Enter
+  there too [462].
+- An anti-idle text with a key that brings back earlier text (the up and
+  down arrows, `^P`, `^N`, `^R`, `^Y`, `^_`) is never sent, nor asked about,
+  as what it runs cannot be read from it [462].
+- The command guard asks about a command between two control characters. In
+  the text of a key you mapped, `x^Oreload^Oy` ran `reload` with no question
+  outside production, as `^O` runs the line in a shell; in a paste the card
+  did not name it [470].
+- The command guard asks about a command that a tab completes. In a Linux
+  shell a pasted `rebo`, tab and Enter ran `reboot` with no question. A
+  command guarded in full (`reboot`, `poweroff`, `halt`, `systemctl reboot`)
+  now counts from three letters on when a tab ends it. An anti-idle text or a
+  break sequence that does either is never sent [470].
+- A wrong password no longer goes to every host of a job, which could lock
+  an account that all of them share (TACACS+, RADIUS, Active Directory).
+  Until one host has accepted a credential profile's password, one host at a
+  time is sent it. If that host refuses it, the others are not tried and say
+  so, as in "Not tried: r1 refused the password". When the devices have
+  accounts of their own, **Go on anyway** (in the pre-flight, the job's
+  results and the run) logs in to every host, and so does `--go-on-anyway`
+  in `enodix-cli run` and `backup` [488].
+- The same goes for connecting to many hosts at once: **Connect to all
+  hosts** on a folder, **Connect** on a selection, and the tabs of a
+  restored layout. A host you connect to on its own is always tried [488].
+- A schedule no longer sends a refused password again each time it runs.
+  Its hosts show as not tried until you change the credential profile, or
+  run the job yourself and a device accepts the password [488].
+- Masking a configuration no longer hides a word such as `clear`, `md5` or
+  `ENC` and leaves the password after it. It also covers more commands (such
+  as RADIUS `server-key`, NHRP, RIP and PIM authentication, and TerminAttr's
+  `-cvauth=key,`), masks the rest of a line after a secret from the first
+  word it does not know, and reports such a line under **May hold a secret**.
+  The next run commits the hosts whose masked text changed [489].
+- **If you use the git store, look through what it has already committed**,
+  its history too, and change the passwords you find: a later commit does
+  not remove them from the history. These forms could be left readable.
+  Routing: `isis password`, `area-password` and `domain-password` with
+  `clear` or `md5`, `isis authentication key`,
+  `ip rip authentication string`, `ip nhrp authentication`,
+  `hello-authentication`, `authentication mode hmac-sha-256`, OSPFv3 keys
+  after `ipsec spi`, `mpls ldp password`, `ip msdp password`,
+  `tcp-md5-auth`, `glbp` and `vrrp ... authentication` without `text`.
+  Servers: `server-key`, short type 7 keys after `pac key` and
+  `client ... key`, `-cvauth=key,`, `-ingestauth=key,`,
+  `ntp authentication-key` with an algorithm other than `md5`, `sha1` or
+  `sha256` or with Junos's `value`, and a password with `@` or `/` in a URL.
+  SNMP: `snmp-server user` with `sha-256`, `sha-384`, `sha-512` or `sha-2`,
+  and `snmp mib community-map`. Tunnels and links:
+  `authentication local pre-share key 6` and `remote`, `set session-key`,
+  `sap pmk`, `shared-key`, `passphrase`, and the numbered `secret 1 7` of an
+  EOS shared-secret profile. On platforms you added yourself: `clear`,
+  `encrypted`, `ENC`, `psksecret`, `pre-shared-key key`, `ciphertext` and
+  `password=` [489].
+- Each window may now use only those of the app's commands that its own page
+  needs.
+  The window that shows a job run, for example, can no longer log in to a
+  device, type into a session or change a host, even if somebody managed to
+  run a script of their own in it. No window goes to another address or opens
+  a window by itself either [493].
+- A login that an RSA key could sign only with SHA-1, because the device does
+  not say that it accepts SHA-2, now shows a warning in the session and in the
+  **Legacy crypto** marker, with the switch off too. Every such login still
+  works in this release. **A coming release will refuse it** unless Legacy
+  crypto is on for that host or jump host, and always where your organisation's
+  policy forbids outdated algorithms. To be ready, use an Ed25519 or ECDSA
+  login key, or turn on Legacy crypto for the hosts the warning names. Jobs,
+  their kept runs, `enodix-cli run` and `backup`, and the tunnels of scripts
+  name them too [497].
+- The app's Python setup installs a library only if its file is the one the
+  app was tested with: every version it can install is listed with its
+  SHA-256, and anything else under that version, from a changed mirror for
+  example, is refused. Setting up an environment again downloads the ticked
+  libraries again (or takes them from pip's cache), to check them [501].
+- No package is built from source on your computer any more: the app ships a
+  ready-made package of pyeapi, which NAPALM needs and which is published as
+  source only [501].
+- After a switch to another workspace, nothing left open from the one before
+  acts on a host or a credential profile of the same name in the new one.
+  Before, **Connect all** and the closed tabs of a restored layout opened the
+  new workspace's hosts, a login form still open sent the user name and
+  password typed for one device to another, the form for a profile in
+  **Logins** saved over the new workspace's profile, and **Files** in a
+  session window opened the files of the other device. These now close with
+  their workspace and a notice says what closed, **Files** says which
+  workspace to open first, and the app refuses whatever names a host, a
+  profile or a secret of a workspace that is not the open one [518].
+- With **Lock when the computer locks or sleeps** on, the vault is locked
+  also when an unlock is still running as the computer locks. That unlock
+  used to finish afterwards and leave the vault unlocked on a locked
+  computer; it is now refused, and the app asks for the master password
+  again [615].
+- A host whose jump host, proxy or proxy command is set in a `_folder.yaml`
+  but cannot be read (`jump_host: [bastion.yaml]`, or a file with the marks a
+  git merge leaves) is no longer connected to directly, around it. Sessions,
+  reconnects, Files tabs, port forwards, jobs, tunnels, `enodix-cli` and the
+  Python package refuse it until the file is put right, and say which file it
+  is. The serial console still works, and so does a host or a nearer folder
+  with a jump host or proxy of its own [620].
+- A device can no longer open an SSH channel of a kind that only a client may
+  open. Such a channel led nowhere, but it was accepted and used memory
+  [687].
+
+### New
+
+- A credential profile can log in with the key file of a security key (a
+  YubiKey or another FIDO2 key; `ed25519-sk` and `ecdsa-sk`), without an SSH
+  agent. When the device accepts the key, the app asks you to touch it:
+  through the Windows Security window on Windows, through OpenSSH's
+  `ssh-sk-helper` on Linux. Jobs leave such hosts out and say why, as nobody
+  may be there to touch the key; behind a jump host with such a key they run
+  while the app is logged in to it [124].
+- The connection to a jump host is kept once it is logged in and used again by
+  the next session, Files tab, port forward, job or script tunnel through it
+  with the same login, so a jump host that wants a one-time code or a touch of
+  a security key asks for one, not one per tab. This is on by default: a
+  connection stays as long as something uses it and 5 minutes after, which
+  Settings, **Share jump host logins**, changes, down to never. After 12
+  hours the next session logs in again; what is open goes on. The header
+  says when a session goes over a shared connection, and **Close shared
+  connections** ends them all. While one is open, the app reaches the devices
+  behind that jump host without asking for its login again; the trust page says
+  what that means [125].
+- A job's list says which jump hosts are logged in to already and runs the
+  hosts behind them. For a jump host whose login has to be answered or needs a
+  touch, it offers to log in now, and then counts its hosts. A job, in the app
+  or with `enodix-cli`, logs in to a jump host once instead of once for each
+  host [125].
+- Port forwards are added, changed and removed in the host editor (and a
+  folder's details): an inherited one is shown with where it comes from and
+  can be turned off for the host, and what the app refuses (a port out of
+  range, an address the workspace does not allow) is shown under the form.
+  A host can also have forwards of your own, kept on this computer only and
+  never in the workspace: a session opens each without asking while the
+  host is reached as when you added it (its address and port, jump hosts,
+  proxy, credential profile and legacy crypto); otherwise it asks, until
+  you keep it for where the host is now. The forwards list marks them as
+  yours [126].
+- **Port forwards** on an SSH host (its context menu, its details, the
+  command palette) opens the host's port forwards in a tab of their own,
+  with no terminal and no shell on the device. It asks what a terminal
+  asks before a forward opens, lists each forward with its state and how
+  many connections it carries, stops and starts them one by one, and closes
+  every port with the tab. A lost connection says why and is made again
+  only when you ask [126].
+- The card of a connection that failed because the device and enodix have no
+  algorithm in common shows the SSH version the device names. **Copy** on it
+  copies that version and the algorithms offered, for a report. enodix adds
+  neither the name nor the address of the host [130].
+- **Send break** works over SSH and raw TCP to a console server: set the
+  host's new **Break sequence** (`break_sequence`) to what the console
+  server takes for a break, such as `~b`, and the menu and a key mapped to
+  Break type it. As the workspace may be written by others, the app shows
+  the text and asks before it first types it, and never sends one that runs
+  a guarded command, by itself, typed again or together with the host's
+  anti-idle text, in any order; it then says to change that text. A sequence you always send is in the
+  approvals of Settings, and asks again once you take it back. A
+  reconnect takes the sequence the host sets then [136].
+- **Send file…** and **Receive file…** now work through a console server:
+  XMODEM, YMODEM and ZMODEM run over telnet, raw TCP and SSH sessions, not
+  only on a serial line (SSH had ZMODEM alone). Over telnet the session asks
+  for the BINARY option while the transfer runs, so every byte passes
+  unchanged, and says so when the console server refuses it [136].
+- XMODEM and YMODEM receives are bounded as ZMODEM's are: 1 GiB in all and
+  16 MiB kept free on the disk. YMODEM asks before it takes more, or more
+  than 100 files; XMODEM, which says no size, stops [136].
+- A temporary FTP server, beside the TFTP and SFTP servers, for old devices
+  that copy a file only over FTP (`copy ftp: flash:`): **FTP server** in the
+  palette starts it for one folder, on one address, for a limited time (30
+  minutes unless set), answering only the devices of open sessions unless
+  told otherwise. FTP is not encrypted, and the panel says so. Each start
+  makes its own user name and password, never stored; there is no anonymous
+  login. Passive transfers use TCP ports 28021 to 28036, which a firewall
+  must allow beside the server's own; a data connection only ever goes to
+  or comes from the device's own address. It is read only unless new files
+  are allowed (never replacing one), never changes a file in ASCII mode and
+  warns when a device uses it, and shows in the status line with **Stop**
+  while it listens. No workspace, job or script can start it [137].
+- A temporary SFTP server, beside the TFTP server, for devices that copy a
+  file over SFTP (`copy sftp: flash:`): **SFTP server** in the palette starts
+  it for one folder, on one address, for a limited time (30 minutes unless
+  set), answering only the devices of open sessions unless told otherwise.
+  Each start makes its own user name, password and host keys, shown in the
+  panel and never stored; it serves SFTP only (no shell, command, `scp` or
+  forwarding), read only unless new files are allowed (never replacing,
+  renaming or removing one), and shows in the status line with **Stop**
+  while it listens. No workspace, job or script can start it [137].
+- Session logs can also go elsewhere: **Copy logs to** (Settings, Session
+  logs) copies each finished log and the record of hashes to a folder, for
+  example on a file server, and catches up when it was away. **Syslog
+  server** sends each line as it is written, over TLS, TCP or UDP (RFC 5424).
+  `enodix-cli logs check --copy` checks such a folder. A target that does not
+  answer never holds a session up, and a log that cannot be copied no other
+  one; Settings and Today say so. Both are off until you set them, on this
+  computer: a workspace cannot [154].
+- The app keeps a record of the session logs beside them: a chain of
+  SHA-256 hashes, one file per day in the log folder's `integrity` folder.
+  **Check the logs** (Settings, Session logs) and `enodix-cli logs check`
+  compare the logs with it and name each one that is missing, changed or
+  added. The record is not signed, so it does not find a change by someone
+  who rewrote it too: keep the hash the check prints somewhere else and give
+  it to a later check with `--expect`, which also names each older log that
+  the record says was moved, finished or deleted since [154].
+- A Python script run as a job can drive a session you have open, once you
+  let it: `enodix.session("r1")` asks you with a card naming the job and
+  the open sessions, and gets only those you tick, for that run. What it
+  types goes through the same checks as a paste (the command guard, the
+  production question showing the lines, your paste settings), a line
+  with a control character is refused, and the multi-send group never gets
+  it. `send`, `read` and `expect` (with a timeout) work on what the session
+  shows. A card lists what scripts hold, each with Take back; typing in
+  the session takes it back too, and the grant ends with the script. Each
+  grant and each text sent is in the session log and the activity record
+  [161].
+- Drag a file, several ticked files or a folder from the Files tab to the
+  desktop or a folder's window, and it is downloaded there, with the same
+  progress, Cancel and checks as Download. It works on Windows, and on Linux
+  with the file managers of Xfce, Cinnamon, MATE and KDE; GNOME's gives other
+  programs no way to do it [167].
+- Releases now come for ARM64 too: an installer and a portable zip for
+  Windows on ARM, and a .deb, an .rpm and an AppImage for Linux on ARM64.
+  Installed copies on Windows on ARM update themselves like the x64 ones
+  [172].
+- Each release now carries CycloneDX bills of materials (the Rust crates of
+  the app and of `enodix-cli` for each platform, and the npm packages of the
+  interface), and GitHub attests where every release file was built: check a
+  download with `gh attestation verify` (the install guide's "Verify a
+  download") [175].
+- On Windows, installed copies from this version on also trust a spare update
+  key: if the release key is ever lost, they can still update themselves [175].
+- On Windows, the settings of the policy can come from Group Policy too, from
+  the registry key `HKEY_LOCAL_MACHINE\SOFTWARE\Policies\enodix`.
+  `enodix-cli policy template <folder>` writes the template (ADMX and ADML) for
+  the Group Policy editor. With a policy file as well, the rules of both hold
+  [176].
+- An administrator can decide some settings for everybody who uses a computer,
+  with one small file that only an administrator can write:
+  `C:\Program Files\enodix policy\policy.yaml` on Windows,
+  `/etc/enodix/policy.yaml` on Linux. `legacy_crypto: forbidden` keeps every
+  SSH connection to modern algorithms, whatever a workspace says, and closes
+  the tab with the system's ssh. `update_check: forbidden` stops the app from
+  looking for and installing newer versions; `required` makes it look at each
+  start. The window locks what the policy decides and lists it in Settings
+  under **Set by your organisation**. A mistake in the file closes nothing
+  else, and a notice stays until it is put right. The policy guides the
+  installed program; it does not stop a user who runs another one. Without a
+  file nothing changes [176].
+- `enodix-cli policy` shows the policy of the computer (`--json` for
+  inventory tools), and `enodix-cli policy check <file>` checks a file before
+  you roll it out [176].
+- An administrator can require session logs for everybody who uses a computer,
+  with `session_logs: required` in the policy. Every session to a device is
+  then logged, whatever a workspace says. One whose log cannot be written does
+  not start, and a job that cannot be recorded beside the logs sends
+  nothing [176].
+- `log_folder` and `log_syslog` in the policy say where session logs go: a
+  folder, in which each user has one of their own, and a syslog server that
+  gets them as they are written. Settings show both, locked [176].
+- An administrator can require the vault for saved logins, with
+  `vault: required` in the policy. Logins already in Credential Manager or the
+  keyring are then listed but not used until the user turns the vault on, which
+  moves them in; it cannot be turned off again. Scheduled runs cannot use the
+  vault, so they do not run under this rule [176].
+- `vault_lock_minutes` in the policy is the most minutes without input before
+  the vault locks: a user can choose fewer. `vault_lock_with_computer: required`
+  locks it whenever the computer locks or sleeps [176].
+- An administrator can close ways around the network's own rules with the
+  policy: `agent_forwarding: forbidden`, `port_forwards: forbidden` (local,
+  dynamic and remote), `script_tunnels: forbidden` (scripts to devices behind a
+  jump host or a proxy), `temporary_servers: forbidden` (TFTP, SFTP and FTP) and
+  `shared_jump_logins: forbidden`. `shared_jump_login_minutes` instead limits how
+  long one login to a jump host serves new sessions. What is open goes on, but
+  gets no new connections and no agent, and a running server stops [176].
+- An administrator can say with the policy what a workspace may start and where
+  one is opened from: `script_jobs: forbidden` (jobs that run a Python script of
+  the workspace), `proxy_commands: forbidden`, and `workspace_folders`, a list of
+  the only folders workspaces are opened from [176].
+- A credential profile can take its password, key passphrase or enable secret
+  from your team's secret manager (1Password, Bitwarden, HashiCorp Vault or
+  `pass`) when a login needs it. The profile keeps only where the secret is;
+  the app runs the manager's own command line client, once for all the hosts
+  of a job, says who is being asked, and holds the secret in memory for 30
+  seconds, or until the job ends. `enodix-cli` reads such a login too, through
+  the running app or by itself. Settings, **Secret managers** shows the
+  program run for each. An earlier version of the app cannot read such a
+  profile and, with the vault on, cannot open a vault that holds one. It has
+  been tested with a stand-in program, not yet with the managers' real
+  clients [177].
+- A session's tab can be dragged out of its window: onto another window, where
+  it takes the place it is dropped at, or outside every window, where it gets
+  a window of its own. The session stays connected, with its scrollback and
+  its place in the multi-send group, and Escape calls the drag off. On Linux
+  with Wayland the other window cannot show where the tab would go before you
+  let go, and the desktop chooses where a new window opens [209].
+- A local shell of your own: any program, with its arguments, added in
+  Settings under **Local shell** and listed beside the computer's shells
+  there, in quick connect and in the palette. It is kept on this computer only,
+  never in a workspace, and a program that does not exist or is no program is
+  refused with the reason [210].
+- Git Bash is listed among the local shells by itself when Git for Windows is
+  installed, and the palette has an entry for each local shell [210].
+- Settings list every approval kept on this computer, for every
+  workspace: platform definitions, backups on login, proxy commands,
+  forwarded agents, port forwards, anti-idle texts, CA files, log folders
+  and retentions that delete. Each says what it covers and when you gave it
+  (one given in an earlier version says that its date is not recorded), and
+  can be taken back, alone or all at once. The question comes back at the
+  next connection, job or backup; a session already open keeps its forwards,
+  forwarded agent, proxy command, anti-idle text and log folder until it
+  ends [211].
+- Session windows come back after a restart. The layout offered at the next
+  start, and a layout you save by name, now keep each window made with "Open
+  in new window": its tabs and panes, their sizes, and where the window was on
+  the screen. They open again with every tab closed, and nothing connects by
+  itself: "Connect all" in a window leaves production hosts to their own
+  buttons, as in the main window. A window that was on a screen you no longer
+  have opens on one that you do [233].
+- The Jobs view and a run's tab name the schedule of a run that
+  `enodix-cli --scheduled` made, and show a scheduled run that ran nothing
+  as not run, with why [329].
+- `enodix-cli run` and `backup` take `--scheduled <name>` for a run a
+  scheduler starts. It needs `--expect-digest`, never asks anyone (the
+  logins come from the keychain only, never from the running app or the
+  vault), and the kept run names its schedule. When the logins are in the
+  vault, or the plan is not the one reviewed, nothing runs: the app's runs
+  list it as a run that did not run, saying why, and the exit status is 5.
+  This adds exit status 5 to the command line's contract; the Python
+  package names it `EXIT_NOT_RUN` [329].
+- Schedules: a saved job or a config backup can run by itself, every day
+  or on some days at a time, or every few hours. Set one in the Jobs view
+  after seeing its plan; each run runs only that plan, and once the job
+  or its hosts change it runs nothing and asks for a new review. The app
+  registers it with Task Scheduler on Windows (as you, while you are
+  logged on, with no window) or as a systemd user timer on Linux, lists
+  when it is next due and how its last run went, removes it with its
+  saved job, and checks the registered tasks when it starts. Schedules
+  are kept on this computer, never in the workspace, and each runs the
+  folder it was set in: another copy of the workspace lists it without
+  changing it. Uninstalling on Windows removes your tasks (an upgrade
+  keeps them); on Linux, run
+  `enodix-cli unregister-schedules --yes` before removing the package.
+  The portable copy, the AppImage and macOS cannot set schedules [329].
+- What is sent to devices outside a session's log is now in the record of
+  hashes beside the session logs: the start of a job, each host's result, its
+  end, a snippet's steps, confirmed pastes, scripts in sessions, and approvals
+  given or taken back. It is one line each, with who did it, and without
+  output or secrets. **Check the logs** and `enodix-cli logs check` name a
+  kept job run that was changed or is missing. The syslog server and the copy
+  of the logs get these lines too, from the app and from `enodix-cli run` and
+  `backup` [495].
+- A job run that was deleted, by hand or by its age, is a line in that record,
+  so the check lists it and does not miss it [495].
+- Pre-flight of a script job and of **Fill in from devices** names the hosts
+  that have Legacy crypto on: the Python libraries cannot reach a device that
+  has only SHA-1 key exchanges or `ssh-rsa` host keys. The guides say what to use instead [496].
+- Where your organisation's policy forbids outdated algorithms, the Nornir
+  inventory and **Fill in from devices** have Paramiko, Netmiko and the NAPALM
+  drivers that go through Netmiko leave them out as well. Scripts that connect in
+  another way can use `enodix.disabled_algorithms()` [496].
+- The first time you save a password in a credential profile, the app asks
+  where your logins should be kept: in this computer's keychain, with nothing
+  to type at the start, or in the vault, one encrypted file behind a master
+  password. It asks once, not at all if you have profiles already, and
+  Settings can change it later [509].
+- Job runs can be deleted by age: **Delete job runs after** in Settings,
+  under **Job runs**. It is off as it starts and asks before it deletes runs
+  at once. The newest run of each saved job and of each schedule stays [510].
+- A guide page, "Coming from another client", lists the main things
+  SecureCRT, MobaXterm, PuTTY and Termius have that enodix does not, and what
+  to do instead. The roadmap now says that remote desktops (RDP, VNC), a built-in
+  X server and a FIPS mode are not planned [511].
+- The command guard also asks before `switchport trunk allowed vlan` with a
+  number or `none` on IOS, NX-OS and EOS, also when shortened
+  (`sw tr al vl 10`): without `add` it replaces the whole list, and every
+  other VLAN stops. The question says so. With `add`, `remove`, `except` or
+  `all` nothing is asked. A job that sends such a line now needs your yes to
+  it before it starts; a schedule and `enodix-cli run` leave the host out
+  unless guarded lines are allowed [541].
+- A job run names the saved job it was started from, in the list of past runs
+  and in its tab [602].
+- The record of hashes beside the session logs now also tells of the config
+  backup made as you log in, of what the Files tab changed on a device (files
+  sent, saved in the editor or deleted, folders made, names and permissions),
+  and of a yes for one session to forward the SSH agent or open a port forward.
+  A file sent has its SHA-256 there; what was typed in the editor has none
+  [616].
+- **Check the logs** and `enodix-cli logs check` now also compare the versions in
+  the config history with the record beside the logs, and name one that was
+  changed or deleted on disk by anything but the app. Versions kept from now on
+  are covered; what a host's retention settings delete, and what moves with a
+  host that is renamed, is recorded and nothing wrong [617].
+- A key in a host file or a `_folder.yaml` that is nearly one the app knows,
+  such as `enviroment`, is listed among the workspace's problems with the key
+  it looks like. It was ignored without a word. The file loads as before
+  [620].
+- `enodix-cli inventory` gives each host a `way_error`: why nothing should
+  connect to its address [620].
+- Python scripts reach devices that need Legacy crypto. The Python libraries no
+  longer have the outdated algorithms, so for the hosts with Legacy crypto on
+  enodix logs in to the device itself, with the saved login and the host key you
+  trusted, and passes the session on to Netmiko, scrapli or NAPALM. Scripts that
+  use the enodix inventory for Nornir with Netmiko, scrapli or NAPALM need no
+  change (one that connects to such a host behind a jump host with another library
+  sets `legacy_login: False`), and **Fill in from devices**
+  does it for Cisco IOS, NX-OS over SSH and Arista EOS. Other scripts ask with
+  `enodix.tunnels(..., legacy_login=True)`, or `enodix-cli tunnel --legacy-login`
+  [667].
+- **Neighbours**: ask your devices over LLDP and CDP what is connected to which
+  port, and add the devices the workspace lacks as hosts. You start the search
+  with **Find neighbours…** on a folder or host, and you choose what is added,
+  where and under which name. A device that may be in the workspace already is
+  shown as uncertain and not offered. The list can renew itself every few hours
+  or days; that is off unless you turn it on in Settings, and it never
+  changes the workspace [684].
+- Ping, traceroute, a subnet calculator and a MAC vendor lookup, in a tab beside
+  your terminals. Right-click a host for **Ping** and **Traceroute**, or press
+  Ctrl+K for all four. They take IPv4 and IPv6 and need no administrator rights.
+  Ping and traceroute go from your own computer: for a host behind a jump host
+  or a proxy the tab says that the result means little, and sends nothing until
+  you ask again. The MAC vendor list ships inside the app with its date, so
+  nothing is looked up online. See the Network tools guide [685].
+- A file send or a file fetch can be saved as a job, run again with one click,
+  put on a schedule and run with `enodix-cli run`. Such a job names files on
+  your computer, and the workspace may come from somebody else, so the app
+  shows what it would do and asks before it runs one here for the first time,
+  and again when the job changes. Your yes is listed in Settings under
+  Approvals [686].
+- Before a job sends a file, the app asks every device how much room it has,
+  and nothing is sent until all have answered. When the file does not fit on a
+  device, or a device does not say, you decide what to do. Where SFTP does not
+  say it, the app runs `dir` on Cisco IOS and NX-OS; a platform definition can
+  name another command with `free_space_command` [686].
+- X11 forwarding: the windows of graphical programs on a Linux or Unix server
+  can open on your own screen. It is off unless a host or folder turns it on
+  (`x11_forwarding: limited` or `full`), asks on your computer before the
+  login, and shows a marker with **Stop** while it is on. `limited` keeps the
+  server out of your other windows, though it can still read what you copy;
+  `full` has no limits and asks in every tab. It needs an X server on your
+  computer, such as VcXsrv on Windows. An administrator's policy can forbid it, or
+  `full` alone [687].
+- The Files tab lists the files of Cisco IOS and IOS-XE devices, which have no
+  SFTP: **List files** runs `dir` on the device when you ask, shows names,
+  sizes, dates and free space, and fetches a file from its row. It changes
+  nothing on the device, and shows the device's own text when it cannot read
+  an answer with certainty [689].
+- **Ctrl+K** now has every action of the session in front, the jobs of the
+  selected hosts by name, and each theme. It opens with the hosts you
+  connected to last [705].
+- A right-click in the terminal opens a short menu: **Copy**, **Paste**,
+  **Select all** and **Search**. Right-click paste, if you turned it on, stays
+  as it was [705].
+- **Ctrl+K** takes an address that is none of your hosts' and opens Quick
+  connect with it; its hosts show their environment [705].
+- The CSV import says when a new row has the address of a host you already have
+  under another name [705].
+- **Find a setting** in Settings, which leaves only what has the words you
+  type, and an entry in the palette for each section [705].
+- **Interface size** makes the whole window larger or smaller [705].
+- The Jobs view starts jobs: **New job**, on the folder chosen beside it [705].
+- Themes that colour the whole window, terminals included: Graphite, Dusk,
+  Ember, High contrast, Nord, Gruvbox Dark, Dracula and Solarized Dark when
+  the app is dark, Daylight, Fog and Solarized Light when it is light.
+  Settings say which one is shown when. The app's own dark and light
+  colours are now Graphite and Daylight; a terminal colour scheme you chose
+  stays as it was [705].
+- **Line height** in Settings puts more room between a terminal's lines,
+  and **Cursor** turns its blinking off [705].
+- **Configuration checks**: write rules for what your devices' configurations
+  must have and must not have, per platform, and enodix checks the latest
+  backup of each host against them. A finding opens the backup at its line, a
+  host can be an exception with a reason, and the results can be saved as CSV.
+  A finished backup says which hosts started to fail. Nothing connects to a
+  device. The rules are yours, in `_checks.yaml` in the workspace; a few
+  examples help to start. `enodix-cli check` does the same without the
+  window [710].
+- **Results as a table**: after a snippet ran on many devices, **Show as table**
+  puts their answers to a show command in one table, to sort, filter and save as
+  CSV. It works for past runs too, and nothing more is sent to a device. A device
+  that no template fits is named under the table, with the reason. enodix
+  ships the templates of ntc-templates for about 990 commands; your own TextFSM
+  templates go in `_templates` in the workspace and come first [712].
+
+### Changed
+
+- Platform definitions and a host's platform setting say which built-in
+  platform has not been verified on a real device: NX-OS [86].
+- The host a local forward (`L`) reaches must be written with letters,
+  digits, `.`, `-` and `_`, as a remote forward's already was: a name with
+  another character is a problem of the file [126].
+- A forward in a host's or folder's file that cannot be used is left out
+  alone and named among the workspace's problems; the file's other
+  settings (a folder's jump host, credential profile, proxy) still count.
+  Before, the whole file's settings were dropped, or the host not loaded
+  [126].
+- A device whose Diffie-Hellman group exchange sends too small a group is
+  reached when it also offers a fixed group the session takes: the session
+  still refuses the small group, and connects once more without the group
+  exchange. That is `diffie-hellman-group14-sha256` or stronger, or
+  `diffie-hellman-group14-sha1` with **Legacy crypto** on. With the switch
+  off, the message now says so when turning it on would help this way. No
+  login is tried on the first connection [130].
+- Closing the app finishes the logs of the sessions still open (what waited
+  to be written, and the lines saying when and why they ended), waiting at
+  most 3 seconds. Before, they could stop in the middle [154].
+- The trust page says plainly that session logs, job results and config
+  backups are not encrypted by the app, and that this is left to BitLocker
+  or LUKS [154].
+- The Python environment the app sets up pins `cryptography` 51.0.1
+  (was 50.0.2), the first version since 46 with wheels for Windows on ARM,
+  so the setup works there too, with Python 3.12 or newer (PyYAML has no
+  builds for older ones there): from an older Windows ARM64 Python the setup
+  now says what it needs before it installs anything, instead of failing in
+  pip [172] [501].
+- An "always" answered in a tab is looked up again each time that tab
+  reconnects, so taking it back counts there too [211].
+- So are a suggested log folder and the login questions of a workspace's
+  platform definition, also in a duplicated tab and in one whose workspace
+  is no longer open. Whether old logs may be deleted is looked up before each
+  deletion, a definition's checksum command before each upload's check, and
+  its login questions before each answer, also on a console that was silent
+  until then. If the approvals cannot be read at that moment, or as the tab
+  opened or reconnected, the session waits about 3 seconds for them, then
+  says why it did not answer [211].
+- When another copy of the app hangs while it saves an approval, this one
+  waits a few seconds, not 30, before it says that the approval could not be
+  saved [211].
+- Taken back while a job runs, the approval of a platform definition is gone
+  for every host still waiting: for its place, for a serial port or for a
+  secret manager. No command and no file goes to such a host [211].
+- Saving a platform definition in the app approves it on this computer as
+  you saved it, when it is new, or when the version you opened and the one it
+  replaces are the built-in one or were already approved here, so your own
+  definitions no longer ask at the next job. An edit to a definition someone else wrote and
+  you have not approved is saved without approving it, and pre-flight asks
+  as before. The tab says which after each save [212].
+- The Nornir import with **Keep groups as folders** reads a group named by
+  its path below its parent group (`Madrid/Lab` whose parent is `Madrid`)
+  as the folder `Lab` in `Madrid`, so the groups the Python package gives
+  a workspace's folders come back as those folders. Any other group name
+  with a `/` is still refused as a folder. When two groups make one folder
+  (`Lab` and `lab`, or `Lab` and `Madrid/Lab` both below `Madrid`), the
+  import's report now names the second group [255].
+- A scheduled run (`enodix-cli run` or `backup` with `--scheduled`) that
+  cannot be planned or started is now kept with the app's runs as a run
+  that did not run, saying why, and exits with 5: a saved job whose folder,
+  snippet or filter is gone, a limit naming a folder, filter or host that is
+  gone, no host that can run (the reason lists the hosts left out), a
+  variable with no value, or a saved job that now runs a Python script.
+  A saved job that is gone itself, or a run that cannot be written, is
+  still exit 1 with nothing kept [329].
+- The name `--scheduled` takes loses the blanks at its ends, and a name of
+  only blanks is refused (exit 2): the rule the app's schedules follow
+  [329].
+- The command guard asks about shorter forms of each platform's
+  destructive commands. For EOS, FRR, Junos and SR Linux these are the
+  forms the lab's devices accept (cEOS 4.36.0.1F, FRR 10.2.1, cJunos
+  Evolved 25.4R1.13, SR Linux 24.10.1); for IOS and NX-OS they follow each
+  vendor's documentation of abbreviations. On IOS `er st` and `erase` with
+  anything after it, `fo flash:` and `fa`; on Junos `req sy r`, `req sy h`,
+  `req sy po`, `l f` and `res ro`; on EOS `z c`, `conf r`, `cle bg *` and
+  `no router bg`, and `zerotouch disable` (it reloads the switch); on FRR
+  `c ip b *`, `cl b *` and `no router bg`; on NX-OS `format`. On a host
+  with no platform, `format` still counts from `form`, so a shell's `for`
+  loop is not asked about [354].
+- **Config git store** can be a folder inside another git repository, which
+  was refused before. Settings say what follows (every backup commits into
+  that repository, and the configurations go wherever it is pushed) and asks
+  once before the first commit. A schedule or `enodix-cli` refuses such a
+  folder until you allowed it in the app. Nothing is committed while that
+  repository is in the middle of a merge or a rebase, or on no branch [358].
+- A **Config git store** that is a submodule asks once too, also one you use
+  already, and needs a branch checked out in it. Until then nothing is
+  committed there and each run says why [358].
+- `enodix-cli netbox apply` without `--rename` lists the hosts whose device
+  has another name in NetBox or Nautobot now: each on standard error as
+  `r1 would be renamed r1-new (run with --rename)`, counted in the summary,
+  and in its JSON as `would_rename`. The preview says the same in those
+  words. Renames are still followed only with `--update --rename` [360].
+- A session that reconnects by itself, with its login in a secret manager,
+  asks the manager only once the device answers. Before, each try could show
+  you a prompt while the device was still down, and one that nobody answered
+  ended the tries. A first connection, a reconnect by hand and jobs ask as
+  before. When a jump host's own login is in the manager, that one is still
+  asked for while the device behind it is down [468].
+- A job on a console (telnet, serial or raw TCP) whose login is refused says
+  "the device refused the login" instead of "no prompt after logging in"
+  [488].
+- A job sends a password in the way the device took it before (the password
+  method or keyboard-interactive), so a wrong one counts once per device
+  and not twice. The app remembers the way for each device, never the
+  password [488].
+- `enodix-cli run` and `backup` exit with 1 when hosts were not tried, and
+  their JSON has the new host state `notTried` with its `reason` [488].
+- A workspace file larger than 4 MB is not read. It is named in the list of
+  problems and the rest of the workspace opens; before, the app read it whole,
+  however large it was [502].
+- The trust page now says that a config backup into a git repository runs that
+  repository's hooks as you, in a scheduled backup too, and advises a
+  repository that only you can write to [503].
+- `enodix-cli run` and `backup`: the plan's digest now also covers how many
+  hosts run at once (a saved job's `parallel`), the terminal type, the
+  platform's prompt and privilege question, the pause between a snippet's
+  steps, and the secret patterns and guarded commands a workspace adds to a
+  platform. Before, a job reviewed for one host at a time could be changed to
+  50 and still run on its old digest. **Every digest taken before no longer
+  matches**: run the same command with `--plan` and give the new digest to
+  each scheduled run [504].
+- `--plan` says how many hosts run at a time (`parallel` with `--json`), and
+  so does the review of a schedule in the app [504].
+- Closing a serial session during a file transfer no longer types into the
+  device what you typed while the file was moving. SSH, telnet and raw TCP
+  sessions already did not [508].
+- On a serial or SSH session, the bar of a file transfer shows as soon as you
+  start it, also while what you typed before is still being sent [508].
+- A config backup that keeps a version with less than half the lines of the
+  one before says so in the job, in the run and in `enodix-cli` [512].
+- A workspace that changes the built-in `ios`, `eos`, `frr` or `nxos`
+  definition is asked to approve it once more, because these definitions
+  gained patterns: until you do, a job with one of its hosts does not start,
+  a scheduled one included, and backup on login asks again. A scheduled snippet
+  on `ios`, `eos` or `nxos` hosts asks to have its new digest reviewed too
+  [512].
+- Deleted hosts and folders go to the system's recycle bin where there is one
+  (the trash on Linux) [516].
+- A copy of the app started with a data folder of its own (`ENODIX_DATA_DIR`: a
+  portable copy, a separate profile) now has saved logins of its own in the
+  keychain. The first start with a data folder used before, on each computer,
+  copies the logins of the workspaces used there; the installed app keeps its
+  own. From then on a login changed or removed in one is not changed or removed
+  in the other, and a new data folder starts with none. The install guide says
+  what copies on one computer share [519].
+- `enodix-cli clear-keychain`, and uninstalling with your data deleted, leave
+  the logins of such copies. Run with `ENODIX_DATA_DIR` set to a data folder it
+  removes that folder's own, and only those; for a folder that has none, or was
+  moved or copied and not started with since, it now removes nothing and fails,
+  where it removed the installed app's before [519].
+- **Config git store** in **Settings** now counts for the open workspace
+  only, and a repository takes one workspace. Before, two workspaces with a
+  host of the same name overwrote each other's file in the one repository.
+  **If you use the git store with several workspaces, choose a repository for
+  each after the update.** Until then the first to be backed up keeps the one
+  you named and the others are not committed, even where no names clash. Their
+  backups are kept, and the run's tab gives the reason, for a scheduled run
+  too [531].
+- In a guarded command of your own, `<number>` now stands only for a word that
+  begins with a digit, such as `10` or `10,20-30`. Until now it stood for any
+  word, as every other name in angle brackets still does [541].
+- The README says that enodix is built with AI assistance [544].
+- An SSH connection whose device answers nothing is given up after 3 minutes,
+  instead of 45 seconds with the default timeout: IOS-XE answers no keepalive
+  while a slow command such as `show tech-support` runs, and its session, or
+  the script behind it, was cut. The setting **Keepalives that may go
+  unanswered** still decides where it is set [667].
+- A snippet with steps answers a pager (`--More--`) with a space, in a terminal
+  and in a job, instead of waiting until the step's time runs out. A space is
+  sent only for a line that is the pager alone, never at the device's prompt
+  [686].
+- A file job, also one that runs with nobody watching, sends nothing to a
+  device that says the file does not fit [686].
+- The views **Config backups** and **Credentials** are now called
+  **Backups** and **Logins**, as the rail says [705].
+- In a job and in every import, **Back**, **Next** and **Cancel** stand
+  together at the end. The highlight rules and the platform definitions close
+  with their tab, like every other view [705].
+- The Files tab is calmer: a file's own buttons are quiet words until the
+  pointer or the keyboard is on them, and **Upload** and **Download** keep
+  their names in a narrower pane [705].
+- Every narrow pane folds its buttons into its **…** menu, not only the one at
+  the window's top right [705].
+- With several panes open, a production pane has a red frame round all of it,
+  tab included, while it has the keys. A production pane alone has it while a
+  paste or snippet asks, or always with **Red frame** in Settings. Before,
+  the red border was always on, and on the terminal only [705].
+- The pane that has the keys has a bar over its tab, the status line says
+  where typing goes, and a session's state is told by shape too: a filled
+  circle, a ring or a cross [705].
+- The host list and the tabs show each host's environment as a line at their
+  left edge: solid for production, dashed for staging, dotted for lab. The
+  word stands where the line starts, not on every row, and a host's name
+  keeps its room: a long one no longer gives way to its address [705].
+- Every menu works the same way: letters jump to an entry, an entry that
+  cannot be used says why, and Escape gives the keys back to where they
+  were [705].
+- A host's config history opens on what the newest version changed, at the
+  first change; **Full text** shows the whole configuration [705].
+- The terminal's search starts at the prompt and goes up: **Enter** for the
+  match before, **Shift+Enter** for the one after [705].
+- The question about a host key names the host of your workspace it is about,
+  a jump host on the way too [705].
+- A job's tab names the snippet and shows the lines each host gets before you
+  press Next; its time limits and error rule are folded away. A host that will
+  be refused says so in the list [705].
+- A closed session has a **Reconnect** button beside "Press Enter to
+  reconnect", and its environment's line turns grey [705].
+- Of several panes, the one with the keys has a frame round it in every
+  environment, in production's red only for production [705].
+- Dates in jobs, runs, files and backups are all written the same way, as
+  2026-12-27 05:55:04 [705].
+- A session's header reads as a prompt: environment, the sign of the host's
+  role, name, address and what it goes through. What passes (Login answered,
+  Backed up) leaves after a few seconds and stays in the name's tooltip [705].
+- **Files**, **Snippets** and the terminal's search are buttons in the header,
+  one click each; a narrow pane keeps them in its menu [705].
+- New typefaces, bundled: Atkinson Hyperlegible Next for the window, made to
+  tell similar letters apart, and Cascadia Mono for terminals on every system.
+  Nothing in the window is smaller than 12 pixels any more [705].
+- Preferences are now called **Settings**: one page in sections with their
+  names beside it, instead of one long list. **Security** is now **Vault and
+  secret managers** [705].
+- Themes are chosen from cards that show their colours [705].
+- Shorter menus. A host has one menu, the same in the list and in its
+  details, with what is used daily first and the other jobs under **More
+  jobs**; its details no longer have three. A folder's details have four
+  controls instead of eighteen icons [705].
+- The workspace's name opens a menu with its settings, the platform
+  definitions, the highlight rules and the other workspaces. **Add** says what
+  it does, with the imports together under **Import** [705].
+- Saved filters are words under the search field; the applied one has **Run
+  snippet…** and **Back up** by name [705].
+- A session's menu is in three groups: Terminal, Send and Session [705].
+- The names of the views stand under their icons at the left edge; **Left
+  rail** in Settings turns them off [705].
+- Settings this version does not know, which a newer one wrote, stay in the
+  preferences file when this one saves its own [705].
+
+### Fixed
+
+- A forward in a host's or folder's file that cannot be used, left out as a
+  problem, still turns off a forward of its name set in a folder above,
+  rather than letting that one open in its place; and saving the other
+  forwards in the editor no longer deletes it from the file [126].
+- A terminal that reconnects with a password you typed asks before it sends
+  it to a changed address also when the host was renamed or moved in the
+  app since: it was sent there without asking [126].
+- The question about a changed address goes through for a password you typed
+  on a host that has a credential profile too: **Send it there** was refused
+  every time. The yes keeps only what the question showed [126].
+- A file transfer cut short by a lost connection or an unplugged serial
+  adapter now says that, instead of "cancelled" [136].
+- A file transfer started right at a device's login question on a serial
+  session no longer has the username typed into the console after it
+  [136].
+- Closing an SSH session during a file transfer now tells the device to
+  stop, as telnet and serial sessions do [136].
+- On a host with no platform, snippet steps and a paste that waits for the
+  prompt no longer take a copy's progress for the prompt: a line that pauses
+  at a figure such as `Copying... 50%` or at a bar of `#` is waited out, and
+  the next line goes once the device's prompt is back [162].
+- The Python setup names the oldest Python it takes on this computer, while
+  it looks for one and when it finds none: 3.12 in the app for Windows on
+  ARM, where it said 3.10 [172].
+- Two windows or programs saving an approval at the same moment no longer
+  lose one of them, and what a newer version of the app wrote in the
+  approval files is kept [211].
+- The paste question keeps what made it ask in view, however long the
+  paste: above the text it names the first lines that hold control or
+  invisible characters, each with its characters (`Line 390: ^[ (U+001B)`),
+  and how many more lines do; it names every guarded command above their
+  list; and only the text scrolls, never the line count, the warnings or
+  the buttons [255].
+- A scheduled run whose keychain is there but cannot read the logins (a
+  keychain locked because nobody is logged in) now says so, naming the
+  hosts and the keychain's error, instead of only asking for the plan to
+  be reviewed again; once the logins can be read, the plan may still need
+  reviewing if the job was changed too [329].
+- When Microsoft Edge WebView2 is missing or broken, the app's error window
+  names it, says what Windows reported and where to get it [447].
+- Two windows with a Files tab on the same device with SCP only: transfers
+  left waiting when a connection failed go on over the other window's tab
+  once one of the two closes. They waited until another file was added
+  [453].
+- A platform's own login question with a letter outside ASCII, such as
+  `Contraseña:`, is answered from the profile on a telnet or serial host
+  whose encoding is not UTF-8 too, and what you type at it under local echo
+  is hidden [456].
+- Renaming or moving a host, or a folder above it, no longer strands its file
+  transfers. Those waiting stayed under the old name and never started after
+  a reconnect, one that had stopped could not be resumed, and a Files tab in
+  a session window stayed on the old name. Every Files tab and transfer of
+  the host now follows it [463].
+- A host given the name of one you deleted no longer takes over the transfers
+  still waiting in the deleted host's Files tab: that tab closes, in
+  whichever window it is, and they are cancelled. Text edited in it and not
+  saved is lost without a question [463].
+- A session window that closed because you switched workspace with only Files
+  tabs in it is no longer offered in the session menu as a window to open a
+  session in, where choosing it failed [463].
+- On Windows, turning the vault on no longer fails with "1 profile and 0
+  secrets are still there after being removed" when another program looks
+  into Credential Manager at the same moment. Windows can then undo a
+  removal: enodix now looks again a moment later and removes again, for a
+  few seconds, and still says so when an entry really stays. Starting over
+  after a forgotten master password and `enodix-cli clear-keychain --yes`,
+  which the uninstaller runs, make the same check [464].
+- `enodix-cli clear-keychain --yes` fails when logins are still there after
+  it ran, which it did not look at before. It goes on to the names enodix
+  had in earlier versions, and says for each name how many are left [464].
+- Turning the vault on or off deletes the vault file only once a later look
+  finds every login in the keychain. When the keychain stops answering
+  halfway, the vault is kept, with everything in it [464].
+- Starting over after a forgotten master password keeps a login that another
+  copy of enodix saves at that moment, and says so [464].
+- Pasting a line full of control characters, such as a binary file by
+  mistake, no longer freezes the window: 48 KB took two seconds to check, and
+  a few hundred would have taken gigabytes of memory [470].
+- A job on many hosts at once takes much less memory. Every host prepared the
+  patterns of its platform (the prompt, the pager, the error lines) for
+  itself; now the hosts of one platform share them. With 50 hosts at once
+  that is about 30 MB less [479].
+- The Logins view now lists under **Asked by programs** the open sessions
+  you let a job's script into: one line for each session, with the program, the
+  job, the session's host and whether the script has read or typed there. What
+  a script was refused about open sessions is listed with the reason. A program
+  that shows a job's token from outside that job to reach an open session now
+  shows in a notice, as it does for logins and tunnels [484].
+- A script job that asks for a login, a secret, tunnels or an open session in
+  the moment it starts is no longer refused, and no longer shown as a program
+  that used a stolen token. The app now waits until it knows the job's
+  processes before it answers [486].
+- A log folder on a disk or share that is slow to answer no longer holds up
+  the opening of logged sessions, nor any other session: each log's file is
+  now created in the background, and what the device sends meanwhile is
+  written once the file is there. A session that closes first waits for it
+  for 3 seconds, as it did for a slow write [492].
+- The window no longer stands still while an edit of the workspace is
+  written. On a slow file server a save, rename, move or delete can take
+  seconds: terminals, search and typing now go on meanwhile. Edits are still
+  made in the order you make them, and connecting to a host or planning a job
+  waits for the edits made before it. Closing the app waits, up to 15
+  seconds, until they are written, and the app stays open if one fails
+  meanwhile, a rename in a dialog for example [494].
+- Nor does it stand still for the other files the app reads and writes: a file
+  to import, hosts or a scrollback saved to a file, the preferences, a kept
+  job run that is searched, compared or copied, the workspaces whose folders
+  are looked for, and the tabs and layouts kept for the next start [494].
+- The question about a telnet over TLS certificate no longer says that the
+  host was reached over telnet and is now reached over SSH, when neither
+  changed [498].
+- Telnet over TLS: a certificate with an RSA key under 2048 bits is refused
+  with the reason, without first asking whether to trust it. A device with
+  only old TLS settings, and every other refusal, is now explained in plain
+  words with what to do next [498].
+- A workspace file with a very large number of custom fields, tags or web links no
+  longer holds up the opening: 100,000 custom fields in one host took half a
+  minute [502].
+- On an SSH session, a file transfer started right after a long paste waits
+  until all of it is sent. Part of the paste could go to the device after the
+  transfer instead [508].
+- A line typed while a file is sent through the terminal with ZMODEM is no
+  longer lost: it goes out once the device is back at its prompt [508].
+- A config backup no longer keeps a device's refusal as its configuration.
+  When the answer begins or ends with a line the platform's error patterns
+  match (`Command authorization failed.`, `% Permission denied for the role`,
+  `error: permission denied`), also under the lines `exec prompt timestamp`
+  adds, the host fails with the device's words and its versions stay as they
+  are. Before, the backup was reported as done and the refusal became the
+  newest version, in the git store too [512].
+- A config backup that stops before the end of the configuration fails
+  instead of being kept: `ios`, `eos` and `frr` configurations must end with
+  `end`, and `nxos` ones have at least 6 lines. A platform definition can say
+  so for your own platforms with `config_end` and `config_min_lines`. Hosts
+  that use one of these platforms and end their configuration otherwise now
+  fail: another kind of device (an ASA on `ios` ends with `: end`), or a
+  show-config command your workspace changed to one that prints something
+  else. Give them a platform of their own, or change `config_end`
+  (`^(: )?end$` takes both) [512].
+- A snippet job stops at the first line when the login may not run it
+  (`Command authorization failed.`, `% Authorization failed.`,
+  `% Permission denied for the role`, `Error: AAA authorization failed`).
+  Before, the host ended as done with nothing changed [512].
+- A log message that a console shows after its prompt no longer stops a job.
+  IOS shows one at every `end` and, without `logging synchronous`, not the
+  prompt again: the job waited until its time was over, failed, and never sent
+  the lines after it, such as `write memory`. It now presses Enter once, after
+  3 quiet seconds, to see the prompt again. So do a snippet's steps, and a job
+  before it logs out of a serial console [513].
+- Log messages after the prompt, and the prompt itself, are no longer kept in
+  a config backup [513].
+- A job, a config backup, a snippet's steps and a paste that waits for the
+  prompt no longer stop on an IOS-XE console when a log message follows the
+  prompt: the device ends the message's line only later, and the app now sees
+  the prompt behind it all the same [513].
+- One value that cannot be used in a `_folder.yaml` (`keepalive: 30s`) no
+  longer takes the file's other settings away from the hosts below: they keep
+  their production mark, jump host and credential profile, and the problem
+  names the value. Where the `environment` itself or the whole file cannot be
+  read, such as after a git merge that left its marks, those hosts count as
+  production until it is put right. A job's pre-flight list names the file and
+  the hosts below it, and a `_folder.yml`, which is never read, is listed as a
+  problem. The line at the foot of the Hosts view counts problems, no longer
+  "files that could not be loaded" [514].
+- A value written without quotes in a workspace file is used as it is
+  written. A custom field `asn: 65000.10` was sent to the device as `65000.1`,
+  another autonomous system, and versions, phone numbers and values such as
+  `0x1A2B` or `True` could change the same way. Saving a host no longer
+  rewrites such values either. A value an earlier version has already saved
+  shortened stays short: check those fields [515].
+- Deleting a folder asks first whenever there are files in it, and says what
+  they are ("12 files, 8 of them hosts that could not be read"). Before, a
+  folder that showed no hosts was deleted at once, even when its host files
+  had a merge conflict in them or it held your scripts [516].
+- A port forward, or a tunnel for a Python script, no longer cuts off a
+  program as soon as it is 8 MiB behind the device, which could leave a
+  download short that looked complete. Up to 256 MiB now wait for a program
+  that reads slowly. One that falls further behind, or stops reading while
+  much waits, loses its connection with a reset, never an ordinary end. When
+  the far side ends only its sending half, it still gets what the program
+  sends [517].
+- Turning on the vault in a copy with a data folder of its own no longer takes
+  the installed app's logins out of the keychain, and neither does unlocking it
+  later. When the keychain holds logins of the installed app, the form says how
+  many and asks whether to leave them there (as it starts) or to move them into
+  the vault too [519].
+- An older login no longer replaces a newer one without a word. When a vault
+  file comes back (a restored backup, a synced folder) and the system's
+  keychain has another value for one of its logins, the app asks after the
+  unlock which one to keep, and uses and deletes neither before you choose. If
+  the keychain cannot be read then, it says so and uses none of the vault's
+  logins until it can, or until you say so [520].
+- **Start over** beside such a vault file leaves the logins that the system's
+  keychain has of its own. It deleted them with the vault [520].
+- With two copies of the app on one vault, a password saved in one is used by
+  the other at once, and changing only the username of a profile there no
+  longer brings the old password back [520].
+- When turning the vault on fails, the app uses the keychain at the next start,
+  as it did before. It used to say that the vault file was missing and refuse
+  every stored login [520].
+- A login deleted or renamed after turning the vault on was cut short does not
+  come back at the next unlock [520].
+- Locking the vault takes effect at once, also while its file is on a share that
+  does not answer [520].
+- Saving a host no longer undoes what a `git pull` brought while you edited it.
+  Custom fields, tags, web links, port forwards and pinned buttons are compared
+  one by one, so a colleague's change to one stays beside yours to another. If
+  both of you changed the same one, or the same field, the editor shows both
+  values and saves nothing until you choose **Keep mine** or **Take theirs**
+  [521].
+- A snippet, a platform or a highlight rule that changed on disk since you
+  opened it is no longer saved over without a word. The editor shows both
+  versions as soon as the file changes, and asks which to keep [521].
+- An upload over SFTP is checked on the device before it replaces anything. A
+  file whose checksum differs no longer gets the real name: the damaged copy
+  is removed, and a file that was there stays. The exceptions are a device
+  that cannot rename, **Overwrite in place**, and a device whose checksum
+  command cannot open the hidden temporary file: there the file is checked
+  once it has its name, as before [522].
+- Running a file job again no longer counts a damaged file as done. A file
+  already there with the same size is checked with the platform's checksum
+  command first, and a different checksum fails the host. Where it cannot be
+  checked, the host's output says "same size, not verified" [522].
+- Synchronise no longer copies back a file whose upload failed its checksum,
+  or is still being checked: it is sent again, or listed as left alone [522].
+- **Synchronise** no longer misses a file that was edited right after it was
+  copied, while the rest of the run went on. The file used to get its old time
+  back when the run ended, so the next comparison called both sides the same.
+  Each copy now gets its time before it is put in place, and a later edit
+  shows [523].
+- A file edited while it is copied over SFTP no longer passes the time of that
+  edit on to the copy: the copy keeps the time from before it began [523].
+- Two downloads of the same name into one folder, such as `startup.cfg` from
+  two switches, no longer replace each other. The second is saved with a
+  number, `startup (2).cfg`, and its row says so. The same happens when a file
+  with that name comes while a download runs, or when the file you agreed to
+  replace changes meanwhile: nothing is replaced without your yes. A job that
+  fetches files without **Replace** keeps to this too [524].
+- An upload whose name is a folder's on the device no longer moves that folder
+  away. It fails with "a folder with that name is there", and the folder stays
+  where it is [524].
+- Save in the file editor no longer overwrites a change made on the device
+  while the save waited behind other transfers. It looks at the file again
+  when its turn comes, and over SFTP once more just before it replaces the
+  file, and asks as it does for any other change [525].
+- A file that changed on a device that cannot rename files is saved after
+  **Overwrite** and **Write directly**. The two questions used to follow each
+  other without end, and nothing was saved [525].
+- A script that fetches a file from the temporary SFTP server with Paramiko
+  no longer stops at 2 MB and hangs: a client may ask for a whole file before
+  it reads the first answer. A connection that takes nothing of what it asked
+  for in a minute is closed, gives its place back, and the log says why [526].
+- A device whose only modern SSH key exchanges use the NIST curves, such as
+  IOS-XE 17.3, can copy to and from the app's temporary SFTP server. The server
+  still takes no outdated algorithm, and its log now says so when a device
+  offers no other. It no longer signs with SHA-1
+  (`ssh-rsa`) for a device that takes nothing newer [527].
+- The temporary SFTP server's log no longer says **Sent** for a file the
+  device gave up on, or that could not be read: it says how many of how many
+  bytes were read, and why a read failed [527].
+- OpenSSH's `scp` (version 9 and later) no longer reports a failure after a
+  good copy from or to the temporary SFTP server [527].
+- A device gets all three passwords the temporary SFTP server allows on a
+  connection: asking how it may log in, as OpenSSH does first, no longer
+  counts as one [527].
+- A remote port forward that the device never answers no longer holds up the
+  session. Each one kept the prompt, and the forwards after it, waiting for a
+  whole connect timeout. The prompt and the local and dynamic forwards are now
+  there at once, remote forwards are asked for all at the same time, and one
+  the device has not answered yet is listed as waiting for it [528].
+- The config history keeps no new version for lines that change by
+  themselves: on `ios` the load and time that `exec prompt timestamp` adds
+  and the comment that changes after a reload, on `junos` the role above the
+  prompt (`{primary:node0}`) that changes when a cluster fails over. If your
+  workspace sets its own **Ignored lines** for `ios` or `junos`, add these
+  there yourself. If it changes anything else of `ios` or `junos`, the app asks
+  you to approve that definition once more [529].
+- **Keep backup versions (days)** no longer deletes the configuration that was
+  in force until a change. A version's days now count from when a newer one
+  replaced it, not from when it was saved, and the version just before the
+  newest is never deleted for its age [530].
+- A hook or a signing prompt that hangs once no longer stops the config git
+  store for good. Git's lock file stayed behind, and every later backup, and
+  your own `git add`, failed until you deleted it. If a repository is stuck
+  already, delete the lock file that git names one last time [531].
+- The list of schedules shows the whole outcome of a schedule's last run. It
+  said "3 done" when 497 other hosts had been left out, and nothing when the
+  git store had failed: it now counts the hosts left out, as a warning unless
+  the schedule allows them, and says that the git store failed. A config
+  backup's run keeps what the git store did with it, and its tab shows it
+  [532].
+- A schedule whose saved job was renamed or deleted in the workspace is
+  listed as not run, saying so. Until now the list went on showing its last
+  good run. `enodix-cli run --scheduled` keeps such a run and exits with 5,
+  not 1; in its JSON the `step` has the new kind `goneJob` [532].
+- The review of a schedule leaves out a host whose key passphrase was typed
+  in the app and not saved in its credential profile, and says to save it
+  there. The schedule's run cannot know that passphrase, so its plan never
+  matched the one reviewed, however often it was reviewed again [532].
+- Saving in the app keeps the comments, blank lines, quotes, lists on one line
+  and line ends of a workspace file: only the lines of what you edited change.
+  Before, a save wrote the whole file anew without them, though the guide
+  promised that comments stay. If a comment would still go (you clear a field
+  that has one on its line, say), the app names it and asks before it saves
+  anything [533].
+- Putting the answers of a snippet in another order, and nothing else, is saved.
+  The first answer that fits is given, so the order matters [533].
+- `enodix-cli netbox apply --update` no longer writes a device's address into
+  a host file that was copied by hand from the device's own. While two hosts
+  carry the same `netbox_id` (or `nautobot_id`), the sync updates neither and
+  names both, and so does the list of problems in the Hosts view [534].
+- **Import from SSH config** leaves out a comment at the end of a line, as
+  `ssh` does. `Host sw1 # core switch` was imported as three hosts more, a
+  `ProxyJump` or a `LocalForward` with a comment was left out, and old
+  algorithms with one did not turn **Legacy crypto** on. It also reads
+  `ServerAliveInterval` times with units, such as `1m` or `2h30m`, and values
+  in single quotes [535].
+- While a paste of several lines to the multi-send group is still being sent
+  to one member, a key typed in any member stops it for all and is sent to
+  nobody, as the guide says. In a member that had all its lines already, the
+  key used to go to every device, between the lines the others were still
+  being sent, and the paste went on. The same now holds for a paste from the
+  command window to the sessions shown, and for a paste into one member while
+  you type in another. The terminal you typed in says that the key stopped the
+  paste [536].
+- A session of a host with `auto_reconnect: true` reconnects by itself in a
+  window of its own too. Before, moving it there turned that off without a
+  word. A closed session that moves while it counts down to its next try goes
+  on counting in the window it moves to [537].
+- **Open layout** asks before it closes a tab with unsaved changes or a
+  running transfer, as opening another workspace does. Before, an unsaved
+  host or snippet, text not saved in the file editor and running transfers
+  were dropped without a question [538].
+- Telnet over TLS: the end of a long paste into a device that reads slowly
+  no longer waits in the app until the next key [539].
+- A command longer than the window is wide is in the session log as it was
+  typed. In bash, zsh and other shells that wrap the line themselves, its end
+  was written over its beginning [540].
+- A control sequence with an enormous count no longer ends the session it is
+  sent in [540].
+- The guide now says what the app does in two places: `enodix-cli run`
+  runs a snippet with steps, and a host file a pull added gets no stored
+  password before your yes [542].
+- On Windows, with both the OpenSSH agent and Pageant running, agent
+  forwarding could give the device the wrong one, even one with no key. The
+  agent forwarded is now the one whose key logged you in [543].
+- On Windows, each time a device used the forwarded agent, a connection to
+  the agent stayed open until the app was closed. It is now closed once the
+  device is done [543].
+- On Linux a schedule whose time passed while the computer slept ran when it
+  woke up, hours late: a change planned for 02:00 could go out at 08:30. A
+  run that starts more than 10 minutes late now sends nothing and is listed
+  as "not run: too late", also when it had to wait for the schedule's run
+  before it. Start the app once after the update, so that
+  schedules set before get this too. `enodix-cli run` and `backup` take the
+  same rule for your own timers, with `--due` [543].
+- F5 and Ctrl+R no longer load the app's window anew on Windows, which would
+  have ended every open session when the focus was outside a terminal. The
+  browser's other keys (find, print, zoom) are off too; in a terminal every
+  key still goes to the device [543].
+- A right-click where the app has no menu of its own no longer shows the web
+  engine's, whose Reload did the same. Fields you can type in, selected
+  text and terminals keep their menu [543].
+- A workspace on a network share did not show a colleague's change on Linux
+  until something else in it changed. The app now compares the files' times
+  on a share about once a minute, and when you come back to its window [543].
+- The app still says that an unlocked vault file is older than the one last
+  used on this computer when the unlock moves a login from the system's
+  keychain into it. The notice was lost then, and the file's older logins were
+  used without a word [591].
+- With two copies of the app on one vault, **Use this file as it is** in one
+  now takes effect in the other too, however long the older file has been there
+  [591].
+- A program that uses a port forward, or a tunnel for a Python script, now
+  sees a connection reset when it is cut off: the SSH connection is lost, the
+  forward is stopped, or its session is closed before the device has sent
+  everything. It saw an ordinary end before, so a download cut short could
+  look complete [592].
+- A value written without quotes in a Nornir inventory, or in an Ansible
+  inventory in YAML, is imported as it is written. `asn: 65000.10` became the
+  custom field `65000.1`, another autonomous system, and versions, phone
+  numbers, names and values such as `0x1A2B` or `True` could change the same
+  way. What an earlier version has imported stays shortened. Importing the
+  inventory again and replacing the hosts corrects the values and the group
+  tags. A host, a group's folder or a custom field whose own name was
+  shortened (`1.1` for `1.10`) is made anew beside the old one, which you
+  delete yourself [593].
+- Over SCP, a file that was deleted on the device while it was open in the
+  file editor can be saved again: Save asks, as it does over SFTP, where it
+  used to show only an error. If the device refuses in words the app does not
+  know, Save asks too and shows them [594].
+- Over SFTP, saving a file that was opened through a link replaces the file
+  the link leads to. The link used to become a plain file, and the file it
+  led to kept its old text [594].
+- A saved job, a saved filter or a folder's description, settings and tags are
+  no longer saved over what a `git pull` brought before the window showed it.
+  Renaming a job keeps what changed in it, a folder's settings and tags are
+  saved one by one, and a filter or description changed by both of you is
+  yours to choose [596].
+- A host, folder, snippet, saved job, filter, platform or highlight rule that
+  changed on disk since the window showed it is no longer deleted: the app says
+  so and leaves it. The question about a folder comes again if its files changed
+  since [596].
+- A paste that waits for the prompt no longer stops when a console's log
+  message hides it. IOS shows one at every `end` and, without
+  `logging synchronous`, not the prompt again, so the lines after it, such as
+  `write memory`, were never sent. The paste now presses Enter once, after 3
+  quiet seconds, to see the prompt again, as a snippet's steps do [597].
+- The temporary SFTP server no longer refuses a third SFTP session on one
+  connection after two have ended, as when several `scp` or `sftp` commands
+  share a connection. A connection may open 1000 in all [599].
+- The temporary SFTP server tells a device why it disconnects it, such as
+  that the server was stopped or its time was up. Before, the message never
+  went out. A device that does not listen at that moment still sees only the
+  connection end [599].
+- The Nornir and Ansible imports refuse a file nested very deep at once. One of
+  a few hundred kilobytes held the import up for minutes. Some workspace and
+  policy files could get past the same check [601].
+- The import of an SSH config with thousands of names on one `Host` line takes
+  no time. 16 KB of names took seconds [601].
+- A byte order mark at the start of a later line of `known_hosts`, as in a file
+  put together from several, no longer hides that line, also one that says a key
+  is revoked. The same holds for the file of trusted certificates [601].
+- Remembering a host's new key no longer makes another host trusted by accident.
+  It could where the two share a line of `known_hosts` with a byte order mark
+  before the other's name, and for a line with a blank before such a mark [601].
+- Deleting old job runs keeps the newest run of each saved job also when two
+  saved jobs send the same to the same devices. Until now the app could not
+  tell their runs apart. Runs kept before this version are matched as
+  before [602].
+- A run that a schedule or `enodix-cli` makes appears in the Jobs view while
+  it is open, and so does its end. Until now the view had to be closed and
+  opened again [602].
+- The list of past runs says when a config backup's git store was not
+  updated. Only the run's tab said it [602].
+- A job no longer fails to start, or a scheduled run to be kept, in the rare
+  case that the app or `enodix-cli` looks at the list of runs at that very
+  moment [602].
+- A login that the unlock moved from the system's keychain into an older vault
+  file is no longer lost when the newer file comes back. The keychain keeps it
+  until you use the older file as it is or save a change to the vault, or until
+  the newer file is back and has the login too [609].
+- A tunnel for a Python script that goes through a proxy command no longer
+  cuts off an answer when the script ends its sending half first. If the
+  command fails in the middle (`ssh -W` loses its bastion, say), the script
+  sees a connection reset, not an ordinary end, and the tunnel says how the
+  command ended [613].
+- A pasted line of only `#`, `$` or `>` no longer stops a paste that waits for
+  the prompt, on a device whose prompt ends in that character, and no longer
+  ends a snippet's steps with a timeout [614].
+- After you start a locked vault over, a key passphrase that you ask the
+  app to remember until it closes is remembered. Until now it was asked for
+  at every login until the app was started again [615].
+- The record could miss for good that the app deleted a job run, and **Check the
+  logs** then called the run missing: when the log folder was away for more than
+  a year, or when a write to a share failed although it had arrived [616].
+- A session whose log file was still being created (on a slow network share,
+  say) as you renamed or moved its host went on logging under the old name, or
+  that file stayed in the old folder. The log now follows its host [618].
+- Quitting the app no longer waits a second time for a session log that its
+  disk or share had not finished in time when the session closed [618].
+- A workspace file with a very large number of entries no longer holds up the
+  app: opening one with 100,000 snippets, saved jobs or roles, and saving a
+  host with as many custom fields or tags, now takes seconds [621].
+- A schedule no longer sends a wrong password again and again to devices that
+  drop the connection instead of refusing it. When two devices took a
+  credential profile's password in the last run and hung up or did not answer,
+  and none accepted it, the next runs log in to no device with that profile,
+  as after a refused password: until you change the profile, or run the job
+  yourself and a device accepts the password [622].
+- After you cancel a job, none of its devices is sent a password any more. One
+  that waited for another one's login could still be sent it once [622].
+- A device of a job that waits for another one's login says so, and which one:
+  "waits for r1 to accept the same password". It showed only "Connecting", for
+  up to 30 seconds [622].
+- A job over telnet or serial consoles no longer leaves hosts out when the
+  devices log a message right after their first prompt, such as the one for the
+  login itself. Their password was accepted, but the job took it that they had
+  not answered, and after two of them the others showed as **Not tried** [622].
+- Two names in one mapping that are the same number but are written
+  differently, such as the groups `65000.1` and `65000.10` of a Nornir or
+  Ansible inventory, no longer make the file unreadable. The same holds for
+  custom fields and other keys in a workspace file [623].
+- A problem that a save in the app puts right, such as a forward that could
+  not be used or a `netbox_id` two hosts shared, is no longer listed until the
+  next restart, and one that a save brings in is listed at once [624].
+- Stopping a port forward now ends its connections on the device too. The
+  device kept them open until the session ended, and went on sending the rest
+  of a stopped download over the SSH connection [626].
+- A connection that the device, or a jump host, opens only after a forward or
+  a Python script's tunnel gave up waiting for it is closed there. It stayed
+  open until the SSH connection ended [626].
+- The trust page says that job runs are in the record of hashes
+  beside the logs, and that the copy folder and the syslog server get that
+  record too, also from `enodix-cli run` and `enodix-cli backup`. The guide to
+  the window names five more questions that open over it [627].
+- A question that opens over another dialog lies on top of it, Escape answers
+  that question alone, and the keyboard goes back to where it was. Closing the
+  window could ask behind the question or form that was open, and Escape could
+  close the form with what was typed in it [628].
+- A dialog opened by a key on a host, such as F2 or Delete, takes the keyboard,
+  and so do the login form, dialogs that start with a list and the panels of
+  the TFTP, SFTP and FTP servers. Before, Enter after Delete connected to the
+  host instead [628].
+- A login form that appears late, when the keyboard is already in a dialog or
+  a field, leaves it there. The rest of a master password could be typed
+  into it [628].
+- A question in a terminal that comes while a dialog is open, such as a
+  device's login or a host key, leaves the keyboard to the dialog. The rest of
+  a master password could go to the device [628].
+- A session that opens while a question is on screen leaves the keyboard to
+  the question. **Delete folder**, and the question before many hosts are opened
+  at once, start on Cancel if you clicked or typed elsewhere before they
+  appeared. So does **Delete folder** when it asks again because the folder
+  changed meanwhile [628].
+- A key that is still held after it closed a dialog does nothing more. A held
+  Escape could close the form under a question as well [628].
+- After a wrong master password the keyboard is still in its field [628].
+- Shortcuts wait while the app asks about unsaved changes, the name of a layout
+  or the master password. Escape in the palette gives the keyboard back to the
+  terminal or view it was opened from [628].
+- A download that gets a numbered name because its own was taken says so
+  without changing the case of the file's name: it named `F2.txt` for `f2.txt`.
+  Three more texts of the app lost a doubled word or got a missing space [629].
+- Over SFTP, an upload to the name of a link replaces the file the link leads
+  to, and the link stays: from the Files tab, with **Upload folder** and with
+  **Send file…** and Overwrite. The link used to become a plain file, and the
+  file it led to kept its old contents. Where the device does not say where
+  the link leads, or lets no new file into that folder, the tab offers
+  **Overwrite in place** [639].
+- When a platform definition cannot be saved, the form scrolls to the reason,
+  or to the question which version to keep. Both stood above a form longer
+  than the window, so Save seemed to do nothing [642].
+- The import tabs for SecureCRT, MobaXterm and PuTTY each import the hosts
+  they show, into the folder chosen there. With two of them open, both
+  imported the hosts of the file that was read last, and hosts ticked to be
+  replaced in one could be replaced from the other's file [646].
+- Closing the window waits for the field you were in to be saved. If a folder's
+  description, tags or settings cannot be saved, the window stays open and says
+  why, and it asks first if a description you typed changed on disk meanwhile.
+  Before, the window closed and the text was gone without a word [650].
+- A question that a session asks by itself (a device's login, a host key, the
+  master password for a reconnect, an approval) leaves the keyboard alone
+  while you type in another pane or in a field of the window. The rest of a
+  password for one device could go to another one that had just connected
+  [653].
+- Going to a tab that waits for an answer puts the keyboard in its question,
+  and so does closing a dialog that was over it. Before, you had to click in
+  the question first, and what you typed for a snippet's variable could go to
+  the device [653].
+- A host key question left open in one tab no longer keeps the keyboard from
+  the next tab, where Enter could still have trusted the first host [653].
+- Importing an SSH config with thousands of `Host` blocks is much
+  faster: the time grew with the square of their number [655].
+- A login question of a session that connects again while you fill in the
+  variables of a snippet leaves the keyboard to them. What you typed could go
+  into its password field, which was hidden below them [656].
+- Coming back to a tab where you were filling in a snippet's variables puts
+  the keyboard in the one you left [656].
+- A schedule that is held because devices refused a credential profile's
+  password, or did not answer, stays held when only a jump host accepts that
+  password in a later run. It sent the wrong password to the devices
+  again [658].
+- A console that refuses the login and asks again on the same line, such as
+  `Access denied. Retry>`, no longer counts as having let you in but as
+  having refused the password, so that goes to no further console [658].
+- A device that ends the SSH connection with "Too many authentication failures"
+  or the like counts as one that refused the password. It counted as one that hung up, and
+  a second device was sent the same password [658].
+- Closing a telnet or raw TCP session during a file transfer reads what the
+  device still says, for two seconds at most, before the connection is dropped.
+  A device that was just answering could lose the cancel and wait for its own
+  timeout [659].
+- An SFTP upload that writes over a file in place (a device that cannot rename,
+  or **Overwrite in place**) leaves the partial file at its name when it fails
+  or is cancelled, as the guide says, and the transfer says so. The app removed
+  it, which left no file there at all. **Synchronise** never copies such a file back
+  from the device, and sends it again [659].
+- The keyboard goes where you are about to type: to the first field of a new
+  highlight rule, to the pattern or the names of a built-in rule or platform
+  you edit, to the folder of a Files tab once it has connected, and through
+  the steps of an import. Closing a form over a Files tab gives it back, to a
+  login that waits below too. **Connect all** no longer takes it from a field
+  you clicked in the meantime, and the form for a credential profile no longer
+  takes it from under a dialog [660].
+- In a narrow Files tab the buttons show only their icons, so the names of the
+  files stay readable and the toolbar fits. The name of a button shows when the
+  pointer rests on it [660].
+- **Trust once** in a Files tab over SCP holds for that key while the tab stays
+  connected; it was asked again for each file [660].
+- The panels of the TFTP, SFTP and FTP servers no longer speak of the Windows
+  firewall on Linux [660].
+- Closing the main window asks first when the form for a platform or a
+  highlight rule is not saved [660].
+- In an import from a CSV file, an SSH config, SecureCRT, MobaXterm or PuTTY,
+  a second credential profile name changed while the preview was still being
+  read showed the first one in the preview [660].
+- Closing the tab of a platform or a highlight rule asks first if what you typed
+  in its form is not saved. It was dropped without a word [666].
+- In the Linux app the buttons and the path at the top of a narrow Files tab
+  took clicks only in their upper third: an unseen scrollbar lay over the rest.
+  The row has no scrollbar any more, and the mouse wheel moves it [666].
+- Why an edit failed is said at the bottom of the window while neither the Hosts
+  nor the Snippets view is shown. It was said in those two only. A window that
+  stays open because an edit could not be saved always says why [666].
+- A change in the Files tab is recorded where the logs of its own workspace go,
+  also when you opened another workspace before it ended [666].
+- A ZMODEM receive that skips a file no longer counts it twice, and no longer
+  fails on the next one, when the device offers the skipped file a second time.
+  It does so when two messages cross on the line [675].
+- Opening a saved layout asks first if a platform or highlight rule form is not
+  saved. What you typed was dropped without a word [678].
+- A saved layout opened while an import runs waits for the import. A host that
+  the import marks as production came back as an ordinary one, and connected at
+  once if you had chosen that for restored tabs [678].
+- On Linux, files that arrive in a new folder of the workspace while the computer
+  is busy are no longer missed until the next change [678].
+- Opening a saved layout asks first if an import past its file, a job you
+  filled in and did not start, or neighbours you chose and did not add as
+  hosts, would close. Before, they were dropped without a word [683].
+- Switching workspace asks before it drops what you typed: in the form of a
+  platform, a highlight rule, a credential profile, a secret or a schedule, in
+  an import, or in a job you did not start. Before, a notice said so once it was
+  gone. Closing the app asks about all of these too [683].
+- A search for neighbours says why a Juniper device lists none when LLDP is
+  not running on it, instead of showing 0 neighbours [684].
+- The Files tab could not read the list of a Cisco device that has a login
+  banner (`banner motd`), as IOS-XE prints the banner before the list [689].
+- With the theme on **Same as the system**, a new window no longer shows a
+  moment of the wrong ground, nor does an open one keep the old one [705].
+- In a low window the Jobs view scrolls as a whole, where each of its lists
+  was cut to a line or two [705].
+- With a Windows contrast theme, the selected tab, host, search result and
+  section show in the theme's own colour for a selection, and the fields to
+  choose from have their arrow again [705].
+- The window no longer starts white on a dark Windows when the theme is
+  **Same as the system** [705].
+- Highlighted words read well in every theme: some of the known colour schemes
+  have a red or green too faint for small text [705].
+- Highlights no longer sit on the wrong words for a moment after a pane
+  changes its size [705].
+- The last line of a terminal was cut off in some window sizes [705].
+- In a narrow pane the header keeps the host's name and gives up the rest
+  first, and in a small window with a larger **Interface size** the close
+  button stays in the window [705].
+- After choosing a theme in the palette, the keys go back to the terminal
+  [705].
+- After a first login, closing the tab showed that login's form again, although
+  it was saved [705].
+- The shown tab stays in sight when its pane gets narrower [705].
+- On a busy computer a terminal could still stay above its newest output after
+  its pane was split, and neither a key nor new output brought it back [710].
+- A terminal could stay some lines above its newest output after its pane was
+  split, or after **Clear scrollback** while it was scrolled up. It now follows
+  the output again [710].
+
+### For contributors
+
+- A page for an outside security reviewer, `docs/dev/security-review.md`: who is
+  trusted with what, where to look first, and what is known already [77].
+- The containerlab suite has nine legacy SSH nodes (old OpenSSH and Dropbear, each
+  limited to one outdated algorithm set) and a `lab_legacy_ssh` check of the
+  legacy crypto switch against them. It passed on the lab on 2026-12-20
+  [82].
+- The containerlab suite has nodes whose logins ask a question (PAM with a
+  one-time code and an expired password, a TACACS+ server with a code in
+  front of a cEOS, a device behind a jump host that asks) and a
+  `lab_login_questions` check: each question is shown, a wrong code is one
+  attempt and no lockout, a job names the question. It passed on the lab
+  on 2026-12-20 [85].
+- The Nightly workflow builds the Linux packages, installs the .deb and drives the
+  app in an XFCE session (`npm run test:linux-desktop -- --desktop xfce`). The
+  check follows the app again: its last run on record was with 0.4.1 [87].
+- The Linux desktop check opens a device that offers only `hmac-md5`: the app
+  must refuse it and offer the system ssh tab, and that tab must log in [82].
+- The nightly check of the Linux app moves a session to a window of its own,
+  types there and docks it back [87].
+- The headless binary has `session list`, `ask`, `send`, `read` and
+  `expect` for a script job to drive the sessions the user grants it, with
+  JSON answers (`"format": 1`) and exit status 6 for an `expect` that timed
+  out [161].
+- The core can hand a running script job the live sessions the user grants
+  it for that run, over the credential agent's channel and only with the
+  job's token: each line goes through the paste's gates (the command guard,
+  the production question, the paste preferences), control characters are
+  refused, the multi-send group never gets one, and the user's typing takes
+  the session back [161].
+- CI runs every check on GitHub's ARM64 runners as well (`windows-11-arm`,
+  `ubuntu-24.04-arm`), and `npm run release` builds for the architecture
+  of the computer it runs on [172].
+- The release can sign the Linux packages, and Distribute can put them in an
+  apt and a dnf repository on GitHub Pages. Both stay off until the repository
+  holds the public half of a signing key: until then releases are made as
+  before, unsigned. `docs/dev/linux-repositories.md` has the steps [174].
+- `rust-toolchain.toml` pins the Rust that CI, the release workflow and
+  local builds use (1.100.1, the stable release CI used until now); moving
+  to a newer Rust is a pull request of its own [175].
+- The release workflow restores no cache (Rust's `target/`, npm's), checks
+  the files against `SHA256SUMS.txt` before it publishes them, and attests
+  and publishes only from a tag push, never from a run by hand [175].
+- A release can be built with the public half of a spare update key
+  (`src-tauri/updater-spare-key.pub`): copies built with it also install a
+  release signed with that key, should the release key be lost or leak.
+  `docs/dev/spare-update-key.md` says how to make and use it, and
+  `npm run update-key:check` tells which of the two a key file is [175].
+- On Linux the tests that open the keychain run one at a time: GNOME's
+  keyring daemon can abort when several programs connect at once, and every
+  keychain test after that failed with "the keyring is locked". If the
+  daemon still goes away during CI's tests, the step says so [255].
+- The serial console of the test suite no longer goes silent under load on
+  Windows, where a socket read with a timeout can fail just as a byte
+  arrives. It failed the vault lock test of a serial job now and then [255].
+- The tests that counted on how fast the computer is now wait for what they
+  test. `npm run stress` repeats the tests beside a running build and lists
+  those that failed; the Nightly workflow does so every night, on Linux and
+  Windows. `CONTRIBUTING.md` has the rules for new tests [255].
+- `enodix_core::schedule` holds when a schedule runs (every day or some
+  days of the week at a time, or every N hours from a time of day), when it
+  is next due, the systemd `OnCalendar=` and Task Scheduler triggers that
+  run it at the same moments, and the headless binary's arguments for a
+  scheduled run. A schedule that cannot be used (a week with no days, an
+  hour count out of range, a name the binary would not take) gets neither
+  scheduler anything, and `enodix-cli`'s `--scheduled` checks a name by
+  the same rule [329].
+- The tests that list Credential Manager themselves take turns with the
+  app's calls: a list out of turn is enough to make Windows undo another
+  process's save or removal. The sweep of old test entries goes on after one
+  it cannot remove [464].
+- `npm run test:linux` run from Windows fails when a Rust test fails on a
+  machine with no keyring. It printed the failure, ran the Python tests and
+  then said that every check passed [471].
+- A pull request that changes only documentation no longer waits for the build
+  and the tests: the same checks report within minutes, after looking at the
+  documents alone [490].
+- `npm run test:lab` fails when no lab is configured and when a check ran on
+  no device; the lab file's new `left_out` names the checks a lab does not
+  make, with the reason. Each run writes a result file with the commit, the
+  date, the devices with their versions and what became of each check. The
+  release guide asks for such a run on the commit to be tagged when sessions,
+  logins, jobs or file transfers have changed, or for release notes that say
+  there was none [491].
+- A new command of the shell must be named in `src-tauri/permissions/`, in the
+  list of each window that calls it; two tests name what is missing. The smoke
+  test's handles on a terminal are on the page only when the app runs with
+  `--smoke` [493].
+- The smoke test is a row of areas in `scripts/smoke/`, and each runs alone by
+  its name (`SMOKE_ONLY=<area>`). On a pull request CI builds the app once and
+  runs three groups of areas side by side, so a failure in one no longer hides
+  the others; on `main` it runs everything in one row, and every night each
+  area by itself [499].
+- A new push to `main` no longer cancels the CI run of the commit before it
+  [490].
+- The smoke test prints which WebView2 it ran with, and watches the app's
+  connections for 15 seconds after the step that crashes a window [447].
+- The parsers of what a device sends (telnet options, XMODEM, YMODEM and
+  ZMODEM, answers to SCP and SFTP, the text of session logs) have fuzz
+  targets, run with `npm run fuzz` and every night by a new workflow. Property
+  tests check that a planted secret is never in a masked configuration, and
+  that a guarded command is found with extra blanks or control characters in
+  it [500].
+- The weekly dependency check covers the Python libraries of
+  `python/constraints.txt`. It also covers Svelte, which is built into the
+  app, in its own right: until now it did only because another package needs
+  it [501].
+- `npm run python:pins` writes the versions with their hashes, and
+  `npm run test:python` installs every library of the list as the app
+  does [501].
+- The release guide asks for a measurement against the release before, with an
+  explanation for anything 20 percent worse, and for a new performance baseline
+  after each release [505].
+- The script that measures the speed of the window (`npm run measure`) works
+  with the present app again: it types as a person does, and its twenty panes
+  are of nearly even size. It also says which older figures a new baseline
+  leaves out [505].
+- The rules every change must keep are in the repository, in
+  `docs/dev/rules.md`: until now the review guide pointed to a file that was
+  not there. `npm run check` now fails when a document or a comment names a
+  document that does not exist [506].
+- CONTRIBUTING.md says how AI tools are used in this project, who answers for
+  the work, how it is checked, and what to say when you use one yourself
+  [507].
+- Serial, SSH, telnet and raw TCP sessions carry a file transfer with the
+  same driver (`crates/core/src/session/modem/driver.rs`), and
+  `tests/transfer_rules.rs` runs its rules over each of them [508].
+- The Attribution check, which failed a pull request that credited Claude, is
+  gone [544].
+- The answers of a proxy, the requests to the temporary TFTP and FTP servers,
+  workspace files, the importers' files and the known host keys and
+  certificates have fuzz targets as well, which the nightly workflow runs
+  [601].
+- The smoke test closes the platforms and the highlight rules with something not
+  saved, reads why an edit failed beside the Logins view, copies what a
+  device offers, and turns the wheel over the toolbar of a narrow Files tab.
+  Its Python steps wait as long as the app does for a Python that starts
+  slowly, and the Linux desktop check scrolls to the system ssh button [666].
+- Three tests no longer fail now and then on a busy computer: one read a line
+  before all of it was written, one waited on a port that another test had been
+  given, and one asked for a second transfer after the first was over [678].
+
 ## 0.9.0
 
 This release is about moving in and working safely. Your sessions come

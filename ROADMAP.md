@@ -61,7 +61,6 @@ These need hardware, devices or setups the project does not have.
 ## Later, undated
 
 - Checking TLS certificates for ports a script reaches through a tunnel.
-- Quick tools: ping, traceroute, a subnet calculator, MAC vendor lookup.
 - A drawn topology map from the [neighbour list](docs/guide/neighbours.md).
 - **Waiting until the app is further along:**
   - A macOS release

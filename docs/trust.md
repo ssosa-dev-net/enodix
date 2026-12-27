@@ -698,6 +698,9 @@ readable by anyone who can read your files:
 | Saved tab layouts                         | `<data folder>\layouts.json`                          | No                                      |
 | The day's record of jobs, steps and confirmed pastes ("Today") | `<local folder>\jobs\.activity`   | No (snippet names, operators, hosts, line counts and digests; not the text sent)   |
 | Files opened from a device in the Files tab's editor | `<local folder>\edit`, removed at a later start | No                         |
+| Files dragged out of the Files tab, on Windows, until the program they went to has them | `<local folder>\edit`; one a crash left is removed at a start once it is a day old | No |
+| Your schedules, and a digest of the plan each one runs | `<local folder>\schedules` | No (host, job and folder names) |
+| Port forwards of your own | `<data folder>\own_forwards.json` | No (hosts, addresses and ports) |
 | The config git store, if you turn it on   | the folder you chose                                  | No (secrets masked by default)          |
 | Preferences, the list of workspaces       | `<data folder>\preferences.yaml`, `state.yaml`        | No                                      |
 | The Python environment and its choice     | `<local folder>\python`, `<data folder>\python.yaml`  | No                                      |
@@ -1972,7 +1975,7 @@ The app turns the first four off: WebView2 is started with
 is off, and every field of the interface, the terminals' input included,
 is marked `writingsuggestions="false"`. The first three were each seen
 to stop the connection they name. The sign-in is turned off since
-0.5.0, and the crash reports since the version after 0.9.0 (see below for
+0.5.0, and the crash reports since 0.10.0 (see below for
 both).
 
 One thing the engine still does needs no connection: when it resolves a
