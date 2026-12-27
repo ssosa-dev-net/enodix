@@ -283,7 +283,7 @@ The rules are short:
 
 On a host's or folder's details, each setting shows its effective value and where it came from: **default**, **set on this host**, **from Europe/Madrid** or **from the workspace root**. Inherited values are shown as a chip. Click **Override** to give the host its own value, and the small clear button next to a value to go back to the inherited one. Tags and web links show their origin in the same way.
 
-![A host's connection settings in its editor: reconnect inherited from its folder, and its port forwards](../images/host-settings.png)
+![A host's connection settings in its editor: what it inherits, its web links and its port forwards](../images/host-settings.png)
 
 To edit the settings of a whole folder, select it and use its details, or choose **Workspace settings** in the menu of the workspace's name, at the top of the Hosts view, for the top folder (the workspace root).
 

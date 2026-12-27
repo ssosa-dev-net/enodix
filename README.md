@@ -79,7 +79,7 @@ Save the commands you type every day. Variables like `{{interface}}` are
 filled from the host's own fields, or asked for once.
 [Snippets guide](docs/guide/snippets.md)
 
-<img alt="The snippet editor and the prompt for a variable" src="docs/images/snippet.png" width="800">
+<img alt="The Snippets view and the question for a value the host does not have" src="docs/images/snippet.png" width="800">
 
 ### Multi-send
 

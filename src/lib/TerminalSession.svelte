@@ -3158,8 +3158,7 @@
     {/if}
     <!-- As a prompt: who, on which device, at which address, through what. -->
     <span class="title" title={titleHint}
-      >{#if userEnd > 0}<span class="user"
-          ><span>{title.slice(0, userEnd)}</span></span
+      >{#if userEnd > 0}<span class="user">{title.slice(0, userEnd)}</span
         >{/if}<span class="device">{title.slice(userEnd)}</span></span
     >
     <!-- Each part is shown whole or not at all. -->
@@ -4087,42 +4086,36 @@
     font-size: var(--text-md);
   }
 
+  /* The user goes whole, before a letter of the name does: with no room for
+     both, the device wraps to a second line, and only the last line shows. */
   .title {
     flex: 0 1 auto;
     display: flex;
+    flex-wrap: wrap;
+    align-content: flex-end;
     min-width: 3rem;
+    height: 18px;
     overflow: hidden;
     font-family: var(--font-mono);
     font-size: var(--text-sm);
+    line-height: 18px;
     font-weight: var(--weight-bold);
     color: var(--text);
   }
 
-  /* Whole or not at all, and before a letter of the name goes. */
   .user {
-    flex: 0 1000000 auto;
-    min-width: 0;
-    height: 18px;
-    display: flex;
-    flex-wrap: wrap;
-    overflow: hidden;
-    line-height: 18px;
     font-weight: normal;
     color: var(--muted);
+    white-space: nowrap;
   }
 
-  .user::before {
-    content: "";
-    width: 0;
-    height: 18px;
-  }
-
+  /* The margin forgives a rounded pixel. */
   .device {
-    flex: 0 1 auto;
-    min-width: 0;
+    max-width: 100%;
+    margin-right: -1px;
     overflow: hidden;
     text-overflow: ellipsis;
-    line-height: 18px;
+    white-space: nowrap;
   }
 
   /* The device's name gives way last: this box gets narrower first, and a
