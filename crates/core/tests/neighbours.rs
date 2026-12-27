@@ -323,6 +323,55 @@ fn no_neighbour_is_an_answer_and_a_refusal_is_none() {
         ),
         "error: the lldp subsystem is not running"
     );
+    // Without LLDP in the configuration, asked for JSON (#684).
+    let not_running = r#"{
+    "xnm:error" : [
+    {
+        "attributes" : {"xmlns" : "http://xml.juniper.net/xnm/1.1/xnm"},
+        "message" : [ { "data" : "the l2cpd-service subsystem is not running" } ]
+    }
+    ]
+}"#;
+    for answer in [
+        not_running.to_string(),
+        not_running.replace(
+            r#"[ { "data" : "the l2cpd-service subsystem is not running" } ]"#,
+            r#""\nthe l2cpd-service subsystem is not running\n""#,
+        ),
+        format!(r#"{{"multi-routing-engine-results": [{{"item": [{not_running}]}}]}}"#),
+    ] {
+        assert_eq!(
+            refused("junos", Discovery::Lldp, &answer),
+            "the l2cpd-service subsystem is not running"
+        );
+    }
+    // As a device prints an error inside another: no JSON at all.
+    let broken = r#"{
+    "xnm:error" : [
+    {
+        "attributes" : {"xmlns" : "http://xml.juniper.net/xnm/1.1/xnm"},
+        "message" : [ { "data" : "the command-handler subsystem is not responding to management requests" } ]
+        "error" : [
+        {
+            "message" : [ { "data" : "the l2cpd-service subsystem is not running" } ],
+            "reason" : [ { "daemon" : [ { "data" : "l2cpd-service" } ] } ]
+        } ],
+    "cli" : [ { "banner" : [ {} ] } ]
+}"#;
+    assert_eq!(
+        refused("junos", Discovery::Lldp, broken),
+        "the l2cpd-service subsystem is not running"
+    );
+    let not_needed = r#"{"xnm:warning": [{"message": [{"data":
+        "lldp subsystem not running - not needed by configuration."}]}]}"#;
+    assert_eq!(
+        refused("junos", Discovery::Lldp, not_needed),
+        "lldp subsystem not running - not needed by configuration."
+    );
+    assert_eq!(
+        refused("junos", Discovery::Lldp, r#"{"xnm:error": [{}]}"#),
+        "it answered with an error"
+    );
     for (platform, answer) in [
         ("ios", "hello"),
         ("eos", "{ not json }"),

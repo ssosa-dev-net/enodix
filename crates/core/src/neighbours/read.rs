@@ -16,6 +16,9 @@
 //! there is little more than what a device can do anyway by sending the frames
 //! of others: name itself anything. It can only seem to be on another port too.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
 
 use super::{
@@ -32,7 +35,10 @@ pub fn read(question: &Question, answer: &str) -> Result<Vec<Neighbour>, String>
         Format::CiscoLldp => cisco_lldp(answer),
         Format::CiscoCdp => cisco_cdp(answer),
         Format::EosJson => json(answer).and_then(|answer| eos(&answer)),
-        Format::JunosJson => json(answer).map(|answer| junos(&answer)),
+        Format::JunosJson => match json(answer).map(|answer| junos(&answer)) {
+            Ok(found) if !found.is_empty() => Ok(found),
+            none => junos_error(answer).map_or(none, Err),
+        },
         Format::SrLinuxJson => json(answer).map(|answer| sr_linux(&answer)),
     };
     let mut found = read.map_err(|why| refusal(answer).unwrap_or(why))?;
@@ -430,6 +436,32 @@ fn eos(answer: &Value) -> Result<Vec<Neighbour>, String> {
     }
     found.sort_by_key(|entry| natural(&entry.local_port));
     Ok(found)
+}
+
+/// What Junos says went wrong, or is not running, in place of a list: when
+/// LLDP is not configured, the process that speaks it is not there. Read
+/// from the text: what it prints then as JSON is not always whole (an error
+/// inside the first one, with no comma before it and no end).
+fn junos_error(answer: &str) -> Option<String> {
+    static MARK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:xnm:error|xnm:warning|rpc-error|error)"\s*:"#).expect("a pattern")
+    });
+    static MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:error-)?message"\s*:\s*(?:\[\s*\{\s*"data"\s*:\s*)?("(?:[^"\\]|\\.)*")"#)
+            .expect("a pattern")
+    });
+    MARK.find(answer)?;
+    let said: Vec<String> = MESSAGE
+        .captures_iter(answer)
+        .filter_map(|message| clean(&serde_json::from_str::<String>(&message[1]).ok()?, MAX_TEXT))
+        .collect();
+    // The first one may only say that a command got no answer.
+    let why = said.iter().find(|said| said.contains("not running"));
+    Some(
+        why.or(said.first())
+            .cloned()
+            .unwrap_or_else(|| "it answered with an error".into()),
+    )
 }
 
 /// Junos's list has no management address and no description.
