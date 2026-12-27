@@ -1753,6 +1753,10 @@ export async function pasteSafety({
         const { cols, rows } = document.querySelector('.slot[data-tab="${tab}"] .terminal').xterm;
         return cols + "x" + rows;
       })()`);
+    const focusTerminal = () =>
+      evaluate(
+        `document.querySelector("${SHOWN_SESSION} .xterm-helper-textarea").focus()`,
+      );
     const ownBar = `document.querySelector('[data-tab-bar] [data-tab="${tab}"]').closest("[data-tab-bar]")`;
     await paneTool(evaluate, ownBar, "split-down", "production");
     await until(
