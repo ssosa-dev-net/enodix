@@ -279,6 +279,37 @@
 </div>
 
 {#snippet appearance()}
+  <SettingRow label="Interface size" for="preference-interface-size">
+    <select
+      id="preference-interface-size"
+      name="preference-interface-size"
+      value={String(current.interfaceSize)}
+      title="The whole window, terminals included"
+      onchange={(event) =>
+        changePreferences({ interfaceSize: Number(event.currentTarget.value) })}
+    >
+      {#each interfaceSizes as size (size)}
+        <option value={String(size)}>{size} %</option>
+      {/each}
+    </select>
+  </SettingRow>
+
+  <SettingRow label="Terminal font size" for="preference-font-size">
+    <input
+      id="preference-font-size"
+      name="preference-font-size"
+      type="number"
+      min={FONT_SIZES.min}
+      max={FONT_SIZES.max}
+      value={current.fontSize}
+      onchange={(event) => {
+        const size = wholeNumber(event.currentTarget);
+        if (size !== null) void changePreferences({ fontSize: size });
+        else event.currentTarget.value = String(current.fontSize);
+      }}
+    />
+  </SettingRow>
+
   <SettingRow label="Light or dark" for="preference-theme">
     <select
       id="preference-theme"
@@ -315,22 +346,6 @@
     />
   </SettingRow>
 
-  <SettingRow label="Terminal font size" for="preference-font-size">
-    <input
-      id="preference-font-size"
-      name="preference-font-size"
-      type="number"
-      min={FONT_SIZES.min}
-      max={FONT_SIZES.max}
-      value={current.fontSize}
-      onchange={(event) => {
-        const size = wholeNumber(event.currentTarget);
-        if (size !== null) void changePreferences({ fontSize: size });
-        else event.currentTarget.value = String(current.fontSize);
-      }}
-    />
-  </SettingRow>
-
   <SettingRow label="Terminal font" for="preference-font-family">
     <input
       id="preference-font-family"
@@ -363,21 +378,6 @@
         else event.currentTarget.value = String(current.lineHeight);
       }}
     />
-  </SettingRow>
-
-  <SettingRow label="Interface size" for="preference-interface-size">
-    <select
-      id="preference-interface-size"
-      name="preference-interface-size"
-      value={String(current.interfaceSize)}
-      title="The whole window, terminals included"
-      onchange={(event) =>
-        changePreferences({ interfaceSize: Number(event.currentTarget.value) })}
-    >
-      {#each interfaceSizes as size (size)}
-        <option value={String(size)}>{size} %</option>
-      {/each}
-    </select>
   </SettingRow>
 
   <SettingRow label="Terminal colours" for="preference-color-scheme">
@@ -825,9 +825,9 @@
     scroll-margin-top: var(--space-4);
   }
 
-  @container settings (min-width: 760px) {
+  @container settings (min-width: 680px) {
     .layout {
-      grid-template-columns: 11rem minmax(0, 1fr);
+      grid-template-columns: 10rem minmax(0, 1fr);
       width: min(54rem, 100%);
     }
 
@@ -911,6 +911,12 @@
   .hint,
   .status {
     font-size: var(--text-xs);
+  }
+
+  /* Under its field, not behind it. */
+  span.hint {
+    display: block;
+    margin-top: var(--space-1);
   }
 
   .error {
