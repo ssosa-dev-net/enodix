@@ -756,3 +756,25 @@ fn the_examples_can_be_saved_as_they_are() {
     }
     assert_eq!(workspace.check_rules(), examples);
 }
+
+#[test]
+fn the_ssh_only_example_finds_telnet_turned_on_at_an_arista() {
+    let lab = Lab::new("");
+    let host = "Paris/eos-1.yaml";
+    write(&lab.root(), host, "address: 10.0.0.7\nplatform: eos\n");
+    let mut workspace = lab.open();
+    let rule = example_rules().into_iter().find(|r| r.name == "SSH only");
+    workspace.save_check_rule(None, &rule.unwrap()).unwrap();
+
+    let ssh = "hostname eos-1\n!\nmanagement ssh\n   idle-timeout 30\n!\nend\n";
+    lab.back_up(host, ssh);
+    let report = lab.check();
+    assert_eq!(result(&report, "SSH only", host).outcome, Outcome::Passed);
+
+    let telnet = "hostname eos-1\n!\nmanagement telnet\n   no shutdown\n!\nend\n";
+    lab.back_up(host, telnet);
+    assert_eq!(
+        findings(result(&lab.check(), "SSH only", host)),
+        [(Some(3), "must not have `management telnet`")]
+    );
+}
