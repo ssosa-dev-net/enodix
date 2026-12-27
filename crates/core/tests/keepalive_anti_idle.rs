@@ -22,7 +22,7 @@ use enodix_core::session::{
     AgentApprovals, AntiIdle, AntiIdleText, CloseReason, HostKeyDecision, HostKeyQuestion,
     Keepalive, OpenOptions, RemoteForwardApprovals, SessionEvent, SessionEvents, SessionId,
     SessionManager, SessionState, SessionTarget, SshTarget, TelnetTarget, TerminalSize,
-    X11Approvals, ANTI_IDLE_TEXT_ALGORITHM, DEFAULT_KEEPALIVE_MAX,
+    X11Approvals, ANTI_IDLE_TEXT_ALGORITHM,
 };
 use enodix_core::steps::{Permission, RunEnd, RunEvent, Step, StepRuns, Steps};
 use enodix_core::template::Variables;
@@ -205,13 +205,35 @@ async fn a_silent_link_is_lost_after_the_number_of_unanswered_keepalives_the_set
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_defaults_are_a_keepalive_per_connect_timeout_and_two_unanswered() {
+async fn the_defaults_are_a_keepalive_per_connect_timeout_and_no_anti_idle() {
     let server = TestSshServer::start().await;
     let target = server.target();
     assert_eq!(target.keepalive, Keepalive::PerConnectTimeout);
-    assert_eq!(target.keepalive_max, DEFAULT_KEEPALIVE_MAX);
-    assert_eq!(DEFAULT_KEEPALIVE_MAX, 2);
     assert_eq!(target.anti_idle, None);
+}
+
+/// IOS-XE answers no keepalive while a command is in a slow part (#667).
+#[test]
+fn unless_set_the_keepalives_unanswered_last_three_minutes() {
+    let timeout = Duration::from_secs(15);
+    let every = |seconds| Keepalive::Every(Duration::from_secs(seconds));
+    for (keepalive, connect_timeout, most) in [
+        (Keepalive::PerConnectTimeout, timeout, 11),
+        (Keepalive::PerConnectTimeout, 2 * timeout, 5),
+        (every(5), timeout, 35),
+        (every(7), timeout, 25),
+        // Never fewer than two, nor more than the setting takes.
+        (every(60), timeout, 2),
+        (every(3600), timeout, 2),
+        (every(1), timeout, MAX_KEEPALIVE_MAX),
+        (Keepalive::Off, timeout, 2),
+    ] {
+        assert_eq!(
+            keepalive.default_max(connect_timeout),
+            most,
+            "{keepalive:?} {connect_timeout:?}"
+        );
+    }
 }
 
 // Anti-idle over SSH.
@@ -1425,7 +1447,7 @@ fn the_settings_inherit_like_the_others_and_default_to_how_it_always_was() {
 
     let c = settings("c.yaml");
     assert_eq!(c.keepalive, None);
-    assert_eq!(c.keepalive_max, from(2, Origin::Default));
+    assert_eq!(c.keepalive_max, from(11, Origin::Default));
     assert_eq!(c.anti_idle, from(Interval::Off, Origin::Default));
     assert_eq!(c.anti_idle_send, None);
 }
@@ -1473,7 +1495,7 @@ fn the_settings_reach_the_targets_of_a_host() {
     );
     let none = ssh("none.yaml");
     assert_eq!(none.keepalive, Keepalive::PerConnectTimeout);
-    assert_eq!(none.keepalive_max, 2);
+    assert_eq!(none.keepalive_max, 11);
     assert_eq!(none.anti_idle, None);
 
     let telnet = workspace

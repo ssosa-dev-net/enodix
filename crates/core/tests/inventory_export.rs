@@ -332,7 +332,7 @@ fn keepalive_and_anti_idle_are_exported_with_the_other_settings() {
     let export = all();
     let core = &host(&export, "Madrid/core-r1.yaml").settings;
     assert_eq!(core.keepalive, None);
-    assert_eq!(core.keepalive_max, 2);
+    assert_eq!(core.keepalive_max, 11);
     assert_eq!(core.anti_idle, Interval::Off);
     assert_eq!(core.anti_idle_send, None);
 

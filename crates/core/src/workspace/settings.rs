@@ -16,6 +16,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -23,7 +24,7 @@ use serde_norway::{Mapping, Value};
 
 use super::{detail_text, normalize, optional_text, plain, EditError};
 use crate::paste::{MAX_PASTE_LINE_DELAY_MS, MAX_PASTE_WAIT_PROMPT_SECS};
-use crate::session::{PortForward, PortNameRule};
+use crate::session::{Keepalive, PortForward, PortNameRule};
 
 /// File keys of the settings.
 pub(super) const PROTOCOL: &str = "protocol";
@@ -124,6 +125,16 @@ pub enum Interval {
     Seconds(u32),
 }
 
+/// The keepalive setting as a session is given it; unset, it sends one per
+/// connect timeout.
+pub(super) fn as_sent(keepalive: Option<&Effective<Interval>>) -> Keepalive {
+    match keepalive.map(|keepalive| keepalive.value) {
+        None => Keepalive::PerConnectTimeout,
+        Some(Interval::Off) => Keepalive::Off,
+        Some(Interval::Seconds(seconds)) => Keepalive::Every(Duration::from_secs(seconds.into())),
+    }
+}
+
 impl Interval {
     fn is_valid(self) -> bool {
         match self {
@@ -212,7 +223,8 @@ pub struct Settings {
     /// silent, in seconds, or `off` (#111). Unset: one per connect timeout.
     pub keepalive: Option<Interval>,
     /// How many keepalives may go unanswered before the session is lost (1
-    /// to [`MAX_KEEPALIVE_MAX`]; 2 unless set).
+    /// to [`MAX_KEEPALIVE_MAX`]). Unset: as many as fit in 3 minutes
+    /// ([`Keepalive::default_max`](crate::session::Keepalive::default_max)).
     pub keepalive_max: Option<u32>,
     /// How often the session sends the device something to keep it from
     /// logging the user out, in seconds, or `off` (#111).
@@ -712,7 +724,7 @@ pub struct EffectiveSettings {
     pub connect_timeout: Effective<u32>,
     /// `None`: one per connect timeout.
     pub keepalive: Option<Effective<Interval>>,
-    /// 2 by default.
+    /// By default as many as fit in 3 minutes, 2 at least.
     pub keepalive_max: Effective<u32>,
     /// Off by default.
     pub anti_idle: Effective<Interval>,
@@ -949,6 +961,16 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         }
     }
 
+    let connect_timeout = or_default(
+        nearest(levels, |s| s.connect_timeout),
+        DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    );
+    let keepalive = nearest(levels, |s| s.keepalive);
+    let keepalive_max = or_default(
+        nearest(levels, |s| s.keepalive_max),
+        as_sent(keepalive.as_ref()).default_max(Duration::from_secs(connect_timeout.value.into())),
+    );
+
     EffectiveSettings {
         protocol: or_default(nearest(levels, |s| s.protocol), Protocol::Ssh),
         port: nearest(levels, |s| s.port),
@@ -960,15 +982,9 @@ pub(super) fn resolve(levels: &[Level<'_>]) -> EffectiveSettings {
         x11_forwarding: or_default(nearest(levels, |s| s.x11_forwarding), X11Forwarding::Off),
         answer_login: or_default(nearest(levels, |s| s.answer_login), false),
         enter_enable: or_default(nearest(levels, |s| s.enter_enable), false),
-        connect_timeout: or_default(
-            nearest(levels, |s| s.connect_timeout),
-            DEFAULT_CONNECT_TIMEOUT_SECONDS,
-        ),
-        keepalive: nearest(levels, |s| s.keepalive),
-        keepalive_max: or_default(
-            nearest(levels, |s| s.keepalive_max),
-            crate::session::DEFAULT_KEEPALIVE_MAX,
-        ),
+        connect_timeout,
+        keepalive,
+        keepalive_max,
         anti_idle: or_default(nearest(levels, |s| s.anti_idle), Interval::Off),
         anti_idle_send: nearest(levels, |s| s.anti_idle_send.clone()),
         break_sequence: nearest(levels, |s| s.break_sequence.clone()),

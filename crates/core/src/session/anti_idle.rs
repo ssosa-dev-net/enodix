@@ -3,7 +3,11 @@
 //!
 //! A keepalive is the SSH client's check that the link still answers: a
 //! session whose device stops answering is lost after
-//! [`SshTarget::keepalive_max`](super::SshTarget::keepalive_max) of them.
+//! [`SshTarget::keepalive_max`](super::SshTarget::keepalive_max) of them. A
+//! device can be silent and well: IOS-XE answers none while a command is in a
+//! slow part of its output (`show tech-support`: a minute and a half and
+//! more). So unless that number is set, it is as many as fit in
+//! [`SILENCE_ALLOWED`] (#667).
 //! Anti-idle is for devices that log the user out after a while without
 //! input: after that long without the user typing or pasting (what the user
 //! writes starts the wait again, as in SecureCRT), the session sends
@@ -35,10 +39,16 @@ use super::{HostKeyAsker, HostKeyDecision, HostKeyQuestion, QuestionId, SessionI
 use crate::approvals::Approvals;
 use crate::guard::{CommandGuard, Pieces};
 use crate::known_hosts::HostKey;
-use crate::workspace::Encoding;
+use crate::workspace::{Encoding, MAX_KEEPALIVE_MAX};
 
-/// How many keepalives may go unanswered when nothing sets it.
+/// The fewest keepalives that may go unanswered when nothing sets it; see
+/// [`Keepalive::default_max`].
 pub const DEFAULT_KEEPALIVE_MAX: u32 = 2;
+
+/// How long a device may answer nothing before its connection is lost, when
+/// no number of keepalives is set: at least this, but for keepalives so
+/// frequent that their number reaches [`MAX_KEEPALIVE_MAX`].
+pub const SILENCE_ALLOWED: Duration = Duration::from_secs(180);
 
 /// How often an SSH session sends a keepalive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +70,24 @@ impl Keepalive {
             Self::Off => None,
             Self::Every(every) => Some(every),
         }
+    }
+
+    /// How many may go unanswered when nothing sets it: the connection is
+    /// lost when the next one would be due, and by then the device was
+    /// silent for [`SILENCE_ALLOWED`].
+    pub fn default_max(self, connect_timeout: Duration) -> u32 {
+        let every = self
+            .interval(connect_timeout)
+            .unwrap_or(SILENCE_ALLOWED)
+            .as_millis()
+            .max(1);
+        let fit = SILENCE_ALLOWED
+            .as_millis()
+            .div_ceil(every)
+            .saturating_sub(1);
+        u32::try_from(fit)
+            .unwrap_or(MAX_KEEPALIVE_MAX)
+            .clamp(DEFAULT_KEEPALIVE_MAX, MAX_KEEPALIVE_MAX)
     }
 }
 

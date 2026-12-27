@@ -458,8 +458,9 @@
       effective: (e) => e.keepalive_max,
       note:
         "The session is lost once this many keepalives in a row went unanswered " +
-        "(2 unless set). Raise it, with a longer keepalive, for a link that " +
-        "drops out for a while and comes back.",
+        "(unless set, as many as fit in 3 minutes, and at least 2: some devices " +
+        "answer none while a long command runs). Lower it to notice a dead " +
+        "link sooner.",
     },
     {
       key: "anti_idle",

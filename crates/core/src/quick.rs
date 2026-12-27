@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::credentials::{ProfileError, Profiles};
 use crate::session::{
     Keepalive, SshAgent, SshAuth, SshTarget, TelnetTarget, DEFAULT_CONNECT_TIMEOUT,
-    DEFAULT_KEEPALIVE_MAX, DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
+    DEFAULT_SSH_PORT, DEFAULT_TELNET_PORT,
 };
 use crate::workspace::{EditError, HostId, Protocol, Settings, TerminalType, Workspace};
 
@@ -112,7 +112,7 @@ pub fn quick_ssh_target(
         x11_forwarding: None,
         connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         keepalive: Keepalive::PerConnectTimeout,
-        keepalive_max: DEFAULT_KEEPALIVE_MAX,
+        keepalive_max: Keepalive::PerConnectTimeout.default_max(DEFAULT_CONNECT_TIMEOUT),
         anti_idle: None,
         terminal_type: quick.terminal_type,
         proxy,

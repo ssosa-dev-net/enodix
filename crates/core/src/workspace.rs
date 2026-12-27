@@ -680,18 +680,7 @@ impl ResolvedHost {
     }
 
     fn keepalive(&self) -> Keepalive {
-        match self
-            .settings
-            .keepalive
-            .as_ref()
-            .map(|keepalive| keepalive.value)
-        {
-            None => Keepalive::PerConnectTimeout,
-            Some(Interval::Off) => Keepalive::Off,
-            Some(Interval::Seconds(seconds)) => {
-                Keepalive::Every(Duration::from_secs(seconds.into()))
-            }
-        }
+        settings::as_sent(self.settings.keepalive.as_ref())
     }
 
     /// What the host's sessions send while open to keep the device from

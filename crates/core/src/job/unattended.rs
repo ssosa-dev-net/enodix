@@ -709,7 +709,10 @@ fn ssh_target_fields(target: &SshTarget, field: &mut impl FnMut(&str)) {
         Keepalive::Off => "off".to_string(),
         Keepalive::Every(every) => every.as_millis().to_string(),
     });
-    field(&keepalive_max.to_string());
+    // The default as it always was written here: it changed once (#667), and
+    // no approval of a job is to lapse over how long a silence is allowed.
+    let unset = *keepalive_max == keepalive.default_max(*connect_timeout);
+    field(&if unset { 2 } else { *keepalive_max }.to_string());
     field(&format!("{terminal_type:?}"));
     jump_host_fields(jump_hosts, field);
     proxy_fields(proxy.as_ref(), field);
