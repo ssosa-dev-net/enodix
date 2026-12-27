@@ -10,7 +10,7 @@
 //! whose answer gives no table is listed with the reason, never left out in
 //! silence and never half read: its text is in the run.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,8 @@ mod library;
 pub mod textfsm;
 mod transcript;
 
+use library::{plain_command, Found, Library, NoTemplate, Source};
 pub use library::{shipped_template, shipped_templates, TEMPLATES_FOLDER};
-use library::{Found, Library, Source};
 use textfsm::{Cell, ReadError, Table, Template};
 use transcript::{Answer, Prompts};
 
@@ -80,7 +80,7 @@ const SHARED_COLUMNS: [(&str, [(&str, &str); 4]); 4] = [
 pub struct RunTables {
     /// The commands that have a template, in the order they were sent.
     pub commands: Vec<TabledCommand>,
-    /// What was typed that has none.
+    /// What was typed that has none, or is too short to tell.
     pub untabled: Vec<UntabledCommand>,
     /// The one asked for, or the first.
     pub table: Option<CommandTable>,
@@ -103,8 +103,10 @@ pub struct TabledCommand {
 #[serde(rename_all = "camelCase")]
 pub struct UntabledCommand {
     pub typed: String,
-    /// How often it was typed, on all hosts.
-    pub times: usize,
+    /// It is short for several commands, so none was guessed.
+    pub unclear: bool,
+    /// The names of the hosts it was typed on.
+    pub hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -118,7 +120,8 @@ pub struct CommandTable {
     pub more: usize,
     /// The columns that no host has anything in.
     pub empty_columns: Vec<String>,
-    /// The hosts that answered and have no row, and why.
+    /// The hosts that answered something and have no row, and why: also
+    /// those whose platform has no template for the command.
     pub without: Vec<WithoutTable>,
 }
 
@@ -158,6 +161,10 @@ struct HostPlatform {
     own_lines: Vec<String>,
     prompts: Prompts,
 }
+
+/// A command as a host was sent it, in small letters, and the name of its
+/// table or why it has none.
+type Typed = (String, Result<String, String>);
 
 /// The answers of a run's hosts to one command.
 struct Asked<'t> {
@@ -235,6 +242,8 @@ impl TablePlan {
             }
         }
         let mut asked: Vec<Asked<'_>> = Vec::new();
+        // What each host that answered was sent.
+        let mut sent: Vec<(usize, Vec<Typed>)> = Vec::new();
         for (index, platform, output) in &outputs {
             let host = &self.run.hosts[*index];
             let answers = platform.prompts.answers(output);
@@ -243,15 +252,23 @@ impl TablePlan {
                     .unread
                     .push(self.without(*index, "it answered no command"));
             }
+            let mut typed: Vec<Typed> = Vec::new();
             for answer in answers {
+                let plain = plain_command(answer.command).to_lowercase();
                 let template = library.find(&host.name, &platform.names, answer.command);
-                let Some(template) = template else {
-                    if !platform.own_lines.iter().any(|l| l == answer.command) {
-                        untabled(&mut found.untabled, answer.command);
+                let template = match template {
+                    Ok(template) => template,
+                    Err(why) => {
+                        if !platform.own_lines.iter().any(|l| l == answer.command) {
+                            let unclear = why == NoTemplate::Unclear;
+                            untabled(&mut found.untabled, answer.command, unclear, &host.name);
+                            typed.push((plain, Err(platform.no_template(why))));
+                        }
+                        continue;
                     }
-                    continue;
                 };
                 let name = template.title.clone();
+                typed.push((plain, Ok(name.clone())));
                 let answer = (*index, template, answer);
                 match asked.iter_mut().find(|asked| asked.name == name) {
                     Some(asked) => asked.answers.push(answer),
@@ -260,6 +277,9 @@ impl TablePlan {
                         answers: vec![answer],
                     }),
                 }
+            }
+            if !typed.is_empty() {
+                sent.push((*index, typed));
             }
         }
         found.commands = asked
@@ -277,8 +297,34 @@ impl TablePlan {
             Some(name) => asked.iter().find(|asked| asked.name == name),
             None => asked.first(),
         };
-        found.table = shown.map(|asked| self.table(&library, asked, most));
+        found.table = shown.map(|asked| self.table(&library, asked, &sent, most));
         Ok(found)
+    }
+
+    /// The hosts that were sent something and have no answer among `asked`,
+    /// by their place in the run, and why.
+    fn others(&self, asked: &Asked<'_>, sent: &[(usize, Vec<Typed>)]) -> Vec<(usize, String)> {
+        let commands = asked.answers.iter().map(|(.., answer)| answer.command);
+        let commands: HashSet<String> = commands
+            .map(|command| plain_command(command).to_lowercase())
+            .collect();
+        let have: HashSet<usize> = asked.answers.iter().map(|answer| answer.0).collect();
+        let mut others = Vec::new();
+        for (index, typed) in sent.iter().filter(|(index, _)| !have.contains(index)) {
+            let same = typed.iter().find(|(command, _)| commands.contains(command));
+            let reason = match same {
+                Some((_, Ok(table))) => format!("its answer is in the table “{table}”"),
+                Some((_, Err(reason))) => reason.clone(),
+                // It may be on its way there.
+                None if !self.run.hosts[*index].state.is_final() => continue,
+                None if typed.iter().any(|(_, table)| table.is_err()) => {
+                    "it was sent no command that has this table".into()
+                }
+                None => "it was not sent this command".into(),
+            };
+            others.push((*index, reason));
+        }
+        others
     }
 
     fn without(&self, index: usize, reason: impl Into<String>) -> WithoutTable {
@@ -290,7 +336,13 @@ impl TablePlan {
         }
     }
 
-    fn table(&self, library: &Library, asked: &Asked<'_>, most: usize) -> CommandTable {
+    fn table(
+        &self,
+        library: &Library,
+        asked: &Asked<'_>,
+        sent: &[(usize, Vec<Typed>)],
+        most: usize,
+    ) -> CommandTable {
         let end = Instant::now() + TABLE_LIMIT;
         let mut whole = CommandTable {
             name: asked.name.clone(),
@@ -298,28 +350,35 @@ impl TablePlan {
         };
         let mut loaded: HashMap<&Source, Result<Template, String>> = HashMap::new();
         let mut tables = Vec::new();
+        let mut without = self.others(asked, sent);
         for (index, found, answer) in &asked.answers {
             for source in &found.sources {
                 loaded.entry(source).or_insert_with(|| library.load(source));
             }
-            let templates = found.sources.iter().map(|source| loaded[source].as_ref());
+            let templates = found
+                .sources
+                .iter()
+                .map(|source| Ok((source, loaded[source].as_ref()?)));
             let left = end.saturating_duration_since(Instant::now());
             let read = templates
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(Clone::clone)
+                .map_err(|error: &String| error.clone())
                 .and_then(|templates| answer_table(&templates, answer, left.min(ANSWER_LIMIT)));
             match read {
                 Ok(table) if table.rows.is_empty() => {
                     let reason = "its answer has nothing that the template looks for";
-                    whole.without.push(self.without(*index, reason));
+                    without.push((*index, reason.into()));
                 }
                 Ok(table) => {
                     let table = with_shared_names(&found.sources[0].name, table);
                     tables.push((*index, table));
                 }
-                Err(reason) => whole.without.push(self.without(*index, reason)),
+                Err(reason) => without.push((*index, reason)),
             }
         }
+        without.sort_by_key(|(index, _)| *index);
+        let without = without.into_iter();
+        whole.without = without.map(|(i, why)| self.without(i, why)).collect();
 
         // The columns of all of them, the shared ones first.
         let mut places: BTreeMap<String, usize> = BTreeMap::new();
@@ -375,12 +434,35 @@ impl TablePlan {
     }
 }
 
-fn untabled(untabled: &mut Vec<UntabledCommand>, typed: &str) {
-    match untabled.iter_mut().find(|command| command.typed == typed) {
-        Some(command) => command.times += 1,
+impl HostPlatform {
+    fn no_template(&self, why: NoTemplate) -> String {
+        match why {
+            NoTemplate::None => format!(
+                "there is no template for this command on its platform, {}",
+                self.names[0]
+            ),
+            NoTemplate::Unclear => "what was typed is short for several commands: \
+                 type more of it to get a table"
+                .into(),
+        }
+    }
+}
+
+/// Notes that `typed`, sent to `host`, has no table.
+fn untabled(untabled: &mut Vec<UntabledCommand>, typed: &str, unclear: bool, host: &str) {
+    match untabled
+        .iter_mut()
+        .find(|c| c.typed == typed && c.unclear == unclear)
+    {
+        Some(command) => {
+            if command.hosts.last().is_none_or(|last| last != host) {
+                command.hosts.push(host.to_string());
+            }
+        }
         None => untabled.push(UntabledCommand {
             typed: typed.to_string(),
-            times: 1,
+            unclear,
+            hosts: vec![host.to_string()],
         }),
     }
 }
@@ -396,7 +478,7 @@ fn kept<T>(items: Vec<T>, used: &[bool]) -> Vec<T> {
 /// for it. The columns have the templates' own names.
 pub fn shipped_table(platform: &str, command: &str, text: &str) -> Option<Result<Table, String>> {
     let library = Library::shipped();
-    let found = library.find("", &[platform.to_string()], command)?;
+    let found = library.find("", &[platform.to_string()], command).ok()?;
     let answer = Answer {
         command,
         lines: textfsm::lines(text)
@@ -408,14 +490,14 @@ pub fn shipped_table(platform: &str, command: &str, text: &str) -> Option<Result
     let sources = found.sources.iter().map(|source| library.load(source));
     let templates: Result<Vec<Template>, String> = sources.collect();
     Some(templates.and_then(|templates| {
-        let templates: Vec<&Template> = templates.iter().collect();
+        let templates: Vec<(&Source, &Template)> = found.sources.iter().zip(&templates).collect();
         answer_table(&templates, &answer, ANSWER_LIMIT)
     }))
 }
 
 /// The table `templates` make of an answer, or why they make none.
 fn answer_table(
-    templates: &[&Template],
+    templates: &[(&Source, &Template)],
     answer: &Answer<'_>,
     limit: Duration,
 ) -> Result<Table, String> {
@@ -432,14 +514,22 @@ fn answer_table(
     };
     let end = Instant::now() + limit;
     let mut whole: Option<(Table, Vec<bool>)> = None;
-    for template in templates {
+    for (source, template) in templates {
         let left = end.saturating_duration_since(Instant::now());
         let table = template.read(&text, left).map_err(|error| match error {
             ReadError::Unknown { line, .. } => {
-                format!(
-                    "the template does not know line {} of its output",
-                    in_run(line)
-                )
+                let line = in_run(line);
+                if source.own {
+                    format!(
+                        "your template {} does not know line {line} of its output",
+                        source.name
+                    )
+                } else {
+                    format!(
+                        "ntc-templates has no template for output in this form: \
+                         the one it has does not know line {line}"
+                    )
+                }
             }
             ReadError::TooHard { line, .. } | ReadError::TooLong { line } => {
                 format!(

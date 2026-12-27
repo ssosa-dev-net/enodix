@@ -126,7 +126,13 @@ test("a host with no table says why, and what is left out is named", async () =>
         ],
       }),
       unread: [{ host: "b.yaml", name: "b", reason: "it has no platform" }],
-      untabled: [{ typed: "show foo", times: 1 }],
+      untabled: [
+        {
+          typed: "show foo",
+          unclear: false,
+          hosts: Array.from({ length: 12 }, (_, index) => `srl${index + 1}`),
+        },
+      ],
       problems: ["_templates/index: line 3"],
     }),
   );
@@ -135,7 +141,9 @@ test("a host with no table says why, and what is left out is named", async () =>
   expect(without[1]).toContain("it has no platform");
   expect(all("[data-table-cut]")[0].textContent).toContain("12 more rows");
   expect(document.body.textContent).toContain("Config register");
-  expect(all("[data-table-untabled]")[0].textContent).toContain("show foo");
+  expect(all("[data-table-untabled]")[0].textContent).toMatch(
+    /show foo:\s+srl1, .*, srl10 and 2 more/,
+  );
   expect(all("[data-table-problem]")[0].textContent).toContain("line 3");
 });
 
@@ -144,10 +152,17 @@ test("a command without a template says so instead of an empty table", async () 
     tables({
       commands: [],
       table: null,
-      untabled: [{ typed: "show foo", times: 2 }],
+      untabled: [
+        { typed: "show foo", unclear: false, hosts: ["a", "b"] },
+        { typed: "sh int br", unclear: true, hosts: ["n"] },
+      ],
     }),
   );
   expect(all("[data-table-none]")[0].textContent).toContain("show foo");
+  expect(all("[data-table-unclear]").length).toBe(1);
+  expect(all("[data-table-unclear]")[0].textContent).toContain(
+    "sh int br is short for several commands",
+  );
   expect(all("[data-table-export]")).toHaveLength(0);
 });
 

@@ -22,8 +22,8 @@ import {
   workspace,
 } from "./helpers.mjs";
 
-/** What two hosts answer to a show command, as one table (#712): typed short,
- * sorted, filtered, and the text of a host from its row. */
+/** What hosts answer to a show command, as one table (#712): typed short, one
+ * of them without a template, sorted, filtered, and the text of a host from its row. */
 export async function resultTables({ evaluate, screenshot, step }) {
   const json = (value) => JSON.stringify(value);
   const exists = (selector) =>
@@ -62,6 +62,11 @@ export async function resultTables({ evaluate, screenshot, step }) {
   );
   for (const name of ["tbl-r1", "tbl-r2"])
     writeFileSync(join(folder, `${name}.yaml`), "address: 127.0.0.1\n");
+  // Nobody has published templates for its platform.
+  writeFileSync(
+    join(folder, "tbl-r3.yaml"),
+    "address: 127.0.0.1\nplatform: frr\n",
+  );
   writeFileSync(
     snippetsFile,
     `${savedSnippets ?? ""}Table check: sh ip int brief\n`,
@@ -105,6 +110,12 @@ export async function resultTables({ evaluate, screenshot, step }) {
     ]);
     await screenshot("result-table");
     step("a command typed short became one table of both hosts");
+    await until("the host without a template named under it", () =>
+      evaluate(
+        `document.querySelector(${json(`${table} [data-table-without]`)})?.textContent.replace(/\\s+/g, " ").includes("tbl-r3 there is no template for this command on its platform, frr") ?? false`,
+      ),
+    );
+    step("a host whose platform has no template is named with the reason");
 
     await clickOn(`${table} [data-table-sort=interface]`);
     await untilRows("the ports in their order", [

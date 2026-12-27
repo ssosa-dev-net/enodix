@@ -299,10 +299,14 @@ fn a_host_without_a_table_says_why() {
         [
             (
                 "b".into(),
-                "the template does not know line 6 of its output".into()
+                "your template ios_show_ports.textfsm does not know line 6 of its output".into()
             ),
             ("c".into(), "its answer was cut off".into()),
-        ] as [(String, String); 2]
+            (
+                "f".into(),
+                "it was sent no command that has this table".into()
+            ),
+        ] as [(String, String); 3]
     );
     assert_eq!(
         said(&found.unread),
@@ -315,6 +319,67 @@ fn a_host_without_a_table_says_why() {
         ] as [(String, String); 2]
     );
     assert_eq!(found.untabled[0].typed, "show version");
+}
+
+/// What the lab found with real devices: some have no template, and some
+/// print what the one of ntc-templates was not written for.
+#[test]
+fn hosts_that_no_shipped_template_fits_are_named_under_the_table() {
+    let ports = |prompt: &str| session(prompt, &[("Show  ip int brief", PORTS)]);
+    let routes = "\nVRF: default\nSource Codes:\n       C - connected, S - static\n\n";
+    let version = "Hostname: j1\nModel: ptx10001-36mr\nJunos: 25.4R1-EVO\nYocto: 4.0.22\n";
+    let hosts = [
+        ("a", "ios", ports("a#")),
+        ("b", "srlinux", ports("A:b# ")),
+        ("c", "frr", ports("c# ")),
+        ("d", "ios", session("d#", &[("show version", "x\n")])),
+        ("e", "eos", session("e#", &[("show ip route", routes)])),
+        (
+            "f",
+            "junos",
+            session("lab@f> ", &[("show version", version)]),
+        ),
+    ];
+    let kept = Kept::new(&hosts, &[]);
+    let said = |command: &str| -> Vec<(String, String)> {
+        let table = kept.tables(Some(command)).table.unwrap();
+        let without = table.without.into_iter();
+        without.map(|w| (w.name, w.reason)).collect()
+    };
+    let none = |host: &str, platform: &str| {
+        let why = "there is no template for this command on its platform";
+        (host.to_string(), format!("{why}, {platform}"))
+    };
+    let brief = said("show ip interface brief");
+    assert_eq!(brief[..2], [none("b", "srlinux"), none("c", "frr")]);
+    let unsent: Vec<&str> = brief[2..].iter().map(|(_, why)| why.as_str()).collect();
+    assert_eq!(unsent, ["it was not sent this command"; 3]);
+
+    let unknown = |line: usize| {
+        format!(
+            "ntc-templates has no template for output in this form: \
+             the one it has does not know line {line}"
+        )
+    };
+    assert!(said("show ip route").contains(&("e".into(), unknown(5))));
+    assert!(said("show version").contains(&("f".into(), unknown(6))));
+
+    let untabled = kept.tables(None).untabled;
+    assert_eq!(untabled[0].typed, "Show  ip int brief");
+    assert_eq!(untabled[0].hosts, ["b", "c"]);
+}
+
+#[test]
+fn a_short_command_has_the_table_of_the_command_it_is_short_for() {
+    let output = session("r1#", &[("sh ip bgp su", "% BGP not active\n")]);
+    let found = Kept::new(&[("r1", "ios", output)], &[]).tables(None);
+    assert_eq!(found.commands[0].name, "show ip bgp summary");
+    // Brief or breakout: a guess would read it with the wrong template.
+    let output = session("n1#", &[("sh int br", "x\n"), ("show version", "x\n")]);
+    let found = Kept::new(&[("n1", "nxos", output)], &[]).tables(None);
+    assert_eq!(found.commands.len(), 1);
+    assert_eq!(found.untabled[0].typed, "sh int br");
+    assert!(found.untabled[0].unclear);
 }
 
 const UPTIME: &str = "Value UP (.+)\n\nStart\n  ^\\S+ uptime is ${UP} -> Record\n";
