@@ -150,7 +150,8 @@ it, and the terminals in tabs and split panes.
   pre-flight that is no longer current (another workspace was opened, or
   many jobs were planned since) refuses to start and offers Plan again.
   Closing the tab of a platform or a highlight rule asks first if what you
-  typed in its form is not saved; Cancel has the focus.
+  typed in its form is not saved, and closing **Neighbours** if you have not
+  added the hosts you chose; Cancel has the focus.
   When a snippet, platform or highlight rule changes on disk while it has
   unsaved edits, its tab shows both versions, with **Keep mine** and **Take
   theirs**. The host editor does so for each field or entry that both sides
@@ -482,7 +483,8 @@ it, and the terminals in tabs and split panes.
   workspace switcher, the vault's forms, the unlock and start-over screen,
   whether to save changes to a host or a snippet before its tab closes,
   saving a layout, opening one over Files tabs with transfers or text not
-  saved, over a platform or highlight rule form not saved, over an import past
+  saved, over a platform or highlight rule form not saved, over neighbours
+  chosen and not added, over an import past
   its file or over a job filled in and not started, closing jump host
   connections that sessions share, closing the main window, and closing a session window with live sessions (over that window).
   So does "Remove a comment from …?": it shows the comments that a change

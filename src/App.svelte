@@ -209,6 +209,7 @@
   import {
     leftBehind,
     openForms,
+    asksOverItsForm,
     unsavedFormIn,
     unsavedForms,
     unsavedFormsInTabs,
@@ -3609,7 +3610,7 @@
             style:width="{rect?.width ?? 0}px"
             style:height="{rect?.height ?? 0}px"
             onfocusin={(event) => {
-              if (item.view === "platforms" || item.view === "highlights")
+              if (asksOverItsForm(item.view))
                 formKeys.set(item.view, event.target as HTMLElement);
               if (
                 place &&

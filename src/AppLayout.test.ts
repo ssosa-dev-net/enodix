@@ -31,6 +31,44 @@ Element.prototype.scrollIntoView = () => {};
 
 const HOST = "r1.yaml";
 
+/** A neighbour list with one device that the workspace lacks. */
+const NEIGHBOURS = {
+  hosts: [
+    {
+      id: HOST,
+      name: "r1",
+      answered: "2026-12-26T02:00:00Z",
+      neighbours: 1,
+      notes: [],
+      failed: null,
+    },
+  ],
+  links: [
+    {
+      host: HOST,
+      localPort: "Gi1",
+      device: "new1",
+      port: "Gi2",
+      portDescription: null,
+      heard: ["lldp"],
+    },
+  ],
+  devices: [
+    {
+      key: "new1",
+      name: "new1",
+      chassis: null,
+      serial: null,
+      hardware: null,
+      description: null,
+      addresses: ["10.0.0.9"],
+      capabilities: [],
+      platform: null,
+      standing: { kind: "missing" },
+    },
+  ],
+};
+
 /** One pane with a view tab for each of `views`, from tab 1 on. */
 function layout(
   revision: number,
@@ -243,17 +281,35 @@ test.each([
     field: "[name=rule-name]",
     form: "The form for a new highlight rule",
   },
+  {
+    view: "neighbours",
+    add: "[data-neighbours=choose]",
+    field: "[name=neighbour-name]",
+    form: "The form for the neighbours to add as hosts",
+  },
 ])(
   "a form not saved in the $view tab is asked about",
   async ({ view, add, field, form }) => {
     shell.answer("platforms_list", () => ({ platforms: [], problems: [] }));
+    shell.answer("neighbours_list", () => NEIGHBOURS);
+    shell.answer("neighbours_add_plan", () => new Promise(() => {}));
     await start({ view, subject: null });
     await expect.poll(() => find(add), { timeout: 10_000 }).not.toBeNull();
+    if (view === "neighbours") await click("[data-neighbour-tick=new1]");
     await click(add);
     const name = find<HTMLInputElement>(field)!;
     name.value = "mine";
     name.dispatchEvent(new Event("input", { bubbles: true }));
     await settled();
+
+    // Closing the tab asks too, and Cancel keeps what was typed.
+    await click('[data-tab-bar] [data-tab="1"] [data-tab-close]');
+    expect(text("[data-confirm-close]")).toContain(
+      `Close ${form.replace("The", "the")}?`,
+    );
+    await click("[data-confirm-close] [data-confirm=cancel]");
+    expect(find("[data-confirm-close]")).toBeNull();
+    expect(find<HTMLInputElement>(field)!.value).toBe("mine");
 
     await openLayout();
     expect(text("[data-confirm-layout]")).toContain(

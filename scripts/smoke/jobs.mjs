@@ -3103,6 +3103,13 @@ export async function neighbours({ evaluate, screenshot, step }) {
     await clickOn(`${row} [data-neighbour-tick]`);
     await clickOn(`${view} [data-neighbours=choose]`);
     await until("the form to add it", () => exists(`${view}[data-step=add]`));
+    const closing = "[data-confirm-close][data-confirm-unsaved]";
+    await clickOn("[data-tab-view=neighbours] [data-tab-close]");
+    await until("the question about the form", () => exists(closing));
+    await clickOn(`${closing} [data-confirm=cancel]`);
+    await until("the question gone", async () => !(await exists(closing)));
+    if (!(await exists(`${view}[data-step=add]`)))
+      fail("Cancel did not keep the form");
     await evaluate(`(() => {
       const select = document.querySelector(${json(`${view} [name=neighbours-folder]`)});
       select.value = "Neighbours";
