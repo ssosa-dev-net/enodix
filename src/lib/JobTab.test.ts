@@ -1203,6 +1203,58 @@ test("a job says which hosts' logins a coming release refuses once it ended (#49
   ).toContain("1 done, 0 failed of 1.");
 });
 
+test("a finished backup says which of its hosts fail a configuration check (#710)", async () => {
+  liveJobs.jobs = [];
+  shell.answer("jobs_live", () => []);
+  shell.answer("jobs_forget_finished", () => null);
+  shell.answer("job_start", () => ({ id: 1, run: "run-1" }));
+  shell.answer("checks_run", () => ({
+    rules: [
+      {
+        rule: "Clock",
+        why: "",
+        problem: null,
+        results: [
+          {
+            host: "r1.yaml",
+            outcome: "failed",
+            reason: null,
+            findings: [],
+            more: 0,
+            new: true,
+          },
+        ],
+      },
+    ],
+    backups: [],
+  }));
+  const subject = addDraft({
+    workspace: rootAt("/ws"),
+    kind: "backup",
+    target: { kind: "folder", path: "" },
+    label: "lab",
+    planned: planned(1, { kind: "configBackup" }, true),
+  });
+  component = mount(JobTab, {
+    target: document.body.appendChild(document.createElement("div")),
+    props: { subject, onclose: () => {} },
+  });
+  await settle();
+  start().click();
+  await settle();
+  const said = () => document.querySelector("[data-backup-checks]");
+  expect(said()).toBeNull();
+  apply(
+    liveJobs.jobs.find((job) => job.id === 1)!,
+    {
+      kind: "finished",
+      hosts: [],
+    },
+  );
+  await settle();
+  expect(said()?.textContent).toContain("r1.yaml (Clock)");
+});
+
 test("a script does not start where the policy forbids script jobs, and filling in does (#176)", async () => {
   policy.view = {
     report: { settings: [{ setting: "script_jobs", rule: "forbidden" }] },

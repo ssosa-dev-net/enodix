@@ -202,6 +202,15 @@ fn an_entry_a_pull_changed_is_not_deleted() {
         |workspace| workspace.listed_rule("Down"),
         |workspace, shown| workspace.delete_highlight_rule(shown),
     );
+    refused_after_a_pull(
+        "_checks.yaml",
+        [
+            "NTP:\n  ios: {must_have: ntp server 10.0.0.1}\n",
+            "NTP:\n  ios: {must_have: ntp server 10.0.0.2}\n",
+        ],
+        |workspace| workspace.listed_check("NTP"),
+        |workspace, shown| workspace.delete_check_rule(shown),
+    );
     // A reset too: it deletes what the workspace changes of a built-in one.
     refused_after_a_pull(
         "_platforms.yaml",

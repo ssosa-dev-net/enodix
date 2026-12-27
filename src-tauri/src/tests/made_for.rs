@@ -535,7 +535,7 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
         json!({ "path": "Site", "name": "Elsewhere" }),
     );
 
-    // The forms for snippets, highlights and platforms.
+    // The forms for snippets, highlights, checks and platforms.
     twins.refuses(
         "snippet_save",
         json!({ "shown": null, "snippet": { "name": "Reload", "text": "reload" } }),
@@ -554,6 +554,14 @@ fn nothing_made_for_another_workspace_connects_or_changes_this_one() {
             "name": "Down", "pattern": "down", "color": "red", "enabled": true,
         } }),
     );
+    twins.refuses(
+        "check_rule_save",
+        json!({ "shown": null, "rule": {
+            "name": "No telnet", "enabled": true,
+            "parts": [{ "platforms": ["ios"], "mustNotHave": ["transport input telnet"] }],
+        } }),
+    );
+    twins.refuses("checks_run", json!({ "rules": null }));
     twins.refuses(
         "platform_save",
         json!({ "opened": null, "shown": null, "definition": {

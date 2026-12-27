@@ -6,6 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import type { ListedCheck } from "./checks";
 import type { JobStep, ListedSavedJob, SavedJob } from "./jobs";
 import { keptComments, mayGo, type LostComments } from "./lostComments.svelte";
 import { hostSavesDone } from "./hostSaves";
@@ -876,6 +877,8 @@ export interface WorkspaceView {
   snippets: Snippet[];
   /** The saved jobs, in file order. */
   saved_jobs: ListedSavedJob[];
+  /** The rules for the hosts' configurations (#710), in file order. */
+  check_rules: ListedCheck[];
   problems: Problem[];
   /**
    * Why what is shown is not what the folder holds now: it cannot be
@@ -1176,7 +1179,7 @@ export class ChangedOnDisk {
  * opened: the edit holds what the window showed before that. A save over an
  * entry that changed on disk, or its delete, fails with `ChangedOnDisk`.
  */
-async function editing<T>(
+export async function editing<T>(
   command: string,
   args: { workspace: WorkspaceRoot } & Record<string, unknown>,
 ): Promise<T> {

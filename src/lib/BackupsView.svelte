@@ -13,10 +13,15 @@
     openBackup,
     openConfigHistory,
   } from "./inventory.svelte";
+  import { failing, followChecks } from "./checkReport.svelte";
   import FolderSelect from "./FolderSelect.svelte";
+  import { openView } from "./views";
   import { findHost } from "./workspace";
 
   const workspace = $derived(inventory.workspace);
+
+  const checks = followChecks();
+  const fails = $derived(failing(checks.report).size);
 
   let hosts = $state<BackedUpHost[] | null>(null);
   let error = $state<string | null>(null);
@@ -100,6 +105,18 @@
           title="Back up the configuration of every host in this folder"
           onclick={backUp}>Back up…</button
         >
+      </div>
+      <div class="row">
+        <button
+          data-backups-checks
+          title="Check the latest backup of each host against your own rules"
+          onclick={() => openView("checks")}>Configuration checks</button
+        >
+        {#if fails > 0}
+          <span class="fails" data-backups-fail={fails}
+            >{fails === 1 ? "1 host fails" : `${fails} hosts fail`}</span
+          >
+        {/if}
       </div>
     </div>
     {#if hosts.length > 0}
@@ -225,6 +242,12 @@
     flex-wrap: wrap;
     gap: var(--space-1-5);
     padding: 0 var(--space-3);
+  }
+
+  .fails {
+    align-self: center;
+    color: var(--danger);
+    font-weight: var(--weight-semibold);
   }
 
   .hint {

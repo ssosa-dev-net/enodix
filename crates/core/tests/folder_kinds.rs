@@ -82,6 +82,7 @@ fn each_workspace_wide_file_and_a_folder_settings_file_count_as_a_workspace() {
         "_snippets.yaml",
         "_highlights.yaml",
         "_jobs.yaml",
+        "_checks.yaml",
         "_folder.yaml",
         "Lab/_folder.yaml",
     ] {

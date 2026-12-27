@@ -3,7 +3,7 @@
 //! not read or that changed since it read them.
 //!
 //! Every file kind (a host, a folder's settings, the platform definitions,
-//! saved filters, saved jobs, snippets, highlight rules, roles) is cut off at
+//! saved filters, saved jobs, snippets, highlight rules, checks, roles) is cut off at
 //! every line (and inside each line), given wrong types, unknown keys, a
 //! byte order mark, CRLF line ends, tabs, and text that is not UTF-8. What
 //! must hold: the rest of the workspace loads; a file that does not load is
@@ -20,6 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use enodix_core::checks::{CheckPart, CheckRule};
 use enodix_core::highlight::HighlightRule;
 use enodix_core::job::{JobStep, JobTarget};
 use enodix_core::platform::PlatformDefinition;
@@ -98,6 +99,23 @@ Up:
   enabled: false
 ";
 
+const CHECKS: &str = "\
+NTP servers:
+  why: Clocks must agree
+  except:
+    Madrid/core-r1.yaml: Lab
+  ios, eos:
+    must_have:
+      - ntp server * 10.0.0.1 *
+      - ntp server * 10.0.0.2 *
+    nothing_else: ntp server *
+SSH only:
+  enabled: false
+  ios:
+    each: line vty *
+    must_have: transport input ssh
+";
+
 const ROLES: &str = "\
 spine:
   name: Spine
@@ -111,7 +129,7 @@ struct Kind {
     good: &'static str,
 }
 
-const KINDS: [Kind; 8] = [
+const KINDS: [Kind; 9] = [
     Kind {
         file: "Madrid/core-r1.yaml",
         good: HOST,
@@ -139,6 +157,10 @@ const KINDS: [Kind; 8] = [
     Kind {
         file: "_highlights.yaml",
         good: HIGHLIGHTS,
+    },
+    Kind {
+        file: "_checks.yaml",
+        good: CHECKS,
     },
     Kind {
         file: "_roles.yaml",
@@ -281,6 +303,19 @@ fn edit(workspace: &mut Workspace, kind: &Kind) -> Option<Result<(), EditError>>
                 enabled: true,
             },
         ),
+        "_checks.yaml" => workspace.save_check_rule(
+            None,
+            &CheckRule {
+                name: "Banner".into(),
+                enabled: true,
+                parts: vec![CheckPart {
+                    platforms: vec!["ios".into()],
+                    must_have: vec!["banner login *".into()],
+                    ..CheckPart::default()
+                }],
+                ..CheckRule::default()
+            },
+        ),
         // Nothing in the app writes the roles file.
         _ => return None,
     })
@@ -370,7 +405,7 @@ fn every_file_kind_cut_off_anywhere_leaves_the_rest_names_itself_and_is_not_writ
 #[test]
 fn wrong_types_are_named_and_the_rest_loads() {
     let temp = workspace();
-    let variants: [(&str, &[&str]); 8] = [
+    let variants: [(&str, &[&str]); 9] = [
         (
             "Madrid/core-r1.yaml",
             &[
@@ -419,6 +454,16 @@ fn wrong_types_are_named_and_the_rest_loads() {
                 "Down: 5\n",
                 "- a\n",
                 "X:\n  pattern: '(open'\n  color: red\n",
+            ],
+        ),
+        (
+            "_checks.yaml",
+            &[
+                "NTP: 5\n",
+                "- a\n",
+                "X:\n  ios:\n    must_hav: x\n",
+                "X:\n  ios: {must_have: x}\n  except: [r1.yaml]\n",
+                "X:\n  ios: {nothing_else: x}\n",
             ],
         ),
         (
@@ -550,6 +595,7 @@ fn unknown_keys_and_entries_the_app_cannot_use_survive_its_edits() {
         ),
         ("_snippets.yaml", format!("{SNIPPETS}Odd: [a]\n"), "Odd"),
         ("_highlights.yaml", format!("{HIGHLIGHTS}Odd: 5\n"), "Odd"),
+        ("_checks.yaml", format!("{CHECKS}Odd: 5\n"), "Odd"),
     ];
     for (file, text, key) in extra {
         fs::write(root.join(file), &text).unwrap();

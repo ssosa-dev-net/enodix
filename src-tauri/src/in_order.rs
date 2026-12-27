@@ -47,6 +47,8 @@ pub(crate) const RUN: &[&str] = &[
     "filter_delete",
     "highlight_rule_save",
     "highlight_rule_delete",
+    "check_rule_save",
+    "check_rule_delete",
     "platform_save",
     "platform_delete",
     "snippet_save",

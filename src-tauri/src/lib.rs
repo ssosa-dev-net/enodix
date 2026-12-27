@@ -98,6 +98,7 @@ pub(crate) type AppHandle = tauri::AppHandle<Runtime>;
 pub(crate) type WebviewWindow = tauri::WebviewWindow<Runtime>;
 
 mod approvals;
+mod checks;
 mod computer_lock;
 mod drag_out;
 // The shell's tests have no webview.
@@ -959,6 +960,8 @@ struct WorkspaceView {
     snippets: Vec<Snippet>,
     /// The saved jobs, in file order, each with why it cannot run (if so).
     saved_jobs: Vec<ListedSavedJob>,
+    /// The rules for the hosts' configurations (#710), in file order.
+    check_rules: Vec<checks::ListedCheck>,
     problems: Vec<Problem>,
     /// `Workspace::unavailable`: why what is shown is not what the folder
     /// holds now (it cannot be reached, or is another workspace), if so.
@@ -1012,6 +1015,7 @@ impl Shell {
                     job: saved.clone(),
                 })
                 .collect(),
+            check_rules: checks::listed(workspace),
             problems: workspace.problems().to_vec(),
             unavailable: workspace.unavailable().map(|unavailable| UnavailableView {
                 message: unavailable.to_string(),
@@ -7745,6 +7749,11 @@ fn with_app(builder: tauri::Builder<Runtime>, start: Start) -> tauri::Builder<Ru
             highlight_built_in_rules,
             highlight_rule_save,
             highlight_rule_delete,
+            checks::checks_run,
+            checks::checks_export,
+            checks::checks_examples,
+            checks::check_rule_save,
+            checks::check_rule_delete,
             platform_save,
             platform_delete,
             snippet_find,

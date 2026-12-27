@@ -90,6 +90,25 @@ fn a_highlight_rule_changed_by_a_pull_is_shown_before_it_is_saved_over() {
 }
 
 #[test]
+fn a_check_changed_by_a_pull_is_shown_before_it_is_saved_over() {
+    let now = save_after_a_pull(
+        "_checks.yaml",
+        [
+            "Clock:\n  ios:\n    must_have: ntp server 10.0.0.1\n",
+            "Clock:\n  ios:\n    must_have: ntp server 10.0.0.2\n",
+        ],
+        "check_rule_save",
+        |workspace| workspace["check_rules"][0]["rule"].clone(),
+        |shown| {
+            let mut rule = shown.clone();
+            rule["enabled"] = json!(false);
+            json!({ "rule": rule })
+        },
+    );
+    assert_eq!(now["parts"][0]["mustHave"], json!(["ntp server 10.0.0.2"]));
+}
+
+#[test]
 fn an_entry_a_pull_removed_is_said_to_be_gone() {
     let now = save_after_a_pull(
         "_snippets.yaml",
