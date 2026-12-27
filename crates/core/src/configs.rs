@@ -49,6 +49,7 @@ mod recorded;
 pub use git::{
     GitOutcome, GitRepositories, MayHoldSecret, OuterRepository, RefusedFile, GIT_FILE_EXTENSION,
 };
+pub(crate) use mask::mask_each_line;
 pub use mask::{mask_config, mask_secrets, MaskRules, Masked, MASK};
 
 /// The extension of a version's file.

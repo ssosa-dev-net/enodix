@@ -15,7 +15,7 @@
 //! [`Outcome::NotChecked`].
 //!
 //! A line quoted in a result has its secrets masked
-//! ([`crate::configs::mask_config`]): results are copied into tickets and
+//! (as [`crate::configs::mask_config`] does): results are copied into tickets and
 //! reports, and the backup itself is one click away.
 
 use std::cell::OnceCell;
@@ -24,7 +24,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::configs::{
-    mask_config, BackedUpHost, ConfigError, ConfigStore, LastBackup, MaskRules, MASK,
+    mask_each_line, BackedUpHost, ConfigError, ConfigStore, LastBackup, MaskRules, MASK,
 };
 use crate::job::JobTarget;
 use crate::workspace::{HostId, Workspace};
@@ -390,9 +390,8 @@ struct Backup<'a> {
     host: &'a PlannedHost,
     text: &'a str,
     config: Config,
-    /// Its lines with their secrets masked; `None` when masking joined or
-    /// left out lines, so that they are not the same lines.
-    masked: OnceCell<Option<Vec<String>>>,
+    /// Its lines with their secrets masked, once one is quoted.
+    masked: OnceCell<Vec<String>>,
 }
 
 impl<'a> Backup<'a> {
@@ -407,23 +406,8 @@ impl<'a> Backup<'a> {
 
     /// The line at `index` as a result may quote it.
     fn quoted(&self, index: usize) -> String {
-        let masked = self.masked.get_or_init(|| {
-            let masked = mask_config(self.text, &self.host.mask).text;
-            let lines = crate::diff::lines(&masked);
-            let same = lines.len() == crate::diff::lines(self.text).len();
-            same.then(|| lines.iter().map(|line| line.trim().to_string()).collect())
-        });
-        match masked {
-            Some(lines) => lines[index].clone(),
-            None => {
-                // What comes after a line changes nothing about how it is
-                // masked, so up to there it is the last one.
-                let above = crate::diff::lines(self.text)[..=index].join("\n");
-                let masked = mask_config(&above, &self.host.mask).text;
-                let last = crate::diff::lines(&masked).last().map(|line| line.trim());
-                last.unwrap_or(MASK).to_string()
-            }
-        }
+        let masked = (self.masked).get_or_init(|| mask_each_line(self.text, &self.host.mask));
+        masked.get(index).map_or(MASK, |line| line.trim()).into()
     }
 }
 
@@ -529,10 +513,17 @@ fn check_part(
         });
     }
     let must_have = Pattern::all(&part.must_have);
-    let mut found = |line: Option<usize>, message: String| {
+    // Only what is listed is put into words.
+    let mut found = |block: &Block, line: Option<usize>, says: &dyn Fn() -> String| {
         if result.findings.len() < MAX_FINDINGS {
-            let line = line.map(|index| index + 1);
-            result.findings.push(Finding { message, line });
+            let place = block
+                .header
+                .map(|index| format!("{}: ", backup.quoted(index)))
+                .unwrap_or_default();
+            result.findings.push(Finding {
+                message: place + &says(),
+                line: line.map(|index| index + 1),
+            });
         } else {
             result.more += 1;
         }
@@ -542,13 +533,9 @@ fn check_part(
         Pattern::all(&part.nothing_else),
     );
     for block in &blocks {
-        let place = block
-            .header
-            .map(|index| format!("{}: ", backup.quoted(index)))
-            .unwrap_or_default();
         for (pattern, wanted) in must_have.iter().zip(&part.must_have) {
             if !there(block, pattern) {
-                found(block.header, format!("{place}missing `{wanted}`"));
+                found(block, block.header, &|| format!("missing `{wanted}`"));
             }
         }
         for index in block.lines.clone() {
@@ -560,10 +547,9 @@ fn check_part(
             } else {
                 continue;
             };
-            found(
-                Some(index),
-                format!("{place}{wrong} `{}`", backup.quoted(index)),
-            );
+            found(block, Some(index), &|| {
+                format!("{wrong} `{}`", backup.quoted(index))
+            });
         }
     }
     Ok(())

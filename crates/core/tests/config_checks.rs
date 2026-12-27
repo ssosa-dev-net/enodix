@@ -467,6 +467,42 @@ snmp-server community S3cretWord RW
     assert_eq!(lines, [Some(7), Some(8)]);
 }
 
+/// A certificate is many lines that masking makes one, so the lines after it
+/// are looked for by their own number.
+#[test]
+fn a_large_configuration_with_a_certificate_takes_no_time() {
+    let hex = "  30820330 30820218 A0030201 02020101 300D0609 2A864886 F70D0101 05050030\n";
+    let mut text = format!(
+        "hostname r1\ncrypto pki certificate chain TP\n certificate self-signed 01\n{}  \tquit\n",
+        hex.repeat(40)
+    );
+    let ports = 6_000;
+    for port in 0..ports {
+        text += &format!("interface Gi1/0/{port}\n switchport mode access\n no snmp trap\n");
+    }
+    let began = std::time::Instant::now();
+    let each = "    each: interface *\n    must_have: description *\n";
+    let found = Lab::found(each, &text);
+    assert_eq!(found.findings.len() + found.more, ports);
+    let last = &found.findings[MAX_FINDINGS - 1];
+    assert_eq!(
+        (last.message.as_str(), last.line),
+        (
+            "interface Gi1/0/49: missing `description *`",
+            Some(45 + 49 * 3)
+        )
+    );
+    let every = Lab::found("    must_not_have: '*'\n", &text);
+    assert_eq!(
+        every.findings.len() + every.more,
+        text.lines().count(),
+        "every line"
+    );
+    // Seconds, where it once masked the whole text again for each line.
+    let took = began.elapsed();
+    assert!(took < std::time::Duration::from_secs(60), "{took:?}");
+}
+
 #[test]
 fn very_many_findings_are_counted_and_not_listed() {
     let text: String = (0..500)

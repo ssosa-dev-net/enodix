@@ -74,6 +74,9 @@ export async function configurationChecks({ evaluate, screenshot, step }) {
     await screenshot("checks-example-form");
     await clickOn(`${view} [data-check=cancel]`);
     await clickOn(`${view} [data-checks=new]`);
+    await until("the examples again", () =>
+      exists(`${view} [data-checks=empty]`),
+    );
     await clickOn(`${view} [data-checks=empty]`);
     await until("the empty form", () => exists(`${view} [data-check-form]`));
     await fill(`${view} [name=check-name]`, "Interfaces");
@@ -159,6 +162,9 @@ export async function configurationChecks({ evaluate, screenshot, step }) {
     await clickOn("[role=dialog] form button.danger");
     await until("no rules left", () => exists(`${view} [data-checks-empty]`));
     await clickOn(`${view} [data-checks=new]`);
+    await until("the examples again", () =>
+      exists(`${view} [data-checks=empty]`),
+    );
     await clickOn(`${view} [data-checks=empty]`);
     await closeUnsavedForm(
       evaluate,

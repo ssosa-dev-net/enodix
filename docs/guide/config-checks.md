@@ -77,9 +77,9 @@ to a file for a spreadsheet or a report.
 ### After a backup
 
 The checks are made again after every backup. A finished backup job says which
-of its hosts fail a rule since that backup and passed with the version before,
-which is what you want to know after a change. The list marks them **new**. The
-**Backups** view shows how many hosts fail in all.
+of its hosts fail a rule since that backup and did not fail it with the version
+before, which is what you want to know after a change. The list marks them
+**new**. The **Backups** view shows how many hosts fail in all.
 
 For a scheduled backup nobody watches, run
 [`enodix-cli check`](cli.md#check-configurations) after it: it ends with 1 when

@@ -188,6 +188,7 @@
     zoomFont,
     type Preferences,
   } from "./preferences.svelte";
+  import { followOutput } from "./followOutput";
   import { readable } from "./palettes";
   import {
     discardSession,
@@ -1944,6 +1945,7 @@
     const serializer = new SerializeAddon();
     terminal.loadAddon(serializer);
     terminal.open(container);
+    followOutput(terminal);
     fit.fit();
     // Decoration over what the screen shows; the bytes are not touched.
     const highlights = highlightTerminal(terminal);
