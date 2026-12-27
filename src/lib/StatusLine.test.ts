@@ -72,14 +72,14 @@ test("nothing typed goes to a session that is not connected", () => {
   expect(says()).toBe("r1");
 });
 
-test("in a group it counts the connected ones, and never leaves production out", () => {
+test("in a group it never leaves production out, connected or not", () => {
   terminal.focus();
   show(true);
   expect(says()).toBe("Typing goes to 3 sessions, production not known yet");
   groupView.overview = members(
     ["connected", false],
-    ["connected", true],
     ["closed", true],
+    ["connecting", true],
   );
-  expect(says()).toBe("Typing goes to 2 sessions, 1 production");
+  expect(says()).toBe("Typing goes to 3 sessions, 2 production");
 });

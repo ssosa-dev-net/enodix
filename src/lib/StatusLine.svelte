@@ -82,13 +82,14 @@
     if (!session.member || (layout?.groupSize ?? 1) < 2)
       return `Typing goes to ${session.name}`;
     const { overview } = groupView;
-    // Not left out: production may be among them.
-    if (!overview)
-      return `Typing goes to ${layout?.groupSize} sessions, production not known yet`;
-    // One that is connecting or closed gets nothing.
-    const reached = overview.members.filter(({ link }) => link === "connected");
-    const production = reached.filter((member) => member.production).length;
-    return `Typing goes to ${reached.length === 1 ? "1 session" : `${reached.length} sessions`}${production > 0 ? `, ${production} production` : ""}`;
+    // Every member counts, connected or not: whether one is connected can
+    // change without the overview being read again, and production must not
+    // be left out.
+    const sessions = `Typing goes to ${layout?.groupSize} sessions`;
+    if (!overview) return `${sessions}, production not known yet`;
+    return overview.production > 0
+      ? `${sessions}, ${overview.production} production`
+      : sessions;
   });
 
   /** Whether a terminal has the keyboard: with the cursor in a field or a
