@@ -1560,9 +1560,6 @@
             ""}</pre>
       </details>
     </div>
-    {#if backingUp && finished}
-      <BackupChecks hosts={plan.hosts.map(({ id }) => id)} />
-    {/if}
     <div class="actions">
       {#if !finished && live !== null}
         {@const id = live.id}
@@ -1730,6 +1727,9 @@
         </details>
       {/each}
     </div>
+    {#if backingUp && finished}
+      <BackupChecks hosts={plan.hosts.map(({ id }) => id)} />
+    {/if}
     <div class="actions">
       {#if !finished && live !== null}
         {@const id = live.id}

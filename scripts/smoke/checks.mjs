@@ -153,8 +153,10 @@ export async function configurationChecks({ evaluate, screenshot, step }) {
     await screenshot("checks-form");
     await clickOn(`${view} [data-check=cancel]`);
     await clickOn(`${rule} [data-check=delete]`);
-    await until("the question", () => exists("[data-dialog] .danger"));
-    await clickOn("[data-dialog] .danger");
+    await until("the question", () =>
+      exists("[role=dialog] form button.danger"),
+    );
+    await clickOn("[role=dialog] form button.danger");
     await until("no rules left", () => exists(`${view} [data-checks-empty]`));
     await clickOn(`${view} [data-checks=new]`);
     await clickOn(`${view} [data-checks=empty]`);
