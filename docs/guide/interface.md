@@ -321,14 +321,14 @@ the main window, with a workspace open.
 Everything that needs room opens as a tab beside your terminals: the editor of
 a host, a job, a past run, the history of a host's configuration, Settings, the
 imports, the platform definitions, the highlight rules, the fill-in review,
-neighbours, the Python setup, and for each host its files, its port forwards
+neighbours, the configuration checks, the Python setup, and for each host its files, its port forwards
 and the network tools. They have an icon and no connection dot, move, split and
 close like session tabs, and never join multi-send.
 
-Closing the tab of a platform or a highlight rule asks first if what you typed
+Closing the tab of a platform, a highlight rule or a configuration check asks first if what you typed
 in its form is not saved, and closing **Neighbours** if you have not added the
-hosts you chose; Cancel has the focus. When a snippet, platform or highlight
-rule changes on disk while it has unsaved edits, its tab shows both versions,
+hosts you chose; Cancel has the focus. When a snippet, platform, highlight
+rule or configuration check changes on disk while it has unsaved edits, its tab shows both versions,
 with **Keep mine** and **Take theirs**. The host editor does so for each field
 or entry that both sides changed (see
 [Inventory](inventory.md#edit-files-by-hand-and-keep-them-in-git)).
@@ -371,6 +371,14 @@ workspace has it. It opens from the end of a search and from the palette.
 Neighbours the workspace lacks can be ticked and added as hosts in a folder you
 choose. **Neighbour list** in Settings lets the list renew itself; it is off
 until you turn it on. See [Neighbours](neighbours.md).
+
+### Configuration checks
+
+Your rules for what configurations must have and must not have, and what they
+found in the latest backup of each host. It opens from the **Backups** view,
+from a finished backup and from the palette. A line number opens the host's
+configuration history at that line. See [Configuration
+checks](config-checks.md).
 
 ### Network tools
 

@@ -111,6 +111,20 @@ export async function highlighting({
       .sort((a, b) => a.col - b.col);
     return json(got) === json(want) || Promise.reject(json(got));
   };
+  /** How far the terminal, and the elements round it, are scrolled. */
+  const scrolled = () =>
+    evaluate(`(() => {
+      const terminal = document.querySelector('${sessionSlot} .terminal');
+      const { viewportY, baseY, cursorY, length } = terminal.xterm.buffer.active;
+      const moved = [];
+      for (let e = terminal.querySelector("textarea"); e; e = e.parentElement)
+        if (e.scrollTop) moved.push(e.className + " " + e.scrollTop);
+      const canvas = terminal.querySelector(".xterm-screen canvas");
+      return JSON.stringify({ viewportY, baseY, cursorY, length, moved,
+        rows: terminal.xterm.rows, height: terminal.clientHeight,
+        screen: terminal.querySelector(".xterm-screen").style.height,
+        canvas: canvas?.style.height });
+    })()`);
   const setPreference = (name, value) =>
     evaluate(`(() => {
       const field = document.querySelector("[data-view=preferences] [name=${name}]");
@@ -251,10 +265,18 @@ export async function highlighting({
   await until("the rule listed", () =>
     exists("[data-highlight-rule=smoke-word][data-highlight-source=workspace]"),
   );
+  const before = await scrolled();
   await focusTerminal();
+  const focused = await scrolled();
   await type("hlrule SMOKEWORD\r");
   await until("the workspace rule's highlight", () =>
-    coloured("hlrule", [["SMOKEWORD", "magenta"]]),
+    coloured("hlrule", [["SMOKEWORD", "magenta"]]).catch(async (got) => {
+      // Where the terminal is scrolled to: only what it shows is coloured.
+      const now = await scrolled();
+      throw new Error(
+        `${got}; before ${before}, focused ${focused}, now ${now}`,
+      );
+    }),
   );
   step(
     "a rule added in the rules' tab was saved to the workspace and applied to the terminal beside it",

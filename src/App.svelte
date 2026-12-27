@@ -1870,7 +1870,8 @@
             item.view === "mobaxterm-import" ||
             item.view === "putty-import" ||
             item.view === "enrich" ||
-            item.view === "neighbours"
+            item.view === "neighbours" ||
+            item.view === "checks"
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
         }
@@ -2242,6 +2243,12 @@
           "Neighbours",
           "lldp cdp neighbors discovery topology ports cables connected",
           "What is connected to which port",
+        ],
+        [
+          "checks",
+          "Configuration checks",
+          "compliance audit rules standards backups configs",
+          "What the backups have and lack, by your rules",
         ],
         [
           "python-setup",
@@ -3847,6 +3854,10 @@
               />
             {:else if item.view === "neighbours" && inventory.workspace}
               <Lazy load={views.loadNeighbours} props={{}} />
+            {:else if item.view === "checks" && inventory.workspace}
+              {#key inventory.workspace.root}
+                <Lazy load={views.loadChecks} props={{}} />
+              {/key}
             {:else if item.view === "host" && inventory.workspace}
               <HostEditor
                 subject={item.subject}

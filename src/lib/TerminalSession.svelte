@@ -188,6 +188,7 @@
     zoomFont,
     type Preferences,
   } from "./preferences.svelte";
+  import { followOutput } from "./followOutput";
   import { readable } from "./palettes";
   import {
     discardSession,
@@ -1868,6 +1869,9 @@
    * own copy: what the session log recorded stays in its file.
    */
   function clearScrollback() {
+    // At the end first: else xterm.js takes the terminal for scrolled up, and
+    // it no longer follows the output.
+    xterm?.scrollToBottom();
     xterm?.clear();
   }
 
@@ -1944,6 +1948,7 @@
     const serializer = new SerializeAddon();
     terminal.loadAddon(serializer);
     terminal.open(container);
+    followOutput(terminal);
     fit.fit();
     // Decoration over what the screen shows; the bytes are not touched.
     const highlights = highlightTerminal(terminal);

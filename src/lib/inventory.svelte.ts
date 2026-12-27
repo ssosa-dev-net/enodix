@@ -18,6 +18,11 @@ import {
   type JobTarget,
   type SavedJob,
 } from "./jobs";
+import {
+  deleteCheckRule,
+  saveCheckRule as writeCheckRule,
+  type CheckRule,
+} from "./checks";
 import { FILTER_MATCHES, filterCondition } from "./filterEditor";
 import { kindOf, type JobKind } from "./jobTabs.svelte";
 import { keyMark } from "./keys";
@@ -410,6 +415,17 @@ async function planAndOpen(workspace: WorkspaceRoot, name: string) {
 /** Opens the config history of the host `id` in its tab (one per host). */
 export function openConfigHistory(id: string) {
   openView("configs", id);
+}
+
+/** The line a config history opens at (`openConfigAt`), until it does. */
+export const configAt = $state<{
+  current: { host: string; version: string; line: number } | null;
+}>({ current: null });
+
+/** Opens the config history of `host` at a line of the text of `version`. */
+export function openConfigAt(host: string, version: string, line: number) {
+  configAt.current = { host, version, line };
+  openView("configs", host);
 }
 
 /** Opens the Files tab of the host `id` (or brings it forward, #103). */
@@ -1049,6 +1065,39 @@ export async function deleteHighlightRule(
   shown: api.HighlightRule,
 ) {
   apply(await api.deleteHighlightRule(workspace, shown));
+}
+
+/** Saves a rule for configurations (in place of `shown`); rejects with why
+ * not. */
+export async function saveCheckRule(
+  workspace: WorkspaceRoot,
+  shown: CheckRule | null,
+  rule: CheckRule,
+) {
+  apply(await writeCheckRule(workspace, shown, rule));
+}
+
+/** Asks before deleting the rule `shown`. */
+export function removeCheckRule(shown: CheckRule) {
+  const workspace = workspaceHere();
+  const exceptions = shown.exceptions.length;
+  const also =
+    exceptions === 0
+      ? ""
+      : exceptions === 1
+        ? " Its exception goes with it."
+        : ` Its ${exceptions} exceptions go with it.`;
+  inventory.dialog = {
+    title: "Delete rule",
+    message: `Delete the rule ${shown.name}?${also} The backups are not touched.`,
+    fields: [],
+    confirm: "Delete",
+    danger: true,
+    onconfirm: () =>
+      inDialog(async () => {
+        apply(await deleteCheckRule(workspace, shown));
+      }),
+  };
 }
 
 /**

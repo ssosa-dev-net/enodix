@@ -18,7 +18,7 @@ interface Form {
 
 /** The view tabs that ask before they close over a form not saved. There is
  * one tab of each. */
-const FORM_VIEWS = ["platforms", "highlights", "neighbours"] as const;
+const FORM_VIEWS = ["platforms", "highlights", "neighbours", "checks"] as const;
 export type FormView = (typeof FORM_VIEWS)[number];
 
 /** Whether the tab of `view` asks so. */

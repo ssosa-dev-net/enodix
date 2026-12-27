@@ -20,6 +20,7 @@ use enodix_core::schedule::LATEST_START_MINUTES;
 use enodix_core::workspace::{folder_kind, FolderKind, Workspace};
 
 mod approvals;
+mod checks;
 mod credentials;
 mod jobs;
 mod logs;
@@ -53,6 +54,8 @@ Usage:
   {NAME} backup <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
                 [--production] [--plan] [--expect-digest <digest> [--confirm-guarded]]
                 [--allow-skipped] [--go-on-anyway | --scheduled <name> [--due <when>]] [--json]
+  {NAME} check <workspace folder> [--folder <path> | --filter <name> | --host <id>...]
+                [--rule <name>...] [--json | --csv]
   {NAME} logins list <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
                 [--json]
   {NAME} logins accept <workspace folder> [--profile <name>...] [--proxy-login <secret>...]
@@ -188,6 +191,17 @@ backup      backs up the configuration of the hosts in the limit (all of
             Mon,Fri 02:00. A run that starts more than {LATEST_START_MINUTES} minutes after
             the last of those times, as after a night the computer slept
             through, runs nothing.
+check       checks the newest backup of the hosts in the limit (all of them
+            without one) against the workspace's configuration checks that
+            are turned on, or only those named with --rule (repeated). It
+            reads the backups {PRODUCT} keeps on this computer: it connects
+            to nothing. Prints each check with how many hosts passed, failed
+            and were not checked, and what is wrong on which line, secrets
+            masked; --json prints it as JSON {{\"format\": 1, \"ok\": ...,
+            \"rules\": [...]}}, --csv as a table. Exit status 1: a host
+            failed, or a check names something the workspace does not have.
+            Hosts that could not be checked (no backup yet, say) are listed
+            and change nothing about the exit status.
 logins      the stored logins that wait for a yes before they go anywhere
             (as {PRODUCT}'s card of them shows them): a host file this
             computer has not seen, a changed address, port, proxy, way
@@ -408,6 +422,7 @@ fn command(args: &[String], test_run: bool) -> Result<(), Failure> {
         Some("netbox") => netbox::run(&args[1..]),
         Some("run") => jobs::run(&args[1..]),
         Some("backup") => jobs::backup(&args[1..]),
+        Some("check") => checks::run(&args[1..]),
         Some("clear-keychain") => credentials::clear_keychain(&args[1..]),
         Some("unregister-schedules") => schedules::unregister(&args[1..], test_run),
         Some("logins") => approvals::logins(&args[1..]),

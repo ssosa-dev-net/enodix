@@ -1487,12 +1487,17 @@ struct Output<'a> {
     rules: &'a MaskRules,
     places: place::Places,
     lines: Vec<String>,
+    /// For each of `lines`, the first line of the text it stands for.
+    from: Vec<usize>,
+    /// The line of the text that is being masked, from 0.
+    at: usize,
     flagged: Vec<usize>,
 }
 
 impl Output<'_> {
     fn push(&mut self, line: String, cr: &str) {
         self.lines.push(line + cr);
+        self.from.push(self.at);
     }
 
     /// One line outside a block: rules, the platform's, then the check.
@@ -1557,6 +1562,7 @@ impl Output<'_> {
             for line in broken {
                 let (line, cr) = split_cr(line);
                 self.push_masked(line, cr);
+                self.at += 1;
             }
         } else {
             let cr = split_cr(broken[broken.len() - 1]).1;
@@ -1584,16 +1590,43 @@ fn split_cr(line: &str) -> (&str, &str) {
 /// `text` masked with the built-in rules and `rules`, and the lines the
 /// check found (see the module's notes). Line endings are kept.
 pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
+    let out = masked_lines(text, rules);
+    Masked {
+        text: out.lines.join("\n"),
+        may_hold_secret: out.flagged,
+    }
+}
+
+/// What each line of `text` (as `\n` ends them) is once masked, to quote one
+/// by its number: the lines of a key or a certificate, which
+/// [`mask_config`] makes one, are each that one.
+pub(crate) fn mask_each_line(text: &str, rules: &MaskRules) -> Vec<String> {
+    let masked = masked_lines(text, rules);
+    let count = text.split('\n').count();
+    let mut each = Vec::with_capacity(count);
+    for (index, line) in masked.lines.iter().enumerate() {
+        let next = masked.from.get(index + 1).copied().unwrap_or(count);
+        while each.len() < next {
+            each.push(split_cr(line).0.to_string());
+        }
+    }
+    each
+}
+
+fn masked_lines<'r>(text: &str, rules: &'r MaskRules) -> Output<'r> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Output {
         rules,
         places: place::Places::default(),
         lines: Vec::with_capacity(lines.len()),
+        from: Vec::with_capacity(lines.len()),
+        at: 0,
         flagged: Vec::new(),
     };
     let mut index = 0;
     while index < lines.len() {
         let (line, cr) = split_cr(lines[index]);
+        out.at = index;
         index += 1;
         if let Some(begin) = pem_begin().find(line) {
             let (before, unknown) = mask_line(&line[..begin.start()]);
@@ -1642,9 +1675,11 @@ pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
             }
             if inside {
                 let (spaces, mark_cr) = mark_indent.unwrap_or((String::new(), cr));
+                out.at += 1;
                 out.push(format!("{spaces}{MASK}"), mark_cr);
             }
             if let Some((end, end_cr)) = end_line {
+                out.at = index - 1;
                 out.push(end, end_cr);
             }
             continue;
@@ -1680,14 +1715,47 @@ pub fn mask_config(text: &str, rules: &MaskRules) -> Masked {
             out.push_masked(line, cr);
         }
     }
-    Masked {
-        text: out.lines.join("\n"),
-        may_hold_secret: out.flagged,
-    }
+    out
 }
 
 /// `text` with every secret the built-in rules know replaced by [`MASK`]
 /// ([`mask_config`] with no platform rules).
 pub fn mask_secrets(text: &str) -> String {
     mask_config(text, &MaskRules::default()).text
+}
+
+#[cfg(test)]
+mod each_line {
+    use super::*;
+
+    /// Line by line it is what [`mask_config`] makes of the text up to that
+    /// line: what comes after a line does not change it.
+    #[test]
+    fn each_line_is_the_last_one_of_what_ends_with_it() {
+        let text =
+            "hostname r1\r\ncertificate self-signed 01\r\n  30820330 30820218 A0030201\r\n  \
+                    31312F30 2D060355 04031326\r\n  \tquit\r\nsnmp-server community Hidden RW\r\n\
+                    -----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUeM\nMIIBszCCAVmgAwIBAgIUeN\n\
+                    -----END CERTIFICATE-----\nusername bob password 7 02050D480809\n\
+                    -----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\nend\n";
+        let rules = MaskRules::default();
+        let each = mask_each_line(text, &rules);
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(each.len(), lines.len());
+        for (index, line) in each.iter().enumerate() {
+            let until = mask_config(&lines[..=index].join("\n"), &rules).text;
+            let last = until.split('\n').next_back().unwrap();
+            assert_eq!(line, split_cr(last).0, "line {}", index + 1);
+        }
+        assert_eq!(each[3], format!("  {MASK}"));
+        assert!(each[5].ends_with(&format!("{MASK} RW")), "{}", each[5]);
+        assert_eq!(each[13], "end");
+
+        // Lines joined by a `\` are quoted as the one they make.
+        let joined = "/interface wireless set password=\"Hid\\\n    den\" name=a\n/end";
+        let each = mask_each_line(joined, &rules);
+        assert_eq!(each.len(), 3);
+        assert!(!each.concat().contains("Hid"), "{each:?}");
+        assert_eq!(each[2], "/end");
+    }
 }

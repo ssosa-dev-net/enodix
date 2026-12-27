@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+use enodix_core::checks::CheckRule;
 use enodix_core::highlight::HighlightRule;
 use enodix_core::platform::PlatformDefinition;
 use enodix_core::workspace::{
@@ -26,6 +27,7 @@ pub trait AsListed {
     fn listed_snippet(&self, name: &str) -> Snippet;
     fn listed_job(&self, name: &str) -> SavedJob;
     fn listed_rule(&self, name: &str) -> HighlightRule;
+    fn listed_check(&self, name: &str) -> CheckRule;
     fn listed_definition(&self, name: &str) -> PlatformDefinition;
 }
 
@@ -83,6 +85,10 @@ impl AsListed for Workspace {
 
     fn listed_job(&self, name: &str) -> SavedJob {
         self.saved_job(name).unwrap().clone()
+    }
+
+    fn listed_check(&self, name: &str) -> CheckRule {
+        self.check_rule(name).unwrap().clone()
     }
 
     fn listed_rule(&self, name: &str) -> HighlightRule {
