@@ -323,19 +323,48 @@ fn no_neighbour_is_an_answer_and_a_refusal_is_none() {
         ),
         "error: the lldp subsystem is not running"
     );
-    // Without LLDP in the configuration, asked for JSON (#684).
+    // Without LLDP in the configuration, asked for JSON (#684): the answer of
+    // Junos OS Evolved 25.4R1.13, and that error in other shapes.
     let not_running = r#"{
     "xnm:error" : [
     {
-        "attributes" : {"xmlns" : "http://xml.juniper.net/xnm/1.1/xnm"},
-        "message" : [ { "data" : "the l2cpd-service subsystem is not running" } ]
+        "attributes" : {"xmlns" : "http://xml.juniper.net/xnm/1.1/xnm",
+                        "xmlns:xnm" : "http://xml.juniper.net/xnm/1.1/xnm"
+                       },
+        "message" : [
+        {
+            "data" : "the l2cpd-service subsystem is not running"
+        }
+        ],
+        "reason" : [
+        {
+            "daemon" : [
+            {
+                "data" : "l2cpd-service"
+            }
+            ],
+            "process-not-running" : [
+            {
+                "data" : [null]
+            }
+            ]
+        }
+        ]
+    }
+    ],
+    "cli" : [
+    {
+        "banner" : [
+        {
+        }
+        ]
     }
     ]
 }"#;
     for answer in [
         not_running.to_string(),
         not_running.replace(
-            r#"[ { "data" : "the l2cpd-service subsystem is not running" } ]"#,
+            "[\n        {\n            \"data\" : \"the l2cpd-service subsystem is not running\"\n        }\n        ]",
             r#""\nthe l2cpd-service subsystem is not running\n""#,
         ),
         format!(r#"{{"multi-routing-engine-results": [{{"item": [{not_running}]}}]}}"#),
