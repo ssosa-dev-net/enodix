@@ -38,3 +38,5 @@ Fixed
   button stays in the window [705].
 - After choosing a theme in the palette, the keys go back to the terminal
   [705].
+- After a first login, closing the tab showed that login's form again, although
+  it was saved [705].

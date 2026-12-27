@@ -2750,6 +2750,14 @@
           role: hostId ? hostRole(hostId) : null,
           profileLogin,
         };
+        // What was asked about this host is answered: an empty pane must
+        // not show it again once the tab is closed.
+        if (
+          view.kind !== "quick" &&
+          view.host.id === hostId &&
+          view.workspace === workspace
+        )
+          view = { kind: "quick" };
         // Serial and a local shell never go through one (`throughJumpHost`).
         if (hostId && workspace !== null && throughJumpHost(target)) {
           resolveSettings(workspace, { kind: "host", id: hostId }).then(
