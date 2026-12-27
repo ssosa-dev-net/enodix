@@ -1314,7 +1314,7 @@ export async function sessionAction(
     );
     const offered = await evaluate(`(() => {
       const entry = document.querySelector(${JSON.stringify(entry)});
-      return !!entry && !entry.disabled;
+      return !!entry && entry.getAttribute("aria-disabled") !== "true";
     })()`);
     if (offered) {
       try {

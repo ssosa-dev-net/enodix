@@ -1561,8 +1561,9 @@
   /**
    * The session's actions as things stand, for the header's menu and the
    * tab's context menu (#67). Their shortcuts are the window's (App).
+   * `all`: with those the header has buttons for (the palette's).
    */
-  export function actions(): SessionAction[] {
+  export function actions(all = false): SessionAction[] {
     const back = () => xterm?.focus();
     const list: SessionAction[] = [];
     if (ondetails) {
@@ -1595,7 +1596,7 @@
       });
     }
     // The header's own buttons, while it is too narrow for them.
-    if (onsnippets && folds.snippets) {
+    if (onsnippets && (all || folds.snippets)) {
       list.push({
         id: "snippets",
         label: "Snippets",
@@ -1603,7 +1604,7 @@
         run: onsnippets,
       });
     }
-    if (folds.search) {
+    if (all || folds.search) {
       list.push({
         id: "search",
         label: "Search the scrollback",
@@ -1884,8 +1885,7 @@
       return;
     }
     const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    // Right-aligned under the button (SessionMenu keeps it in the window).
-    menuAt = { x: box.right - 192, y: box.bottom + 2 };
+    menuAt = { x: box.right, y: box.bottom + 2 };
   }
 
   /** Gives the terminal the font, scrollback and colours chosen. */
@@ -3349,6 +3349,7 @@
       entries={actions()}
       x={menuAt.x}
       y={menuAt.y}
+      alignRight
       opener={menuButton}
       onclose={() => {
         menuAt = null;

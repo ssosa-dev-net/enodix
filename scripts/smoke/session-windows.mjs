@@ -2129,7 +2129,7 @@ export async function sessionWindows({ evaluate, devtools, screenshot, step }) {
     const refused = await until("the menu's Open in window", () =>
       evaluate(`(() => {
         const entry = document.querySelector("[data-session-actions] [data-session-action=open-in-window]");
-        return entry && { disabled: entry.disabled, title: entry.title };
+        return entry && { disabled: entry.ariaDisabled === "true", title: entry.title };
       })()`),
     );
     await clickOn(menu);
@@ -2745,7 +2745,7 @@ export async function severalInAWindow({
       const entry = await until("the menu", () =>
         window.evaluate(`(() => {
           const entry = document.querySelector("[data-session-actions] [data-session-action=dock-all]");
-          return entry ? { title: entry.title, disabled: entry.disabled } : document.querySelector("[data-session-actions]") && "none";
+          return entry ? { title: entry.title, disabled: entry.ariaDisabled === "true" } : document.querySelector("[data-session-actions]") && "none";
         })()`),
       );
       fail(`${error.message}: ${json(entry)}`);

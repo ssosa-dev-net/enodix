@@ -58,6 +58,7 @@
     workspaceHere,
     type Item,
   } from "./inventory.svelte";
+  import Menu, { type MenuItem } from "./Menu.svelte";
   import { openTool } from "./probes.svelte";
   import {
     allHosts,
@@ -119,45 +120,69 @@
    * earlier one is dropped. */
   let menus = 0;
   /** Where the add control's menu is open, if it is. */
-  let adding = $state<{ x: number; y: number } | null>(null);
+  let adding = $state<{ x: number; y: number; opener: Element } | null>(null);
 
   function openAdd(event: MouseEvent) {
     if (adding) {
       adding = null;
       return;
     }
-    const box = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    adding = { x: box.left, y: box.bottom + 4 };
+    const opener = event.currentTarget as HTMLElement;
+    const box = opener.getBoundingClientRect();
+    adding = { x: box.left, y: box.bottom + 4, opener };
   }
 
   /** The add control's entries: what it creates, in the selected folder
    * (or the selected host's). */
-  const additions: [string, string, () => void][] = [
-    ["host", "New host…", () => newHost(targetFolder())],
-    ["folder", "New folder…", () => newFolder(targetFolder())],
-    ["csv", "Import from CSV…", () => openCsvImport(targetFolder())],
-    ["nornir", "Import from Nornir…", () => openNornirImport(targetFolder())],
-    [
-      "ssh-config",
-      "Import from SSH config…",
-      () => openSshConfigImport(targetFolder()),
-    ],
-    [
-      "securecrt",
-      "Import from SecureCRT…",
-      () => openSessionImport("securecrt", targetFolder()),
-    ],
-    [
-      "mobaxterm",
-      "Import from MobaXterm…",
-      () => openSessionImport("mobaxterm", targetFolder()),
-    ],
-    [
-      "putty",
-      "Import from PuTTY or KiTTY…",
-      () => openSessionImport("putty", targetFolder()),
-    ],
-    ["export", "Export hosts…", () => void exportHosts()],
+  const additions: (MenuItem & { id: string })[] = [
+    { id: "host", label: "New host…", run: () => newHost(targetFolder()) },
+    {
+      id: "folder",
+      label: "New folder…",
+      run: () => newFolder(targetFolder()),
+    },
+    {
+      id: "csv",
+      label: "Import from CSV…",
+      run: () => openCsvImport(targetFolder()),
+      attributes: { "data-open-csv-import": "true" },
+    },
+    {
+      id: "nornir",
+      label: "Import from Nornir…",
+      run: () => openNornirImport(targetFolder()),
+      attributes: { "data-open-nornir-import": "true" },
+    },
+    {
+      id: "ssh-config",
+      label: "Import from SSH config…",
+      run: () => openSshConfigImport(targetFolder()),
+      attributes: { "data-open-ssh-config-import": "true" },
+    },
+    {
+      id: "securecrt",
+      label: "Import from SecureCRT…",
+      run: () => openSessionImport("securecrt", targetFolder()),
+      attributes: { "data-open-securecrt-import": "true" },
+    },
+    {
+      id: "mobaxterm",
+      label: "Import from MobaXterm…",
+      run: () => openSessionImport("mobaxterm", targetFolder()),
+      attributes: { "data-open-mobaxterm-import": "true" },
+    },
+    {
+      id: "putty",
+      label: "Import from PuTTY or KiTTY…",
+      run: () => openSessionImport("putty", targetFolder()),
+      attributes: { "data-open-putty-import": "true" },
+    },
+    {
+      id: "export",
+      label: "Export hosts…",
+      run: () => void exportHosts(),
+      attributes: { "data-export-hosts": "true" },
+    },
   ];
 
   /** Applies the saved filter `name`, or clears it when it is applied. */
@@ -330,92 +355,70 @@
     openBackup({ kind: "filter", name }, `the hosts of ${name}`);
   }
 
-  /** Moves a menu opened near the window's bottom or right edge back
-   * inside it, whole (a host's menu is long). */
-  function inWindow(element: HTMLElement) {
-    const fit = () => {
-      const box = element.getBoundingClientRect();
-      const margin = 4;
-      if (box.bottom > window.innerHeight - margin)
-        element.style.top = `${Math.max(margin, window.innerHeight - box.height - margin)}px`;
-      if (box.right > window.innerWidth - margin)
-        element.style.left = `${Math.max(margin, window.innerWidth - box.width - margin)}px`;
-    };
-    fit();
-    // Entries can change once the host's settings are resolved.
-    const observer = new ResizeObserver(fit);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }
-
-  /** An entry of the tree's context menu: `id` is its `data-menu`. */
-  interface Entry {
-    id: string;
-    label: string;
-    action: () => void;
-    /** Why it cannot be used now, if it cannot. */
-    blocked?: string | null;
+  /** An entry that cannot be used now says why, in place of its tooltip. */
+  function unless(blocked: string | null): Partial<MenuItem> {
+    return blocked === null ? {} : { disabled: true, title: blocked };
   }
 
   /** The menu's entries for a selection of several hosts: connecting to
    * each (#147), the jobs, each on exactly those hosts (#110), and
    * changing, moving and deleting them (#147). */
-  function severalEntries(ids: string[]): Entry[] {
+  function severalEntries(ids: string[]): MenuItem[] {
     const target = { kind: "hosts" as const, ids };
     const label = jobTargetLabel(target);
     return [
       {
         id: "connect-all",
         label: "Connect",
-        action: () => void connectAll({ kind: "hosts", ids }),
+        run: () => void connectAll({ kind: "hosts", ids }),
       },
       {
         id: "run-snippet",
         label: "Run snippet…",
-        action: () => openJob(target, label),
+        run: () => openJob(target, label),
       },
       {
         id: "run-script",
         label: "Run script…",
-        action: () => openScript(target, label),
+        run: () => openScript(target, label),
       },
       {
         id: "send-file",
         label: "Send file…",
-        action: () => openSendFile(target, label),
+        run: () => openSendFile(target, label),
       },
       {
         id: "fetch-file",
         label: "Fetch file…",
-        action: () => openFetchFile(target, label),
+        run: () => openFetchFile(target, label),
       },
       {
         id: "back-up",
         label: "Back up configs",
-        action: () => openBackup(target, label),
+        run: () => openBackup(target, label),
       },
       {
         id: "enrich",
         label: "Fill in from devices…",
-        action: () => openEnrich(target, label),
+        run: () => openEnrich(target, label),
       },
       {
         id: "neighbours",
         label: "Find neighbours…",
-        action: () => openNeighbourSearch(target, label),
+        run: () => openNeighbourSearch(target, label),
       },
       {
         id: "edit-setting",
         label: "Edit setting…",
-        action: () => editSettingOf(ids),
+        run: () => editSettingOf(ids),
       },
-      { id: "move", label: "Move to…", action: () => moveHostsOf(ids) },
-      { id: "delete", label: "Delete…", action: () => removeHostsOf(ids) },
+      { id: "move", label: "Move to…", run: () => moveHostsOf(ids) },
+      { id: "delete", label: "Delete…", run: () => removeHostsOf(ids) },
     ];
   }
 
   /** The menu's entries for an item: every action of its details too. */
-  function entries(item: Item, settings: EffectiveSettings | null): Entry[] {
+  function entries(item: Item, settings: EffectiveSettings | null): MenuItem[] {
     if (item.kind === "host") {
       const host = workspace ? findHost(workspace.tree, item.id) : null;
       const name = host?.name ?? item.id;
@@ -424,55 +427,55 @@
         {
           id: "connect",
           label: "Connect",
-          action: () => connect(item),
-          blocked: ownWayBlocked(item.id, settings),
+          run: () => connect(item),
+          ...unless(ownWayBlocked(item.id, settings)),
         },
         ...otherWays(item.id, settings).map((way) => ({
           id: `connect-${way.protocol}`,
           label: `Connect by ${PROTOCOL_NAMES[way.protocol]}`,
-          action: () => connect(item, way.protocol),
-          blocked: way.blocked,
+          run: () => connect(item, way.protocol),
+          ...unless(way.blocked),
         })),
-        { id: "details", label: "Details", action: () => ondetails(item) },
+        { id: "details", label: "Details", run: () => ondetails(item) },
         {
           id: "run-snippet",
           label: "Run snippet…",
-          action: () => openJob(target, name),
+          run: () => openJob(target, name),
         },
         {
           id: "run-script",
           label: "Run script…",
-          action: () => openScript(target, name),
+          run: () => openScript(target, name),
         },
         {
           id: "send-file",
           label: "Send file…",
-          action: () => openSendFile(target, name),
+          run: () => openSendFile(target, name),
         },
         {
           id: "fetch-file",
           label: "Fetch file…",
-          action: () => openFetchFile(target, name),
+          run: () => openFetchFile(target, name),
         },
         {
           id: "back-up",
           label: "Back up config",
-          action: () => openBackup(target, name),
+          run: () => openBackup(target, name),
         },
         {
           id: "enrich",
           label: "Fill in from device…",
-          action: () => openEnrich(target, name),
+          run: () => openEnrich(target, name),
         },
         {
           id: "neighbours",
           label: "Find neighbours…",
-          action: () => openNeighbourSearch(target, name),
+          run: () => openNeighbourSearch(target, name),
         },
         {
           id: "config-history",
           label: "Config history",
-          action: () => openConfigHistory(item.id),
+          run: () => openConfigHistory(item.id),
         },
         // Over SSH: SSH hosts only (#103, #126).
         ...(settings?.protocol.value === "ssh"
@@ -480,13 +483,13 @@
               {
                 id: "files",
                 label: "Files",
-                action: () => openFiles(item.id),
+                run: () => openFiles(item.id),
               },
               // Without a terminal (#126).
               {
                 id: "port-forwards",
                 label: "Port forwards",
-                action: () => openForwards(item.id),
+                run: () => openForwards(item.id),
               },
             ]
           : []),
@@ -494,136 +497,118 @@
         {
           id: "ping",
           label: "Ping",
-          action: () => openTool("ping", item.id),
+          run: () => openTool("ping", item.id),
         },
         {
           id: "traceroute",
           label: "Traceroute",
-          action: () => openTool("trace", item.id),
+          run: () => openTool("trace", item.id),
         },
         {
           id: "log-folder",
           label: "Open log folder",
-          action: () =>
+          run: () =>
             openLogFolder(here, item.id).catch(
               (error) => (inventory.editError = String(error)),
             ),
         },
-        { id: "rename", label: "Rename…", action: () => rename(item) },
-        { id: "move", label: "Move to…", action: () => move(item) },
-        { id: "delete", label: "Delete…", action: () => remove(item) },
+        { id: "rename", label: "Rename…", run: () => rename(item) },
+        { id: "move", label: "Move to…", run: () => move(item) },
+        { id: "delete", label: "Delete…", run: () => remove(item) },
       ];
     }
     const target = { kind: "folder" as const, path: item.path };
     const label = folderLabel(item.path);
-    const creating: Entry[] = [
-      { id: "details", label: "Details", action: () => ondetails(item) },
+    const creating: MenuItem[] = [
+      { id: "details", label: "Details", run: () => ondetails(item) },
       {
         id: "connect-all",
         label: "Connect to all hosts",
-        action: () => void connectAll({ kind: "folder", path: item.path }),
+        run: () => void connectAll({ kind: "folder", path: item.path }),
       },
       {
         id: "new-folder",
         label: "New folder…",
-        action: () => newFolder(item.path),
+        run: () => newFolder(item.path),
       },
-      { id: "new-host", label: "New host…", action: () => newHost(item.path) },
+      { id: "new-host", label: "New host…", run: () => newHost(item.path) },
       {
         id: "import-csv",
         label: "Import CSV…",
-        action: () => openCsvImport(item.path),
+        run: () => openCsvImport(item.path),
       },
       {
         id: "import-nornir",
         label: "Import Nornir inventory…",
-        action: () => openNornirImport(item.path),
+        run: () => openNornirImport(item.path),
       },
       {
         id: "import-ssh-config",
         label: "Import SSH config…",
-        action: () => openSshConfigImport(item.path),
+        run: () => openSshConfigImport(item.path),
       },
       {
         id: "import-securecrt",
         label: "Import SecureCRT sessions…",
-        action: () => openSessionImport("securecrt", item.path),
+        run: () => openSessionImport("securecrt", item.path),
       },
       {
         id: "import-mobaxterm",
         label: "Import MobaXterm sessions…",
-        action: () => openSessionImport("mobaxterm", item.path),
+        run: () => openSessionImport("mobaxterm", item.path),
       },
       {
         id: "import-putty",
         label: "Import PuTTY or KiTTY sessions…",
-        action: () => openSessionImport("putty", item.path),
+        run: () => openSessionImport("putty", item.path),
       },
       {
         id: "run-snippet",
         label: "Run snippet…",
-        action: () => openJob(target, label),
+        run: () => openJob(target, label),
       },
       {
         id: "run-script",
         label: "Run script…",
-        action: () => openScript(target, label),
+        run: () => openScript(target, label),
       },
       {
         id: "send-file",
         label: "Send file…",
-        action: () => openSendFile(target, label),
+        run: () => openSendFile(target, label),
       },
       {
         id: "fetch-file",
         label: "Fetch file…",
-        action: () => openFetchFile(target, label),
+        run: () => openFetchFile(target, label),
       },
       {
         id: "back-up",
         label: "Back up configs",
-        action: () => openBackup(target, label),
+        run: () => openBackup(target, label),
       },
       {
         id: "enrich",
         label: "Fill in from devices…",
-        action: () => openEnrich(target, label),
+        run: () => openEnrich(target, label),
       },
       {
         id: "neighbours",
         label: "Find neighbours…",
-        action: () => openNeighbourSearch(target, label),
+        run: () => openNeighbourSearch(target, label),
       },
     ];
     if (item.path === "") return creating;
     return [
       ...creating,
-      { id: "rename", label: "Rename…", action: () => rename(item) },
-      { id: "move", label: "Move to…", action: () => move(item) },
-      { id: "delete", label: "Delete", action: () => remove(item) },
+      { id: "rename", label: "Rename…", run: () => rename(item) },
+      { id: "move", label: "Move to…", run: () => move(item) },
+      { id: "delete", label: "Delete", run: () => remove(item) },
     ];
   }
 </script>
 
-<svelte:window
-  {onpointermove}
-  {onpointerup}
-  onpointerdown={(event) => {
-    const target = event.target as Element;
-    if (menu && !target.closest(".menu")) menu = null;
-    if (adding && !target.closest(".menu, [data-add-menu]")) adding = null;
-  }}
-  onkeydown={(event) => {
-    if (event.key === "Escape") {
-      menu = null;
-      adding = null;
-    }
-  }}
-  onblur={() => {
-    menu = null;
-    adding = null;
-  }}
-/>
+<svelte:window {onpointermove} {onpointerup} />
 
 <div class="hosts">
   <header data-window-bar data-tauri-drag-region="deep">
@@ -881,9 +866,9 @@
           No hosts yet. Each host is a small file in the workspace folder: add
           one here, or import a list from a CSV file or a Nornir inventory.
         </p>
-        {#each additions.filter(([kind]) => kind !== "folder" && kind !== "export") as [kind, label, action] (kind)}
-          <button data-hosts-empty-add={kind} onclick={action}>
-            {#if kind === "host"}<Plus
+        {#each additions.filter(({ id }) => id !== "folder" && id !== "export") as { id, label, run } (id)}
+          <button data-hosts-empty-add={id} onclick={run}>
+            {#if id === "host"}<Plus
                 size={14}
                 aria-hidden="true"
               />{:else}<Upload size={14} aria-hidden="true" />{/if}
@@ -973,55 +958,29 @@
 {/if}
 
 {#if adding}
-  <div
-    class="menu"
-    role="menu"
-    data-add-entries
-    style:left="{adding.x}px"
-    style:top="{adding.y}px"
-  >
-    {#each additions as [kind, label, action] (kind)}
-      <button
-        role="menuitem"
-        data-add={kind}
-        data-open-csv-import={kind === "csv" || undefined}
-        data-open-nornir-import={kind === "nornir" || undefined}
-        data-open-ssh-config-import={kind === "ssh-config" || undefined}
-        data-open-securecrt-import={kind === "securecrt" || undefined}
-        data-open-mobaxterm-import={kind === "mobaxterm" || undefined}
-        data-open-putty-import={kind === "putty" || undefined}
-        data-export-hosts={kind === "export" || undefined}
-        onclick={() => {
-          adding = null;
-          action();
-        }}>{label}</button
-      >
-    {/each}
-  </div>
+  <Menu
+    entries={additions}
+    x={adding.x}
+    y={adding.y}
+    opener={adding.opener}
+    label="Add"
+    marker="data-add"
+    attributes={{ "data-add-entries": "" }}
+    onclose={() => (adding = null)}
+  />
 {/if}
 
 {#if menu}
-  <div
-    class="menu"
-    role="menu"
-    data-menu-hosts={menu.hosts?.length}
-    style:left="{menu.x}px"
-    style:top="{menu.y}px"
-    {@attach inWindow}
-  >
-    {#each menu.hosts ? severalEntries(menu.hosts) : entries(menu.item, menu.settings) as entry (entry.id)}
-      <button
-        role="menuitem"
-        data-menu={entry.id}
-        disabled={Boolean(entry.blocked)}
-        title={entry.blocked ?? undefined}
-        onclick={() => {
-          menu = null;
-          entry.action();
-        }}>{entry.label}</button
-      >
-    {/each}
-  </div>
+  <Menu
+    entries={menu.hosts
+      ? severalEntries(menu.hosts)
+      : entries(menu.item, menu.settings)}
+    x={menu.x}
+    y={menu.y}
+    label={menu.hosts ? `${menu.hosts.length} hosts` : "Actions"}
+    attributes={{ "data-menu-hosts": menu.hosts?.length }}
+    onclose={() => (menu = null)}
+  />
 {/if}
 
 <style>
@@ -1336,34 +1295,5 @@
     border: 1px solid var(--accent);
     border-radius: var(--radius-sm);
     opacity: 0.9;
-  }
-
-  .menu {
-    position: fixed;
-    z-index: 25;
-    display: grid;
-    min-width: 10rem;
-    /* Longer than a small window: it scrolls. */
-    max-height: calc(100vh - 8px);
-    overflow-y: auto;
-    padding: var(--space-1);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-  }
-
-  .menu button {
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: none;
-    text-align: left;
-    min-height: 0;
-    justify-content: normal;
-    padding: var(--space-1-5) var(--space-2-5);
-  }
-
-  .menu button:hover:not(:disabled) {
-    background: var(--selected);
   }
 </style>

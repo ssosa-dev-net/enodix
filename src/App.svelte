@@ -53,6 +53,11 @@
   } from "./lib/fileTransfers.svelte";
   import { addressBesides, hostConnection } from "./lib/hostConnect";
   import { hostSavesDone } from "./lib/hostSaves";
+  import {
+    sessionPaletteActions,
+    themePaletteActions,
+  } from "./lib/paletteActions";
+  import { connectedTo } from "./lib/recentHosts";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import CredentialsPrompt from "./lib/CredentialsPrompt.svelte";
   import AddressCheck from "./lib/AddressCheck.svelte";
@@ -173,7 +178,12 @@
     newHost,
     saveQuickHost,
     onHostsMoved,
+    jobTargetLabel,
     openBackup,
+    openFetchFile,
+    openJob,
+    openScript,
+    openSendFile,
     openConfigHistory,
     openCsvImport,
     openDetails,
@@ -1409,12 +1419,76 @@
         : [],
   );
 
-  /** What the palette does with the selected host, beside editing it: its
-   * port forwards without a terminal (#126). */
+  /** What the palette does with the selected hosts: the jobs of the host
+   * list's menu, by name, and what one host has besides. */
   const hostActions = $derived.by<PaletteAction[]>(() => {
-    const host = selectedHost();
-    if (!host) return [];
+    const several = inventory.several;
+    const host = several.length > 0 ? null : selectedHost();
+    const ids = host ? [host.id] : several;
+    if (ids.length === 0) return [];
+    const target = { kind: "hosts" as const, ids };
+    const name = host?.name ?? jobTargetLabel(target);
+    const jobs: PaletteAction[] = [
+      {
+        id: "host-run-snippet",
+        label: `Run snippet on ${name}`,
+        words: "job commands host selected",
+        detail: "A job in a tab",
+        icon: VIEWS.job.icon,
+        run: () => openJob(target, name),
+      },
+      {
+        id: "host-back-up",
+        label: `Back up ${name}`,
+        words: "job config configuration backup host selected",
+        detail: "A job in a tab",
+        icon: SIDE_VIEW_ICONS.backups,
+        run: () => openBackup(target, name),
+      },
+      {
+        id: "host-run-script",
+        label: `Run script for ${name}`,
+        words: "job python host selected",
+        detail: "A job in a tab",
+        icon: VIEWS.job.icon,
+        run: () => openScript(target, name),
+      },
+      {
+        id: "host-send-file",
+        label: `Send file to ${name}`,
+        words: "job upload copy firmware image host selected",
+        detail: "A job in a tab",
+        icon: VIEWS.job.icon,
+        run: () => openSendFile(target, name),
+      },
+      {
+        id: "host-fetch-file",
+        label: `Fetch file from ${name}`,
+        words: "job download copy host selected",
+        detail: "A job in a tab",
+        icon: VIEWS.job.icon,
+        run: () => openFetchFile(target, name),
+      },
+    ];
+    if (!host) return jobs;
     return [
+      ...jobs,
+      {
+        id: "host-files",
+        label: `Files of ${host.name}`,
+        words: "sftp browse upload download host selected",
+        detail: "Open in a tab",
+        icon: VIEWS.files.icon,
+        run: () => openFiles(host.id),
+      },
+      {
+        id: "host-config-history",
+        label: `Config history of ${host.name}`,
+        words: "backups versions compare diff host selected",
+        detail: "Open in a tab",
+        icon: SIDE_VIEW_ICONS.backups,
+        run: () => openConfigHistory(host.id),
+      },
       {
         id: "port-forwards",
         label: `Port forwards of ${host.name}`,
@@ -1440,6 +1514,17 @@
         run: () => openTool("trace", host.id),
       },
     ];
+  });
+
+  /** The session in front, for the palette: all its menu has. */
+  const frontActions = $derived.by<PaletteAction[]>(() => {
+    const tab = activePane?.active ?? null;
+    const session = tab === null ? undefined : sessions[tab];
+    if (!inventory.palette || tab === null || !session) return [];
+    return sessionPaletteActions(
+      terminals[tab]?.actions(true) ?? [],
+      session.name,
+    );
   });
 
   /** The palette's entries for kept layouts. */
@@ -2639,6 +2724,7 @@
       hostId && shown && shown.root === workspace
         ? findHost(shown.tree, hostId)
         : null;
+    if (hostId !== null) connectedTo(workspace, hostId);
     askForKeys(mark);
     void edit(
       {
@@ -4031,8 +4117,10 @@
     onsnippet={(snippet) => void sendSnippetFromView(snippet)}
     target={snippetTarget}
     actions={[
+      ...frontActions,
       ...paletteActions,
       ...hostActions,
+      ...themePaletteActions(),
       ...shellActions,
       ...vaultActions,
       ...layoutActions,

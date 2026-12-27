@@ -13,21 +13,35 @@
     /** What it does, beside its name (a shortcut, say). */
     detail: string;
     icon: Component<{ size?: number; "aria-hidden"?: boolean | "true" }>;
+    /** Listed, but cannot be used now: `detail` says why. */
+    blocked?: boolean;
+    /** Listed as the palette opens, before anything is typed. */
+    opening?: boolean;
     run: () => void;
   }
 
   /** The actions matching `query`: every typed word is part of the label
-   * or the words (none for an empty query). */
+   * or the words (none for an empty query). Those whose label begins with
+   * what is typed come first, then those with every word in the label. */
   export function matchActions(
     actions: readonly PaletteAction[],
     query: string,
   ): PaletteAction[] {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const typed = query.trim().toLowerCase();
+    const words = typed.split(/\s+/).filter(Boolean);
     if (words.length === 0) return [];
-    return actions.filter((action) => {
-      const text = `${action.label} ${action.words}`.toLowerCase();
-      return words.every((word) => text.includes(word));
-    });
+    const rank = (action: PaletteAction) => {
+      const label = action.label.toLowerCase();
+      if (label.startsWith(typed)) return 0;
+      if (words.every((word) => label.includes(word))) return 1;
+      const text = `${label} ${action.words.toLowerCase()}`;
+      return words.every((word) => text.includes(word)) ? 2 : 3;
+    };
+    return actions
+      .map((action) => ({ action, rank: rank(action) }))
+      .filter((each) => each.rank < 3)
+      .sort((a, b) => a.rank - b.rank)
+      .map((each) => each.action);
   }
 </script>
 
@@ -42,6 +56,7 @@
   } from "./inventory.svelte";
   import { keysNow } from "./keys";
   import { ignoreHeld } from "./overWindow";
+  import { recentHosts } from "./recentHosts";
   import {
     findHost,
     findSnippets,
@@ -84,6 +99,8 @@
 
   /** The most hits shown at once. */
   const LIMIT = 50;
+  /** The most hosts listed before anything is typed. */
+  const FIRST_HOSTS = 6;
 
   let query = $state(untrack(() => initial));
   let results = $state<SearchResults | null>(null);
@@ -93,11 +110,41 @@
   /** The snippets found, when the query searches snippets; else null. */
   let snippetHits = $state<Snippet[] | null>(null);
   const snippetMode = $derived(query.startsWith(SNIPPET_PREFIX));
-  /** The actions matching the query (none for an empty or snippet
-   * query). */
-  const commands = $derived(snippetMode ? [] : matchActions(actions, query));
+  /** Whether nothing is typed yet: it lists where one probably goes. */
+  const opening = $derived(query.trim() === "");
+  /** The actions matching the query; as it opens, those that fit the
+   * session in front. */
+  const commands = $derived(
+    snippetMode
+      ? []
+      : opening
+        ? actions.filter((action) => action.opening)
+        : matchActions(actions, query),
+  );
+  /** The hosts connected to last that are still there. */
+  const recent = $derived.by<SearchHit[]>(() => {
+    const workspace = inventory.workspace;
+    if (!workspace) return [];
+    return recentHosts(workspace.root)
+      .flatMap((id) => {
+        const host = findHost(workspace.tree, id);
+        return host
+          ? [{ id, name: host.name, address: host.address, matches: [] }]
+          : [];
+      })
+      .slice(0, FIRST_HOSTS);
+  });
   /** The hosts listed (before the commands). */
-  const hostCount = $derived(snippetHits ? 0 : (results?.hits.length ?? 0));
+  const hits = $derived(
+    snippetHits || !results
+      ? []
+      : !opening
+        ? results.hits
+        : recent.length > 0
+          ? recent
+          : results.hits.slice(0, FIRST_HOSTS),
+  );
+  const hostCount = $derived(hits.length);
   let list = $state<HTMLElement>();
   let input = $state<HTMLInputElement>();
 
@@ -178,14 +225,14 @@
   }
 
   function run(action: PaletteAction) {
+    if (action.blocked) return;
     keys.leave();
     onclose();
     action.run();
   }
 
   async function move(by: number) {
-    const count =
-      snippetHits?.length ?? (results?.hits.length ?? 0) + commands.length;
+    const count = snippetHits?.length ?? hostCount + commands.length;
     if (count === 0) return;
     active = (active + by + count) % count;
     await tick();
@@ -197,7 +244,7 @@
   /** The chosen hit, for the query as typed now: if Enter beats the
    * answer to the last keystroke, the best hit of a fresh search. */
   async function chosen(): Promise<SearchHit | undefined> {
-    if (answered === query) return results?.hits[active];
+    if (answered === query) return hits[active];
     return (await searchHosts(query, 1)).hits[0];
   }
 
@@ -269,7 +316,7 @@
       aria-expanded="true"
       aria-controls="palette-results"
       aria-activedescendant={(snippetHits?.length ??
-      (results?.hits.length ?? 0) + commands.length)
+      hostCount + commands.length)
         ? `palette-hit-${active}`
         : undefined}
     />
@@ -294,7 +341,12 @@
           {#if snippet.group}<span class="folder">{snippet.group}</span>{/if}
         </li>
       {/each}
-      {#each results?.hits ?? [] as hit, index (hit.id)}
+      {#if opening && hostCount > 0}
+        <li class="group" role="presentation">
+          {recent.length > 0 ? "Recent hosts" : "Hosts"}
+        </li>
+      {/if}
+      {#each hits as hit, index (hit.id)}
         {@const role = hostRole(hit.id)}
         {@const folder = parentPath(hit.id)}
         {@const more = detail(hit)}
@@ -317,6 +369,9 @@
           {#if folder}<span class="folder">{folder}</span>{/if}
         </li>
       {/each}
+      {#if opening && commands.length > 0 && !snippetHits}
+        <li class="group" role="presentation">This session</li>
+      {/if}
       {#each commands as command, offset (command.id)}
         {@const index = hostCount + offset}
         {@const Icon = command.icon}
@@ -324,7 +379,9 @@
           id="palette-hit-{index}"
           role="option"
           aria-selected={index === active}
+          aria-disabled={command.blocked}
           class:active={index === active}
+          class:blocked={command.blocked}
           data-index={index}
           data-palette-command={command.id}
           onclick={() => run(command)}
@@ -350,6 +407,8 @@
           {snippetHits.length === 1
             ? "1 snippet"
             : `${snippetHits.length} snippets`}
+        {:else if results && opening}
+          Type a name, an address or what you want to do
         {:else if results && results.total > results.hits.length}
           {results.hits.length} of {results.total} hosts
         {:else if results}
@@ -415,6 +474,18 @@
     font-size: var(--text-sm);
     cursor: pointer;
     white-space: nowrap;
+  }
+
+  li.group {
+    padding-top: var(--space-2);
+    color: var(--muted);
+    font-size: var(--text-xs);
+    cursor: default;
+  }
+
+  li.blocked {
+    color: var(--muted);
+    cursor: default;
   }
 
   li.active {
