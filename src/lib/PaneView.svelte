@@ -505,12 +505,20 @@
                 ? info.title
                 : `${info.title} (${STATE_TEXT[info.state]}${info.environment ? `, ${ENVIRONMENT_NAMES[info.environment]}` : ""}${info.member ? ", in the multi-send group" : ""})`}
               {@attach (element) => {
-                // The shown tab stays in sight when the tabs overflow.
-                if (pane.active === tab)
+                // The shown tab stays in sight when the tabs overflow, and
+                // as the pane gets narrower.
+                if (pane.active !== tab) return;
+                const show = () =>
                   element.scrollIntoView({
                     block: "nearest",
                     inline: "nearest",
                   });
+                show();
+                const strip = element.parentElement;
+                if (!strip) return;
+                const sizes = new ResizeObserver(show);
+                sizes.observe(strip);
+                return () => sizes.disconnect();
               }}
               onpointerdown={(event) => onpointerdown(event, tab)}
               {onpointermove}

@@ -40,3 +40,4 @@ Fixed
   [705].
 - After a first login, closing the tab showed that login's form again, although
   it was saved [705].
+- The shown tab stays in sight when its pane gets narrower [705].

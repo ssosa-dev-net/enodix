@@ -151,6 +151,8 @@ tools it has:
   Ping…, Move…);
 - **the themes** (type "theme").
 
+![The palette with a search for "mad-": hosts with their address and environment](../images/palette.png)
+
 The hosts connected to last are remembered on this computer only, for each
 workspace apart.
 

@@ -302,6 +302,7 @@ export async function quickConnections({
   if (
     JSON.stringify(headerEntries) !==
     JSON.stringify([
+      "duplicate",
       // The header's button that has no room in a pane as narrow as this.
       "snippets",
       "select-all",
@@ -316,7 +317,6 @@ export async function quickConnections({
       "record",
       // A quick session can be saved as a host (#132).
       "save-as-host",
-      "duplicate",
       "open-in-window",
       "disconnect",
     ])
