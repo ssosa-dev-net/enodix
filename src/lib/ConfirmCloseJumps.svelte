@@ -69,14 +69,14 @@
 
 {#if asked}
   <div
-    class="backdrop"
+    class="window-backdrop"
     use:overWindow={done}
     role="dialog"
     aria-modal="true"
     aria-labelledby="close-jumps-title"
     data-confirm-close-jumps
   >
-    <div class="card">
+    <div class="question-card">
       <h2 id="close-jumps-title">
         {asked.connections === 0
           ? "No connection to a jump host is shared now"
@@ -118,31 +118,14 @@
 {/if}
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-  }
-
-  .card {
+  .question-card {
     width: min(28rem, 100%);
     max-height: 100%;
     overflow: auto;
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
   }
 
   h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
+    overflow-wrap: normal;
   }
 
   ul {
@@ -152,18 +135,7 @@
     overflow-wrap: anywhere;
   }
 
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
-  }
-
   .error {
     color: var(--danger);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

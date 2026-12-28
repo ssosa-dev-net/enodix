@@ -65,7 +65,7 @@
 </script>
 
 <div
-  class="backdrop"
+  class="window-backdrop"
   use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
@@ -76,6 +76,7 @@
   data-close-window-edits={edits}
 >
   <form
+    class="question-card"
     onsubmit={(event) => {
       event.preventDefault();
       if (onlyFiles) onclosesessions();
@@ -118,43 +119,15 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
+  .window-backdrop {
     overflow: auto;
   }
 
-  form {
-    width: min(26rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    overflow-wrap: anywhere;
-  }
-
   p {
-    margin: 0;
-    font-size: var(--text-sm);
     overflow-wrap: anywhere;
   }
 
   .actions {
-    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

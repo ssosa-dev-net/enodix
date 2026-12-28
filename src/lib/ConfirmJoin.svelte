@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { onEscape } from "./keys";
   import { focusUncovered } from "./overWindow";
 
   interface Props {
@@ -19,13 +20,7 @@
   // reflex cancels: these are production devices.
   onMount(() => focusUncovered(cancel));
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      oncancel();
-    }
-  }
+  const onkeydown = onEscape(() => oncancel());
 </script>
 
 <div

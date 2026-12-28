@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SessionBar from "./SessionBar.svelte";
   import { cardHold } from "./cardHold.svelte";
   import { sizeText } from "./files";
   import type { ModemProtocol, TransferQuestion } from "./modem";
@@ -28,8 +29,7 @@
   });
 </script>
 
-<div
-  class="question"
+<SessionBar
   role="alert"
   data-transfer-question={question.kind}
   data-card-held={hold.held || undefined}
@@ -50,28 +50,4 @@
       ? "Stop here"
       : "Skip it"}</button
   >
-</div>
-
-<style>
-  .question {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-0-5) var(--space-2);
-    padding: var(--space-1) var(--space-2);
-    background: var(--surface);
-    border-top: 1px solid var(--accent);
-    font-size: var(--text-sm);
-  }
-
-  .reason {
-    flex: 1 1 14rem;
-    overflow-wrap: anywhere;
-  }
-
-  button {
-    min-height: var(--control-height-small);
-    padding: 0 var(--space-2);
-    font-size: var(--text-xs);
-  }
-</style>
+</SessionBar>

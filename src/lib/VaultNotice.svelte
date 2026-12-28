@@ -104,7 +104,7 @@
 </script>
 
 {#if missing}
-  <aside class="notice" aria-live="polite" data-vault-notice="missing">
+  <aside class="corner-notice" aria-live="polite" data-vault-notice="missing">
     <p class="title">The vault file is missing</p>
     <p class="detail">
       The vault was on, but its file is gone. Saved logins are not read from or
@@ -132,7 +132,7 @@
     </div>
   </aside>
 {:else if off && vaultRequired() && !notNow}
-  <aside class="notice" aria-live="polite" data-vault-notice="required">
+  <aside class="corner-notice" aria-live="polite" data-vault-notice="required">
     <p class="title">Turn on the vault to use saved logins</p>
     <p class="detail">
       Your organisation requires the vault, and it is off. Until you turn it on,
@@ -156,7 +156,7 @@
     </div>
   </aside>
 {:else if older}
-  <aside class="notice" aria-live="polite" data-vault-notice="older">
+  <aside class="corner-notice" aria-live="polite" data-vault-notice="older">
     <p class="title">This vault file is older</p>
     <p class="detail">
       It is older than the one last saved on this computer (a backup put back,
@@ -181,7 +181,7 @@
     </div>
   </aside>
 {:else if (toDecide || undecided.error) && !later}
-  <aside class="notice" aria-live="polite" data-vault-notice="undecided">
+  <aside class="corner-notice" aria-live="polite" data-vault-notice="undecided">
     <p class="title">
       {undecided.withheld !== null
         ? "The vault's logins are not used yet"
@@ -204,35 +204,7 @@
 {/if}
 
 <style>
-  .notice {
-    /* In the bottom notices (BottomNotices.svelte), which place it. */
-    display: grid;
-    gap: var(--space-1-5);
-    padding: var(--space-3) var(--space-3);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--warning);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
-  }
-
-  p {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-
-  .title {
-    font-weight: var(--weight-semibold);
-  }
-
   .detail {
     color: var(--muted);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-1-5);
   }
 </style>

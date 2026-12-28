@@ -154,7 +154,7 @@
 </script>
 
 {#if asked}
-  <aside class="notice" aria-live="polite" data-logins-waiting>
+  <aside class="corner-notice" aria-live="polite" data-logins-waiting>
     <p class="title">
       {waiting.length === 1
         ? "1 stored login waits"
@@ -224,27 +224,18 @@
 {/if}
 
 <style>
-  .notice {
-    /* In the bottom notices (BottomNotices.svelte), which place it. */
-    display: grid;
-    gap: var(--space-1-5);
-    padding: var(--space-3) var(--space-3);
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--warning);
-    border-radius: var(--radius-md);
-    box-shadow: var(--shadow);
-    font-size: var(--text-sm);
+  p {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .detail {
+    color: var(--muted);
   }
 
   section {
     display: grid;
     gap: var(--space-1);
-  }
-
-  p {
-    margin: 0;
-    overflow-wrap: anywhere;
   }
 
   .title,
@@ -255,10 +246,6 @@
   .profile {
     cursor: pointer;
     overflow-wrap: anywhere;
-  }
-
-  .detail {
-    color: var(--muted);
   }
 
   ul {
@@ -272,11 +259,5 @@
 
   code {
     font-family: var(--font-mono);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-1-5);
   }
 </style>

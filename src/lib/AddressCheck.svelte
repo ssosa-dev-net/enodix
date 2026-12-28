@@ -7,7 +7,7 @@
   // Stop is the safe answer and has the focus; nothing goes until "Send it
   // there", which keeps the new address for the next logins.
   import { onMount } from "svelte";
-  import { giveToCard } from "./keys";
+  import { giveToCard, onEscape } from "./keys";
   import { addressChangeText, type AddressChange } from "./credentials";
 
   interface Props {
@@ -30,13 +30,7 @@
     );
   });
 
-  function onkeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onstop();
-    }
-  }
+  const onkeydown = onEscape(() => onstop());
 
   const names = (proxy: boolean) => [
     ...new Set(
@@ -75,7 +69,7 @@
 
 <div class="overlay">
   <div
-    class="card"
+    class="question-card"
     bind:this={card}
     role="alertdialog"
     tabindex="-1"
@@ -111,30 +105,12 @@
 </div>
 
 <style>
-  .overlay {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
-  }
-
-  .card {
-    width: min(30rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
+  .question-card {
     border: 2px solid var(--warning);
-    border-radius: var(--radius-lg);
   }
 
   h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
+    overflow-wrap: normal;
   }
 
   ul {
@@ -146,16 +122,11 @@
   }
 
   p {
-    margin: 0;
-    font-size: var(--text-sm);
     color: var(--muted);
   }
 
   .actions {
-    display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 
   button.danger {

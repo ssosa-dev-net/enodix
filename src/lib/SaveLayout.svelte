@@ -22,7 +22,7 @@
 </script>
 
 <div
-  class="backdrop"
+  class="window-backdrop"
   use:overWindow={oncancel}
   role="dialog"
   aria-modal="true"
@@ -30,6 +30,7 @@
   data-save-layout
 >
   <form
+    class="question-card"
     onsubmit={(event) => {
       event.preventDefault();
       onsave(name);
@@ -61,34 +62,16 @@
 </div>
 
 <style>
-  .backdrop {
-    position: fixed;
-    inset: 0;
-    display: grid;
-    place-items: center;
+  .window-backdrop {
     padding: var(--space-4);
-    background: var(--backdrop);
   }
 
   form {
     width: min(24rem, 100%);
-    display: grid;
-    gap: var(--space-3);
-    padding: var(--space-4);
-    background: var(--dialog);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
   }
 
   h2 {
-    margin: 0;
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-  }
-
-  p {
-    margin: 0;
-    font-size: var(--text-sm);
+    overflow-wrap: normal;
   }
 
   .note {
@@ -97,11 +80,5 @@
 
   .error {
     color: var(--danger);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
   }
 </style>

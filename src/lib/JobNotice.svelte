@@ -1,22 +1,41 @@
 <script lang="ts">
   // A bar of the bottom notices (BottomNotices.svelte): a job still
   // running, a window not answering (`hung`), sessions not brought back.
-  // Its text and buttons are the caller's; a button with the class
-  // `dismiss` is drawn as the bar's close icon.
+  // Its text and buttons are the caller's; `ondismiss` adds the bar's close
+  // icon.
+  import X from "@lucide/svelte/icons/x";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
 
   interface Props extends HTMLAttributes<HTMLDivElement> {
     /** A window not answering: marked as a warning. */
     hung?: boolean;
+    ondismiss?: () => void;
+    /** The close icon's `data-job-notice`. */
+    dismissMark?: string;
     children: Snippet;
   }
 
-  let { hung = false, children, ...rest }: Props = $props();
+  let {
+    hung = false,
+    ondismiss,
+    dismissMark,
+    children,
+    ...rest
+  }: Props = $props();
 </script>
 
 <div class="job-notice" class:hung {...rest}>
   {@render children()}
+  {#if ondismiss}
+    <button
+      type="button"
+      class="compact dismiss"
+      data-job-notice={dismissMark}
+      aria-label="Dismiss"
+      onclick={ondismiss}><X size={14} aria-hidden="true" /></button
+    >
+  {/if}
 </div>
 
 <style>

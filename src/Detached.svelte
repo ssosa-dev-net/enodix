@@ -4,7 +4,6 @@
   // run view (live from the shell's record of jobs) or the config history
   // (refreshed on every backup), with Dock back. It follows the theme and
   // font preferences; closing it leaves a job running.
-  import { listen } from "@tauri-apps/api/event";
   import { invoke } from "@tauri-apps/api/core";
   import RunView from "./lib/RunView.svelte";
   import ConfigHistory from "./lib/ConfigHistory.svelte";
@@ -15,18 +14,12 @@
     setWorkspace,
     workspaceChanged,
   } from "./lib/inventory.svelte";
-  import {
-    fontStack,
-    showTheme,
-    loadPreferences,
-    preferences,
-    type Preferences,
-  } from "./lib/preferences.svelte";
   import { onWorkspaceChanged, type WorkspaceView } from "./lib/workspace";
   import { appName } from "./lib/session";
   import { dockBack, type DetachedView } from "./lib/windows";
   import { findHost } from "./lib/workspace";
   import WindowControls from "./lib/WindowControls.svelte";
+  import { followPreferences, followTheme } from "./lib/windowStart.svelte";
 
   // The idle lock of the vault (#96) counts this window's input too.
   followUserInput();
@@ -41,19 +34,8 @@
   let loaded = $state(false);
   let error = $state<string | null>(null);
 
-  void loadPreferences();
-  // Changed in the main window: shown here too.
-  void listen<Preferences>("preferences-changed", (event) => {
-    preferences.current = event.payload;
-  });
-
-  $effect(() => {
-    showTheme();
-    document.documentElement.style.setProperty(
-      "--font-mono",
-      fontStack(preferences.current.fontFamily),
-    );
-  });
+  followPreferences();
+  followTheme();
 
   void onWorkspaceChanged(workspaceChanged);
   invoke<WorkspaceView | null>("workspace_current").then(

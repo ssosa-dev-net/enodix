@@ -4,7 +4,7 @@
   // opens. Pane-scoped like the other questions about one session. Empty
   // or Skip goes on with no ticket; Escape does the same.
   import { onMount } from "svelte";
-  import { giveToCard } from "./keys";
+  import { giveToCard, onEscape } from "./keys";
 
   interface Props {
     /** The ticket typed, or null to go on without one. */
@@ -24,12 +24,7 @@
     onanswer(typed === "" ? null : typed);
   }
 
-  function keydown(event: KeyboardEvent) {
-    if (event.key !== "Escape") return;
-    event.preventDefault();
-    event.stopPropagation();
-    onanswer(null);
-  }
+  const onkeydown = onEscape(() => onanswer(null));
 </script>
 
 <div class="overlay">
@@ -39,7 +34,7 @@
     aria-label="Ticket for the session log"
     tabindex="-1"
     data-log-ticket
-    onkeydown={keydown}
+    {onkeydown}
   >
     <form onsubmit={submit}>
       <h2>Ticket for the session log</h2>
@@ -72,14 +67,7 @@
 
 <style>
   .overlay {
-    position: absolute;
-    inset: 0;
     z-index: 2;
-    display: grid;
-    place-items: center;
-    padding: var(--space-6);
-    background: var(--backdrop);
-    overflow: auto;
   }
 
   form {

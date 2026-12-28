@@ -15,7 +15,6 @@
   import ServerPlus from "@lucide/svelte/icons/server-plus";
   import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import Unlink from "@lucide/svelte/icons/unlink";
-  import X from "@lucide/svelte/icons/x";
   import ActivityRail, {
     SIDE_VIEW_ICONS,
     SIDE_VIEWS,
@@ -25,7 +24,7 @@
   } from "./lib/CommandPalette.svelte";
   import ConfirmClose from "./lib/ConfirmClose.svelte";
   import ConfirmJoin from "./lib/ConfirmJoin.svelte";
-  import PasteConfirm, { type PasteMember } from "./lib/PasteConfirm.svelte";
+  import PaneQuestion from "./lib/PaneQuestion.svelte";
   import ConfirmLostComments from "./lib/ConfirmLostComments.svelte";
   import {
     commentQuestions,
@@ -130,7 +129,6 @@
   import { refreshPython } from "./lib/python.svelte";
   import QuickConnect from "./lib/QuickConnect.svelte";
   import SnippetsView from "./lib/SnippetsView.svelte";
-  import SnippetVariables from "./lib/SnippetVariables.svelte";
   import TerminalSession from "./lib/TerminalSession.svelte";
   import SessionMenu, { type SessionAction } from "./lib/SessionMenu.svelte";
   import StatusLine from "./lib/StatusLine.svelte";
@@ -236,23 +234,17 @@
     profiles,
     refreshProfiles,
   } from "./lib/profiles.svelte";
-  import {
-    joinConfirmations,
-    NO_SAFETY,
-    type ShownControlLine,
-    type GuardedLine,
-  } from "./lib/paste";
+  import { joinConfirmations, NO_SAFETY } from "./lib/paste";
   import {
     expandForMembers,
     GroupPaste,
     onLayoutChanged,
     type ShownSession,
+    type TabPasteQuestion,
   } from "./lib/groupPaste";
   import {
     changePreferences,
-    fontStack,
     SETTINGS_SECTIONS,
-    showTheme,
     loadPreferences,
     loadReservedKeys,
     reservedKeys,
@@ -319,6 +311,8 @@
     mappedKey,
     markRawKey,
     typedLetter,
+    tabStepKey,
+    zoomKey,
   } from "./lib/keyBindings";
   import {
     armedStep,
@@ -336,7 +330,6 @@
     resolveSettings,
     type EffectiveSettings,
     restoreWorkspace,
-    type Environment,
     type Host,
     type PasteSafety,
     type Protocol,
@@ -344,6 +337,8 @@
     type WorkspaceView,
   } from "./lib/workspace";
   import { addRecorded, type Recorded } from "./lib/recordedSnippets";
+  import { noPageZoom, followTheme } from "./lib/windowStart.svelte";
+  import SlotQuestions from "./lib/SlotQuestions.svelte";
 
   /** What the active pane shows when it shows no session. */
   type View =
@@ -517,22 +512,7 @@
     answer: (join: boolean) => void;
   } | null>(null);
   /** A paste to the multi-send group waiting for the user's yes (#36). */
-  let groupPasteQuestion = $state<{
-    /** The tab pasted in, over whose terminal the question is shown. */
-    tab: TabId;
-    text: string;
-    lineCount: number;
-    environment: Environment | null;
-    members: PasteMember[];
-    /** The group's members, or the sessions shown (#119). */
-    scope: "group" | "shown";
-    controls: boolean;
-    controlLines: ShownControlLine[];
-    controlLineCount: number;
-    markerRemoved: boolean;
-    guarded: GuardedLine[];
-    answer: (send: boolean) => void;
-  } | null>(null);
+  let groupPasteQuestion = $state<TabPasteQuestion | null>(null);
 
   // The group's paste question is shown over the tab pasted in: if that
   // tab goes or is hidden, the paste is cancelled (nothing waits on it).
@@ -1168,6 +1148,19 @@
     for (const tab of tabs) openRestored(tab, together ?? undefined, mark);
   }
 
+  /** Names, in the header of `tab`, the host its connection goes through. */
+  function showJumpHost(tab: TabId, workspace: WorkspaceRoot, hostId: string) {
+    resolveSettings(workspace, { kind: "host", id: hostId }).then(
+      (settings) => {
+        const jump = jumpHostOf(hostId, settings);
+        if (sessions[tab]) sessions[tab].jumpHost = jump;
+      },
+      () => {
+        // The header then names no jump host; connecting says more.
+      },
+    );
+  }
+
   /** Opens the session of the closed tab `tab`, which the core released:
    * it connects as its target says. */
   function openRestored(
@@ -1183,17 +1176,7 @@
     if (session.hostId && session.source.kind === "target") {
       const { target } = session.source;
       if (throughJumpHost(target)) {
-        const hostId = session.hostId;
-        resolveSettings(session.workspace ?? NO_WORKSPACE, {
-          kind: "host",
-          id: hostId,
-        }).then(
-          (settings) => {
-            const jump = jumpHostOf(hostId, settings);
-            if (sessions[tab]) sessions[tab].jumpHost = jump;
-          },
-          () => {},
-        );
+        showJumpHost(tab, session.workspace ?? NO_WORKSPACE, session.hostId);
       }
     }
     requestKeys(mark);
@@ -1847,6 +1830,24 @@
   // review and neighbour tabs belong to the workspace they were opened in (host ids, run
   // ids and folders mean nothing elsewhere): switching closes them. Their
   // jobs go on running.
+  const OF_WORKSPACE = new Set<string>([
+    "job",
+    "run",
+    "configs",
+    "files",
+    "forwards",
+    "host",
+    "snippet",
+    "csv-import",
+    "nornir-import",
+    "ssh-config-import",
+    "securecrt-import",
+    "mobaxterm-import",
+    "putty-import",
+    "enrich",
+    "neighbours",
+    "checks",
+  ]);
   let shownRoot: string | null | undefined = undefined;
   $effect(() => {
     const root = inventory.workspace?.root ?? null;
@@ -1854,24 +1855,9 @@
       if (shownRoot !== undefined && root !== shownRoot) {
         for (const item of viewTabs) {
           if (
-            item.view === "job" ||
-            item.view === "run" ||
-            item.view === "configs" ||
-            item.view === "files" ||
-            item.view === "forwards" ||
+            OF_WORKSPACE.has(item.view) ||
             // Those of no host go on: they are about no workspace.
-            (item.view === "tools" && item.subject !== null) ||
-            item.view === "host" ||
-            item.view === "snippet" ||
-            item.view === "csv-import" ||
-            item.view === "nornir-import" ||
-            item.view === "ssh-config-import" ||
-            item.view === "securecrt-import" ||
-            item.view === "mobaxterm-import" ||
-            item.view === "putty-import" ||
-            item.view === "enrich" ||
-            item.view === "neighbours" ||
-            item.view === "checks"
+            (item.view === "tools" && item.subject !== null)
           )
             void edit({ kind: "closeTab", tab: item.tab }, undefined, false);
         }
@@ -2322,26 +2308,8 @@
     ).length,
   );
 
-  // Ctrl+scroll sizes the terminal font (TerminalSession), never the page.
-  // (Svelte's own wheel listeners are passive, so this one is added here.)
-  window.addEventListener(
-    "wheel",
-    (event) => {
-      if (event.ctrlKey) event.preventDefault();
-    },
-    { passive: false },
-  );
-
-  // The whole app follows the theme (themes.css), the system's by default.
-  $effect(() => {
-    showTheme();
-    // Text shown in monospace (outputs, configs) in the terminal font,
-    // here and in detached windows.
-    document.documentElement.style.setProperty(
-      "--font-mono",
-      fontStack(preferences.current.fontFamily),
-    );
-  });
+  noPageZoom();
+  followTheme();
 
   appName().then((value) => {
     name = value;
@@ -2774,15 +2742,7 @@
           view = { kind: "quick" };
         // Serial and a local shell never go through one (`throughJumpHost`).
         if (hostId && workspace !== null && throughJumpHost(target)) {
-          resolveSettings(workspace, { kind: "host", id: hostId }).then(
-            (settings) => {
-              const jump = jumpHostOf(hostId, settings);
-              if (sessions[tab]) sessions[tab].jumpHost = jump;
-            },
-            () => {
-              // The header then names no jump host; connecting says more.
-            },
-          );
+          showJumpHost(tab, workspace, hostId);
         }
       },
       false,
@@ -3386,22 +3346,19 @@
     if (!event.ctrlKey || event.altKey || event.metaKey) return null;
     // By position too, so that letters work on any keyboard layout.
     const letter = (name: string) => typedLetter(event, name);
-    if (
-      event.key === "Tab" ||
-      event.key === "PageDown" ||
-      event.key === "PageUp"
-    ) {
-      const forward =
-        event.key === "PageDown" || (event.key === "Tab" && !event.shiftKey);
-      if (event.key !== "Tab" && event.shiftKey) {
-        // Ctrl+Shift+PageUp/PageDown: moves the tab.
-        return tab === null
-          ? null
-          : () =>
-              void edit({ kind: "moveTabBy", tab, offset: forward ? 1 : -1 });
-      }
-      return () => void edit({ kind: forward ? "nextTab" : "previousTab" });
-    }
+    const step = tabStepKey(event);
+    if (step?.moves)
+      return tab === null
+        ? null
+        : () =>
+            void edit({
+              kind: "moveTabBy",
+              tab,
+              offset: step.forward ? 1 : -1,
+            });
+    if (step)
+      return () =>
+        void edit({ kind: step.forward ? "nextTab" : "previousTab" });
     // Each side view: Ctrl+Shift and a letter no terminal program needs.
     const chosen = event.shiftKey
       ? SIDE_VIEWS.find((each) => letter(each.key))
@@ -3410,30 +3367,11 @@
     return null;
   }
 
-  /** The terminal font size: Ctrl+= (or Ctrl++), Ctrl+-, Ctrl+0. These work
-   * with dialogs open too (the page itself never zooms). */
+  /** The terminal font size. These keys work with dialogs open too (the page
+   * itself never zooms). */
   function zoomShortcut(event: KeyboardEvent): (() => void) | null {
-    if (!event.ctrlKey || event.altKey || event.metaKey) return null;
-    if (
-      event.code === "Equal" ||
-      event.code === "NumpadAdd" ||
-      event.key === "+" ||
-      event.key === "="
-    ) {
-      return () => void zoomFont("in");
-    }
-    if (event.shiftKey) return null;
-    if (
-      event.code === "Minus" ||
-      event.code === "NumpadSubtract" ||
-      event.key === "-"
-    ) {
-      return () => void zoomFont("out");
-    }
-    if (event.code === "Digit0" || event.code === "Numpad0") {
-      return () => void zoomFont("reset");
-    }
-    return null;
+    const zoom = zoomKey(event);
+    return zoom && (() => void zoomFont(zoom));
   }
 
   /** Whether a press is a key of "send the next key as it is". */
@@ -3676,51 +3614,27 @@
                 nextKeyArmed={nextKey === tab}
               />
             {/if}
-            {#if groupPasteQuestion?.tab === tab}
-              {@const question = groupPasteQuestion}
-              <PasteConfirm
-                text={question.text}
-                lineCount={question.lineCount}
-                target={session.name}
-                environment={question.environment}
-                lineDelayMs={0}
-                members={question.members}
-                scope={question.scope}
-                controls={question.controls}
-                controlLines={question.controlLines}
-                controlLineCount={question.controlLineCount}
-                markerRemoved={question.markerRemoved}
-                guarded={question.guarded}
-                onsend={() => question.answer(true)}
-                oncancel={() => question.answer(false)}
-              />
-            {/if}
-            {#if asking?.tab === tab}
-              {@const { name: snippet, names, group, workspace } = asking}
-              <SnippetVariables
-                {snippet}
-                target={group ? groupName() : session.name}
-                environment={safetyOf(session).environment}
-                {names}
-                onsend={(answers) => {
-                  // Read before clearing `asking`, which these come from.
-                  const send = { snippet, tab, group, workspace };
-                  asking = null;
-                  requestKeys();
-                  void sendSnippet(
-                    send.snippet,
-                    answers,
-                    send.tab,
-                    send.group,
-                    send.workspace,
-                  );
-                }}
-                oncancel={() => {
-                  asking = null;
-                  requestKeys();
-                }}
-              />
-            {/if}
+            <SlotQuestions
+              paste={groupPasteQuestion?.tab === tab
+                ? groupPasteQuestion
+                : null}
+              asking={asking?.tab === tab ? asking : null}
+              name={session.name}
+              environment={safetyOf(session).environment}
+              groupName={groupName()}
+              onsend={(answers) => {
+                if (!asking) return;
+                // Read before clearing `asking`, which these come from.
+                const { name: snippet, group, workspace } = asking;
+                asking = null;
+                requestKeys();
+                void sendSnippet(snippet, answers, tab, group, workspace);
+              }}
+              oncancel={() => {
+                asking = null;
+                requestKeys();
+              }}
+            />
           </div>
         {/each}
         {#each viewTabs as item (item.tab)}
@@ -3880,37 +3794,20 @@
         {/each}
         {#if joining}
           {@const question = joining}
-          {@const rect =
-            question.pane === null ? undefined : rects[question.pane]}
-          <div
-            class="pane-question"
-            data-pane-dialog={question.pane}
-            style:left={rect ? `${rect.left}px` : "0"}
-            style:top={rect ? `${rect.top}px` : "0"}
-            style:width={rect ? `${rect.width}px` : "100%"}
-            style:height={rect ? `${rect.height}px` : "100%"}
-          >
+          <PaneQuestion pane={question.pane} {rects}>
             <ConfirmJoin
               production={question.production}
               joining={question.count}
               onjoin={() => question.answer(true)}
               oncancel={() => question.answer(false)}
             />
-          </div>
+          </PaneQuestion>
         {/if}
         {#if closingFiles}
           {@const question = closingFiles}
           {@const about = filesHost(question.tab)}
           {@const pane = placement.get(question.tab)?.pane}
-          {@const rect = pane === undefined ? undefined : rects[pane]}
-          <div
-            class="pane-question"
-            data-pane-dialog={pane}
-            style:left={rect ? `${rect.left}px` : "0"}
-            style:top={rect ? `${rect.top}px` : "0"}
-            style:width={rect ? `${rect.width}px` : "100%"}
-            style:height={rect ? `${rect.height}px` : "100%"}
-          >
+          <PaneQuestion {pane} {rects}>
             <ConfirmClose
               name={(inventory.workspace &&
                 findHost(inventory.workspace.tree, about)?.name) ??
@@ -3931,20 +3828,12 @@
                 requestKeys();
               }}
             />
-          </div>
+          </PaneQuestion>
         {/if}
         {#if closingForm}
           {@const question = closingForm}
           {@const pane = placement.get(question.tab)?.pane}
-          {@const rect = pane === undefined ? undefined : rects[pane]}
-          <div
-            class="pane-question"
-            data-pane-dialog={pane}
-            style:left={rect ? `${rect.left}px` : "0"}
-            style:top={rect ? `${rect.top}px` : "0"}
-            style:width={rect ? `${rect.width}px` : "100%"}
-            style:height={rect ? `${rect.height}px` : "100%"}
-          >
+          <PaneQuestion {pane} {rects}>
             <ConfirmClose
               name={question.form}
               state="connected"
@@ -3962,21 +3851,13 @@
                 void tick().then(() => field?.isConnected && field.focus());
               }}
             />
-          </div>
+          </PaneQuestion>
         {/if}
         {#if closing !== null && sessions[closing]}
           {@const tab = closing}
           {@const state = tabState(tab)}
           {@const pane = placement.get(tab)?.pane}
-          {@const rect = pane === undefined ? undefined : rects[pane]}
-          <div
-            class="pane-question"
-            data-pane-dialog={pane}
-            style:left={rect ? `${rect.left}px` : "0"}
-            style:top={rect ? `${rect.top}px` : "0"}
-            style:width={rect ? `${rect.width}px` : "100%"}
-            style:height={rect ? `${rect.height}px` : "100%"}
-          >
+          <PaneQuestion {pane} {rects}>
             <ConfirmClose
               name={sessions[tab].name}
               state={state === "disconnected" ? "connected" : state}
@@ -3987,7 +3868,7 @@
                 requestKeys();
               }}
             />
-          </div>
+          </PaneQuestion>
         {/if}
         {@const connectRect = rects[layout.activePane]}
         {#if activePane && activePane.active === null && connectRect}
@@ -4165,15 +4046,12 @@
   <PolicyNotice />
   <ScriptSessionCards />
   {#if lockFailure}
-    <JobNotice role="alert" data-vault-lock-failure>
+    <JobNotice
+      role="alert"
+      data-vault-lock-failure
+      ondismiss={() => (lockFailure = null)}
+    >
       <span>{lockFailure}</span>
-      <button
-        type="button"
-        class="compact dismiss"
-        aria-label="Dismiss"
-        onclick={() => (lockFailure = null)}
-        ><X size={14} aria-hidden="true" /></button
-      >
     </JobNotice>
   {/if}
   <LeftBehindNotice />
@@ -4187,20 +4065,22 @@
   {/if}
   {#if inventory.editError && !(leftShown && (sideView === "hosts" || sideView === "snippets"))}
     <!-- Those two views show it themselves. -->
-    <JobNotice role="alert" data-edit-error>
+    <JobNotice
+      role="alert"
+      data-edit-error
+      ondismiss={() => (inventory.editError = null)}
+    >
       <span>{inventory.editError}</span>
-      <button
-        type="button"
-        class="compact dismiss"
-        aria-label="Dismiss"
-        onclick={() => (inventory.editError = null)}
-        ><X size={14} aria-hidden="true" /></button
-      >
     </JobNotice>
   {/if}
   {#if jobNotice}
     {@const notice = jobNotice}
-    <JobNotice role="status" data-job-still-running={notice.run}>
+    <JobNotice
+      role="status"
+      data-job-still-running={notice.run}
+      dismissMark="dismiss"
+      ondismiss={() => (jobNotice = null)}
+    >
       <span>{notice.text} Find it in Jobs.</span>
       <button
         type="button"
@@ -4210,14 +4090,6 @@
           jobNotice = null;
           void changePreferences({ sideView: "jobs", leftPanelHidden: false });
         }}>Show in Jobs</button
-      >
-      <button
-        type="button"
-        class="compact dismiss"
-        data-job-notice="dismiss"
-        aria-label="Dismiss"
-        onclick={() => (jobNotice = null)}
-        ><X size={14} aria-hidden="true" /></button
       >
     </JobNotice>
   {/if}
@@ -4246,15 +4118,12 @@
     </JobNotice>
   {/each}
   {#if takeBackError}
-    <JobNotice role="alert" data-take-back-error>
+    <JobNotice
+      role="alert"
+      data-take-back-error
+      ondismiss={() => (takeBackError = null)}
+    >
       <span>The sessions could not be brought here: {takeBackError}</span>
-      <button
-        type="button"
-        class="compact dismiss"
-        aria-label="Dismiss"
-        onclick={() => (takeBackError = null)}
-        ><X size={14} aria-hidden="true" /></button
-      >
     </JobNotice>
   {/if}
   <SecretLookupsNotice />
@@ -4511,15 +4380,6 @@
 
   .slot.view {
     background: var(--bg);
-  }
-
-  /* A question about one pane's tab, over that pane's body only (#74):
-     the other panes stay usable. */
-  .pane-question {
-    position: absolute;
-    z-index: 5;
-    min-width: 0;
-    min-height: 0;
   }
 
   .slot.connect {
