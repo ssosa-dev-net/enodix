@@ -19,17 +19,30 @@ pub(crate) fn create_new(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Marks the file at `path` for Windows; a rename keeps the mark. Best effort:
-/// a disk that is not NTFS may have no place for it.
+/// Marks the file at `path` for Windows; a rename keeps the mark, and the mark
+/// keeps the file's time. Best effort: a disk that is not NTFS may have no
+/// place for it.
 #[cfg(windows)]
 pub(crate) fn mark(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+
     if !has_streams(path).unwrap_or(false) {
         return;
     }
     let mut stream = path.as_os_str().to_owned();
     stream.push(":Zone.Identifier");
+    let time = std::fs::metadata(path).and_then(|file| file.modified());
     // 3: the internet.
     let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    // Writing a stream counts as changing the file, whose time may be the
+    // device's by now.
+    if let Ok(time) = time {
+        let _ = OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)
+            .and_then(|file| file.set_modified(time));
+    }
 }
 
 /// Whether the disk of the file at `path` keeps named streams beside a file's
@@ -112,6 +125,16 @@ mod tests {
         for name in ["r1.cfg", "lnk", "ios.bin", "url.txt", "router.ini", "x.inf"] {
             assert!(acts_by_itself(name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_mark_keeps_the_files_time() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join("a.txt");
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_614_747_967);
+        File::create(&path).unwrap().set_modified(time).unwrap();
+        mark(&path);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), time);
     }
 
     #[test]
