@@ -259,6 +259,28 @@
   }
 </script>
 
+{#snippet textFields(fields: typeof deviceFields)}
+  {#each fields as [key, label] (key)}
+    <label class="field">
+      <span>{label}</span>
+      <span class="row">
+        <input
+          name={key}
+          value={host[key] ?? ""}
+          spellcheck="false"
+          onchange={(event) =>
+            commit(
+              event,
+              (value) => ({ [key]: value }),
+              () => host[key] ?? "",
+            )}
+        />
+        <CopyButton value={host[key] ?? ""} what={label.toLowerCase()} />
+      </span>
+    </label>
+  {/each}
+{/snippet}
+
 <div class="details" class:summary aria-label="Host details" bind:this={root}>
   <header>
     <h2>{host.name}</h2>
@@ -426,28 +448,7 @@
               </select>
             </span>
           </label>
-          {#each deviceFields as [key, label] (key)}
-            <label class="field">
-              <span>{label}</span>
-              <span class="row">
-                <input
-                  name={key}
-                  value={host[key] ?? ""}
-                  spellcheck="false"
-                  onchange={(event) =>
-                    commit(
-                      event,
-                      (value) => ({ [key]: value }),
-                      () => host[key] ?? "",
-                    )}
-                />
-                <CopyButton
-                  value={host[key] ?? ""}
-                  what={label.toLowerCase()}
-                />
-              </span>
-            </label>
-          {/each}
+          {@render textFields(deviceFields)}
           <SettingsPanel
             part="device"
             {item}
@@ -462,28 +463,7 @@
 
         <section aria-label="Location" data-details-section="location">
           <h3>Location</h3>
-          {#each locationFields as [key, label] (key)}
-            <label class="field">
-              <span>{label}</span>
-              <span class="row">
-                <input
-                  name={key}
-                  value={host[key] ?? ""}
-                  spellcheck="false"
-                  onchange={(event) =>
-                    commit(
-                      event,
-                      (value) => ({ [key]: value }),
-                      () => host[key] ?? "",
-                    )}
-                />
-                <CopyButton
-                  value={host[key] ?? ""}
-                  what={label.toLowerCase()}
-                />
-              </span>
-            </label>
-          {/each}
+          {@render textFields(locationFields)}
         </section>
 
         <section aria-label="Connection" data-details-section="connection">

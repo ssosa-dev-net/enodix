@@ -1,8 +1,7 @@
 <script lang="ts">
   import Button from "./Button.svelte";
   import IconButton from "./IconButton.svelte";
-  import ChevronDown from "@lucide/svelte/icons/chevron-down";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import FoldingSection from "./FoldingSection.svelte";
   import X from "@lucide/svelte/icons/x";
   // The workspace's saved jobs (`_jobs.yaml`), in the Jobs side view: one
   // click plans one and opens a job tab at its pre-flight. A job whose snippet, script, folder,
@@ -17,7 +16,6 @@
     runSavedJob,
   } from "./inventory.svelte";
 
-  let open = $state(true);
   let error = $state<string | null>(null);
   let busy = $state(false);
   const list = $derived(inventory.workspace?.saved_jobs ?? []);
@@ -59,137 +57,74 @@
   }
 </script>
 
-<section class="saved-jobs" class:open data-saved-jobs>
-  <header>
-    <button
-      class="toggle"
-      aria-expanded={open}
-      data-saved-jobs-toggle
-      onclick={() => (open = !open)}
-    >
-      <span class="caret" aria-hidden="true"
-        >{#if open}<ChevronDown size={14} />{:else}<ChevronRight
-            size={14}
-          />{/if}</span
-      >
-      Saved jobs
-      {#if list.length > 0}<span class="count">{list.length}</span>{/if}
-    </button>
-  </header>
-  {#if open}
-    <div class="body">
-      {#if list.length === 0}
-        <p class="hint">
-          Save a job from its pre-flight list or from a past run (Save as job…)
-          to run it again here in one click. Saved jobs are kept in the
-          workspace for the team.
-        </p>
-      {:else}
-        <ul>
-          {#each list as job (job.name)}
-            <li data-saved-job-row={job.name} class:broken={job.problem}>
-              <button
-                class="run"
-                data-saved-job={job.name}
-                disabled={busy}
-                title={job.problem
-                  ? `Cannot run: ${job.problem}`
-                  : `Run ${describe(job)} (pre-flight first)`}
-                onclick={() => run(job)}
+<FoldingSection
+  data-saved-jobs=""
+  title="Saved jobs"
+  count={list.length}
+  toggle={{ "data-saved-jobs-toggle": "" }}
+>
+  {#if list.length === 0}
+    <p class="hint">
+      Save a job from its pre-flight list or from a past run (Save as job…) to
+      run it again here in one click. Saved jobs are kept in the workspace for
+      the team.
+    </p>
+  {:else}
+    <ul>
+      {#each list as job (job.name)}
+        <li data-saved-job-row={job.name} class:broken={job.problem}>
+          <button
+            class="run"
+            data-saved-job={job.name}
+            disabled={busy}
+            title={job.problem
+              ? `Cannot run: ${job.problem}`
+              : `Run ${describe(job)} (pre-flight first)`}
+            onclick={() => run(job)}
+          >
+            <span class="name">{job.name}</span>
+            <span class="meta">{describe(job)}</span>
+            {#if job.problem}
+              <span class="problem" data-saved-job-problem={job.name}
+                >{job.problem}</span
               >
-                <span class="name">{job.name}</span>
-                <span class="meta">{describe(job)}</span>
-                {#if job.problem}
-                  <span class="problem" data-saved-job-problem={job.name}
-                    >{job.problem}</span
-                  >
-                {/if}
-                {#if job.ignored_answers?.length}
-                  <span
-                    class="ignored"
-                    data-saved-job-ignored={job.ignored_answers.join(",")}
-                    >{ignoredText(job.ignored_answers)}</span
-                  >
-                {/if}
-              </button>
-              <Button
-                variant="ghost"
-                size="compact"
-                class="row-action"
-                data-saved-job-rename={job.name}
-                title="Rename"
-                aria-label={`Rename ${job.name}`}
-                onclick={() => renameJob(job)}>Rename</Button
+            {/if}
+            {#if job.ignored_answers?.length}
+              <span
+                class="ignored"
+                data-saved-job-ignored={job.ignored_answers.join(",")}
+                >{ignoredText(job.ignored_answers)}</span
               >
-              <IconButton
-                icon={X}
-                size="compact"
-                class="row-action"
-                data-saved-job-delete={job.name}
-                title="Delete"
-                label={`Delete ${job.name}`}
-                onclick={() => removeJob(job)}
-              />
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#if error}
-        <p class="error" role="alert" data-saved-jobs-error>{error}</p>
-      {/if}
-    </div>
+            {/if}
+          </button>
+          <Button
+            variant="ghost"
+            size="compact"
+            class="row-action"
+            data-saved-job-rename={job.name}
+            title="Rename"
+            aria-label={`Rename ${job.name}`}
+            onclick={() => renameJob(job)}>Rename</Button
+          >
+          <IconButton
+            icon={X}
+            size="compact"
+            class="row-action"
+            data-saved-job-delete={job.name}
+            title="Delete"
+            label={`Delete ${job.name}`}
+            onclick={() => removeJob(job)}
+          />
+        </li>
+      {/each}
+    </ul>
   {/if}
-</section>
+  {#if error}
+    <p class="error" role="alert" data-saved-jobs-error>{error}</p>
+  {/if}
+</FoldingSection>
 
 <style>
-  .saved-jobs {
-    flex: 0 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    border-top: 1px solid var(--border);
-  }
-
-  header {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1-5);
-    padding: var(--space-1) var(--space-3);
-    background: var(--surface);
-  }
-
-  .toggle {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: var(--space-1-5);
-    border-color: transparent;
-    background: none;
-    min-height: 0;
-    padding: var(--space-0-5) 0;
-    font-weight: var(--weight-semibold);
-    text-align: left;
-  }
-
-  .caret {
-    width: 0.8rem;
-    color: var(--muted);
-  }
-
-  .count {
-    color: var(--muted);
-    font-weight: normal;
-    font-size: var(--text-xs);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .body {
-    min-height: 0;
-    overflow: auto;
-    padding: var(--space-0-5) 0 var(--space-1-5);
-  }
-
   .hint {
     margin: var(--space-1-5) var(--space-3);
     color: var(--muted);

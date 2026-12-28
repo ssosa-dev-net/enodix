@@ -192,7 +192,7 @@ describe("the dialog", () => {
     const conditions = (value: string) => [{ field: "site", value }];
     const LISTED = { name: "Lab", conditions: conditions("Paris") };
     const PULLED = { name: "Lab", conditions: conditions("Madrid") };
-    inventory.workspace!.filters = [LISTED];
+    inventory.workspace = { ...inventory.workspace!, filters: [LISTED] };
     shell.answer("filter_save", ({ shown }) => {
       if (JSON.stringify(shown) === JSON.stringify(PULLED))
         return { workspace: inventory.workspace, result: null };

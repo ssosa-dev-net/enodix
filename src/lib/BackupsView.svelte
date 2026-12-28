@@ -16,7 +16,7 @@
   import { failing, followChecks } from "./checkReport.svelte";
   import FolderSelect from "./FolderSelect.svelte";
   import { openView } from "./views";
-  import { findHost } from "./workspace";
+  import { hostNames } from "./workspace";
 
   const workspace = $derived(inventory.workspace);
 
@@ -57,9 +57,8 @@
     unchanged: "The last backup found the configuration unchanged",
   } as const;
 
-  function nameOf(id: string) {
-    return (workspace && findHost(workspace.tree, id)?.name) ?? id;
-  }
+  const names = $derived(workspace ? hostNames(workspace.tree) : null);
+  const nameOf = (id: string) => names?.get(id) ?? id;
 
   /** The host's folder path, for telling hosts of one name apart. */
   function folderOf(id: string) {

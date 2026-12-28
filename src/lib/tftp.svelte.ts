@@ -4,7 +4,7 @@
 // whenever the shell says it changed (`tftp-changed`).
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { serverStore } from "./serverStore.svelte";
 import {
   bytesText,
   type OfferedAddress,
@@ -98,37 +98,19 @@ export interface TftpStart {
   also: string[];
 }
 
+const store = serverStore<TftpStatus>({
+  status: "tftp_status",
+  stop: "tftp_stop",
+  changed: "tftp-changed",
+});
+
 /** The server, running or the last one stopped; null: none yet. */
-export const tftp = $state<{ status: TftpStatus | null }>({ status: null });
-
-let started: Promise<void> | null = null;
-
-async function reload() {
-  try {
-    tftp.status = await invoke<TftpStatus | null>("tftp_status");
-  } catch {
-    // Kept as it was: the next change asks again.
-  }
-}
-
-/** Follows the server; once per window. */
-export function followTftp(): Promise<void> {
-  started ??= (async () => {
-    await listen("tftp-changed", () => void reload());
-    await reload();
-  })();
-  return started;
-}
-
-/** Asks for the server's state again (the panel, as it opens). */
-export function refreshTftp(): Promise<void> {
-  return reload();
-}
-
-/** Whether `status` is of a server that listens now. */
-export function listening(status: TftpStatus | null): status is TftpStatus {
-  return status !== null && status.ended === null;
-}
+export const tftp = store.server;
+export const followTftp = store.follow;
+export const refreshTftp = store.refresh;
+export const listening: (status: TftpStatus | null) => status is TftpStatus =
+  store.listening;
+export const stopTftp = store.stop;
 
 export function tftpOffer(): Promise<TftpOffer> {
   return invoke<TftpOffer>("tftp_offer");
@@ -138,11 +120,6 @@ export async function startTftp(start: TftpStart): Promise<TftpStatus> {
   const status = await invoke<TftpStatus>("tftp_start", { ...start });
   tftp.status = status;
   return status;
-}
-
-export async function stopTftp(): Promise<void> {
-  const status = await invoke<TftpStatus | null>("tftp_stop");
-  if (status) tftp.status = status;
 }
 
 /** A log line's result in words. */

@@ -3,23 +3,19 @@
   // #139), in its tab (one per tool): file, preview,
   // report. The tree stays in view beside it and updates when the import
   // writes.
-  import { untrack } from "svelte";
   import { giveToView } from "./keys";
-  import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { readAgain } from "./readAgain";
+  import { ImportState } from "./importState.svelte";
+  import "./importView.css";
   import {
     inventory,
-    reveal,
     runSessionImport,
     workspaceHere,
     type SessionTool,
   } from "./inventory.svelte";
   import {
-    allFolders,
     pickSessionPath,
     previewSessions,
     readSessions,
-    type ImportReport,
     type ProfileChoice,
     type ReportEntry,
     type SessionPreview,
@@ -62,80 +58,26 @@
   } as const;
   const info = $derived(TOOLS[tool]);
 
-  type Step = "file" | "preview" | "report";
-
-  let step = $state<Step>("file");
-  /** Whether the hosts are being written: nothing is lost then. */
-  let importing = $state(false);
-  /** Chosen for the file read, and not imported yet: asked about before
-   * something else closes the tab. */
-  const halfDone = $derived(!importing && step === "preview");
-  closesWithWorkspace(
-    () => (halfDone ? `what you chose for the import from ${info.name}` : null),
-    () => halfDone,
-    "tab",
-  );
+  const flow = new ImportState<"file", SessionPreview>({
+    steps: ["file"],
+    from: () => info.name,
+    folder: () => folder,
+    rows: (preview) => preview.hosts,
+  });
   let path = $state("");
-  let target = $state(untrack(() => folder));
-  let preview = $state<SessionPreview | null>(null);
   /** The credential profile named for each username of the sessions. */
   let profileNames = $state<Record<string, string>>({});
-  /** Existing hosts the user confirmed to replace, by id. */
-  let replace = $state<Record<string, boolean>>({});
-  let report = $state<ImportReport | null>(null);
-  let error = $state<string | null>(null);
-  let busy = $state(false);
   let fileInput = $state<HTMLInputElement>();
 
   $effect(() => {
     fileInput?.focus();
   });
 
-  // Opened again on another folder: that folder becomes the target, unless
-  // a preview (made for the target it shows) is on screen.
-  $effect(() => {
-    const opened = folder;
-    untrack(() => {
-      if (step === "file") target = opened;
-    });
-  });
-
-  const folders = $derived(
-    inventory.workspace
-      ? allFolders(inventory.workspace.tree).map((f) => f.path)
-      : [],
-  );
-
   const profiles = (): ProfileChoice[] =>
     Object.entries(profileNames).map(([username, name]) => ({
       username,
       name,
     }));
-
-  const existing = $derived(
-    preview?.hosts.flatMap((host) =>
-      host.outcome.kind === "exists" ? [host.outcome.id] : [],
-    ) ?? [],
-  );
-  const confirmed = $derived(existing.filter((id) => replace[id]));
-  const counts = $derived.by(() => {
-    const count = { create: 0, exists: 0, skip: 0, fail: 0 };
-    for (const host of preview?.hosts ?? []) count[host.outcome.kind] += 1;
-    return count;
-  });
-
-  async function attempt(action: () => Promise<void>) {
-    if (busy) return;
-    busy = true;
-    error = null;
-    try {
-      await action();
-    } catch (reason) {
-      error = String(reason);
-    } finally {
-      busy = false;
-    }
-  }
 
   async function browse(directory: boolean) {
     const picked = await pickSessionPath(
@@ -148,10 +90,15 @@
   }
 
   function showPreview() {
-    return attempt(async () => {
+    return flow.attempt(async () => {
       await readSessions(tool, path.trim());
       profileNames = {};
-      let shown = await previewSessions(workspace, tool, target, profiles());
+      let shown = await previewSessions(
+        workspace,
+        tool,
+        flow.target,
+        profiles(),
+      );
       // A username met for the first time is proposed under its own name,
       // until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -161,42 +108,27 @@
         for (const proposed of added) {
           profileNames[proposed.username] = proposed.suggestedName;
         }
-        shown = await previewSessions(workspace, tool, target, profiles());
+        shown = await previewSessions(workspace, tool, flow.target, profiles());
       }
-      preview = shown;
-      replace = {};
-      step = "preview";
+      flow.show(shown);
     });
   }
-
-  const previewing = readAgain(async () => {
-    preview = await previewSessions(workspace, tool, target, profiles());
-  });
 
   /** The preview again, after a profile was named; the ticks are kept. */
-  function refresh() {
-    if (busy) previewing.changed();
-    else void attempt(previewing.run);
-  }
+  const refresh = flow.refresher(() =>
+    previewSessions(workspace, tool, flow.target, profiles()),
+  );
 
-  function run() {
-    return attempt(async () => {
-      importing = true;
-      try {
-        report = await runSessionImport(
-          workspace,
-          tool,
-          target,
-          profiles(),
-          confirmed,
-        );
-        if (target) reveal(target, true);
-        step = "report";
-      } finally {
-        importing = false;
-      }
-    });
-  }
+  const run = () =>
+    flow.run(() =>
+      runSessionImport(
+        workspace,
+        tool,
+        flow.target,
+        profiles(),
+        flow.confirmed,
+      ),
+    );
 
   function summary(entry: SessionPreviewHost): string {
     const host = entry.host;
@@ -226,16 +158,16 @@
   <button
     type="button"
     data-session-import="cancel"
-    disabled={busy}
+    disabled={flow.busy}
     onclick={onclose}>Cancel</button
   >
 {/snippet}
 
-<div class="import" data-view="{tool}-import" data-step={step}>
+<div class="import" data-view="{tool}-import" data-step={flow.step}>
   <div class="inner">
     <h2>Import hosts from {info.name}</h2>
 
-    {#if step === "file"}
+    {#if flow.step === "file"}
       <form
         onsubmit={(event) => {
           event.preventDefault();
@@ -261,7 +193,7 @@
             <button
               type="button"
               data-session-import="registry"
-              disabled={busy}
+              disabled={flow.busy}
               title="Read PuTTY's and KiTTY's sessions from the registry (Windows)"
               onclick={() => {
                 path = "";
@@ -272,8 +204,8 @@
         </div>
         <label class="target">
           Import into
-          <select name="session-target" bind:value={target}>
-            {#each folders as path (path)}
+          <select name="session-target" bind:value={flow.target}>
+            {#each flow.folders as path (path)}
               <option value={path}
                 >{path === ""
                   ? `${inventory.workspace?.tree.name} (top)`
@@ -289,39 +221,39 @@
             type="submit"
             class="primary"
             data-session-import="preview"
-            disabled={busy || !path.trim()}>Preview</button
+            disabled={flow.busy || !path.trim()}>Preview</button
           >
         </div>
       </form>
-    {:else if step === "preview" && preview}
+    {:else if flow.step === "preview" && flow.preview}
       <p class="note" tabindex="-1" data-preview-summary {@attach giveToView}>
-        {counts.create} new, {counts.exists} already in the workspace,
-        {counts.fail} with errors, {counts.skip} not supported. Nothing is written
-        until you import.
+        {flow.counts.create} new, {flow.counts.exists} already in the workspace,
+        {flow.counts.fail} with errors, {flow.counts.skip} not supported. Nothing
+        is written until you import.
       </p>
-      {#if preview.newFolders.length > 0}
+      {#if flow.preview.newFolders.length > 0}
         <p class="note" data-preview-folders>
-          New folders: {preview.newFolders.join(", ")}
+          New folders: {flow.preview.newFolders.join(", ")}
         </p>
       {/if}
-      {#if preview.skipped.length > 0}
+      {#if flow.preview.skipped.length > 0}
         <details
           class="note warning"
-          data-preview-skipped={preview.skipped.length}
+          data-preview-skipped={flow.preview.skipped.length}
         >
           <summary
-            >{preview.skipped.length === 1
+            >{flow.preview.skipped.length === 1
               ? "1 thing of the sessions is left out"
-              : `${preview.skipped.length} things of the sessions are left out`}</summary
+              : `${flow.preview.skipped.length} things of the sessions are left out`}</summary
           >
           <ul>
-            {#each preview.skipped as entry, index (index)}
+            {#each flow.preview.skipped as entry, index (index)}
               <li data-preview-skipped-entry={entry.name}>{describe(entry)}</li>
             {/each}
           </ul>
         </details>
       {/if}
-      {#if preview.proposedProfiles.length > 0}
+      {#if flow.preview.proposedProfiles.length > 0}
         <div class="profiles" data-proposed-profiles>
           <p class="note">
             Credential profiles for the usernames of the sessions. Name the one
@@ -329,7 +261,7 @@
             the name is written to the hosts: no password is imported, so you
             set the profiles up in Logins afterwards.
           </p>
-          {#each preview.proposedProfiles as proposed, index (proposed.username)}
+          {#each flow.preview.proposedProfiles as proposed, index (proposed.username)}
             <label
               class="row"
               data-proposed-profile={proposed.username}
@@ -364,19 +296,16 @@
           {/each}
         </div>
       {/if}
-      {#if existing.length > 0}
+      {#if flow.existing.length > 0}
         <label class="note">
           <input
             type="checkbox"
             data-replace-all
-            checked={confirmed.length === existing.length}
-            onchange={(event) => {
-              const on = event.currentTarget.checked;
-              replace = Object.fromEntries(existing.map((id) => [id, on]));
-            }}
+            checked={flow.confirmed.length === flow.existing.length}
+            onchange={(event) => flow.replaceAll(event.currentTarget.checked)}
           />
-          Replace the values of all {existing.length} existing hosts (unticked ones
-          are skipped)
+          Replace the values of all {flow.existing.length} existing hosts (unticked
+          ones are skipped)
         </label>
       {/if}
       <div class="scroll">
@@ -388,7 +317,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each preview.hosts as entry (entry.line)}
+            {#each flow.preview.hosts as entry (entry.line)}
               <tr
                 data-preview-host={entry.name}
                 data-outcome={entry.outcome.kind}
@@ -404,7 +333,8 @@
                         type="checkbox"
                         data-replace={id}
                         bind:checked={
-                          () => replace[id] ?? false, (on) => (replace[id] = on)
+                          () => flow.replace[id] ?? false,
+                          (on) => (flow.replace[id] = on)
                         }
                       />
                       Replace
@@ -433,23 +363,26 @@
       </div>
       <div class="actions">
         {@render dismiss()}
-        <button type="button" onclick={() => (step = "file")}>Back</button>
+        <button type="button" onclick={() => (flow.step = "file")}>Back</button>
         <button
           type="button"
           class="primary"
           data-session-import="import"
-          disabled={busy || counts.create + confirmed.length === 0}
-          title={counts.create + confirmed.length === 0
+          disabled={flow.busy ||
+            flow.counts.create + flow.confirmed.length === 0}
+          title={flow.counts.create + flow.confirmed.length === 0
             ? "Nothing to import: no new host, and no existing one ticked"
             : undefined}
           onclick={run}
-          >Import {counts.create + confirmed.length}
-          {counts.create + confirmed.length === 1 ? "host" : "hosts"}</button
+          >Import {flow.counts.create + flow.confirmed.length}
+          {flow.counts.create + flow.confirmed.length === 1
+            ? "host"
+            : "hosts"}</button
         >
       </div>
-    {:else if step === "report" && report}
+    {:else if flow.step === "report" && flow.report}
       <div class="scroll" tabindex="-1" data-import-report {@attach giveToView}>
-        {#each [["created", "Created", report.created], ["updated", "Replaced", report.updated], ["skipped", "Left out", report.skipped], ["failed", "Failed", report.failed]] as const as [key, title, entries] (key)}
+        {#each [["created", "Created", flow.report.created], ["updated", "Replaced", flow.report.updated], ["skipped", "Left out", flow.report.skipped], ["failed", "Failed", flow.report.failed]] as const as [key, title, entries] (key)}
           <section data-report={key} data-count={entries.length}>
             <h3>{title}: {entries.length}</h3>
             {#if entries.length > 0}
@@ -461,7 +394,7 @@
             {/if}
           </section>
         {/each}
-        {#if report.profiles.length > 0}
+        {#if flow.report.profiles.length > 0}
           <section data-report-profiles>
             <h3>Credential profiles to set up</h3>
             <p class="note">
@@ -469,7 +402,7 @@
               stored none.
             </p>
             <ul>
-              {#each report.profiles as profile (profile.name + " / " + profile.username)}
+              {#each flow.report.profiles as profile (profile.name + " / " + profile.username)}
                 <li data-report-profile={profile.name}>
                   {profile.name} — user {profile.username}, {profile.hosts}
                   {profile.hosts === 1 ? "host" : "hosts"}
@@ -478,15 +411,15 @@
             </ul>
           </section>
         {/if}
-        {#if report.createdFolders.length > 0}
+        {#if flow.report.createdFolders.length > 0}
           <p class="note" data-report-folders>
-            New folders: {report.createdFolders.join(", ")}
+            New folders: {flow.report.createdFolders.join(", ")}
           </p>
         {/if}
-        {#if report.reloadError}
+        {#if flow.report.reloadError}
           <p class="error" data-report-reload-error>
             The hosts were written, but the workspace could not be reloaded:
-            {report.reloadError}
+            {flow.report.reloadError}
           </p>
         {/if}
       </div>
@@ -500,134 +433,15 @@
       </div>
     {/if}
 
-    {#if error}
-      <p class="error" role="alert" data-session-import-error>{error}</p>
+    {#if flow.error}
+      <p class="error" role="alert" data-session-import-error>{flow.error}</p>
     {/if}
   </div>
 </div>
 
 <style>
-  .import {
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
-    background: var(--bg);
-    font-size: var(--text-sm);
-  }
-
-  .inner {
-    height: 100%;
-    max-width: 70rem;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-3);
-  }
-
-  /* A step has the keyboard as it appears, for Tab to go on from. */
-  [tabindex="-1"]:focus {
-    outline: none;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-xl);
-    font-weight: var(--weight-semibold);
-  }
-
-  h3 {
-    margin: var(--space-1-5) 0 var(--space-0-5);
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
-  }
-
-  form {
-    display: grid;
-    gap: var(--space-1);
-  }
-
-  .row {
-    display: flex;
-    gap: var(--space-1-5);
-    align-items: center;
-  }
-
-  .row input {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .scroll {
-    overflow: auto;
-    min-height: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    text-align: left;
-    padding: var(--space-1) var(--space-2);
-    border-bottom: 1px solid var(--border);
-    vertical-align: middle;
-  }
-
-  th {
-    position: sticky;
-    top: 0;
-    background: var(--surface);
-    font-weight: var(--weight-semibold);
-  }
-
-  .header {
-    font-weight: var(--weight-semibold);
-    white-space: nowrap;
-  }
-
-  .sample,
-  .details {
-    color: var(--muted);
-    overflow-wrap: anywhere;
-  }
-
-  tr.fail td {
-    color: var(--danger);
-  }
-
-  tr.exists .outcome {
-    color: var(--warning);
-  }
-
   tr.skip td {
     color: var(--muted);
-  }
-
-  .outcome {
-    white-space: nowrap;
-  }
-
-  .target {
-    display: flex;
-    gap: var(--space-2);
-    align-items: center;
-  }
-
-  .note {
-    margin: 0;
-    color: var(--muted);
-    line-height: 1.5;
-  }
-
-  .profiles {
-    display: grid;
-    gap: var(--space-1);
   }
 
   .profiles .user {
@@ -638,31 +452,5 @@
   .profiles .count {
     color: var(--muted);
     white-space: nowrap;
-  }
-
-  .note.warning {
-    color: var(--warning);
-    line-height: 1.5;
-  }
-
-  section ul {
-    margin: 0;
-    padding: 0 var(--space-2) var(--space-1) var(--space-5);
-  }
-
-  section {
-    padding: 0 var(--space-2);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
-  }
-
-  .error {
-    margin: 0;
-    color: var(--danger);
-    overflow-wrap: anywhere;
   }
 </style>

@@ -2,22 +2,18 @@
   // The OpenSSH config import, in its tab (#26; one at a time, as the
   // shell keeps one previewed file): file, preview, report. The tree stays
   // in view beside it and updates when the import writes.
-  import { untrack } from "svelte";
   import { giveToView } from "./keys";
-  import { closesWithWorkspace } from "./leftBehind.svelte";
-  import { readAgain } from "./readAgain";
+  import { ImportState } from "./importState.svelte";
+  import "./importView.css";
   import {
     inventory,
-    reveal,
     runSshConfigImport,
     workspaceHere,
   } from "./inventory.svelte";
   import {
-    allFolders,
     defaultSshConfigPath,
     pickSshConfigFile,
     previewSshConfig,
-    type ImportReport,
     type ProfileChoice,
     type ProfileLogin,
     type ReportEntry,
@@ -37,30 +33,15 @@
   /** The workspace it was opened in (#518). */
   const workspace = workspaceHere();
 
-  type Step = "file" | "preview" | "report";
-
-  let step = $state<Step>("file");
-  /** Whether the hosts are being written: nothing is lost then. */
-  let importing = $state(false);
-  /** Chosen for the file read, and not imported yet: asked about before
-   * something else closes the tab. */
-  const halfDone = $derived(!importing && step === "preview");
-  closesWithWorkspace(
-    () =>
-      halfDone ? "what you chose for the import from an SSH config file" : null,
-    () => halfDone,
-    "tab",
-  );
+  const flow = new ImportState<"file", SshConfigPreview>({
+    steps: ["file"],
+    from: () => "an SSH config file",
+    folder: () => folder,
+    rows: (preview) => preview.hosts,
+  });
   let path = $state("");
-  let target = $state(untrack(() => folder));
-  let preview = $state<SshConfigPreview | null>(null);
   /** The name given to the profile of each login, by `profileKey`. */
   let profileNames = $state<Record<string, string>>({});
-  /** Existing hosts the user confirmed to replace, by id. */
-  let replace = $state<Record<string, boolean>>({});
-  let report = $state<ImportReport | null>(null);
-  let error = $state<string | null>(null);
-  let busy = $state(false);
   let fileInput = $state<HTMLInputElement>();
 
   $effect(() => {
@@ -79,21 +60,6 @@
     );
   });
 
-  // Opened again on another folder: that folder becomes the target, unless
-  // a preview (made for the target it shows) is on screen.
-  $effect(() => {
-    const opened = folder;
-    untrack(() => {
-      if (step === "file") target = opened;
-    });
-  });
-
-  const folders = $derived(
-    inventory.workspace
-      ? allFolders(inventory.workspace.tree).map((f) => f.path)
-      : [],
-  );
-
   /** What tells the proposals of one username apart: its login. */
   function profileKey(proposed: {
     username: string;
@@ -106,7 +72,7 @@
   }
 
   const profiles = (): ProfileChoice[] =>
-    (preview?.proposedProfiles ?? []).flatMap((proposed) => {
+    (flow.preview?.proposedProfiles ?? []).flatMap((proposed) => {
       const name = profileNames[profileKey(proposed)];
       return name === undefined
         ? []
@@ -120,40 +86,20 @@
       : `the key file ${login.path}`;
   }
 
-  const existing = $derived(
-    preview?.hosts.flatMap((host) =>
-      host.outcome.kind === "exists" ? [host.outcome.id] : [],
-    ) ?? [],
-  );
-  const confirmed = $derived(existing.filter((id) => replace[id]));
-  const counts = $derived.by(() => {
-    const count = { create: 0, exists: 0, skip: 0, fail: 0 };
-    for (const host of preview?.hosts ?? []) count[host.outcome.kind] += 1;
-    return count;
-  });
-
-  async function attempt(action: () => Promise<void>) {
-    if (busy) return;
-    busy = true;
-    error = null;
-    try {
-      await action();
-    } catch (reason) {
-      error = String(reason);
-    } finally {
-      busy = false;
-    }
-  }
-
   async function browse() {
     const picked = await pickSshConfigFile();
     if (picked !== null) path = picked;
   }
 
   function showPreview() {
-    return attempt(async () => {
+    return flow.attempt(async () => {
       profileNames = {};
-      let shown = await previewSshConfig(workspace, path.trim(), target, []);
+      let shown = await previewSshConfig(
+        workspace,
+        path.trim(),
+        flow.target,
+        [],
+      );
       // A login met for the first time is proposed under its username (or
       // that with a number), until the user types another (or none).
       const added = shown.proposedProfiles.filter(
@@ -163,37 +109,25 @@
         for (const proposed of added) {
           profileNames[profileKey(proposed)] = proposed.suggestedName;
         }
-        preview = shown;
-        shown = await previewSshConfig(workspace, null, target, profiles());
+        flow.preview = shown;
+        shown = await previewSshConfig(
+          workspace,
+          null,
+          flow.target,
+          profiles(),
+        );
       }
-      preview = shown;
-      replace = {};
-      step = "preview";
+      flow.show(shown);
     });
   }
-
-  const previewing = readAgain(async () => {
-    preview = await previewSshConfig(workspace, null, target, profiles());
-  });
 
   /** The preview again, after a profile was named; the ticks are kept. */
-  function refresh() {
-    if (busy) previewing.changed();
-    else void attempt(previewing.run);
-  }
+  const refresh = flow.refresher(() =>
+    previewSshConfig(workspace, null, flow.target, profiles()),
+  );
 
-  function run() {
-    return attempt(async () => {
-      importing = true;
-      try {
-        report = await runSshConfigImport(workspace, profiles(), confirmed);
-        if (target) reveal(target, true);
-        step = "report";
-      } finally {
-        importing = false;
-      }
-    });
-  }
+  const run = () =>
+    flow.run(() => runSshConfigImport(workspace, profiles(), flow.confirmed));
 
   function summary(entry: SshConfigPreviewHost): string {
     const host = entry.host;
@@ -227,16 +161,16 @@
   <button
     type="button"
     data-ssh-config="cancel"
-    disabled={busy}
+    disabled={flow.busy}
     onclick={onclose}>Cancel</button
   >
 {/snippet}
 
-<div class="import" data-view="ssh-config-import" data-step={step}>
+<div class="import" data-view="ssh-config-import" data-step={flow.step}>
   <div class="inner">
     <h2>Import hosts from an SSH config file</h2>
 
-    {#if step === "file"}
+    {#if flow.step === "file"}
       <form
         onsubmit={(event) => {
           event.preventDefault();
@@ -258,8 +192,8 @@
         </div>
         <label class="target">
           Import into
-          <select name="ssh-config-target" bind:value={target}>
-            {#each folders as path (path)}
+          <select name="ssh-config-target" bind:value={flow.target}>
+            {#each flow.folders as path (path)}
               <option value={path}
                 >{path === ""
                   ? `${inventory.workspace?.tree.name} (top)`
@@ -283,41 +217,44 @@
             type="submit"
             class="primary"
             data-ssh-config="preview"
-            disabled={busy || !path.trim()}>Preview</button
+            disabled={flow.busy || !path.trim()}>Preview</button
           >
         </div>
       </form>
-    {:else if step === "preview" && preview}
+    {:else if flow.step === "preview" && flow.preview}
       <p class="note" tabindex="-1" data-preview-summary {@attach giveToView}>
-        {counts.create} new, {counts.exists} already in the workspace,
-        {counts.fail} with errors. Nothing is written until you import.
+        {flow.counts.create} new, {flow.counts.exists} already in the workspace,
+        {flow.counts.fail} with errors. Nothing is written until you import.
       </p>
-      {#if preview.skipped.length > 0}
+      {#if flow.preview.skipped.length > 0}
         <details
           class="note warning"
-          data-preview-skipped={preview.skipped.length}
+          data-preview-skipped={flow.preview.skipped.length}
         >
           <summary
-            >{preview.skipped.length === 1
+            >{flow.preview.skipped.length === 1
               ? "1 entry of the file is not imported"
-              : `${preview.skipped.length} entries of the file are not imported`}</summary
+              : `${flow.preview.skipped.length} entries of the file are not imported`}</summary
           >
           <ul>
-            {#each preview.skipped as entry, index (index)}
+            {#each flow.preview.skipped as entry, index (index)}
               <li data-preview-skipped-entry={entry.name}>{describe(entry)}</li>
             {/each}
           </ul>
         </details>
       {/if}
-      {#if preview.included.length > 0}
-        <details class="note" data-preview-included={preview.included.length}>
+      {#if flow.preview.included.length > 0}
+        <details
+          class="note"
+          data-preview-included={flow.preview.included.length}
+        >
           <summary
-            >{preview.included.length === 1
+            >{flow.preview.included.length === 1
               ? "1 included file"
-              : `${preview.included.length} included files`}</summary
+              : `${flow.preview.included.length} included files`}</summary
           >
           <ul>
-            {#each preview.included as entry, index (index)}
+            {#each flow.preview.included as entry, index (index)}
               <li data-preview-included-entry={entry.name}>
                 {describe(entry)}
               </li>
@@ -325,7 +262,7 @@
           </ul>
         </details>
       {/if}
-      {#if preview.proposedProfiles.length > 0}
+      {#if flow.preview.proposedProfiles.length > 0}
         <div class="profiles" data-proposed-profiles>
           <p class="note">
             Credential profiles for the users of the file. Name the one each
@@ -336,7 +273,7 @@
             login that says no key and no agent is left to set up in Logins. The
             import copies no key and stores no password.
           </p>
-          {#each preview.proposedProfiles as proposed, index (profileKey(proposed))}
+          {#each flow.preview.proposedProfiles as proposed, index (profileKey(proposed))}
             <label
               class="row"
               data-proposed-profile={proposed.username}
@@ -373,19 +310,16 @@
           {/each}
         </div>
       {/if}
-      {#if existing.length > 0}
+      {#if flow.existing.length > 0}
         <label class="note">
           <input
             type="checkbox"
             data-replace-all
-            checked={confirmed.length === existing.length}
-            onchange={(event) => {
-              const on = event.currentTarget.checked;
-              replace = Object.fromEntries(existing.map((id) => [id, on]));
-            }}
+            checked={flow.confirmed.length === flow.existing.length}
+            onchange={(event) => flow.replaceAll(event.currentTarget.checked)}
           />
-          Replace the values of all {existing.length} existing hosts (unticked ones
-          are skipped)
+          Replace the values of all {flow.existing.length} existing hosts (unticked
+          ones are skipped)
         </label>
       {/if}
       <div class="scroll">
@@ -397,7 +331,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each preview.hosts as entry, index (index)}
+            {#each flow.preview.hosts as entry, index (index)}
               <tr
                 data-preview-host={entry.name}
                 data-outcome={entry.outcome.kind}
@@ -413,7 +347,8 @@
                         type="checkbox"
                         data-replace={id}
                         bind:checked={
-                          () => replace[id] ?? false, (on) => (replace[id] = on)
+                          () => flow.replace[id] ?? false,
+                          (on) => (flow.replace[id] = on)
                         }
                       />
                       Replace
@@ -447,23 +382,26 @@
       </div>
       <div class="actions">
         {@render dismiss()}
-        <button type="button" onclick={() => (step = "file")}>Back</button>
+        <button type="button" onclick={() => (flow.step = "file")}>Back</button>
         <button
           type="button"
           class="primary"
           data-ssh-config="import"
-          disabled={busy || counts.create + confirmed.length === 0}
-          title={counts.create + confirmed.length === 0
+          disabled={flow.busy ||
+            flow.counts.create + flow.confirmed.length === 0}
+          title={flow.counts.create + flow.confirmed.length === 0
             ? "Nothing to import: no new host, and no existing one ticked"
             : undefined}
           onclick={run}
-          >Import {counts.create + confirmed.length}
-          {counts.create + confirmed.length === 1 ? "host" : "hosts"}</button
+          >Import {flow.counts.create + flow.confirmed.length}
+          {flow.counts.create + flow.confirmed.length === 1
+            ? "host"
+            : "hosts"}</button
         >
       </div>
-    {:else if step === "report" && report}
+    {:else if flow.step === "report" && flow.report}
       <div class="scroll" tabindex="-1" data-import-report {@attach giveToView}>
-        {#each [["created", "Created", report.created], ["updated", "Replaced", report.updated], ["skipped", "Skipped", report.skipped], ["failed", "Failed", report.failed]] as const as [key, title, entries] (key)}
+        {#each [["created", "Created", flow.report.created], ["updated", "Replaced", flow.report.updated], ["skipped", "Skipped", flow.report.skipped], ["failed", "Failed", flow.report.failed]] as const as [key, title, entries] (key)}
           <section data-report={key} data-count={entries.length}>
             <h3>{title}: {entries.length}</h3>
             {#if entries.length > 0}
@@ -475,17 +413,17 @@
             {/if}
           </section>
         {/each}
-        {#if report.files.length > 0}
-          <section data-report-files data-count={report.files.length}>
-            <h3>Included files: {report.files.length}</h3>
+        {#if flow.report.files.length > 0}
+          <section data-report-files data-count={flow.report.files.length}>
+            <h3>Included files: {flow.report.files.length}</h3>
             <ul>
-              {#each report.files as entry, index (index)}
+              {#each flow.report.files as entry, index (index)}
                 <li data-report-file={entry.name}>{describe(entry)}</li>
               {/each}
             </ul>
           </section>
         {/if}
-        {#if report.profiles.length > 0}
+        {#if flow.report.profiles.length > 0}
           <section data-report-profiles>
             <h3>Credential profiles</h3>
             <p class="note">
@@ -494,7 +432,7 @@
               when you connect.
             </p>
             <ul>
-              {#each report.profiles as profile (profile.name + " / " + profile.username)}
+              {#each flow.report.profiles as profile (profile.name + " / " + profile.username)}
                 <li
                   data-report-profile={profile.name}
                   data-created={profile.created ? "" : undefined}
@@ -508,14 +446,14 @@
             </ul>
           </section>
         {/if}
-        {#if report.reloadError}
+        {#if flow.report.reloadError}
           <p class="error" data-report-reload-error>
             The hosts were written, but the workspace could not be reloaded:
-            {report.reloadError}
+            {flow.report.reloadError}
           </p>
         {/if}
       </div>
-      {#if report.created.length > 0}
+      {#if flow.report.created.length > 0}
         <p class="note" data-report-next>
           Double-click a host to connect. So that they log in without asking
           each time, name a credential profile in the Credential profile setting
@@ -533,119 +471,15 @@
       </div>
     {/if}
 
-    {#if error}
-      <p class="error" role="alert" data-ssh-config-error>{error}</p>
+    {#if flow.error}
+      <p class="error" role="alert" data-ssh-config-error>{flow.error}</p>
     {/if}
   </div>
 </div>
 
 <style>
-  .import {
-    height: 100%;
-    min-height: 0;
-    overflow: hidden;
-    background: var(--bg);
-    font-size: var(--text-sm);
-  }
-
-  .inner {
-    height: 100%;
-    max-width: 70rem;
-    box-sizing: border-box;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-    padding: var(--space-3);
-  }
-
-  /* A step has the keyboard as it appears, for Tab to go on from. */
-  [tabindex="-1"]:focus {
-    outline: none;
-  }
-
-  h2 {
-    margin: 0;
-    font-size: var(--text-xl);
-    font-weight: var(--weight-semibold);
-  }
-
-  h3 {
-    margin: var(--space-1-5) 0 var(--space-0-5);
-    font-size: var(--text-md);
-    font-weight: var(--weight-semibold);
-    color: var(--text);
-  }
-
-  form {
-    display: grid;
-    gap: var(--space-1);
-  }
-
-  .row {
-    display: flex;
-    gap: var(--space-1-5);
-    align-items: center;
-  }
-
-  .row input {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .scroll {
-    overflow: auto;
-    min-height: 0;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-  }
-
-  table {
-    width: 100%;
-    border-collapse: collapse;
-  }
-
-  th,
-  td {
-    text-align: left;
-    padding: var(--space-1) var(--space-2);
-    border-bottom: 1px solid var(--border);
-    vertical-align: middle;
-  }
-
-  th {
-    position: sticky;
-    top: 0;
-    background: var(--surface);
-    font-weight: var(--weight-semibold);
-  }
-
-  .details {
-    color: var(--muted);
-    overflow-wrap: anywhere;
-  }
-
-  tr.fail td {
-    color: var(--danger);
-  }
-
-  tr.exists .outcome {
-    color: var(--warning);
-  }
-
-  .outcome {
-    white-space: nowrap;
-  }
-
   .target {
-    display: flex;
-    gap: var(--space-2);
-    align-items: center;
     margin-top: var(--space-1);
-  }
-
-  .profiles {
-    display: grid;
-    gap: var(--space-1);
   }
 
   .profiles .row {
@@ -664,19 +498,7 @@
     overflow-wrap: anywhere;
   }
 
-  .note {
-    margin: 0;
-    color: var(--muted);
-    line-height: 1.5;
-  }
-
-  .note.warning {
-    color: var(--warning);
-    line-height: 1.5;
-  }
-
-  details ul,
-  section ul {
+  details ul {
     margin: 0;
     padding: 0 var(--space-2) var(--space-1) var(--space-5);
   }
@@ -684,21 +506,5 @@
   details {
     max-height: 10rem;
     overflow: auto;
-  }
-
-  section {
-    padding: 0 var(--space-2);
-  }
-
-  .actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: var(--space-2);
-  }
-
-  .error {
-    margin: 0;
-    color: var(--danger);
-    overflow-wrap: anywhere;
   }
 </style>

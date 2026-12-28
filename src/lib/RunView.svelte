@@ -182,24 +182,20 @@
   });
 
   /** A host's state: live while its job runs here, else as kept. */
-  function stateOf(entry: StoredRun, id: string): HostState {
-    const job = liveJob(entry.id);
-    if (job && !job.finished && job.states[id]) return job.states[id];
-    return entry.hosts.find((h) => h.id === id)?.state ?? { kind: "waiting" };
+  function stateOf(kept: StoredRun["hosts"][number]): HostState {
+    return (live && !live.finished && live.states[kept.id]) || kept.state;
   }
 
-  function counts(entry: StoredRun) {
+  const counts = $derived.by(() => {
     const count = { done: 0, failed: 0, notTried: 0, cancelled: 0 };
-    for (const h of entry.hosts) {
+    for (const kept of run?.hosts ?? []) {
+      const { kind } = stateOf(kept);
       // Already there is done too: nothing needed sending.
-      const kind =
-        stateOf(entry, h.id).kind === "alreadyThere"
-          ? "done"
-          : stateOf(entry, h.id).kind;
-      if (kind in count) count[kind as keyof typeof count] += 1;
+      const as = kind === "alreadyThere" ? "done" : kind;
+      if (as in count) count[as as keyof typeof count] += 1;
     }
     return count;
-  }
+  });
 
   /** "running", "ended" or "interrupted" (the app closed first). */
   function runState(entry: StoredRun) {
@@ -397,13 +393,11 @@
             ? "interrupted"
             : run.not_run
               ? "not run"
-              : `${counts(run).done} done`}{counts(run).failed
-          ? `, ${counts(run).failed} failed`
-          : ""}{counts(run).notTried
-          ? `, ${counts(run).notTried} not tried`
-          : ""}{counts(run).cancelled
-          ? `, ${counts(run).cancelled} cancelled`
-          : ""}</span
+              : `${counts.done} done`}{counts.failed
+          ? `, ${counts.failed} failed`
+          : ""}{counts.notTried
+          ? `, ${counts.notTried} not tried`
+          : ""}{counts.cancelled ? `, ${counts.cancelled} cancelled` : ""}</span
       >
     </header>
     <section class="run" data-run-details={run.id}>
@@ -443,10 +437,10 @@
           Cancelled: {run.cancel_reason}.
         </p>
       {/if}
-      {#if !isRunning(run.id) && counts(run).notTried > 0}
+      {#if !isRunning(run.id) && counts.notTried > 0}
         {@const id = run.id}
-        <div class="not-tried" data-run-not-tried={counts(run).notTried}>
-          <p class="note">{notTriedText(counts(run).notTried)}</p>
+        <div class="not-tried" data-run-not-tried={counts.notTried}>
+          <p class="note">{notTriedText(counts.notTried)}</p>
           {#if !detached}
             <button
               type="button"
@@ -622,7 +616,7 @@
       {:else}
         <div class="hosts">
           {#each run.hosts as entry (entry.id)}
-            {@const state = stateOf(run, entry.id)}
+            {@const state = stateOf(entry)}
             <button
               type="button"
               class:selected={entry.id === host}

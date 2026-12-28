@@ -781,9 +781,6 @@ export type SaveOutcome =
   | { kind: "unread"; reason: string }
   | { kind: "directOnly"; reason: string };
 
-/** The editor opens files up to this size (the core's `EDIT_MAX_BYTES`). */
-export const EDIT_MAX_BYTES = 1024 * 1024;
-
 /** Opens the text file `path` on the device for editing: refused, with the
  * reason, for a binary file or one over the limit. */
 export const openForEdit = (id: number, path: string) =>

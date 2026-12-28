@@ -1,8 +1,7 @@
 <script lang="ts">
   import Button from "./Button.svelte";
   import IconButton from "./IconButton.svelte";
-  import ChevronDown from "@lucide/svelte/icons/chevron-down";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import FoldingSection from "./FoldingSection.svelte";
   import X from "@lucide/svelte/icons/x";
   // The workspace's schedules on this computer (#329), in the Jobs side
   // view: a saved job or a config backup the system's scheduler runs by
@@ -44,7 +43,6 @@
   /** The workspace it was opened in (#518). */
   const workspace = workspaceHere();
 
-  let open = $state(true);
   let view = $state<SchedulesView | null>(null);
   let error = $state<string | null>(null);
   let confirming = $state<string | null>(null);
@@ -265,24 +263,14 @@
   );
 </script>
 
-<section class="schedules" data-schedules>
-  <header>
-    <button
-      class="toggle"
-      aria-expanded={open}
-      data-schedules-toggle
-      onclick={() => (open = !open)}
-    >
-      <span class="caret" aria-hidden="true"
-        >{#if open}<ChevronDown size={14} />{:else}<ChevronRight
-            size={14}
-          />{/if}</span
-      >
-      Schedules
-      {#if schedules.length > 0}<span class="count">{schedules.length}</span
-        >{/if}
-    </button>
-    {#if open && !form && view && !view.refused}
+<FoldingSection
+  data-schedules=""
+  title="Schedules"
+  count={schedules.length}
+  toggle={{ "data-schedules-toggle": "" }}
+>
+  {#snippet actions()}
+    {#if !form && view && !view.refused}
       <Button
         variant="ghost"
         size="compact"
@@ -291,448 +279,384 @@
         onclick={() => begin(null)}>New…</Button
       >
     {/if}
-  </header>
-  {#if open}
-    <div class="body">
-      {#if view?.refused}
-        <p class="hint said" data-schedules-refused>{view.refused}</p>
+  {/snippet}
+  {#if view?.refused}
+    <p class="hint said" data-schedules-refused>{view.refused}</p>
+  {/if}
+  {#if scheduleNotice.text}
+    <div class="notice" role="status" data-schedules-notice>
+      <p>Saved job: {scheduleNotice.text}</p>
+      <Button
+        variant="ghost"
+        size="compact"
+        data-schedules-notice-dismiss
+        onclick={() => (scheduleNotice.text = null)}>Dismiss</Button
+      >
+    </div>
+  {/if}
+  {#if view?.checked}
+    <div class="notice" role="status" data-schedules-checked>
+      {#each checkLines(view.checked) as line, index (index)}
+        <p>{line}</p>
+      {/each}
+      <Button
+        variant="ghost"
+        size="compact"
+        data-schedules-checked-dismiss
+        onclick={() => void dismiss()}>Dismiss</Button
+      >
+    </div>
+  {/if}
+  {#if view?.vault && !view.refused}
+    <p class="warning" data-schedules-vault>
+      {#if onlyTheVault()}
+        {onlyTheVault()}, and nobody is there to unlock it when a schedule runs,
+        so each scheduled run is kept as not run.
+      {:else}
+        Your logins are in the vault, and nobody is there to unlock it when a
+        schedule runs, so each scheduled run is kept as not run (vault locked).
+        Schedules need the logins in the system keychain.
       {/if}
-      {#if scheduleNotice.text}
-        <div class="notice" role="status" data-schedules-notice>
-          <p>Saved job: {scheduleNotice.text}</p>
-          <Button
-            variant="ghost"
-            size="compact"
-            data-schedules-notice-dismiss
-            onclick={() => (scheduleNotice.text = null)}>Dismiss</Button
-          >
-        </div>
-      {/if}
-      {#if view?.checked}
-        <div class="notice" role="status" data-schedules-checked>
-          {#each checkLines(view.checked) as line, index (index)}
-            <p>{line}</p>
+    </p>
+  {/if}
+
+  {#if form}
+    <form
+      class="form"
+      data-schedule-form={editing ?? "new"}
+      oninput={() => (typed = true)}
+      onsubmit={(event) => {
+        event.preventDefault();
+        if (plan) void save();
+        else void review();
+      }}
+    >
+      <label>
+        <span>Name</span>
+        <input
+          name="schedule-name"
+          data-schedule-name
+          bind:value={name}
+          autocomplete="off"
+          spellcheck="false"
+          maxlength="100"
+        />
+      </label>
+      <label>
+        <span>Runs</span>
+        <select data-schedule-what bind:value={what} onchange={changed}>
+          {#each jobs as job (job.name)}
+            <option value={`job:${job.name}`}>{job.name}</option>
           {/each}
-          <Button
-            variant="ghost"
-            size="compact"
-            data-schedules-checked-dismiss
-            onclick={() => void dismiss()}>Dismiss</Button
+          <option value="backup">Config backup</option>
+        </select>
+      </label>
+      <label>
+        <span>On</span>
+        <select data-schedule-limit bind:value={limitKind} onchange={changed}>
+          <option value="all"
+            >{what === "backup" ? "Every host" : "The job's own hosts"}</option
           >
+          <option value="folder">A folder</option>
+          <option value="filter">A saved filter</option>
+        </select>
+      </label>
+      {#if limitKind === "folder"}
+        <label>
+          <span>Folder</span>
+          <input
+            data-schedule-limit-value
+            bind:value={limitValue}
+            placeholder="Europe/Madrid"
+            oninput={changed}
+          />
+        </label>
+      {:else if limitKind === "filter"}
+        <label>
+          <span>Filter</span>
+          <select
+            data-schedule-limit-value
+            bind:value={limitValue}
+            onchange={changed}
+          >
+            {#each filters as filter (filter.name)}
+              <option value={filter.name}>{filter.name}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+      <label>
+        <span>When</span>
+        <select data-schedule-when bind:value={whenKind}>
+          <option value="daily">Every day</option>
+          <option value="weekly">On some days of the week</option>
+          <option value="everyHours">Every few hours</option>
+        </select>
+      </label>
+      {#if whenKind === "weekly"}
+        <fieldset class="days">
+          <legend>Days</legend>
+          {#each DAYS as entry (entry.day)}
+            <label class="day">
+              <input
+                type="checkbox"
+                data-schedule-day={entry.day}
+                checked={days.includes(entry.day)}
+                onchange={(event) => {
+                  days = event.currentTarget.checked
+                    ? [...days, entry.day]
+                    : days.filter((day) => day !== entry.day);
+                }}
+              />{entry.name}
+            </label>
+          {/each}
+        </fieldset>
+      {/if}
+      {#if whenKind === "everyHours"}
+        <label>
+          <span>Every</span>
+          <input
+            type="number"
+            min="1"
+            max="23"
+            class="hours"
+            data-schedule-hours
+            bind:value={hours}
+          />
+          <span>hours</span>
+        </label>
+      {/if}
+      <label>
+        <span>{whenKind === "everyHours" ? "From" : "At"}</span>
+        <input type="time" data-schedule-at bind:value={at} />
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          data-schedule-production
+          bind:checked={production}
+          onchange={changed}
+        />
+        Run on production hosts too
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          data-schedule-guarded
+          bind:checked={guarded}
+          onchange={changed}
+        />
+        Send the lines the command guard asks about
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          data-schedule-allow-skipped
+          bind:checked={allowSkipped}
+        />
+        Hosts left out do not count as a failure
+      </label>
+
+      {#if plan}
+        <div class="plan" data-schedule-plan={plan.plan.hosts.length}>
+          <p>
+            Runs on {plan.plan.hosts.length}
+            {plan.plan.hosts.length === 1 ? "host" : "hosts"},
+            {plan.plan.defaultParallel} at a time ({lines}
+            {lines === 1 ? "line" : "lines"} in all). Each run checks that the plan
+            is still this one; once the job or its hosts change, it runs nothing until
+            you review it again.
+          </p>
+          <ul>
+            {#each plan.plan.hosts as host (host.id)}
+              <li data-schedule-plan-host={host.id}>
+                {host.name}
+                <span class="meta">{host.address}</span>
+              </li>
+            {/each}
+          </ul>
+          {#if planProduction.length > 0}
+            <p class="meta" data-schedule-plan-production>
+              Production hosts left out: {planProduction.join(", ")}.
+            </p>
+          {/if}
+          {#if planGuarded.length > 0}
+            <p class="meta" data-schedule-plan-guarded>
+              Left out for lines the command guard asks about: {planGuarded.join(
+                ", ",
+              )}.
+            </p>
+          {/if}
+          {#each otherSkipped as host (host.id)}
+            <p
+              class="meta"
+              data-schedule-plan-skipped={host.id}
+              data-skip-reason={host.reason.kind}
+            >
+              {host.name}: {host.message}
+            </p>
+          {/each}
+          {#each untrusted as host (host.id)}
+            <p class="warning" data-schedule-plan-untrusted={host.id}>
+              {host.name}: {host.hostKeys?.message} A scheduled run never trusts a
+              key: connect once from a terminal first.
+            </p>
+          {/each}
+          {#if production && plan.plan.production.length > 0}
+            <p class="warning" data-schedule-plan-production-runs>
+              Runs unattended on production hosts: {plan.plan.production.join(
+                ", ",
+              )}.
+            </p>
+          {/if}
+          <p class="meta">
+            Plan digest <code data-schedule-digest>{plan.digest}</code>
+          </p>
         </div>
       {/if}
-      {#if view?.vault && !view.refused}
-        <p class="warning" data-schedules-vault>
-          {#if onlyTheVault()}
-            {onlyTheVault()}, and nobody is there to unlock it when a schedule
-            runs, so each scheduled run is kept as not run.
-          {:else}
-            Your logins are in the vault, and nobody is there to unlock it when
-            a schedule runs, so each scheduled run is kept as not run (vault
-            locked). Schedules need the logins in the system keychain.
-          {/if}
-        </p>
-      {/if}
-
-      {#if form}
-        <form
-          class="form"
-          data-schedule-form={editing ?? "new"}
-          oninput={() => (typed = true)}
-          onsubmit={(event) => {
-            event.preventDefault();
-            if (plan) void save();
-            else void review();
-          }}
+      <div class="actions">
+        <Button
+          size="compact"
+          data-schedule-cancel
+          onclick={() => {
+            form = false;
+            plan = null;
+          }}>Cancel</Button
         >
-          <label>
-            <span>Name</span>
-            <input
-              name="schedule-name"
-              data-schedule-name
-              bind:value={name}
-              autocomplete="off"
-              spellcheck="false"
-              maxlength="100"
-            />
-          </label>
-          <label>
-            <span>Runs</span>
-            <select data-schedule-what bind:value={what} onchange={changed}>
-              {#each jobs as job (job.name)}
-                <option value={`job:${job.name}`}>{job.name}</option>
-              {/each}
-              <option value="backup">Config backup</option>
-            </select>
-          </label>
-          <label>
-            <span>On</span>
-            <select
-              data-schedule-limit
-              bind:value={limitKind}
-              onchange={changed}
+        {#if plan}
+          <Button
+            type="submit"
+            variant="primary"
+            size="compact"
+            data-schedule-save
+            disabled={busy || !name.trim() || plan.plan.hosts.length === 0}
+            >Set schedule</Button
+          >
+        {:else}
+          <Button
+            type="submit"
+            variant="primary"
+            size="compact"
+            data-schedule-review
+            disabled={busy}>Review the plan</Button
+          >
+        {/if}
+      </div>
+      {#if formError}
+        <p class="error" role="alert" data-schedule-error>{formError}</p>
+      {/if}
+    </form>
+  {:else if schedules.length === 0 && !view?.refused}
+    <p class="hint" data-schedules-empty>
+      Run a saved job or a config backup by itself, every day, on some days or
+      every few hours: it is registered with this computer's scheduler and runs
+      while you are logged on.
+    </p>
+  {:else}
+    <ul>
+      {#each schedules as schedule (schedule.id)}
+        {@const last = lastOutcome(schedule, runs)}
+        <li data-schedule={schedule.id} data-schedule-folder={schedule.folder}>
+          <div class="row">
+            <span class="name">{schedule.name}</span>
+            <span class="meta"
+              >{workText(schedule.work)} on {limitText(schedule.limit)} · {schedule.whenText}</span
             >
-              <option value="all"
-                >{what === "backup"
-                  ? "Every host"
-                  : "The job's own hosts"}</option
-              >
-              <option value="folder">A folder</option>
-              <option value="filter">A saved filter</option>
-            </select>
-          </label>
-          {#if limitKind === "folder"}
-            <label>
-              <span>Folder</span>
-              <input
-                data-schedule-limit-value
-                bind:value={limitValue}
-                placeholder="Europe/Madrid"
-                oninput={changed}
-              />
-            </label>
-          {:else if limitKind === "filter"}
-            <label>
-              <span>Filter</span>
-              <select
-                data-schedule-limit-value
-                bind:value={limitValue}
-                onchange={changed}
-              >
-                {#each filters as filter (filter.name)}
-                  <option value={filter.name}>{filter.name}</option>
-                {/each}
-              </select>
-            </label>
-          {/if}
-          <label>
-            <span>When</span>
-            <select data-schedule-when bind:value={whenKind}>
-              <option value="daily">Every day</option>
-              <option value="weekly">On some days of the week</option>
-              <option value="everyHours">Every few hours</option>
-            </select>
-          </label>
-          {#if whenKind === "weekly"}
-            <fieldset class="days">
-              <legend>Days</legend>
-              {#each DAYS as entry (entry.day)}
-                <label class="day">
-                  <input
-                    type="checkbox"
-                    data-schedule-day={entry.day}
-                    checked={days.includes(entry.day)}
-                    onchange={(event) => {
-                      days = event.currentTarget.checked
-                        ? [...days, entry.day]
-                        : days.filter((day) => day !== entry.day);
-                    }}
-                  />{entry.name}
-                </label>
-              {/each}
-            </fieldset>
-          {/if}
-          {#if whenKind === "everyHours"}
-            <label>
-              <span>Every</span>
-              <input
-                type="number"
-                min="1"
-                max="23"
-                class="hours"
-                data-schedule-hours
-                bind:value={hours}
-              />
-              <span>hours</span>
-            </label>
-          {/if}
-          <label>
-            <span>{whenKind === "everyHours" ? "From" : "At"}</span>
-            <input type="time" data-schedule-at bind:value={at} />
-          </label>
-          <label class="check">
-            <input
-              type="checkbox"
-              data-schedule-production
-              bind:checked={production}
-              onchange={changed}
-            />
-            Run on production hosts too
-          </label>
-          <label class="check">
-            <input
-              type="checkbox"
-              data-schedule-guarded
-              bind:checked={guarded}
-              onchange={changed}
-            />
-            Send the lines the command guard asks about
-          </label>
-          <label class="check">
-            <input
-              type="checkbox"
-              data-schedule-allow-skipped
-              bind:checked={allowSkipped}
-            />
-            Hosts left out do not count as a failure
-          </label>
-
-          {#if plan}
-            <div class="plan" data-schedule-plan={plan.plan.hosts.length}>
-              <p>
-                Runs on {plan.plan.hosts.length}
-                {plan.plan.hosts.length === 1 ? "host" : "hosts"},
-                {plan.plan.defaultParallel} at a time ({lines}
-                {lines === 1 ? "line" : "lines"} in all). Each run checks that the
-                plan is still this one; once the job or its hosts change, it runs
-                nothing until you review it again.
-              </p>
-              <ul>
-                {#each plan.plan.hosts as host (host.id)}
-                  <li data-schedule-plan-host={host.id}>
-                    {host.name}
-                    <span class="meta">{host.address}</span>
-                  </li>
-                {/each}
-              </ul>
-              {#if planProduction.length > 0}
-                <p class="meta" data-schedule-plan-production>
-                  Production hosts left out: {planProduction.join(", ")}.
-                </p>
-              {/if}
-              {#if planGuarded.length > 0}
-                <p class="meta" data-schedule-plan-guarded>
-                  Left out for lines the command guard asks about: {planGuarded.join(
-                    ", ",
-                  )}.
-                </p>
-              {/if}
-              {#each otherSkipped as host (host.id)}
-                <p
-                  class="meta"
-                  data-schedule-plan-skipped={host.id}
-                  data-skip-reason={host.reason.kind}
-                >
-                  {host.name}: {host.message}
-                </p>
-              {/each}
-              {#each untrusted as host (host.id)}
-                <p class="warning" data-schedule-plan-untrusted={host.id}>
-                  {host.name}: {host.hostKeys?.message} A scheduled run never trusts
-                  a key: connect once from a terminal first.
-                </p>
-              {/each}
-              {#if production && plan.plan.production.length > 0}
-                <p class="warning" data-schedule-plan-production-runs>
-                  Runs unattended on production hosts: {plan.plan.production.join(
-                    ", ",
-                  )}.
-                </p>
-              {/if}
-              <p class="meta">
-                Plan digest <code data-schedule-digest>{plan.digest}</code>
-              </p>
-            </div>
-          {/if}
-          <div class="actions">
-            <Button
-              size="compact"
-              data-schedule-cancel
-              onclick={() => {
-                form = false;
-                plan = null;
-              }}>Cancel</Button
+            <span
+              class="meta"
+              data-schedule-next={schedule.nextDue?.clock ?? ""}
+              data-schedule-skipped={schedule.nextDue?.skipped ? "" : undefined}
+              >Next: {nextDueText(schedule.nextDue)}</span
             >
-            {#if plan}
-              <Button
-                type="submit"
-                variant="primary"
-                size="compact"
-                data-schedule-save
-                disabled={busy || !name.trim() || plan.plan.hosts.length === 0}
-                >Set schedule</Button
+            {#if last}
+              <button
+                class="last"
+                data-schedule-last={last.kind}
+                title="Open this run in a tab"
+                onclick={() => openRunTab(last.run.id)}
+                >Last: {last.text}</button
               >
             {:else}
-              <Button
-                type="submit"
-                variant="primary"
-                size="compact"
-                data-schedule-review
-                disabled={busy}>Review the plan</Button
+              <span class="meta" data-schedule-last="none">Has not run yet</span
+              >
+            {/if}
+            {#if last?.needsReview}
+              <span class="warning" data-schedule-needs-review
+                >The plan changed: review it again.</span
+              >
+            {/if}
+            {#if schedule.folder === "other"}
+              <span
+                class="meta"
+                data-schedule-elsewhere="other"
+                title={schedule.workspace}
+                >Runs another copy of this workspace, in {schedule.workspace}:
+                change it from there.</span
+              >
+            {:else if schedule.folder === "left"}
+              <span
+                class="warning"
+                data-schedule-elsewhere="left"
+                title={schedule.workspace}
+                >Set for {schedule.workspace}, which can't be found or holds
+                another workspace: its runs fail until it is back or you run it
+                here.</span
               >
             {/if}
           </div>
-          {#if formError}
-            <p class="error" role="alert" data-schedule-error>{formError}</p>
-          {/if}
-        </form>
-      {:else if schedules.length === 0 && !view?.refused}
-        <p class="hint" data-schedules-empty>
-          Run a saved job or a config backup by itself, every day, on some days
-          or every few hours: it is registered with this computer's scheduler
-          and runs while you are logged on.
-        </p>
-      {:else}
-        <ul>
-          {#each schedules as schedule (schedule.id)}
-            {@const last = lastOutcome(schedule, runs)}
-            <li
-              data-schedule={schedule.id}
-              data-schedule-folder={schedule.folder}
+          {#if confirming === schedule.id}
+            <Button
+              variant="danger"
+              size="compact"
+              data-schedule-confirm-remove={schedule.id}
+              onclick={() => void remove(schedule.id)}>Remove</Button
             >
-              <div class="row">
-                <span class="name">{schedule.name}</span>
-                <span class="meta"
-                  >{workText(schedule.work)} on {limitText(schedule.limit)} · {schedule.whenText}</span
-                >
-                <span
-                  class="meta"
-                  data-schedule-next={schedule.nextDue?.clock ?? ""}
-                  data-schedule-skipped={schedule.nextDue?.skipped
-                    ? ""
-                    : undefined}>Next: {nextDueText(schedule.nextDue)}</span
-                >
-                {#if last}
-                  <button
-                    class="last"
-                    data-schedule-last={last.kind}
-                    title="Open this run in a tab"
-                    onclick={() => openRunTab(last.run.id)}
-                    >Last: {last.text}</button
-                  >
-                {:else}
-                  <span class="meta" data-schedule-last="none"
-                    >Has not run yet</span
-                  >
-                {/if}
-                {#if last?.needsReview}
-                  <span class="warning" data-schedule-needs-review
-                    >The plan changed: review it again.</span
-                  >
-                {/if}
-                {#if schedule.folder === "other"}
-                  <span
-                    class="meta"
-                    data-schedule-elsewhere="other"
-                    title={schedule.workspace}
-                    >Runs another copy of this workspace, in {schedule.workspace}:
-                    change it from there.</span
-                  >
-                {:else if schedule.folder === "left"}
-                  <span
-                    class="warning"
-                    data-schedule-elsewhere="left"
-                    title={schedule.workspace}
-                    >Set for {schedule.workspace}, which can't be found or holds
-                    another workspace: its runs fail until it is back or you run
-                    it here.</span
-                  >
-                {/if}
-              </div>
-              {#if confirming === schedule.id}
-                <Button
-                  variant="danger"
-                  size="compact"
-                  data-schedule-confirm-remove={schedule.id}
-                  onclick={() => void remove(schedule.id)}>Remove</Button
-                >
-                <Button
-                  variant="ghost"
-                  size="compact"
-                  data-schedule-keep={schedule.id}
-                  onclick={() => (confirming = null)}>Keep</Button
-                >
-              {:else}
-                {#if !view?.refused && schedule.folder === "left"}
-                  <Button
-                    variant="ghost"
-                    size="compact"
-                    class="row-action"
-                    data-schedule-move-here={schedule.id}
-                    title="Run it on this folder from now on"
-                    onclick={() => void moveHere(schedule.id)}
-                    >Run it here</Button
-                  >
-                {:else if !view?.refused && schedule.folder === "here"}
-                  <Button
-                    variant="ghost"
-                    size="compact"
-                    class="row-action"
-                    data-schedule-edit={schedule.id}
-                    title="Change it, or review its plan again"
-                    onclick={() => begin(schedule)}>Review…</Button
-                  >
-                {/if}
-                <IconButton
-                  icon={X}
-                  size="compact"
-                  class="row-action"
-                  data-schedule-remove={schedule.id}
-                  title="Remove this schedule and its task"
-                  label={`Remove ${schedule.name}`}
-                  onclick={() => (confirming = schedule.id)}
-                />
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-      {#if error}
-        <p class="error" role="alert" data-schedules-error>{error}</p>
-      {/if}
-    </div>
+            <Button
+              variant="ghost"
+              size="compact"
+              data-schedule-keep={schedule.id}
+              onclick={() => (confirming = null)}>Keep</Button
+            >
+          {:else}
+            {#if !view?.refused && schedule.folder === "left"}
+              <Button
+                variant="ghost"
+                size="compact"
+                class="row-action"
+                data-schedule-move-here={schedule.id}
+                title="Run it on this folder from now on"
+                onclick={() => void moveHere(schedule.id)}>Run it here</Button
+              >
+            {:else if !view?.refused && schedule.folder === "here"}
+              <Button
+                variant="ghost"
+                size="compact"
+                class="row-action"
+                data-schedule-edit={schedule.id}
+                title="Change it, or review its plan again"
+                onclick={() => begin(schedule)}>Review…</Button
+              >
+            {/if}
+            <IconButton
+              icon={X}
+              size="compact"
+              class="row-action"
+              data-schedule-remove={schedule.id}
+              title="Remove this schedule and its task"
+              label={`Remove ${schedule.name}`}
+              onclick={() => (confirming = schedule.id)}
+            />
+          {/if}
+        </li>
+      {/each}
+    </ul>
   {/if}
-</section>
+  {#if error}
+    <p class="error" role="alert" data-schedules-error>{error}</p>
+  {/if}
+</FoldingSection>
 
 <style>
-  .schedules {
-    flex: 0 1 auto;
-    min-height: 0;
-    display: flex;
-    flex-direction: column;
-    border-top: 1px solid var(--border);
-  }
-
-  header {
-    display: flex;
-    align-items: center;
-    gap: var(--space-1-5);
-    padding: var(--space-1) var(--space-3);
-    background: var(--surface);
-  }
-
-  .toggle {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    gap: var(--space-1-5);
-    border-color: transparent;
-    background: none;
-    min-height: 0;
-    padding: var(--space-0-5) 0;
-    font-weight: var(--weight-semibold);
-    text-align: left;
-  }
-
-  .caret {
-    width: 0.8rem;
-    color: var(--muted);
-  }
-
-  .count {
-    color: var(--muted);
-    font-weight: normal;
-    font-size: var(--text-xs);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .body {
-    min-height: 0;
-    overflow: auto;
-    padding: var(--space-0-5) 0 var(--space-1-5);
-  }
-
   .hint,
   .warning,
   .notice,

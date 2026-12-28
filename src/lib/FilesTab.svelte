@@ -1500,14 +1500,15 @@
 
   // ---- Showing transfers ----
 
-  function waitingBefore(row: Row): number {
-    let before = 0;
-    for (const other of transfers) {
-      if (other === row) break;
-      if (isActive(other.state)) before += 1;
-    }
-    return before;
-  }
+  /** For each transfer, how many before it have not ended. */
+  const activeBefore = $derived.by(() => {
+    let active = 0;
+    return transfers.map((row) => {
+      const before = active;
+      if (isActive(row.state)) active += 1;
+      return before;
+    });
+  });
 
   /** The core's words as a sentence. */
   const sentence = (text: string) =>
@@ -1534,6 +1535,42 @@
     (listing?.entries ?? []).filter((entry) => entry.kind === "file"),
   );
 </script>
+
+{#snippet folderFiles(
+  list: string,
+  item: string,
+  files: { path: string; reason: string }[],
+  count: number,
+)}
+  <ul {...{ [`data-files-folder-${list}`]: "" }}>
+    {#each files as each, at (at)}
+      <li {...{ [`data-files-folder-${item}`]: each.path }}>
+        {each.path}: {each.reason}
+      </li>
+    {/each}
+    {#if count > files.length}
+      <li data-files-folder-more>
+        and {count - files.length} more
+      </li>
+    {/if}
+  </ul>
+{/snippet}
+
+{#snippet resuming(row: Row, resumable: boolean)}
+  {#if resumable && !row.retried}
+    <button
+      type="button"
+      class="small"
+      data-transfer-action="resume"
+      title="Go on from the part already there"
+      onclick={() => void resume(row)}>Resume</button
+    >
+  {:else if row.added.resumeNote && !resumable}
+    <p class="outcome note" data-transfer-resume-note>
+      {row.added.resumeNote}
+    </p>
+  {/if}
+{/snippet}
 
 <div
   class="files"
@@ -1870,46 +1907,13 @@
         <p data-files-folder-held>{summary.deletesHeld}</p>
       {/if}
       {#if shownFailed.length > 0}
-        <ul data-files-folder-failed>
-          {#each shownFailed as each, at (at)}
-            <li data-files-folder-failure={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if failedCount > shownFailed.length}
-            <li data-files-folder-more>
-              and {failedCount - shownFailed.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("failed", "failure", shownFailed, failedCount)}
       {/if}
       {#if shownLeft.length > 0}
-        <ul data-files-folder-skipped>
-          {#each shownLeft as each, at (at)}
-            <li data-files-folder-skip={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if leftCount > shownLeft.length}
-            <li data-files-folder-more>
-              and {leftCount - shownLeft.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("skipped", "skip", shownLeft, leftCount)}
       {/if}
       {#if shownRenamed.length > 0}
-        <ul data-files-folder-renamed>
-          {#each shownRenamed as each, at (at)}
-            <li data-files-folder-rename={each.path}>
-              {each.path}: {each.reason}
-            </li>
-          {/each}
-          {#if renamedCount > shownRenamed.length}
-            <li data-files-folder-more>
-              and {renamedCount - shownRenamed.length} more
-            </li>
-          {/if}
-        </ul>
+        {@render folderFiles("renamed", "rename", shownRenamed, renamedCount)}
       {/if}
       {#if failed.length > FOLDER_SHOWN || left.length > FOLDER_SHOWN || renamed.length > FOLDER_SHOWN}
         <button
@@ -2254,7 +2258,7 @@
     <section class="transfers" aria-label="Transfers" data-files-transfers>
       <h3>Transfers</h3>
       <ol>
-        {#each transfers as row (row.added.id)}
+        {#each transfers as row, index (row.added.id)}
           {@const state = row.state}
           <li
             data-transfer={row.added.id}
@@ -2291,7 +2295,7 @@
               >
               <span class="what" data-transfer-progress>
                 {#if state.kind === "waiting"}
-                  {@const before = waitingBefore(row)}
+                  {@const before = activeBefore[index]}
                   Waiting{before > 0 ? ` (after ${before})` : ""}
                 {:else if state.kind === "connecting"}
                   Connecting…
@@ -2402,19 +2406,7 @@
                   {sentence(state.partial)}
                 </p>
               {/if}
-              {#if state.resumable && !row.retried}
-                <button
-                  type="button"
-                  class="small"
-                  data-transfer-action="resume"
-                  title="Go on from the part already there"
-                  onclick={() => void resume(row)}>Resume</button
-                >
-              {:else if row.added.resumeNote && !state.resumable}
-                <p class="outcome note" data-transfer-resume-note>
-                  {row.added.resumeNote}
-                </p>
-              {/if}
+              {@render resuming(row, state.resumable)}
               {#if state.notEnoughSpace}
                 <NotEnoughSpace
                   space={state.notEnoughSpace}
@@ -2445,19 +2437,7 @@
               <p class="outcome note" data-transfer-outcome>
                 <span data-transfer-partial>{sentence(state.partial)}</span>
               </p>
-              {#if state.resumable && !row.retried}
-                <button
-                  type="button"
-                  class="small"
-                  data-transfer-action="resume"
-                  title="Go on from the part already there"
-                  onclick={() => void resume(row)}>Resume</button
-                >
-              {:else if row.added.resumeNote && !state.resumable}
-                <p class="outcome note" data-transfer-resume-note>
-                  {row.added.resumeNote}
-                </p>
-              {/if}
+              {@render resuming(row, state.resumable)}
             {/if}
           </li>
         {/each}
@@ -3258,9 +3238,5 @@
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--space-2);
-  }
-
-  .card .actions {
-    flex-wrap: wrap;
   }
 </style>

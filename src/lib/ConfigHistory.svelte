@@ -27,7 +27,7 @@
     openConfigHistory,
     workspaceHere,
   } from "./inventory.svelte";
-  import { findHost, pickWorkspaceFolder } from "./workspace";
+  import { findHost, hostNames, pickWorkspaceFolder } from "./workspace";
   import { backUpInMainWindow, detachConfigs, dockBack } from "./windows";
 
   interface Props {
@@ -252,12 +252,10 @@
     );
   });
 
-  function nameOf(id: string): string {
-    return (
-      (inventory.workspace && findHost(inventory.workspace.tree, id)?.name) ||
-      id
-    );
-  }
+  const names = $derived(
+    inventory.workspace ? hostNames(inventory.workspace.tree) : null,
+  );
+  const nameOf = (id: string) => names?.get(id) || id;
 
   function compareHosts() {
     const id = host;

@@ -5,7 +5,7 @@
 // (`sftp-changed`).
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { serverStore } from "./serverStore.svelte";
 import type {
   LoginServerOffer,
   LoginServerStart,
@@ -24,37 +24,17 @@ export interface SftpStatus extends LoginServerStatus {
   hostKeys: SftpHostKey[];
 }
 
+const store = serverStore<SftpStatus>({
+  status: "sftp_status",
+  stop: "sftp_stop",
+  changed: "sftp-changed",
+});
+
 /** The server, running or the last one stopped; null: none yet. */
-export const sftp = $state<{ status: SftpStatus | null }>({ status: null });
-
-let started: Promise<void> | null = null;
-
-async function reload() {
-  try {
-    sftp.status = await invoke<SftpStatus | null>("sftp_status");
-  } catch {
-    // Kept as it was: the next change asks again.
-  }
-}
-
-/** Follows the server; once per window. */
-export function followSftp(): Promise<void> {
-  started ??= (async () => {
-    await listen("sftp-changed", () => void reload());
-    await reload();
-  })();
-  return started;
-}
-
-/** Asks for the server's state again (the panel, as it opens). */
-export function refreshSftp(): Promise<void> {
-  return reload();
-}
-
-/** Whether `status` is of a server that listens now. */
-export function sftpListening(status: SftpStatus | null): status is SftpStatus {
-  return status !== null && status.ended === null;
-}
+export const sftp = store.server;
+export const followSftp = store.follow;
+export const refreshSftp = store.refresh;
+export const stopSftp = store.stop;
 
 export function sftpOffer(): Promise<LoginServerOffer> {
   return invoke<LoginServerOffer>("sftp_offer");
@@ -64,11 +44,6 @@ export async function startSftp(start: LoginServerStart): Promise<SftpStatus> {
   const status = await invoke<SftpStatus>("sftp_start", { ...start });
   sftp.status = status;
   return status;
-}
-
-export async function stopSftp(): Promise<void> {
-  const status = await invoke<SftpStatus | null>("sftp_stop");
-  if (status) sftp.status = status;
 }
 
 /** How a device fetches `file` from the server: `sftp://user@address/file`

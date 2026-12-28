@@ -170,12 +170,6 @@ export function unsaved(id: string | null): number {
   return draft ? changedFields(draft).length : 0;
 }
 
-/** Whether the setting `key` of the host `id` is edited and not saved. */
-export function settingEdited(id: string, key: keyof Settings): boolean {
-  const draft = draftNow(id);
-  return !!draft && !same(draft.base.settings[key], draft.edited.settings[key]);
-}
-
 /** The hosts with unsaved edits. */
 export function hostsWithUnsaved(): string[] {
   return Object.keys(drafts).filter((id) => unsaved(id) > 0);

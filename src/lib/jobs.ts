@@ -528,7 +528,9 @@ export function groupedWarnings(
   const names = new Map<string, string[]>();
   for (const host of hosts) {
     for (const warning of host.warnings ?? []) {
-      names.set(warning, [...(names.get(warning) ?? []), host.name]);
+      const known = names.get(warning);
+      if (known) known.push(host.name);
+      else names.set(warning, [host.name]);
     }
   }
   return [...names].map(([warning, names]) => ({ warning, names }));

@@ -185,6 +185,40 @@
   const show = (value: unknown) =>
     typeof value === "boolean" ? (value ? "on" : "off") : String(value);
 
+  /** The settings whose value is a `T`. */
+  type KeyOf<T> = {
+    [K in keyof Settings]: [Settings[K]] extends [T | null] ? K : never;
+  }[keyof Settings];
+  /** An on/off setting; `more`: what else its row says. */
+  const flagRow = (
+    key: KeyOf<boolean>,
+    label: string,
+    more: Partial<Row> = {},
+  ): Row => ({
+    key,
+    label,
+    input: { kind: "choice", options: ON_OFF },
+    own: (s) => flag(s[key]),
+    set: (s, v) => ({ ...s, [key]: toFlag(v) }),
+    effective: (e) => e[key],
+    ...more,
+  });
+  const numberRow = (
+    key: KeyOf<number>,
+    label: string,
+    min: number,
+    max: number,
+    more: Partial<Row> = {},
+  ): Row => ({
+    key,
+    label,
+    input: { kind: "number", min, max },
+    own: (s) => s[key]?.toString() ?? "",
+    set: (s, v) => ({ ...s, [key]: toNumber(v) }),
+    effective: (e) => e[key],
+    ...more,
+  });
+
   const device: Row[] = [
     {
       key: "platform",
@@ -258,15 +292,9 @@
       set: (s, v) => ({ ...s, protocol: (v || null) as Settings["protocol"] }),
       effective: (e) => e.protocol,
     },
-    {
-      key: "port",
-      label: "Port",
-      input: { kind: "number", min: 1, max: 65535 },
-      own: (s) => s.port?.toString() ?? "",
-      set: (s, v) => ({ ...s, port: toNumber(v) }),
-      effective: (e) => e.port,
+    numberRow("port", "Port", 1, 65535, {
       unset: "the protocol's default",
-    },
+    }),
     {
       key: "credential_profile",
       label: "Credential profile",
@@ -346,21 +374,8 @@
         "proxy can read it (the SSH session itself stays encrypted). Use a " +
         "login that is only for the proxy.",
     },
-    {
-      key: "legacy_crypto",
-      label: "Legacy crypto",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.legacy_crypto),
-      set: (s, v) => ({ ...s, legacy_crypto: toFlag(v) }),
-      effective: (e) => e.legacy_crypto,
-    },
-    {
-      key: "agent_forwarding",
-      label: "Agent forwarding",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.agent_forwarding),
-      set: (s, v) => ({ ...s, agent_forwarding: toFlag(v) }),
-      effective: (e) => e.agent_forwarding,
+    flagRow("legacy_crypto", "Legacy crypto"),
+    flagRow("agent_forwarding", "Agent forwarding", {
       note:
         "SSH sessions ask to forward your SSH agent to the device, so you " +
         "can hop on from it with your keys. Each computer asks its user " +
@@ -368,7 +383,7 @@
         "host: the workspace alone never turns it on. Anyone with " +
         "administrator rights on the device can use the keys while the " +
         "session is open.",
-    },
+    }),
     {
       key: "x11_forwarding",
       label: "X11 forwarding",
@@ -394,27 +409,15 @@
         "can read what you copy and take over the keyboard. Full: it can do " +
         "all that a program you run here can.",
     },
-    {
-      key: "answer_login",
-      label: "Answer the login (telnet, serial)",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.answer_login),
-      set: (s, v) => ({ ...s, answer_login: toFlag(v) }),
-      effective: (e) => e.answer_login,
+    flagRow("answer_login", "Answer the login (telnet, serial)", {
       note:
         "Telnet and serial sessions answer the device's own username and " +
         "password questions from the credential profile: once each, only " +
         "while the device's first output asks them as a whole line, never " +
         "after its prompt or once you type. A password goes to a changed " +
         "address or serial port only after you confirm it.",
-    },
-    {
-      key: "enter_enable",
-      label: "Enter enable mode (telnet, serial)",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.enter_enable),
-      set: (s, v) => ({ ...s, enter_enable: toFlag(v) }),
-      effective: (e) => e.enter_enable,
+    }),
+    flagRow("enter_enable", "Enter enable mode (telnet, serial)", {
       note:
         "After a login it answered, the session sends the platform's " +
         "privilege command (enable) at the device's first user-mode " +
@@ -424,15 +427,8 @@
         "the login answered; stops as soon as you type. The first > prompt " +
         "is taken to be the device's: leave it off where the login hops " +
         "on to another device.",
-    },
-    {
-      key: "connect_timeout",
-      label: "Connect timeout (seconds)",
-      input: { kind: "number", min: 1, max: 3600 },
-      own: (s) => s.connect_timeout?.toString() ?? "",
-      set: (s, v) => ({ ...s, connect_timeout: toNumber(v) }),
-      effective: (e) => e.connect_timeout,
-    },
+    }),
+    numberRow("connect_timeout", "Connect timeout (seconds)", 1, 3600),
     {
       key: "keepalive",
       label: "Keepalive (seconds, or off)",
@@ -449,19 +445,19 @@
         "noticed: the terminal just stops answering. Applies to the next " +
         "connection; telnet checks its link by itself.",
     },
-    {
-      key: "keepalive_max",
-      label: "Keepalives that may go unanswered",
-      input: { kind: "number", min: 1, max: MAX_KEEPALIVE_MAX },
-      own: (s) => s.keepalive_max?.toString() ?? "",
-      set: (s, v) => ({ ...s, keepalive_max: toNumber(v) }),
-      effective: (e) => e.keepalive_max,
-      note:
-        "The session is lost once this many keepalives in a row went unanswered " +
-        "(unless set, as many as fit in 3 minutes, and at least 2: some devices " +
-        "answer none while a long command runs). Lower it to notice a dead " +
-        "link sooner.",
-    },
+    numberRow(
+      "keepalive_max",
+      "Keepalives that may go unanswered",
+      1,
+      MAX_KEEPALIVE_MAX,
+      {
+        note:
+          "The session is lost once this many keepalives in a row went unanswered " +
+          "(unless set, as many as fit in 3 minutes, and at least 2: some devices " +
+          "answer none while a long command runs). Lower it to notice a dead " +
+          "link sooner.",
+      },
+    ),
     {
       key: "anti_idle",
       label: "Anti-idle (seconds, or off)",
@@ -530,30 +526,18 @@
         "backslash. Telnet and serial sessions send a break of their own and " +
         "ignore it. Applies to the next connection.",
     },
-    {
-      key: "logging",
-      label: "Logging",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.logging),
-      set: (s, v) => ({ ...s, logging: toFlag(v) }),
-      effective: (e) => e.logging,
+    flagRow("logging", "Logging", {
       note: `${LOGGED} Turn logging off for sensitive devices.`,
       noteHeld: LOGGED,
-    },
-    {
-      key: "verify_uploads",
-      label: "Check uploads on the device",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.verify_uploads),
-      set: (s, v) => ({ ...s, verify_uploads: toFlag(v) }),
-      effective: (e) => e.verify_uploads,
+    }),
+    flagRow("verify_uploads", "Check uploads on the device", {
       note:
         "After an upload (the Files tab, a file job) the app runs the platform's " +
         "checksum command on the device and compares its answer with the file's " +
         "checksum. The platform definition says which command; a platform with " +
         "none is not checked. Turn it off for a device that is slow to hash large " +
         "files or that must not be sent commands out of sight.",
-    },
+    }),
     {
       key: "encoding",
       label: "Character encoding",
@@ -578,30 +562,18 @@
         "type is converted to the device's encoding (a character it lacks becomes " +
         "?). Applies to the next connection; jobs and backups still read UTF-8.",
     },
-    {
-      key: "auto_reconnect",
-      label: "Reconnect automatically",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.auto_reconnect),
-      set: (s, v) => ({ ...s, auto_reconnect: toFlag(v) }),
-      effective: (e) => e.auto_reconnect,
+    flagRow("auto_reconnect", "Reconnect automatically", {
       note:
         "A session that drops tries again by itself, waiting longer each time, with " +
         "the count shown; any key stops it. It never repeats a refused login " +
         "(accounts lock) and never answers a host-key question.",
-    },
-    {
-      key: "log_timestamps",
-      label: "Log timestamps",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.log_timestamps),
-      set: (s, v) => ({ ...s, log_timestamps: toFlag(v) }),
-      effective: (e) => e.log_timestamps,
+    }),
+    flagRow("log_timestamps", "Log timestamps", {
       note:
         "Writes the time before each line of the session log (the zone is set by " +
         "Log time zone), for change " +
         "records and incident timelines. Has no effect while logging is off.",
-    },
+    }),
     {
       key: "log_time_zone",
       label: "Log time zone",
@@ -623,88 +595,52 @@
         "The zone of the time written before each line when Log timestamps is on. " +
         "The start and end times in the log's header and footer always carry their zone.",
     },
-    {
-      key: "log_header",
-      label: "Log header and footer",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.log_header),
-      set: (s, v) => ({ ...s, log_header: toFlag(v) }),
-      effective: (e) => e.log_header,
+    flagRow("log_header", "Log header and footer", {
       note:
         "Starts each session log with the host, address, protocol, jump hosts, " +
         "device user, your operating system user and computer, the app version and " +
         "the start time, and ends it with the end time and why the session ended. " +
         "Never a password or key. Has no effect while logging is off.",
-    },
-    {
-      key: "log_rotate_daily",
-      label: "Log: new file at midnight",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.log_rotate_daily),
-      set: (s, v) => ({ ...s, log_rotate_daily: toFlag(v) }),
-      effective: (e) => e.log_rotate_daily,
+    }),
+    flagRow("log_rotate_daily", "Log: new file at midnight", {
       note:
         "A session that runs past midnight goes on in a new log file, named by the " +
         "log file name template with _part002 after it (on by default). The day is " +
         "the one of the Log time zone. Has no effect while logging is off.",
-    },
-    {
-      key: "log_max_size",
-      label: "Log: new file at size (MiB)",
-      input: { kind: "number", min: 0, max: MAX_LOG_MAX_SIZE_MIB },
-      own: (s) => s.log_max_size?.toString() ?? "",
-      set: (s, v) => ({ ...s, log_max_size: toNumber(v) }),
-      effective: (e) => e.log_max_size,
-      note:
-        "A log file that reaches this size goes on in a new one, never cut inside a " +
-        "line. 100 unless set; 0 never starts one for its size.",
-    },
-    {
-      key: "log_keep_days",
-      label: "Keep logs (days)",
-      input: { kind: "number", min: 0, max: MAX_LOG_KEEP_DAYS },
-      own: (s) => s.log_keep_days?.toString() ?? "",
-      set: (s, v) => ({ ...s, log_keep_days: toNumber(v) }),
-      effective: (e) => e.log_keep_days,
+    }),
+    numberRow(
+      "log_max_size",
+      "Log: new file at size (MiB)",
+      0,
+      MAX_LOG_MAX_SIZE_MIB,
+      {
+        note:
+          "A log file that reaches this size goes on in a new one, never cut inside a " +
+          "line. 100 unless set; 0 never starts one for its size.",
+      },
+    ),
+    numberRow("log_keep_days", "Keep logs (days)", 0, MAX_LOG_KEEP_DAYS, {
       note:
         "When a session log starts, files in the host's log folder last written " +
         "longer ago than this are deleted, but only files the log file name " +
         "template (or the default name) can have made, text and raw logs alike. " +
         "0 keeps all (the default). " +
         "A value deletes nothing until you allow it on this computer.",
-    },
-    {
-      key: "log_raw",
-      label: "Raw log",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.log_raw),
-      set: (s, v) => ({ ...s, log_raw: toFlag(v) }),
-      effective: (e) => e.log_raw,
+    }),
+    flagRow("log_raw", "Raw log", {
       note:
         "Also writes everything the device sent, byte for byte, control sequences " +
         "included, to a .raw file beside the text log. It rotates and is deleted " +
         "with it, and holds anything the device shows, passwords included if it " +
         "echoes them. Off by default.",
-    },
-    {
-      key: "log_actions",
-      label: "Log what the app did",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.log_actions),
-      set: (s, v) => ({ ...s, log_actions: toFlag(v) }),
-      effective: (e) => e.log_actions,
+    }),
+    flagRow("log_actions", "Log what the app did", {
       note:
         "Writes a line into the session log when snippet steps run in the session " +
         "and when a paste you confirmed goes out, for example " +
         "'§ --- paste of 12 lines confirmed ---'. Has no effect while logging is off.",
-    },
-    {
-      key: "backup_on_login",
-      label: "Back up on login",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.backup_on_login),
-      set: (s, v) => ({ ...s, backup_on_login: toFlag(v) }),
-      effective: (e) => e.backup_on_login,
+    }),
+    flagRow("backup_on_login", "Back up on login", {
       note:
         "Each SSH session saves the configuration in the host's config history once " +
         "connected, over a second channel on the same connection: nothing shows in " +
@@ -713,36 +649,36 @@
         "or sends a push at login does so twice. It does not apply to telnet " +
         "or serial hosts, or hosts without a usable platform definition with a " +
         "show-config command. Backups are as sensitive as the configurations themselves.",
-    },
-    {
-      key: "backup_keep_versions",
-      label: "Keep backup versions",
-      input: { kind: "number", min: 0, max: MAX_BACKUP_KEEP_VERSIONS },
-      own: (s) => s.backup_keep_versions?.toString() ?? "",
-      set: (s, v) => ({ ...s, backup_keep_versions: toNumber(v) }),
-      effective: (e) => e.backup_keep_versions,
-      note:
-        "The most versions of the host's configuration its config history keeps; " +
-        "older ones are deleted after each backup, never the newest. 0 keeps all " +
-        "(the default). " +
-        "A value deletes nothing until you allow it on this computer.",
-    },
-    {
-      key: "backup_keep_days",
-      label: "Keep backup versions (days)",
-      input: { kind: "number", min: 0, max: MAX_BACKUP_KEEP_DAYS },
-      own: (s) => s.backup_keep_days?.toString() ?? "",
-      set: (s, v) => ({ ...s, backup_keep_days: toNumber(v) }),
-      effective: (e) => e.backup_keep_days,
-      note:
-        "Versions replaced by a newer one longer ago than this are deleted " +
-        "after each backup, never the newest or the one before it. 0 keeps all " +
-        "(the default). With both settings, a " +
-        "version goes when either says so. Deleting by age stops, and says " +
-        "why, when it would delete more than half the versions at once or the " +
-        "newest is older than the days kept. " +
-        "A value deletes nothing until you allow it on this computer.",
-    },
+    }),
+    numberRow(
+      "backup_keep_versions",
+      "Keep backup versions",
+      0,
+      MAX_BACKUP_KEEP_VERSIONS,
+      {
+        note:
+          "The most versions of the host's configuration its config history keeps; " +
+          "older ones are deleted after each backup, never the newest. 0 keeps all " +
+          "(the default). " +
+          "A value deletes nothing until you allow it on this computer.",
+      },
+    ),
+    numberRow(
+      "backup_keep_days",
+      "Keep backup versions (days)",
+      0,
+      MAX_BACKUP_KEEP_DAYS,
+      {
+        note:
+          "Versions replaced by a newer one longer ago than this are deleted " +
+          "after each backup, never the newest or the one before it. 0 keeps all " +
+          "(the default). With both settings, a " +
+          "version goes when either says so. Deleting by age stops, and says " +
+          "why, when it would delete more than half the versions at once or the " +
+          "newest is older than the days kept. " +
+          "A value deletes nothing until you allow it on this computer.",
+      },
+    ),
     {
       key: "environment",
       label: "Environment",
@@ -765,27 +701,27 @@
         "Production sessions get a red tab and border, and a paste of more " +
         "than one line always asks first.",
     },
-    {
-      key: "paste_line_delay",
-      label: "Paste line delay (ms)",
-      input: { kind: "number", min: 0, max: MAX_PASTE_LINE_DELAY_MS },
-      own: (s) => s.paste_line_delay?.toString() ?? "",
-      set: (s, v) => ({ ...s, paste_line_delay: toNumber(v) }),
-      effective: (e) => e.paste_line_delay,
-      note: "A wait between pasted lines, for devices that drop fast input.",
-    },
-    {
-      key: "paste_wait_prompt",
-      label: "Paste waits for the prompt (s)",
-      input: { kind: "number", min: 0, max: MAX_PASTE_WAIT_PROMPT_SECS },
-      own: (s) => s.paste_wait_prompt?.toString() ?? "",
-      set: (s, v) => ({ ...s, paste_wait_prompt: toNumber(v) }),
-      effective: (e) => e.paste_wait_prompt,
-      note:
-        "Seconds to wait for the device's prompt after each pasted line " +
-        "before giving up and stopping the paste (the line delay is the " +
-        "least wait). 0 does not wait for it.",
-    },
+    numberRow(
+      "paste_line_delay",
+      "Paste line delay (ms)",
+      0,
+      MAX_PASTE_LINE_DELAY_MS,
+      {
+        note: "A wait between pasted lines, for devices that drop fast input.",
+      },
+    ),
+    numberRow(
+      "paste_wait_prompt",
+      "Paste waits for the prompt (s)",
+      0,
+      MAX_PASTE_WAIT_PROMPT_SECS,
+      {
+        note:
+          "Seconds to wait for the device's prompt after each pasted line " +
+          "before giving up and stopping the paste (the line delay is the " +
+          "least wait). 0 does not wait for it.",
+      },
+    ),
     {
       key: "backspace",
       label: "Backspace sends",
@@ -870,13 +806,7 @@
         "does not echo, off for one that echoes while telnet shows it twice. " +
         "Applies to the next connection.",
     },
-    {
-      key: "telnet_tls",
-      label: "Telnet over TLS",
-      input: { kind: "choice", options: ON_OFF },
-      own: (s) => flag(s.telnet_tls),
-      set: (s, v) => ({ ...s, telnet_tls: toFlag(v) }),
-      effective: (e) => e.telnet_tls,
+    flagRow("telnet_tls", "Telnet over TLS", {
       note:
         "Telnet inside TLS 1.2 or newer, as console servers offer it (port " +
         "992 unless the Port setting says). The device's certificate must " +
@@ -884,7 +814,7 @@
         "trusts, or by the CA file's; a self-signed one is shown with its " +
         "fingerprint for you to trust, and a trusted one that changes is " +
         "refused. Applies to the next connection.",
-    },
+    }),
     {
       key: "tls_ca_file",
       label: "TLS CA file",

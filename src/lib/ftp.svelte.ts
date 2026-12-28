@@ -5,7 +5,7 @@
 // (`ftp-changed`). FTP is not encrypted: the panel says so.
 
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { serverStore } from "./serverStore.svelte";
 import {
   outcomeText,
   type LoginServerLogEntry,
@@ -33,37 +33,19 @@ export interface FtpOffer extends LoginServerOffer {
   passivePorts: PassivePorts;
 }
 
+const store = serverStore<FtpStatus>({
+  status: "ftp_status",
+  stop: "ftp_stop",
+  changed: "ftp-changed",
+});
+
 /** The server, running or the last one stopped; null: none yet. */
-export const ftp = $state<{ status: FtpStatus | null }>({ status: null });
-
-let started: Promise<void> | null = null;
-
-async function reload() {
-  try {
-    ftp.status = await invoke<FtpStatus | null>("ftp_status");
-  } catch {
-    // Kept as it was: the next change asks again.
-  }
-}
-
-/** Follows the server; once per window. */
-export function followFtp(): Promise<void> {
-  started ??= (async () => {
-    await listen("ftp-changed", () => void reload());
-    await reload();
-  })();
-  return started;
-}
-
-/** Asks for the server's state again (the panel, as it opens). */
-export function refreshFtp(): Promise<void> {
-  return reload();
-}
-
-/** Whether `status` is of a server that listens now. */
-export function ftpListening(status: FtpStatus | null): status is FtpStatus {
-  return status !== null && status.ended === null;
-}
+export const ftp = store.server;
+export const followFtp = store.follow;
+export const refreshFtp = store.refresh;
+export const ftpListening: (status: FtpStatus | null) => status is FtpStatus =
+  store.listening;
+export const stopFtp = store.stop;
 
 export function ftpOffer(): Promise<FtpOffer> {
   return invoke<FtpOffer>("ftp_offer");
@@ -73,11 +55,6 @@ export async function startFtp(start: LoginServerStart): Promise<FtpStatus> {
   const status = await invoke<FtpStatus>("ftp_start", { ...start });
   ftp.status = status;
   return status;
-}
-
-export async function stopFtp(): Promise<void> {
-  const status = await invoke<FtpStatus | null>("ftp_stop");
-  if (status) ftp.status = status;
 }
 
 /** How a device fetches `file` from the server:
